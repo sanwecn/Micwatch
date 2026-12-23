@@ -1,0 +1,24 @@
+# Local SDK & drivers (downloaded on demand, never commit)
+tools/
+
+# Watch build outputs & signing keys
+watch-app/build/
+watch-app/*.keystore
+watch-app/*.jks
+watch-app/*.apk
+
+# PC companion venv, caches & PyInstaller outputs
+pc-companion/.venv/
+pc-companion/build/
+pc-companion/dist/
+pc-companion/__pycache__/
+pc-companion/*.spec
+pc-companion/*.ico
+*.pyc
+__pycache__/
+
+# OS & editor junk
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
