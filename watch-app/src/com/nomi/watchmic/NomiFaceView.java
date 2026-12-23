@@ -149,15 +149,15 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
     private volatile long lastActivityMs = SystemClock.uptimeMillis();
     private long lastFrameMs = SystemClock.uptimeMillis();
 
-    // Unified single-state audio visualizer envelopes (zero state conflicts)
-    private static final int VIZ_BARS = 9;
-    private static final long AUDIO_HOLD_MS = 560L;
+    // Full-screen fluid spectrum visualizer physics (clean cross-fade with NOMI — zero uncanny valley)
+    private static final int VIZ_BARS = 11;
+    private static final long AUDIO_HOLD_MS = 780L;
     private float smoothLevel = 0f;
     private float smoothBass = 0f;
-    private float smoothLoudSmile = 0f;
     private float audioBlend = 0f;
     private long lastAudioSignalMs = 0L;
     private final float[] barLevels = new float[VIZ_BARS];
+    private final float[] peakLevels = new float[VIZ_BARS];
     private float vizPhase = 0f;
 
     private float muteBlend = 0f;
@@ -526,46 +526,50 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
             activeExpr = EXPR_NONE;
         }
 
-        audioBlend = approach(audioBlend, isAudioActive ? 1f : 0f, dt, isAudioActive ? 8.5f : 3.6f);
+        audioBlend = approach(audioBlend, isAudioActive ? 1f : 0f, dt, isAudioActive ? 6.5f : 3.0f);
         muteBlend = approach(muteBlend, muted ? 1f : 0f, dt, 7.0f);
         connectBlend = approach(connectBlend, connected ? 1f : 0f, dt, 4.5f);
         waveBlend = approach(waveBlend, isWaving ? 1f : 0f, dt, isWaving ? 8.0f : 5.0f);
 
-        // Subtle joyful eye crescent on strong loud beats / energetic voice
-        float loudTarget = (isAudioActive && smoothLevel > 0.42f)
-                ? Math.min(1f, (smoothLevel - 0.42f) / 0.38f) : 0f;
-        smoothLoudSmile = approach(smoothLoudSmile, loudTarget, dt, loudTarget > smoothLoudSmile ? 7.0f : 3.2f);
-
         // Advance continuous fluid wave phases
-        vizPhase += dt * (2.6f + smoothLevel * 5.2f);
+        vizPhase += dt * (2.8f + smoothLevel * 5.8f);
+        ribbonPhase += dt * (3.6f + smoothLevel * 7.2f);
         haloPhase += dt * (2.0f + smoothBass * 4.8f);
 
-        // Map 4 real IIR frequency bands symmetrically onto 9 rounded capsule bars with physical gravity decay
+        // Map 4 real IIR frequency bands symmetrically onto 11 slender spectrum bars + floating peaks
         for (int i = 0; i < VIZ_BARS; i++) {
             float rawTarget;
-            int dist = Math.abs(i - 4);
+            int dist = Math.abs(i - 5);
             if (dist == 0) {
-                rawTarget = 0.92f * b0 + 0.22f * b1;
+                rawTarget = 0.96f * b0 + 0.18f * b1;
             } else if (dist == 1) {
-                rawTarget = 0.58f * b0 + 0.52f * b1;
+                rawTarget = 0.70f * b0 + 0.42f * b1;
             } else if (dist == 2) {
-                rawTarget = 0.22f * b0 + 0.72f * b1 + 0.26f * b2;
+                rawTarget = 0.32f * b0 + 0.72f * b1 + 0.18f * b2;
             } else if (dist == 3) {
-                rawTarget = 0.18f * b1 + 0.74f * b2 + 0.28f * b3;
+                rawTarget = 0.16f * b1 + 0.76f * b2 + 0.24f * b3;
+            } else if (dist == 4) {
+                rawTarget = 0.36f * b2 + 0.72f * b3;
             } else {
-                rawTarget = 0.28f * b2 + 0.84f * b3;
+                rawTarget = 0.20f * b2 + 0.88f * b3;
             }
-            // Subtle organic shimmer so left/right mirror stays alive on sustained tones
-            float shimmer = 0.88f + 0.12f * (float) Math.sin(vizPhase * 2.4f + i * 0.95f);
+            // Organic phase wave so sustained tones ripple gracefully across the 11 bars
+            float shimmer = 0.86f + 0.14f * (float) Math.sin(vizPhase * 2.5f + i * 0.78f);
             float target = Math.min(1f, rawTarget * shimmer);
             if (isAudioActive) {
-                // Keep a tiny living floor across inter-beat breaths
-                target = Math.max(target, 0.045f * (1f - dist * 0.12f));
+                target = Math.max(target, 0.05f * (1f - dist * 0.11f));
             } else {
                 target = 0f;
             }
-            float rate = (target > barLevels[i]) ? 24.0f : 6.2f;
+            float rate = (target > barLevels[i]) ? 24.0f : 6.0f;
             barLevels[i] += (target - barLevels[i]) * Math.min(1f, dt * rate);
+
+            // Floating peak-hold bead with gentle gravity fall
+            if (barLevels[i] >= peakLevels[i]) {
+                peakLevels[i] = barLevels[i];
+            } else {
+                peakLevels[i] = Math.max(barLevels[i], peakLevels[i] - dt * 0.55f);
+            }
         }
 
         boolean shouldSleep = connected && !muted && !isAudioActive && !isWaving
@@ -626,10 +630,9 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
             targetGazeY = -0.06f;
             targetHeadTilt = -5.5f;
         } else if (isAudioActive) {
-            // Minimalist companion groove: gentle continuous sway to the rhythm (never flips violently)
-            targetGazeX = (float) Math.sin(vizPhase * 0.72f) * 0.11f;
-            targetGazeY = -0.08f - Math.min(0.08f, smoothBass * 0.14f);
-            targetHeadTilt = (float) Math.sin(vizPhase * 0.92f) * (2.4f + smoothBass * 4.2f);
+            targetGazeX = 0f;
+            targetGazeY = 0f;
+            targetHeadTilt = 0f;
         } else if (activeExpr == EXPR_CURIOUS) {
             targetGazeX = curiousSign * 0.16f;
             targetGazeY = -0.10f;
@@ -684,7 +687,7 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
         eyeSquash += eyeSquashVel * dt;
 
         // Organic blink with occasional double-blink
-        boolean allowBlink = muteBlend < 0.4f && sleepBlend < 0.4f && smoothLoudSmile < 0.45f
+        boolean allowBlink = muteBlend < 0.4f && sleepBlend < 0.4f && audioBlend < 0.25f
                 && waveBlend < 0.45f && activeExpr == EXPR_NONE;
         if (!blinking && now >= nextBlinkMs && allowBlink) {
             blinking = true;
@@ -743,115 +746,121 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
         // 1. 368x448 Full-Screen Rounded-Square NIO NOMI Halo Layer
         drawNomiHalo(canvas, faceCx, faceCy, haloHalfW, haloHalfH, tSec, breatheWave, baseAlpha);
 
-        // 2. NIO NOMI Face + Expressions + Monochrome Hand Gestures
-        canvas.save();
-        canvas.translate(faceCx, faceCy + breatheY);
-        canvas.rotate(headTilt);
+        // Mutually-exclusive cross-fade: NOMI fades out completely BEFORE full-screen visualizer fades in!
+        float nomiVis = Math.max(0f, Math.min(1f, 1f - audioBlend * 1.45f));
+        float vizVis = Math.max(0f, Math.min(1f, (audioBlend - 0.22f) / 0.78f));
 
-        float domeOffsetX = gazeX * w * 0.095f;
-        float domeOffsetY = gazeY * h * 0.065f;
-        float eyeSep = w * 0.275f;
-        float eyeBaseW = w * 0.130f * breatheScale;
-        float eyeBaseH = w * 0.154f * breatheScale;
+        // 2A. Full-Screen Minimalist Fluid Spectrum Visualizer (when sound/music plays)
+        if (vizVis > 0.01f) {
+            drawFullScreenVisualizer(canvas, faceCx, faceCy, w * 0.74f, h, vizVis, baseAlpha);
+        }
 
-        // 3D spherical dome foreshortening
-        float leftScaleX = 1.0f - gazeX * 0.11f;
-        float rightScaleX = 1.0f + gazeX * 0.11f;
-        float leftArcY = gazeX * gazeX * 4.5f + (gazeX > 0 ? gazeX * 3.5f : 0f);
-        float rightArcY = gazeX * gazeX * 4.5f + (gazeX < 0 ? -gazeX * 3.5f : 0f);
+        // 2B. Pure Adorable NIO NOMI Face + Expressions + Non-Audio Gestures (when quiet)
+        if (nomiVis > 0.01f) {
+            int nomiAlpha = Math.max(1, Math.round(baseAlpha * nomiVis));
+            float nomiScale = 0.88f + 0.12f * nomiVis;
 
-        float openBoost = 1.0f + audioBlend * (0.07f + Math.min(0.09f, smoothLevel * 0.16f)) + eyeSquash * 0.06f;
-        float widthBoost = 1.0f - eyeSquash * 0.04f;
+            canvas.save();
+            canvas.translate(faceCx, faceCy + breatheY);
+            canvas.scale(nomiScale, nomiScale);
+            canvas.rotate(headTilt);
 
-        // Curious expression: asymmetric eye scale (one wide, one slightly narrowed) + eyebrow arc
-        float leftCuriousScale = 1f;
-        float rightCuriousScale = 1f;
-        if (activeExpr == EXPR_CURIOUS && exprBlend > 0.05f) {
-            if (curiousSign > 0) {
-                leftCuriousScale = 1f - 0.14f * exprBlend;
-                rightCuriousScale = 1f + 0.16f * exprBlend;
-            } else {
-                leftCuriousScale = 1f + 0.16f * exprBlend;
-                rightCuriousScale = 1f - 0.14f * exprBlend;
+            float domeOffsetX = gazeX * w * 0.095f;
+            float domeOffsetY = gazeY * h * 0.065f;
+            float eyeSep = w * 0.275f;
+            float eyeBaseW = w * 0.130f * breatheScale;
+            float eyeBaseH = w * 0.154f * breatheScale;
+
+            // 3D spherical dome foreshortening
+            float leftScaleX = 1.0f - gazeX * 0.11f;
+            float rightScaleX = 1.0f + gazeX * 0.11f;
+            float leftArcY = gazeX * gazeX * 4.5f + (gazeX > 0 ? gazeX * 3.5f : 0f);
+            float rightArcY = gazeX * gazeX * 4.5f + (gazeX < 0 ? -gazeX * 3.5f : 0f);
+
+            float openBoost = 1.0f + eyeSquash * 0.06f;
+            float widthBoost = 1.0f - eyeSquash * 0.04f;
+
+            // Curious expression: asymmetric eye scale (one wide, one slightly narrowed) + eyebrow arc
+            float leftCuriousScale = 1f;
+            float rightCuriousScale = 1f;
+            if (activeExpr == EXPR_CURIOUS && exprBlend > 0.05f) {
+                if (curiousSign > 0) {
+                    leftCuriousScale = 1f - 0.14f * exprBlend;
+                    rightCuriousScale = 1f + 0.16f * exprBlend;
+                } else {
+                    leftCuriousScale = 1f + 0.16f * exprBlend;
+                    rightCuriousScale = 1f - 0.14f * exprBlend;
+                }
             }
+
+            // Happy / Wave / Wink crescent blend per eye
+            float happyCrescent = Math.max(waveBlend, (activeExpr == EXPR_HAPPY ? exprBlend : 0f));
+            float leftCrescent = happyCrescent;
+            float rightCrescent = Math.max(happyCrescent, (activeExpr == EXPR_WINK ? exprBlend : 0f));
+
+            // Sleepy yawn eye squint
+            float yawnFactor = (activeExpr == EXPR_YAWN) ? exprBlend : 0f;
+
+            float leftX = -eyeSep * 0.5f + domeOffsetX;
+            float rightX = eyeSep * 0.5f + domeOffsetX;
+            float eyeY = -h * 0.025f + domeOffsetY;
+
+            drawNomiEye(canvas, leftX, eyeY + leftArcY,
+                    eyeBaseW * leftScaleX * widthBoost * leftCuriousScale,
+                    eyeBaseH * openBoost * leftCuriousScale * (1f - 0.42f * yawnFactor),
+                    nomiAlpha, leftCrescent);
+            drawNomiEye(canvas, rightX, eyeY + rightArcY,
+                    eyeBaseW * rightScaleX * widthBoost * rightCuriousScale,
+                    eyeBaseH * openBoost * rightCuriousScale * (1f - 0.42f * yawnFactor),
+                    nomiAlpha, rightCrescent);
+
+            // Curious raised eyebrow arc above the widened eye
+            if (activeExpr == EXPR_CURIOUS && exprBlend > 0.05f) {
+                float bx = (curiousSign > 0) ? rightX : leftX;
+                float by = eyeY - eyeBaseH * 0.80f;
+                arcPaint.setStrokeWidth(4.0f);
+                arcPaint.setAlpha(Math.round(nomiAlpha * 0.85f * exprBlend));
+                tempPath.reset();
+                tempPath.moveTo(bx - 16f, by + 5f);
+                tempPath.quadTo(bx, by - 8f, bx + 16f, by + 3f);
+                canvas.drawPath(tempPath, arcPaint);
+            }
+
+            // Idle Expression Mouth (Happy Smile / Yawn Oval)
+            float mouthCx = domeOffsetX * 0.55f;
+            float mouthCy = h * 0.118f + domeOffsetY * 0.5f;
+            if (waveBlend > 0.05f || (activeExpr == EXPR_HAPPY && exprBlend > 0.05f)) {
+                float sm = Math.max(waveBlend, (activeExpr == EXPR_HAPPY ? exprBlend : 0f));
+                arcPaint.setStrokeWidth(4.2f);
+                arcPaint.setAlpha(Math.round(nomiAlpha * 0.88f * sm));
+                tempPath.reset();
+                tempPath.moveTo(mouthCx - 19f, mouthCy - 2f);
+                tempPath.quadTo(mouthCx, mouthCy + 14f * sm, mouthCx + 19f, mouthCy - 2f);
+                canvas.drawPath(tempPath, arcPaint);
+            } else if (yawnFactor > 0.08f) {
+                float yr = (8f + 9f * (float) Math.sin(Math.min(1f, (now - exprStartMs) / (float) Math.max(1L, exprDurationMs)) * Math.PI));
+                arcPaint.setStrokeWidth(4.0f);
+                arcPaint.setAlpha(Math.round(nomiAlpha * 0.82f * yawnFactor));
+                tempRect.set(mouthCx - yr * 0.75f, mouthCy - yr * 0.85f, mouthCx + yr * 0.75f, mouthCy + yr * 0.85f);
+                canvas.drawOval(tempRect, arcPaint);
+            }
+
+            // Minimalist Monochrome NIO NOMI Hand Gestures (non-audio companion states only)
+            if (waveBlend > 0.05f) {
+                drawWaveHelloHand(canvas, w, h, waveBlend, tSec, nomiAlpha);
+            }
+            if (muteBlend > 0.15f) {
+                drawMuteShushHand(canvas, mouthCx, mouthCy + 8f, muteBlend, nomiAlpha);
+            }
+            if (connectBlend < 0.90f) {
+                drawThinkingChinHand(canvas, w, h, 1f - connectBlend, tSec, nomiAlpha);
+            }
+            if (yawnFactor > 0.15f) {
+                drawYawnPatHand(canvas, mouthCx + 24f, mouthCy + 16f, yawnFactor, tSec, nomiAlpha);
+            }
+
+            canvas.restore();
         }
-
-        // Happy / Wave / Loud-Beat crescent blend per eye
-        float happyCrescent = Math.max(smoothLoudSmile * audioBlend,
-                Math.max(waveBlend, (activeExpr == EXPR_HAPPY ? exprBlend : 0f)));
-        float leftCrescent = happyCrescent;
-        float rightCrescent = Math.max(happyCrescent, (activeExpr == EXPR_WINK ? exprBlend : 0f));
-
-        // Sleepy yawn eye squint
-        float yawnFactor = (activeExpr == EXPR_YAWN) ? exprBlend : 0f;
-
-        float leftX = -eyeSep * 0.5f + domeOffsetX;
-        float rightX = eyeSep * 0.5f + domeOffsetX;
-        // Shift eyes gracefully upward while lower-half 9-bar audio visualizer is active
-        float eyeY = -h * (0.025f + 0.088f * audioBlend) + domeOffsetY;
-
-        drawNomiEye(canvas, leftX, eyeY + leftArcY,
-                eyeBaseW * leftScaleX * widthBoost * leftCuriousScale,
-                eyeBaseH * openBoost * leftCuriousScale * (1f - 0.42f * yawnFactor),
-                baseAlpha, leftCrescent);
-        drawNomiEye(canvas, rightX, eyeY + rightArcY,
-                eyeBaseW * rightScaleX * widthBoost * rightCuriousScale,
-                eyeBaseH * openBoost * rightCuriousScale * (1f - 0.42f * yawnFactor),
-                baseAlpha, rightCrescent);
-
-        // Curious raised eyebrow arc above the widened eye
-        if (activeExpr == EXPR_CURIOUS && exprBlend > 0.05f) {
-            float bx = (curiousSign > 0) ? rightX : leftX;
-            float by = eyeY - eyeBaseH * 0.80f;
-            arcPaint.setStrokeWidth(4.0f);
-            arcPaint.setAlpha(Math.round(baseAlpha * 0.85f * exprBlend));
-            tempPath.reset();
-            tempPath.moveTo(bx - 16f, by + 5f);
-            tempPath.quadTo(bx, by - 8f, bx + 16f, by + 3f);
-            canvas.drawPath(tempPath, arcPaint);
-        }
-
-        // Lower-Half Audio Visualizer (9 Symmetric Monochrome Capsules) / Idle Expression Mouth
-        float mouthCx = domeOffsetX * 0.55f;
-        float mouthCy = h * 0.118f + domeOffsetY * 0.5f;
-        if (audioBlend > 0.02f) {
-            drawAudioVisualizer(canvas, domeOffsetX * 0.35f, h * 0.155f + domeOffsetY * 0.25f, w * 0.66f, baseAlpha);
-        } else if (waveBlend > 0.05f || (activeExpr == EXPR_HAPPY && exprBlend > 0.05f)) {
-            float sm = Math.max(waveBlend, (activeExpr == EXPR_HAPPY ? exprBlend : 0f));
-            arcPaint.setStrokeWidth(4.2f);
-            arcPaint.setAlpha(Math.round(baseAlpha * 0.88f * sm));
-            tempPath.reset();
-            tempPath.moveTo(mouthCx - 19f, mouthCy - 2f);
-            tempPath.quadTo(mouthCx, mouthCy + 14f * sm, mouthCx + 19f, mouthCy - 2f);
-            canvas.drawPath(tempPath, arcPaint);
-        } else if (yawnFactor > 0.08f) {
-            // Gentle breathing yawn oval
-            float yr = (8f + 9f * (float) Math.sin(Math.min(1f, (now - exprStartMs) / (float) Math.max(1L, exprDurationMs)) * Math.PI));
-            arcPaint.setStrokeWidth(4.0f);
-            arcPaint.setAlpha(Math.round(baseAlpha * 0.82f * yawnFactor));
-            tempRect.set(mouthCx - yr * 0.75f, mouthCy - yr * 0.85f, mouthCx + yr * 0.75f, mouthCy + yr * 0.85f);
-            canvas.drawOval(tempRect, arcPaint);
-        }
-
-        // 3. Minimalist Monochrome NIO NOMI Hand Gestures (non-audio companion states only)
-        // Connected Wave-Hello: cheerful waving hand on lower right
-        if (waveBlend > 0.05f) {
-            drawWaveHelloHand(canvas, w, h, waveBlend, tSec, baseAlpha);
-        }
-        // D) Muted: minimalist "shush" finger/hand over mouth
-        if (muteBlend > 0.15f) {
-            drawMuteShushHand(canvas, mouthCx, mouthCy + 8f, muteBlend, baseAlpha);
-        }
-        // E) Waiting/Connecting: chin-rest thinking hand
-        if (connectBlend < 0.90f) {
-            drawThinkingChinHand(canvas, w, h, 1f - connectBlend, tSec, baseAlpha);
-        }
-        // F) Yawn patting hand
-        if (yawnFactor > 0.15f) {
-            drawYawnPatHand(canvas, mouthCx + 24f, mouthCy + 16f, yawnFactor, tSec, baseAlpha);
-        }
-
-        canvas.restore();
 
         // 4. Minimal Bottom Mode Hint (fades cleanly to 0 once connected)
         if (connectBlend < 0.98f) {
@@ -1213,41 +1222,89 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
     }
 
     /**
-     * Draws 9 symmetric ice-white rounded-capsule spectrum bars driven by watch-local 4-band IIR.
-     * Zero per-frame allocations; smoothly contracts & fades in/out with audioBlend.
+     * Full-screen monochrome fluid spectrum visualizer (zero face overlap, zero allocations).
+     * Combines a subtle dual-layer Gaussian fluid ribbon behind 11 slender symmetric bars + floating peaks.
      */
-    private void drawAudioVisualizer(Canvas canvas, float cx, float cy, float totalWidth, int baseAlpha) {
+    private void drawFullScreenVisualizer(Canvas canvas, float cx, float cy, float totalWidth, int screenH, float vis, int baseAlpha) {
+        // 1. Background whisper-thin dual-layer fluid wave ribbon (LUT zero-trig)
+        float waveHalfW = totalWidth * 0.56f;
+        float amp = (8f + Math.min(34f, (smoothLevel * 0.65f + smoothBass * 0.45f) * 58f)) * vis;
+
+        float cosP1 = (float) Math.cos(ribbonPhase);
+        float sinP1 = (float) Math.sin(ribbonPhase);
+        float p2 = -ribbonPhase * 1.45f;
+        float cosP2 = (float) Math.cos(p2);
+        float sinP2 = (float) Math.sin(p2);
+
+        wavePath.reset();
+        for (int i = 0; i <= RIBBON_SEGS; i++) {
+            float s1 = RIBBON_S45[i] * cosP1 + RIBBON_C45[i] * sinP1;
+            float c2 = RIBBON_C80[i] * cosP2 - RIBBON_S80[i] * sinP2;
+            float y = cy + RIBBON_ENV1[i] * amp * (0.68f * s1 + 0.32f * c2);
+            float x = cx + RIBBON_U[i] * waveHalfW;
+            if (i == 0) wavePath.moveTo(x, y);
+            else wavePath.lineTo(x, y);
+        }
+        ribbonPaint.setStrokeWidth(2.4f);
+        ribbonPaint.setAlpha(Math.round(baseAlpha * 0.28f * vis));
+        canvas.drawPath(wavePath, ribbonPaint);
+
+        float pSec = -ribbonPhase * 1.15f + 1.1f;
+        float cosSec = (float) Math.cos(pSec);
+        float sinSec = (float) Math.sin(pSec);
+        wavePath.reset();
+        for (int i = 0; i <= RIBBON_SEGS; i++) {
+            float s = RIBBON_S52[i] * cosSec + RIBBON_C52[i] * sinSec;
+            float y = cy + RIBBON_ENV2[i] * amp * 0.72f * s;
+            float x = cx + RIBBON_U[i] * waveHalfW;
+            if (i == 0) wavePath.moveTo(x, y);
+            else wavePath.lineTo(x, y);
+        }
+        ribbonPaint.setStrokeWidth(1.6f);
+        ribbonPaint.setAlpha(Math.round(baseAlpha * 0.16f * vis));
+        canvas.drawPath(wavePath, ribbonPaint);
+
+        // 2. 11 Slender Symmetric Monochrome Spectrum Bars + Floating Peak Beads
         final float step = totalWidth / (VIZ_BARS - 1);
         final float startX = cx - totalWidth * 0.5f;
-        final float barW = 13.0f;
+        final float barW = 8.0f;
         final float halfW = barW * 0.5f;
+        final float maxCenterH = screenH * 0.48f; // ~215px tall at center on 368x448 screen
 
         for (int i = 0; i < VIZ_BARS; i++) {
-            int dist = Math.abs(i - 4);
-            // Taper max height symmetrically toward edges for balanced hi-fi silhouette
-            float maxBarH = 104f - dist * 14f;
-            float minBarH = 10f;
+            int dist = Math.abs(i - 5);
+            float maxBarH = maxCenterH * (1.0f - dist * 0.115f);
+            float minBarH = 12f;
             float lvl = barLevels[i];
-            float barH = (minBarH + lvl * (maxBarH - minBarH)) * audioBlend;
+            float barH = (minBarH + lvl * (maxBarH - minBarH)) * vis;
             if (barH < 2f) continue;
 
             float halfH = barH * 0.5f;
             float bx = startX + i * step;
 
-            // Subtle distance-weighted brightness (brighter core at center bass, airy edges)
-            float brightness = (0.70f + 0.30f * lvl) * (1.0f - dist * 0.06f) * audioBlend;
+            float brightness = (0.62f + 0.38f * lvl) * (1.0f - dist * 0.055f) * vis;
             int coreAlpha = Math.max(0, Math.min(255, Math.round(baseAlpha * brightness)));
-            int glowAlpha = Math.max(0, Math.min(255, Math.round(baseAlpha * brightness * 0.16f)));
+            int glowAlpha = Math.max(0, Math.min(255, Math.round(baseAlpha * brightness * 0.14f)));
 
-            // Delicate outer bloom around active capsules
+            // Soft outer glow
             tempRect.set(bx - halfW - 3.0f, cy - halfH - 3.0f, bx + halfW + 3.0f, cy + halfH + 3.0f);
             eyeGlowPaint.setAlpha(glowAlpha);
             canvas.drawRoundRect(tempRect, halfW + 3.0f, halfW + 3.0f, eyeGlowPaint);
 
-            // Crisp monochrome ice-white rounded capsule core
+            // Crisp slender monochrome pill
             tempRect.set(bx - halfW, cy - halfH, bx + halfW, cy + halfH);
             eyeCorePaint.setAlpha(coreAlpha);
             canvas.drawRoundRect(tempRect, halfW, halfW, eyeCorePaint);
+
+            // Delicate floating top & bottom peak beads when peak leads the bar
+            float pk = peakLevels[i];
+            if (pk > lvl + 0.05f && pk > 0.12f) {
+                float pkHalfH = ((minBarH + pk * (maxBarH - minBarH)) * vis) * 0.5f + 7f;
+                int beadAlpha = Math.max(0, Math.min(255, Math.round(baseAlpha * 0.48f * vis * (1.0f - dist * 0.06f))));
+                eyeCorePaint.setAlpha(beadAlpha);
+                canvas.drawCircle(bx, cy - pkHalfH, 2.8f, eyeCorePaint);
+                canvas.drawCircle(bx, cy + pkHalfH, 2.8f, eyeCorePaint);
+            }
         }
     }
 
