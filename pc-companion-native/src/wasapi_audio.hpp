@@ -155,7 +155,8 @@ public:
     }
 
     void startLoopback(const std::wstring& loopbackDeviceId, LoopbackCallback cb) {
-        stopLoopback();
+        std::lock_guard<std::mutex> lbLk(loopbackMtx_);
+        stopLoopbackLocked();
         {
             std::lock_guard<std::mutex> lk(cfgMtx_);
             loopbackDeviceId_ = loopbackDeviceId;
@@ -166,8 +167,8 @@ public:
     }
 
     void stopLoopback() {
-        loopbackRunning_.store(false);
-        if (loopbackThread_.joinable()) loopbackThread_.join();
+        std::lock_guard<std::mutex> lbLk(loopbackMtx_);
+        stopLoopbackLocked();
     }
 
     void setLoopbackDevice(const std::wstring& deviceId) {
@@ -504,7 +505,13 @@ private:
         CoUninitialize();
     }
 
+    void stopLoopbackLocked() {
+        loopbackRunning_.store(false);
+        if (loopbackThread_.joinable()) loopbackThread_.join();
+    }
+
     std::mutex cfgMtx_;
+    std::mutex loopbackMtx_;
     std::wstring outputDeviceId_;
     std::wstring loopbackDeviceId_;
     LoopbackCallback loopbackCb_;

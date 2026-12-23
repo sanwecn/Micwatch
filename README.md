@@ -25,8 +25,8 @@
 <table>
   <tr>
     <td align="center" width="44%">
-      <img src="docs/images/watch-nomi.png" alt="Mi Watch AI Liquid Audio Orb" width="260" /><br />
-      <sub><strong>手表端实屏截图（368×448 AMOLED）</strong><br />出声绽放满屏无边界 AI 液态光球（4 频段多层体积流体 + 3D 柔光核），静音淡回纯可爱 NOMI</sub>
+      <img src="docs/images/watch-nomi.png" alt="Mi Watch Restrained NOMI Companion" width="260" /><br />
+      <sub><strong>手表端实屏截图（368×448 AMOLED）</strong><br />纯黑无边框原版 NOMI 伴侣：静默纯净可爱，高于环境噪底时边缘柔和浮现极细单色微波动光环</sub>
     </td>
     <td align="center" width="56%">
       <img src="docs/images/pc-companion.png" alt="Native C++20 PC Companion" width="380" /><br />
@@ -51,9 +51,9 @@
 ```mermaid
 flowchart LR
     subgraph Watch["小米手表 · Wear OS (368×448 AMOLED)"]
-        MIC["MEMS 麦 + 动态80Hz HPF<br/>单遍 short[] AGC + 4频段 IIR 拆频"]
+        MIC["MEMS 麦 + 动态80Hz HPF<br/>单遍 short[] AGC + AGC前自适应噪底"]
         SPK["手表扬声器<br/>16kHz UDP 乱序丢弃"]
-        NOMI["NOMI / 满屏 AI 液态光球无缝淡切<br/>81点LUT · 4层分频流体光球 · 画布自愈"]
+        NOMI["纯黑无框原版 NOMI 伴侣<br/>81点LUT · 极细柔光微波动环 · 画布自愈"]
     end
 
     subgraph Link["三模零开销链路"]
@@ -69,10 +69,10 @@ flowchart LR
     end
 
     MIC --> USB & WIFI & BT
-    MIC -. "本地零开销 4 频段能量" .-> NOMI
+    MIC -. "AGC 前超噪底平滑能量" .-> NOMI
     USB & WIFI & BT --> PI --> WASAPI --> VBC
     WASAPI -- "仅 Wi-Fi 项链模式回传" --> WIFI --> SPK
-    SPK -. "Wi-Fi 外放频段" .-> NOMI
+    SPK -. "Wi-Fi 外放能量" .-> NOMI
 ```
 
 ---
@@ -93,8 +93,9 @@ flowchart LR
 - **手表端深度优化（`watch-app/`）**：
   - 按采样率动态校准的 **80Hz 一阶高通滤波**（16kHz / 48kHz 均精准 -3dB）+ 单遍零分配 `short[]` DSP 与 Padé `tanh` 软限幅。
   - **DTX 不连续传输**：静音或回声互锁期间停止发送全零 PCM，改发 6–8 字节心跳（每 350ms 一次），流量降低 >2,000×。
-  - **NOMI ↔ 满屏无边界白灰单色 AI 液态音频光球**：连接后去掉白色边框，安静时呈现纯净可爱的 NOMI；一旦拾到人声、音乐或环境音，NOMI 温柔淡出，满屏绽放 **极简白灰色阶 AI 液态发光音频球**（4 频段分别驱动深石墨灰/银灰/浅雾灰/纯白 4 层体积流体 + 漂移 3D 柔光球核，几乎占满整个 368×448 OLED 屏幕），安静后平滑淡回 NOMI。
-  - **渲染 LUT + 降温护屏**：预计算 81 点圆角超椭圆 LUT、37 点高斯波纹 LUT 与静态外环 `Path` 缓存；待机静默 / 静音自动降至 **1.5 FPS** 深度降温（保持独立 `SurfaceView` + 毫秒级画布自愈看门狗，根治 Wear 3100 `SurfaceFlinger` 卡死）。
+  - **克制原版 NOMI 动效 + AGC 前自适应噪底**：连接后保持纯黑无边框的可爱 NOMI 表情（含待机微笑/眨眼/好奇/哈欠及连接挥手、静音嘘声等经典微交互）；视觉能量直接取自 **AGC 之前的原始 `rawRms` 减自适应环境噪底**，稳态底噪自动归零；仅当真实声源高于背景噪底时，边缘柔和浮现极细单色微波动圆角方环（~2.5px）并伴随眼部轻微呼吸提亮，停声约 0.5s 后平滑淡回纯黑无框。
+  - **高可靠 USB 切换与重连**：手表端 `SO_REUSEADDR` 绑定前设置（消除 60s `TIME_WAIT` 端口占用）、新连接秒级抢占半开旧连接与会话代际防冲突、支持 `USB_STATE` 与插拔广播自动恢复；电脑端支持多 USB 设备识别、无线 ADB 过滤、ADB 限频自拉起与 USB 双向心跳保活。
+  - **渲染 LUT + 降温护屏**：预计算 81 点圆角超椭圆 LUT 与静态外环 `Path` 缓存；待机静默 / 静音自动降至 **1.5 FPS** 深度降温（保持独立 `SurfaceView` + 毫秒级画布自愈看门狗，根治 Wear 3100 `SurfaceFlinger` 卡死）。
 
 ### 3. 真机实测对比（Windows 11 + 小米手表 Wear 3100）
 
@@ -126,7 +127,7 @@ Micwatch/
 │   ├── src/com/nomi/watchmic/
 │   │   ├── MainActivity.java        # 三模调度、USB 自动检测、表冠/马达交互与画布自愈
 │   │   ├── AudioBridgeService.java  # 10ms USB / Wi-Fi 双向 / BT SPP + 动态 HPF / AGC / DTX
-│   │   ├── NomiFaceView.java        # 368x448 方形屏单色流体 NOMI 引擎（LUT + 说话锁态 + 1.5 FPS）
+│   │   ├── NomiFaceView.java        # 368x448 方形屏克制原版 NOMI 引擎（LUT + 微波动光环 + 1.5 FPS）
 │   │   ├── ModePickerView.java      # 深色单色三模选择页
 │   │   ├── Mode.java
 │   │   └── Protocol.java

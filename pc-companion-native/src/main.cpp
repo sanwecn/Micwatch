@@ -647,6 +647,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             break;
         case ID_BTN_REFRESH:
             populateDeviceCombos(*app, false);
+            app->engine.reconnectUsb();
             break;
         case ID_BTN_TRAY:
             hideToTray(*app);

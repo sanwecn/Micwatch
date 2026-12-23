@@ -373,6 +373,20 @@ public:
         if (mode == ModePref::Usb || mode == ModePref::Bluetooth) {
             disconnectWifi();
         }
+        if (mode == ModePref::Usb || mode == ModePref::Auto) {
+            // Wake USB stream loop immediately from any backoff sleep
+            usbKick_.fetch_add(1);
+            if (!adbReachable_.load()) {
+                closeSocketAtomic(adbTrackSock_);
+            }
+        }
+    }
+
+    void reconnectUsb() {
+        lastAdbStartAttemptMs_.store(0);
+        usbKick_.fetch_add(1);
+        closeSocketAtomic(usbStreamSock_);
+        closeSocketAtomic(adbTrackSock_);
     }
 
     ModePref getMode() const { return mode_.load(); }
@@ -446,7 +460,7 @@ public:
             st.transport = L"USB 有线 (48kHz · 10ms)";
             st.sampleRate = 48000;
             std::lock_guard<std::mutex> lk(statusMtx_);
-            st.detail = L"直连 5037 · " + utf8ToWide(usbSerial_);
+            st.detail = L"直连 5037 · " + utf8ToWide(activeUsbSerial_);
         } else if (wifiConnected_.load()) {
             st.connected = true;
             st.transport = L"Wi-Fi 项链全双工 (16kHz)";
@@ -464,10 +478,28 @@ public:
             st.transport = L"未连接";
             st.sampleRate = 0;
             ModePref m = mode_.load();
-            if (m == ModePref::Usb) st.detail = L"等待 USB 底座连接...";
+            if (m == ModePref::Usb) {
+                std::lock_guard<std::mutex> lk(statusMtx_);
+                if (!adbReachable_.load()) {
+                    st.detail = L"正在拉起 ADB 服务 (127.0.0.1:5037)...";
+                } else if (!usbSerials_.empty()) {
+                    st.detail = L"已识别 USB (" + utf8ToWide(usbSerials_[0]) + L")，等待手表进入 USB 模式...";
+                } else if (!usbDiagState_.empty()) {
+                    st.detail = usbDiagState_;
+                } else {
+                    st.detail = L"等待 USB 底座连接...";
+                }
+            }
             else if (m == ModePref::Wifi) st.detail = L"局域网搜索手表 Wi-Fi...";
             else if (m == ModePref::Bluetooth) st.detail = L"等待蓝牙 SPP 连接...";
-            else st.detail = L"自动监听 USB 底座 / Wi-Fi...";
+            else {
+                std::lock_guard<std::mutex> lk(statusMtx_);
+                if (!usbSerials_.empty()) {
+                    st.detail = L"已识别 USB (" + utf8ToWide(usbSerials_[0]) + L") · 监听 USB / Wi-Fi...";
+                } else {
+                    st.detail = L"自动监听 USB 底座 / Wi-Fi...";
+                }
+            }
         }
         return st;
     }
@@ -503,7 +535,7 @@ private:
 
     static bool adbSendRequest(SOCKET s, const std::string& req) {
         char hdr[8];
-        snprintf(hdr, sizeof(hdr), "%04X", static_cast<unsigned>(req.size()));
+        snprintf(hdr, sizeof(hdr), "%04x", static_cast<unsigned>(req.size()));
         std::string full = std::string(hdr, 4) + req;
         if (!sendAll(s, full.data(), full.size())) return false;
         char resp[4]{};
@@ -511,9 +543,28 @@ private:
         return std::memcmp(resp, "OKAY", 4) == 0;
     }
 
-    // Only called ONCE if 127.0.0.1:5037 is not yet running. Zero polling!
-    void ensureAdbServerOnce() {
-        if (adbStartAttempted_.exchange(true)) return;
+    static bool isPhysicalUsbSerial(const std::string& serial) {
+        if (serial.empty()) return false;
+        // Ignore TCP/IP wireless ADB (ip:port) and mDNS TLS wireless ADB (._adb-tls-connect._tcp)
+        if (serial.find(':') != std::string::npos) return false;
+        if (serial.find("._tcp") != std::string::npos) return false;
+        return true;
+    }
+
+    void sleepUsbBackoff(int totalMs, uint32_t observedKick) {
+        for (int elapsed = 0; elapsed < totalMs && running_.load(); elapsed += 50) {
+            if (usbKick_.load() != observedKick) break;
+            Sleep(50);
+        }
+    }
+
+    // Rate-limited ADB server launcher: ONLY called when 127.0.0.1:5037 is unreachable (0 polling when up!).
+    void ensureAdbServer() {
+        ULONGLONG now = GetTickCount64();
+        ULONGLONG prev = lastAdbStartAttemptMs_.load();
+        if (prev != 0 && (now - prev) < 8000) return;
+        if (!lastAdbStartAttemptMs_.compare_exchange_strong(prev, now)) return;
+
         std::vector<std::wstring> candidates;
         wchar_t exePath[MAX_PATH]{};
         if (GetModuleFileNameW(nullptr, exePath, MAX_PATH) > 0) {
@@ -526,6 +577,24 @@ private:
                 candidates.push_back(dir + L"\\..\\tools\\android-sdk\\platform-tools\\adb.exe");
             }
         }
+        wchar_t localAppData[MAX_PATH]{};
+        if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_LOCAL_APPDATA, nullptr, 0, localAppData))) {
+            std::wstring lad(localAppData);
+            candidates.push_back(lad + L"\\Android\\Sdk\\platform-tools\\adb.exe");
+            // Check WinGet Google.PlatformTools package installation
+            WIN32_FIND_DATAW fd{};
+            std::wstring wingetGlob = lad + L"\\Microsoft\\WinGet\\Packages\\Google.PlatformTools*";
+            HANDLE hFind = FindFirstFileW(wingetGlob.c_str(), &fd);
+            if (hFind != INVALID_HANDLE_VALUE) {
+                do {
+                    if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+                        candidates.push_back(lad + L"\\Microsoft\\WinGet\\Packages\\" + fd.cFileName + L"\\platform-tools\\adb.exe");
+                    }
+                } while (FindNextFileW(hFind, &fd));
+                FindClose(hFind);
+            }
+        }
+        candidates.push_back(L"C:\\platform-tools\\adb.exe");
         candidates.push_back(L"adb.exe");
 
         for (const auto& path : candidates) {
@@ -538,7 +607,7 @@ private:
             PROCESS_INFORMATION pi{};
             if (CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE,
                                CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
-                WaitForSingleObject(pi.hProcess, 4000);
+                WaitForSingleObject(pi.hProcess, 4500);
                 CloseHandle(pi.hProcess);
                 CloseHandle(pi.hThread);
                 break;
@@ -552,16 +621,18 @@ private:
      */
     void adbTrackerLoop() {
         while (running_.load()) {
-            SOCKET s = connectLoopbackPort(ADB_SERVER_PORT, 0); // blocking wait for push events
+            SOCKET s = connectLoopbackPort(ADB_SERVER_PORT, 2000);
             if (s == INVALID_SOCKET) {
-                ensureAdbServerOnce();
-                for (int i = 0; i < 20 && running_.load(); ++i) Sleep(100);
+                adbReachable_.store(false);
+                ensureAdbServer();
+                for (int i = 0; i < 15 && running_.load(); ++i) Sleep(100);
                 continue;
             }
             // Disable recv timeout on track-devices so we sleep with 0% CPU until USB plug/unplug
             DWORD noTimeout = 0;
             setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&noTimeout), sizeof(noTimeout));
             adbTrackSock_.store(s);
+            adbReachable_.store(true);
 
             if (adbSendRequest(s, "host:track-devices")) {
                 while (running_.load()) {
@@ -571,8 +642,9 @@ private:
                     std::string payload(len, '\0');
                     if (len > 0 && !recvExact(s, payload.data(), len)) break;
 
-                    // Find first USB serial (ignore wireless ADB serials containing ':')
-                    std::string foundUsb;
+                    // Collect ALL physical USB serials (supports phone + watch plugged in simultaneously)
+                    std::vector<std::string> foundUsb;
+                    std::wstring diag;
                     size_t start = 0;
                     while (start < payload.size()) {
                         size_t nl = payload.find('\n', start);
@@ -585,34 +657,50 @@ private:
                         std::string serial = line.substr(0, tab);
                         std::string state = line.substr(tab + 1);
                         while (!state.empty() && (state.back() == '\r' || state.back() == ' ')) state.pop_back();
-                        if (state == "device" && serial.find(':') == std::string::npos) {
-                            foundUsb = serial;
-                            break;
+                        if (!isPhysicalUsbSerial(serial)) continue;
+
+                        if (state == "device") {
+                            foundUsb.push_back(serial);
+                        } else if (state == "unauthorized" && diag.empty()) {
+                            diag = L"USB 设备未授权，请在手表上允许 USB 调试";
+                        } else if (state == "offline" && diag.empty()) {
+                            diag = L"USB 设备离线，正在等待重连...";
                         }
                     }
 
-                    bool changed = false;
+                    bool listChanged = false;
+                    bool activeGone = false;
                     {
                         std::lock_guard<std::mutex> lk(statusMtx_);
-                        if (usbSerial_ != foundUsb) {
-                            usbSerial_ = foundUsb;
-                            changed = true;
+                        if (usbSerials_ != foundUsb) {
+                            usbSerials_ = foundUsb;
+                            listChanged = true;
+                        }
+                        usbDiagState_ = diag;
+                        if (!activeUsbSerial_.empty()
+                            && std::find(foundUsb.begin(), foundUsb.end(), activeUsbSerial_) == foundUsb.end()) {
+                            activeGone = true;
                         }
                     }
-                    if (changed && foundUsb.empty()) {
-                        // Watch removed from USB dock -> break USB audio socket immediately
+                    if (activeGone) {
+                        // Active USB watch removed or switched port -> break USB audio socket immediately
                         closeSocketAtomic(usbStreamSock_);
+                    }
+                    if (listChanged) {
+                        usbKick_.fetch_add(1);
                     }
                 }
             }
 
             closeSocketAtomic(adbTrackSock_);
+            adbReachable_.store(false);
             {
                 std::lock_guard<std::mutex> lk(statusMtx_);
-                usbSerial_.clear();
+                usbSerials_.clear();
+                usbDiagState_.clear();
             }
             closeSocketAtomic(usbStreamSock_);
-            for (int i = 0; i < 15 && running_.load(); ++i) Sleep(100);
+            for (int i = 0; i < 10 && running_.load(); ++i) Sleep(100);
         }
     }
 
@@ -623,40 +711,71 @@ private:
     void usbStreamLoop() {
         FramedStreamParser parser;
         while (running_.load()) {
+            uint32_t kick = usbKick_.load();
             ModePref m = mode_.load();
             if (m != ModePref::Auto && m != ModePref::Usb) {
-                Sleep(150);
+                sleepUsbBackoff(200, kick);
                 continue;
             }
 
-            std::string serial;
+            std::vector<std::string> candidates;
+            std::string preferred;
             {
                 std::lock_guard<std::mutex> lk(statusMtx_);
-                serial = usbSerial_;
+                candidates = usbSerials_;
+                preferred = lastGoodWatchSerial_;
             }
-            if (serial.empty()) {
-                Sleep(150);
+            if (candidates.empty()) {
+                sleepUsbBackoff(200, kick);
                 continue;
             }
 
-            SOCKET s = connectLoopbackPort(ADB_SERVER_PORT, 2500);
+            // Prioritize last known watch serial when multiple USB Android devices are plugged in
+            if (!preferred.empty()) {
+                auto it = std::find(candidates.begin(), candidates.end(), preferred);
+                if (it != candidates.end() && it != candidates.begin()) {
+                    std::rotate(candidates.begin(), it, it + 1);
+                }
+            }
+
+            SOCKET s = INVALID_SOCKET;
+            std::string connectedSerial;
+            for (const auto& serial : candidates) {
+                if (!running_.load()) break;
+                ModePref curM = mode_.load();
+                if (curM != ModePref::Auto && curM != ModePref::Usb) break;
+
+                SOCKET trySock = connectLoopbackPort(ADB_SERVER_PORT, 2500);
+                if (trySock == INVALID_SOCKET) {
+                    break;
+                }
+                bool ready = adbSendRequest(trySock, "host:transport:" + serial)
+                          && adbSendRequest(trySock, "tcp:" + std::to_string(TCP_USB_PORT));
+                if (ready) {
+                    s = trySock;
+                    connectedSerial = serial;
+                    break;
+                }
+                closesocket(trySock);
+            }
+
             if (s == INVALID_SOCKET) {
-                Sleep(500);
+                // Watch is on USB dock (e.g. charging in Wi-Fi mode or still starting USB service), back off gently
+                sleepUsbBackoff(800, kick);
                 continue;
             }
 
-            bool ready = adbSendRequest(s, "host:transport:" + serial)
-                      && adbSendRequest(s, "tcp:" + std::to_string(TCP_USB_PORT));
-            if (!ready) {
-                closesocket(s);
-                // Watch is on USB dock (e.g. charging in Wi-Fi mode), back off gently
-                for (int i = 0; i < 12 && running_.load(); ++i) Sleep(100);
-                continue;
+            {
+                std::lock_guard<std::mutex> lk(statusMtx_);
+                activeUsbSerial_ = connectedSerial;
             }
-
             usbStreamSock_.store(s);
+            // Send an initial keepalive heartbeat so the watch confirms this fresh PC session immediately
+            sendStreamPacket(s, TYPE_HEARTBEAT, 0, 0, 48);
+
             parser.reset();
             bool verified = false;
+            ULONGLONG lastHbSentMs = GetTickCount64();
 
             FramedStreamParser::Packet pkt;
             while (running_.load() && (mode_.load() == ModePref::Auto || mode_.load() == ModePref::Usb)) {
@@ -664,10 +783,21 @@ private:
 
                 if (!verified) {
                     verified = true;
+                    {
+                        std::lock_guard<std::mutex> lk(statusMtx_);
+                        lastGoodWatchSerial_ = connectedSerial;
+                    }
                     // USB verified -> preempt Wi-Fi if active
                     disconnectWifi();
                     usbConnected_.store(true);
                     audio_.clearMicBuffer();
+                }
+
+                // Periodic 1s keepalive heartbeat to watch (allows fast dead-socket detection on watch)
+                ULONGLONG now = GetTickCount64();
+                if (now - lastHbSentMs >= 1000) {
+                    lastHbSentMs = now;
+                    sendStreamPacket(s, TYPE_HEARTBEAT, 0, 0, 48);
                 }
 
                 battery_.store(pkt.battery);
@@ -691,12 +821,16 @@ private:
             }
 
             closeSocketAtomic(usbStreamSock_);
+            {
+                std::lock_guard<std::mutex> lk(statusMtx_);
+                activeUsbSerial_.clear();
+            }
             if (verified) {
                 usbConnected_.store(false);
                 micLevel_.store(0.0f);
                 audio_.clearMicBuffer();
             }
-            for (int i = 0; i < 6 && running_.load(); ++i) Sleep(100);
+            sleepUsbBackoff(350, usbKick_.load());
         }
     }
 
@@ -1106,7 +1240,9 @@ private:
 
     std::atomic<bool> running_{false};
     std::atomic<ModePref> mode_{ModePref::Auto};
-    std::atomic<bool> adbStartAttempted_{false};
+    std::atomic<ULONGLONG> lastAdbStartAttemptMs_{0};
+    std::atomic<bool> adbReachable_{false};
+    std::atomic<uint32_t> usbKick_{0};
 
     std::atomic<bool> usbConnected_{false};
     std::atomic<bool> wifiConnected_{false};
@@ -1139,7 +1275,10 @@ private:
     std::wstring btMacStr_;
 
     std::mutex statusMtx_;
-    std::string usbSerial_;
+    std::vector<std::string> usbSerials_;
+    std::string activeUsbSerial_;
+    std::string lastGoodWatchSerial_;
+    std::wstring usbDiagState_;
     std::string wifiPeerIp_;
     std::string lastWatchIp_;
 

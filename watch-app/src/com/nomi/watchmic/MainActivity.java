@@ -12,7 +12,9 @@ import android.content.pm.PackageManager;
 import android.os.BatteryManager;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Handler;
 import android.os.IBinder;
+import android.os.Looper;
 import android.os.VibrationEffect;
 import android.os.Vibrator;
 import android.view.InputDevice;
@@ -25,6 +27,7 @@ import android.widget.FrameLayout;
 public class MainActivity extends Activity implements AudioBridgeService.BridgeCallback {
 
     private static final int REQ_RECORD_AUDIO = 101;
+    private static final String ACTION_USB_STATE = "android.hardware.usb.action.USB_STATE";
 
     private FrameLayout root;
     private ModePickerView modePickerView;
@@ -37,6 +40,13 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
 
     private Vibrator vibrator;
     private float crownAccum = 0f;
+    private final Handler uiHandler = new Handler(Looper.getMainLooper());
+    private boolean lastUsbDataConnected = false;
+    private final Runnable delayedUsbCheck = () -> {
+        if (!isFinishing() && !isDestroyed() && activeMode != Mode.USB && isUsbPlugged()) {
+            enterMode(Mode.USB);
+        }
+    };
 
     private final ServiceConnection serviceConn = new ServiceConnection() {
         @Override
@@ -64,8 +74,33 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
         public void onReceive(Context context, Intent intent) {
             String action = intent.getAction();
             if (Intent.ACTION_POWER_CONNECTED.equals(action)) {
-                if (activeMode != Mode.USB && isUsbPlugged()) {
+                uiHandler.removeCallbacks(delayedUsbCheck);
+                if (activeMode != Mode.USB) {
+                    if (isUsbPlugged()) {
+                        enterMode(Mode.USB);
+                    } else {
+                        // On Wear OS, BATTERY_PLUGGED_USB often updates a few hundred ms after POWER_CONNECTED
+                        uiHandler.postDelayed(delayedUsbCheck, 600);
+                        uiHandler.postDelayed(delayedUsbCheck, 1500);
+                    }
+                }
+            } else if (Intent.ACTION_POWER_DISCONNECTED.equals(action)) {
+                uiHandler.removeCallbacks(delayedUsbCheck);
+                lastUsbDataConnected = false;
+                if (activeMode == Mode.USB && bridgeService != null) {
+                    // Drop any half-open TCP socket immediately so replugging USB connects cleanly
+                    bridgeService.resetUsbClient();
+                }
+            } else if (ACTION_USB_STATE.equals(action)) {
+                boolean usbConnected = intent.getBooleanExtra("connected", false);
+                boolean risingEdge = usbConnected && !lastUsbDataConnected;
+                boolean fallingEdge = !usbConnected && lastUsbDataConnected;
+                lastUsbDataConnected = usbConnected;
+                if (risingEdge && activeMode != Mode.USB) {
+                    uiHandler.removeCallbacks(delayedUsbCheck);
                     enterMode(Mode.USB);
+                } else if (fallingEdge && activeMode == Mode.USB && bridgeService != null) {
+                    bridgeService.resetUsbClient();
                 }
             }
         }
@@ -101,6 +136,7 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
         IntentFilter pf = new IntentFilter();
         pf.addAction(Intent.ACTION_POWER_CONNECTED);
         pf.addAction(Intent.ACTION_POWER_DISCONNECTED);
+        pf.addAction(ACTION_USB_STATE);
         registerReceiver(powerReceiver, pf);
 
         // Request mic permission upfront if needed
@@ -176,6 +212,7 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
 
     @Override
     protected void onDestroy() {
+        uiHandler.removeCallbacks(delayedUsbCheck);
         try { unregisterReceiver(powerReceiver); } catch (Exception ignored) {}
         if (serviceBound) {
             if (bridgeService != null) {
@@ -309,8 +346,8 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
     }
 
     @Override
-    public void onAudioLevels(float level, float bass, float lowMid, float highMid, float treble) {
-        nomiFaceView.updateAudioSpectrum(level, bass, lowMid, highMid, treble);
+    public void onAudioLevel(float level) {
+        nomiFaceView.updateAudioLevel(level);
     }
 
     @Override

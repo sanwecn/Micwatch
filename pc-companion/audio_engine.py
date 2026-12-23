@@ -140,6 +140,7 @@ class NomiAudioEngine:
         self._wifi_last_seen = 0.0
         self._usb_active = False
         self._bt_active = False
+        self._usb_reset_seq = 0
 
         # Noise gate state
         self._gate_gain = 1.0
@@ -253,6 +254,8 @@ class NomiAudioEngine:
         # Reset non-selected active connections
         if mode != "USB" and mode != "AUTO" and self._usb_sock:
             self._safe_close(self._usb_sock)
+        if mode in ("USB", "AUTO"):
+            self._usb_reset_seq += 1
         if mode != "BT" and self._bt_sock:
             self._safe_close(self._bt_sock)
         if mode not in ("WIFI", "AUTO"):
@@ -399,10 +402,15 @@ class NomiAudioEngine:
     def _usb_worker(self):
         adb_path = find_adb()
         forwarded_serial = None
+        last_reset_seq = self._usb_reset_seq
         while self._running:
             if self.mode_preference not in ("AUTO", "USB"):
-                time.sleep(0.5)
+                forwarded_serial = None
+                time.sleep(0.3)
                 continue
+            if self._usb_reset_seq != last_reset_seq:
+                last_reset_seq = self._usb_reset_seq
+                forwarded_serial = None
             if not adb_path:
                 adb_path = find_adb()
                 if self.mode_preference == "USB":
@@ -418,57 +426,75 @@ class NomiAudioEngine:
                     timeout=10,
                     creationflags=creationflags,
                 )
-                # Only treat physical USB devices (serials without ':' IP:port) as USB mode!
+                # Only treat physical USB devices (ignore IP:port and mDNS ._tcp wireless ADB)
                 device_lines = [
                     ln.split("\t")[0]
                     for ln in res.stdout.splitlines()[1:]
-                    if "\tdevice" in ln and ":" not in ln.split("\t")[0]
+                    if "\tdevice" in ln
+                    and ":" not in ln.split("\t")[0]
+                    and "._tcp" not in ln.split("\t")[0]
                 ]
                 if not device_lines:
                     forwarded_serial = None
                     if self.mode_preference == "USB" and not self.status.connected:
                         self._update_detail("未检测到 USB 手表，请连接数据线并开启调试")
-                    time.sleep(1.5)
+                    time.sleep(1.2)
                     continue
 
-                serial = device_lines[0]
-                if forwarded_serial != serial:
-                    subprocess.run(
-                        [adb_path, "-s", serial, "forward", f"tcp:{P.TCP_USB_PORT}", f"tcp:{P.TCP_USB_PORT}"],
-                        capture_output=True,
-                        timeout=8,
-                        creationflags=creationflags,
-                    )
-                    forwarded_serial = serial
+                connected_sock = None
+                for serial in device_lines:
+                    if not self._running or self.mode_preference not in ("AUTO", "USB"):
+                        break
+                    if forwarded_serial != serial:
+                        subprocess.run(
+                            [adb_path, "-s", serial, "forward", f"tcp:{P.TCP_USB_PORT}", f"tcp:{P.TCP_USB_PORT}"],
+                            capture_output=True,
+                            timeout=8,
+                            creationflags=creationflags,
+                        )
+                        forwarded_serial = serial
 
-                sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-                sock.settimeout(1.5)
-                sock.connect(("127.0.0.1", P.TCP_USB_PORT))
-                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-
-                # IMPORTANT: adb forward accepts locally even if watch is NOT in USB mode.
-                # Verify watch actually streams NOMI magic bytes before claiming USB active!
-                probe = self._recv_exact(sock, 2)
-                if probe != P.MAGIC:
+                    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                    sock.settimeout(1.5)
+                    try:
+                        sock.connect(("127.0.0.1", P.TCP_USB_PORT))
+                        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                        # Send lightweight keepalive so watch confirms fresh PC connection immediately
+                        try:
+                            hb = P.MAGIC + struct.pack("!BBBBH", P.TYPE_HEARTBEAT, 0, 0, 48, 0)
+                            sock.sendall(hb)
+                        except Exception:
+                            pass
+                        # Verify watch actually streams NOMI magic bytes before claiming USB active!
+                        probe = self._recv_exact(sock, 2, timeout_s=1.8)
+                        if probe == P.MAGIC:
+                            connected_sock = sock
+                            break
+                    except Exception:
+                        forwarded_serial = None
                     self._safe_close(sock)
+
+                if connected_sock is None:
+                    forwarded_serial = None
                     if self.mode_preference == "USB" and not self.status.connected:
                         self._update_detail("已识别 USB 手表，请在手表端选择「USB 麦克风」模式")
-                    time.sleep(2.5 if self._wifi_peer_ip else 1.2)
+                    time.sleep(2.0 if self._wifi_peer_ip else 0.9)
                     continue
 
-                self._usb_sock = sock
+                self._usb_sock = connected_sock
                 self._usb_active = True
                 self._set_connected(True, "USB 有线", "USB 48kHz 超低延迟已连接")
-                self._read_framed_stream(sock, "USB 有线", preconsumed_magic=True)
+                self._read_framed_stream(connected_sock, "USB 有线", preconsumed_magic=True)
             except Exception:
                 forwarded_serial = None
             finally:
+                forwarded_serial = None
                 self._safe_close(self._usb_sock)
                 self._usb_sock = None
                 if self._usb_active:
                     self._usb_active = False
                     self._set_connected(False, "未连接", "USB 已断开，等待重连...")
-                time.sleep(1.2)
+                time.sleep(0.6)
 
     # ==================== MODE 3: BLUETOOTH PURE MIC (SPP) ====================
 
@@ -565,10 +591,15 @@ class NomiAudioEngine:
                 last_ui = now
                 self._emit_status()
 
-    def _recv_exact(self, sock: socket.socket, n: int) -> Optional[bytes]:
+    def _recv_exact(self, sock: socket.socket, n: int, timeout_s: float = 3.0) -> Optional[bytes]:
         buf = bytearray()
+        deadline = time.monotonic() + timeout_s
         while len(buf) < n and self._running:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None
             try:
+                sock.settimeout(min(1.0, remaining))
                 chunk = sock.recv(n - len(buf))
             except socket.timeout:
                 continue
