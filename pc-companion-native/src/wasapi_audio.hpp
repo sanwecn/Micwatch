@@ -418,9 +418,9 @@ private:
                     UINT32 pktLen = 0;
                     if (FAILED(cc->GetNextPacketSize(&pktLen))) break;
                     if (pktLen == 0) {
-                        // Emit silent callback periodically so Wi-Fi heartbeat stays alive
+                        // Emit silent callback promptly (~140ms) for timely speaking-end & Wi-Fi heartbeat
                         ULONGLONG now = GetTickCount64();
-                        if (now - lastEmitTick >= 350 && cb) {
+                        if (now - lastEmitTick >= 140 && cb) {
                             lastEmitTick = now;
                             cb(nullptr, 0, 0.0f);
                         }
@@ -435,6 +435,11 @@ private:
 
                     if ((flags & AUDCLNT_BUFFERFLAGS_SILENT) || !pData) {
                         cc->ReleaseBuffer(numFrames);
+                        ULONGLONG now = GetTickCount64();
+                        if (now - lastEmitTick >= 140 && cb) {
+                            lastEmitTick = now;
+                            cb(nullptr, 0, 0.0f);
+                        }
                         continue;
                     }
 

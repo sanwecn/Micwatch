@@ -21,6 +21,7 @@ constexpr uint8_t TYPE_HEARTBEAT = 0x04;
 
 constexpr uint8_t FLAG_MUTED = 0x01;
 constexpr uint8_t FLAG_DUPLEX = 0x02;
+constexpr uint8_t FLAG_SPK_ACTIVE = 0x04;
 
 constexpr const char* DISCOVER_WATCH_PREFIX = "NOMI_WATCH_HELLO:";
 constexpr const char* DISCOVER_PC_PREFIX = "NOMI_PC_HERE:";

@@ -21,6 +21,7 @@ public final class Protocol {
 
     public static final byte FLAG_MUTED = 0x01;
     public static final byte FLAG_DUPLEX = 0x02;
+    public static final byte FLAG_SPK_ACTIVE = 0x04;
 
     public static final int SR_USB = 48000;
     public static final int SR_WIFI = 16000;

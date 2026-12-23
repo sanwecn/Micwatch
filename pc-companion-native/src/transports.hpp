@@ -333,6 +333,10 @@ public:
             loopbackDeviceId_ = loopbackDeviceId;
         }
         audio_.start(outputDeviceId);
+        // Monitor PC system audio playback in ALL modes (drives Wi-Fi speaker + USB/BT NOMI speaking lock)
+        audio_.startLoopback(loopbackDeviceId, [this](const int16_t* pcm, size_t cnt, float rms) {
+            onLoopbackFrame(pcm, cnt, rms);
+        });
         running_.store(true);
 
         adbTrackerThread_ = std::thread(&NomiEngine::adbTrackerLoop, this);
@@ -402,6 +406,13 @@ public:
     void setNoiseGate(bool en) { noiseGate_.store(en); }
     void setEchoInterlock(bool en) { echoInterlock_.store(en); }
 
+    void sendStreamPacket(SOCKET s, uint8_t type, uint8_t flags, uint8_t byte4, uint8_t srKhz) {
+        if (s == INVALID_SOCKET) return;
+        std::lock_guard<std::mutex> lk(ctrlWriteMtx_);
+        uint8_t pkt[8] = {MAGIC_0, MAGIC_1, type, flags, byte4, srKhz, 0, 0};
+        sendAll(s, pkt, sizeof(pkt));
+    }
+
     void toggleWatchMute() {
         bool nextMuted = !muted_.load();
         muted_.store(nextMuted);
@@ -410,14 +421,12 @@ public:
         // Send over USB or BT stream if connected
         SOCKET sUsb = usbStreamSock_.load();
         if (usbConnected_.load() && sUsb != INVALID_SOCKET) {
-            uint8_t pkt[8] = {MAGIC_0, MAGIC_1, TYPE_CTRL, flags, 0, 48, 0, 0};
-            sendAll(sUsb, pkt, sizeof(pkt));
+            sendStreamPacket(sUsb, TYPE_CTRL, flags, 0, 48);
             return;
         }
         SOCKET sBt = btSock_.load();
         if (btConnected_.load() && sBt != INVALID_SOCKET) {
-            uint8_t pkt[8] = {MAGIC_0, MAGIC_1, TYPE_CTRL, flags, 0, 16, 0, 0};
-            sendAll(sBt, pkt, sizeof(pkt));
+            sendStreamPacket(sBt, TYPE_CTRL, flags, 0, 16);
             return;
         }
         // Send over Wi-Fi UDP downlink
@@ -829,7 +838,6 @@ private:
 
     void disconnectWifi() {
         if (wifiConnected_.exchange(false)) {
-            audio_.stopLoopback();
             micLevel_.store(0.0f);
             spkLevel_.store(0.0f);
         }
@@ -860,43 +868,45 @@ private:
     }
 
     void onLoopbackFrame(const int16_t* pcm16k, size_t samples, float rms) {
-        if (!wifiConnected_.load()) return;
-        SOCKET s = wifiDownlinkSock_.load();
-        if (s == INVALID_SOCKET) return;
-
-        std::string ip;
-        {
-            std::lock_guard<std::mutex> lk(statusMtx_);
-            ip = wifiPeerIp_;
-        }
-        if (ip.empty()) return;
-
-        sockaddr_in dst{};
-        dst.sin_family = AF_INET;
-        dst.sin_port = htons(UDP_DOWNLINK_PORT);
-        if (inet_pton(AF_INET, ip.c_str(), &dst.sin_addr) != 1) return;
-
         ULONGLONG now = GetTickCount64();
-        if (pcm16k && samples == 320 && rms > 0.004f) {
-            uint16_t seq = wifiDownSeq_.fetch_add(1);
-            uint8_t pkt[6 + 640];
-            pkt[0] = TYPE_SPK_AUDIO;
-            pkt[1] = 0;
-            pkt[2] = 0;
-            pkt[3] = 16;
-            pkt[4] = static_cast<uint8_t>((seq >> 8) & 0xFF);
-            pkt[5] = static_cast<uint8_t>(seq & 0xFF);
-            std::memcpy(pkt + 6, pcm16k, 640);
-            sendto(s, reinterpret_cast<const char*>(pkt), sizeof(pkt), 0,
-                   reinterpret_cast<sockaddr*>(&dst), sizeof(dst));
+        bool spkNow = (pcm16k && samples == 320 && rms > 0.0045f);
+        if (spkNow) {
             lastDownlinkActiveMs_.store(now, std::memory_order_relaxed);
-            lastDownlinkSentMs_.store(now, std::memory_order_relaxed);
-            spkLevel_.store(std::min(1.0f, rms * 4.0f), std::memory_order_relaxed);
-        } else {
-            if (now - lastDownlinkActiveMs_.load(std::memory_order_relaxed) > 200) {
-                spkLevel_.store(0.0f, std::memory_order_relaxed);
+            spkLevel_.store(std::min(1.0f, rms * 4.2f), std::memory_order_relaxed);
+        } else if (now - lastDownlinkActiveMs_.load(std::memory_order_relaxed) > 220) {
+            spkLevel_.store(0.0f, std::memory_order_relaxed);
+        }
+
+        // Case 1: Wi-Fi full-duplex mode -> stream 16kHz PCM audio to watch loudspeaker
+        if (wifiConnected_.load()) {
+            SOCKET s = wifiDownlinkSock_.load();
+            if (s == INVALID_SOCKET) return;
+            std::string ip;
+            {
+                std::lock_guard<std::mutex> lk(statusMtx_);
+                ip = wifiPeerIp_;
             }
-            if (now - lastDownlinkSentMs_.load(std::memory_order_relaxed) >= 350) {
+            if (ip.empty()) return;
+
+            sockaddr_in dst{};
+            dst.sin_family = AF_INET;
+            dst.sin_port = htons(UDP_DOWNLINK_PORT);
+            if (inet_pton(AF_INET, ip.c_str(), &dst.sin_addr) != 1) return;
+
+            if (spkNow) {
+                uint16_t seq = wifiDownSeq_.fetch_add(1);
+                uint8_t pkt[6 + 640];
+                pkt[0] = TYPE_SPK_AUDIO;
+                pkt[1] = 0;
+                pkt[2] = 0;
+                pkt[3] = 16;
+                pkt[4] = static_cast<uint8_t>((seq >> 8) & 0xFF);
+                pkt[5] = static_cast<uint8_t>(seq & 0xFF);
+                std::memcpy(pkt + 6, pcm16k, 640);
+                sendto(s, reinterpret_cast<const char*>(pkt), sizeof(pkt), 0,
+                       reinterpret_cast<sockaddr*>(&dst), sizeof(dst));
+                lastDownlinkSentMs_.store(now, std::memory_order_relaxed);
+            } else if (now - lastDownlinkSentMs_.load(std::memory_order_relaxed) >= 350) {
                 lastDownlinkSentMs_.store(now, std::memory_order_relaxed);
                 uint16_t seq = wifiDownSeq_.fetch_add(1);
                 uint8_t pkt[6] = {
@@ -907,6 +917,35 @@ private:
                 sendto(s, reinterpret_cast<const char*>(pkt), sizeof(pkt), 0,
                        reinterpret_cast<sockaddr*>(&dst), sizeof(dst));
             }
+            return;
+        }
+
+        // Case 2: USB or Bluetooth mode -> send lightweight 8-byte playback telemetry so NOMI locks into SPEAKING!
+        SOCKET streamSock = INVALID_SOCKET;
+        uint8_t srKhz = 48;
+        if (usbConnected_.load()) {
+            streamSock = usbStreamSock_.load();
+            srKhz = 48;
+        } else if (btConnected_.load()) {
+            streamSock = btSock_.load();
+            srKhz = 16;
+        }
+        if (streamSock == INVALID_SOCKET) return;
+
+        bool wasActive = lastStreamSpkActive_.load(std::memory_order_relaxed);
+        bool sendActive = spkNow || ((now - lastDownlinkActiveMs_.load(std::memory_order_relaxed)) < 200);
+        uint8_t lvlByte = sendActive
+            ? static_cast<uint8_t>(std::clamp(spkLevel_.load(std::memory_order_relaxed) * 255.0f, 24.0f, 255.0f))
+            : 0;
+
+        ULONGLONG lastTelemetry = lastStreamTelemetryMs_.load(std::memory_order_relaxed);
+        bool stateChanged = (sendActive != wasActive);
+        if (stateChanged || (sendActive && (now - lastTelemetry >= 50))) {
+            lastStreamSpkActive_.store(sendActive, std::memory_order_relaxed);
+            lastStreamSpkByte_.store(lvlByte, std::memory_order_relaxed);
+            lastStreamTelemetryMs_.store(now, std::memory_order_relaxed);
+            uint8_t flags = sendActive ? FLAG_SPK_ACTIVE : 0;
+            sendStreamPacket(streamSock, TYPE_SPK_AUDIO, flags, lvlByte, srKhz);
         }
     }
 
@@ -956,14 +995,6 @@ private:
 
             if (!wifiConnected_.exchange(true)) {
                 audio_.clearMicBuffer();
-                std::wstring lbId;
-                {
-                    std::lock_guard<std::mutex> lk(cfgMtx_);
-                    lbId = loopbackDeviceId_;
-                }
-                audio_.startLoopback(lbId, [this](const int16_t* pcm, size_t cnt, float rms) {
-                    onLoopbackFrame(pcm, cnt, rms);
-                });
             }
 
             uint8_t type = rxBuf[0];
@@ -1118,6 +1149,10 @@ private:
     std::atomic<uint16_t> wifiDownSeq_{0};
     std::atomic<ULONGLONG> lastDownlinkActiveMs_{0};
     std::atomic<ULONGLONG> lastDownlinkSentMs_{0};
+    std::atomic<bool> lastStreamSpkActive_{false};
+    std::atomic<uint8_t> lastStreamSpkByte_{0};
+    std::atomic<ULONGLONG> lastStreamTelemetryMs_{0};
+    std::mutex ctrlWriteMtx_;
 
     std::atomic<SOCKET> adbTrackSock_{INVALID_SOCKET};
     std::atomic<SOCKET> usbStreamSock_{INVALID_SOCKET};

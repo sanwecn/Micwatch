@@ -179,6 +179,15 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
     private float listenTiltSign = 1f;
     private boolean wasListening = false;
 
+    // Speaking-lock & listening hysteresis (prevents state thrashing during system playback)
+    private static final long SPEAK_HOLD_MS = 700L;
+    private static final long POST_SPEAK_MIC_GUARD_MS = 380L;
+    private static final long LISTEN_HOLD_MS = 450L;
+    private static final long LISTEN_TURN_GAP_MS = 1800L;
+    private long lastSpeakSignalMs = 0L;
+    private long lastListenSignalMs = 0L;
+    private long lastListenEndMs = 0L;
+
     // Organic blink (supports natural occasional double-blink)
     private long nextBlinkMs = SystemClock.uptimeMillis() + 2800L;
     private float blinkClose = 0f;
@@ -491,30 +500,52 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
             }
         }
 
-        // Smooth audio envelopes
-        float micRate = targetMicRms > smoothMic ? 15f : 5.2f;
-        smoothMic += (targetMicRms - smoothMic) * Math.min(1f, dt * micRate);
-
-        float spkRate = targetSpkRms > smoothSpk ? 18f : 6.0f;
+        // Smooth audio envelopes with strict speaking-priority lock
+        float spkRate = targetSpkRms > smoothSpk ? 20f : 5.5f;
         smoothSpk += (targetSpkRms - smoothSpk) * Math.min(1f, dt * spkRate);
 
-        boolean isSpeaking = connected && smoothSpk > 0.030f;
-        boolean isListening = connected && !muted && !isSpeaking && smoothMic > 0.028f;
+        if (connected && (targetSpkRms > 0.025f || smoothSpk > 0.032f)) {
+            lastSpeakSignalMs = now;
+        }
+        boolean isSpeaking = connected && lastSpeakSignalMs > 0L && (now - lastSpeakSignalMs) <= SPEAK_HOLD_MS;
+        boolean speakGuardActive = connected && lastSpeakSignalMs > 0L
+                && (now - lastSpeakSignalMs) <= (SPEAK_HOLD_MS + POST_SPEAK_MIC_GUARD_MS);
+
+        if (speakGuardActive) {
+            // System is speaking (or in post-speech echo cooldown): suppress mic envelope cleanly
+            smoothMic += (0f - smoothMic) * Math.min(1f, dt * 16f);
+        } else {
+            float micRate = targetMicRms > smoothMic ? 15f : 5.2f;
+            smoothMic += (targetMicRms - smoothMic) * Math.min(1f, dt * micRate);
+            if (connected && !muted && targetMicRms > 0.030f) {
+                lastListenSignalMs = now;
+            }
+        }
+
+        boolean isListening = connected && !muted && !speakGuardActive
+                && lastListenSignalMs > 0L && (now - lastListenSignalMs) <= LISTEN_HOLD_MS;
         boolean isWaving = connected && !muted && !isSpeaking && !isListening && now < waveHelloEndMs;
 
         if (isListening && !wasListening) {
-            listenTiltSign = -listenTiltSign;
-            eyeSquashVel = 1.9f;
+            // Only alternate ear-tilt side on a fresh conversational turn, never mid-sentence
+            if (now - lastListenEndMs > LISTEN_TURN_GAP_MS) {
+                listenTiltSign = -listenTiltSign;
+            }
+            eyeSquashVel = 1.6f;
             activeExpr = EXPR_NONE;
+        } else if (!isListening && wasListening) {
+            lastListenEndMs = now;
         }
         if (isSpeaking) {
             activeExpr = EXPR_NONE;
+            lastActivityMs = now;
         }
         wasListening = isListening;
 
-        // Smooth state blends
-        speakBlend = approach(speakBlend, isSpeaking ? 1f : 0f, dt, isSpeaking ? 7.5f : 4.5f);
-        listenBlend = approach(listenBlend, isListening ? 1f : 0f, dt, isListening ? 7.0f : 3.8f);
+        // Smooth state blends (speaking rapidly preempts listening so states never fight)
+        speakBlend = approach(speakBlend, isSpeaking ? 1f : 0f, dt, isSpeaking ? 9.5f : 4.2f);
+        listenBlend = approach(listenBlend, isListening ? 1f : 0f, dt,
+                isSpeaking ? 18.0f : (isListening ? 7.0f : 3.8f));
         muteBlend = approach(muteBlend, muted ? 1f : 0f, dt, 7.0f);
         connectBlend = approach(connectBlend, connected ? 1f : 0f, dt, 4.5f);
         waveBlend = approach(waveBlend, isWaving ? 1f : 0f, dt, isWaving ? 8.0f : 5.0f);
@@ -791,14 +822,13 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
             canvas.drawOval(tempRect, arcPaint);
         }
 
-        // 3. Minimalist Monochrome NIO NOMI Hand Gestures
-        // A) Listening: attentive hand cupped near ear + subtle sound arcs
-        if (listenBlend > 0.08f) {
-            drawListenEarHand(canvas, w, h, listenTiltSign, listenBlend, tSec, baseAlpha);
-        }
-        // B) Speaking: two gentle rhythmic gesturing hands below cheeks
+        // 3. Minimalist Monochrome NIO NOMI Hand Gestures (mutually exclusive speaking vs listening)
         if (speakBlend > 0.08f) {
+            // Speaking: two gentle rhythmic gesturing hands below cheeks
             drawSpeakingHands(canvas, w, h, speakBlend, tSec, baseAlpha);
+        } else if (listenBlend > 0.08f) {
+            // Listening: attentive hand cupped near ear + subtle sound arcs
+            drawListenEarHand(canvas, w, h, listenTiltSign, listenBlend, tSec, baseAlpha);
         }
         // C) Connected Wave-Hello: cheerful waving hand on lower right
         if (waveBlend > 0.05f) {

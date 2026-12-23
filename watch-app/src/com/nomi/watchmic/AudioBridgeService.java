@@ -80,6 +80,7 @@ public class AudioBridgeService extends Service {
     private volatile float lastMicRms = 0f;
     private volatile float lastSpkRms = 0f;
     private volatile long lastSpkActiveMs = 0L;
+    private volatile long lastRemoteSpkUpdateMs = 0L;
     private float echoReleaseGain = 1.0f;
 
     // Sample-rate-calibrated 80Hz HPF & AGC state (zero per-frame allocations)
@@ -347,13 +348,23 @@ public class AudioBridgeService extends Service {
                     if (b1 != Protocol.MAGIC_1) continue;
                     int type = dis.readUnsignedByte();
                     int flags = dis.readUnsignedByte();
-                    dis.readUnsignedByte();
+                    int spkByte = dis.readUnsignedByte();
                     dis.readUnsignedByte();
                     int len = dis.readUnsignedShort();
                     if (len > 4096) break;
                     if (len > 0) dis.skipBytes(len);
                     if (type == Protocol.TYPE_CTRL) {
                         handleControlFlags(flags);
+                    } else if (type == Protocol.TYPE_SPK_AUDIO) {
+                        long nowCtrl = System.currentTimeMillis();
+                        boolean spkActive = (flags & Protocol.FLAG_SPK_ACTIVE) != 0;
+                        float remoteSpk = spkActive ? Math.max(0.08f, (spkByte & 0xFF) / 255.0f) : 0f;
+                        lastSpkRms = remoteSpk;
+                        lastRemoteSpkUpdateMs = nowCtrl;
+                        if (spkActive) {
+                            lastSpkActiveMs = nowCtrl;
+                        }
+                        notifyLevels(lastMicRms, remoteSpk);
                     }
                 }
             } catch (IOException ignored) {
@@ -415,12 +426,15 @@ public class AudioBridgeService extends Service {
                     battPct = (byte) getBatteryPercent();
                 }
 
+                long now = System.currentTimeMillis();
+                float activeSpk = (now - lastRemoteSpkUpdateMs <= 550L) ? lastSpkRms : 0f;
+                if (activeSpk == 0f) lastSpkRms = 0f;
+
                 byte flags = (byte) ((muted ? Protocol.FLAG_MUTED : 0) | (duplex ? Protocol.FLAG_DUPLEX : 0));
                 if (muted) {
                     // DTX: send 8-byte heartbeat every 350ms instead of 96 KB/s zero PCM
                     lastMicRms = 0f;
-                    notifyLevels(0f, 0f);
-                    long now = System.currentTimeMillis();
+                    notifyLevels(0f, activeSpk);
                     if (now - lastDtxHbMs >= DTX_HEARTBEAT_MS) {
                         lastDtxHbMs = now;
                         hbPacket[3] = flags;
@@ -433,7 +447,7 @@ public class AudioBridgeService extends Service {
 
                 float rms = processShortsToLeBytes(pcmShorts, samples, audioPacket, 8, micGain, 1.0f);
                 lastMicRms = rms;
-                notifyLevels(rms, 0f);
+                notifyLevels(rms, activeSpk);
 
                 audioPacket[3] = flags;
                 audioPacket[4] = battPct;
@@ -713,12 +727,12 @@ public class AudioBridgeService extends Service {
                 } else if (type == Protocol.TYPE_CTRL) {
                     handleControlFlags(flags);
                 } else if (type == Protocol.TYPE_HEARTBEAT) {
-                    if (nowMs - lastAudioMs > 250L) {
+                    if (nowMs - lastAudioMs > 380L) {
                         lastSpkRms = 0f;
                     }
                 }
             } catch (SocketTimeoutException e) {
-                if (System.currentTimeMillis() - lastAudioMs > 250L) {
+                if (System.currentTimeMillis() - lastAudioMs > 380L) {
                     lastSpkRms = 0f;
                 }
             } catch (IOException e) {
