@@ -1,8 +1,29 @@
+param(
+    [string]$SdkDir = ""
+)
+
 $ErrorActionPreference = "Stop"
 
 $Root = Split-Path -Parent $MyInvocation.MyCommand.Path
 $ProjRoot = Split-Path -Parent $Root
-$SdkDir = Join-Path $ProjRoot "tools\android-sdk"
+
+if (-not $SdkDir) {
+    $Candidates = @(
+        (Join-Path $ProjRoot "tools\android-sdk"),
+        $env:ANDROID_SDK_ROOT,
+        $env:ANDROID_HOME,
+        (Join-Path $env:LOCALAPPDATA "Android\Sdk")
+    )
+    foreach ($c in $Candidates) {
+        if ($c -and (Test-Path (Join-Path $c "platforms")) -and (Test-Path (Join-Path $c "build-tools"))) {
+            $SdkDir = $c
+            break
+        }
+    }
+}
+if (-not $SdkDir) {
+    $SdkDir = Join-Path $ProjRoot "tools\android-sdk"
+}
 
 $AndroidJar = (Get-ChildItem -Path (Join-Path $SdkDir "platforms") -Filter "android.jar" -Recurse | Select-Object -First 1).FullName
 $Aapt2 = (Get-ChildItem -Path (Join-Path $SdkDir "build-tools") -Filter "aapt2.exe" -Recurse | Select-Object -First 1).FullName

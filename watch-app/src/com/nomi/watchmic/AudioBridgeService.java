@@ -25,6 +25,7 @@ import android.os.IBinder;
 import android.os.PowerManager;
 import android.util.Log;
 
+import java.io.Closeable;
 import java.io.DataInputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -32,6 +33,7 @@ import java.io.OutputStream;
 import java.net.DatagramPacket;
 import java.net.DatagramSocket;
 import java.net.InetAddress;
+import java.net.InetSocketAddress;
 import java.net.InterfaceAddress;
 import java.net.NetworkInterface;
 import java.net.ServerSocket;
@@ -42,6 +44,7 @@ import java.util.Enumeration;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * High-efficiency foreground audio bridge:
@@ -60,7 +63,7 @@ public class AudioBridgeService extends Service {
 
     public interface BridgeCallback {
         void onConnectionChanged(boolean connected, String peerInfo);
-        void onAudioLevels(float level, float bass, float lowMid, float highMid, float treble);
+        void onAudioLevel(float level);
         void onMuteChanged(boolean muted);
     }
 
@@ -77,19 +80,15 @@ public class AudioBridgeService extends Service {
     private volatile boolean muted = false;
     private volatile float micGain = 24.0f; // 6.0 .. 50.0 calibrated for Mi Watch -45dBFS MEMS mic
     private volatile boolean connected = false;
-    private volatile float lastMicRms = 0f;
-    private volatile float lastSpkRms = 0f;
+    private volatile float lastMicVis = 0f;
+    private volatile float lastSpkVis = 0f;
     private volatile long lastSpkActiveMs = 0L;
     private float echoReleaseGain = 1.0f;
 
-    // Zero-alloc 4-band IIR energy split (Bass / Low-Mid / High-Mid / Treble)
-    private float lpAlpha1 = 0.028f;
-    private float lpAlpha2 = 0.105f;
-    private float lpAlpha3 = 0.270f;
-    private float micLp1 = 0f, micLp2 = 0f, micLp3 = 0f;
-    private float spkLp1 = 0f, spkLp2 = 0f, spkLp3 = 0f;
-    private volatile float micBand0 = 0f, micBand1 = 0f, micBand2 = 0f, micBand3 = 0f;
-    private volatile float spkBand0 = 0f, spkBand1 = 0f, spkBand2 = 0f, spkBand3 = 0f;
+    // Pre-AGC adaptive ambient noise floor for zero-overhead SNR visual gating
+    private float ambientNoiseFloor = 0.0008f;
+    private float noiseFloorDownAlpha = 0.08f;
+    private float noiseFloorUpAlpha = 0.002f;
 
     // Sample-rate-calibrated 80Hz HPF & AGC state (zero per-frame allocations)
     private float hpAlpha = 0.9896f;
@@ -99,8 +98,10 @@ public class AudioBridgeService extends Service {
     private float[] hpScratchBuf = new float[1024];
 
     private final AtomicBoolean running = new AtomicBoolean(false);
+    private final AtomicInteger sessionGen = new AtomicInteger(0);
     private final ExecutorService controlExecutor = Executors.newSingleThreadExecutor();
     private Thread workerThread;
+    private volatile Thread usbSessionThread;
     private Thread downlinkThread;
     private Thread discoveryThread;
 
@@ -207,10 +208,27 @@ public class AudioBridgeService extends Service {
         controlExecutor.execute(this::stopBridgeInternal);
     }
 
+    /**
+     * Drops any stale/half-open USB client socket immediately (e.g. on USB unplug/replug)
+     * without tearing down the USB ServerSocket accept loop.
+     */
+    public void resetUsbClient() {
+        if (currentMode != Mode.USB) return;
+        Socket sock = usbClientSocket;
+        if (sock != null) {
+            closeQuietly(sock);
+        }
+    }
+
+    private boolean isSessionActive(int gen) {
+        return running.get() && sessionGen.get() == gen;
+    }
+
     private synchronized void startModeInternal(Mode mode) {
         stopBridgeInternal();
         if (mode == Mode.NONE) return;
 
+        final int gen = sessionGen.incrementAndGet();
         currentMode = mode;
         muted = false;
         running.set(true);
@@ -224,34 +242,44 @@ public class AudioBridgeService extends Service {
         }
 
         if (mode == Mode.USB) {
-            workerThread = new Thread(this::runUsbLoop, "NomiUSB");
+            workerThread = new Thread(() -> runUsbLoop(gen), "NomiUSB");
             workerThread.start();
         } else if (mode == Mode.WIFI) {
-            workerThread = new Thread(this::runWifiDuplexLoop, "NomiWiFi");
+            workerThread = new Thread(() -> runWifiDuplexLoop(gen), "NomiWiFi");
             workerThread.start();
         } else if (mode == Mode.BLUETOOTH) {
-            workerThread = new Thread(this::runBluetoothLoop, "NomiBT");
+            workerThread = new Thread(() -> runBluetoothLoop(gen), "NomiBT");
             workerThread.start();
         }
     }
 
     private synchronized void stopBridgeInternal() {
+        sessionGen.incrementAndGet();
         running.set(false);
         currentMode = Mode.NONE;
         notifyConnected(false, "");
-        notifySpectrum(0f, 0f, 0f, 0f, 0f);
+        notifyLevel(0f);
 
         closeQuietly(usbClientSocket);
+        usbClientSocket = null;
         closeQuietly(usbServerSocket);
+        usbServerSocket = null;
         closeQuietly(btClientSocket);
+        btClientSocket = null;
         closeQuietly(btServerSocket);
+        btServerSocket = null;
         closeQuietly(udpUplinkSocket);
+        udpUplinkSocket = null;
         closeQuietly(udpDownlinkSocket);
+        udpDownlinkSocket = null;
         closeQuietly(udpDiscoverySocket);
+        udpDiscoverySocket = null;
 
-        joinQuietly(workerThread);
-        joinQuietly(downlinkThread);
-        joinQuietly(discoveryThread);
+        interruptAndJoinQuietly(usbSessionThread, 1500);
+        interruptAndJoinQuietly(workerThread, 1500);
+        interruptAndJoinQuietly(downlinkThread, 1200);
+        interruptAndJoinQuietly(discoveryThread, 1200);
+        usbSessionThread = null;
         workerThread = null;
         downlinkThread = null;
         discoveryThread = null;
@@ -270,50 +298,98 @@ public class AudioBridgeService extends Service {
 
     // ==================== MODE 1: USB (ADB DIRECT TCP TUNNEL, 10ms FRAMES) ====================
 
-    private void runUsbLoop() {
-        while (running.get()) {
+    private void runUsbLoop(final int gen) {
+        while (isSessionActive(gen)) {
+            ServerSocket ss = null;
             try {
-                ServerSocket ss = new ServerSocket(Protocol.TCP_USB_PORT);
+                // MUST set SO_REUSEADDR BEFORE bind() so rapid USB mode switches never hit EADDRINUSE (TIME_WAIT)!
+                ss = new ServerSocket();
                 ss.setReuseAddress(true);
+                ss.bind(new InetSocketAddress(Protocol.TCP_USB_PORT));
                 usbServerSocket = ss;
                 notifyConnected(false, "等待 USB 伴侣");
 
-                while (running.get()) {
-                    Socket sock = ss.accept();
+                while (isSessionActive(gen)) {
+                    final Socket sock = ss.accept();
+                    if (!isSessionActive(gen)) {
+                        closeQuietly(sock);
+                        break;
+                    }
+
+                    // Preempt any stale/half-open prior USB client immediately so new PC connections NEVER deadlock!
+                    Socket prevSock = usbClientSocket;
+                    Thread prevSession = usbSessionThread;
+                    if (prevSock != null) {
+                        closeQuietly(prevSock);
+                    }
+                    if (prevSession != null) {
+                        interruptAndJoinQuietly(prevSession, 1500);
+                    }
+                    if (!isSessionActive(gen)) {
+                        closeQuietly(sock);
+                        break;
+                    }
+
                     usbClientSocket = sock;
-                    sock.setTcpNoDelay(true);
-                    notifyConnected(true, "USB 有线已连接");
+                    try {
+                        sock.setTcpNoDelay(true);
+                        sock.setKeepAlive(true);
+                    } catch (IOException ignored) {}
 
-                    streamMicOverStreamSocket(
-                            sock.getInputStream(),
-                            sock.getOutputStream(),
-                            Protocol.SR_USB,
-                            Protocol.USB_FRAME_MS,
-                            false);
-
-                    closeQuietly(sock);
-                    usbClientSocket = null;
-                    notifyConnected(false, "USB 已断开");
+                    Thread session = new Thread(() -> {
+                        notifyConnected(true, "USB 有线已连接");
+                        try {
+                            streamMicOverStreamSocket(
+                                    sock,
+                                    sock.getInputStream(),
+                                    sock.getOutputStream(),
+                                    Protocol.SR_USB,
+                                    Protocol.USB_FRAME_MS,
+                                    false,
+                                    gen);
+                        } catch (Exception e) {
+                            Log.w(TAG, "USB session err: " + e.getMessage());
+                        } finally {
+                            closeQuietly(sock);
+                            if (usbClientSocket == sock) {
+                                usbClientSocket = null;
+                                if (isSessionActive(gen)) {
+                                    notifyConnected(false, "USB 已断开");
+                                }
+                            }
+                        }
+                    }, "NomiUSBSession");
+                    usbSessionThread = session;
+                    session.start();
                 }
-            } catch (IOException e) {
-                Log.w(TAG, "USB loop err: " + e.getMessage());
-                closeQuietly(usbServerSocket);
-                sleepQuietly(600);
+            } catch (Exception e) {
+                if (isSessionActive(gen)) {
+                    Log.w(TAG, "USB loop err: " + e.getMessage());
+                }
+            } finally {
+                closeQuietly(ss);
+                if (usbServerSocket == ss) {
+                    usbServerSocket = null;
+                }
+            }
+            if (isSessionActive(gen)) {
+                sleepQuietly(400);
             }
         }
     }
 
     // ==================== MODE 3: BLUETOOTH PURE MIC (SPP, 20ms FRAMES) ====================
 
-    private void runBluetoothLoop() {
+    private void runBluetoothLoop(final int gen) {
         BluetoothAdapter adapter = BluetoothAdapter.getDefaultAdapter();
         if (adapter == null || !adapter.isEnabled()) {
             notifyConnected(false, "请先开启手表蓝牙");
             return;
         }
-        while (running.get()) {
+        while (isSessionActive(gen)) {
+            BluetoothServerSocket server = null;
             try {
-                BluetoothServerSocket server = adapter.listenUsingRfcommWithServiceRecord(
+                server = adapter.listenUsingRfcommWithServiceRecord(
                         "NomiWatchMic", Protocol.BT_SPP_UUID);
                 btServerSocket = server;
                 notifyConnected(false, "等待电脑蓝牙连接");
@@ -321,38 +397,66 @@ public class AudioBridgeService extends Service {
                 BluetoothSocket sock = server.accept();
                 closeQuietly(server);
                 btServerSocket = null;
+                server = null;
+
+                if (!isSessionActive(gen)) {
+                    closeQuietly(sock);
+                    break;
+                }
                 btClientSocket = sock;
 
                 notifyConnected(true, "蓝牙已连接");
                 streamMicOverStreamSocket(
+                        sock,
                         sock.getInputStream(),
                         sock.getOutputStream(),
                         Protocol.SR_BT,
                         Protocol.WIRELESS_FRAME_MS,
-                        false);
+                        false,
+                        gen);
 
                 closeQuietly(sock);
                 btClientSocket = null;
-                notifyConnected(false, "蓝牙已断开");
-            } catch (IOException e) {
-                Log.w(TAG, "BT loop err: " + e.getMessage());
-                closeQuietly(btServerSocket);
+                if (isSessionActive(gen)) {
+                    notifyConnected(false, "蓝牙已断开");
+                }
+            } catch (Exception e) {
+                if (isSessionActive(gen)) {
+                    Log.w(TAG, "BT loop err: " + e.getMessage());
+                }
+            } finally {
+                closeQuietly(server);
+                if (btServerSocket == server) {
+                    btServerSocket = null;
+                }
+            }
+            if (isSessionActive(gen)) {
                 sleepQuietly(1000);
             }
         }
     }
 
-    private void streamMicOverStreamSocket(InputStream in, OutputStream out, int sampleRate, int frameMs, boolean duplex) {
-        resetDspForRate(sampleRate);
+    private void streamMicOverStreamSocket(
+            final Closeable sockRef,
+            InputStream in,
+            OutputStream out,
+            int sampleRate,
+            int frameMs,
+            boolean duplex,
+            final int gen) {
+        resetDspForRate(sampleRate, frameMs);
+        final AtomicBoolean sessionAlive = new AtomicBoolean(true);
+        final long[] lastPeerRxMs = new long[]{0L};
 
         Thread ctrlReader = new Thread(() -> {
             DataInputStream dis = new DataInputStream(in);
             try {
-                while (running.get() && connected) {
+                while (isSessionActive(gen) && sessionAlive.get()) {
                     int b0 = dis.read();
                     if (b0 < 0) break;
                     if (b0 != Protocol.MAGIC_0) continue;
                     int b1 = dis.read();
+                    if (b1 < 0) break;
                     if (b1 != Protocol.MAGIC_1) continue;
                     int type = dis.readUnsignedByte();
                     int flags = dis.readUnsignedByte();
@@ -361,11 +465,16 @@ public class AudioBridgeService extends Service {
                     int len = dis.readUnsignedShort();
                     if (len > 4096) break;
                     if (len > 0) dis.skipBytes(len);
+                    lastPeerRxMs[0] = System.currentTimeMillis();
                     if (type == Protocol.TYPE_CTRL) {
                         handleControlFlags(flags);
                     }
                 }
             } catch (IOException ignored) {
+            } finally {
+                // Peer closed or stream failed -> immediately terminate writer loop & close socket!
+                sessionAlive.set(false);
+                closeQuietly(sockRef);
             }
         }, "NomiCtrlRead");
         ctrlReader.start();
@@ -378,20 +487,33 @@ public class AudioBridgeService extends Service {
 
         AudioRecord recorder = null;
         try {
-            recorder = new AudioRecord(
-                    MediaRecorder.AudioSource.MIC,
-                    sampleRate,
-                    AudioFormat.CHANNEL_IN_MONO,
-                    AudioFormat.ENCODING_PCM_16BIT,
-                    bufSize);
-            if (recorder.getState() != AudioRecord.STATE_INITIALIZED) {
-                recorder.release();
-                recorder = new AudioRecord(
-                        MediaRecorder.AudioSource.DEFAULT,
+            // Retry briefly if audio HAL is still releasing previous mode's AudioRecord
+            for (int attempt = 0; attempt < 3 && isSessionActive(gen) && sessionAlive.get(); attempt++) {
+                AudioRecord candidate = new AudioRecord(
+                        MediaRecorder.AudioSource.MIC,
                         sampleRate,
                         AudioFormat.CHANNEL_IN_MONO,
                         AudioFormat.ENCODING_PCM_16BIT,
                         bufSize);
+                if (candidate.getState() != AudioRecord.STATE_INITIALIZED) {
+                    candidate.release();
+                    candidate = new AudioRecord(
+                            MediaRecorder.AudioSource.DEFAULT,
+                            sampleRate,
+                            AudioFormat.CHANNEL_IN_MONO,
+                            AudioFormat.ENCODING_PCM_16BIT,
+                            bufSize);
+                }
+                if (candidate.getState() == AudioRecord.STATE_INITIALIZED) {
+                    recorder = candidate;
+                    break;
+                }
+                candidate.release();
+                sleepQuietly(120);
+            }
+            if (recorder == null) {
+                Log.e(TAG, "AudioRecord init failed for " + sampleRate + "Hz");
+                return;
             }
 
             recorder.startRecording();
@@ -415,21 +537,28 @@ public class AudioBridgeService extends Service {
             byte battPct = (byte) getBatteryPercent();
             long lastDtxHbMs = 0L;
 
-            while (running.get()) {
-                int read = readExactShorts(recorder, pcmShorts, samples);
+            while (isSessionActive(gen) && sessionAlive.get()) {
+                int read = readExactShorts(recorder, pcmShorts, samples, gen, sessionAlive);
                 if (read <= 0) break;
+
+                long now = System.currentTimeMillis();
+                // If PC companion sends keepalive heartbeats, detect silent half-open drops within 4.5s
+                long lastRx = lastPeerRxMs[0];
+                if (lastRx > 0L && (now - lastRx) > 4500L) {
+                    Log.i(TAG, "Peer heartbeat timeout, closing stream");
+                    break;
+                }
 
                 if (++battCounter >= battInterval) {
                     battCounter = 0;
                     battPct = (byte) getBatteryPercent();
                 }
 
-                long now = System.currentTimeMillis();
                 byte flags = (byte) ((muted ? Protocol.FLAG_MUTED : 0) | (duplex ? Protocol.FLAG_DUPLEX : 0));
                 if (muted) {
                     // DTX: send 8-byte heartbeat every 350ms instead of 96 KB/s zero PCM
-                    lastMicRms = 0f;
-                    notifySpectrum(0f, 0f, 0f, 0f, 0f);
+                    lastMicVis = 0f;
+                    notifyLevel(0f);
                     if (now - lastDtxHbMs >= DTX_HEARTBEAT_MS) {
                         lastDtxHbMs = now;
                         hbPacket[3] = flags;
@@ -440,35 +569,38 @@ public class AudioBridgeService extends Service {
                     continue;
                 }
 
-                float rms = processShortsToLeBytes(pcmShorts, samples, audioPacket, 8, micGain, 1.0f);
-                lastMicRms = rms;
-                notifySpectrum(rms, micBand0, micBand1, micBand2, micBand3);
+                float visLevel = processShortsToLeBytes(pcmShorts, samples, audioPacket, 8, micGain, 1.0f);
+                lastMicVis = visLevel;
+                notifyLevel(visLevel);
 
                 audioPacket[3] = flags;
                 audioPacket[4] = battPct;
                 out.write(audioPacket);
                 out.flush();
             }
-        } catch (IOException e) {
+        } catch (Exception e) {
             Log.i(TAG, "Stream socket ended: " + e.getMessage());
         } finally {
+            sessionAlive.set(false);
+            closeQuietly(sockRef);
+            interruptAndJoinQuietly(ctrlReader, 400);
             if (recorder != null) {
                 try { recorder.stop(); } catch (Exception ignored) {}
                 try { recorder.release(); } catch (Exception ignored) {}
             }
-            notifySpectrum(0f, 0f, 0f, 0f, 0f);
+            notifyLevel(0f);
         }
     }
 
     // ==================== MODE 2: WI-FI NECKLACE FULL-DUPLEX (16kHz / 20ms) ====================
 
-    private void runWifiDuplexLoop() {
+    private void runWifiDuplexLoop(final int gen) {
         setupDuplexAudioRouting();
 
         final int sampleRate = Protocol.SR_WIFI;
         final int samples = Protocol.frameSamples(sampleRate, Protocol.WIRELESS_FRAME_MS);
         final int frameBytes = samples * 2;
-        resetDspForRate(sampleRate);
+        resetDspForRate(sampleRate, Protocol.WIRELESS_FRAME_MS);
 
         AudioRecord recorder = null;
         AudioTrack player = null;
@@ -477,10 +609,14 @@ public class AudioBridgeService extends Service {
             udpUplinkSocket = new DatagramSocket();
             udpUplinkSocket.setBroadcast(true);
 
-            udpDownlinkSocket = new DatagramSocket(Protocol.UDP_DOWNLINK_PORT);
+            udpDownlinkSocket = new DatagramSocket(null);
+            udpDownlinkSocket.setReuseAddress(true);
+            udpDownlinkSocket.bind(new InetSocketAddress(Protocol.UDP_DOWNLINK_PORT));
             udpDownlinkSocket.setSoTimeout(500);
 
-            udpDiscoverySocket = new DatagramSocket(Protocol.UDP_DISCOVERY_PORT);
+            udpDiscoverySocket = new DatagramSocket(null);
+            udpDiscoverySocket.setReuseAddress(true);
+            udpDiscoverySocket.bind(new InetSocketAddress(Protocol.UDP_DISCOVERY_PORT));
             udpDiscoverySocket.setBroadcast(true);
             udpDiscoverySocket.setSoTimeout(800);
 
@@ -514,11 +650,11 @@ public class AudioBridgeService extends Service {
             player.play();
             recorder.startRecording();
 
-            discoveryThread = new Thread(this::runWifiDiscoveryLoop, "NomiWiFiDisc");
+            discoveryThread = new Thread(() -> runWifiDiscoveryLoop(gen), "NomiWiFiDisc");
             discoveryThread.start();
 
             final AudioTrack trackRef = player;
-            downlinkThread = new Thread(() -> runWifiDownlinkLoop(trackRef), "NomiWiFiDown");
+            downlinkThread = new Thread(() -> runWifiDownlinkLoop(trackRef, gen), "NomiWiFiDown");
             downlinkThread.start();
 
             // Pre-allocated zero-GC uplink buffers & reusable DatagramPacket
@@ -538,8 +674,8 @@ public class AudioBridgeService extends Service {
             byte battPct = (byte) getBatteryPercent();
             long lastDtxHbMs = 0L;
 
-            while (running.get()) {
-                int read = readExactShorts(recorder, pcmShorts, samples);
+            while (isSessionActive(gen)) {
+                int read = readExactShorts(recorder, pcmShorts, samples, gen, null);
                 if (read <= 0) break;
 
                 if (++battCounter >= 150) {
@@ -552,7 +688,7 @@ public class AudioBridgeService extends Service {
                 if (peer != null && (now - lastWifiPeerSeenMs) > 6500L) {
                     wifiPeerAddress = null;
                     peer = null;
-                    lastSpkRms = 0f;
+                    lastSpkVis = 0f;
                     notifyConnected(false, "Wi-Fi 搜索中");
                 }
 
@@ -562,12 +698,12 @@ public class AudioBridgeService extends Service {
 
                 if (muted || echoSuppressed) {
                     // DTX during mute or speaker echo-interlock: zero radio spam & freeze AGC
-                    lastMicRms = 0f;
+                    lastMicVis = 0f;
                     echoReleaseGain = 0f;
                     if (!muted && echoSuppressed) {
-                        notifySpectrum(lastSpkRms, spkBand0, spkBand1, spkBand2, spkBand3);
+                        notifyLevel(lastSpkVis);
                     } else {
-                        notifySpectrum(0f, 0f, 0f, 0f, 0f);
+                        notifyLevel(0f);
                     }
                     if (peer != null && (now - lastDtxHbMs) >= DTX_HEARTBEAT_MS) {
                         lastDtxHbMs = now;
@@ -588,9 +724,9 @@ public class AudioBridgeService extends Service {
                 if (echoReleaseGain < 0.99f) {
                     echoReleaseGain = Math.min(1.0f, echoReleaseGain + 0.5f);
                 }
-                float micRms = processShortsToLeBytes(pcmShorts, samples, audioPkt, 6, micGain, echoReleaseGain);
-                lastMicRms = micRms;
-                notifySpectrum(micRms, micBand0, micBand1, micBand2, micBand3);
+                float micVis = processShortsToLeBytes(pcmShorts, samples, audioPkt, 6, micGain, echoReleaseGain);
+                lastMicVis = micVis;
+                notifyLevel(micVis);
 
                 if (peer != null) {
                     seq = (seq + 1) & 0xFFFF;
@@ -620,11 +756,11 @@ public class AudioBridgeService extends Service {
         }
     }
 
-    private void runWifiDiscoveryLoop() {
+    private void runWifiDiscoveryLoop(final int gen) {
         byte[] rxBuf = new byte[256];
         DatagramPacket rx = new DatagramPacket(rxBuf, rxBuf.length);
         long lastHelloMs = 0L;
-        while (running.get()) {
+        while (isSessionActive(gen)) {
             // Stop ALL discovery broadcasts once connected! Only broadcast while disconnected.
             if (wifiPeerAddress == null) {
                 long now = System.currentTimeMillis();
@@ -647,7 +783,7 @@ public class AudioBridgeService extends Service {
                 }
             } catch (SocketTimeoutException ignored) {
             } catch (IOException e) {
-                if (!running.get()) break;
+                if (!isSessionActive(gen)) break;
             }
         }
     }
@@ -678,13 +814,13 @@ public class AudioBridgeService extends Service {
         } catch (Exception ignored) {}
     }
 
-    private void runWifiDownlinkLoop(AudioTrack player) {
+    private void runWifiDownlinkLoop(AudioTrack player, final int gen) {
         byte[] rxBuf = new byte[2048];
         DatagramPacket rx = new DatagramPacket(rxBuf, rxBuf.length);
         long lastAudioMs = 0L;
         int lastSeq = -1;
 
-        while (running.get()) {
+        while (isSessionActive(gen)) {
             try {
                 rx.setLength(rxBuf.length);
                 udpDownlinkSocket.receive(rx);
@@ -713,8 +849,10 @@ public class AudioBridgeService extends Service {
                     lastSeq = seq;
 
                     int pcmLen = len - 6;
-                    float spkRms = computeSpkRmsAndBands(rxBuf, 6, pcmLen);
-                    lastSpkRms = spkRms;
+                    float spkRms = computeSpkRms(rxBuf, 6, pcmLen);
+                    lastSpkVis = spkRms > 0.015f
+                            ? Math.min(1.0f, (float) Math.sqrt((spkRms - 0.015f) / 0.14f))
+                            : 0f;
                     lastAudioMs = nowMs;
                     if (spkRms > 0.012f) {
                         lastSpkActiveMs = nowMs;
@@ -727,24 +865,22 @@ public class AudioBridgeService extends Service {
                     handleControlFlags(flags);
                 } else if (type == Protocol.TYPE_HEARTBEAT) {
                     if (nowMs - lastAudioMs > 380L) {
-                        lastSpkRms = 0f;
-                        spkBand0 = spkBand1 = spkBand2 = spkBand3 = 0f;
+                        lastSpkVis = 0f;
                     }
                 }
             } catch (SocketTimeoutException e) {
                 if (System.currentTimeMillis() - lastAudioMs > 380L) {
-                    lastSpkRms = 0f;
-                    spkBand0 = spkBand1 = spkBand2 = spkBand3 = 0f;
+                    lastSpkVis = 0f;
                 }
             } catch (IOException e) {
-                if (!running.get()) break;
+                if (!isSessionActive(gen)) break;
             }
         }
     }
 
     // ==================== OPTIMIZED DSP & HELPERS ====================
 
-    private void resetDspForRate(int sampleRate) {
+    private void resetDspForRate(int sampleRate, int frameMs) {
         // Exact RC 80Hz high-pass alpha = 1 / (1 + 2*pi*80/fs)
         hpAlpha = (float) (1.0 / (1.0 + (2.0 * Math.PI * 80.0) / sampleRate));
         hpPrevIn = 0f;
@@ -752,17 +888,10 @@ public class AudioBridgeService extends Service {
         agcEnv = 0.005f;
         echoReleaseGain = 1.0f;
 
-        // Exact 1-pole RC lowpass crossover coefficients (~220Hz, ~900Hz, ~2800Hz) for 4-band visualizer
-        double w1 = 2.0 * Math.PI * 220.0 / sampleRate;
-        double w2 = 2.0 * Math.PI * 900.0 / sampleRate;
-        double w3 = 2.0 * Math.PI * 2800.0 / sampleRate;
-        lpAlpha1 = (float) (w1 / (1.0 + w1));
-        lpAlpha2 = (float) (w2 / (1.0 + w2));
-        lpAlpha3 = (float) (w3 / (1.0 + w3));
-        micLp1 = micLp2 = micLp3 = 0f;
-        spkLp1 = spkLp2 = spkLp3 = 0f;
-        micBand0 = micBand1 = micBand2 = micBand3 = 0f;
-        spkBand0 = spkBand1 = spkBand2 = spkBand3 = 0f;
+        // Pre-AGC adaptive ambient noise floor time constants (~120ms down, ~4.5s up)
+        ambientNoiseFloor = 0.0008f;
+        noiseFloorDownAlpha = Math.min(0.25f, frameMs / 120.0f);
+        noiseFloorUpAlpha = Math.min(0.01f, frameMs / 4500.0f);
     }
 
     private void setupDuplexAudioRouting() {
@@ -791,9 +920,9 @@ public class AudioBridgeService extends Service {
         }
     }
 
-    private int readExactShorts(AudioRecord recorder, short[] buf, int count) {
+    private int readExactShorts(AudioRecord recorder, short[] buf, int count, int gen, AtomicBoolean sessionAlive) {
         int off = 0;
-        while (off < count && running.get()) {
+        while (off < count && isSessionActive(gen) && (sessionAlive == null || sessionAlive.get())) {
             int n = recorder.read(buf, off, count - off);
             if (n <= 0) return n;
             off += n;
@@ -843,10 +972,15 @@ public class AudioBridgeService extends Service {
             effGain = Math.min(effGain, baseGain * 0.5f);
         }
 
-        float outSumSq = 0f;
-        float sB0 = 0f, sB1 = 0f, sB2 = 0f, sB3 = 0f;
-        final float a1 = lpAlpha1, a2 = lpAlpha2, a3 = lpAlpha3;
-        float l1 = micLp1, l2 = micLp2, l3 = micLp3;
+        // Track pre-AGC ambient noise floor so steady room/fan hum adapts to 0 visual energy
+        if (rawRms < ambientNoiseFloor) {
+            ambientNoiseFloor += (rawRms - ambientNoiseFloor) * noiseFloorDownAlpha;
+        } else {
+            ambientNoiseFloor += (rawRms - ambientNoiseFloor) * noiseFloorUpAlpha;
+        }
+        if (ambientNoiseFloor < 0.0003f) ambientNoiseFloor = 0.0003f;
+        else if (ambientNoiseFloor > 0.015f) ambientNoiseFloor = 0.015f;
+
         int o = dstOffset;
         for (int s = 0; s < samples; s++) {
             float x = hpBuf[s] * effGain;
@@ -864,42 +998,18 @@ public class AudioBridgeService extends Service {
             else if (outS < -32768) outS = -32768;
             dst[o++] = (byte) (outS & 0xFF);
             dst[o++] = (byte) ((outS >> 8) & 0xFF);
-            outSumSq += limited * limited;
-
-            // Zero-alloc 4-band IIR crossover split (Bass / Low-Mid / High-Mid / Treble)
-            l1 += a1 * (limited - l1);
-            l2 += a2 * (limited - l2);
-            l3 += a3 * (limited - l3);
-            float b0 = l1;
-            float b1 = l2 - l1;
-            float b2 = l3 - l2;
-            float b3 = limited - l3;
-            sB0 += b0 * b0;
-            sB1 += b1 * b1;
-            sB2 += b2 * b2;
-            sB3 += b3 * b3;
         }
-        micLp1 = l1;
-        micLp2 = l2;
-        micLp3 = l3;
-        float invN = 1.0f / samples;
-        // Perceptual sqrt-like compression so normal speech & desk music visibly drive all 4 bands
-        float r0 = Math.max(0f, (float) Math.sqrt(sB0 * invN) * 5.2f - 0.04f);
-        float r1 = Math.max(0f, (float) Math.sqrt(sB1 * invN) * 5.8f - 0.04f);
-        float r2 = Math.max(0f, (float) Math.sqrt(sB2 * invN) * 7.2f - 0.04f);
-        float r3 = Math.max(0f, (float) Math.sqrt(sB3 * invN) * 9.2f - 0.04f);
-        micBand0 = Math.min(1.0f, (float) Math.sqrt(r0));
-        micBand1 = Math.min(1.0f, (float) Math.sqrt(r1));
-        micBand2 = Math.min(1.0f, (float) Math.sqrt(r2));
-        micBand3 = Math.min(1.0f, (float) Math.sqrt(r3));
-        return (float) Math.sqrt(outSumSq * invN);
+
+        // Visual energy derived strictly from pre-AGC SNR excess above ambient noise floor (zero extra DSP)
+        float snrGate = Math.max(0.0016f, ambientNoiseFloor * 2.3f + 0.0008f);
+        float excess = rawRms - snrGate;
+        if (excess <= 0f) return 0f;
+        float span = Math.max(0.012f, ambientNoiseFloor * 8.0f);
+        return Math.min(1.0f, (float) Math.sqrt(excess / span));
     }
 
-    private float computeSpkRmsAndBands(byte[] buf, int offset, int len) {
+    private float computeSpkRms(byte[] buf, int offset, int len) {
         float sumSq = 0f;
-        float sB0 = 0f, sB1 = 0f, sB2 = 0f, sB3 = 0f;
-        final float a1 = lpAlpha1, a2 = lpAlpha2, a3 = lpAlpha3;
-        float l1 = spkLp1, l2 = spkLp2, l3 = spkLp3;
         int samples = Math.max(1, len / 2);
         final float inv32768 = 1.0f / 32768.0f;
         for (int i = offset; i < offset + len - 1; i += 2) {
@@ -907,31 +1017,8 @@ public class AudioBridgeService extends Service {
             int hi = buf[i + 1];
             float v = ((hi << 8) | lo) * inv32768;
             sumSq += v * v;
-            l1 += a1 * (v - l1);
-            l2 += a2 * (v - l2);
-            l3 += a3 * (v - l3);
-            float b0 = l1;
-            float b1 = l2 - l1;
-            float b2 = l3 - l2;
-            float b3 = v - l3;
-            sB0 += b0 * b0;
-            sB1 += b1 * b1;
-            sB2 += b2 * b2;
-            sB3 += b3 * b3;
         }
-        spkLp1 = l1;
-        spkLp2 = l2;
-        spkLp3 = l3;
-        float invN = 1.0f / samples;
-        float r0 = Math.max(0f, (float) Math.sqrt(sB0 * invN) * 5.2f - 0.04f);
-        float r1 = Math.max(0f, (float) Math.sqrt(sB1 * invN) * 5.8f - 0.04f);
-        float r2 = Math.max(0f, (float) Math.sqrt(sB2 * invN) * 7.2f - 0.04f);
-        float r3 = Math.max(0f, (float) Math.sqrt(sB3 * invN) * 9.2f - 0.04f);
-        spkBand0 = Math.min(1.0f, (float) Math.sqrt(r0));
-        spkBand1 = Math.min(1.0f, (float) Math.sqrt(r1));
-        spkBand2 = Math.min(1.0f, (float) Math.sqrt(r2));
-        spkBand3 = Math.min(1.0f, (float) Math.sqrt(r3));
-        return (float) Math.sqrt(sumSq * invN);
+        return (float) Math.sqrt(sumSq / samples);
     }
 
     private int getBatteryPercent() {
@@ -949,9 +1036,9 @@ public class AudioBridgeService extends Service {
         if (cb != null) cb.onConnectionChanged(conn, info);
     }
 
-    private void notifySpectrum(float level, float b0, float b1, float b2, float b3) {
+    private void notifyLevel(float level) {
         BridgeCallback cb = callback;
-        if (cb != null) cb.onAudioLevels(level, b0, b1, b2, b3);
+        if (cb != null) cb.onAudioLevel(level);
     }
 
     private void createNotificationChannel() {
@@ -977,12 +1064,15 @@ public class AudioBridgeService extends Service {
                 .build();
     }
 
-    private static void closeQuietly(java.io.Closeable c) {
+    private static void closeQuietly(Closeable c) {
         if (c != null) try { c.close(); } catch (Exception ignored) {}
     }
 
-    private static void joinQuietly(Thread t) {
-        if (t != null) try { t.join(800); } catch (InterruptedException ignored) {}
+    private static void interruptAndJoinQuietly(Thread t, long timeoutMs) {
+        if (t != null && t != Thread.currentThread()) {
+            t.interrupt();
+            try { t.join(timeoutMs); } catch (InterruptedException ignored) {}
+        }
     }
 
     private static void sleepQuietly(long ms) {
