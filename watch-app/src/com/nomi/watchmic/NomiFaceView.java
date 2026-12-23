@@ -133,8 +133,11 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
     private volatile Mode mode = Mode.USB;
     private volatile boolean connected = false;
     private volatile boolean muted = false;
-    private volatile float targetMicRms = 0f;
-    private volatile float targetSpkRms = 0f;
+    private volatile float targetLevel = 0f;
+    private volatile float targetBand0 = 0f;
+    private volatile float targetBand1 = 0f;
+    private volatile float targetBand2 = 0f;
+    private volatile float targetBand3 = 0f;
 
     // Transient HUD (crown volume / gain)
     private volatile String hudLabel = "";
@@ -146,11 +149,17 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
     private volatile long lastActivityMs = SystemClock.uptimeMillis();
     private long lastFrameMs = SystemClock.uptimeMillis();
 
-    // Smooth envelopes & state blends (0..1)
-    private float smoothMic = 0f;
-    private float smoothSpk = 0f;
-    private float listenBlend = 0f;
-    private float speakBlend = 0f;
+    // Unified single-state audio visualizer envelopes (zero state conflicts)
+    private static final int VIZ_BARS = 9;
+    private static final long AUDIO_HOLD_MS = 560L;
+    private float smoothLevel = 0f;
+    private float smoothBass = 0f;
+    private float smoothLoudSmile = 0f;
+    private float audioBlend = 0f;
+    private long lastAudioSignalMs = 0L;
+    private final float[] barLevels = new float[VIZ_BARS];
+    private float vizPhase = 0f;
+
     private float muteBlend = 0f;
     private float sleepBlend = 0f;
     private float connectBlend = 0f;
@@ -176,17 +185,6 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
     private float eyeSquash = 0f, eyeSquashVel = 0f;
 
     private long nextGazeMs = SystemClock.uptimeMillis() + 3600L;
-    private float listenTiltSign = 1f;
-    private boolean wasListening = false;
-
-    // Speaking-lock & listening hysteresis (prevents state thrashing during system playback)
-    private static final long SPEAK_HOLD_MS = 700L;
-    private static final long POST_SPEAK_MIC_GUARD_MS = 380L;
-    private static final long LISTEN_HOLD_MS = 450L;
-    private static final long LISTEN_TURN_GAP_MS = 1800L;
-    private long lastSpeakSignalMs = 0L;
-    private long lastListenSignalMs = 0L;
-    private long lastListenEndMs = 0L;
 
     // Organic blink (supports natural occasional double-blink)
     private long nextBlinkMs = SystemClock.uptimeMillis() + 2800L;
@@ -285,10 +283,13 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
         }
     }
 
-    public void updateAudioLevels(float micRms, float spkRms) {
-        this.targetMicRms = Math.max(0f, Math.min(1f, micRms));
-        this.targetSpkRms = Math.max(0f, Math.min(1f, spkRms));
-        if (this.targetMicRms > 0.028f || this.targetSpkRms > 0.028f) {
+    public void updateAudioSpectrum(float level, float bass, float lowMid, float highMid, float treble) {
+        this.targetLevel = Math.max(0f, Math.min(1f, level));
+        this.targetBand0 = Math.max(0f, Math.min(1f, bass));
+        this.targetBand1 = Math.max(0f, Math.min(1f, lowMid));
+        this.targetBand2 = Math.max(0f, Math.min(1f, highMid));
+        this.targetBand3 = Math.max(0f, Math.min(1f, treble));
+        if (this.targetLevel > 0.032f) {
             lastActivityMs = SystemClock.uptimeMillis();
         }
     }
@@ -414,16 +415,17 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
                 }
             }
 
-            // Ultra-cool adaptive FPS pacing for 24/7 USB dock & wireless endurance:
-            // Active expression/audio/connecting -> 20 FPS (48ms)
+            // Adaptive FPS pacing for silky 9-bar spectrum + 24/7 USB dock cooling:
+            // Active audio visualizer -> 25 FPS (40ms)
+            // Other active expression/connecting -> 20 FPS (48ms)
             // Calm awake idle -> 8 FPS (125ms)
-            // Muted or OLED idle sleep -> 1.5 FPS (660ms) — keeps NOMI visible & anti-burn-in drifting with <1% CPU!
-            boolean isActiveMotion = listenBlend > 0.05f || speakBlend > 0.05f
-                    || waveBlend > 0.05f || connectBlend < 0.95f
+            // Muted or OLED idle sleep -> 1.5 FPS (660ms)
+            boolean isVizActive = audioBlend > 0.04f;
+            boolean isActiveMotion = isVizActive || waveBlend > 0.05f || connectBlend < 0.95f
                     || exprBlend > 0.05f || blinking || pointerDown
                     || SystemClock.uptimeMillis() < hudExpireTime;
             boolean isDeepRest = (sleepBlend > 0.95f || muteBlend > 0.95f) && !isActiveMotion;
-            long targetMs = isActiveMotion ? 48L : (isDeepRest ? 660L : 125L);
+            long targetMs = isVizActive ? 40L : (isActiveMotion ? 48L : (isDeepRest ? 660L : 125L));
             long spent = SystemClock.uptimeMillis() - frameStart;
             long sleepMs = Math.max(8L, targetMs - spent);
             try {
@@ -500,57 +502,73 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
             }
         }
 
-        // Smooth audio envelopes with strict speaking-priority lock
-        float spkRate = targetSpkRms > smoothSpk ? 20f : 5.5f;
-        smoothSpk += (targetSpkRms - smoothSpk) * Math.min(1f, dt * spkRate);
+        // Unified single-state audio visualizer physics (zero speaking/listening state conflict)
+        float lvlIn = (connected && !muted) ? targetLevel : 0f;
+        float b0 = (connected && !muted) ? targetBand0 : 0f;
+        float b1 = (connected && !muted) ? targetBand1 : 0f;
+        float b2 = (connected && !muted) ? targetBand2 : 0f;
+        float b3 = (connected && !muted) ? targetBand3 : 0f;
 
-        if (connected && (targetSpkRms > 0.025f || smoothSpk > 0.032f)) {
-            lastSpeakSignalMs = now;
-        }
-        boolean isSpeaking = connected && lastSpeakSignalMs > 0L && (now - lastSpeakSignalMs) <= SPEAK_HOLD_MS;
-        boolean speakGuardActive = connected && lastSpeakSignalMs > 0L
-                && (now - lastSpeakSignalMs) <= (SPEAK_HOLD_MS + POST_SPEAK_MIC_GUARD_MS);
+        float lvlRate = lvlIn > smoothLevel ? 20f : 5.8f;
+        smoothLevel += (lvlIn - smoothLevel) * Math.min(1f, dt * lvlRate);
+        float bassRate = b0 > smoothBass ? 22f : 6.0f;
+        smoothBass += (b0 - smoothBass) * Math.min(1f, dt * bassRate);
 
-        if (speakGuardActive) {
-            // System is speaking (or in post-speech echo cooldown): suppress mic envelope cleanly
-            smoothMic += (0f - smoothMic) * Math.min(1f, dt * 16f);
-        } else {
-            float micRate = targetMicRms > smoothMic ? 15f : 5.2f;
-            smoothMic += (targetMicRms - smoothMic) * Math.min(1f, dt * micRate);
-            if (connected && !muted && targetMicRms > 0.030f) {
-                lastListenSignalMs = now;
-            }
-        }
-
-        boolean isListening = connected && !muted && !speakGuardActive
-                && lastListenSignalMs > 0L && (now - lastListenSignalMs) <= LISTEN_HOLD_MS;
-        boolean isWaving = connected && !muted && !isSpeaking && !isListening && now < waveHelloEndMs;
-
-        if (isListening && !wasListening) {
-            // Only alternate ear-tilt side on a fresh conversational turn, never mid-sentence
-            if (now - lastListenEndMs > LISTEN_TURN_GAP_MS) {
-                listenTiltSign = -listenTiltSign;
-            }
-            eyeSquashVel = 1.6f;
-            activeExpr = EXPR_NONE;
-        } else if (!isListening && wasListening) {
-            lastListenEndMs = now;
-        }
-        if (isSpeaking) {
-            activeExpr = EXPR_NONE;
+        if (connected && !muted && lvlIn > 0.032f) {
+            lastAudioSignalMs = now;
             lastActivityMs = now;
         }
-        wasListening = isListening;
+        boolean isAudioActive = connected && !muted && lastAudioSignalMs > 0L
+                && (now - lastAudioSignalMs) <= AUDIO_HOLD_MS;
+        boolean isWaving = connected && !muted && !isAudioActive && now < waveHelloEndMs;
 
-        // Smooth state blends (speaking rapidly preempts listening so states never fight)
-        speakBlend = approach(speakBlend, isSpeaking ? 1f : 0f, dt, isSpeaking ? 9.5f : 4.2f);
-        listenBlend = approach(listenBlend, isListening ? 1f : 0f, dt,
-                isSpeaking ? 18.0f : (isListening ? 7.0f : 3.8f));
+        if (isAudioActive) {
+            activeExpr = EXPR_NONE;
+        }
+
+        audioBlend = approach(audioBlend, isAudioActive ? 1f : 0f, dt, isAudioActive ? 8.5f : 3.6f);
         muteBlend = approach(muteBlend, muted ? 1f : 0f, dt, 7.0f);
         connectBlend = approach(connectBlend, connected ? 1f : 0f, dt, 4.5f);
         waveBlend = approach(waveBlend, isWaving ? 1f : 0f, dt, isWaving ? 8.0f : 5.0f);
 
-        boolean shouldSleep = connected && !muted && !isSpeaking && !isListening && !isWaving
+        // Subtle joyful eye crescent on strong loud beats / energetic voice
+        float loudTarget = (isAudioActive && smoothLevel > 0.42f)
+                ? Math.min(1f, (smoothLevel - 0.42f) / 0.38f) : 0f;
+        smoothLoudSmile = approach(smoothLoudSmile, loudTarget, dt, loudTarget > smoothLoudSmile ? 7.0f : 3.2f);
+
+        // Advance continuous fluid wave phases
+        vizPhase += dt * (2.6f + smoothLevel * 5.2f);
+        haloPhase += dt * (2.0f + smoothBass * 4.8f);
+
+        // Map 4 real IIR frequency bands symmetrically onto 9 rounded capsule bars with physical gravity decay
+        for (int i = 0; i < VIZ_BARS; i++) {
+            float rawTarget;
+            int dist = Math.abs(i - 4);
+            if (dist == 0) {
+                rawTarget = 0.92f * b0 + 0.22f * b1;
+            } else if (dist == 1) {
+                rawTarget = 0.58f * b0 + 0.52f * b1;
+            } else if (dist == 2) {
+                rawTarget = 0.22f * b0 + 0.72f * b1 + 0.26f * b2;
+            } else if (dist == 3) {
+                rawTarget = 0.18f * b1 + 0.74f * b2 + 0.28f * b3;
+            } else {
+                rawTarget = 0.28f * b2 + 0.84f * b3;
+            }
+            // Subtle organic shimmer so left/right mirror stays alive on sustained tones
+            float shimmer = 0.88f + 0.12f * (float) Math.sin(vizPhase * 2.4f + i * 0.95f);
+            float target = Math.min(1f, rawTarget * shimmer);
+            if (isAudioActive) {
+                // Keep a tiny living floor across inter-beat breaths
+                target = Math.max(target, 0.045f * (1f - dist * 0.12f));
+            } else {
+                target = 0f;
+            }
+            float rate = (target > barLevels[i]) ? 24.0f : 6.2f;
+            barLevels[i] += (target - barLevels[i]) * Math.min(1f, dt * rate);
+        }
+
+        boolean shouldSleep = connected && !muted && !isAudioActive && !isWaving
                 && (now - lastActivityMs > IDLE_SLEEP_DELAY_MS)
                 && (now > hudExpireTime) && !pointerDown;
         sleepBlend = approach(sleepBlend, shouldSleep ? 1f : 0f, dt, shouldSleep ? 1.1f : 6.5f);
@@ -564,7 +582,7 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
         }
 
         // Idle micro-expression scheduler (only in calm connected idle)
-        boolean canExpress = connected && !muted && !isSpeaking && !isListening && !isWaving
+        boolean canExpress = connected && !muted && !isAudioActive && !isWaving
                 && !shouldSleep && now > hudExpireTime;
         if (!canExpress) {
             activeExpr = EXPR_NONE;
@@ -587,10 +605,6 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
         }
         exprBlend = approach(exprBlend, activeExpr != EXPR_NONE ? 1f : 0f, dt, activeExpr != EXPR_NONE ? 7.5f : 5.5f);
 
-        // Advance continuous fluid wave phases
-        haloPhase += dt * (2.2f + smoothMic * 5.5f);
-        ribbonPhase += dt * (4.2f + smoothSpk * 8.5f);
-
         // Determine target gaze & organic head tilt
         boolean hudActive = now < hudExpireTime;
         if (!connected) {
@@ -611,16 +625,11 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
             targetGazeX = 0.06f;
             targetGazeY = -0.06f;
             targetHeadTilt = -5.5f;
-        } else if (isListening) {
-            // Attentive lean-in tilt toward ear hand
-            targetGazeX = listenTiltSign * 0.12f;
-            targetGazeY = -0.08f;
-            targetHeadTilt = listenTiltSign * (5.0f + Math.min(2.5f, smoothMic * 4.5f));
-        } else if (isSpeaking) {
-            double tSec = (now - startTimeMs) / 1000.0;
-            targetGazeX = (float) Math.sin(tSec * 1.45) * 0.09f;
-            targetGazeY = -0.05f - Math.min(0.10f, smoothSpk * 0.22f);
-            targetHeadTilt = (float) Math.sin(tSec * 2.0) * (2.8f + smoothSpk * 3.2f);
+        } else if (isAudioActive) {
+            // Minimalist companion groove: gentle continuous sway to the rhythm (never flips violently)
+            targetGazeX = (float) Math.sin(vizPhase * 0.72f) * 0.11f;
+            targetGazeY = -0.08f - Math.min(0.08f, smoothBass * 0.14f);
+            targetHeadTilt = (float) Math.sin(vizPhase * 0.92f) * (2.4f + smoothBass * 4.2f);
         } else if (activeExpr == EXPR_CURIOUS) {
             targetGazeX = curiousSign * 0.16f;
             targetGazeY = -0.10f;
@@ -675,7 +684,7 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
         eyeSquash += eyeSquashVel * dt;
 
         // Organic blink with occasional double-blink
-        boolean allowBlink = muteBlend < 0.4f && sleepBlend < 0.4f && speakBlend < 0.45f
+        boolean allowBlink = muteBlend < 0.4f && sleepBlend < 0.4f && smoothLoudSmile < 0.45f
                 && waveBlend < 0.45f && activeExpr == EXPR_NONE;
         if (!blinking && now >= nextBlinkMs && allowBlink) {
             blinking = true;
@@ -751,7 +760,7 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
         float leftArcY = gazeX * gazeX * 4.5f + (gazeX > 0 ? gazeX * 3.5f : 0f);
         float rightArcY = gazeX * gazeX * 4.5f + (gazeX < 0 ? -gazeX * 3.5f : 0f);
 
-        float openBoost = 1.0f + listenBlend * (0.09f + Math.min(0.08f, smoothMic * 0.18f)) + eyeSquash * 0.06f;
+        float openBoost = 1.0f + audioBlend * (0.07f + Math.min(0.09f, smoothLevel * 0.16f)) + eyeSquash * 0.06f;
         float widthBoost = 1.0f - eyeSquash * 0.04f;
 
         // Curious expression: asymmetric eye scale (one wide, one slightly narrowed) + eyebrow arc
@@ -767,8 +776,9 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
             }
         }
 
-        // Happy / Wave / Speaking crescent blend per eye
-        float happyCrescent = Math.max(speakBlend, Math.max(waveBlend, (activeExpr == EXPR_HAPPY ? exprBlend : 0f)));
+        // Happy / Wave / Loud-Beat crescent blend per eye
+        float happyCrescent = Math.max(smoothLoudSmile * audioBlend,
+                Math.max(waveBlend, (activeExpr == EXPR_HAPPY ? exprBlend : 0f)));
         float leftCrescent = happyCrescent;
         float rightCrescent = Math.max(happyCrescent, (activeExpr == EXPR_WINK ? exprBlend : 0f));
 
@@ -777,7 +787,8 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
 
         float leftX = -eyeSep * 0.5f + domeOffsetX;
         float rightX = eyeSep * 0.5f + domeOffsetX;
-        float eyeY = -h * 0.025f + domeOffsetY;
+        // Shift eyes gracefully upward while lower-half 9-bar audio visualizer is active
+        float eyeY = -h * (0.025f + 0.088f * audioBlend) + domeOffsetY;
 
         drawNomiEye(canvas, leftX, eyeY + leftArcY,
                 eyeBaseW * leftScaleX * widthBoost * leftCuriousScale,
@@ -800,11 +811,11 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
             canvas.drawPath(tempPath, arcPaint);
         }
 
-        // Minimalist Mouth / Expression Layer (Speaking Ribbon / Happy Smile / Yawn Oval)
-        float mouthCx = domeOffsetX * 0.65f;
+        // Lower-Half Audio Visualizer (9 Symmetric Monochrome Capsules) / Idle Expression Mouth
+        float mouthCx = domeOffsetX * 0.55f;
         float mouthCy = h * 0.118f + domeOffsetY * 0.5f;
-        if (speakBlend > 0.02f) {
-            drawSpeakingRibbon(canvas, mouthCx, mouthCy + 6f, w * 0.36f, baseAlpha);
+        if (audioBlend > 0.02f) {
+            drawAudioVisualizer(canvas, domeOffsetX * 0.35f, h * 0.155f + domeOffsetY * 0.25f, w * 0.66f, baseAlpha);
         } else if (waveBlend > 0.05f || (activeExpr == EXPR_HAPPY && exprBlend > 0.05f)) {
             float sm = Math.max(waveBlend, (activeExpr == EXPR_HAPPY ? exprBlend : 0f));
             arcPaint.setStrokeWidth(4.2f);
@@ -822,15 +833,8 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
             canvas.drawOval(tempRect, arcPaint);
         }
 
-        // 3. Minimalist Monochrome NIO NOMI Hand Gestures (mutually exclusive speaking vs listening)
-        if (speakBlend > 0.08f) {
-            // Speaking: two gentle rhythmic gesturing hands below cheeks
-            drawSpeakingHands(canvas, w, h, speakBlend, tSec, baseAlpha);
-        } else if (listenBlend > 0.08f) {
-            // Listening: attentive hand cupped near ear + subtle sound arcs
-            drawListenEarHand(canvas, w, h, listenTiltSign, listenBlend, tSec, baseAlpha);
-        }
-        // C) Connected Wave-Hello: cheerful waving hand on lower right
+        // 3. Minimalist Monochrome NIO NOMI Hand Gestures (non-audio companion states only)
+        // Connected Wave-Hello: cheerful waving hand on lower right
         if (waveBlend > 0.05f) {
             drawWaveHelloHand(canvas, w, h, waveBlend, tSec, baseAlpha);
         }
@@ -926,55 +930,6 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
         handStrokePaint.setAlpha(a);
         canvas.drawPath(tempPath, handStrokePaint);
 
-        canvas.restore();
-    }
-
-    private void drawListenEarHand(Canvas canvas, int w, int h, float sideSign, float blend, double tSec, int baseAlpha) {
-        // Hand gently slides up beside cheek on the side NOMI tilts toward
-        float slide = (1f - blend) * 28f;
-        float hx = sideSign * (w * 0.305f) + sideSign * slide * 0.3f;
-        float hy = h * 0.055f + slide + (float) Math.sin(tSec * 3.0) * 2.5f;
-        float rot = sideSign * (-22f - Math.min(8f, smoothMic * 16f));
-
-        canvas.save();
-        canvas.translate(hx, hy);
-        canvas.rotate(rot);
-        drawNomiMittenHand(canvas, 1.02f, blend * 0.92f, baseAlpha, sideSign > 0);
-        canvas.restore();
-
-        // Two delicate acoustic listening arcs radiating gently beside the cupped hand
-        float pulse = Math.min(1f, smoothMic * 2.4f);
-        arcPaint.setStrokeWidth(2.6f);
-        for (int k = 0; k < 2; k++) {
-            float r = 24f + k * 11f + pulse * 5f;
-            int a = Math.round(baseAlpha * blend * (0.28f + 0.50f * pulse) * (k == 0 ? 1f : 0.58f));
-            arcPaint.setAlpha(a);
-            float acx = hx + sideSign * 6f;
-            float acy = hy - 8f;
-            tempRect.set(acx - r, acy - r, acx + r, acy + r);
-            float startDeg = (sideSign > 0) ? -42f : 138f;
-            canvas.drawArc(tempRect, startDeg, 84f, false, arcPaint);
-        }
-    }
-
-    private void drawSpeakingHands(Canvas canvas, int w, int h, float blend, double tSec, int baseAlpha) {
-        float slide = (1f - blend) * 32f;
-        float bounce = Math.min(10f, smoothSpk * 20f);
-        float bobL = (float) Math.sin(tSec * 5.2) * (3.5f + bounce);
-        float bobR = (float) Math.cos(tSec * 4.8) * (3.5f + bounce);
-
-        // Left small gesture hand
-        canvas.save();
-        canvas.translate(-w * 0.27f, h * 0.195f + slide + bobL);
-        canvas.rotate(-18f + bobL * 1.4f);
-        drawNomiMittenHand(canvas, 0.86f, blend * 0.86f, baseAlpha, false);
-        canvas.restore();
-
-        // Right small gesture hand
-        canvas.save();
-        canvas.translate(w * 0.27f, h * 0.195f + slide + bobR);
-        canvas.rotate(18f - bobR * 1.4f);
-        drawNomiMittenHand(canvas, 0.86f, blend * 0.86f, baseAlpha, true);
         canvas.restore();
     }
 
@@ -1121,16 +1076,15 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
             canvas.restore();
         }
 
-        // B. Full-Screen Rounded-Square Fluid Breathing Listening / Speaking Halo
-        float activeHalo = Math.max(listenBlend, speakBlend * 0.45f);
-        if (activeHalo > 0.01f && connectBlend > 0.05f) {
-            float energy = listenBlend > speakBlend ? smoothMic : smoothSpk * 0.7f;
-            float waveAmp = (2.2f + Math.min(10.5f, energy * 22f)) * listenBlend + 1.8f * speakBlend;
-            float expand = breathe * 2.2f + Math.min(5f, energy * 10f);
+        // B. Full-Screen Rounded-Square Bass-Reactive Breathing Halo
+        if (audioBlend > 0.01f && connectBlend > 0.05f) {
+            float energy = Math.max(smoothBass, smoothLevel * 0.75f);
+            float waveAmp = (1.8f + Math.min(8.5f, energy * 14f)) * audioBlend;
+            float expand = breathe * 2.0f + Math.min(5.5f, smoothBass * 9.0f) * audioBlend;
 
             buildAnimatedSquirclePath(wavePath, cx, cy, halfW + expand, halfH + expand, waveAmp, haloPhase);
 
-            float ringOpacity = connectBlend * activeHalo * (0.28f + Math.min(0.62f, energy * 1.6f));
+            float ringOpacity = connectBlend * audioBlend * (0.24f + Math.min(0.58f, energy * 1.1f));
             haloGlowPaint.setStrokeWidth(13f);
             haloGlowPaint.setAlpha(Math.round(baseAlpha * ringOpacity * 0.12f));
             canvas.drawPath(wavePath, haloGlowPaint);
@@ -1139,7 +1093,7 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
             haloGlowPaint.setAlpha(Math.round(baseAlpha * ringOpacity * 0.26f));
             canvas.drawPath(wavePath, haloGlowPaint);
 
-            haloPaint.setStrokeWidth(2.6f + Math.min(1.6f, energy * 3.5f));
+            haloPaint.setStrokeWidth(2.4f + Math.min(1.6f, smoothBass * 2.6f));
             haloPaint.setAlpha(Math.round(baseAlpha * ringOpacity));
             canvas.drawPath(wavePath, haloPaint);
         } else if (connectBlend > 0.1f && muteBlend < 0.7f && sleepBlend < 0.7f) {
@@ -1182,11 +1136,11 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
     private void drawNomiEye(Canvas canvas, float cx, float cy, float w, float h, int baseAlpha, float crescentBlend) {
         float closed = Math.max(blinkClose, Math.max(muteBlend, sleepBlend));
 
-        // 1. Warm Curved Crescent Eye (Speaking / Happy / Wave / Wink)
+        // 1. Warm Curved Crescent Eye (Happy / Wave / Wink / Strong Beat Groove)
         if (crescentBlend > 0.45f && closed < 0.5f) {
             float sFactor = (crescentBlend - 0.45f) / 0.55f;
             float archW = w * 1.12f;
-            float archH = h * (0.30f + Math.min(0.14f, smoothSpk * 0.35f)) * sFactor;
+            float archH = h * (0.30f + Math.min(0.14f, smoothLevel * 0.25f)) * sFactor;
             float strokeW = Math.max(8f, w * 0.25f);
 
             tempPath.reset();
@@ -1258,49 +1212,43 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
         p.close();
     }
 
-    private void drawSpeakingRibbon(Canvas canvas, float cx, float cy, float width, int baseAlpha) {
-        float amp = (3.0f + Math.min(18f, smoothSpk * 36f)) * speakBlend;
-        float halfW = width * 0.5f;
+    /**
+     * Draws 9 symmetric ice-white rounded-capsule spectrum bars driven by watch-local 4-band IIR.
+     * Zero per-frame allocations; smoothly contracts & fades in/out with audioBlend.
+     */
+    private void drawAudioVisualizer(Canvas canvas, float cx, float cy, float totalWidth, int baseAlpha) {
+        final float step = totalWidth / (VIZ_BARS - 1);
+        final float startX = cx - totalWidth * 0.5f;
+        final float barW = 13.0f;
+        final float halfW = barW * 0.5f;
 
-        // LUT + angle-addition identities: 0 calls to Math.exp / per-vertex sin/cos!
-        float pSec = -ribbonPhase * 1.3f;
-        float cosSec = (float) Math.cos(pSec);
-        float sinSec = (float) Math.sin(pSec);
+        for (int i = 0; i < VIZ_BARS; i++) {
+            int dist = Math.abs(i - 4);
+            // Taper max height symmetrically toward edges for balanced hi-fi silhouette
+            float maxBarH = 104f - dist * 14f;
+            float minBarH = 10f;
+            float lvl = barLevels[i];
+            float barH = (minBarH + lvl * (maxBarH - minBarH)) * audioBlend;
+            if (barH < 2f) continue;
 
-        wavePath.reset();
-        for (int i = 0; i <= RIBBON_SEGS; i++) {
-            float s = RIBBON_S52[i] * cosSec + RIBBON_C52[i] * sinSec;
-            float y = cy + RIBBON_ENV2[i] * amp * s;
-            float x = cx + RIBBON_U[i] * halfW;
-            if (i == 0) wavePath.moveTo(x, y);
-            else wavePath.lineTo(x, y);
+            float halfH = barH * 0.5f;
+            float bx = startX + i * step;
+
+            // Subtle distance-weighted brightness (brighter core at center bass, airy edges)
+            float brightness = (0.70f + 0.30f * lvl) * (1.0f - dist * 0.06f) * audioBlend;
+            int coreAlpha = Math.max(0, Math.min(255, Math.round(baseAlpha * brightness)));
+            int glowAlpha = Math.max(0, Math.min(255, Math.round(baseAlpha * brightness * 0.16f)));
+
+            // Delicate outer bloom around active capsules
+            tempRect.set(bx - halfW - 3.0f, cy - halfH - 3.0f, bx + halfW + 3.0f, cy + halfH + 3.0f);
+            eyeGlowPaint.setAlpha(glowAlpha);
+            canvas.drawRoundRect(tempRect, halfW + 3.0f, halfW + 3.0f, eyeGlowPaint);
+
+            // Crisp monochrome ice-white rounded capsule core
+            tempRect.set(bx - halfW, cy - halfH, bx + halfW, cy + halfH);
+            eyeCorePaint.setAlpha(coreAlpha);
+            canvas.drawRoundRect(tempRect, halfW, halfW, eyeCorePaint);
         }
-        ribbonPaint.setStrokeWidth(2.6f);
-        ribbonPaint.setAlpha(Math.round(baseAlpha * 0.34f * speakBlend));
-        canvas.drawPath(wavePath, ribbonPaint);
-
-        float cosP = (float) Math.cos(ribbonPhase);
-        float sinP = (float) Math.sin(ribbonPhase);
-        float p2 = -ribbonPhase * 1.6f;
-        float cosP2 = (float) Math.cos(p2);
-        float sinP2 = (float) Math.sin(p2);
-
-        wavePath.reset();
-        for (int i = 0; i <= RIBBON_SEGS; i++) {
-            float s1 = RIBBON_S45[i] * cosP + RIBBON_C45[i] * sinP;
-            float c2 = RIBBON_C80[i] * cosP2 - RIBBON_S80[i] * sinP2;
-            float y = cy + RIBBON_ENV1[i] * amp * (0.70f * s1 + 0.30f * c2);
-            float x = cx + RIBBON_U[i] * halfW;
-            if (i == 0) wavePath.moveTo(x, y);
-            else wavePath.lineTo(x, y);
-        }
-        haloGlowPaint.setStrokeWidth(9f);
-        haloGlowPaint.setAlpha(Math.round(baseAlpha * 0.16f * speakBlend));
-        canvas.drawPath(wavePath, haloGlowPaint);
-
-        ribbonPaint.setStrokeWidth(4.0f);
-        ribbonPaint.setAlpha(Math.round(baseAlpha * 0.92f * speakBlend));
-        canvas.drawPath(wavePath, ribbonPaint);
     }
 
     private static float approach(float cur, float target, float dt, float speed) {
