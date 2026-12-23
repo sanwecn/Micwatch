@@ -10,7 +10,7 @@
 
 <p align="center">
   <a href="https://github.com/sanwecn/Micwatch/releases/latest">
-    <img src="https://img.shields.io/badge/Release-v1.0.0%20(APK%20%2B%20EXE)-111827?style=flat-square&logo=github" alt="Latest Release" />
+    <img src="https://img.shields.io/badge/Release-v1.1.0%20(APK%20%2B%20EXE)-111827?style=flat-square&logo=github" alt="Latest Release" />
   </a>
   <img src="https://img.shields.io/badge/PC%20Companion-299.5%20KB%20Native%20C%2B%2B20-0f172a?style=flat-square" alt="299.5 KB Native C++20" />
   <img src="https://img.shields.io/badge/Wear%20OS-368%C3%97448%20NOMI%20Engine-1e293b?style=flat-square" alt="Wear OS" />
@@ -26,7 +26,7 @@
   <tr>
     <td align="center" width="44%">
       <img src="docs/images/watch-nomi.png" alt="Mi Watch NOMI Face" width="260" /><br />
-      <sub><strong>手表端实屏截图（368×448 AMOLED）</strong><br />单色流体 NOMI · 弯月笑眼 + 说话波纹丝带 + 律动双小手</sub>
+      <sub><strong>手表端实屏截图（368×448 AMOLED）</strong><br />NOMI 伴听融合 · 上半屏灵动眼神 + 下半屏 9 根实时 4 频段胶囊频谱柱</sub>
     </td>
     <td align="center" width="56%">
       <img src="docs/images/pc-companion.png" alt="Native C++20 PC Companion" width="380" /><br />
@@ -39,10 +39,10 @@
 
 ## 一键下载预编译包（免编译）
 
-前往 **[GitHub Releases v1.0.0](https://github.com/sanwecn/Micwatch/releases/tag/v1.0.0)** 直接下载已编译好的双端安装包：
+前往 **[GitHub Releases v1.1.0](https://github.com/sanwecn/Micwatch/releases/tag/v1.1.0)** 直接下载已编译好的双端安装包：
 
-- **`NomiWatchMic.exe`**（`299.5 KB`）：Windows 原生 C++20 单文件绿软，无需 Python / 运行库，双击即用（支持 `--minimized` 静默托盘自启）。
-- **`NomiWatchMic.apk`**（`45.5 KB`）：小米手表 / Wear OS (API 28+) 安装包，通过 `adb install -r NomiWatchMic.apk` 一键装入。
+- **`NomiWatchMic.exe`**（`300 KB`）：Windows 原生 C++20 单文件绿软，无需 Python / 运行库，双击即用（支持 `--minimized` 静默托盘自启）。
+- **`NomiWatchMic.apk`**（`44.5 KB`）：小米手表 / Wear OS (API 28+) 安装包，通过 `adb install -r NomiWatchMic.apk` 一键装入。
 
 ---
 
@@ -51,9 +51,9 @@
 ```mermaid
 flowchart LR
     subgraph Watch["小米手表 · Wear OS (368×448 AMOLED)"]
-        MIC["MEMS 麦 + 动态80Hz HPF<br/>单遍 short[] AGC + Padé tanh"]
+        MIC["MEMS 麦 + 动态80Hz HPF<br/>单遍 short[] AGC + 4频段 IIR 拆频"]
         SPK["手表扬声器<br/>16kHz UDP 乱序丢弃"]
-        NOMI["NOMI 单色流体引擎<br/>81点LUT · 说话硬锁定 · 画布自愈"]
+        NOMI["NOMI 伴听 + 9 胶囊频谱可视化<br/>81点LUT · 统一无冲突单态 · 画布自愈"]
     end
 
     subgraph Link["三模零开销链路"]
@@ -62,17 +62,17 @@ flowchart LR
         BT["蓝牙 SPP 纯麦<br/>Windows SDP 秒连"]
     end
 
-    subgraph PC["Windows 原生 C++20 伴侣 (299.5 KB)"]
+    subgraph PC["Windows 原生 C++20 伴侣 (300 KB)"]
         PI["无锁环形缓冲 + ±0.15% PI 晶振漂移重采样"]
-        WASAPI["事件驱动 Pro Audio WASAPI<br/>+ 7-tap FIR 抗混叠 Loopback"]
+        WASAPI["事件驱动 Pro Audio WASAPI<br/>(仅 Wi-Fi 按需开启 Loopback)"]
         VBC["VB-Cable 虚拟麦克风<br/>(CABLE Output)"]
     end
 
     MIC --> USB & WIFI & BT
+    MIC -. "本地零开销 4 频段能量" .-> NOMI
     USB & WIFI & BT --> PI --> WASAPI --> VBC
-    WASAPI -- "系统外放流 / 8B 播放状态包" --> USB & WIFI & BT
-    WIFI --> SPK
-    USB & WIFI & BT --> NOMI
+    WASAPI -- "仅 Wi-Fi 项链模式回传" --> WIFI --> SPK
+    SPK -. "Wi-Fi 外放频段" .-> NOMI
 ```
 
 ---
@@ -88,12 +88,12 @@ flowchart LR
 - **原生 C++20 PC 伴侣（`pc-companion-native/`）**：
   - 单一静态编译 `.exe` 仅 **299.5 KB**，零 Python/NumPy/Pillow/Tk 依赖、零解压冷启动。
   - **事件驱动 WASAPI（`Pro Audio` MMCSS）** + **±0.15% PI 晶振漂移微调重采样**：全天插底座挂机无定期丢包/爆音/断流。
-  - **全模式系统外放状态同步**：不仅 Wi-Fi 模式回传音频，USB / 蓝牙模式下也通过轻量级 8 字节状态包实时同步电脑外放电平，让表盘 NOMI 精准跟随 AI 说话（不影响全双工随时语音打断）。
+  - **按需内录、零额外开销**：仅在 Wi-Fi 项链模式连接时才按需启动 WASAPI Loopback，USB / 蓝牙模式下彻底关闭内录监听与额外状态包。
   - **零唤醒托盘**：隐藏到系统托盘后彻底停掉 UI 定时器（0 次/秒界面重绘），实测 48kHz 持续推流仅占 **0.31% 单核 CPU / 2.84 MB 私有内存**。
 - **手表端深度优化（`watch-app/`）**：
   - 按采样率动态校准的 **80Hz 一阶高通滤波**（16kHz / 48kHz 均精准 -3dB）+ 单遍零分配 `short[]` DSP 与 Padé `tanh` 软限幅。
   - **DTX 不连续传输**：静音或回声互锁期间停止发送全零 PCM，改发 6–8 字节心跳（每 350ms 一次），流量降低 >2,000×。
-  - **NOMI 说话状态硬锁定与防抖滞回**：系统发声期间锁定统一连贯的说话动效（700ms 词间保持 + 380ms 尾音防回声冷却），说话双小手与倾听侧耳手严格互斥，彻底消除边播边听造成的动效撕裂。
+  - **NOMI 伴听融合 + 本地 4 频段 9 胶囊频谱可视化**：手表端零分配 3 级 IIR 实时拆分低/中低/中高/高频能量，驱动下半屏 9 根冰白圆角胶囊柱与外围低音呼吸光环，上半屏 NOMI 眼睛随节拍轻晃微眯；统一单态彻底告别“听/说”状态打架，对人声对话、电脑音乐和环境音同样自然丝滑。
   - **渲染 LUT + 降温护屏**：预计算 81 点圆角超椭圆 LUT、37 点高斯波纹 LUT 与静态外环 `Path` 缓存；待机静默 / 静音自动降至 **1.5 FPS** 深度降温（保持独立 `SurfaceView` + 毫秒级画布自愈看门狗，根治 Wear 3100 `SurfaceFlinger` 卡死）。
 
 ### 3. 真机实测对比（Windows 11 + 小米手表 Wear 3100）

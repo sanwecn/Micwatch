@@ -60,7 +60,7 @@ public class AudioBridgeService extends Service {
 
     public interface BridgeCallback {
         void onConnectionChanged(boolean connected, String peerInfo);
-        void onAudioLevels(float micRms, float spkRms);
+        void onAudioLevels(float level, float bass, float lowMid, float highMid, float treble);
         void onMuteChanged(boolean muted);
     }
 
@@ -80,8 +80,16 @@ public class AudioBridgeService extends Service {
     private volatile float lastMicRms = 0f;
     private volatile float lastSpkRms = 0f;
     private volatile long lastSpkActiveMs = 0L;
-    private volatile long lastRemoteSpkUpdateMs = 0L;
     private float echoReleaseGain = 1.0f;
+
+    // Zero-alloc 4-band IIR energy split (Bass / Low-Mid / High-Mid / Treble)
+    private float lpAlpha1 = 0.028f;
+    private float lpAlpha2 = 0.105f;
+    private float lpAlpha3 = 0.270f;
+    private float micLp1 = 0f, micLp2 = 0f, micLp3 = 0f;
+    private float spkLp1 = 0f, spkLp2 = 0f, spkLp3 = 0f;
+    private volatile float micBand0 = 0f, micBand1 = 0f, micBand2 = 0f, micBand3 = 0f;
+    private volatile float spkBand0 = 0f, spkBand1 = 0f, spkBand2 = 0f, spkBand3 = 0f;
 
     // Sample-rate-calibrated 80Hz HPF & AGC state (zero per-frame allocations)
     private float hpAlpha = 0.9896f;
@@ -231,7 +239,7 @@ public class AudioBridgeService extends Service {
         running.set(false);
         currentMode = Mode.NONE;
         notifyConnected(false, "");
-        notifyLevels(0f, 0f);
+        notifySpectrum(0f, 0f, 0f, 0f, 0f);
 
         closeQuietly(usbClientSocket);
         closeQuietly(usbServerSocket);
@@ -348,23 +356,13 @@ public class AudioBridgeService extends Service {
                     if (b1 != Protocol.MAGIC_1) continue;
                     int type = dis.readUnsignedByte();
                     int flags = dis.readUnsignedByte();
-                    int spkByte = dis.readUnsignedByte();
+                    dis.readUnsignedByte();
                     dis.readUnsignedByte();
                     int len = dis.readUnsignedShort();
                     if (len > 4096) break;
                     if (len > 0) dis.skipBytes(len);
                     if (type == Protocol.TYPE_CTRL) {
                         handleControlFlags(flags);
-                    } else if (type == Protocol.TYPE_SPK_AUDIO) {
-                        long nowCtrl = System.currentTimeMillis();
-                        boolean spkActive = (flags & Protocol.FLAG_SPK_ACTIVE) != 0;
-                        float remoteSpk = spkActive ? Math.max(0.08f, (spkByte & 0xFF) / 255.0f) : 0f;
-                        lastSpkRms = remoteSpk;
-                        lastRemoteSpkUpdateMs = nowCtrl;
-                        if (spkActive) {
-                            lastSpkActiveMs = nowCtrl;
-                        }
-                        notifyLevels(lastMicRms, remoteSpk);
                     }
                 }
             } catch (IOException ignored) {
@@ -427,14 +425,11 @@ public class AudioBridgeService extends Service {
                 }
 
                 long now = System.currentTimeMillis();
-                float activeSpk = (now - lastRemoteSpkUpdateMs <= 550L) ? lastSpkRms : 0f;
-                if (activeSpk == 0f) lastSpkRms = 0f;
-
                 byte flags = (byte) ((muted ? Protocol.FLAG_MUTED : 0) | (duplex ? Protocol.FLAG_DUPLEX : 0));
                 if (muted) {
                     // DTX: send 8-byte heartbeat every 350ms instead of 96 KB/s zero PCM
                     lastMicRms = 0f;
-                    notifyLevels(0f, activeSpk);
+                    notifySpectrum(0f, 0f, 0f, 0f, 0f);
                     if (now - lastDtxHbMs >= DTX_HEARTBEAT_MS) {
                         lastDtxHbMs = now;
                         hbPacket[3] = flags;
@@ -447,7 +442,7 @@ public class AudioBridgeService extends Service {
 
                 float rms = processShortsToLeBytes(pcmShorts, samples, audioPacket, 8, micGain, 1.0f);
                 lastMicRms = rms;
-                notifyLevels(rms, activeSpk);
+                notifySpectrum(rms, micBand0, micBand1, micBand2, micBand3);
 
                 audioPacket[3] = flags;
                 audioPacket[4] = battPct;
@@ -461,7 +456,7 @@ public class AudioBridgeService extends Service {
                 try { recorder.stop(); } catch (Exception ignored) {}
                 try { recorder.release(); } catch (Exception ignored) {}
             }
-            notifyLevels(0f, 0f);
+            notifySpectrum(0f, 0f, 0f, 0f, 0f);
         }
     }
 
@@ -569,7 +564,11 @@ public class AudioBridgeService extends Service {
                     // DTX during mute or speaker echo-interlock: zero radio spam & freeze AGC
                     lastMicRms = 0f;
                     echoReleaseGain = 0f;
-                    notifyLevels(0f, lastSpkRms);
+                    if (!muted && echoSuppressed) {
+                        notifySpectrum(lastSpkRms, spkBand0, spkBand1, spkBand2, spkBand3);
+                    } else {
+                        notifySpectrum(0f, 0f, 0f, 0f, 0f);
+                    }
                     if (peer != null && (now - lastDtxHbMs) >= DTX_HEARTBEAT_MS) {
                         lastDtxHbMs = now;
                         seq = (seq + 1) & 0xFFFF;
@@ -591,7 +590,7 @@ public class AudioBridgeService extends Service {
                 }
                 float micRms = processShortsToLeBytes(pcmShorts, samples, audioPkt, 6, micGain, echoReleaseGain);
                 lastMicRms = micRms;
-                notifyLevels(lastMicRms, lastSpkRms);
+                notifySpectrum(micRms, micBand0, micBand1, micBand2, micBand3);
 
                 if (peer != null) {
                     seq = (seq + 1) & 0xFFFF;
@@ -714,7 +713,7 @@ public class AudioBridgeService extends Service {
                     lastSeq = seq;
 
                     int pcmLen = len - 6;
-                    float spkRms = computeRms(rxBuf, 6, pcmLen);
+                    float spkRms = computeSpkRmsAndBands(rxBuf, 6, pcmLen);
                     lastSpkRms = spkRms;
                     lastAudioMs = nowMs;
                     if (spkRms > 0.012f) {
@@ -729,11 +728,13 @@ public class AudioBridgeService extends Service {
                 } else if (type == Protocol.TYPE_HEARTBEAT) {
                     if (nowMs - lastAudioMs > 380L) {
                         lastSpkRms = 0f;
+                        spkBand0 = spkBand1 = spkBand2 = spkBand3 = 0f;
                     }
                 }
             } catch (SocketTimeoutException e) {
                 if (System.currentTimeMillis() - lastAudioMs > 380L) {
                     lastSpkRms = 0f;
+                    spkBand0 = spkBand1 = spkBand2 = spkBand3 = 0f;
                 }
             } catch (IOException e) {
                 if (!running.get()) break;
@@ -750,6 +751,18 @@ public class AudioBridgeService extends Service {
         hpPrevOut = 0f;
         agcEnv = 0.005f;
         echoReleaseGain = 1.0f;
+
+        // Exact 1-pole RC lowpass crossover coefficients (~220Hz, ~900Hz, ~2800Hz) for 4-band visualizer
+        double w1 = 2.0 * Math.PI * 220.0 / sampleRate;
+        double w2 = 2.0 * Math.PI * 900.0 / sampleRate;
+        double w3 = 2.0 * Math.PI * 2800.0 / sampleRate;
+        lpAlpha1 = (float) (w1 / (1.0 + w1));
+        lpAlpha2 = (float) (w2 / (1.0 + w2));
+        lpAlpha3 = (float) (w3 / (1.0 + w3));
+        micLp1 = micLp2 = micLp3 = 0f;
+        spkLp1 = spkLp2 = spkLp3 = 0f;
+        micBand0 = micBand1 = micBand2 = micBand3 = 0f;
+        spkBand0 = spkBand1 = spkBand2 = spkBand3 = 0f;
     }
 
     private void setupDuplexAudioRouting() {
@@ -831,6 +844,9 @@ public class AudioBridgeService extends Service {
         }
 
         float outSumSq = 0f;
+        float sB0 = 0f, sB1 = 0f, sB2 = 0f, sB3 = 0f;
+        final float a1 = lpAlpha1, a2 = lpAlpha2, a3 = lpAlpha3;
+        float l1 = micLp1, l2 = micLp2, l3 = micLp3;
         int o = dstOffset;
         for (int s = 0; s < samples; s++) {
             float x = hpBuf[s] * effGain;
@@ -849,21 +865,73 @@ public class AudioBridgeService extends Service {
             dst[o++] = (byte) (outS & 0xFF);
             dst[o++] = (byte) ((outS >> 8) & 0xFF);
             outSumSq += limited * limited;
+
+            // Zero-alloc 4-band IIR crossover split (Bass / Low-Mid / High-Mid / Treble)
+            l1 += a1 * (limited - l1);
+            l2 += a2 * (limited - l2);
+            l3 += a3 * (limited - l3);
+            float b0 = l1;
+            float b1 = l2 - l1;
+            float b2 = l3 - l2;
+            float b3 = limited - l3;
+            sB0 += b0 * b0;
+            sB1 += b1 * b1;
+            sB2 += b2 * b2;
+            sB3 += b3 * b3;
         }
-        return (float) Math.sqrt(outSumSq / samples);
+        micLp1 = l1;
+        micLp2 = l2;
+        micLp3 = l3;
+        float invN = 1.0f / samples;
+        // Perceptual sqrt-like compression so normal speech & desk music visibly drive all 4 bands
+        float r0 = Math.max(0f, (float) Math.sqrt(sB0 * invN) * 5.2f - 0.04f);
+        float r1 = Math.max(0f, (float) Math.sqrt(sB1 * invN) * 5.8f - 0.04f);
+        float r2 = Math.max(0f, (float) Math.sqrt(sB2 * invN) * 7.2f - 0.04f);
+        float r3 = Math.max(0f, (float) Math.sqrt(sB3 * invN) * 9.2f - 0.04f);
+        micBand0 = Math.min(1.0f, (float) Math.sqrt(r0));
+        micBand1 = Math.min(1.0f, (float) Math.sqrt(r1));
+        micBand2 = Math.min(1.0f, (float) Math.sqrt(r2));
+        micBand3 = Math.min(1.0f, (float) Math.sqrt(r3));
+        return (float) Math.sqrt(outSumSq * invN);
     }
 
-    private float computeRms(byte[] buf, int offset, int len) {
-        double sumSq = 0.0;
-        int samples = len / 2;
+    private float computeSpkRmsAndBands(byte[] buf, int offset, int len) {
+        float sumSq = 0f;
+        float sB0 = 0f, sB1 = 0f, sB2 = 0f, sB3 = 0f;
+        final float a1 = lpAlpha1, a2 = lpAlpha2, a3 = lpAlpha3;
+        float l1 = spkLp1, l2 = spkLp2, l3 = spkLp3;
+        int samples = Math.max(1, len / 2);
+        final float inv32768 = 1.0f / 32768.0f;
         for (int i = offset; i < offset + len - 1; i += 2) {
             int lo = buf[i] & 0xFF;
             int hi = buf[i + 1];
-            int s = (hi << 8) | lo;
-            double norm = s / 32768.0;
-            sumSq += norm * norm;
+            float v = ((hi << 8) | lo) * inv32768;
+            sumSq += v * v;
+            l1 += a1 * (v - l1);
+            l2 += a2 * (v - l2);
+            l3 += a3 * (v - l3);
+            float b0 = l1;
+            float b1 = l2 - l1;
+            float b2 = l3 - l2;
+            float b3 = v - l3;
+            sB0 += b0 * b0;
+            sB1 += b1 * b1;
+            sB2 += b2 * b2;
+            sB3 += b3 * b3;
         }
-        return (float) Math.sqrt(sumSq / Math.max(1, samples));
+        spkLp1 = l1;
+        spkLp2 = l2;
+        spkLp3 = l3;
+        float invN = 1.0f / samples;
+        float r0 = Math.max(0f, (float) Math.sqrt(sB0 * invN) * 5.2f - 0.04f);
+        float r1 = Math.max(0f, (float) Math.sqrt(sB1 * invN) * 5.8f - 0.04f);
+        float r2 = Math.max(0f, (float) Math.sqrt(sB2 * invN) * 7.2f - 0.04f);
+        float r3 = Math.max(0f, (float) Math.sqrt(sB3 * invN) * 9.2f - 0.04f);
+        spkBand0 = Math.min(1.0f, (float) Math.sqrt(r0));
+        spkBand1 = Math.min(1.0f, (float) Math.sqrt(r1));
+        spkBand2 = Math.min(1.0f, (float) Math.sqrt(r2));
+        spkBand3 = Math.min(1.0f, (float) Math.sqrt(r3));
+        return (float) Math.sqrt(sumSq * invN);
     }
 
     private int getBatteryPercent() {
@@ -881,9 +949,9 @@ public class AudioBridgeService extends Service {
         if (cb != null) cb.onConnectionChanged(conn, info);
     }
 
-    private void notifyLevels(float mic, float spk) {
+    private void notifySpectrum(float level, float b0, float b1, float b2, float b3) {
         BridgeCallback cb = callback;
-        if (cb != null) cb.onAudioLevels(mic, spk);
+        if (cb != null) cb.onAudioLevels(level, b0, b1, b2, b3);
     }
 
     private void createNotificationChannel() {

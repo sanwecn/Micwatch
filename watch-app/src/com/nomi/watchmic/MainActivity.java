@@ -309,8 +309,8 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
     }
 
     @Override
-    public void onAudioLevels(float micRms, float spkRms) {
-        nomiFaceView.updateAudioLevels(micRms, spkRms);
+    public void onAudioLevels(float level, float bass, float lowMid, float highMid, float treble) {
+        nomiFaceView.updateAudioSpectrum(level, bass, lowMid, highMid, treble);
     }
 
     @Override
