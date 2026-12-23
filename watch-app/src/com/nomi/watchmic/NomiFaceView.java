@@ -1074,12 +1074,12 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
             p.setShader(new RadialGradient(
                     sz * 0.5f, sz * 0.5f, sz * 0.5f,
                     new int[]{
-                            Color.argb(195, 195, 232, 255),
-                            Color.argb(135, 86, 174, 255),
-                            Color.argb(65, 58, 108, 245),
-                            Color.argb(0, 20, 40, 120)
+                            Color.argb(185, 236, 238, 242),
+                            Color.argb(110, 148, 152, 158),
+                            Color.argb(46, 76, 80, 86),
+                            Color.argb(0, 18, 18, 20)
                     },
-                    new float[]{0.0f, 0.36f, 0.68f, 1.0f},
+                    new float[]{0.0f, 0.38f, 0.70f, 1.0f},
                     Shader.TileMode.CLAMP
             ));
             c.drawCircle(sz * 0.5f, sz * 0.5f, sz * 0.5f, p);
@@ -1097,12 +1097,12 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
             p.setShader(new RadialGradient(
                     sz * 0.5f, sz * 0.5f, sz * 0.5f,
                     new int[]{
-                            Color.argb(245, 255, 255, 255),
-                            Color.argb(185, 214, 240, 255),
-                            Color.argb(60, 118, 200, 255),
-                            Color.argb(0, 72, 145, 255)
+                            Color.argb(248, 255, 255, 255),
+                            Color.argb(180, 224, 226, 230),
+                            Color.argb(52, 138, 142, 148),
+                            Color.argb(0, 56, 58, 62)
                     },
-                    new float[]{0.0f, 0.34f, 0.70f, 1.0f},
+                    new float[]{0.0f, 0.36f, 0.70f, 1.0f},
                     Shader.TileMode.CLAMP
             ));
             c.drawCircle(sz * 0.5f, sz * 0.5f, sz * 0.5f, p);
@@ -1257,7 +1257,7 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
         tempRect.set(cx - auraR, cy - auraR, cx + auraR, cy + auraR);
         canvas.drawBitmap(getOrCreateOrbAuraSprite(), null, tempRect, spritePaint);
 
-        // 2. Outer Deep Astral-Blue Liquid Lobe (driven by Bass + Low-Mid)
+        // 2. Outer Deep Graphite-Gray Liquid Lobe (driven by Bass + Low-Mid)
         float bAmp = (5f + smoothBass * 18f) * bloom;
         float lmAmp = (4f + smoothLowMid * 15f) * bloom;
         float hmAmp = (3f + smoothHighMid * 13f) * bloom;
@@ -1266,36 +1266,36 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
         buildOrbLobePath(wavePath, cx, cy, baseR * 0.96f,
                 bAmp * 1.15f, lmAmp * 0.70f, hmAmp * 0.35f, trAmp * 0.20f,
                 vizPhase * 0.85f, -vizPhase * 1.15f, vizPhase * 1.55f, -vizPhase * 1.95f);
-        orbFillPaint.setColor(Color.rgb(48, 128, 255));
-        orbFillPaint.setAlpha(Math.round(baseAlpha * vis * 0.46f));
+        orbFillPaint.setColor(Color.rgb(96, 100, 106));
+        orbFillPaint.setAlpha(Math.round(baseAlpha * vis * 0.44f));
         canvas.drawPath(wavePath, orbFillPaint);
 
-        // 3. Mid Counter-Rotating Iridescent Periwinkle-Violet Liquid Lobe (organic 3D swirl)
+        // 3. Mid Counter-Rotating Silver-Gray Liquid Lobe (organic 3D swirl)
         float offX1 = (float) Math.cos(vizPhase * 0.70f) * (8f + smoothLowMid * 12f) * bloom;
         float offY1 = (float) Math.sin(vizPhase * 0.62f) * (8f + smoothLowMid * 12f) * bloom;
         buildOrbLobePath(wavePath, cx + offX1, cy + offY1, baseR * 0.87f,
                 lmAmp * 0.90f, bAmp * 0.85f, trAmp * 0.45f, hmAmp * 0.35f,
                 -vizPhase * 1.05f + 1.2f, vizPhase * 1.40f + 0.6f, -vizPhase * 1.75f, vizPhase * 2.15f);
-        orbFillPaint.setColor(Color.rgb(122, 142, 255));
-        orbFillPaint.setAlpha(Math.round(baseAlpha * vis * 0.40f));
+        orbFillPaint.setColor(Color.rgb(148, 152, 158));
+        orbFillPaint.setAlpha(Math.round(baseAlpha * vis * 0.38f));
         canvas.drawPath(wavePath, orbFillPaint);
 
-        // 4. Luminous Sky-Cyan Liquid Veil (driven by Mid + High-Mid)
+        // 4. Soft Mist-Silver Liquid Veil (driven by Mid + High-Mid)
         float offX2 = (float) Math.sin(vizPhase * 0.82f + 1.4f) * (7f + smoothHighMid * 11f) * bloom;
         float offY2 = (float) Math.cos(vizPhase * 0.74f + 0.9f) * (7f + smoothHighMid * 11f) * bloom;
         buildOrbLobePath(wavePath, cx + offX2, cy + offY2, baseR * 0.79f,
                 hmAmp * 0.85f, lmAmp * 0.85f, bAmp * 0.45f, trAmp * 0.55f,
                 vizPhase * 1.25f + 2.1f, -vizPhase * 1.65f + 1.7f, vizPhase * 2.05f, -vizPhase * 2.40f);
-        orbFillPaint.setColor(Color.rgb(118, 214, 255));
-        orbFillPaint.setAlpha(Math.round(baseAlpha * vis * 0.48f));
+        orbFillPaint.setColor(Color.rgb(198, 202, 208));
+        orbFillPaint.setAlpha(Math.round(baseAlpha * vis * 0.44f));
         canvas.drawPath(wavePath, orbFillPaint);
 
-        // 5. Crisp Luminous Ice-White Inner Liquid Nucleus (driven by High-Mid + Treble)
+        // 5. Crisp Pure-White Inner Liquid Nucleus (driven by High-Mid + Treble)
         buildOrbLobePath(wavePath, cx - offX1 * 0.35f, cy - offY1 * 0.35f, baseR * 0.62f,
                 bAmp * 0.50f, hmAmp * 0.75f, trAmp * 0.70f, trAmp * 0.45f,
                 -vizPhase * 1.45f + 0.4f, vizPhase * 1.90f + 2.5f, -vizPhase * 2.35f, vizPhase * 2.80f);
-        orbFillPaint.setColor(Color.rgb(228, 245, 255));
-        orbFillPaint.setAlpha(Math.round(baseAlpha * vis * (0.58f + 0.25f * energy)));
+        orbFillPaint.setColor(Color.rgb(242, 244, 246));
+        orbFillPaint.setAlpha(Math.round(baseAlpha * vis * (0.56f + 0.24f * energy)));
         canvas.drawPath(wavePath, orbFillPaint);
 
         // 6. Drifting 3D Spherical Specular Core Sprite (makes the orb feel like glowing liquid light!)
