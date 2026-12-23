@@ -522,13 +522,26 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         break;
     }
 
-    case WM_CTLCOLORSTATIC:
-    case WM_CTLCOLORBTN: {
+    case WM_CTLCOLORSTATIC: {
         if (app) {
             HDC hdc = reinterpret_cast<HDC>(wParam);
             SetTextColor(hdc, kColText);
             SetBkColor(hdc, kColBg);
             return reinterpret_cast<LRESULT>(app->hBrBg);
+        }
+        break;
+    }
+
+    case WM_CTLCOLORBTN: {
+        if (app) {
+            HWND ctl = reinterpret_cast<HWND>(lParam);
+            LONG st = GetWindowLongW(ctl, GWL_STYLE) & BS_TYPEMASK;
+            if (st != BS_PUSHBUTTON && st != BS_DEFPUSHBUTTON) {
+                HDC hdc = reinterpret_cast<HDC>(wParam);
+                SetTextColor(hdc, kColText);
+                SetBkColor(hdc, kColBg);
+                return reinterpret_cast<LRESULT>(app->hBrBg);
+            }
         }
         break;
     }
