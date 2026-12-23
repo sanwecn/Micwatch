@@ -54,10 +54,14 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
     private static final int HALO_STEPS = 80;
     private static final float[] SQUIRCLE_UX = new float[HALO_STEPS + 1];
     private static final float[] SQUIRCLE_UY = new float[HALO_STEPS + 1];
+    private static final float[] CIRCLE_UX = new float[HALO_STEPS + 1];
+    private static final float[] CIRCLE_UY = new float[HALO_STEPS + 1];
     private static final float[] HARM_SIN2 = new float[HALO_STEPS + 1];
     private static final float[] HARM_COS2 = new float[HALO_STEPS + 1];
     private static final float[] HARM_SIN3 = new float[HALO_STEPS + 1];
     private static final float[] HARM_COS3 = new float[HALO_STEPS + 1];
+    private static final float[] HARM_SIN4 = new float[HALO_STEPS + 1];
+    private static final float[] HARM_COS4 = new float[HALO_STEPS + 1];
     private static final float[] HARM_SIN5 = new float[HALO_STEPS + 1];
     private static final float[] HARM_COS5 = new float[HALO_STEPS + 1];
 
@@ -80,10 +84,14 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
             double st = Math.sin(theta);
             SQUIRCLE_UX[i] = (float) (Math.signum(ct) * Math.pow(Math.abs(ct), exp));
             SQUIRCLE_UY[i] = (float) (Math.signum(st) * Math.pow(Math.abs(st), exp));
+            CIRCLE_UX[i] = (float) ct;
+            CIRCLE_UY[i] = (float) st;
             HARM_SIN2[i] = (float) Math.sin(2.0 * theta);
             HARM_COS2[i] = (float) Math.cos(2.0 * theta);
             HARM_SIN3[i] = (float) Math.sin(3.0 * theta);
             HARM_COS3[i] = (float) Math.cos(3.0 * theta);
+            HARM_SIN4[i] = (float) Math.sin(4.0 * theta);
+            HARM_COS4[i] = (float) Math.cos(4.0 * theta);
             HARM_SIN5[i] = (float) Math.sin(5.0 * theta);
             HARM_COS5[i] = (float) Math.cos(5.0 * theta);
         }
@@ -110,6 +118,7 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
     private final Paint arcPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint handFillPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint handStrokePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint orbFillPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint textPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
 
     private final Path tempPath = new Path();
@@ -121,6 +130,8 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
     private SweepGradient cometShader;
     private float cometCx = -1f, cometCy = -1f;
     private Bitmap eyeGlowSprite;
+    private Bitmap orbAuraSprite;
+    private Bitmap orbCoreSprite;
     private final Paint spritePaint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
 
     private final Object surfaceLock = new Object();
@@ -149,15 +160,15 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
     private volatile long lastActivityMs = SystemClock.uptimeMillis();
     private long lastFrameMs = SystemClock.uptimeMillis();
 
-    // Full-screen fluid spectrum visualizer physics (clean cross-fade with NOMI — zero uncanny valley)
-    private static final int VIZ_BARS = 11;
+    // Full-screen AI liquid audio orb physics (zero white border, edge-to-edge screen presence)
     private static final long AUDIO_HOLD_MS = 780L;
     private float smoothLevel = 0f;
     private float smoothBass = 0f;
+    private float smoothLowMid = 0f;
+    private float smoothHighMid = 0f;
+    private float smoothTreble = 0f;
     private float audioBlend = 0f;
     private long lastAudioSignalMs = 0L;
-    private final float[] barLevels = new float[VIZ_BARS];
-    private final float[] peakLevels = new float[VIZ_BARS];
     private float vizPhase = 0f;
 
     private float muteBlend = 0f;
@@ -246,6 +257,8 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
         handStrokePaint.setColor(COLOR_FG);
         handStrokePaint.setStrokeCap(Paint.Cap.ROUND);
         handStrokePaint.setStrokeJoin(Paint.Join.ROUND);
+
+        orbFillPaint.setStyle(Paint.Style.FILL);
 
         textPaint.setColor(COLOR_FG);
         textPaint.setTextAlign(Paint.Align.CENTER);
@@ -511,8 +524,10 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
 
         float lvlRate = lvlIn > smoothLevel ? 20f : 5.8f;
         smoothLevel += (lvlIn - smoothLevel) * Math.min(1f, dt * lvlRate);
-        float bassRate = b0 > smoothBass ? 22f : 6.0f;
-        smoothBass += (b0 - smoothBass) * Math.min(1f, dt * bassRate);
+        smoothBass += (b0 - smoothBass) * Math.min(1f, dt * (b0 > smoothBass ? 22f : 5.5f));
+        smoothLowMid += (b1 - smoothLowMid) * Math.min(1f, dt * (b1 > smoothLowMid ? 22f : 6.0f));
+        smoothHighMid += (b2 - smoothHighMid) * Math.min(1f, dt * (b2 > smoothHighMid ? 24f : 6.5f));
+        smoothTreble += (b3 - smoothTreble) * Math.min(1f, dt * (b3 > smoothTreble ? 26f : 7.5f));
 
         if (connected && !muted && lvlIn > 0.032f) {
             lastAudioSignalMs = now;
@@ -526,51 +541,15 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
             activeExpr = EXPR_NONE;
         }
 
-        audioBlend = approach(audioBlend, isAudioActive ? 1f : 0f, dt, isAudioActive ? 6.5f : 3.0f);
+        audioBlend = approach(audioBlend, isAudioActive ? 1f : 0f, dt, isAudioActive ? 6.2f : 2.8f);
         muteBlend = approach(muteBlend, muted ? 1f : 0f, dt, 7.0f);
         connectBlend = approach(connectBlend, connected ? 1f : 0f, dt, 4.5f);
         waveBlend = approach(waveBlend, isWaving ? 1f : 0f, dt, isWaving ? 8.0f : 5.0f);
 
-        // Advance continuous fluid wave phases
-        vizPhase += dt * (2.8f + smoothLevel * 5.8f);
-        ribbonPhase += dt * (3.6f + smoothLevel * 7.2f);
-        haloPhase += dt * (2.0f + smoothBass * 4.8f);
-
-        // Map 4 real IIR frequency bands symmetrically onto 11 slender spectrum bars + floating peaks
-        for (int i = 0; i < VIZ_BARS; i++) {
-            float rawTarget;
-            int dist = Math.abs(i - 5);
-            if (dist == 0) {
-                rawTarget = 0.96f * b0 + 0.18f * b1;
-            } else if (dist == 1) {
-                rawTarget = 0.70f * b0 + 0.42f * b1;
-            } else if (dist == 2) {
-                rawTarget = 0.32f * b0 + 0.72f * b1 + 0.18f * b2;
-            } else if (dist == 3) {
-                rawTarget = 0.16f * b1 + 0.76f * b2 + 0.24f * b3;
-            } else if (dist == 4) {
-                rawTarget = 0.36f * b2 + 0.72f * b3;
-            } else {
-                rawTarget = 0.20f * b2 + 0.88f * b3;
-            }
-            // Organic phase wave so sustained tones ripple gracefully across the 11 bars
-            float shimmer = 0.86f + 0.14f * (float) Math.sin(vizPhase * 2.5f + i * 0.78f);
-            float target = Math.min(1f, rawTarget * shimmer);
-            if (isAudioActive) {
-                target = Math.max(target, 0.05f * (1f - dist * 0.11f));
-            } else {
-                target = 0f;
-            }
-            float rate = (target > barLevels[i]) ? 24.0f : 6.0f;
-            barLevels[i] += (target - barLevels[i]) * Math.min(1f, dt * rate);
-
-            // Floating peak-hold bead with gentle gravity fall
-            if (barLevels[i] >= peakLevels[i]) {
-                peakLevels[i] = barLevels[i];
-            } else {
-                peakLevels[i] = Math.max(barLevels[i], peakLevels[i] - dt * 0.55f);
-            }
-        }
+        // Advance continuous liquid orb phases
+        vizPhase += dt * (1.8f + smoothLevel * 4.2f + smoothBass * 1.8f);
+        ribbonPhase += dt * (2.6f + smoothHighMid * 4.5f);
+        haloPhase += dt * (1.6f + smoothBass * 3.5f);
 
         boolean shouldSleep = connected && !muted && !isAudioActive && !isWaving
                 && (now - lastActivityMs > IDLE_SLEEP_DELAY_MS)
@@ -743,16 +722,16 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
         float lum = 1.0f - 0.50f * sleepBlend;
         int baseAlpha = Math.max(85, Math.min(255, Math.round(lum * 255f)));
 
-        // 1. 368x448 Full-Screen Rounded-Square NIO NOMI Halo Layer
+        // 1. Connecting Comet Only (zero white border once connected!)
         drawNomiHalo(canvas, faceCx, faceCy, haloHalfW, haloHalfH, tSec, breatheWave, baseAlpha);
 
-        // Mutually-exclusive cross-fade: NOMI fades out completely BEFORE full-screen visualizer fades in!
+        // Mutually-exclusive cross-fade: NOMI fades out completely BEFORE AI Liquid Orb blooms edge-to-edge!
         float nomiVis = Math.max(0f, Math.min(1f, 1f - audioBlend * 1.45f));
-        float vizVis = Math.max(0f, Math.min(1f, (audioBlend - 0.22f) / 0.78f));
+        float vizVis = Math.max(0f, Math.min(1f, (audioBlend - 0.18f) / 0.82f));
 
-        // 2A. Full-Screen Minimalist Fluid Spectrum Visualizer (when sound/music plays)
+        // 2A. Edge-to-Edge AI Assistant Liquid Audio Orb (zero white border, fills watch screen!)
         if (vizVis > 0.01f) {
-            drawFullScreenVisualizer(canvas, faceCx, faceCy, w * 0.74f, h, vizVis, baseAlpha);
+            drawAiAudioOrb(canvas, faceCx, faceCy, w, h, vizVis, baseAlpha);
         }
 
         // 2B. Pure Adorable NIO NOMI Face + Expressions + Non-Audio Gestures (when quiet)
@@ -1053,7 +1032,7 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
     }
 
     private void drawNomiHalo(Canvas canvas, float cx, float cy, float halfW, float halfH, double tSec, float breathe, int baseAlpha) {
-        // A. Connecting feathered SweepGradient comet gliding around cached rounded-square bezel
+        // Only draw subtle connecting comet while waiting for connection; ZERO white border once connected!
         if (connectBlend < 0.99f) {
             float disAlpha = 1f - connectBlend;
             if (cometShader == null) {
@@ -1084,40 +1063,79 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
             haloPaint.setShader(null);
             canvas.restore();
         }
+    }
 
-        // B. Full-Screen Rounded-Square Bass-Reactive Breathing Halo
-        if (audioBlend > 0.01f && connectBlend > 0.05f) {
-            float energy = Math.max(smoothBass, smoothLevel * 0.75f);
-            float waveAmp = (1.8f + Math.min(8.5f, energy * 14f)) * audioBlend;
-            float expand = breathe * 2.0f + Math.min(5.5f, smoothBass * 9.0f) * audioBlend;
-
-            buildAnimatedSquirclePath(wavePath, cx, cy, halfW + expand, halfH + expand, waveAmp, haloPhase);
-
-            float ringOpacity = connectBlend * audioBlend * (0.24f + Math.min(0.58f, energy * 1.1f));
-            haloGlowPaint.setStrokeWidth(13f);
-            haloGlowPaint.setAlpha(Math.round(baseAlpha * ringOpacity * 0.12f));
-            canvas.drawPath(wavePath, haloGlowPaint);
-
-            haloGlowPaint.setStrokeWidth(6.5f);
-            haloGlowPaint.setAlpha(Math.round(baseAlpha * ringOpacity * 0.26f));
-            canvas.drawPath(wavePath, haloGlowPaint);
-
-            haloPaint.setStrokeWidth(2.4f + Math.min(1.6f, smoothBass * 2.6f));
-            haloPaint.setAlpha(Math.round(baseAlpha * ringOpacity));
-            canvas.drawPath(wavePath, haloPaint);
-        } else if (connectBlend > 0.1f && muteBlend < 0.7f && sleepBlend < 0.7f) {
-            // Whisper-subtle rounded-square edge breath using cached static path (0 vertex rebuilds!)
-            float idleOpacity = connectBlend * (1f - muteBlend) * (1f - sleepBlend) * (0.07f + 0.04f * breathe);
-            ensureCachedStaticSquircle(halfW, halfH);
-            float sc = 1.0f + (breathe * 1.8f) / Math.max(1f, halfW);
-            canvas.save();
-            canvas.translate(cx, cy);
-            canvas.scale(sc, sc);
-            haloPaint.setStrokeWidth(1.6f);
-            haloPaint.setAlpha(Math.round(baseAlpha * idleOpacity));
-            canvas.drawPath(squircleUnitPath, haloPaint);
-            canvas.restore();
+    private Bitmap getOrCreateOrbAuraSprite() {
+        if (orbAuraSprite == null) {
+            int sz = 256;
+            Bitmap bmp = Bitmap.createBitmap(sz, sz, Bitmap.Config.ARGB_8888);
+            Canvas c = new Canvas(bmp);
+            Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+            p.setShader(new RadialGradient(
+                    sz * 0.5f, sz * 0.5f, sz * 0.5f,
+                    new int[]{
+                            Color.argb(195, 195, 232, 255),
+                            Color.argb(135, 86, 174, 255),
+                            Color.argb(65, 58, 108, 245),
+                            Color.argb(0, 20, 40, 120)
+                    },
+                    new float[]{0.0f, 0.36f, 0.68f, 1.0f},
+                    Shader.TileMode.CLAMP
+            ));
+            c.drawCircle(sz * 0.5f, sz * 0.5f, sz * 0.5f, p);
+            orbAuraSprite = bmp;
         }
+        return orbAuraSprite;
+    }
+
+    private Bitmap getOrCreateOrbCoreSprite() {
+        if (orbCoreSprite == null) {
+            int sz = 192;
+            Bitmap bmp = Bitmap.createBitmap(sz, sz, Bitmap.Config.ARGB_8888);
+            Canvas c = new Canvas(bmp);
+            Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+            p.setShader(new RadialGradient(
+                    sz * 0.5f, sz * 0.5f, sz * 0.5f,
+                    new int[]{
+                            Color.argb(245, 255, 255, 255),
+                            Color.argb(185, 214, 240, 255),
+                            Color.argb(60, 118, 200, 255),
+                            Color.argb(0, 72, 145, 255)
+                    },
+                    new float[]{0.0f, 0.34f, 0.70f, 1.0f},
+                    Shader.TileMode.CLAMP
+            ));
+            c.drawCircle(sz * 0.5f, sz * 0.5f, sz * 0.5f, p);
+            orbCoreSprite = bmp;
+        }
+        return orbCoreSprite;
+    }
+
+    /**
+     * Builds an organic harmonic-deformed circular liquid plasma lobe using precomputed LUT
+     * + angle-addition trig identities (0 Math.sin/cos calls inside the 81-vertex loop!).
+     */
+    private void buildOrbLobePath(Path out, float cx, float cy, float baseR,
+                                  float amp2, float amp3, float amp4, float amp5,
+                                  float p2, float p3, float p4, float p5) {
+        final float c2 = (float) Math.cos(p2), s2 = (float) Math.sin(p2);
+        final float c3 = (float) Math.cos(p3), s3 = (float) Math.sin(p3);
+        final float c4 = (float) Math.cos(p4), s4 = (float) Math.sin(p4);
+        final float c5 = (float) Math.cos(p5), s5 = (float) Math.sin(p5);
+
+        out.reset();
+        for (int i = 0; i <= HALO_STEPS; i++) {
+            float h2 = HARM_SIN2[i] * c2 + HARM_COS2[i] * s2;
+            float h3 = HARM_SIN3[i] * c3 + HARM_COS3[i] * s3;
+            float h4 = HARM_SIN4[i] * c4 + HARM_COS4[i] * s4;
+            float h5 = HARM_SIN5[i] * c5 + HARM_COS5[i] * s5;
+            float r = baseR + amp2 * h2 + amp3 * h3 + amp4 * h4 + amp5 * h5;
+            float px = cx + CIRCLE_UX[i] * r;
+            float py = cy + CIRCLE_UY[i] * r;
+            if (i == 0) out.moveTo(px, py);
+            else out.lineTo(px, py);
+        }
+        out.close();
     }
 
     private Bitmap getOrCreateEyeGlowSprite() {
@@ -1222,90 +1240,71 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
     }
 
     /**
-     * Full-screen monochrome fluid spectrum visualizer (zero face overlap, zero allocations).
-     * Combines a subtle dual-layer Gaussian fluid ribbon behind 11 slender symmetric bars + floating peaks.
+     * Edge-to-edge AI Assistant Liquid Audio Orb (ChatGPT Voice / Gemini Live / Siri inspired).
+     * Zero white border, fills ~90% of the 368x448 AMOLED screen with 4 layered volumetric plasma lobes
+     * + pre-baked ambient radial aura & 3D drifting specular liquid core. Zero per-frame allocations!
      */
-    private void drawFullScreenVisualizer(Canvas canvas, float cx, float cy, float totalWidth, int screenH, float vis, int baseAlpha) {
-        // 1. Background whisper-thin dual-layer fluid wave ribbon (LUT zero-trig)
-        float waveHalfW = totalWidth * 0.56f;
-        float amp = (8f + Math.min(34f, (smoothLevel * 0.65f + smoothBass * 0.45f) * 58f)) * vis;
+    private void drawAiAudioOrb(Canvas canvas, float cx, float cy, int w, int h, float vis, int baseAlpha) {
+        // Smooth bloom-in scale (0.42 -> 1.0)
+        float bloom = 0.42f + 0.58f * (1f - (1f - vis) * (1f - vis));
+        float maxR = Math.min(w, h) * 0.465f; // ~171px radius (~342px diameter filling 368px width!)
+        float energy = Math.min(1f, smoothLevel * 0.65f + smoothBass * 0.50f);
+        float baseR = maxR * (0.76f + 0.19f * energy) * bloom;
 
-        float cosP1 = (float) Math.cos(ribbonPhase);
-        float sinP1 = (float) Math.sin(ribbonPhase);
-        float p2 = -ribbonPhase * 1.45f;
-        float cosP2 = (float) Math.cos(p2);
-        float sinP2 = (float) Math.sin(p2);
+        // 1. Edge-to-edge soft atmospheric aura filling the entire 368x448 OLED canvas
+        float auraR = maxR * (1.18f + 0.20f * smoothBass) * bloom;
+        spritePaint.setAlpha(Math.round(baseAlpha * vis * (0.68f + 0.32f * energy)));
+        tempRect.set(cx - auraR, cy - auraR, cx + auraR, cy + auraR);
+        canvas.drawBitmap(getOrCreateOrbAuraSprite(), null, tempRect, spritePaint);
 
-        wavePath.reset();
-        for (int i = 0; i <= RIBBON_SEGS; i++) {
-            float s1 = RIBBON_S45[i] * cosP1 + RIBBON_C45[i] * sinP1;
-            float c2 = RIBBON_C80[i] * cosP2 - RIBBON_S80[i] * sinP2;
-            float y = cy + RIBBON_ENV1[i] * amp * (0.68f * s1 + 0.32f * c2);
-            float x = cx + RIBBON_U[i] * waveHalfW;
-            if (i == 0) wavePath.moveTo(x, y);
-            else wavePath.lineTo(x, y);
-        }
-        ribbonPaint.setStrokeWidth(2.4f);
-        ribbonPaint.setAlpha(Math.round(baseAlpha * 0.28f * vis));
-        canvas.drawPath(wavePath, ribbonPaint);
+        // 2. Outer Deep Astral-Blue Liquid Lobe (driven by Bass + Low-Mid)
+        float bAmp = (5f + smoothBass * 18f) * bloom;
+        float lmAmp = (4f + smoothLowMid * 15f) * bloom;
+        float hmAmp = (3f + smoothHighMid * 13f) * bloom;
+        float trAmp = (2f + smoothTreble * 11f) * bloom;
 
-        float pSec = -ribbonPhase * 1.15f + 1.1f;
-        float cosSec = (float) Math.cos(pSec);
-        float sinSec = (float) Math.sin(pSec);
-        wavePath.reset();
-        for (int i = 0; i <= RIBBON_SEGS; i++) {
-            float s = RIBBON_S52[i] * cosSec + RIBBON_C52[i] * sinSec;
-            float y = cy + RIBBON_ENV2[i] * amp * 0.72f * s;
-            float x = cx + RIBBON_U[i] * waveHalfW;
-            if (i == 0) wavePath.moveTo(x, y);
-            else wavePath.lineTo(x, y);
-        }
-        ribbonPaint.setStrokeWidth(1.6f);
-        ribbonPaint.setAlpha(Math.round(baseAlpha * 0.16f * vis));
-        canvas.drawPath(wavePath, ribbonPaint);
+        buildOrbLobePath(wavePath, cx, cy, baseR * 0.96f,
+                bAmp * 1.15f, lmAmp * 0.70f, hmAmp * 0.35f, trAmp * 0.20f,
+                vizPhase * 0.85f, -vizPhase * 1.15f, vizPhase * 1.55f, -vizPhase * 1.95f);
+        orbFillPaint.setColor(Color.rgb(48, 128, 255));
+        orbFillPaint.setAlpha(Math.round(baseAlpha * vis * 0.46f));
+        canvas.drawPath(wavePath, orbFillPaint);
 
-        // 2. 11 Slender Symmetric Monochrome Spectrum Bars + Floating Peak Beads
-        final float step = totalWidth / (VIZ_BARS - 1);
-        final float startX = cx - totalWidth * 0.5f;
-        final float barW = 8.0f;
-        final float halfW = barW * 0.5f;
-        final float maxCenterH = screenH * 0.48f; // ~215px tall at center on 368x448 screen
+        // 3. Mid Counter-Rotating Iridescent Periwinkle-Violet Liquid Lobe (organic 3D swirl)
+        float offX1 = (float) Math.cos(vizPhase * 0.70f) * (8f + smoothLowMid * 12f) * bloom;
+        float offY1 = (float) Math.sin(vizPhase * 0.62f) * (8f + smoothLowMid * 12f) * bloom;
+        buildOrbLobePath(wavePath, cx + offX1, cy + offY1, baseR * 0.87f,
+                lmAmp * 0.90f, bAmp * 0.85f, trAmp * 0.45f, hmAmp * 0.35f,
+                -vizPhase * 1.05f + 1.2f, vizPhase * 1.40f + 0.6f, -vizPhase * 1.75f, vizPhase * 2.15f);
+        orbFillPaint.setColor(Color.rgb(122, 142, 255));
+        orbFillPaint.setAlpha(Math.round(baseAlpha * vis * 0.40f));
+        canvas.drawPath(wavePath, orbFillPaint);
 
-        for (int i = 0; i < VIZ_BARS; i++) {
-            int dist = Math.abs(i - 5);
-            float maxBarH = maxCenterH * (1.0f - dist * 0.115f);
-            float minBarH = 12f;
-            float lvl = barLevels[i];
-            float barH = (minBarH + lvl * (maxBarH - minBarH)) * vis;
-            if (barH < 2f) continue;
+        // 4. Luminous Sky-Cyan Liquid Veil (driven by Mid + High-Mid)
+        float offX2 = (float) Math.sin(vizPhase * 0.82f + 1.4f) * (7f + smoothHighMid * 11f) * bloom;
+        float offY2 = (float) Math.cos(vizPhase * 0.74f + 0.9f) * (7f + smoothHighMid * 11f) * bloom;
+        buildOrbLobePath(wavePath, cx + offX2, cy + offY2, baseR * 0.79f,
+                hmAmp * 0.85f, lmAmp * 0.85f, bAmp * 0.45f, trAmp * 0.55f,
+                vizPhase * 1.25f + 2.1f, -vizPhase * 1.65f + 1.7f, vizPhase * 2.05f, -vizPhase * 2.40f);
+        orbFillPaint.setColor(Color.rgb(118, 214, 255));
+        orbFillPaint.setAlpha(Math.round(baseAlpha * vis * 0.48f));
+        canvas.drawPath(wavePath, orbFillPaint);
 
-            float halfH = barH * 0.5f;
-            float bx = startX + i * step;
+        // 5. Crisp Luminous Ice-White Inner Liquid Nucleus (driven by High-Mid + Treble)
+        buildOrbLobePath(wavePath, cx - offX1 * 0.35f, cy - offY1 * 0.35f, baseR * 0.62f,
+                bAmp * 0.50f, hmAmp * 0.75f, trAmp * 0.70f, trAmp * 0.45f,
+                -vizPhase * 1.45f + 0.4f, vizPhase * 1.90f + 2.5f, -vizPhase * 2.35f, vizPhase * 2.80f);
+        orbFillPaint.setColor(Color.rgb(228, 245, 255));
+        orbFillPaint.setAlpha(Math.round(baseAlpha * vis * (0.58f + 0.25f * energy)));
+        canvas.drawPath(wavePath, orbFillPaint);
 
-            float brightness = (0.62f + 0.38f * lvl) * (1.0f - dist * 0.055f) * vis;
-            int coreAlpha = Math.max(0, Math.min(255, Math.round(baseAlpha * brightness)));
-            int glowAlpha = Math.max(0, Math.min(255, Math.round(baseAlpha * brightness * 0.14f)));
-
-            // Soft outer glow
-            tempRect.set(bx - halfW - 3.0f, cy - halfH - 3.0f, bx + halfW + 3.0f, cy + halfH + 3.0f);
-            eyeGlowPaint.setAlpha(glowAlpha);
-            canvas.drawRoundRect(tempRect, halfW + 3.0f, halfW + 3.0f, eyeGlowPaint);
-
-            // Crisp slender monochrome pill
-            tempRect.set(bx - halfW, cy - halfH, bx + halfW, cy + halfH);
-            eyeCorePaint.setAlpha(coreAlpha);
-            canvas.drawRoundRect(tempRect, halfW, halfW, eyeCorePaint);
-
-            // Delicate floating top & bottom peak beads when peak leads the bar
-            float pk = peakLevels[i];
-            if (pk > lvl + 0.05f && pk > 0.12f) {
-                float pkHalfH = ((minBarH + pk * (maxBarH - minBarH)) * vis) * 0.5f + 7f;
-                int beadAlpha = Math.max(0, Math.min(255, Math.round(baseAlpha * 0.48f * vis * (1.0f - dist * 0.06f))));
-                eyeCorePaint.setAlpha(beadAlpha);
-                canvas.drawCircle(bx, cy - pkHalfH, 2.8f, eyeCorePaint);
-                canvas.drawCircle(bx, cy + pkHalfH, 2.8f, eyeCorePaint);
-            }
-        }
+        // 6. Drifting 3D Spherical Specular Core Sprite (makes the orb feel like glowing liquid light!)
+        float specX = cx + (float) Math.sin(vizPhase * 0.58f) * baseR * 0.20f;
+        float specY = cy - baseR * 0.14f + (float) Math.cos(vizPhase * 0.49f) * baseR * 0.14f;
+        float specR = baseR * (0.72f + 0.16f * smoothTreble);
+        spritePaint.setAlpha(Math.round(baseAlpha * vis * (0.76f + 0.22f * energy)));
+        tempRect.set(specX - specR, specY - specR, specX + specR, specY + specR);
+        canvas.drawBitmap(getOrCreateOrbCoreSprite(), null, tempRect, spritePaint);
     }
 
     private static float approach(float cur, float target, float dt, float speed) {
