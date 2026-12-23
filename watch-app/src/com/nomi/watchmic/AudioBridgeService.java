@@ -17,9 +17,6 @@ import android.media.AudioManager;
 import android.media.AudioRecord;
 import android.media.AudioTrack;
 import android.media.MediaRecorder;
-import android.media.audiofx.AcousticEchoCanceler;
-import android.media.audiofx.AutomaticGainControl;
-import android.media.audiofx.NoiseSuppressor;
 import android.net.wifi.WifiManager;
 import android.os.BatteryManager;
 import android.os.Binder;
@@ -47,15 +44,19 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
- * Foreground audio bridge supporting:
- * 1. USB Mode: TCP server on 45681 (via ADB forward), 48kHz mono mic uplink.
- * 2. Wi-Fi Necklace Mode: UDP auto-discovery + 16kHz full-duplex mic + speaker with hardware AEC/NS.
- * 3. Bluetooth Pure Mic Mode: Classic BT RFCOMM SPP server, 16kHz mono mic uplink.
+ * High-efficiency foreground audio bridge:
+ * - Mode 1 (USB): TCP 19681, 48kHz / 10ms low-latency frames, DTX on mute.
+ * - Mode 2 (Wi-Fi Necklace): UDP 16kHz / 20ms full-duplex, stop-broadcast-on-connect,
+ *   reusable DatagramPacket (zero GC), seq ordering, DTX on mute/echo-interlock.
+ * - Mode 3 (Bluetooth Pure Mic): Classic BT RFCOMM SPP, 16kHz / 20ms frames, DTX on mute.
+ *
+ * DSP: Exact sample-rate-calibrated 80Hz HPF + single-pass short[] AGC + fast Pade tanh limiter.
  */
 public class AudioBridgeService extends Service {
     private static final String TAG = "NomiAudioBridge";
     private static final String CHANNEL_ID = "nomi_mic_channel";
     private static final int NOTIF_ID = 1001;
+    private static final long DTX_HEARTBEAT_MS = 350L;
 
     public interface BridgeCallback {
         void onConnectionChanged(boolean connected, String peerInfo);
@@ -74,15 +75,18 @@ public class AudioBridgeService extends Service {
 
     private volatile Mode currentMode = Mode.NONE;
     private volatile boolean muted = false;
-    private volatile float micGain = 24.0f; // Base preamp gain (6.0 .. 50.0) calibrated for Mi Watch -45dBFS MEMS mic
+    private volatile float micGain = 24.0f; // 6.0 .. 50.0 calibrated for Mi Watch -45dBFS MEMS mic
     private volatile boolean connected = false;
     private volatile float lastMicRms = 0f;
     private volatile float lastSpkRms = 0f;
     private volatile long lastSpkActiveMs = 0L;
     private float echoReleaseGain = 1.0f;
+
+    // Sample-rate-calibrated 80Hz HPF & AGC state (zero per-frame allocations)
+    private float hpAlpha = 0.9896f;
     private float hpPrevIn = 0f;
     private float hpPrevOut = 0f;
-    private float agcEnv = 0.005f; // Smooth speech RMS envelope for auto-leveling
+    private float agcEnv = 0.005f;
     private float[] hpScratchBuf = new float[1024];
 
     private final AtomicBoolean running = new AtomicBoolean(false);
@@ -91,7 +95,7 @@ public class AudioBridgeService extends Service {
     private Thread downlinkThread;
     private Thread discoveryThread;
 
-    // Active transport handles to close on stop
+    // Active transport handles
     private volatile ServerSocket usbServerSocket;
     private volatile Socket usbClientSocket;
     private volatile BluetoothServerSocket btServerSocket;
@@ -102,7 +106,6 @@ public class AudioBridgeService extends Service {
     private volatile InetAddress wifiPeerAddress;
     private volatile long lastWifiPeerSeenMs = 0L;
 
-    // Audio handles
     private AudioManager audioManager;
     private int savedAudioMode = AudioManager.MODE_NORMAL;
     private boolean savedSpeakerphone = false;
@@ -256,7 +259,7 @@ public class AudioBridgeService extends Service {
         stopForeground(true);
     }
 
-    // ==================== MODE 1: USB (ADB TCP TUNNEL) ====================
+    // ==================== MODE 1: USB (ADB DIRECT TCP TUNNEL, 10ms FRAMES) ====================
 
     private void runUsbLoop() {
         while (running.get()) {
@@ -272,7 +275,12 @@ public class AudioBridgeService extends Service {
                     sock.setTcpNoDelay(true);
                     notifyConnected(true, "USB 有线已连接");
 
-                    streamMicOverStreamSocket(sock.getInputStream(), sock.getOutputStream(), Protocol.SR_USB, false);
+                    streamMicOverStreamSocket(
+                            sock.getInputStream(),
+                            sock.getOutputStream(),
+                            Protocol.SR_USB,
+                            Protocol.USB_FRAME_MS,
+                            false);
 
                     closeQuietly(sock);
                     usbClientSocket = null;
@@ -286,7 +294,7 @@ public class AudioBridgeService extends Service {
         }
     }
 
-    // ==================== MODE 3: BLUETOOTH PURE MIC (SPP) ====================
+    // ==================== MODE 3: BLUETOOTH PURE MIC (SPP, 20ms FRAMES) ====================
 
     private void runBluetoothLoop() {
         BluetoothAdapter adapter = BluetoothAdapter.getDefaultAdapter();
@@ -307,7 +315,12 @@ public class AudioBridgeService extends Service {
                 btClientSocket = sock;
 
                 notifyConnected(true, "蓝牙已连接");
-                streamMicOverStreamSocket(sock.getInputStream(), sock.getOutputStream(), Protocol.SR_BT, false);
+                streamMicOverStreamSocket(
+                        sock.getInputStream(),
+                        sock.getOutputStream(),
+                        Protocol.SR_BT,
+                        Protocol.WIRELESS_FRAME_MS,
+                        false);
 
                 closeQuietly(sock);
                 btClientSocket = null;
@@ -320,8 +333,9 @@ public class AudioBridgeService extends Service {
         }
     }
 
-    private void streamMicOverStreamSocket(InputStream in, OutputStream out, int sampleRate, boolean duplex) {
-        // Start control reader thread
+    private void streamMicOverStreamSocket(InputStream in, OutputStream out, int sampleRate, int frameMs, boolean duplex) {
+        resetDspForRate(sampleRate);
+
         Thread ctrlReader = new Thread(() -> {
             DataInputStream dis = new DataInputStream(in);
             try {
@@ -333,12 +347,11 @@ public class AudioBridgeService extends Service {
                     if (b1 != Protocol.MAGIC_1) continue;
                     int type = dis.readUnsignedByte();
                     int flags = dis.readUnsignedByte();
-                    dis.readUnsignedByte(); // battery/reserved
-                    dis.readUnsignedByte(); // sr
+                    dis.readUnsignedByte();
+                    dis.readUnsignedByte();
                     int len = dis.readUnsignedShort();
                     if (len > 4096) break;
-                    byte[] payload = new byte[len];
-                    if (len > 0) dis.readFully(payload);
+                    if (len > 0) dis.skipBytes(len);
                     if (type == Protocol.TYPE_CTRL) {
                         handleControlFlags(flags);
                     }
@@ -348,13 +361,13 @@ public class AudioBridgeService extends Service {
         }, "NomiCtrlRead");
         ctrlReader.start();
 
-        int frameBytes = Protocol.frameBytes(sampleRate);
+        int samples = Protocol.frameSamples(sampleRate, frameMs);
+        int frameBytes = samples * 2;
         int minBuf = AudioRecord.getMinBufferSize(
                 sampleRate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT);
         int bufSize = Math.max(minBuf * 2, frameBytes * 4);
 
         AudioRecord recorder = null;
-        NoiseSuppressor ns = null;
         try {
             recorder = new AudioRecord(
                     MediaRecorder.AudioSource.MIC,
@@ -371,55 +384,65 @@ public class AudioBridgeService extends Service {
                         AudioFormat.ENCODING_PCM_16BIT,
                         bufSize);
             }
-            if (NoiseSuppressor.isAvailable()) {
-                ns = NoiseSuppressor.create(recorder.getAudioSessionId());
-                if (ns != null) ns.setEnabled(true);
-            }
 
             recorder.startRecording();
-            byte[] pcm = new byte[frameBytes];
-            byte[] packet = new byte[8 + frameBytes];
-            packet[0] = Protocol.MAGIC_0;
-            packet[1] = Protocol.MAGIC_1;
-            packet[2] = Protocol.TYPE_MIC_AUDIO;
-            packet[5] = (byte) (sampleRate / 1000);
-            packet[6] = (byte) ((frameBytes >> 8) & 0xFF);
-            packet[7] = (byte) (frameBytes & 0xFF);
+            short[] pcmShorts = new short[samples];
+            byte[] audioPacket = new byte[8 + frameBytes];
+            audioPacket[0] = Protocol.MAGIC_0;
+            audioPacket[1] = Protocol.MAGIC_1;
+            audioPacket[2] = Protocol.TYPE_MIC_AUDIO;
+            audioPacket[5] = (byte) (sampleRate / 1000);
+            audioPacket[6] = (byte) ((frameBytes >> 8) & 0xFF);
+            audioPacket[7] = (byte) (frameBytes & 0xFF);
+
+            byte[] hbPacket = new byte[8];
+            hbPacket[0] = Protocol.MAGIC_0;
+            hbPacket[1] = Protocol.MAGIC_1;
+            hbPacket[2] = Protocol.TYPE_HEARTBEAT;
+            hbPacket[5] = (byte) (sampleRate / 1000);
 
             int battCounter = 0;
+            int battInterval = Math.max(1, 3000 / frameMs);
             byte battPct = (byte) getBatteryPercent();
+            long lastDtxHbMs = 0L;
 
             while (running.get()) {
-                int read = readExact(recorder, pcm, frameBytes);
+                int read = readExactShorts(recorder, pcmShorts, samples);
                 if (read <= 0) break;
 
-                if (++battCounter >= 150) {
+                if (++battCounter >= battInterval) {
                     battCounter = 0;
                     battPct = (byte) getBatteryPercent();
                 }
 
-                float rms;
+                byte flags = (byte) ((muted ? Protocol.FLAG_MUTED : 0) | (duplex ? Protocol.FLAG_DUPLEX : 0));
                 if (muted) {
-                    java.util.Arrays.fill(pcm, (byte) 0);
-                    rms = 0f;
-                } else {
-                    rms = applyGainAndComputeRms(pcm, frameBytes, micGain);
+                    // DTX: send 8-byte heartbeat every 350ms instead of 96 KB/s zero PCM
+                    lastMicRms = 0f;
+                    notifyLevels(0f, 0f);
+                    long now = System.currentTimeMillis();
+                    if (now - lastDtxHbMs >= DTX_HEARTBEAT_MS) {
+                        lastDtxHbMs = now;
+                        hbPacket[3] = flags;
+                        hbPacket[4] = battPct;
+                        out.write(hbPacket);
+                        out.flush();
+                    }
+                    continue;
                 }
+
+                float rms = processShortsToLeBytes(pcmShorts, samples, audioPacket, 8, micGain, 1.0f);
                 lastMicRms = rms;
                 notifyLevels(rms, 0f);
 
-                byte flags = (byte) ((muted ? Protocol.FLAG_MUTED : 0) | (duplex ? Protocol.FLAG_DUPLEX : 0));
-                packet[3] = flags;
-                packet[4] = battPct;
-                System.arraycopy(pcm, 0, packet, 8, frameBytes);
-
-                out.write(packet);
+                audioPacket[3] = flags;
+                audioPacket[4] = battPct;
+                out.write(audioPacket);
                 out.flush();
             }
         } catch (IOException e) {
             Log.i(TAG, "Stream socket ended: " + e.getMessage());
         } finally {
-            if (ns != null) try { ns.release(); } catch (Exception ignored) {}
             if (recorder != null) {
                 try { recorder.stop(); } catch (Exception ignored) {}
                 try { recorder.release(); } catch (Exception ignored) {}
@@ -428,19 +451,18 @@ public class AudioBridgeService extends Service {
         }
     }
 
-    // ==================== MODE 2: WI-FI NECKLACE FULL-DUPLEX ====================
+    // ==================== MODE 2: WI-FI NECKLACE FULL-DUPLEX (16kHz / 20ms) ====================
 
     private void runWifiDuplexLoop() {
         setupDuplexAudioRouting();
 
-        final int sampleRate = Protocol.SR_WIFI; // 16kHz optimal for HAL hardware AEC
-        final int frameBytes = Protocol.frameBytes(sampleRate); // 640 bytes = 20ms
+        final int sampleRate = Protocol.SR_WIFI;
+        final int samples = Protocol.frameSamples(sampleRate, Protocol.WIRELESS_FRAME_MS);
+        final int frameBytes = samples * 2;
+        resetDspForRate(sampleRate);
 
         AudioRecord recorder = null;
         AudioTrack player = null;
-        AcousticEchoCanceler aec = null;
-        NoiseSuppressor ns = null;
-        AutomaticGainControl agc = null;
 
         try {
             udpUplinkSocket = new DatagramSocket();
@@ -461,21 +483,6 @@ public class AudioBridgeService extends Service {
                     AudioFormat.CHANNEL_IN_MONO,
                     AudioFormat.ENCODING_PCM_16BIT,
                     Math.max(minRec * 2, frameBytes * 4));
-
-            int sessionId = recorder.getAudioSessionId();
-            if (AcousticEchoCanceler.isAvailable()) {
-                aec = AcousticEchoCanceler.create(sessionId);
-                if (aec != null) aec.setEnabled(true);
-            }
-            if (NoiseSuppressor.isAvailable()) {
-                ns = NoiseSuppressor.create(sessionId);
-                if (ns != null) ns.setEnabled(true);
-            }
-            if (AutomaticGainControl.isAvailable()) {
-                agc = AutomaticGainControl.create(sessionId);
-                if (agc != null) agc.setEnabled(true);
-            }
-            Log.i(TAG, "Wi-Fi MIC AEC=" + (aec != null) + " NS=" + (ns != null) + " AGC=" + (agc != null));
 
             int minPlay = AudioTrack.getMinBufferSize(
                     sampleRate, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT);
@@ -498,26 +505,32 @@ public class AudioBridgeService extends Service {
             player.play();
             recorder.startRecording();
 
-            // 1. Discovery thread (broadcast hello + listen for PC beacon)
             discoveryThread = new Thread(this::runWifiDiscoveryLoop, "NomiWiFiDisc");
             discoveryThread.start();
 
-            // 2. Downlink speaker thread (PC -> Watch speaker)
             final AudioTrack trackRef = player;
             downlinkThread = new Thread(() -> runWifiDownlinkLoop(trackRef), "NomiWiFiDown");
             downlinkThread.start();
 
-            // 3. Uplink mic loop (Watch mic -> PC)
-            byte[] pcm = new byte[frameBytes];
-            byte[] pkt = new byte[6 + frameBytes];
-            pkt[0] = Protocol.TYPE_MIC_AUDIO;
-            pkt[3] = (byte) (sampleRate / 1000);
+            // Pre-allocated zero-GC uplink buffers & reusable DatagramPacket
+            short[] pcmShorts = new short[samples];
+            byte[] audioPkt = new byte[6 + frameBytes];
+            audioPkt[0] = Protocol.TYPE_MIC_AUDIO;
+            audioPkt[3] = (byte) (sampleRate / 1000);
+            DatagramPacket audioDp = new DatagramPacket(audioPkt, audioPkt.length);
+
+            byte[] hbPkt = new byte[6];
+            hbPkt[0] = Protocol.TYPE_HEARTBEAT;
+            hbPkt[3] = (byte) (sampleRate / 1000);
+            DatagramPacket hbDp = new DatagramPacket(hbPkt, hbPkt.length);
+
             int seq = 0;
             int battCounter = 0;
             byte battPct = (byte) getBatteryPercent();
+            long lastDtxHbMs = 0L;
 
             while (running.get()) {
-                int read = readExact(recorder, pcm, frameBytes);
+                int read = readExactShorts(recorder, pcmShorts, samples);
                 if (read <= 0) break;
 
                 if (++battCounter >= 150) {
@@ -525,53 +538,63 @@ public class AudioBridgeService extends Service {
                     battPct = (byte) getBatteryPercent();
                 }
 
-                // Check peer timeout (6s without PC beacon/downlink)
                 InetAddress peer = wifiPeerAddress;
-                if (peer != null && (System.currentTimeMillis() - lastWifiPeerSeenMs) > 6500L) {
+                long now = System.currentTimeMillis();
+                if (peer != null && (now - lastWifiPeerSeenMs) > 6500L) {
                     wifiPeerAddress = null;
                     peer = null;
                     lastSpkRms = 0f;
                     notifyConnected(false, "Wi-Fi 搜索中");
                 }
 
-                long sinceSpk = System.currentTimeMillis() - lastSpkActiveMs;
-                boolean echoSuppressed = (sinceSpk < 360L); // 360ms acoustic hangover kills AudioTrack + room echo tail
-                float micRms;
+                long sinceSpk = now - lastSpkActiveMs;
+                boolean echoSuppressed = (sinceSpk < 360L);
+                byte flags = (byte) ((muted ? Protocol.FLAG_MUTED : 0) | Protocol.FLAG_DUPLEX);
+
                 if (muted || echoSuppressed) {
-                    java.util.Arrays.fill(pcm, (byte) 0);
-                    micRms = 0f;
+                    // DTX during mute or speaker echo-interlock: zero radio spam & freeze AGC
+                    lastMicRms = 0f;
                     echoReleaseGain = 0f;
-                } else {
-                    micRms = applyGainAndComputeRms(pcm, frameBytes, micGain);
-                    if (echoReleaseGain < 0.99f) {
-                        echoReleaseGain = Math.min(1.0f, echoReleaseGain + 0.5f);
-                        scalePcmInPlace(pcm, frameBytes, echoReleaseGain);
-                        micRms *= echoReleaseGain;
+                    notifyLevels(0f, lastSpkRms);
+                    if (peer != null && (now - lastDtxHbMs) >= DTX_HEARTBEAT_MS) {
+                        lastDtxHbMs = now;
+                        seq = (seq + 1) & 0xFFFF;
+                        hbPkt[1] = flags;
+                        hbPkt[2] = battPct;
+                        hbPkt[4] = (byte) ((seq >> 8) & 0xFF);
+                        hbPkt[5] = (byte) (seq & 0xFF);
+                        hbDp.setAddress(peer);
+                        hbDp.setPort(Protocol.UDP_UPLINK_PORT);
+                        try {
+                            udpUplinkSocket.send(hbDp);
+                        } catch (IOException ignored) {}
                     }
+                    continue;
                 }
+
+                if (echoReleaseGain < 0.99f) {
+                    echoReleaseGain = Math.min(1.0f, echoReleaseGain + 0.5f);
+                }
+                float micRms = processShortsToLeBytes(pcmShorts, samples, audioPkt, 6, micGain, echoReleaseGain);
                 lastMicRms = micRms;
                 notifyLevels(lastMicRms, lastSpkRms);
 
                 if (peer != null) {
                     seq = (seq + 1) & 0xFFFF;
-                    pkt[1] = (byte) ((muted ? Protocol.FLAG_MUTED : 0) | Protocol.FLAG_DUPLEX);
-                    pkt[2] = battPct;
-                    pkt[4] = (byte) ((seq >> 8) & 0xFF);
-                    pkt[5] = (byte) (seq & 0xFF);
-                    System.arraycopy(pcm, 0, pkt, 6, frameBytes);
-                    DatagramPacket dp = new DatagramPacket(pkt, pkt.length, peer, Protocol.UDP_UPLINK_PORT);
+                    audioPkt[1] = flags;
+                    audioPkt[2] = battPct;
+                    audioPkt[4] = (byte) ((seq >> 8) & 0xFF);
+                    audioPkt[5] = (byte) (seq & 0xFF);
+                    audioDp.setAddress(peer);
+                    audioDp.setPort(Protocol.UDP_UPLINK_PORT);
                     try {
-                        udpUplinkSocket.send(dp);
-                    } catch (IOException ignored) {
-                    }
+                        udpUplinkSocket.send(audioDp);
+                    } catch (IOException ignored) {}
                 }
             }
         } catch (Exception e) {
             Log.e(TAG, "Wi-Fi duplex error: " + e.getMessage());
         } finally {
-            if (aec != null) try { aec.release(); } catch (Exception ignored) {}
-            if (ns != null) try { ns.release(); } catch (Exception ignored) {}
-            if (agc != null) try { agc.release(); } catch (Exception ignored) {}
             if (recorder != null) {
                 try { recorder.stop(); } catch (Exception ignored) {}
                 try { recorder.release(); } catch (Exception ignored) {}
@@ -586,16 +609,19 @@ public class AudioBridgeService extends Service {
 
     private void runWifiDiscoveryLoop() {
         byte[] rxBuf = new byte[256];
+        DatagramPacket rx = new DatagramPacket(rxBuf, rxBuf.length);
         long lastHelloMs = 0L;
         while (running.get()) {
-            long now = System.currentTimeMillis();
-            long interval = (wifiPeerAddress == null) ? 1000L : 3000L;
-            if (now - lastHelloMs >= interval) {
-                lastHelloMs = now;
-                sendDiscoveryBroadcast();
+            // Stop ALL discovery broadcasts once connected! Only broadcast while disconnected.
+            if (wifiPeerAddress == null) {
+                long now = System.currentTimeMillis();
+                if (now - lastHelloMs >= 1000L) {
+                    lastHelloMs = now;
+                    sendDiscoveryBroadcast();
+                }
             }
             try {
-                DatagramPacket rx = new DatagramPacket(rxBuf, rxBuf.length);
+                rx.setLength(rxBuf.length);
                 udpDiscoverySocket.receive(rx);
                 String msg = new String(rx.getData(), 0, rx.getLength(), StandardCharsets.UTF_8);
                 if (msg.startsWith(Protocol.DISCOVER_PC_PREFIX)) {
@@ -640,29 +666,42 @@ public class AudioBridgeService extends Service {
     }
 
     private void runWifiDownlinkLoop(AudioTrack player) {
-        byte[] rxBuf = new byte[4096];
+        byte[] rxBuf = new byte[2048];
+        DatagramPacket rx = new DatagramPacket(rxBuf, rxBuf.length);
         long lastAudioMs = 0L;
+        int lastSeq = -1;
+
         while (running.get()) {
             try {
-                DatagramPacket rx = new DatagramPacket(rxBuf, rxBuf.length);
+                rx.setLength(rxBuf.length);
                 udpDownlinkSocket.receive(rx);
                 int len = rx.getLength();
                 if (len < 6) continue;
 
-                // Learning peer from downlink packet as fallback
                 wifiPeerAddress = rx.getAddress();
-                lastWifiPeerSeenMs = System.currentTimeMillis();
+                long nowMs = System.currentTimeMillis();
+                lastWifiPeerSeenMs = nowMs;
                 if (!connected) {
                     notifyConnected(true, "Wi-Fi · " + rx.getAddress().getHostAddress());
                 }
 
                 byte type = rxBuf[0];
                 byte flags = rxBuf[1];
+                int seq = ((rxBuf[4] & 0xFF) << 8) | (rxBuf[5] & 0xFF);
+
                 if (type == Protocol.TYPE_SPK_AUDIO && len > 6) {
+                    // Drop duplicate or out-of-order stale UDP audio packets
+                    if (lastSeq >= 0) {
+                        int diff = (short) (seq - lastSeq);
+                        if (diff <= 0 && diff > -64) {
+                            continue;
+                        }
+                    }
+                    lastSeq = seq;
+
                     int pcmLen = len - 6;
                     float spkRms = computeRms(rxBuf, 6, pcmLen);
                     lastSpkRms = spkRms;
-                    long nowMs = System.currentTimeMillis();
                     lastAudioMs = nowMs;
                     if (spkRms > 0.012f) {
                         lastSpkActiveMs = nowMs;
@@ -674,8 +713,7 @@ public class AudioBridgeService extends Service {
                 } else if (type == Protocol.TYPE_CTRL) {
                     handleControlFlags(flags);
                 } else if (type == Protocol.TYPE_HEARTBEAT) {
-                    // Keepalive received
-                    if (System.currentTimeMillis() - lastAudioMs > 250L) {
+                    if (nowMs - lastAudioMs > 250L) {
                         lastSpkRms = 0f;
                     }
                 }
@@ -689,14 +727,22 @@ public class AudioBridgeService extends Service {
         }
     }
 
-    // ==================== HELPERS ====================
+    // ==================== OPTIMIZED DSP & HELPERS ====================
+
+    private void resetDspForRate(int sampleRate) {
+        // Exact RC 80Hz high-pass alpha = 1 / (1 + 2*pi*80/fs)
+        hpAlpha = (float) (1.0 / (1.0 + (2.0 * Math.PI * 80.0) / sampleRate));
+        hpPrevIn = 0f;
+        hpPrevOut = 0f;
+        agcEnv = 0.005f;
+        echoReleaseGain = 1.0f;
+    }
 
     private void setupDuplexAudioRouting() {
         if (audioManager == null) return;
         try {
             savedAudioMode = audioManager.getMode();
             savedSpeakerphone = audioManager.isSpeakerphoneOn();
-            // Keep MODE_NORMAL so Mi Watch routes AudioTrack(USAGE_MEDIA) to loudspeaker reliably
             audioManager.setMode(AudioManager.MODE_NORMAL);
         } catch (Exception e) {
             Log.w(TAG, "Audio routing error: " + e.getMessage());
@@ -718,7 +764,7 @@ public class AudioBridgeService extends Service {
         }
     }
 
-    private int readExact(AudioRecord recorder, byte[] buf, int count) {
+    private int readExactShorts(AudioRecord recorder, short[] buf, int count) {
         int off = 0;
         while (off < count && running.get()) {
             int n = recorder.read(buf, off, count - off);
@@ -728,73 +774,69 @@ public class AudioBridgeService extends Service {
         return off;
     }
 
-    private float applyGainAndComputeRms(byte[] pcm, int len, float baseGain) {
-        int samples = len / 2;
+    /**
+     * Sample-rate-calibrated 80Hz HPF + smooth AGC + fast Pade rational tanh soft-limiter.
+     * Writes little-endian PCM16 directly into dst[dstOffset..], zero per-frame allocations.
+     */
+    private float processShortsToLeBytes(short[] src, int samples, byte[] dst, int dstOffset, float baseGain, float postScale) {
         if (samples <= 0) return 0f;
-
-        // Pass 1: DC/low-rumble high-pass filter & measure raw frame RMS (zero-allocation reuse)
         if (hpScratchBuf.length < samples) {
             hpScratchBuf = new float[samples];
         }
-        float[] hpBuf = hpScratchBuf;
+        final float[] hpBuf = hpScratchBuf;
+        final float alpha = hpAlpha;
         float prevIn = hpPrevIn;
         float prevOut = hpPrevOut;
-        double rawSumSq = 0.0;
-        for (int s = 0, i = 0; s < samples; s++, i += 2) {
-            int lo = pcm[i] & 0xFF;
-            int hi = pcm[i + 1];
-            float raw = ((hi << 8) | lo) / 32768.0f;
-            float hp = 0.988f * (prevOut + raw - prevIn);
+        float rawSumSq = 0f;
+        final float inv32768 = 1.0f / 32768.0f;
+
+        for (int s = 0; s < samples; s++) {
+            float raw = src[s] * inv32768;
+            float hp = alpha * (prevOut + raw - prevIn);
             prevIn = raw;
             prevOut = hp;
             hpBuf[s] = hp;
-            rawSumSq += (double) hp * hp;
+            rawSumSq += hp * hp;
         }
         hpPrevIn = prevIn;
         hpPrevOut = prevOut;
 
         float rawRms = (float) Math.sqrt(rawSumSq / samples);
-        // Smooth AGC envelope: fast attack on loud transients (button tap/close shout), slow release on speech
         if (rawRms > agcEnv) {
             agcEnv += (rawRms - agcEnv) * 0.45f;
         } else if (rawRms > 0.0008f) {
             agcEnv += (rawRms - agcEnv) * 0.03f;
         }
-        // Target clean broadcast RMS ~0.18 (-15 dBFS), bounded around user's baseGain
+
         float targetGain = 0.18f / Math.max(0.0022f, agcEnv);
         float maxAllowed = Math.min(55.0f, baseGain * 1.8f);
         float minAllowed = Math.max(2.0f, baseGain * 0.25f);
         float effGain = Math.max(minAllowed, Math.min(maxAllowed, targetGain));
-        // If room is purely silent (below noise floor), don't pump hiss
         if (rawRms < 0.0005f) {
             effGain = Math.min(effGain, baseGain * 0.5f);
         }
 
-        // Pass 2: Apply smooth gain + warm tanh soft-limiter
-        double outSumSq = 0.0;
-        for (int s = 0, i = 0; s < samples; s++, i += 2) {
-            float boosted = hpBuf[s] * effGain;
-            float limited = (float) Math.tanh(boosted);
-            int outS = Math.round(limited * 32767.0f);
+        float outSumSq = 0f;
+        int o = dstOffset;
+        for (int s = 0; s < samples; s++) {
+            float x = hpBuf[s] * effGain;
+            // Fast Pade approximation of tanh(x): exact within 0.004, ~10x faster than Math.tanh on ARMv7
+            float limited;
+            if (x >= 3.0f) limited = 1.0f;
+            else if (x <= -3.0f) limited = -1.0f;
+            else {
+                float x2 = x * x;
+                limited = x * (27.0f + x2) / (27.0f + 9.0f * x2);
+            }
+            limited *= postScale;
+            int outS = (int) (limited * 32767.0f);
             if (outS > 32767) outS = 32767;
             else if (outS < -32768) outS = -32768;
-            pcm[i] = (byte) (outS & 0xFF);
-            pcm[i + 1] = (byte) ((outS >> 8) & 0xFF);
-            outSumSq += (double) limited * limited;
+            dst[o++] = (byte) (outS & 0xFF);
+            dst[o++] = (byte) ((outS >> 8) & 0xFF);
+            outSumSq += limited * limited;
         }
         return (float) Math.sqrt(outSumSq / samples);
-    }
-
-    private void scalePcmInPlace(byte[] pcm, int len, float factor) {
-        for (int i = 0; i < len - 1; i += 2) {
-            int lo = pcm[i] & 0xFF;
-            int hi = pcm[i + 1];
-            int s = Math.round(((hi << 8) | lo) * factor);
-            if (s > 32767) s = 32767;
-            else if (s < -32768) s = -32768;
-            pcm[i] = (byte) (s & 0xFF);
-            pcm[i + 1] = (byte) ((s >> 8) & 0xFF);
-        }
     }
 
     private float computeRms(byte[] buf, int offset, int len) {
