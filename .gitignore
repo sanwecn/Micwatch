@@ -7,13 +7,17 @@ watch-app/*.keystore
 watch-app/*.jks
 watch-app/*.apk
 
-# PC companion venv, caches & PyInstaller outputs
+# PC companion venv, caches & build outputs
 pc-companion/.venv/
 pc-companion/build/
 pc-companion/dist/
 pc-companion/__pycache__/
 pc-companion/*.spec
 pc-companion/*.ico
+pc-companion-native/build/
+pc-companion-native/dist/
+*.exe
+*.o
 *.pyc
 __pycache__/
 

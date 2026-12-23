@@ -17,7 +17,7 @@ public final class Protocol {
     public static final byte TYPE_MIC_AUDIO = 0x01;
     public static final byte TYPE_SPK_AUDIO = 0x02;
     public static final byte TYPE_CTRL = 0x03;
-    public static final byte TYPE_HEARTBEAT = 0x04;
+    public static final byte TYPE_HEARTBEAT = 0x04; // Also used for DTX silence/mute keepalive
 
     public static final byte FLAG_MUTED = 0x01;
     public static final byte FLAG_DUPLEX = 0x02;
@@ -26,9 +26,16 @@ public final class Protocol {
     public static final int SR_WIFI = 16000;
     public static final int SR_BT = 16000;
 
-    // 20ms frame size in bytes (16-bit mono)
-    public static int frameBytes(int sampleRate) {
-        return (sampleRate / 50) * 2;
+    // 10ms frames on USB for ultra-low latency; 20ms frames on Wi-Fi/BT for wireless efficiency
+    public static final int USB_FRAME_MS = 10;
+    public static final int WIRELESS_FRAME_MS = 20;
+
+    public static int frameSamples(int sampleRate, int frameMs) {
+        return (sampleRate * frameMs) / 1000;
+    }
+
+    public static int frameBytes(int sampleRate, int frameMs) {
+        return frameSamples(sampleRate, frameMs) * 2;
     }
 
     public static final String DISCOVER_WATCH_PREFIX = "NOMI_WATCH_HELLO:";
