@@ -26,7 +26,7 @@
   <tr>
     <td align="center" width="44%">
       <img src="docs/images/watch-nomi.png" alt="Mi Watch NOMI Face" width="260" /><br />
-      <sub><strong>手表端实屏截图（368×448 AMOLED）</strong><br />NOMI 伴听融合 · 上半屏灵动眼神 + 下半屏 9 根实时 4 频段胶囊频谱柱</sub>
+      <sub><strong>手表端实屏截图（368×448 AMOLED）</strong><br />出声切换纯全屏流体频谱（11 根极细频谱柱 + 双层高斯丝带 + 峰值漂浮圆点），静音淡回纯可爱 NOMI</sub>
     </td>
     <td align="center" width="56%">
       <img src="docs/images/pc-companion.png" alt="Native C++20 PC Companion" width="380" /><br />
@@ -53,7 +53,7 @@ flowchart LR
     subgraph Watch["小米手表 · Wear OS (368×448 AMOLED)"]
         MIC["MEMS 麦 + 动态80Hz HPF<br/>单遍 short[] AGC + 4频段 IIR 拆频"]
         SPK["手表扬声器<br/>16kHz UDP 乱序丢弃"]
-        NOMI["NOMI 伴听 + 9 胶囊频谱可视化<br/>81点LUT · 统一无冲突单态 · 画布自愈"]
+        NOMI["NOMI / 全屏流体频谱无缝淡切<br/>81点LUT · 11根频谱柱+高斯丝带 · 画布自愈"]
     end
 
     subgraph Link["三模零开销链路"]
@@ -93,7 +93,7 @@ flowchart LR
 - **手表端深度优化（`watch-app/`）**：
   - 按采样率动态校准的 **80Hz 一阶高通滤波**（16kHz / 48kHz 均精准 -3dB）+ 单遍零分配 `short[]` DSP 与 Padé `tanh` 软限幅。
   - **DTX 不连续传输**：静音或回声互锁期间停止发送全零 PCM，改发 6–8 字节心跳（每 350ms 一次），流量降低 >2,000×。
-  - **NOMI 伴听融合 + 本地 4 频段 9 胶囊频谱可视化**：手表端零分配 3 级 IIR 实时拆分低/中低/中高/高频能量，驱动下半屏 9 根冰白圆角胶囊柱与外围低音呼吸光环，上半屏 NOMI 眼睛随节拍轻晃微眯；统一单态彻底告别“听/说”状态打架，对人声对话、电脑音乐和环境音同样自然丝滑。
+  - **NOMI ↔ 纯全屏流体频谱无缝淡切**：平时保持纯可爱 NOMI 表情（干干净净无杂物）；一旦拾到人声、音乐或环境音，NOMI 温柔淡出，整屏切换为 **双层高斯流体波纹 + 11 根极细对称单色频谱柱 + 峰值漂浮圆点 + 外围低音呼吸光环**，安静后平滑淡回 NOMI。
   - **渲染 LUT + 降温护屏**：预计算 81 点圆角超椭圆 LUT、37 点高斯波纹 LUT 与静态外环 `Path` 缓存；待机静默 / 静音自动降至 **1.5 FPS** 深度降温（保持独立 `SurfaceView` + 毫秒级画布自愈看门狗，根治 Wear 3100 `SurfaceFlinger` 卡死）。
 
 ### 3. 真机实测对比（Windows 11 + 小米手表 Wear 3100）
