@@ -8,6 +8,7 @@
 #include "transports.hpp"
 
 #include <commctrl.h>
+#include <dbt.h>
 #include <dwmapi.h>
 #include <shellapi.h>
 #include <uxtheme.h>
@@ -676,6 +677,20 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     case WM_WAKE_EXISTING: {
         if (app) restoreFromTray(*app);
         return 0;
+    }
+
+    case WM_DEVICECHANGE: {
+        if (app && (wParam == DBT_DEVICEARRIVAL || wParam == DBT_DEVNODES_CHANGED || wParam == DBT_DEVICEREMOVECOMPLETE)) {
+            app->engine.onSystemUsbOrPowerEvent();
+        }
+        return TRUE;
+    }
+
+    case WM_POWERBROADCAST: {
+        if (app && (wParam == PBT_APMRESUMEAUTOMATIC || wParam == PBT_APMRESUMESUSPEND)) {
+            app->engine.onSystemUsbOrPowerEvent();
+        }
+        return TRUE;
     }
 
     case WM_CLOSE: {

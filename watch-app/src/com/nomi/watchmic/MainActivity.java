@@ -93,9 +93,11 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
                 }
             } else if (ACTION_USB_STATE.equals(action)) {
                 boolean usbConnected = intent.getBooleanExtra("connected", false);
-                boolean risingEdge = usbConnected && !lastUsbDataConnected;
-                boolean fallingEdge = !usbConnected && lastUsbDataConnected;
-                lastUsbDataConnected = usbConnected;
+                boolean usbConfigured = intent.getBooleanExtra("configured", usbConnected);
+                boolean dataActive = usbConnected && usbConfigured;
+                boolean risingEdge = dataActive && !lastUsbDataConnected;
+                boolean fallingEdge = !dataActive && lastUsbDataConnected;
+                lastUsbDataConnected = dataActive;
                 if (risingEdge && activeMode != Mode.USB) {
                     uiHandler.removeCallbacks(delayedUsbCheck);
                     enterMode(Mode.USB);
@@ -137,6 +139,11 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
         pf.addAction(Intent.ACTION_POWER_CONNECTED);
         pf.addAction(Intent.ACTION_POWER_DISCONNECTED);
         pf.addAction(ACTION_USB_STATE);
+        Intent stickyUsb = registerReceiver(null, new IntentFilter(ACTION_USB_STATE));
+        if (stickyUsb != null) {
+            boolean c = stickyUsb.getBooleanExtra("connected", false);
+            lastUsbDataConnected = c && stickyUsb.getBooleanExtra("configured", c);
+        }
         registerReceiver(powerReceiver, pf);
 
         // Request mic permission upfront if needed

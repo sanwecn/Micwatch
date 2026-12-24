@@ -11,6 +11,7 @@
 #include <ws2tcpip.h>
 #include <ws2bth.h>
 #include <iphlpapi.h>
+#include <setupapi.h>
 #include <shlobj.h>
 #include <windows.h>
 
@@ -34,6 +35,180 @@ namespace nomi {
 static const GUID kSppServiceUuid = {
     0x00001101, 0x0000, 0x1000, {0x80, 0x00, 0x00, 0x80, 0x5F, 0x9B, 0x34, 0xFB}
 };
+
+// {F72FE0D4-CBCB-407D-8814-9ED673D0DD6B} - Standard Android WinUSB ADB Device Interface GUID
+static const GUID kAdbWinUsbInterfaceGuid = {
+    0xF72FE0D4, 0xCBCB, 0x407D, {0x88, 0x14, 0x9E, 0xD6, 0x73, 0xD0, 0xDD, 0x6B}
+};
+
+inline std::vector<std::wstring> listPresentAdbUsbDevicePaths() {
+    std::vector<std::wstring> paths;
+    HDEVINFO hDevInfo = SetupDiGetClassDevsW(
+        &kAdbWinUsbInterfaceGuid, nullptr, nullptr, DIGCF_PRESENT | DIGCF_DEVICEINTERFACE);
+    if (hDevInfo == INVALID_HANDLE_VALUE) return paths;
+
+    SP_DEVICE_INTERFACE_DATA ifData{};
+    ifData.cbSize = sizeof(ifData);
+    for (DWORD idx = 0; SetupDiEnumDeviceInterfaces(hDevInfo, nullptr, &kAdbWinUsbInterfaceGuid, idx, &ifData); ++idx) {
+        DWORD reqSize = 0;
+        SetupDiGetDeviceInterfaceDetailW(hDevInfo, &ifData, nullptr, 0, &reqSize, nullptr);
+        if (reqSize == 0) continue;
+        std::vector<uint8_t> buf(reqSize, 0);
+        auto* detail = reinterpret_cast<SP_DEVICE_INTERFACE_DETAIL_DATA_W*>(buf.data());
+        detail->cbSize = sizeof(SP_DEVICE_INTERFACE_DETAIL_DATA_W);
+        if (SetupDiGetDeviceInterfaceDetailW(hDevInfo, &ifData, detail, reqSize, nullptr, nullptr)) {
+            paths.emplace_back(detail->DevicePath);
+        }
+    }
+    SetupDiDestroyDeviceInfoList(hDevInfo);
+    return paths;
+}
+
+inline bool hasPresentAdbUsbDevice() {
+    return !listPresentAdbUsbDevicePaths().empty();
+}
+
+/**
+ * Resets and drains the WinUSB Bulk IN/OUT pipes on all present Android ADB USB interfaces.
+ * Fixes the Windows xHCI + adb 37.x (LIBADBUSB) DATA0/DATA1 toggle desync & stale-FIFO bug
+ * that leaves Wear OS / Qualcomm watches permanently stuck in 'offline' even after reboot.
+ * Must be called while adb.exe is stopped so WinUsb_Initialize can open the interface.
+ */
+inline int resetAllAdbWinUsbPipes() {
+    auto paths = listPresentAdbUsbDevicePaths();
+    if (paths.empty()) return 0;
+
+    HMODULE hWinUsb = LoadLibraryW(L"winusb.dll");
+    if (!hWinUsb) return 0;
+
+#pragma pack(push, 1)
+    struct UsbInterfaceDescriptor {
+        uint8_t bLength;
+        uint8_t bDescriptorType;
+        uint8_t bInterfaceNumber;
+        uint8_t bAlternateSetting;
+        uint8_t bNumEndpoints;
+        uint8_t bInterfaceClass;
+        uint8_t bInterfaceSubClass;
+        uint8_t bInterfaceProtocol;
+        uint8_t iInterface;
+    };
+#pragma pack(pop)
+
+    struct WinUsbPipeInfo {
+        int PipeType; // 2 == UsbdPipeTypeBulk
+        uint8_t PipeId;
+        uint16_t MaximumPacketSize;
+        uint8_t Interval;
+    };
+
+    using FnInit = BOOL(WINAPI*)(HANDLE, void**);
+    using FnFree = BOOL(WINAPI*)(void*);
+    using FnQueryIf = BOOL(WINAPI*)(void*, uint8_t, UsbInterfaceDescriptor*);
+    using FnQueryPipe = BOOL(WINAPI*)(void*, uint8_t, uint8_t, WinUsbPipeInfo*);
+    using FnSetPolicy = BOOL(WINAPI*)(void*, uint8_t, ULONG, ULONG, void*);
+    using FnResetPipe = BOOL(WINAPI*)(void*, uint8_t);
+    using FnAbortPipe = BOOL(WINAPI*)(void*, uint8_t);
+    using FnReadPipe = BOOL(WINAPI*)(void*, uint8_t, uint8_t*, ULONG, ULONG*, LPOVERLAPPED);
+    using FnGetOvl = BOOL(WINAPI*)(void*, LPOVERLAPPED, ULONG*, BOOL);
+
+    auto pInit = reinterpret_cast<FnInit>(GetProcAddress(hWinUsb, "WinUsb_Initialize"));
+    auto pFree = reinterpret_cast<FnFree>(GetProcAddress(hWinUsb, "WinUsb_Free"));
+    auto pQueryIf = reinterpret_cast<FnQueryIf>(GetProcAddress(hWinUsb, "WinUsb_QueryInterfaceSettings"));
+    auto pQueryPipe = reinterpret_cast<FnQueryPipe>(GetProcAddress(hWinUsb, "WinUsb_QueryPipe"));
+    auto pSetPolicy = reinterpret_cast<FnSetPolicy>(GetProcAddress(hWinUsb, "WinUsb_SetPipePolicy"));
+    auto pResetPipe = reinterpret_cast<FnResetPipe>(GetProcAddress(hWinUsb, "WinUsb_ResetPipe"));
+    auto pAbortPipe = reinterpret_cast<FnAbortPipe>(GetProcAddress(hWinUsb, "WinUsb_AbortPipe"));
+    auto pReadPipe = reinterpret_cast<FnReadPipe>(GetProcAddress(hWinUsb, "WinUsb_ReadPipe"));
+    auto pGetOvl = reinterpret_cast<FnGetOvl>(GetProcAddress(hWinUsb, "WinUsb_GetOverlappedResult"));
+
+    int resetCount = 0;
+    if (pInit && pFree && pResetPipe) {
+        for (const auto& path : paths) {
+            HANDLE hDev = CreateFileW(
+                path.c_str(),
+                GENERIC_READ | GENERIC_WRITE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                nullptr,
+                OPEN_EXISTING,
+                FILE_FLAG_OVERLAPPED,
+                nullptr);
+            if (hDev == INVALID_HANDLE_VALUE) continue;
+
+            void* hUsb = nullptr;
+            if (pInit(hDev, &hUsb) && hUsb) {
+                std::vector<uint8_t> bulkIn;
+                std::vector<uint8_t> bulkOut;
+                if (pQueryIf && pQueryPipe) {
+                    UsbInterfaceDescriptor ifDesc{};
+                    if (pQueryIf(hUsb, 0, &ifDesc)) {
+                        for (uint8_t i = 0; i < ifDesc.bNumEndpoints; ++i) {
+                            WinUsbPipeInfo pi{};
+                            if (pQueryPipe(hUsb, 0, i, &pi) && pi.PipeType == 2) {
+                                if (pi.PipeId & 0x80) bulkIn.push_back(pi.PipeId);
+                                else bulkOut.push_back(pi.PipeId);
+                            }
+                        }
+                    }
+                }
+                if (bulkIn.empty()) bulkIn.push_back(0x81);
+                if (bulkOut.empty()) bulkOut.push_back(0x01);
+
+                // Phase 1: Reset all bulk endpoints (clears halt & syncs DATA0 toggle)
+                for (uint8_t ep : bulkOut) pResetPipe(hUsb, ep);
+                for (uint8_t ep : bulkIn) pResetPipe(hUsb, ep);
+
+                // Phase 2: Drain any stale unread ADB packets left in the watch bulk IN FIFO
+                if (pReadPipe && pGetOvl) {
+                    HANDLE hEv = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+                    if (hEv) {
+                        uint8_t trash[512];
+                        for (uint8_t ep : bulkIn) {
+                            if (pSetPolicy) {
+                                ULONG toMs = 150;
+                                pSetPolicy(hUsb, ep, 3 /* PIPE_TRANSFER_TIMEOUT */, sizeof(toMs), &toMs);
+                            }
+                            for (int k = 0; k < 8; ++k) {
+                                ResetEvent(hEv);
+                                OVERLAPPED ov{};
+                                ov.hEvent = hEv;
+                                ULONG rd = 0;
+                                BOOL ok = pReadPipe(hUsb, ep, trash, sizeof(trash), &rd, &ov);
+                                if (!ok) {
+                                    DWORD err = GetLastError();
+                                    if (err == ERROR_IO_PENDING) {
+                                        if (WaitForSingleObject(hEv, 220) == WAIT_OBJECT_0) {
+                                            if (!pGetOvl(hUsb, &ov, &rd, FALSE) || rd == 0) break;
+                                        } else {
+                                            if (pAbortPipe) pAbortPipe(hUsb, ep);
+                                            WaitForSingleObject(hEv, 150);
+                                            break;
+                                        }
+                                    } else {
+                                        break;
+                                    }
+                                } else if (rd == 0) {
+                                    break;
+                                }
+                            }
+                        }
+                        CloseHandle(hEv);
+                    }
+                }
+
+                // Phase 3: Final pipe reset so adb.exe starts from a clean DATA0 state
+                for (uint8_t ep : bulkOut) pResetPipe(hUsb, ep);
+                for (uint8_t ep : bulkIn) pResetPipe(hUsb, ep);
+
+                pFree(hUsb);
+                ++resetCount;
+            }
+            CloseHandle(hDev);
+        }
+    }
+    FreeLibrary(hWinUsb);
+    return resetCount;
+}
 
 inline std::wstring utf8ToWide(const std::string& s) {
     if (s.empty()) return L"";
@@ -337,6 +512,7 @@ public:
         running_.store(true);
 
         adbTrackerThread_ = std::thread(&NomiEngine::adbTrackerLoop, this);
+        adbWatchdogThread_ = std::thread(&NomiEngine::adbWatchdogLoop, this);
         usbStreamThread_ = std::thread(&NomiEngine::usbStreamLoop, this);
         wifiDiscThread_ = std::thread(&NomiEngine::wifiDiscoveryLoop, this);
         wifiUplinkThread_ = std::thread(&NomiEngine::wifiUplinkLoop, this);
@@ -353,6 +529,7 @@ public:
         closeSocketAtomic(btSock_);
 
         if (adbTrackerThread_.joinable()) adbTrackerThread_.join();
+        if (adbWatchdogThread_.joinable()) adbWatchdogThread_.join();
         if (usbStreamThread_.joinable()) usbStreamThread_.join();
         if (wifiDiscThread_.joinable()) wifiDiscThread_.join();
         if (wifiUplinkThread_.joinable()) wifiUplinkThread_.join();
@@ -384,9 +561,28 @@ public:
 
     void reconnectUsb() {
         lastAdbStartAttemptMs_.store(0);
+        lastAdbRecoveryMs_.store(0);
+        offlineSinceMs_.store(0);
+        ghostUsbSinceMs_.store(0);
+        adbRecoveryAttempts_.store(0);
+        if (!usbConnected_.load()) {
+            forceAdbRestartRequested_.store(true);
+        }
         usbKick_.fetch_add(1);
         closeSocketAtomic(usbStreamSock_);
         closeSocketAtomic(adbTrackSock_);
+    }
+
+    void onSystemUsbOrPowerEvent() {
+        // Called from WM_DEVICECHANGE / WM_POWERBROADCAST (non-blocking!)
+        usbKick_.fetch_add(1);
+        if (!usbConnected_.load()) {
+            // Allow immediate watchdog evaluation on USB plug/unplug or sleep wake
+            lastAdbRecoveryMs_.store(0);
+            if (ghostUsbSinceMs_.load() > 0) {
+                ghostUsbSinceMs_.store(1);
+            }
+        }
     }
 
     ModePref getMode() const { return mode_.load(); }
@@ -417,11 +613,11 @@ public:
     void setNoiseGate(bool en) { noiseGate_.store(en); }
     void setEchoInterlock(bool en) { echoInterlock_.store(en); }
 
-    void sendStreamPacket(SOCKET s, uint8_t type, uint8_t flags, uint8_t byte4, uint8_t srKhz) {
-        if (s == INVALID_SOCKET) return;
+    bool sendStreamPacket(SOCKET s, uint8_t type, uint8_t flags, uint8_t byte4, uint8_t srKhz) {
+        if (s == INVALID_SOCKET) return false;
         std::lock_guard<std::mutex> lk(ctrlWriteMtx_);
         uint8_t pkt[8] = {MAGIC_0, MAGIC_1, type, flags, byte4, srKhz, 0, 0};
-        sendAll(s, pkt, sizeof(pkt));
+        return sendAll(s, pkt, sizeof(pkt));
     }
 
     void toggleWatchMute() {
@@ -496,6 +692,8 @@ public:
                 std::lock_guard<std::mutex> lk(statusMtx_);
                 if (!usbSerials_.empty()) {
                     st.detail = L"已识别 USB (" + utf8ToWide(usbSerials_[0]) + L") · 监听 USB / Wi-Fi...";
+                } else if (!usbDiagState_.empty()) {
+                    st.detail = usbDiagState_;
                 } else {
                     st.detail = L"自动监听 USB 底座 / Wi-Fi...";
                 }
@@ -541,6 +739,36 @@ private:
         char resp[4]{};
         if (!recvExact(s, resp, 4)) return false;
         return std::memcmp(resp, "OKAY", 4) == 0;
+    }
+
+    static bool adbSendHostCommand(const std::string& req, int timeoutMs = 1500) {
+        SOCKET s = connectLoopbackPort(ADB_SERVER_PORT, timeoutMs);
+        if (s == INVALID_SOCKET) return false;
+        bool ok = adbSendRequest(s, req);
+        shutdown(s, SD_BOTH);
+        closesocket(s);
+        return ok;
+    }
+
+    void restartAdbServerCleanly(bool resetWinUsbPipes = true) {
+        adbSendHostCommand("host:kill", 1000);
+        closeSocketAtomic(adbTrackSock_);
+        closeSocketAtomic(usbStreamSock_);
+        adbReachable_.store(false);
+        // Wait until adb.exe releases port 5037 and its WinUSB handle
+        for (int i = 0; i < 12 && running_.load(); ++i) {
+            Sleep(100);
+            SOCKET probe = connectLoopbackPort(ADB_SERVER_PORT, 150);
+            if (probe == INVALID_SOCKET) break;
+            closesocket(probe);
+        }
+        if (resetWinUsbPipes && running_.load()) {
+            resetAllAdbWinUsbPipes();
+            Sleep(150);
+        }
+        lastAdbStartAttemptMs_.store(0);
+        ensureAdbServer();
+        usbKick_.fetch_add(1);
     }
 
     static bool isPhysicalUsbSerial(const std::string& serial) {
@@ -645,6 +873,8 @@ private:
                     // Collect ALL physical USB serials (supports phone + watch plugged in simultaneously)
                     std::vector<std::string> foundUsb;
                     std::wstring diag;
+                    bool hasOfflineUsb = false;
+                    bool hasUnauthorizedUsb = false;
                     size_t start = 0;
                     while (start < payload.size()) {
                         size_t nl = payload.find('\n', start);
@@ -661,12 +891,29 @@ private:
 
                         if (state == "device") {
                             foundUsb.push_back(serial);
-                        } else if (state == "unauthorized" && diag.empty()) {
-                            diag = L"USB 设备未授权，请在手表上允许 USB 调试";
-                        } else if (state == "offline" && diag.empty()) {
-                            diag = L"USB 设备离线，正在等待重连...";
+                        } else if (state == "unauthorized") {
+                            hasUnauthorizedUsb = true;
+                            if (diag.empty()) diag = L"USB 设备未授权，请在手表上允许 USB 调试";
+                        } else if (state == "offline") {
+                            hasOfflineUsb = true;
+                            if (diag.empty()) diag = L"USB 设备离线，正在自动重连...";
                         }
                     }
+
+                    ULONGLONG nowMs = GetTickCount64();
+                    if (!foundUsb.empty()) {
+                        offlineSinceMs_.store(0);
+                        ghostUsbSinceMs_.store(0);
+                        adbRecoveryAttempts_.store(0);
+                    } else if (hasOfflineUsb) {
+                        ULONGLONG expected = 0;
+                        offlineSinceMs_.compare_exchange_strong(expected, nowMs);
+                        ghostUsbSinceMs_.store(0);
+                    } else {
+                        offlineSinceMs_.store(0);
+                    }
+                    hasOfflineUsb_.store(hasOfflineUsb);
+                    hasUnauthorizedUsb_.store(hasUnauthorizedUsb);
 
                     bool listChanged = false;
                     bool activeGone = false;
@@ -676,7 +923,12 @@ private:
                             usbSerials_ = foundUsb;
                             listChanged = true;
                         }
-                        usbDiagState_ = diag;
+                        if (!diag.empty() || !usbDiagState_.empty()) {
+                            // Preserve persistent offline guidance if watchdog escalated it
+                            if (!(hasOfflineUsb && adbRecoveryAttempts_.load() >= 2)) {
+                                usbDiagState_ = diag;
+                            }
+                        }
                         if (!activeUsbSerial_.empty()
                             && std::find(foundUsb.begin(), foundUsb.end(), activeUsbSerial_) == foundUsb.end()) {
                             activeGone = true;
@@ -694,13 +946,132 @@ private:
 
             closeSocketAtomic(adbTrackSock_);
             adbReachable_.store(false);
+            hasOfflineUsb_.store(false);
+            hasUnauthorizedUsb_.store(false);
             {
                 std::lock_guard<std::mutex> lk(statusMtx_);
                 usbSerials_.clear();
-                usbDiagState_.clear();
+                if (adbRecoveryAttempts_.load() < 2) {
+                    usbDiagState_.clear();
+                }
             }
             closeSocketAtomic(usbStreamSock_);
             for (int i = 0; i < 10 && running_.load(); ++i) Sleep(100);
+        }
+    }
+
+    /**
+     * Zero-subprocess ADB USB health watchdog:
+     * 1. Handles manual refresh requests (host:reconnect-offline / clean ADB restart).
+     * 2. Recovers 'offline' USB devices automatically (host:reconnect-offline -> ADB server restart -> actionable hint).
+     * 3. Detects ADB 37.x LIBADBUSB hotplug bug where Windows sees a present WinUSB ADB interface
+     *    yet adb reports 0 USB devices, and automatically restarts the wedged adb server.
+     */
+    void adbWatchdogLoop() {
+        while (running_.load()) {
+            for (int i = 0; i < 10 && running_.load(); ++i) {
+                if (forceAdbRestartRequested_.load()) break;
+                Sleep(100);
+            }
+            if (!running_.load()) break;
+
+            ModePref m = mode_.load();
+            if (m != ModePref::Auto && m != ModePref::Usb) {
+                ghostUsbSinceMs_.store(0);
+                continue;
+            }
+
+            if (forceAdbRestartRequested_.exchange(false)) {
+                if (!usbConnected_.load()) {
+                    if (hasOfflineUsb_.load() || hasPresentAdbUsbDevice()) {
+                        {
+                            std::lock_guard<std::mutex> lk(statusMtx_);
+                            usbDiagState_ = L"正在重置 WinUSB 通道与 ADB 服务...";
+                        }
+                        restartAdbServerCleanly(true);
+                    }
+                }
+                continue;
+            }
+
+            if (usbConnected_.load() || !adbReachable_.load()) {
+                ghostUsbSinceMs_.store(0);
+                continue;
+            }
+
+            bool hasOnlineUsb = false;
+            {
+                std::lock_guard<std::mutex> lk(statusMtx_);
+                hasOnlineUsb = !usbSerials_.empty();
+            }
+            if (hasOnlineUsb || hasUnauthorizedUsb_.load()) {
+                ghostUsbSinceMs_.store(0);
+                continue;
+            }
+
+            ULONGLONG now = GetTickCount64();
+
+            // Case A: ADB sees physical watch as 'offline' -> reset WinUSB bulk pipes + restart ADB
+            // (Avoid repeated host:reconnect-offline on adb 37.x LIBADBUSB which drops the device!)
+            if (hasOfflineUsb_.load()) {
+                ghostUsbSinceMs_.store(0);
+                ULONGLONG since = offlineSinceMs_.load();
+                ULONGLONG lastRec = lastAdbRecoveryMs_.load();
+                int attempts = adbRecoveryAttempts_.load();
+
+                if (since > 0 && (now - since) >= 2200) {
+                    if (attempts < 2 && (lastRec == 0 || (now - lastRec) >= 12000)) {
+                        lastAdbRecoveryMs_.store(now);
+                        adbRecoveryAttempts_.store(attempts + 1);
+                        {
+                            std::lock_guard<std::mutex> lk(statusMtx_);
+                            usbDiagState_ = L"USB 设备离线，正在重置 WinUSB 通道并重连 ADB...";
+                        }
+                        restartAdbServerCleanly(true);
+                    } else if (attempts >= 2 && (now - lastRec) >= 6000) {
+                        {
+                            std::lock_guard<std::mutex> lk(statusMtx_);
+                            usbDiagState_ = L"手表 ADB 仍离线，请重插底座或在手表重开「ADB调试」";
+                        }
+                        // Retry gently every 45s with full WinUSB pipe reset (never thrash!)
+                        if ((now - lastRec) >= 45000) {
+                            lastAdbRecoveryMs_.store(now);
+                            restartAdbServerCleanly(true);
+                        }
+                    }
+                }
+                continue;
+            }
+
+            // Case B: ADB reports 0 USB devices, check if Windows PnP actually sees a WinUSB ADB interface
+            if (hasPresentAdbUsbDevice()) {
+                ULONGLONG expected = 0;
+                ghostUsbSinceMs_.compare_exchange_strong(expected, now);
+                ULONGLONG since = ghostUsbSinceMs_.load();
+                ULONGLONG lastRec = lastAdbRecoveryMs_.load();
+                int attempts = adbRecoveryAttempts_.load();
+                ULONGLONG cooldown = (attempts == 0) ? 3000 : 45000;
+                if ((since == 1 || (now - since) >= 3000) && (lastRec == 0 || (now - lastRec) >= cooldown)) {
+                    lastAdbRecoveryMs_.store(now);
+                    ghostUsbSinceMs_.store(now);
+                    adbRecoveryAttempts_.store(attempts + 1);
+                    {
+                        std::lock_guard<std::mutex> lk(statusMtx_);
+                        usbDiagState_ = L"检测到 USB 底座但 ADB 未识别，正在重置 WinUSB 与 ADB...";
+                    }
+                    restartAdbServerCleanly(true);
+                } else if (attempts >= 2 && (now - lastRec) >= 6000) {
+                    std::lock_guard<std::mutex> lk(statusMtx_);
+                    usbDiagState_ = L"手表 ADB 无响应，请重插底座或在手表重开「ADB调试」";
+                }
+            } else {
+                ghostUsbSinceMs_.store(0);
+                adbRecoveryAttempts_.store(0);
+                std::lock_guard<std::mutex> lk(statusMtx_);
+                if (!usbDiagState_.empty() && !hasOfflineUsb_.load() && !hasUnauthorizedUsb_.load()) {
+                    usbDiagState_.clear();
+                }
+            }
         }
     }
 
@@ -771,7 +1142,11 @@ private:
             }
             usbStreamSock_.store(s);
             // Send an initial keepalive heartbeat so the watch confirms this fresh PC session immediately
-            sendStreamPacket(s, TYPE_HEARTBEAT, 0, 0, 48);
+            if (!sendStreamPacket(s, TYPE_HEARTBEAT, 0, 0, 48)) {
+                closeSocketAtomic(usbStreamSock_);
+                sleepUsbBackoff(400, kick);
+                continue;
+            }
 
             parser.reset();
             bool verified = false;
@@ -783,6 +1158,11 @@ private:
 
                 if (!verified) {
                     verified = true;
+                    // Relax steady-state recv timeout (5s) & enable keepalive so brief watch stalls don't drop USB
+                    DWORD steadyTo = 5000;
+                    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&steadyTo), sizeof(steadyTo));
+                    BOOL ka = TRUE;
+                    setsockopt(s, SOL_SOCKET, SO_KEEPALIVE, reinterpret_cast<const char*>(&ka), sizeof(ka));
                     {
                         std::lock_guard<std::mutex> lk(statusMtx_);
                         lastGoodWatchSerial_ = connectedSerial;
@@ -797,7 +1177,9 @@ private:
                 ULONGLONG now = GetTickCount64();
                 if (now - lastHbSentMs >= 1000) {
                     lastHbSentMs = now;
-                    sendStreamPacket(s, TYPE_HEARTBEAT, 0, 0, 48);
+                    if (!sendStreamPacket(s, TYPE_HEARTBEAT, 0, 0, 48)) {
+                        break;
+                    }
                 }
 
                 battery_.store(pkt.battery);
@@ -1241,6 +1623,13 @@ private:
     std::atomic<bool> running_{false};
     std::atomic<ModePref> mode_{ModePref::Auto};
     std::atomic<ULONGLONG> lastAdbStartAttemptMs_{0};
+    std::atomic<ULONGLONG> lastAdbRecoveryMs_{0};
+    std::atomic<ULONGLONG> offlineSinceMs_{0};
+    std::atomic<ULONGLONG> ghostUsbSinceMs_{0};
+    std::atomic<int> adbRecoveryAttempts_{0};
+    std::atomic<bool> hasOfflineUsb_{false};
+    std::atomic<bool> hasUnauthorizedUsb_{false};
+    std::atomic<bool> forceAdbRestartRequested_{false};
     std::atomic<bool> adbReachable_{false};
     std::atomic<uint32_t> usbKick_{0};
 
@@ -1283,6 +1672,7 @@ private:
     std::string lastWatchIp_;
 
     std::thread adbTrackerThread_;
+    std::thread adbWatchdogThread_;
     std::thread usbStreamThread_;
     std::thread wifiDiscThread_;
     std::thread wifiUplinkThread_;

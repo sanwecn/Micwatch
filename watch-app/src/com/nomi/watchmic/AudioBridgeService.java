@@ -23,6 +23,7 @@ import android.os.Binder;
 import android.os.Build;
 import android.os.IBinder;
 import android.os.PowerManager;
+import android.os.SystemClock;
 import android.util.Log;
 
 import java.io.Closeable;
@@ -106,6 +107,7 @@ public class AudioBridgeService extends Service {
     private Thread discoveryThread;
 
     // Active transport handles
+    private final Object usbServerLock = new Object();
     private volatile ServerSocket usbServerSocket;
     private volatile Socket usbClientSocket;
     private volatile BluetoothServerSocket btServerSocket;
@@ -214,10 +216,13 @@ public class AudioBridgeService extends Service {
      */
     public void resetUsbClient() {
         if (currentMode != Mode.USB) return;
-        Socket sock = usbClientSocket;
-        if (sock != null) {
-            closeQuietly(sock);
-        }
+        controlExecutor.execute(() -> {
+            if (currentMode != Mode.USB) return;
+            Socket sock = usbClientSocket;
+            if (sock != null) {
+                closeQuietly(sock);
+            }
+        });
     }
 
     private boolean isSessionActive(int gen) {
@@ -262,8 +267,10 @@ public class AudioBridgeService extends Service {
 
         closeQuietly(usbClientSocket);
         usbClientSocket = null;
-        closeQuietly(usbServerSocket);
-        usbServerSocket = null;
+        synchronized (usbServerLock) {
+            closeQuietly(usbServerSocket);
+            usbServerSocket = null;
+        }
         closeQuietly(btClientSocket);
         btClientSocket = null;
         closeQuietly(btServerSocket);
@@ -302,15 +309,31 @@ public class AudioBridgeService extends Service {
         while (isSessionActive(gen)) {
             ServerSocket ss = null;
             try {
-                // MUST set SO_REUSEADDR BEFORE bind() so rapid USB mode switches never hit EADDRINUSE (TIME_WAIT)!
+                // MUST set SO_REUSEADDR BEFORE bind() and register usbServerSocket under lock
+                // so rapid mode switches/stopBridgeInternal() can NEVER leak a bound ServerSocket (EADDRINUSE)!
                 ss = new ServerSocket();
                 ss.setReuseAddress(true);
+                ss.setSoTimeout(1000);
+                synchronized (usbServerLock) {
+                    if (!isSessionActive(gen)) {
+                        closeQuietly(ss);
+                        break;
+                    }
+                    usbServerSocket = ss;
+                }
                 ss.bind(new InetSocketAddress(Protocol.TCP_USB_PORT));
-                usbServerSocket = ss;
+                if (!isSessionActive(gen)) {
+                    break;
+                }
                 notifyConnected(false, "等待 USB 伴侣");
 
                 while (isSessionActive(gen)) {
-                    final Socket sock = ss.accept();
+                    final Socket sock;
+                    try {
+                        sock = ss.accept();
+                    } catch (SocketTimeoutException ignored) {
+                        continue;
+                    }
                     if (!isSessionActive(gen)) {
                         closeQuietly(sock);
                         break;
@@ -367,9 +390,11 @@ public class AudioBridgeService extends Service {
                     Log.w(TAG, "USB loop err: " + e.getMessage());
                 }
             } finally {
-                closeQuietly(ss);
-                if (usbServerSocket == ss) {
-                    usbServerSocket = null;
+                synchronized (usbServerLock) {
+                    closeQuietly(ss);
+                    if (usbServerSocket == ss) {
+                        usbServerSocket = null;
+                    }
                 }
             }
             if (isSessionActive(gen)) {
@@ -465,7 +490,7 @@ public class AudioBridgeService extends Service {
                     int len = dis.readUnsignedShort();
                     if (len > 4096) break;
                     if (len > 0) dis.skipBytes(len);
-                    lastPeerRxMs[0] = System.currentTimeMillis();
+                    lastPeerRxMs[0] = SystemClock.elapsedRealtime();
                     if (type == Protocol.TYPE_CTRL) {
                         handleControlFlags(flags);
                     }
@@ -541,10 +566,10 @@ public class AudioBridgeService extends Service {
                 int read = readExactShorts(recorder, pcmShorts, samples, gen, sessionAlive);
                 if (read <= 0) break;
 
-                long now = System.currentTimeMillis();
-                // If PC companion sends keepalive heartbeats, detect silent half-open drops within 4.5s
+                long now = SystemClock.elapsedRealtime();
+                // If PC companion sends keepalive heartbeats, detect silent half-open drops within 6.5s
                 long lastRx = lastPeerRxMs[0];
-                if (lastRx > 0L && (now - lastRx) > 4500L) {
+                if (lastRx > 0L && (now - lastRx) > 6500L) {
                     Log.i(TAG, "Peer heartbeat timeout, closing stream");
                     break;
                 }

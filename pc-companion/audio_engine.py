@@ -403,6 +403,8 @@ class NomiAudioEngine:
         adb_path = find_adb()
         forwarded_serial = None
         last_reset_seq = self._usb_reset_seq
+        offline_attempts = 0
+        last_offline_recover_ts = 0.0
         while self._running:
             if self.mode_preference not in ("AUTO", "USB"):
                 forwarded_serial = None
@@ -411,6 +413,7 @@ class NomiAudioEngine:
             if self._usb_reset_seq != last_reset_seq:
                 last_reset_seq = self._usb_reset_seq
                 forwarded_serial = None
+                offline_attempts = 0
             if not adb_path:
                 adb_path = find_adb()
                 if self.mode_preference == "USB":
@@ -427,19 +430,55 @@ class NomiAudioEngine:
                     creationflags=creationflags,
                 )
                 # Only treat physical USB devices (ignore IP:port and mDNS ._tcp wireless ADB)
-                device_lines = [
-                    ln.split("\t")[0]
-                    for ln in res.stdout.splitlines()[1:]
-                    if "\tdevice" in ln
-                    and ":" not in ln.split("\t")[0]
-                    and "._tcp" not in ln.split("\t")[0]
-                ]
+                device_lines = []
+                offline_lines = []
+                unauth_lines = []
+                for ln in res.stdout.splitlines()[1:]:
+                    parts = ln.strip().split("\t")
+                    if len(parts) < 2:
+                        continue
+                    ser, st = parts[0].strip(), parts[1].strip()
+                    if not ser or ":" in ser or "._tcp" in ser:
+                        continue
+                    if st == "device":
+                        device_lines.append(ser)
+                    elif st == "offline":
+                        offline_lines.append(ser)
+                    elif st == "unauthorized":
+                        unauth_lines.append(ser)
+
                 if not device_lines:
                     forwarded_serial = None
-                    if self.mode_preference == "USB" and not self.status.connected:
-                        self._update_detail("未检测到 USB 手表，请连接数据线并开启调试")
+                    now_m = time.monotonic()
+                    if offline_lines:
+                        if not self.status.connected:
+                            if offline_attempts >= 2:
+                                self._update_detail("手表 ADB 离线(无响应)，请重插底座或在手表重开「ADB调试」/重启手表")
+                            else:
+                                self._update_detail("USB 设备离线，正在尝试自动恢复...")
+                        if now_m - last_offline_recover_ts >= (25.0 if offline_attempts >= 2 else 6.0):
+                            last_offline_recover_ts = now_m
+                            if offline_attempts == 0:
+                                offline_attempts = 1
+                                subprocess.run([adb_path, "reconnect", "offline"], capture_output=True, timeout=8, creationflags=creationflags)
+                            elif offline_attempts == 1:
+                                offline_attempts = 2
+                                subprocess.run([adb_path, "kill-server"], capture_output=True, timeout=8, creationflags=creationflags)
+                                subprocess.run([adb_path, "start-server"], capture_output=True, timeout=10, creationflags=creationflags)
+                            else:
+                                subprocess.run([adb_path, "reconnect", "offline"], capture_output=True, timeout=8, creationflags=creationflags)
+                    elif unauth_lines:
+                        offline_attempts = 0
+                        if not self.status.connected:
+                            self._update_detail("USB 设备未授权，请在手表上允许 USB 调试")
+                    else:
+                        offline_attempts = 0
+                        if self.mode_preference == "USB" and not self.status.connected:
+                            self._update_detail("未检测到 USB 手表，请连接数据线并开启调试")
                     time.sleep(1.2)
                     continue
+
+                offline_attempts = 0
 
                 connected_sock = None
                 for serial in device_lines:
@@ -484,7 +523,7 @@ class NomiAudioEngine:
                 self._usb_sock = connected_sock
                 self._usb_active = True
                 self._set_connected(True, "USB 有线", "USB 48kHz 超低延迟已连接")
-                self._read_framed_stream(connected_sock, "USB 有线", preconsumed_magic=True)
+                self._read_framed_stream(connected_sock, "USB 有线", preconsumed_magic=True, send_keepalive=True)
             except Exception:
                 forwarded_serial = None
             finally:
@@ -552,33 +591,49 @@ class NomiAudioEngine:
                     self._set_connected(False, "未连接", "蓝牙已断开，等待手表进入蓝牙模式...")
             time.sleep(1.8)
 
-    def _read_framed_stream(self, sock: socket.socket, label: str, preconsumed_magic: bool = False):
-        sock.settimeout(3.0)
+    def _read_framed_stream(
+        self,
+        sock: socket.socket,
+        label: str,
+        preconsumed_magic: bool = False,
+        send_keepalive: bool = False,
+    ):
+        sock.settimeout(5.0)
         last_ui = 0.0
+        last_hb = time.monotonic()
+        hb_pkt = P.MAGIC + struct.pack("!BBBBH", P.TYPE_HEARTBEAT, 0, 0, 48, 0)
         first = preconsumed_magic
         while self._running:
             if not first:
-                m0 = self._recv_exact(sock, 1)
+                m0 = self._recv_exact(sock, 1, timeout_s=5.0)
                 if not m0:
                     break
                 if m0[0] != P.MAGIC[0]:
                     continue
-                m1 = self._recv_exact(sock, 1)
+                m1 = self._recv_exact(sock, 1, timeout_s=5.0)
                 if not m1:
                     break
                 if m1[0] != P.MAGIC[1]:
                     continue
             first = False
 
-            hdr = self._recv_exact(sock, 6)
+            hdr = self._recv_exact(sock, 6, timeout_s=5.0)
             if not hdr:
                 break
             pkt_type, flags, battery, sr_khz, payload_len = struct.unpack("!BBBBH", hdr)
             if payload_len > 8192:
                 break
-            payload = self._recv_exact(sock, payload_len) if payload_len > 0 else b""
+            payload = self._recv_exact(sock, payload_len, timeout_s=5.0) if payload_len > 0 else b""
             if payload is None:
                 break
+
+            now = time.monotonic()
+            if send_keepalive and (now - last_hb) >= 1.0:
+                last_hb = now
+                try:
+                    sock.sendall(hb_pkt)
+                except OSError:
+                    break
 
             self.status.battery = battery
             if pkt_type == P.TYPE_MIC_AUDIO:
@@ -586,7 +641,6 @@ class NomiAudioEngine:
                 muted = bool(flags & P.FLAG_MUTED)
                 self._push_mic_pcm(payload, sr, muted)
 
-            now = time.monotonic()
             if now - last_ui >= 0.06:
                 last_ui = now
                 self._emit_status()
