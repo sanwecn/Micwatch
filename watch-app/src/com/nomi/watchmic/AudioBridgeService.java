@@ -242,7 +242,7 @@ public class AudioBridgeService extends Service {
         if (wakeLock != null && !wakeLock.isHeld()) {
             wakeLock.acquire();
         }
-        if (mode == Mode.WIFI && wifiLock != null && !wifiLock.isHeld()) {
+        if ((mode == Mode.WIFI || mode == Mode.WIFI_MIC) && wifiLock != null && !wifiLock.isHeld()) {
             wifiLock.acquire();
         }
 
@@ -250,7 +250,10 @@ public class AudioBridgeService extends Service {
             workerThread = new Thread(() -> runUsbLoop(gen), "NomiUSB");
             workerThread.start();
         } else if (mode == Mode.WIFI) {
-            workerThread = new Thread(() -> runWifiDuplexLoop(gen), "NomiWiFi");
+            workerThread = new Thread(() -> runWifiLoop(gen, true), "NomiWiFi");
+            workerThread.start();
+        } else if (mode == Mode.WIFI_MIC) {
+            workerThread = new Thread(() -> runWifiLoop(gen, false), "NomiWiFiMic");
             workerThread.start();
         } else if (mode == Mode.BLUETOOTH) {
             workerThread = new Thread(() -> runBluetoothLoop(gen), "NomiBT");
@@ -617,10 +620,12 @@ public class AudioBridgeService extends Service {
         }
     }
 
-    // ==================== MODE 2: WI-FI NECKLACE FULL-DUPLEX (16kHz / 20ms) ====================
+    // ==================== MODE 2 & 2B: WI-FI (FULL-DUPLEX NECKLACE / MIC-ONLY NO-SPEAKER, 16kHz / 20ms) ====================
 
-    private void runWifiDuplexLoop(final int gen) {
-        setupDuplexAudioRouting();
+    private void runWifiLoop(final int gen, final boolean duplex) {
+        if (duplex) {
+            setupDuplexAudioRouting();
+        }
 
         final int sampleRate = Protocol.SR_WIFI;
         final int samples = Protocol.frameSamples(sampleRate, Protocol.WIRELESS_FRAME_MS);
@@ -654,32 +659,33 @@ public class AudioBridgeService extends Service {
                     AudioFormat.ENCODING_PCM_16BIT,
                     Math.max(minRec * 2, frameBytes * 4));
 
-            int minPlay = AudioTrack.getMinBufferSize(
-                    sampleRate, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT);
-            AudioAttributes attrs = new AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_MEDIA)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                    .build();
-            AudioFormat playFmt = new AudioFormat.Builder()
-                    .setSampleRate(sampleRate)
-                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                    .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
-                    .build();
-            player = new AudioTrack(
-                    attrs,
-                    playFmt,
-                    Math.max(minPlay, frameBytes * 4),
-                    AudioTrack.MODE_STREAM,
-                    AudioManager.AUDIO_SESSION_ID_GENERATE);
-
-            player.play();
+            if (duplex) {
+                int minPlay = AudioTrack.getMinBufferSize(
+                        sampleRate, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT);
+                AudioAttributes attrs = new AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                        .build();
+                AudioFormat playFmt = new AudioFormat.Builder()
+                        .setSampleRate(sampleRate)
+                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                        .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                        .build();
+                player = new AudioTrack(
+                        attrs,
+                        playFmt,
+                        Math.max(minPlay, frameBytes * 4),
+                        AudioTrack.MODE_STREAM,
+                        AudioManager.AUDIO_SESSION_ID_GENERATE);
+                player.play();
+            }
             recorder.startRecording();
 
-            discoveryThread = new Thread(() -> runWifiDiscoveryLoop(gen), "NomiWiFiDisc");
+            discoveryThread = new Thread(() -> runWifiDiscoveryLoop(gen, duplex), "NomiWiFiDisc");
             discoveryThread.start();
 
             final AudioTrack trackRef = player;
-            downlinkThread = new Thread(() -> runWifiDownlinkLoop(trackRef, gen), "NomiWiFiDown");
+            downlinkThread = new Thread(() -> runWifiDownlinkLoop(trackRef, gen, duplex), "NomiWiFiDown");
             downlinkThread.start();
 
             // Pre-allocated zero-GC uplink buffers & reusable DatagramPacket
@@ -714,12 +720,12 @@ public class AudioBridgeService extends Service {
                     wifiPeerAddress = null;
                     peer = null;
                     lastSpkVis = 0f;
-                    notifyConnected(false, "Wi-Fi 搜索中");
+                    notifyConnected(false, duplex ? "Wi-Fi 搜索中" : "Wi-Fi 纯麦搜索中");
                 }
 
                 long sinceSpk = now - lastSpkActiveMs;
-                boolean echoSuppressed = (sinceSpk < 360L);
-                byte flags = (byte) ((muted ? Protocol.FLAG_MUTED : 0) | Protocol.FLAG_DUPLEX);
+                boolean echoSuppressed = duplex && (sinceSpk < 360L);
+                byte flags = (byte) ((muted ? Protocol.FLAG_MUTED : 0) | (duplex ? Protocol.FLAG_DUPLEX : 0));
 
                 if (muted || echoSuppressed) {
                     // DTX during mute or speaker echo-interlock: zero radio spam & freeze AGC
@@ -767,7 +773,7 @@ public class AudioBridgeService extends Service {
                 }
             }
         } catch (Exception e) {
-            Log.e(TAG, "Wi-Fi duplex error: " + e.getMessage());
+            Log.e(TAG, "Wi-Fi loop error: " + e.getMessage());
         } finally {
             if (recorder != null) {
                 try { recorder.stop(); } catch (Exception ignored) {}
@@ -777,11 +783,13 @@ public class AudioBridgeService extends Service {
                 try { player.stop(); } catch (Exception ignored) {}
                 try { player.release(); } catch (Exception ignored) {}
             }
-            restoreAudioRouting();
+            if (duplex) {
+                restoreAudioRouting();
+            }
         }
     }
 
-    private void runWifiDiscoveryLoop(final int gen) {
+    private void runWifiDiscoveryLoop(final int gen, final boolean duplex) {
         byte[] rxBuf = new byte[256];
         DatagramPacket rx = new DatagramPacket(rxBuf, rxBuf.length);
         long lastHelloMs = 0L;
@@ -803,7 +811,7 @@ public class AudioBridgeService extends Service {
                     wifiPeerAddress = addr;
                     lastWifiPeerSeenMs = System.currentTimeMillis();
                     if (!connected) {
-                        notifyConnected(true, "Wi-Fi · " + addr.getHostAddress());
+                        notifyConnected(true, (duplex ? "Wi-Fi · " : "Wi-Fi 纯麦 · ") + addr.getHostAddress());
                     }
                 }
             } catch (SocketTimeoutException ignored) {
@@ -839,7 +847,7 @@ public class AudioBridgeService extends Service {
         } catch (Exception ignored) {}
     }
 
-    private void runWifiDownlinkLoop(AudioTrack player, final int gen) {
+    private void runWifiDownlinkLoop(AudioTrack player, final int gen, final boolean duplex) {
         byte[] rxBuf = new byte[2048];
         DatagramPacket rx = new DatagramPacket(rxBuf, rxBuf.length);
         long lastAudioMs = 0L;
@@ -856,7 +864,7 @@ public class AudioBridgeService extends Service {
                 long nowMs = System.currentTimeMillis();
                 lastWifiPeerSeenMs = nowMs;
                 if (!connected) {
-                    notifyConnected(true, "Wi-Fi · " + rx.getAddress().getHostAddress());
+                    notifyConnected(true, (duplex ? "Wi-Fi · " : "Wi-Fi 纯麦 · ") + rx.getAddress().getHostAddress());
                 }
 
                 byte type = rxBuf[0];
@@ -864,6 +872,10 @@ public class AudioBridgeService extends Service {
                 int seq = ((rxBuf[4] & 0xFF) << 8) | (rxBuf[5] & 0xFF);
 
                 if (type == Protocol.TYPE_SPK_AUDIO && len > 6) {
+                    if (!duplex || player == null) {
+                        // Wi-Fi mic-only mode: never play speaker audio or trigger echo interlock
+                        continue;
+                    }
                     // Drop duplicate or out-of-order stale UDP audio packets
                     if (lastSeq >= 0) {
                         int diff = (short) (seq - lastSeq);

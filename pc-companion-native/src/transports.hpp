@@ -597,7 +597,7 @@ public:
     void setMode(ModePref mode) {
         mode_.store(mode);
         // Kick active sockets that shouldn't stay open in the new mode
-        if (mode == ModePref::Wifi || mode == ModePref::Bluetooth) {
+        if (mode == ModePref::Wifi || mode == ModePref::WifiMic || mode == ModePref::Bluetooth) {
             closeSocketAtomic(usbStreamSock_);
         }
         if (mode != ModePref::Bluetooth) {
@@ -605,6 +605,12 @@ public:
         }
         if (mode == ModePref::Usb || mode == ModePref::Bluetooth) {
             disconnectWifi();
+        } else if (mode == ModePref::WifiMic && wifiConnected_.load()) {
+            // Immediately stop PC speaker loopback when switching to Wi-Fi no-speaker mode
+            if (wifiDuplexActive_.exchange(false)) {
+                audio_.stopLoopback();
+                spkLevel_.store(0.0f);
+            }
         }
         if (mode == ModePref::Usb || mode == ModePref::Auto) {
             // Wake USB stream loop immediately from any backoff sleep
@@ -715,10 +721,11 @@ public:
             st.detail = L"直连 5037 · " + utf8ToWide(activeUsbSerial_);
         } else if (wifiConnected_.load()) {
             st.connected = true;
-            st.transport = L"Wi-Fi 项链全双工 (16kHz)";
             st.sampleRate = 16000;
+            bool duplex = wifiDuplexActive_.load();
+            st.transport = duplex ? L"Wi-Fi 项链全双工 (16kHz)" : L"Wi-Fi 无外放纯麦 (16kHz)";
             std::lock_guard<std::mutex> lk(statusMtx_);
-            st.detail = L"双向音频 · " + utf8ToWide(wifiPeerIp_);
+            st.detail = (duplex ? L"双向音频 · " : L"仅收音(无外放) · ") + utf8ToWide(wifiPeerIp_);
         } else if (btConnected_.load()) {
             st.connected = true;
             st.transport = L"蓝牙 SPP 纯麦 (16kHz)";
@@ -743,6 +750,7 @@ public:
                 }
             }
             else if (m == ModePref::Wifi) st.detail = L"局域网搜索手表 Wi-Fi...";
+            else if (m == ModePref::WifiMic) st.detail = L"局域网搜索手表 Wi-Fi (无外放)...";
             else if (m == ModePref::Bluetooth) st.detail = L"等待蓝牙 SPP 连接...";
             else {
                 std::lock_guard<std::mutex> lk(statusMtx_);
@@ -1339,7 +1347,8 @@ private:
 
         while (running_.load()) {
             ModePref m = mode_.load();
-            bool allowWifi = (m == ModePref::Wifi) || (m == ModePref::Auto && !usbConnected_.load());
+            bool allowWifi = (m == ModePref::Wifi) || (m == ModePref::WifiMic)
+                          || (m == ModePref::Auto && !usbConnected_.load());
             bool needDiscovery = allowWifi && !wifiConnected_.load();
 
             if (!needDiscovery) {
@@ -1414,11 +1423,36 @@ private:
     }
 
     void disconnectWifi() {
+        wifiDuplexActive_.store(false);
         if (wifiConnected_.exchange(false)) {
             audio_.stopLoopback();
             micLevel_.store(0.0f);
             spkLevel_.store(0.0f);
         }
+    }
+
+    void sendWifiHeartbeat() {
+        SOCKET s = wifiDownlinkSock_.load();
+        if (s == INVALID_SOCKET) return;
+        std::string ip;
+        {
+            std::lock_guard<std::mutex> lk(statusMtx_);
+            ip = wifiPeerIp_;
+        }
+        if (ip.empty()) return;
+        sockaddr_in dst{};
+        dst.sin_family = AF_INET;
+        dst.sin_port = htons(UDP_DOWNLINK_PORT);
+        if (inet_pton(AF_INET, ip.c_str(), &dst.sin_addr) != 1) return;
+
+        uint16_t seq = wifiDownSeq_.fetch_add(1);
+        uint8_t pkt[6] = {
+            TYPE_HEARTBEAT, 0, 0, 16,
+            static_cast<uint8_t>((seq >> 8) & 0xFF),
+            static_cast<uint8_t>(seq & 0xFF)
+        };
+        sendto(s, reinterpret_cast<const char*>(pkt), sizeof(pkt), 0,
+               reinterpret_cast<sockaddr*>(&dst), sizeof(dst));
     }
 
     void sendWifiControl(uint8_t flags) {
@@ -1446,7 +1480,7 @@ private:
     }
 
     void onLoopbackFrame(const int16_t* pcm16k, size_t samples, float rms) {
-        if (!wifiConnected_.load()) return;
+        if (!wifiConnected_.load() || !wifiDuplexActive_.load()) return;
         SOCKET s = wifiDownlinkSock_.load();
         if (s == INVALID_SOCKET) return;
 
@@ -1526,7 +1560,8 @@ private:
 
             ULONGLONG now = GetTickCount64();
             ModePref m = mode_.load();
-            bool allowWifi = (m == ModePref::Wifi) || (m == ModePref::Auto && !usbConnected_.load());
+            bool allowWifi = (m == ModePref::Wifi) || (m == ModePref::WifiMic)
+                          || (m == ModePref::Auto && !usbConnected_.load());
 
             if (n < 6 || !allowWifi) {
                 if (wifiConnected_.load() && (!allowWifi || (now - lastRxMs > 6500))) {
@@ -1540,27 +1575,61 @@ private:
             setWifiPeer(ipBuf);
             lastRxMs = now;
 
-            if (!wifiConnected_.exchange(true)) {
-                audio_.clearMicBuffer();
-                std::wstring lbId;
-                {
-                    std::lock_guard<std::mutex> lk(cfgMtx_);
-                    lbId = loopbackDeviceId_;
-                }
-                audio_.startLoopback(lbId, [this](const int16_t* pcm, size_t cnt, float rms) {
-                    onLoopbackFrame(pcm, cnt, rms);
-                });
-            }
-
             uint8_t type = rxBuf[0];
             uint8_t flags = rxBuf[1];
             uint8_t batt = rxBuf[2];
             uint8_t srKhz = rxBuf[3];
+            bool wantDuplex = (m != ModePref::WifiMic) && ((flags & FLAG_DUPLEX) != 0);
+
+            if (!wifiConnected_.exchange(true)) {
+                audio_.clearMicBuffer();
+                if (wantDuplex) {
+                    wifiDuplexActive_.store(true);
+                    std::wstring lbId;
+                    {
+                        std::lock_guard<std::mutex> lk(cfgMtx_);
+                        lbId = loopbackDeviceId_;
+                    }
+                    audio_.startLoopback(lbId, [this](const int16_t* pcm, size_t cnt, float rms) {
+                        onLoopbackFrame(pcm, cnt, rms);
+                    });
+                } else {
+                    wifiDuplexActive_.store(false);
+                    spkLevel_.store(0.0f);
+                    sendWifiHeartbeat();
+                    lastDownlinkSentMs_.store(now, std::memory_order_relaxed);
+                }
+            } else if (wantDuplex != wifiDuplexActive_.load()) {
+                if (wantDuplex) {
+                    wifiDuplexActive_.store(true);
+                    std::wstring lbId;
+                    {
+                        std::lock_guard<std::mutex> lk(cfgMtx_);
+                        lbId = loopbackDeviceId_;
+                    }
+                    audio_.startLoopback(lbId, [this](const int16_t* pcm, size_t cnt, float rms) {
+                        onLoopbackFrame(pcm, cnt, rms);
+                    });
+                } else {
+                    wifiDuplexActive_.store(false);
+                    audio_.stopLoopback();
+                    spkLevel_.store(0.0f);
+                }
+            }
+
+            // In Wi-Fi no-speaker mode (loopback stopped), send lightweight 6-byte keepalive every 1.2s
+            // so the watch's 6.5s peer watchdog stays alive with zero PC audio capture overhead.
+            if (!wantDuplex && (now - lastDownlinkSentMs_.load(std::memory_order_relaxed)) >= 1200) {
+                lastDownlinkSentMs_.store(now, std::memory_order_relaxed);
+                sendWifiHeartbeat();
+            }
+
             battery_.store(batt);
             muted_.store((flags & FLAG_MUTED) != 0);
 
             if (type == TYPE_MIC_AUDIO && n > 6) {
-                bool echoBlocked = echoInterlock_.load(std::memory_order_relaxed)
+                bool echoBlocked = wantDuplex
+                                && echoInterlock_.load(std::memory_order_relaxed)
                                 && ((now - lastDownlinkActiveMs_.load(std::memory_order_relaxed)) < 420);
                 if (echoBlocked) {
                     micLevel_.store(0.0f, std::memory_order_relaxed);
@@ -1700,6 +1769,7 @@ private:
 
     std::atomic<bool> usbConnected_{false};
     std::atomic<bool> wifiConnected_{false};
+    std::atomic<bool> wifiDuplexActive_{false};
     std::atomic<bool> btConnected_{false};
     std::atomic<bool> vbCableFound_{false};
 

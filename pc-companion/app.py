@@ -174,9 +174,10 @@ class NomiCompanionApp:
         mode_row = tk.Frame(mode_card, bg=CARD)
         mode_row.pack(fill="x", pady=(4, 2))
         for val, text in [
-            ("AUTO", "自动(USB+Wi-Fi)"),
+            ("AUTO", "自动"),
             ("USB", "仅 USB"),
             ("WIFI", "Wi-Fi 项链"),
+            ("WIFI_MIC", "Wi-Fi 无外放"),
             ("BT", "蓝牙纯麦"),
         ]:
             rb = tk.Radiobutton(

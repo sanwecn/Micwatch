@@ -136,6 +136,7 @@ class NomiAudioEngine:
         self._udp_up_sock: Optional[socket.socket] = None
         self._udp_down_sock: Optional[socket.socket] = None
         self._wifi_peer_ip: Optional[str] = None
+        self._wifi_duplex_active = True
         self._last_known_ip: Optional[str] = self._load_last_ip()
         self._wifi_last_seen = 0.0
         self._usb_active = False
@@ -258,8 +259,10 @@ class NomiAudioEngine:
             self._usb_reset_seq += 1
         if mode != "BT" and self._bt_sock:
             self._safe_close(self._bt_sock)
-        if mode not in ("WIFI", "AUTO"):
+        if mode not in ("WIFI", "WIFI_MIC", "AUTO"):
             self._wifi_peer_ip = None
+        elif mode == "WIFI_MIC":
+            self._wifi_duplex_active = False
 
     def set_output_device(self, device_index: int):
         self.output_device_index = device_index
@@ -332,9 +335,10 @@ class NomiAudioEngine:
     def _push_mic_pcm(self, pcm_bytes: bytes, src_rate: int, muted: bool):
         if not pcm_bytes:
             return
-        # Belt-and-suspenders round-trip echo interlock in Wi-Fi necklace mode (420ms covers UDP + speaker + room tail)
+        # Belt-and-suspenders round-trip echo interlock in Wi-Fi necklace duplex mode
         echo_muted = (
             self.echo_interlock_enabled
+            and self._wifi_duplex_active
             and self.status.active_transport == "Wi-Fi 项链"
             and (time.monotonic() - self._last_downlink_ts) < 0.42
         )
@@ -682,7 +686,7 @@ class NomiAudioEngine:
         last_bcast = 0.0
 
         while self._running:
-            if self.mode_preference not in ("AUTO", "WIFI") or self._usb_active or self._bt_active:
+            if self.mode_preference not in ("AUTO", "WIFI", "WIFI_MIC") or self._usb_active or self._bt_active:
                 time.sleep(0.4)
                 continue
 
@@ -703,12 +707,16 @@ class NomiAudioEngine:
                     self._save_last_ip(addr[0])
                     self._wifi_last_seen = time.monotonic()
                     sock.sendto(beacon, (addr[0], P.UDP_DISCOVERY_PORT))
-                    if not self.status.connected or self.status.active_transport != "Wi-Fi 项链":
-                        self._set_connected(True, "Wi-Fi 项链", f"Wi-Fi 双向已连接 ({addr[0]})")
+                    if not self.status.connected or self.status.active_transport not in ("Wi-Fi 项链", "Wi-Fi 无外放"):
+                        if self.mode_preference == "WIFI_MIC":
+                            self._wifi_duplex_active = False
+                            self._set_connected(True, "Wi-Fi 无外放", f"Wi-Fi 仅收音已连接 ({addr[0]})")
+                        else:
+                            self._set_connected(True, "Wi-Fi 项链", f"Wi-Fi 双向已连接 ({addr[0]})")
             except socket.timeout:
                 if self._wifi_peer_ip and (time.monotonic() - self._wifi_last_seen > 6.5):
                     self._wifi_peer_ip = None
-                    if self.status.active_transport == "Wi-Fi 项链":
+                    if self.status.active_transport in ("Wi-Fi 项链", "Wi-Fi 无外放"):
                         self._set_connected(False, "未连接", "Wi-Fi 手表信号超时，等待重连...")
             except OSError:
                 if not self._running:
@@ -735,17 +743,21 @@ class NomiAudioEngine:
                     break
                 continue
 
-            if self.mode_preference not in ("AUTO", "WIFI") or self._usb_active or self._bt_active:
+            if self.mode_preference not in ("AUTO", "WIFI", "WIFI_MIC") or self._usb_active or self._bt_active:
                 continue
             if len(data) < 6:
                 continue
 
+            pkt_type, flags, battery, sr_khz, _seq = struct.unpack("!BBBBH", data[:6])
+            want_duplex = (self.mode_preference != "WIFI_MIC") and bool(flags & P.FLAG_DUPLEX)
+            self._wifi_duplex_active = want_duplex
             self._wifi_peer_ip = addr[0]
             self._wifi_last_seen = time.monotonic()
-            if not self.status.connected or self.status.active_transport != "Wi-Fi 项链":
-                self._set_connected(True, "Wi-Fi 项链", f"Wi-Fi 双向已连接 ({addr[0]})")
+            target_label = "Wi-Fi 项链" if want_duplex else "Wi-Fi 无外放"
+            if not self.status.connected or self.status.active_transport != target_label:
+                detail = f"Wi-Fi 双向已连接 ({addr[0]})" if want_duplex else f"Wi-Fi 仅收音(无外放)已连接 ({addr[0]})"
+                self._set_connected(True, target_label, detail)
 
-            pkt_type, flags, battery, sr_khz, _seq = struct.unpack("!BBBBH", data[:6])
             self.status.battery = battery
             if pkt_type == P.TYPE_MIC_AUDIO:
                 sr = max(8000, sr_khz * 1000)
@@ -767,13 +779,24 @@ class NomiAudioEngine:
             peer = self._wifi_peer_ip
             if (
                 not peer
-                or self.mode_preference not in ("AUTO", "WIFI")
+                or self.mode_preference not in ("AUTO", "WIFI", "WIFI_MIC")
                 or self._usb_active
                 or self._bt_active
-                or self.loopback_device_index is None
             ):
                 self.status.spk_level = 0.0
                 time.sleep(0.25)
+                continue
+
+            # In Wi-Fi no-speaker mode, skip WASAPI loopback capture completely and send only 1.2s keepalive heartbeats
+            if not self._wifi_duplex_active or self.mode_preference == "WIFI_MIC" or self.loopback_device_index is None:
+                self.status.spk_level = 0.0
+                try:
+                    seq = (seq + 1) & 0xFFFF
+                    hb = struct.pack("!BBBBH", P.TYPE_HEARTBEAT, 0, 0, 16, seq)
+                    sock.sendto(hb, (peer, P.UDP_DOWNLINK_PORT))
+                except Exception:
+                    pass
+                time.sleep(1.2)
                 continue
 
             lb_idx = self.loopback_device_index
@@ -800,6 +823,7 @@ class NomiAudioEngine:
                     and self._wifi_peer_ip == peer
                     and self.loopback_device_index == lb_idx
                     and self.mode_preference in ("AUTO", "WIFI")
+                    and self._wifi_duplex_active
                     and not self._usb_active
                     and not self._bt_active
                 ):
