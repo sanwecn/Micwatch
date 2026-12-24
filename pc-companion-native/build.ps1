@@ -48,6 +48,7 @@ $Flags = @(
     "-lavrt",
     "-lws2_32",
     "-liphlpapi",
+    "-lsetupapi",
     "-ldwmapi",
     "-luxtheme",
     "-lshell32",
