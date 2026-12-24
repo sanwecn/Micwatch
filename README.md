@@ -10,9 +10,9 @@
 
 <p align="center">
   <a href="https://github.com/sanwecn/Micwatch/releases/latest">
-    <img src="https://img.shields.io/badge/Release-v1.2.0%20(APK%20%2B%20EXE)-111827?style=flat-square&logo=github" alt="Latest Release" />
+    <img src="https://img.shields.io/badge/Release-v1.2.1%20(APK%20%2B%20EXE)-111827?style=flat-square&logo=github" alt="Latest Release" />
   </a>
-  <img src="https://img.shields.io/badge/PC%20Companion-320.5%20KB%20Native%20C%2B%2B20-0f172a?style=flat-square" alt="320.5 KB Native C++20" />
+  <img src="https://img.shields.io/badge/PC%20Companion-320%20KB%20Native%20C%2B%2B20-0f172a?style=flat-square" alt="320 KB Native C++20" />
   <img src="https://img.shields.io/badge/Wear%20OS-368%C3%97448%20NOMI%20Engine-1e293b?style=flat-square" alt="Wear OS" />
   <img src="https://img.shields.io/badge/Coding%20by-Antigravity-000000?style=flat-square&logo=google" alt="Coding by Antigravity" />
   <img src="https://img.shields.io/badge/License-MIT-334155?style=flat-square" alt="MIT License" />
@@ -30,7 +30,7 @@
     </td>
     <td align="center" width="56%">
       <img src="docs/images/pc-companion.png" alt="Native C++20 PC Companion" width="380" /><br />
-      <sub><strong>原生 C++20 Windows 伴侣（320.5 KB 单文件）</strong><br />事件驱动 WASAPI · 0 <code>adb.exe</code> 轮询 · WinUSB 管道自愈 · 隐藏托盘零唤醒</sub>
+      <sub><strong>原生 C++20 Windows 伴侣（320 KB 单文件）</strong><br />事件驱动 WASAPI · 0 <code>adb.exe</code> 轮询 · WinUSB 管道自愈 · 隐藏托盘零唤醒</sub>
     </td>
   </tr>
 </table>
@@ -39,9 +39,9 @@
 
 ## 一键下载预编译包（免编译）
 
-前往 **[GitHub Releases v1.2.0](https://github.com/sanwecn/Micwatch/releases/tag/v1.2.0)** 直接下载已编译好的双端安装包：
+前往 **[GitHub Releases v1.2.1](https://github.com/sanwecn/Micwatch/releases/tag/v1.2.1)** 直接下载已编译好的双端安装包：
 
-- **`NomiWatchMic.exe`**（`320.5 KB`）：Windows 原生 C++20 单文件绿软，无需 Python / 运行库，双击即用（支持 `--minimized` 静默托盘自启，内置 WinUSB Bulk 管道自动重置与 ADB 离线自愈）。
+- **`NomiWatchMic.exe`**（`320 KB`）：Windows 原生 C++20 单文件绿软，无需 Python / 运行库，双击即用（支持 `--minimized` 静默托盘自启，内置 WinUSB Bulk 管道 `CNXN` 同步排空与 ADB 离线自愈）。
 - **`NomiWatchMic.apk`**（`44.5 KB`）：小米手表 / Wear OS (API 28+) 安装包，通过 `adb install -r NomiWatchMic.apk` 一键装入。
 
 ---
@@ -62,7 +62,7 @@ flowchart LR
         BT["蓝牙 SPP 纯麦<br/>Windows SDP 秒连"]
     end
 
-    subgraph PC["Windows 原生 C++20 伴侣 (320.5 KB)"]
+    subgraph PC["Windows 原生 C++20 伴侣 (320 KB)"]
         PI["无锁环形缓冲 + ±0.15% PI 晶振漂移重采样"]
         WASAPI["事件驱动 Pro Audio WASAPI<br/>(仅 Wi-Fi 按需开启 Loopback)"]
         VBC["VB-Cable 虚拟麦克风<br/>(CABLE Output)"]
@@ -86,9 +86,9 @@ flowchart LR
 
 ### 2. 第一性原理极限优化（手表端 + 原生 PC 端）
 - **原生 C++20 PC 伴侣（`pc-companion-native/`）**：
-  - 单一静态编译 `.exe` 仅 **320.5 KB**，零 Python/NumPy/Pillow/Tk 依赖、零解压冷启动。
+  - 单一静态编译 `.exe` 仅 **320 KB**，零 Python/NumPy/Pillow/Tk 依赖、零解压冷启动。
   - **事件驱动 WASAPI（`Pro Audio` MMCSS）** + **±0.15% PI 晶振漂移微调重采样**：全天插底座挂机无定期丢包/爆音/断流。
-  - **WinUSB Bulk 管道自愈与热插拔恢复**：内置 SetupAPI + 动态 `winusb.dll`（无需管理员权限）看门狗。遇到 Windows xHCI / `adb 37.x`（`LIBADBUSB`）导致的设备 `offline` 或重插丢设备（能充电但无法连接）时，自动停止 `adb` → `WinUsb_ResetPipe` 重置 Bulk IN/OUT 端点并排空残留 FIFO → 重启 `adb` 秒级拉回；同时监听 `WM_DEVICECHANGE` 与 `WM_POWERBROADCAST`，支持 USB 插拔与睡眠唤醒后自动重连。
+  - **WinUSB Bulk 管道自愈与热插拔恢复**：内置 SetupAPI + 动态 `winusb.dll`（无需管理员权限）看门狗。遇到 Windows xHCI / `adb 37.x`（`LIBADBUSB`）导致的设备 `offline` 或重插丢设备（能充电但无法连接）时，加锁互斥停止 `adb` → `WinUsb_ResetPipe` 重置 Bulk IN/OUT 端点并排空最高 256 KB 残留 PCM FIFO → 发送 ADB `CNXN` 同步包强制手表 `adbd` 断开半开旧流并排空回包 → 再次重置同步 DATA0 → 重启 `adb` 秒级拉回；同时监听 `WM_DEVICECHANGE` 与 `WM_POWERBROADCAST`，支持 USB 插拔与睡眠唤醒后自动重连。
   - **按需内录、零额外开销**：仅在 Wi-Fi 项链模式连接时才按需启动 WASAPI Loopback，USB / 蓝牙模式下彻底关闭内录监听与额外状态包。
   - **零唤醒托盘**：隐藏到系统托盘后彻底停掉 UI 定时器（0 次/秒界面重绘），实测 48kHz 持续推流仅占 **0.31% 单核 CPU / 2.84 MB 私有内存**。
 - **手表端深度优化（`watch-app/`）**：
@@ -102,7 +102,7 @@ flowchart LR
 
 | 指标 | 旧版（Python + PyInstaller） | 极限优化版（原生 C++20 + 优化 APK） | 实测提升 |
 | :--- | :--- | :--- | :--- |
-| PC 伴侣可执行文件体积 | 29.9 MB | **320.5 KB** | **~95× 更小** |
+| PC 伴侣可执行文件体积 | 29.9 MB | **320 KB** | **~95× 更小** |
 | PC 伴侣冷启动（托盘就绪） | ~2,500–3,500 ms | **183 ms** | **~15×–20× 更快** |
 | PC 托盘后台内存（私有 / RSS） | ~70–110 MB | **2.84 MB 私有（15.9 MB RSS）** | **~25×–35× 更低** |
 | PC 托盘 48kHz 持续推流 CPU | ~3–6% + 14.3 Hz UI 唤醒 | **0.31%（0 次/秒 UI 唤醒）** | **~10×–20× 更低** |
@@ -133,7 +133,7 @@ Micwatch/
 │   │   ├── Mode.java
 │   │   └── Protocol.java
 │   └── build.ps1                    # 一键命令行编译、打包、签名 APK（无需 Android Studio）
-├── pc-companion-native/        # 【推荐】原生 C++20 Windows 伴侣（320.5 KB 单文件 .exe）
+├── pc-companion-native/        # 【推荐】原生 C++20 Windows 伴侣（320 KB 单文件 .exe）
 │   ├── src/
 │   │   ├── main.cpp                 # 深色单色 Win32 控制面板、零唤醒托盘、热插拔/休眠事件与单实例锁
 │   │   ├── transports.hpp           # ADB 5037 直连推送 / WinUSB 管道自愈 / Wi-Fi 双向 / 原生蓝牙 SDP
@@ -172,14 +172,15 @@ powershell -ExecutionPolicy Bypass -File pc-companion-native/build.ps1
 
 ## USB 稳定性排查建议
 
-- **重插只能充电 / 偶发 `offline`**：`v1.2.0` PC 伴侣已内置 WinUSB Bulk 管道重置与 ADB 自愈看门狗，通常 2–3 秒内会自动恢复；也可直接点击界面右下角 **「刷新设备」** 强制触发一次 WinUSB + ADB 重置。
+- **优先使用稳定的 USB 2.0 接口**：部分主板 USB 3.1/3.2 端口与老款 Wear OS USB 2.0 磁吸底座存在供电限流或高速事务兼容性问题（典型表现为每隔几十秒触发 `Input/output error` / `LIBUSB_ERROR_PIPE`，且手表 `Max charging current` 偏低甚至边充边掉电）。若遇到频繁掉线，**优先换插原生 USB 2.0 接口或带独立供电的 USB 2.0 Hub**。
+- **重插只能充电 / 偶发 `offline`**：`v1.2.1` PC 伴侣已内置 WinUSB Bulk 管道 256 KB 排空 + `CNXN` 同步重置与 ADB 自愈看门狗，通常 2–3 秒内会自动恢复；也可直接点击界面右下角 **「刷新设备」** 强制触发一次重置。
 - **关闭 Windows USB 选择性暂停**（推荐，减少长时间挂机或息屏唤醒后掉线）：
   ```powershell
   powercfg /SETACVALUEINDEX SCHEME_CURRENT 2a737441-1930-4402-8d77-b2bebba308a3 48e6b7a6-50f5-4782-a5d4-53bb8f07e226 0
   powercfg /SETDCVALUEINDEX SCHEME_CURRENT 2a737441-1930-4402-8d77-b2bebba308a3 48e6b7a6-50f5-4782-a5d4-53bb8f07e226 0
   powercfg /SETACTIVE SCHEME_CURRENT
   ```
-- **磁吸底座接触**：定期擦拭手表背面及磁吸充电底座的 4 枚金属触点，尽量直插主板 USB 口。
+- **磁吸底座接触**：定期擦拭手表背面及磁吸充电底座的 4 枚金属触点（外侧 2 针供电、内侧 2 针负责 USB 数据），确保吸附端正无偏斜。
 
 ---
 

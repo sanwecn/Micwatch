@@ -109,6 +109,7 @@ inline int resetAllAdbWinUsbPipes() {
     using FnSetPolicy = BOOL(WINAPI*)(void*, uint8_t, ULONG, ULONG, void*);
     using FnResetPipe = BOOL(WINAPI*)(void*, uint8_t);
     using FnAbortPipe = BOOL(WINAPI*)(void*, uint8_t);
+    using FnWritePipe = BOOL(WINAPI*)(void*, uint8_t, uint8_t*, ULONG, ULONG*, LPOVERLAPPED);
     using FnReadPipe = BOOL(WINAPI*)(void*, uint8_t, uint8_t*, ULONG, ULONG*, LPOVERLAPPED);
     using FnGetOvl = BOOL(WINAPI*)(void*, LPOVERLAPPED, ULONG*, BOOL);
 
@@ -119,6 +120,7 @@ inline int resetAllAdbWinUsbPipes() {
     auto pSetPolicy = reinterpret_cast<FnSetPolicy>(GetProcAddress(hWinUsb, "WinUsb_SetPipePolicy"));
     auto pResetPipe = reinterpret_cast<FnResetPipe>(GetProcAddress(hWinUsb, "WinUsb_ResetPipe"));
     auto pAbortPipe = reinterpret_cast<FnAbortPipe>(GetProcAddress(hWinUsb, "WinUsb_AbortPipe"));
+    auto pWritePipe = reinterpret_cast<FnWritePipe>(GetProcAddress(hWinUsb, "WinUsb_WritePipe"));
     auto pReadPipe = reinterpret_cast<FnReadPipe>(GetProcAddress(hWinUsb, "WinUsb_ReadPipe"));
     auto pGetOvl = reinterpret_cast<FnGetOvl>(GetProcAddress(hWinUsb, "WinUsb_GetOverlappedResult"));
 
@@ -158,45 +160,99 @@ inline int resetAllAdbWinUsbPipes() {
                 for (uint8_t ep : bulkOut) pResetPipe(hUsb, ep);
                 for (uint8_t ep : bulkIn) pResetPipe(hUsb, ep);
 
-                // Phase 2: Drain any stale unread ADB packets left in the watch bulk IN FIFO
                 if (pReadPipe && pGetOvl) {
                     HANDLE hEv = CreateEventW(nullptr, TRUE, FALSE, nullptr);
                     if (hEv) {
-                        uint8_t trash[512];
-                        for (uint8_t ep : bulkIn) {
-                            if (pSetPolicy) {
-                                ULONG toMs = 150;
-                                pSetPolicy(hUsb, ep, 3 /* PIPE_TRANSFER_TIMEOUT */, sizeof(toMs), &toMs);
-                            }
-                            for (int k = 0; k < 8; ++k) {
-                                ResetEvent(hEv);
-                                OVERLAPPED ov{};
-                                ov.hEvent = hEv;
-                                ULONG rd = 0;
-                                BOOL ok = pReadPipe(hUsb, ep, trash, sizeof(trash), &rd, &ov);
-                                if (!ok) {
-                                    DWORD err = GetLastError();
-                                    if (err == ERROR_IO_PENDING) {
-                                        if (WaitForSingleObject(hEv, 220) == WAIT_OBJECT_0) {
-                                            if (!pGetOvl(hUsb, &ov, &rd, FALSE) || rd == 0) break;
+                        auto drainIn = [&](int maxChunks, ULONG timeoutMs) {
+                            std::vector<uint8_t> trash(4096);
+                            for (uint8_t ep : bulkIn) {
+                                if (pSetPolicy) {
+                                    pSetPolicy(hUsb, ep, 3 /* PIPE_TRANSFER_TIMEOUT */, sizeof(timeoutMs), &timeoutMs);
+                                }
+                                for (int k = 0; k < maxChunks; ++k) {
+                                    ResetEvent(hEv);
+                                    OVERLAPPED ov{};
+                                    ov.hEvent = hEv;
+                                    ULONG rd = 0;
+                                    BOOL ok = pReadPipe(hUsb, ep, trash.data(), static_cast<ULONG>(trash.size()), &rd, &ov);
+                                    if (!ok) {
+                                        DWORD err = GetLastError();
+                                        if (err == ERROR_IO_PENDING) {
+                                            if (WaitForSingleObject(hEv, timeoutMs + 100) == WAIT_OBJECT_0) {
+                                                if (!pGetOvl(hUsb, &ov, &rd, FALSE) || rd == 0) break;
+                                            } else {
+                                                if (pAbortPipe) pAbortPipe(hUsb, ep);
+                                                WaitForSingleObject(hEv, 150);
+                                                break;
+                                            }
                                         } else {
-                                            if (pAbortPipe) pAbortPipe(hUsb, ep);
-                                            WaitForSingleObject(hEv, 150);
                                             break;
                                         }
-                                    } else {
+                                    } else if (rd == 0) {
                                         break;
                                     }
-                                } else if (rd == 0) {
-                                    break;
                                 }
                             }
+                        };
+
+                        auto writeOut = [&](uint8_t ep, uint8_t* data, ULONG len) -> bool {
+                            if (!pWritePipe) return false;
+                            if (pSetPolicy) {
+                                ULONG toMs = 250;
+                                pSetPolicy(hUsb, ep, 3, sizeof(toMs), &toMs);
+                            }
+                            ResetEvent(hEv);
+                            OVERLAPPED ov{};
+                            ov.hEvent = hEv;
+                            ULONG wr = 0;
+                            BOOL ok = pWritePipe(hUsb, ep, data, len, &wr, &ov);
+                            if (!ok) {
+                                DWORD err = GetLastError();
+                                if (err == ERROR_IO_PENDING) {
+                                    if (WaitForSingleObject(hEv, 350) == WAIT_OBJECT_0) {
+                                        return pGetOvl(hUsb, &ov, &wr, FALSE) && wr == len;
+                                    }
+                                    if (pAbortPipe) pAbortPipe(hUsb, ep);
+                                    WaitForSingleObject(hEv, 150);
+                                    return false;
+                                }
+                                return false;
+                            }
+                            return wr == len;
+                        };
+
+                        // Phase 2: Drain up to 256KB of stale PCM/A_WRTE audio frames left in watch Bulk IN FIFO
+                        drainIn(64, 150);
+
+                        // Phase 3: Send a fresh ADB CNXN ("host::\0") so watch adbd immediately tears down any
+                        // half-open TCP audio stream and emits a clean AUTH challenge, then drain that challenge.
+                        // Prevents adb.exe from reading leftover PCM audio as corrupted ADB headers on reconnect!
+                        if (pWritePipe && !bulkOut.empty()) {
+                            uint8_t payload[7] = {'h', 'o', 's', 't', ':', ':', '\0'};
+                            uint32_t sum = 0;
+                            for (uint8_t b : payload) sum += b;
+                            uint32_t hdrWords[6] = {
+                                0x4E584E43u,                 // A_CNXN
+                                0x01000000u,                 // version
+                                0x00040000u,                 // maxdata 256KB
+                                static_cast<uint32_t>(sizeof(payload)),
+                                sum,
+                                0x4E584E43u ^ 0xFFFFFFFFu    // magic
+                            };
+                            uint8_t hdrBytes[24];
+                            std::memcpy(hdrBytes, hdrWords, 24);
+                            if (writeOut(bulkOut[0], hdrBytes, 24)) {
+                                writeOut(bulkOut[0], payload, sizeof(payload));
+                                // Drain adbd's CLSE/AUTH reply so adb.exe starts on a 100% clean packet boundary
+                                drainIn(24, 220);
+                            }
                         }
+
                         CloseHandle(hEv);
                     }
                 }
 
-                // Phase 3: Final pipe reset so adb.exe starts from a clean DATA0 state
+                // Phase 4: Final pipe reset so adb.exe starts from a clean DATA0 state
                 for (uint8_t ep : bulkOut) pResetPipe(hUsb, ep);
                 for (uint8_t ep : bulkIn) pResetPipe(hUsb, ep);
 
@@ -751,6 +807,7 @@ private:
     }
 
     void restartAdbServerCleanly(bool resetWinUsbPipes = true) {
+        adbRestarting_.store(true);
         adbSendHostCommand("host:kill", 1000);
         closeSocketAtomic(adbTrackSock_);
         closeSocketAtomic(usbStreamSock_);
@@ -764,10 +821,11 @@ private:
         }
         if (resetWinUsbPipes && running_.load()) {
             resetAllAdbWinUsbPipes();
-            Sleep(150);
+            Sleep(200);
         }
         lastAdbStartAttemptMs_.store(0);
         ensureAdbServer();
+        adbRestarting_.store(false);
         usbKick_.fetch_add(1);
     }
 
@@ -849,10 +907,16 @@ private:
      */
     void adbTrackerLoop() {
         while (running_.load()) {
+            if (adbRestarting_.load()) {
+                Sleep(100);
+                continue;
+            }
             SOCKET s = connectLoopbackPort(ADB_SERVER_PORT, 2000);
             if (s == INVALID_SOCKET) {
                 adbReachable_.store(false);
-                ensureAdbServer();
+                if (!adbRestarting_.load()) {
+                    ensureAdbServer();
+                }
                 for (int i = 0; i < 15 && running_.load(); ++i) Sleep(100);
                 continue;
             }
@@ -1630,6 +1694,7 @@ private:
     std::atomic<bool> hasOfflineUsb_{false};
     std::atomic<bool> hasUnauthorizedUsb_{false};
     std::atomic<bool> forceAdbRestartRequested_{false};
+    std::atomic<bool> adbRestarting_{false};
     std::atomic<bool> adbReachable_{false};
     std::atomic<uint32_t> usbKick_{0};
 
