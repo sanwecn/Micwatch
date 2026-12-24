@@ -26,10 +26,11 @@ constexpr const char* DISCOVER_WATCH_PREFIX = "NOMI_WATCH_HELLO:";
 constexpr const char* DISCOVER_PC_PREFIX = "NOMI_PC_HERE:";
 
 enum class ModePref : int {
-    Auto = 0, // USB priority + Wi-Fi auto
+    Auto = 0,     // USB priority + Wi-Fi auto (follows watch duplex flag)
     Usb = 1,
-    Wifi = 2,
-    Bluetooth = 3
+    Wifi = 2,     // Wi-Fi duplex necklace
+    WifiMic = 3,  // Wi-Fi mic-only (no speaker playback / zero loopback)
+    Bluetooth = 4
 };
 
 struct AudioDeviceInfo {

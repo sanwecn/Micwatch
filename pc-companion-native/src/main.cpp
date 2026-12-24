@@ -31,6 +31,7 @@ enum ControlIds : int {
     ID_RADIO_AUTO = 101,
     ID_RADIO_USB = 102,
     ID_RADIO_WIFI = 103,
+    ID_RADIO_WIFI_MIC = 118,
     ID_RADIO_BT = 104,
     ID_COMBO_BT = 105,
     ID_COMBO_OUT = 106,
@@ -85,7 +86,7 @@ struct AppState {
     float smoothSpk = 0.0f;
 
     // Controls
-    HWND rbAuto = nullptr, rbUsb = nullptr, rbWifi = nullptr, rbBt = nullptr;
+    HWND rbAuto = nullptr, rbUsb = nullptr, rbWifi = nullptr, rbWifiMic = nullptr, rbBt = nullptr;
     HWND cbBt = nullptr, cbOut = nullptr, cbLoop = nullptr;
     HWND slMic = nullptr, slSpk = nullptr;
     HWND lblMicVal = nullptr, lblSpkVal = nullptr;
@@ -393,20 +394,23 @@ void createUiControls(HWND hwnd, AppState& app) {
 
     // Mode Section (y = 160)
     mkLabel(18, 160, 440, 20, L"连接模式", app.hFontBold);
-    app.rbAuto = CreateWindowExW(0, L"BUTTON", L"自动 (USB优先+Wi-Fi)",
+    app.rbAuto = CreateWindowExW(0, L"BUTTON", L"自动",
         WS_CHILD | WS_VISIBLE | WS_GROUP | BS_AUTORADIOBUTTON,
-        18, 184, 170, 22, hwnd, reinterpret_cast<HMENU>(ID_RADIO_AUTO), app.hInst, nullptr);
+        16, 184, 54, 22, hwnd, reinterpret_cast<HMENU>(ID_RADIO_AUTO), app.hInst, nullptr);
     app.rbUsb = CreateWindowExW(0, L"BUTTON", L"USB 有线",
         WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON,
-        196, 184, 88, 22, hwnd, reinterpret_cast<HMENU>(ID_RADIO_USB), app.hInst, nullptr);
+        74, 184, 82, 22, hwnd, reinterpret_cast<HMENU>(ID_RADIO_USB), app.hInst, nullptr);
     app.rbWifi = CreateWindowExW(0, L"BUTTON", L"Wi-Fi 项链",
         WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON,
-        290, 184, 92, 22, hwnd, reinterpret_cast<HMENU>(ID_RADIO_WIFI), app.hInst, nullptr);
+        160, 184, 92, 22, hwnd, reinterpret_cast<HMENU>(ID_RADIO_WIFI), app.hInst, nullptr);
+    app.rbWifiMic = CreateWindowExW(0, L"BUTTON", L"Wi-Fi 无外放",
+        WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON,
+        256, 184, 106, 22, hwnd, reinterpret_cast<HMENU>(ID_RADIO_WIFI_MIC), app.hInst, nullptr);
     app.rbBt = CreateWindowExW(0, L"BUTTON", L"蓝牙纯麦",
         WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON,
-        388, 184, 82, 22, hwnd, reinterpret_cast<HMENU>(ID_RADIO_BT), app.hInst, nullptr);
+        366, 184, 86, 22, hwnd, reinterpret_cast<HMENU>(ID_RADIO_BT), app.hInst, nullptr);
 
-    for (HWND rb : {app.rbAuto, app.rbUsb, app.rbWifi, app.rbBt}) {
+    for (HWND rb : {app.rbAuto, app.rbUsb, app.rbWifi, app.rbWifiMic, app.rbBt}) {
         SendMessageW(rb, WM_SETFONT, reinterpret_cast<WPARAM>(app.hFont), TRUE);
         SetWindowTheme(rb, L"", L"");
     }
@@ -600,10 +604,11 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         int code = HIWORD(wParam);
 
         switch (id) {
-        case ID_RADIO_AUTO: app->engine.setMode(nomi::ModePref::Auto); break;
-        case ID_RADIO_USB:  app->engine.setMode(nomi::ModePref::Usb); break;
-        case ID_RADIO_WIFI: app->engine.setMode(nomi::ModePref::Wifi); break;
-        case ID_RADIO_BT:   app->engine.setMode(nomi::ModePref::Bluetooth); break;
+        case ID_RADIO_AUTO:     app->engine.setMode(nomi::ModePref::Auto); break;
+        case ID_RADIO_USB:      app->engine.setMode(nomi::ModePref::Usb); break;
+        case ID_RADIO_WIFI:     app->engine.setMode(nomi::ModePref::Wifi); break;
+        case ID_RADIO_WIFI_MIC: app->engine.setMode(nomi::ModePref::WifiMic); break;
+        case ID_RADIO_BT:       app->engine.setMode(nomi::ModePref::Bluetooth); break;
 
         case ID_COMBO_OUT:
             if (code == CBN_SELCHANGE) {
