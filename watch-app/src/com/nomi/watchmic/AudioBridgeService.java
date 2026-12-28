@@ -176,6 +176,14 @@ public class AudioBridgeService extends Service {
         return micGain;
     }
 
+    public float getSpeakerVolume() {
+        if (audioManager == null) return 0.5f;
+        int stream = AudioManager.STREAM_MUSIC;
+        int max = Math.max(1, audioManager.getStreamMaxVolume(stream));
+        int cur = audioManager.getStreamVolume(stream);
+        return Math.max(0f, Math.min(1f, cur / (float) max));
+    }
+
     public void setMuted(boolean m) {
         this.muted = m;
         BridgeCallback cb = callback;

@@ -201,6 +201,7 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
         if (bridgeService != null) {
             fresh.setConnected(bridgeService.isConnected());
             fresh.setMuted(bridgeService.isMuted());
+            syncCrownLevel(fresh, activeMode);
         }
         nomiFaceView = fresh;
         root.addView(fresh);
@@ -258,11 +259,24 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
         nomiFaceView.setMode(mode);
         nomiFaceView.setConnected(false);
         nomiFaceView.setMuted(false);
+        syncCrownLevel(nomiFaceView, mode);
+        nomiFaceView.showGestureOverlay();
         nomiFaceView.setVisibility(View.VISIBLE);
         nomiFaceView.startAnimation();
 
         if (bridgeService != null) {
             bridgeService.startMode(mode);
+        }
+    }
+
+    private void syncCrownLevel(NomiFaceView view, Mode mode) {
+        if (bridgeService == null || view == null) return;
+        if (mode == Mode.WIFI) {
+            view.setCrownLevel(bridgeService.getSpeakerVolume());
+        } else {
+            float gain = bridgeService.getMicGain();
+            float norm = (gain - 6.0f) / (50.0f - 6.0f);
+            view.setCrownLevel(norm);
         }
     }
 

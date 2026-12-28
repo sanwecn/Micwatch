@@ -66,18 +66,22 @@ public class ModePickerView extends LinearLayout {
         box.setGravity(Gravity.CENTER_VERTICAL);
         box.setPadding(18, 6, 18, 6);
         box.setClickable(true);
+        box.setFocusable(true);
+        box.setContentDescription(mainText + "，" + subText);
 
         TextView tvMain = new TextView(context);
         tvMain.setText(mainText);
         tvMain.setTextColor(FG_PRIMARY);
         tvMain.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f);
         tvMain.setTypeface(Typeface.DEFAULT_BOLD);
+        tvMain.setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
         box.addView(tvMain);
 
         TextView tvSub = new TextView(context);
         tvSub.setText(subText);
         tvSub.setTextColor(FG_SUB);
         tvSub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
+        tvSub.setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
         box.addView(tvSub);
 
         box.setOnClickListener(new OnClickListener() {
@@ -118,6 +122,7 @@ public class ModePickerView extends LinearLayout {
             gd.setColor(CARD_BG);
             gd.setStroke(i == focusedIndex ? 3 : 1, i == focusedIndex ? CARD_SEL_STROKE : CARD_STROKE);
             cards[i].setBackground(gd);
+            cards[i].setSelected(i == focusedIndex);
         }
     }
 }
