@@ -10,7 +10,7 @@
 
 <p align="center">
   <a href="https://github.com/sanwecn/Micwatch/releases/latest">
-    <img src="https://img.shields.io/badge/Release-v1.3.0%20(APK%20%2B%20EXE)-111827?style=flat-square&logo=github" alt="Latest Release" />
+    <img src="https://img.shields.io/badge/Release-v1.4.0%20(APK%20%2B%20EXE)-111827?style=flat-square&logo=github" alt="Latest Release" />
   </a>
   <img src="https://img.shields.io/badge/PC%20Companion-342%20KB%20Native%20C%2B%2B20-0f172a?style=flat-square" alt="342 KB Native C++20" />
   <img src="https://img.shields.io/badge/Wear%20OS-NOMI%20%26%20Bloub%20Cloud-1f87fc?style=flat-square" alt="Wear OS Dual Skins" />
@@ -43,7 +43,7 @@
 
 ## 一键下载预编译包（免编译）
 
-前往 **[GitHub Releases](https://github.com/sanwecn/Micwatch/releases/latest)** 下载预编译双端安装包，或按文末说明一键从源码编译最新版：
+前往 **[GitHub Releases v1.4.0](https://github.com/sanwecn/Micwatch/releases/tag/v1.4.0)** 直接下载预编译双端安装包，或按文末说明一键从源码编译：
 
 - **`NomiWatchMic.exe`**（`342 KB`）：Windows 原生 C++20 单文件绿软，无需 Python / 运行库，双击即用（支持 `--minimized` 静默托盘自启，配置自动持久化至 `%APPDATA%\NomiWatchMic\config.ini`，内置四模调度与 WinUSB Bulk 管道自愈）。
 - **`NomiWatchMic.apk`**（`52.5 KB`）：小米手表 / Wear OS (API 26+) 安装包，内置 **NOMI** 与 **Bloub 云朵** 双皮肤，通过 `adb install -r NomiWatchMic.apk` 一键装入。
@@ -55,21 +55,21 @@
 ```mermaid
 flowchart LR
     subgraph Watch["小米手表 · Wear OS (368×448 AMOLED)"]
-        MIC["MEMS 麦 + 动态80Hz HPF<br/>单遍 short[] AGC + AGC前自适应噪底"]
-        SPK["手表扬声器<br/>16kHz UDP 乱序丢弃"]
-        NOMI["双皮肤伴侣引擎 (NOMI / Bloub 云朵)<br/>纯黑 AMOLED · 3D 切平面眼球 · 微波动光环 · 画布自愈"]
+        MIC["MEMS 麦 (URGENT_AUDIO 提权)<br/>动态80Hz HPF + 单遍AGC + 电量广播缓存"]
+        SPK["手表扬声器 (低延迟 AudioTrack)<br/>16kHz UDP 乱序丢弃"]
+        NOMI["双皮肤引擎 (NOMI / Bloub 云朵)<br/>纯黑 AMOLED · 3D 切平面眼球 · 皮肤记忆 · 画布自愈"]
     end
 
-    subgraph Link["四模零开销链路"]
-        USB["USB 48kHz · 10ms<br/>127.0.0.1:19681 ↔ 5037 (0子进程)"]
+    subgraph Link["四模零开销安全链路"]
+        USB["USB 48kHz · 10ms<br/>仅 127.0.0.1:19681 ↔ 5037 (0子进程)"]
         WIFI["Wi-Fi 16kHz 双向 / 无外放纯麦<br/>UDP 19678-19680 + DTX心跳"]
         BT["蓝牙 SPP 纯麦<br/>非阻塞可取消连接 + 通道缓存"]
     end
 
     subgraph PC["Windows 原生 C++20 伴侣 (342 KB)"]
-        PI["无锁环形缓冲 + ±0.15% PI 晶振漂移重采样"]
-        WASAPI["事件驱动 Pro Audio WASAPI<br/>(仅 Wi-Fi 双向按需开启 Loopback)"]
-        VBC["VB-Cable 虚拟麦克风<br/>(CABLE Output)"]
+        PI["无锁环形缓冲 + ±0.15% PI 晶振漂移重采样<br/>config.ini 持久化 · System32 安全加载"]
+        WASAPI["双路事件驱动 Pro Audio WASAPI<br/>(仅 Wi-Fi 双向按需开启 Loopback)"]
+        VBC["VB-Cable 虚拟麦克风<br/>(CABLE Output) · 零泄漏 GDI 托盘"]
     end
 
     MIC --> USB & WIFI & BT
