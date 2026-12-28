@@ -18,6 +18,10 @@
 #include "dsp.hpp"
 #include "protocol.hpp"
 
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
+#endif
+
 namespace nomi {
 
 inline bool containsInsensitive(const std::wstring& hay, const std::wstring& needle) {
@@ -57,8 +61,16 @@ class WasapiAudioSystem {
 public:
     using LoopbackCallback = std::function<void(const int16_t* pcm16k, size_t samples, float rms)>;
 
-    WasapiAudioSystem() = default;
-    ~WasapiAudioSystem() { stop(); }
+    WasapiAudioSystem() {
+        loopbackWakeEvent_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    }
+    ~WasapiAudioSystem() {
+        stop();
+        if (loopbackWakeEvent_) {
+            CloseHandle(loopbackWakeEvent_);
+            loopbackWakeEvent_ = nullptr;
+        }
+    }
 
     void enumerateDevices(std::vector<AudioDeviceInfo>& outOutputs,
                           std::vector<AudioDeviceInfo>& outLoopbacks,
@@ -151,6 +163,7 @@ public:
             loopbackDeviceId_ = loopbackDeviceId;
             loopbackCb_ = std::move(cb);
         }
+        if (loopbackWakeEvent_) ResetEvent(loopbackWakeEvent_);
         loopbackRunning_.store(true);
         loopbackThread_ = std::thread(&WasapiAudioSystem::loopbackLoop, this);
     }
@@ -166,6 +179,7 @@ public:
             loopbackDeviceId_ = deviceId;
         }
         loopbackReopen_.store(true);
+        if (loopbackWakeEvent_) SetEvent(loopbackWakeEvent_);
     }
 
     // Feed incoming watch mic PCM16 mono into WASAPI output ring buffer (zero allocations)
@@ -353,6 +367,11 @@ private:
 
     void loopbackLoop() {
         CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        DWORD taskIdx = 0;
+        HANDLE mmcss = AvSetMmThreadCharacteristicsW(L"Pro Audio", &taskIdx);
+        HANDLE captureEvt = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        HANDLE pollTimer = nullptr;
+
         AntiAliasDownsampler downsampler;
         float monoIn[4096];
         int16_t pcm16kBuf[1024];
@@ -374,6 +393,7 @@ private:
             WAVEFORMATEX* wf = nullptr;
 
             bool ok = false;
+            bool useEventDriven = false;
             if (SUCCEEDED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
                                            __uuidof(IMMDeviceEnumerator), reinterpret_cast<void**>(&en))) && en) {
                 HRESULT hrDev = devId.empty()
@@ -382,11 +402,36 @@ private:
                 if (SUCCEEDED(hrDev) && dev) {
                     if (SUCCEEDED(dev->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(&ac))) && ac) {
                         if (SUCCEEDED(ac->GetMixFormat(&wf)) && wf) {
-                            HRESULT hrInit = ac->Initialize(
-                                AUDCLNT_SHAREMODE_SHARED,
-                                AUDCLNT_STREAMFLAGS_LOOPBACK,
-                                200000, 0, wf, nullptr); // 20ms loopback buffer
-                            if (SUCCEEDED(hrInit)
+                            constexpr REFERENCE_TIME kLoopbackBufDur = 500000; // 50ms shared loopback buffer
+                            HRESULT hrInit = E_FAIL;
+                            if (captureEvt) {
+                                ResetEvent(captureEvt);
+                                hrInit = ac->Initialize(
+                                    AUDCLNT_SHAREMODE_SHARED,
+                                    AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                                    kLoopbackBufDur, 0, wf, nullptr);
+                                if (SUCCEEDED(hrInit)) {
+                                    if (SUCCEEDED(ac->SetEventHandle(captureEvt))) {
+                                        useEventDriven = true;
+                                    } else {
+                                        hrInit = E_FAIL;
+                                    }
+                                }
+                            }
+                            if (FAILED(hrInit)) {
+                                // Fallback for drivers rejecting loopback event callbacks:
+                                // re-activate a fresh IAudioClient and use high-res waitable timer polling.
+                                ac->Release();
+                                ac = nullptr;
+                                if (SUCCEEDED(dev->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr,
+                                                            reinterpret_cast<void**>(&ac))) && ac) {
+                                    hrInit = ac->Initialize(
+                                        AUDCLNT_SHAREMODE_SHARED,
+                                        AUDCLNT_STREAMFLAGS_LOOPBACK,
+                                        kLoopbackBufDur, 0, wf, nullptr);
+                                }
+                            }
+                            if (SUCCEEDED(hrInit) && ac
                                 && SUCCEEDED(ac->GetService(__uuidof(IAudioCaptureClient), reinterpret_cast<void**>(&cc))) && cc) {
                                 ok = SUCCEEDED(ac->Start());
                             }
@@ -396,6 +441,14 @@ private:
             }
 
             if (ok) {
+                if (!useEventDriven && !pollTimer) {
+                    pollTimer = CreateWaitableTimerExW(
+                        nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+                    if (!pollTimer) {
+                        pollTimer = CreateWaitableTimerW(nullptr, FALSE, nullptr);
+                    }
+                }
+
                 uint32_t srcRate = wf->nSamplesPerSec;
                 uint16_t srcCh = wf->nChannels;
                 bool useFloat = isFloatFormat(wf);
@@ -413,7 +466,51 @@ private:
                             lastEmitTick = now;
                             cb(nullptr, 0, 0.0f);
                         }
-                        Sleep(8);
+
+                        if (useEventDriven) {
+                            if (loopbackWakeEvent_) {
+                                HANDLE handles[2] = { loopbackWakeEvent_, captureEvt };
+                                DWORD waitRes = WaitForMultipleObjects(2, handles, FALSE, 60);
+                                if (waitRes == WAIT_OBJECT_0) {
+                                    if (!loopbackRunning_.load() || loopbackReopen_.load()) break;
+                                } else if (waitRes != WAIT_OBJECT_0 + 1 && waitRes != WAIT_TIMEOUT) {
+                                    break;
+                                }
+                            } else {
+                                DWORD waitRes = WaitForSingleObject(captureEvt, 60);
+                                if (waitRes != WAIT_OBJECT_0 && waitRes != WAIT_TIMEOUT) break;
+                            }
+                        } else if (pollTimer) {
+                            LARGE_INTEGER dueTime{};
+                            dueTime.QuadPart = -50000LL; // 5ms relative wait in 100-ns units
+                            if (SetWaitableTimer(pollTimer, &dueTime, 0, nullptr, nullptr, FALSE)) {
+                                if (loopbackWakeEvent_) {
+                                    HANDLE handles[2] = { loopbackWakeEvent_, pollTimer };
+                                    DWORD waitRes = WaitForMultipleObjects(2, handles, FALSE, 60);
+                                    if (waitRes == WAIT_OBJECT_0) {
+                                        CancelWaitableTimer(pollTimer);
+                                        if (!loopbackRunning_.load() || loopbackReopen_.load()) break;
+                                    } else if (waitRes != WAIT_OBJECT_0 + 1 && waitRes != WAIT_TIMEOUT) {
+                                        CancelWaitableTimer(pollTimer);
+                                        break;
+                                    }
+                                } else {
+                                    DWORD waitRes = WaitForSingleObject(pollTimer, 60);
+                                    if (waitRes != WAIT_OBJECT_0 && waitRes != WAIT_TIMEOUT) {
+                                        CancelWaitableTimer(pollTimer);
+                                        break;
+                                    }
+                                }
+                            } else if (loopbackWakeEvent_) {
+                                WaitForSingleObject(loopbackWakeEvent_, 5);
+                            } else {
+                                Sleep(5);
+                            }
+                        } else if (loopbackWakeEvent_) {
+                            WaitForSingleObject(loopbackWakeEvent_, 5);
+                        } else {
+                            Sleep(5);
+                        }
                         continue;
                     }
 
@@ -481,7 +578,11 @@ private:
                 }
                 ac->Stop();
             } else {
-                Sleep(400);
+                if (loopbackWakeEvent_) {
+                    WaitForSingleObject(loopbackWakeEvent_, 400);
+                } else {
+                    Sleep(400);
+                }
             }
 
             if (wf) CoTaskMemFree(wf);
@@ -490,11 +591,16 @@ private:
             if (dev) dev->Release();
             if (en) en->Release();
         }
+
+        if (pollTimer) CloseHandle(pollTimer);
+        if (captureEvt) CloseHandle(captureEvt);
+        if (mmcss) AvRevertMmThreadCharacteristics(mmcss);
         CoUninitialize();
     }
 
     void stopLoopbackLocked() {
         loopbackRunning_.store(false);
+        if (loopbackWakeEvent_) SetEvent(loopbackWakeEvent_);
         if (loopbackThread_.joinable()) loopbackThread_.join();
     }
 
@@ -518,6 +624,7 @@ private:
     std::atomic<float> lastBufferMs_{0.0f};
 
     HANDLE renderWakeEvent_ = nullptr;
+    HANDLE loopbackWakeEvent_ = nullptr;
     std::thread renderThread_;
     std::thread loopbackThread_;
 };
