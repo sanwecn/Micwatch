@@ -1,5 +1,6 @@
 package com.nomi.watchmic;
 
+import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Matrix;
@@ -128,26 +129,25 @@ final class BloubCloudRenderer {
     }
 
     // Reusable paints & scratch geometry (0 allocations in render loop)
-    private final Paint bodyPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-    private final Paint auraPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint bodySpritePaint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
+    private final Paint auraSpritePaint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
     private final Paint eyeFillPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint eyeStrokePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-    private final Path scaledCloudPath = new Path();
     private final Path eyeArcPath = new Path();
     private final RectF eyeRect = new RectF();
-    private final Matrix scaleMatrix = new Matrix();
     private final Matrix eyeMatrix = new Matrix();
     private final float[] eyeMatrixVals = new float[9];
 
+    // Pre-baked colored cloud sprites (NO ColorFilter per-pixel shader overhead on Cortex-A7!)
+    // On pure black AMOLED (#000000), paint.setAlpha(lum * 255) is mathematically identical to RGB dimming.
+    private Bitmap bodySprite;
+    private Bitmap mutedBodySprite;
+    private Bitmap auraSprite;
+    private float spriteHalfW = 0f;
+    private float spriteHalfH = 0f;
     private float cachedRadius = -1f;
 
     BloubCloudRenderer() {
-        bodyPaint.setStyle(Paint.Style.FILL);
-
-        auraPaint.setStyle(Paint.Style.STROKE);
-        auraPaint.setStrokeJoin(Paint.Join.ROUND);
-        auraPaint.setStrokeCap(Paint.Cap.ROUND);
-
         eyeFillPaint.setStyle(Paint.Style.FILL);
 
         eyeStrokePaint.setStyle(Paint.Style.STROKE);
@@ -155,13 +155,58 @@ final class BloubCloudRenderer {
         eyeStrokePaint.setStrokeJoin(Paint.Join.ROUND);
     }
 
-    private void ensureCloudPath(float radius) {
-        if (Math.abs(cachedRadius - radius) > 0.25f) {
-            cachedRadius = radius;
-            scaleMatrix.reset();
-            scaleMatrix.setScale(radius, radius);
-            UNIT_CLOUD_PATH.transform(scaleMatrix, scaledCloudPath);
+    private void ensureCloudSprites(float radius) {
+        if (bodySprite != null && mutedBodySprite != null && auraSprite != null
+                && Math.abs(cachedRadius - radius) <= 0.25f) {
+            return;
         }
+        cachedRadius = radius;
+
+        // Cloud normalized extents: X in [-1.08, +1.09], Y in [-0.95, +0.93]; tight padding minimizes blit pixels
+        float pad = 10f;
+        int halfW = (int) Math.ceil(radius * 1.10f + pad);
+        int halfH = (int) Math.ceil(radius * 0.96f + pad);
+        int bmpW = halfW * 2;
+        int bmpH = halfH * 2;
+        spriteHalfW = halfW;
+        spriteHalfH = halfH;
+
+        Path scaled = new Path();
+        Matrix m = new Matrix();
+        m.setScale(radius, radius);
+        m.postTranslate(halfW, halfH);
+        UNIT_CLOUD_PATH.transform(m, scaled);
+
+        int blueColor = Color.rgb(BODY_R, BODY_G, BODY_B);
+        int muteColor = Color.rgb(MUTE_R, MUTE_G, MUTE_B);
+
+        Paint bp = new Paint(Paint.ANTI_ALIAS_FLAG);
+        bp.setStyle(Paint.Style.FILL);
+
+        if (bodySprite != null) bodySprite.recycle();
+        bodySprite = Bitmap.createBitmap(bmpW, bmpH, Bitmap.Config.ARGB_8888);
+        bp.setColor(blueColor);
+        new Canvas(bodySprite).drawPath(scaled, bp);
+
+        if (mutedBodySprite != null) mutedBodySprite.recycle();
+        mutedBodySprite = Bitmap.createBitmap(bmpW, bmpH, Bitmap.Config.ARGB_8888);
+        bp.setColor(muteColor);
+        new Canvas(mutedBodySprite).drawPath(scaled, bp);
+
+        if (auraSprite != null) auraSprite.recycle();
+        auraSprite = Bitmap.createBitmap(bmpW, bmpH, Bitmap.Config.ARGB_8888);
+        Canvas ac = new Canvas(auraSprite);
+        Paint ap = new Paint(Paint.ANTI_ALIAS_FLAG);
+        ap.setStyle(Paint.Style.STROKE);
+        ap.setStrokeJoin(Paint.Join.ROUND);
+        ap.setStrokeCap(Paint.Cap.ROUND);
+        ap.setColor(blueColor);
+        ap.setStrokeWidth(6.5f);
+        ap.setAlpha(68);
+        ac.drawPath(scaled, ap);
+        ap.setStrokeWidth(2.6f);
+        ap.setAlpha(235);
+        ac.drawPath(scaled, ap);
     }
 
     void render(
@@ -189,7 +234,7 @@ final class BloubCloudRenderer {
             float haloPhase) {
 
         float baseR = Math.min(w, h) * 0.340f;
-        ensureCloudPath(baseR);
+        ensureCloudSprites(baseR);
 
         float cx = w * 0.5f + driftX;
         float cy = h * 0.485f + driftY;
@@ -253,12 +298,7 @@ final class BloubCloudRenderer {
         // Grounded foot compensation so squashing flattens against the bottom rather than shrinking up
         float groundLift = baseR * CLOUD_FOOT_Y * (1.0f - scaleY);
 
-        // ===== 2. Colors (Bloub #1F87FC smoothly tinted for mute & OLED sleep) =====
-        float rF = lerp(BODY_R, MUTE_R, muteBlend) * lum;
-        float gF = lerp(BODY_G, MUTE_G, muteBlend) * lum;
-        float bF = lerp(BODY_B, MUTE_B, muteBlend) * lum;
-        int bodyColor = Color.rgb(clamp255(rF), clamp255(gF), clamp255(bF));
-
+        // ===== 2. Colors (Pure alpha over #000000 AMOLED replaces costly ColorFilter shader!) =====
         int eyeLum = clamp255(255f * lum * (1f - 0.14f * muteBlend));
         int eyeColor = Color.rgb(eyeLum, eyeLum, eyeLum);
 
@@ -271,39 +311,41 @@ final class BloubCloudRenderer {
 
         // A. Subtle restrained blue contour ripple ONLY when sound > noise floor (invisible when quiet)
         if (audioBlend > 0.01f && connectBlend > 0.05f) {
-            float vis = audioBlend * connectBlend;
+            float vis = audioBlend * connectBlend * lum;
             float ringExpand = 1.042f + smoothLevel * 0.055f + 0.010f * (float) Math.sin(haloPhase);
             canvas.save();
             canvas.scale(ringExpand, ringExpand);
-
-            auraPaint.setColor(bodyColor);
-            auraPaint.setStrokeWidth(7.0f);
-            auraPaint.setAlpha(Math.round((28f + 36f * smoothLevel) * vis));
-            canvas.drawPath(scaledCloudPath, auraPaint);
-
-            auraPaint.setStrokeWidth(2.6f);
-            auraPaint.setAlpha(Math.round((85f + 95f * smoothLevel) * vis));
-            canvas.drawPath(scaledCloudPath, auraPaint);
+            auraSpritePaint.setAlpha(Math.round((95f + 115f * smoothLevel) * vis));
+            canvas.drawBitmap(auraSprite, -spriteHalfW, -spriteHalfH, auraSpritePaint);
             canvas.restore();
         }
 
         // B. Subtle pulsing outline while waiting for PC connection
         if (connectBlend < 0.98f) {
-            float disAlpha = 1f - connectBlend;
+            float disAlpha = (1f - connectBlend) * lum;
             float pulse = 0.5f + 0.5f * (float) Math.sin(tSec * 3.0);
             float waitScale = 1.045f + pulse * 0.055f;
             canvas.save();
             canvas.scale(waitScale, waitScale);
-            auraPaint.setColor(bodyColor);
-            auraPaint.setStrokeWidth(3.0f);
-            auraPaint.setAlpha(Math.round((45f + 75f * (1f - pulse)) * disAlpha * lum));
-            canvas.drawPath(scaledCloudPath, auraPaint);
+            auraSpritePaint.setAlpha(Math.round((50f + 85f * (1f - pulse)) * disAlpha));
+            canvas.drawBitmap(auraSprite, -spriteHalfW, -spriteHalfH, auraSpritePaint);
             canvas.restore();
         }
 
-        // C. Crisp flat Bloub Cloud body
-        bodyPaint.setColor(bodyColor);
-        canvas.drawPath(scaledCloudPath, bodyPaint);
+        // C. Crisp pre-baked Bloub Cloud body sprite (fast NEON blit, 0 ColorFilter overhead)
+        int bodyAlpha = clamp255(255f * lum);
+        if (muteBlend < 0.02f) {
+            bodySpritePaint.setAlpha(bodyAlpha);
+            canvas.drawBitmap(bodySprite, -spriteHalfW, -spriteHalfH, bodySpritePaint);
+        } else if (muteBlend > 0.98f) {
+            bodySpritePaint.setAlpha(bodyAlpha);
+            canvas.drawBitmap(mutedBodySprite, -spriteHalfW, -spriteHalfH, bodySpritePaint);
+        } else {
+            bodySpritePaint.setAlpha(clamp255(bodyAlpha * (1f - muteBlend)));
+            canvas.drawBitmap(bodySprite, -spriteHalfW, -spriteHalfH, bodySpritePaint);
+            bodySpritePaint.setAlpha(clamp255(bodyAlpha * muteBlend));
+            canvas.drawBitmap(mutedBodySprite, -spriteHalfW, -spriteHalfH, bodySpritePaint);
+        }
 
         // ===== 3. Bloub 3D Tangent-Plane Gaze & Eyes =====
         // Base resting natural gaze (matches Bloub's iconic friendly 3/4 look & clockwise cloud tilt)
