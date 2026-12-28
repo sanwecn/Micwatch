@@ -44,6 +44,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.Enumeration;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -99,12 +100,14 @@ public class AudioBridgeService extends Service {
     private float[] hpScratchBuf = new float[1024];
 
     private final AtomicBoolean running = new AtomicBoolean(false);
+    private final AtomicBoolean destroying = new AtomicBoolean(false);
+    private final AtomicBoolean stopPending = new AtomicBoolean(false);
     private final AtomicInteger sessionGen = new AtomicInteger(0);
     private final ExecutorService controlExecutor = Executors.newSingleThreadExecutor();
-    private Thread workerThread;
+    private volatile Thread workerThread;
     private volatile Thread usbSessionThread;
-    private Thread downlinkThread;
-    private Thread discoveryThread;
+    private volatile Thread downlinkThread;
+    private volatile Thread discoveryThread;
 
     // Active transport handles
     private final Object usbServerLock = new Object();
@@ -151,8 +154,20 @@ public class AudioBridgeService extends Service {
 
     @Override
     public void onDestroy() {
-        stopBridgeInternal();
-        controlExecutor.shutdownNow();
+        destroying.set(true);
+        stopForeground(true);
+        signalStopNonBlocking();
+        if (!controlExecutor.isShutdown() && stopPending.compareAndSet(false, true)) {
+            try {
+                controlExecutor.execute(() -> {
+                    stopPending.set(false);
+                    stopBridgeInternal();
+                });
+            } catch (RejectedExecutionException ignored) {
+                stopPending.set(false);
+            }
+        }
+        controlExecutor.shutdown();
         super.onDestroy();
     }
 
@@ -203,11 +218,24 @@ public class AudioBridgeService extends Service {
     }
 
     public void startMode(final Mode mode) {
-        controlExecutor.execute(() -> startModeInternal(mode));
+        if (destroying.get() || controlExecutor.isShutdown()) return;
+        stopPending.set(false);
+        try {
+            controlExecutor.execute(() -> startModeInternal(mode));
+        } catch (RejectedExecutionException ignored) {}
     }
 
     public void stopBridge() {
-        controlExecutor.execute(this::stopBridgeInternal);
+        if (destroying.get() || controlExecutor.isShutdown()) return;
+        if (!stopPending.compareAndSet(false, true)) return;
+        try {
+            controlExecutor.execute(() -> {
+                stopPending.set(false);
+                stopBridgeInternal();
+            });
+        } catch (RejectedExecutionException ignored) {
+            stopPending.set(false);
+        }
     }
 
     /**
@@ -215,14 +243,16 @@ public class AudioBridgeService extends Service {
      * without tearing down the USB ServerSocket accept loop.
      */
     public void resetUsbClient() {
-        if (currentMode != Mode.USB) return;
-        controlExecutor.execute(() -> {
-            if (currentMode != Mode.USB) return;
-            Socket sock = usbClientSocket;
-            if (sock != null) {
-                closeQuietly(sock);
-            }
-        });
+        if (currentMode != Mode.USB || destroying.get() || controlExecutor.isShutdown()) return;
+        try {
+            controlExecutor.execute(() -> {
+                if (destroying.get() || currentMode != Mode.USB) return;
+                Socket sock = usbClientSocket;
+                if (sock != null) {
+                    closeQuietly(sock);
+                }
+            });
+        } catch (RejectedExecutionException ignored) {}
     }
 
     private boolean isSessionActive(int gen) {
@@ -230,8 +260,9 @@ public class AudioBridgeService extends Service {
     }
 
     private synchronized void startModeInternal(Mode mode) {
+        if (destroying.get()) return;
         stopBridgeInternal();
-        if (mode == Mode.NONE) return;
+        if (destroying.get() || mode == Mode.NONE) return;
 
         final int gen = sessionGen.incrementAndGet();
         currentMode = mode;
@@ -261,7 +292,12 @@ public class AudioBridgeService extends Service {
         }
     }
 
-    private synchronized void stopBridgeInternal() {
+    /**
+     * Non-blocking stop signal safe for the Android main thread: invalidates the current session,
+     * closes active sockets to unblock I/O, and interrupts worker threads without acquiring the
+     * service monitor lock or calling Thread.join().
+     */
+    private void signalStopNonBlocking() {
         sessionGen.incrementAndGet();
         running.set(false);
         currentMode = Mode.NONE;
@@ -285,6 +321,15 @@ public class AudioBridgeService extends Service {
         closeQuietly(udpDiscoverySocket);
         udpDiscoverySocket = null;
 
+        interruptQuietly(usbSessionThread);
+        interruptQuietly(workerThread);
+        interruptQuietly(downlinkThread);
+        interruptQuietly(discoveryThread);
+    }
+
+    private synchronized void stopBridgeInternal() {
+        signalStopNonBlocking();
+
         interruptAndJoinQuietly(usbSessionThread, 1500);
         interruptAndJoinQuietly(workerThread, 1500);
         interruptAndJoinQuietly(downlinkThread, 1200);
@@ -303,7 +348,9 @@ public class AudioBridgeService extends Service {
         if (wakeLock != null && wakeLock.isHeld()) {
             wakeLock.release();
         }
-        stopForeground(true);
+        if (!destroying.get()) {
+            stopForeground(true);
+        }
     }
 
     // ==================== MODE 1: USB (ADB DIRECT TCP TUNNEL, 10ms FRAMES) ====================
@@ -1103,6 +1150,12 @@ public class AudioBridgeService extends Service {
 
     private static void closeQuietly(Closeable c) {
         if (c != null) try { c.close(); } catch (Exception ignored) {}
+    }
+
+    private static void interruptQuietly(Thread t) {
+        if (t != null && t != Thread.currentThread()) {
+            t.interrupt();
+        }
     }
 
     private static void interruptAndJoinQuietly(Thread t, long timeoutMs) {
