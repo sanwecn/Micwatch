@@ -42,9 +42,16 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
     private float crownAccum = 0f;
     private final Handler uiHandler = new Handler(Looper.getMainLooper());
     private boolean lastUsbDataConnected = false;
+    private boolean keepScreenOn = false;
     private final Runnable delayedUsbCheck = () -> {
-        if (!isFinishing() && !isDestroyed() && activeMode != Mode.USB && isUsbPlugged()) {
+        if (!isFinishing() && !isDestroyed() && activeMode == Mode.NONE && isUsbPlugged()) {
             enterMode(Mode.USB);
+        }
+    };
+    private final Runnable idleTimeoutUiRunnable = () -> {
+        if (!isFinishing() && !isDestroyed() && activeMode != Mode.NONE) {
+            activeMode = Mode.NONE;
+            showModePickerUi();
         }
     };
 
@@ -75,7 +82,7 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
             String action = intent.getAction();
             if (Intent.ACTION_POWER_CONNECTED.equals(action)) {
                 uiHandler.removeCallbacks(delayedUsbCheck);
-                if (activeMode != Mode.USB) {
+                if (activeMode == Mode.NONE) {
                     if (isUsbPlugged()) {
                         enterMode(Mode.USB);
                     } else {
@@ -98,7 +105,7 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
                 boolean risingEdge = dataActive && !lastUsbDataConnected;
                 boolean fallingEdge = !dataActive && lastUsbDataConnected;
                 lastUsbDataConnected = dataActive;
-                if (risingEdge && activeMode != Mode.USB) {
+                if (risingEdge && activeMode == Mode.NONE) {
                     uiHandler.removeCallbacks(delayedUsbCheck);
                     enterMode(Mode.USB);
                 } else if (fallingEdge && activeMode == Mode.USB && bridgeService != null) {
@@ -111,9 +118,9 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
-        // Set KEEP_SCREEN_ON once at creation — never mutate WindowManager.LayoutParams at runtime
-        // to avoid Android 9 Wear OS SurfaceFlinger BufferQueue buffer leaks.
-        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        // Apply or clear FLAG_KEEP_SCREEN_ON only on explicit ModePickerView <-> NomiFaceView
+        // transitions (never during active NomiFaceView rendering) to avoid Android 9 Wear OS
+        // SurfaceFlinger BufferQueue buffer leaks.
         vibrator = (Vibrator) getSystemService(Context.VIBRATOR_SERVICE);
 
         root = new FrameLayout(this);
@@ -220,6 +227,8 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
     @Override
     protected void onDestroy() {
         uiHandler.removeCallbacks(delayedUsbCheck);
+        uiHandler.removeCallbacks(idleTimeoutUiRunnable);
+        setKeepScreenOn(false);
         try { unregisterReceiver(powerReceiver); } catch (Exception ignored) {}
         if (serviceBound) {
             if (bridgeService != null) {
@@ -246,12 +255,19 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
     }
 
     private void enterMode(Mode mode) {
+        if (mode == Mode.NONE) {
+            returnToModePicker();
+            return;
+        }
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             pendingModeAfterPermission = mode;
             requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, REQ_RECORD_AUDIO);
             return;
         }
+        uiHandler.removeCallbacks(delayedUsbCheck);
+        uiHandler.removeCallbacks(idleTimeoutUiRunnable);
         activeMode = mode;
+        setKeepScreenOn(true);
         vibrateOneShot(22, 150);
 
         modePickerView.setVisibility(View.GONE);
@@ -267,6 +283,7 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
     }
 
     private void returnToModePicker() {
+        uiHandler.removeCallbacks(idleTimeoutUiRunnable);
         activeMode = Mode.NONE;
         if (bridgeService != null) {
             bridgeService.stopBridge();
@@ -278,6 +295,17 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
         nomiFaceView.stopAnimation();
         nomiFaceView.setVisibility(View.GONE);
         modePickerView.setVisibility(View.VISIBLE);
+        setKeepScreenOn(false);
+    }
+
+    private void setKeepScreenOn(boolean enable) {
+        if (keepScreenOn == enable) return;
+        keepScreenOn = enable;
+        if (enable) {
+            getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        } else {
+            getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        }
     }
 
     private void toggleMuteWithHaptic() {
@@ -360,6 +388,11 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
     @Override
     public void onMuteChanged(boolean muted) {
         runOnUiThread(() -> nomiFaceView.setMuted(muted));
+    }
+
+    @Override
+    public void onIdleTimeout() {
+        uiHandler.post(idleTimeoutUiRunnable);
     }
 
     // ==================== HARDWARE HELPERS ====================
