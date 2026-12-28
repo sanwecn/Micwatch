@@ -17,8 +17,6 @@
 
 #include <algorithm>
 #include <atomic>
-#include <cctype>
-#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <mutex>
@@ -272,15 +270,6 @@ inline std::wstring utf8ToWide(const std::string& s) {
     if (len <= 0) return L"";
     std::wstring out(len, L'\0');
     MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), out.data(), len);
-    return out;
-}
-
-inline std::string wideToUtf8(const std::wstring& s) {
-    if (s.empty()) return "";
-    int len = WideCharToMultiByte(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), nullptr, 0, nullptr, nullptr);
-    if (len <= 0) return "";
-    std::string out(len, '\0');
-    WideCharToMultiByte(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), out.data(), len, nullptr, nullptr);
     return out;
 }
 
@@ -550,8 +539,8 @@ public:
 
     void refreshDevices(std::vector<AudioDeviceInfo>& outputs,
                         std::vector<AudioDeviceInfo>& loopbacks,
-                        std::vector<BtDeviceInfo>& btDevices,
-                        bool& vbCableFound) {
+                        std::vector<BtDeviceInfo>& btDevices) {
+        bool vbCableFound = false;
         audio_.enumerateDevices(outputs, loopbacks, vbCableFound);
         btDevices = listPairedBluetoothDevices();
         vbCableFound_.store(vbCableFound);
@@ -647,8 +636,6 @@ public:
         }
     }
 
-    ModePref getMode() const { return mode_.load(); }
-
     void setOutputDevice(const std::wstring& devId) {
         audio_.setOutputDevice(devId);
     }
@@ -716,12 +703,10 @@ public:
         if (usbConnected_.load()) {
             st.connected = true;
             st.transport = L"USB 有线 (48kHz · 10ms)";
-            st.sampleRate = 48000;
             std::lock_guard<std::mutex> lk(statusMtx_);
             st.detail = L"直连 5037 · " + utf8ToWide(activeUsbSerial_);
         } else if (wifiConnected_.load()) {
             st.connected = true;
-            st.sampleRate = 16000;
             bool duplex = wifiDuplexActive_.load();
             st.transport = duplex ? L"Wi-Fi 项链全双工 (16kHz)" : L"Wi-Fi 无外放纯麦 (16kHz)";
             std::lock_guard<std::mutex> lk(statusMtx_);
@@ -729,13 +714,11 @@ public:
         } else if (btConnected_.load()) {
             st.connected = true;
             st.transport = L"蓝牙 SPP 纯麦 (16kHz)";
-            st.sampleRate = 16000;
             std::lock_guard<std::mutex> lk(statusMtx_);
             st.detail = L"已连接 · " + btMacStr_;
         } else {
             st.connected = false;
             st.transport = L"未连接";
-            st.sampleRate = 0;
             ModePref m = mode_.load();
             if (m == ModePref::Usb) {
                 std::lock_guard<std::mutex> lk(statusMtx_);
@@ -814,7 +797,7 @@ private:
         return ok;
     }
 
-    void restartAdbServerCleanly(bool resetWinUsbPipes = true) {
+    void restartAdbServerCleanly() {
         adbRestarting_.store(true);
         adbSendHostCommand("host:kill", 1000);
         closeSocketAtomic(adbTrackSock_);
@@ -827,7 +810,7 @@ private:
             if (probe == INVALID_SOCKET) break;
             closesocket(probe);
         }
-        if (resetWinUsbPipes && running_.load()) {
+        if (running_.load()) {
             resetAllAdbWinUsbPipes();
             Sleep(200);
         }
@@ -1060,7 +1043,7 @@ private:
                             std::lock_guard<std::mutex> lk(statusMtx_);
                             usbDiagState_ = L"正在重置 WinUSB 通道与 ADB 服务...";
                         }
-                        restartAdbServerCleanly(true);
+                        restartAdbServerCleanly();
                     }
                 }
                 continue;
@@ -1099,7 +1082,7 @@ private:
                             std::lock_guard<std::mutex> lk(statusMtx_);
                             usbDiagState_ = L"USB 设备离线，正在重置 WinUSB 通道并重连 ADB...";
                         }
-                        restartAdbServerCleanly(true);
+                        restartAdbServerCleanly();
                     } else if (attempts >= 2 && (now - lastRec) >= 6000) {
                         {
                             std::lock_guard<std::mutex> lk(statusMtx_);
@@ -1108,7 +1091,7 @@ private:
                         // Retry gently every 45s with full WinUSB pipe reset (never thrash!)
                         if ((now - lastRec) >= 45000) {
                             lastAdbRecoveryMs_.store(now);
-                            restartAdbServerCleanly(true);
+                            restartAdbServerCleanly();
                         }
                     }
                 }
@@ -1131,7 +1114,7 @@ private:
                         std::lock_guard<std::mutex> lk(statusMtx_);
                         usbDiagState_ = L"检测到 USB 底座但 ADB 未识别，正在重置 WinUSB 与 ADB...";
                     }
-                    restartAdbServerCleanly(true);
+                    restartAdbServerCleanly();
                 } else if (attempts >= 2 && (now - lastRec) >= 6000) {
                     std::lock_guard<std::mutex> lk(statusMtx_);
                     usbDiagState_ = L"手表 ADB 无响应，请重插底座或在手表重开「ADB调试」";
