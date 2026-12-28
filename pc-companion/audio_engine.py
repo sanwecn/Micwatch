@@ -18,6 +18,7 @@ import numpy as np
 import pyaudiowpatch as pyaudio
 
 import protocol as P
+import wifi_crypto as WC
 
 
 @dataclass
@@ -143,6 +144,16 @@ class NomiAudioEngine:
         self._bt_active = False
         self._usb_reset_seq = 0
 
+        # Paired Wi-Fi PSK and authenticated session state
+        self._wifi_session_lock = threading.Lock()
+        self._wifi_psk: Optional[bytes] = WC.load_wifi_psk_dpapi()
+        self._wifi_session_id: int = 0
+        self._wifi_w2p_key: Optional[bytes] = None
+        self._wifi_p2w_key: Optional[bytes] = None
+        self._wifi_tx_counter: int = 0
+        self._wifi_rx_replay = WC.ReplayWindow()
+        self._wifi_pending_hs: Optional[dict] = None
+
         # Noise gate state
         self._gate_gain = 1.0
 
@@ -260,7 +271,7 @@ class NomiAudioEngine:
         if mode != "BT" and self._bt_sock:
             self._safe_close(self._bt_sock)
         if mode not in ("WIFI", "WIFI_MIC", "AUTO"):
-            self._wifi_peer_ip = None
+            self._clear_wifi_session()
         elif mode == "WIFI_MIC":
             self._wifi_duplex_active = False
 
@@ -290,11 +301,7 @@ class NomiAudioEngine:
             except Exception:
                 pass
         if self._wifi_peer_ip and self._udp_down_sock:
-            try:
-                pkt = struct.pack("!BBBBH", P.TYPE_CTRL, flags, 0, 0, 0)
-                self._udp_down_sock.sendto(pkt, (self._wifi_peer_ip, P.UDP_DOWNLINK_PORT))
-            except Exception:
-                pass
+            self._send_wifi_aead(P.TYPE_CTRL, flags, b"")
 
     # ==================== VIRTUAL MIC OUTPUT STREAM ====================
 
@@ -526,6 +533,8 @@ class NomiAudioEngine:
 
                 self._usb_sock = connected_sock
                 self._usb_active = True
+                self._clear_wifi_session()
+                self._provision_wifi_psk_over_usb(connected_sock)
                 self._set_connected(True, "USB 有线", "USB 48kHz 超低延迟已连接")
                 self._read_framed_stream(connected_sock, "USB 有线", preconsumed_magic=True, send_keepalive=True)
             except Exception:
@@ -668,7 +677,50 @@ class NomiAudioEngine:
             buf.extend(chunk)
         return bytes(buf) if len(buf) == n else None
 
-    # ==================== MODE 2: WI-FI NECKLACE FULL-DUPLEX ====================
+    # ==================== MODE 2: WI-FI AUTHENTICATED AEAD FULL-DUPLEX / MIC-ONLY ====================
+
+    def _provision_wifi_psk_over_usb(self, sock: socket.socket):
+        with self._wifi_session_lock:
+            if not self._wifi_psk:
+                psk = os.urandom(P.WIFI_PSK_LEN)
+                if not WC.save_wifi_psk_dpapi(psk):
+                    return
+                self._wifi_psk = psk
+            psk = self._wifi_psk
+        try:
+            pkt = P.MAGIC + struct.pack("!BBBBH", P.TYPE_PAIR_PSK, 0, 0, 48, len(psk)) + psk
+            sock.sendall(pkt)
+        except Exception:
+            pass
+
+    def _clear_wifi_session(self):
+        with self._wifi_session_lock:
+            self._wifi_peer_ip = None
+            self._wifi_session_id = 0
+            self._wifi_w2p_key = None
+            self._wifi_p2w_key = None
+            self._wifi_tx_counter = 0
+            self._wifi_rx_replay.reset()
+            self._wifi_pending_hs = None
+
+    def _send_wifi_aead(self, pkt_type: int, flags: int, plaintext: bytes) -> bool:
+        sock = self._udp_down_sock
+        if sock is None:
+            return False
+        with self._wifi_session_lock:
+            peer = self._wifi_peer_ip
+            sid = self._wifi_session_id
+            key = self._wifi_p2w_key
+            if not peer or sid == 0 or not key:
+                return False
+            self._wifi_tx_counter += 1
+            ctr = self._wifi_tx_counter
+        try:
+            pkt = WC.seal_aead_packet(key, sid, ctr, pkt_type, flags, 0, 16, plaintext)
+            sock.sendto(pkt, (peer, P.UDP_DOWNLINK_PORT))
+            return True
+        except Exception:
+            return False
 
     def _wifi_discovery_worker(self):
         try:
@@ -682,17 +734,37 @@ class NomiAudioEngine:
             self._update_detail(f"Wi-Fi 发现端口占用: {e}")
             return
 
-        beacon = f"{P.DISCOVER_PC_PREFIX}{P.UDP_UPLINK_PORT}:{P.UDP_DOWNLINK_PORT}".encode("utf-8")
+        beacon_body = f"{P.DISCOVER_PC_PREFIX}{P.UDP_UPLINK_PORT}:{P.UDP_DOWNLINK_PORT}"
         last_bcast = 0.0
 
         while self._running:
+            with self._wifi_session_lock:
+                psk = self._wifi_psk
+                has_active = self._wifi_session_id != 0 and self._wifi_peer_ip is not None
+
             if self.mode_preference not in ("AUTO", "WIFI", "WIFI_MIC") or self._usb_active or self._bt_active:
                 time.sleep(0.4)
+                continue
+
+            # Fail closed: disable Wi-Fi discovery when no paired PSK is provisioned
+            if not psk:
+                if self.mode_preference in ("WIFI", "WIFI_MIC") and not self.status.connected:
+                    self._update_detail("Wi-Fi 未配对：请先通过 USB 连接手表完成配对")
+                time.sleep(0.5)
+                continue
+
+            if has_active:
+                if self._wifi_peer_ip and (time.monotonic() - self._wifi_last_seen > 6.5):
+                    self._clear_wifi_session()
+                    if self.status.active_transport in ("Wi-Fi 项链", "Wi-Fi 无外放"):
+                        self._set_connected(False, "未连接", "Wi-Fi 手表信号超时，等待重连...")
+                time.sleep(0.25)
                 continue
 
             now = time.monotonic()
             if now - last_bcast >= 1.5:
                 last_bcast = now
+                beacon = WC.build_authenticated_discovery(psk, beacon_body)
                 for target_ip in self._get_broadcast_targets():
                     try:
                         sock.sendto(beacon, (target_ip, P.UDP_DISCOVERY_PORT))
@@ -700,24 +772,14 @@ class NomiAudioEngine:
                         pass
 
             try:
-                data, addr = sock.recvfrom(256)
+                data, addr = sock.recvfrom(512)
                 text = data.decode("utf-8", errors="ignore")
-                if text.startswith(P.DISCOVER_WATCH_PREFIX):
-                    self._wifi_peer_ip = addr[0]
-                    self._save_last_ip(addr[0])
-                    self._wifi_last_seen = time.monotonic()
-                    sock.sendto(beacon, (addr[0], P.UDP_DISCOVERY_PORT))
-                    if not self.status.connected or self.status.active_transport not in ("Wi-Fi 项链", "Wi-Fi 无外放"):
-                        if self.mode_preference == "WIFI_MIC":
-                            self._wifi_duplex_active = False
-                            self._set_connected(True, "Wi-Fi 无外放", f"Wi-Fi 仅收音已连接 ({addr[0]})")
-                        else:
-                            self._set_connected(True, "Wi-Fi 项链", f"Wi-Fi 双向已连接 ({addr[0]})")
+                if WC.verify_authenticated_discovery(psk, text, P.DISCOVER_WATCH_PREFIX):
+                    # Reply with authenticated unicast probe; NEVER overwrite _wifi_peer_ip or last_ip.txt here!
+                    reply = WC.build_authenticated_discovery(psk, beacon_body)
+                    sock.sendto(reply, (addr[0], P.UDP_DISCOVERY_PORT))
             except socket.timeout:
-                if self._wifi_peer_ip and (time.monotonic() - self._wifi_last_seen > 6.5):
-                    self._wifi_peer_ip = None
-                    if self.status.active_transport in ("Wi-Fi 项链", "Wi-Fi 无外放"):
-                        self._set_connected(False, "未连接", "Wi-Fi 手表信号超时，等待重连...")
+                pass
             except OSError:
                 if not self._running:
                     break
@@ -745,13 +807,99 @@ class NomiAudioEngine:
 
             if self.mode_preference not in ("AUTO", "WIFI", "WIFI_MIC") or self._usb_active or self._bt_active:
                 continue
-            if len(data) < 6:
+            with self._wifi_session_lock:
+                psk = self._wifi_psk
+            if not psk or len(data) < 2:
                 continue
 
-            pkt_type, flags, battery, sr_khz, _seq = struct.unpack("!BBBBH", data[:6])
+            pkt_type = data[0]
+
+            # 1) Handshake message 1 (TYPE_HS_INIT): never disrupts an active session until HS_FIN
+            if pkt_type == P.TYPE_HS_INIT:
+                parsed = WC.verify_hs_init(psk, data)
+                if parsed is None:
+                    continue
+                sid, watch_nonce = parsed
+                pc_nonce = os.urandom(P.WIFI_NONCE_LEN)
+                keys = WC.derive_session_keys(psk, sid, watch_nonce, pc_nonce)
+                resp_pkt = WC.build_hs_resp(keys.hs_auth_key, sid, watch_nonce, pc_nonce)
+                with self._wifi_session_lock:
+                    self._wifi_pending_hs = {
+                        "session_id": sid,
+                        "watch_nonce": watch_nonce,
+                        "pc_nonce": pc_nonce,
+                        "keys": keys,
+                        "created": time.monotonic(),
+                    }
+                dl_sock = self._udp_down_sock
+                if dl_sock is not None:
+                    try:
+                        dl_sock.sendto(resp_pkt, (addr[0], P.UDP_DOWNLINK_PORT))
+                    except Exception:
+                        pass
+                continue
+
+            # 2) Handshake message 3 (TYPE_HS_FIN): promotes pending session to active
+            if pkt_type == P.TYPE_HS_FIN:
+                promoted = False
+                with self._wifi_session_lock:
+                    pend = self._wifi_pending_hs
+                    if (
+                        pend is not None
+                        and (time.monotonic() - pend["created"]) <= 10.0
+                        and WC.verify_hs_fin(
+                            pend["keys"].hs_auth_key,
+                            pend["session_id"],
+                            pend["watch_nonce"],
+                            pend["pc_nonce"],
+                            data,
+                        )
+                    ):
+                        self._wifi_session_id = pend["session_id"]
+                        self._wifi_w2p_key = pend["keys"].watch_to_pc_key
+                        self._wifi_p2w_key = pend["keys"].pc_to_watch_key
+                        self._wifi_tx_counter = 0
+                        self._wifi_rx_replay.reset()
+                        self._wifi_peer_ip = addr[0]
+                        self._wifi_pending_hs = None
+                        promoted = True
+                if promoted:
+                    self._save_last_ip(addr[0])
+                    self._wifi_last_seen = time.monotonic()
+                    self._send_wifi_aead(P.TYPE_HEARTBEAT, 0, b"")
+                continue
+
+            # 3) Require authenticated AEAD packet for all audio and heartbeat datagrams
+            if len(data) < P.WIFI_AEAD_MIN_PACKET_LEN:
+                continue
+            if pkt_type not in (P.TYPE_MIC_AUDIO, P.TYPE_HEARTBEAT):
+                continue
+
+            pkt_sid, pkt_counter = struct.unpack("!IQ", data[4:16])
+            with self._wifi_session_lock:
+                if (
+                    self._wifi_session_id == 0
+                    or pkt_sid != self._wifi_session_id
+                    or not self._wifi_w2p_key
+                    or not self._wifi_rx_replay.check(pkt_counter)
+                ):
+                    continue
+                rx_key = self._wifi_w2p_key
+
+            opened = WC.open_aead_packet(rx_key, data)
+            if opened is None:
+                continue
+
+            with self._wifi_session_lock:
+                if self._wifi_session_id != pkt_sid or not self._wifi_rx_replay.check(pkt_counter):
+                    continue
+                self._wifi_rx_replay.accept(pkt_counter)
+                self._wifi_peer_ip = addr[0]
+
+            _, flags, battery, sr_khz, _, _, plaintext = opened
             want_duplex = (self.mode_preference != "WIFI_MIC") and bool(flags & P.FLAG_DUPLEX)
             self._wifi_duplex_active = want_duplex
-            self._wifi_peer_ip = addr[0]
+            self._save_last_ip(addr[0])
             self._wifi_last_seen = time.monotonic()
             target_label = "Wi-Fi 项链" if want_duplex else "Wi-Fi 无外放"
             if not self.status.connected or self.status.active_transport != target_label:
@@ -759,10 +907,10 @@ class NomiAudioEngine:
                 self._set_connected(True, target_label, detail)
 
             self.status.battery = battery
-            if pkt_type == P.TYPE_MIC_AUDIO:
+            if pkt_type == P.TYPE_MIC_AUDIO and plaintext:
                 sr = max(8000, sr_khz * 1000)
                 muted = bool(flags & P.FLAG_MUTED)
-                self._push_mic_pcm(data[6:], sr, muted)
+                self._push_mic_pcm(plaintext, sr, muted)
 
             now = time.monotonic()
             if now - last_ui >= 0.06:
@@ -770,15 +918,17 @@ class NomiAudioEngine:
                 self._emit_status()
 
     def _wifi_downlink_worker(self):
-        """Captures selected Windows WASAPI loopback audio and streams 16kHz PCM to watch speaker."""
+        """Captures selected Windows WASAPI loopback audio and streams AEAD-protected 16kHz PCM to watch speaker."""
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self._udp_down_sock = sock
-        seq = 0
 
         while self._running:
-            peer = self._wifi_peer_ip
+            with self._wifi_session_lock:
+                peer = self._wifi_peer_ip
+                active_sid = self._wifi_session_id
             if (
                 not peer
+                or active_sid == 0
                 or self.mode_preference not in ("AUTO", "WIFI", "WIFI_MIC")
                 or self._usb_active
                 or self._bt_active
@@ -790,12 +940,7 @@ class NomiAudioEngine:
             # In Wi-Fi no-speaker mode, skip WASAPI loopback capture completely and send only 1.2s keepalive heartbeats
             if not self._wifi_duplex_active or self.mode_preference == "WIFI_MIC" or self.loopback_device_index is None:
                 self.status.spk_level = 0.0
-                try:
-                    seq = (seq + 1) & 0xFFFF
-                    hb = struct.pack("!BBBBH", P.TYPE_HEARTBEAT, 0, 0, 16, seq)
-                    sock.sendto(hb, (peer, P.UDP_DOWNLINK_PORT))
-                except Exception:
-                    pass
+                self._send_wifi_aead(P.TYPE_HEARTBEAT, 0, b"")
                 time.sleep(1.2)
                 continue
 
@@ -821,6 +966,7 @@ class NomiAudioEngine:
                 while (
                     self._running
                     and self._wifi_peer_ip == peer
+                    and self._wifi_session_id == active_sid
                     and self.loopback_device_index == lb_idx
                     and self.mode_preference in ("AUTO", "WIFI")
                     and self._wifi_duplex_active
@@ -829,13 +975,12 @@ class NomiAudioEngine:
                 ):
                     avail = stream.get_read_available()
                     if avail < chunk_frames:
-                        # Send lightweight heartbeat when PC is completely silent (WASAPI loopback pauses on silence)
+                        # Send lightweight AEAD heartbeat when PC is completely silent
                         now = time.monotonic()
                         if now - last_hb >= 0.4:
                             last_hb = now
                             self.status.spk_level = 0.0
-                            hb = struct.pack("!BBBBH", P.TYPE_HEARTBEAT, 0, 0, 16, seq & 0xFFFF)
-                            sock.sendto(hb, (peer, P.UDP_DOWNLINK_PORT))
+                            self._send_wifi_aead(P.TYPE_HEARTBEAT, 0, b"")
                         time.sleep(0.015)
                         continue
 
@@ -854,16 +999,13 @@ class NomiAudioEngine:
                     # Only stream audible frames to keep watch speaker crisp & NOMI accurate
                     if rms > 0.005:
                         self._last_downlink_ts = time.monotonic()
-                        seq = (seq + 1) & 0xFFFF
-                        hdr = struct.pack("!BBBBH", P.TYPE_SPK_AUDIO, 0, 0, 16, seq)
-                        sock.sendto(hdr + mono16k.tobytes(), (peer, P.UDP_DOWNLINK_PORT))
+                        self._send_wifi_aead(P.TYPE_SPK_AUDIO, 0, mono16k.tobytes())
                         last_hb = time.monotonic()
                     else:
                         now = time.monotonic()
                         if now - last_hb >= 0.4:
                             last_hb = now
-                            hb = struct.pack("!BBBBH", P.TYPE_HEARTBEAT, 0, 0, 16, seq & 0xFFFF)
-                            sock.sendto(hb, (peer, P.UDP_DOWNLINK_PORT))
+                            self._send_wifi_aead(P.TYPE_HEARTBEAT, 0, b"")
             except Exception:
                 time.sleep(0.5)
             finally:

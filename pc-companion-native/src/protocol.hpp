@@ -18,6 +18,24 @@ constexpr uint8_t TYPE_MIC_AUDIO = 0x01;
 constexpr uint8_t TYPE_SPK_AUDIO = 0x02;
 constexpr uint8_t TYPE_CTRL = 0x03;
 constexpr uint8_t TYPE_HEARTBEAT = 0x04;
+constexpr uint8_t TYPE_PAIR_PSK = 0x05;  // USB-only: provisions 256-bit Wi-Fi PSK
+constexpr uint8_t TYPE_HS_INIT = 0x10;   // Wi-Fi UDP handshake msg 1 (Watch -> PC)
+constexpr uint8_t TYPE_HS_RESP = 0x11;   // Wi-Fi UDP handshake msg 2 (PC -> Watch)
+constexpr uint8_t TYPE_HS_FIN = 0x12;    // Wi-Fi UDP handshake msg 3 (Watch -> PC)
+
+constexpr uint8_t WIFI_PROTO_VERSION = 0x01;
+constexpr size_t WIFI_PSK_LEN = 32;
+constexpr size_t WIFI_NONCE_LEN = 16;
+constexpr size_t WIFI_MAC_LEN = 32;
+constexpr size_t WIFI_AEAD_KEY_LEN = 16;
+constexpr size_t WIFI_AEAD_NONCE_LEN = 12;
+constexpr size_t WIFI_AEAD_HEADER_LEN = 16;
+constexpr size_t WIFI_AEAD_TAG_LEN = 16;
+constexpr size_t WIFI_AEAD_MIN_PACKET_LEN = WIFI_AEAD_HEADER_LEN + WIFI_AEAD_TAG_LEN;
+constexpr size_t WIFI_HS_INIT_LEN = 2 + 4 + WIFI_NONCE_LEN + WIFI_MAC_LEN;      // 54
+constexpr size_t WIFI_HS_RESP_LEN = 2 + 4 + WIFI_NONCE_LEN * 2 + WIFI_MAC_LEN;  // 70
+constexpr size_t WIFI_HS_FIN_LEN = 2 + 4 + WIFI_MAC_LEN;                        // 38
+constexpr size_t WIFI_REPLAY_WINDOW_SIZE = 64;
 
 constexpr uint8_t FLAG_MUTED = 0x01;
 constexpr uint8_t FLAG_DUPLEX = 0x02;

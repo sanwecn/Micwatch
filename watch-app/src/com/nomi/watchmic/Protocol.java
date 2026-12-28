@@ -18,6 +18,24 @@ public final class Protocol {
     public static final byte TYPE_SPK_AUDIO = 0x02;
     public static final byte TYPE_CTRL = 0x03;
     public static final byte TYPE_HEARTBEAT = 0x04; // Also used for DTX silence/mute keepalive
+    public static final byte TYPE_PAIR_PSK = 0x05;  // USB-only: provisions 256-bit Wi-Fi PSK
+    public static final byte TYPE_HS_INIT = 0x10;   // Wi-Fi UDP handshake msg 1 (Watch -> PC)
+    public static final byte TYPE_HS_RESP = 0x11;   // Wi-Fi UDP handshake msg 2 (PC -> Watch)
+    public static final byte TYPE_HS_FIN = 0x12;    // Wi-Fi UDP handshake msg 3 (Watch -> PC)
+
+    public static final byte WIFI_PROTO_VERSION = 0x01;
+    public static final int WIFI_PSK_LEN = 32;
+    public static final int WIFI_NONCE_LEN = 16;
+    public static final int WIFI_MAC_LEN = 32;
+    public static final int WIFI_AEAD_KEY_LEN = 16;
+    public static final int WIFI_AEAD_NONCE_LEN = 12;
+    public static final int WIFI_AEAD_HEADER_LEN = 16;
+    public static final int WIFI_AEAD_TAG_LEN = 16;
+    public static final int WIFI_AEAD_MIN_PACKET_LEN = WIFI_AEAD_HEADER_LEN + WIFI_AEAD_TAG_LEN;
+    public static final int WIFI_HS_INIT_LEN = 2 + 4 + WIFI_NONCE_LEN + WIFI_MAC_LEN;          // 54
+    public static final int WIFI_HS_RESP_LEN = 2 + 4 + WIFI_NONCE_LEN * 2 + WIFI_MAC_LEN;      // 70
+    public static final int WIFI_HS_FIN_LEN = 2 + 4 + WIFI_MAC_LEN;                            // 38
+    public static final int WIFI_REPLAY_WINDOW_SIZE = 64;
 
     public static final byte FLAG_MUTED = 0x01;
     public static final byte FLAG_DUPLEX = 0x02;

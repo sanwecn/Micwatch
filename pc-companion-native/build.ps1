@@ -55,7 +55,9 @@ $Flags = @(
     "-lcomctl32",
     "-lgdi32",
     "-luser32",
-    "-ladvapi32"
+    "-ladvapi32",
+    "-lbcrypt",
+    "-lcrypt32"
 )
 
 & $Clang @Flags

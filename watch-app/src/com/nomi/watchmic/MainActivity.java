@@ -349,7 +349,12 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
 
     @Override
     public void onConnectionChanged(boolean connected, String peerInfo) {
-        runOnUiThread(() -> nomiFaceView.setConnected(connected));
+        runOnUiThread(() -> {
+            nomiFaceView.setConnected(connected);
+            if (!connected && peerInfo != null && peerInfo.contains("未配对")) {
+                nomiFaceView.showCrownHud("请先USB配对", 0f);
+            }
+        });
     }
 
     @Override
