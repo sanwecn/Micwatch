@@ -36,8 +36,6 @@ enum class ModePref : int {
 struct AudioDeviceInfo {
     std::wstring id;
     std::wstring name;
-    uint32_t sampleRate = 48000;
-    uint16_t channels = 2;
     bool isDefault = false;
 };
 
@@ -55,7 +53,6 @@ struct EngineStatus {
     bool muted = false;
     float micLevel = 0.0f;
     float spkLevel = 0.0f;
-    int sampleRate = 0;
     float bufferMs = 0.0f;
     bool vbcableFound = false;
 };
