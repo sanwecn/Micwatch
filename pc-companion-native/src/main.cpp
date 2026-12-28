@@ -6,6 +6,7 @@
 #endif
 
 #include "transports.hpp"
+#include "config.hpp"
 
 #include <commctrl.h>
 #include <dbt.h>
@@ -100,6 +101,14 @@ struct AppState {
     bool quitting = false;
 
     nomi::NomiEngine engine;
+    std::wstring configPath;
+    nomi::AppConfig config;
+    bool configDirty = false;
+    std::wstring activeOutputId;
+    std::wstring activeLoopbackId;
+    std::wstring activeBtMac;
+    uint64_t activeBtAddr = 0;
+
     std::vector<nomi::AudioDeviceInfo> outputs;
     std::vector<nomi::AudioDeviceInfo> loopbacks;
     std::vector<nomi::BtDeviceInfo> btDevices;
@@ -207,60 +216,133 @@ void setAutostartEnabled(bool enable) {
     RegCloseKey(hKey);
 }
 
+void saveConfig(AppState& app) {
+    nomi::saveAppConfig(app.configPath, app.config);
+    app.configDirty = false;
+}
+
+void flushDirtyConfig(AppState& app) {
+    if (app.configDirty) {
+        saveConfig(app);
+    }
+}
+
+void applyConfigToEngine(AppState& app) {
+    app.engine.setMode(app.config.mode);
+    app.engine.setMicGain(app.config.micGain);
+    app.engine.setSpeakerGain(app.config.speakerGain);
+    app.engine.setNoiseGate(app.config.noiseGate);
+    app.engine.setEchoInterlock(app.config.echoInterlock);
+}
+
+void showFirstTrayNotice(AppState& app) {
+    if (!app.trayAdded || app.config.trayNoticeShown) return;
+    NOTIFYICONDATAW info = app.nid;
+    info.uFlags = NIF_INFO;
+    info.dwInfoFlags = NIIF_INFO;
+    wcscpy_s(info.szInfoTitle, L"Micwatch 已最小化到托盘");
+    wcscpy_s(info.szInfo, L"应用仍在后台运行。单击托盘图标可重新打开窗口，右键托盘图标可选择退出。");
+    Shell_NotifyIconW(NIM_MODIFY, &info);
+    app.config.trayNoticeShown = true;
+    saveConfig(app);
+}
+
 void populateDeviceCombos(AppState& app, bool startEngine) {
+    std::wstring preferredOutId;
+    std::wstring preferredLoopId;
+    std::wstring preferredBtMac;
+
+    if (startEngine) {
+        preferredOutId = app.config.outputDeviceId;
+        preferredLoopId = app.config.loopbackDeviceId;
+        preferredBtMac = app.config.btMac;
+    } else {
+        int curOut = static_cast<int>(SendMessageW(app.cbOut, CB_GETCURSEL, 0, 0));
+        if (curOut >= 0 && static_cast<size_t>(curOut) < app.outputs.size()) {
+            preferredOutId = app.outputs[curOut].id;
+        } else {
+            preferredOutId = app.activeOutputId;
+        }
+
+        int curLoop = static_cast<int>(SendMessageW(app.cbLoop, CB_GETCURSEL, 0, 0));
+        if (curLoop >= 0 && static_cast<size_t>(curLoop) < app.loopbacks.size()) {
+            preferredLoopId = app.loopbacks[curLoop].id;
+        } else {
+            preferredLoopId = app.activeLoopbackId;
+        }
+
+        int curBt = static_cast<int>(SendMessageW(app.cbBt, CB_GETCURSEL, 0, 0));
+        if (curBt >= 0 && static_cast<size_t>(curBt) < app.btDevices.size()) {
+            preferredBtMac = app.btDevices[curBt].macStr;
+        } else {
+            preferredBtMac = app.activeBtMac;
+        }
+    }
+
     app.engine.refreshDevices(app.outputs, app.loopbacks, app.btDevices);
 
     // Output (Virtual Mic) combo
     SendMessageW(app.cbOut, CB_RESETCONTENT, 0, 0);
-    int selOut = 0;
     for (size_t i = 0; i < app.outputs.size(); ++i) {
         SendMessageW(app.cbOut, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(app.outputs[i].name.c_str()));
-        if (nomi::containsInsensitive(app.outputs[i].name, L"cable input")) {
-            selOut = static_cast<int>(i);
-        }
     }
-    if (!app.outputs.empty()) {
+    int selOut = nomi::resolveOutputSelection(app.outputs, preferredOutId);
+    if (selOut >= 0) {
         SendMessageW(app.cbOut, CB_SETCURSEL, selOut, 0);
     }
 
     // Loopback (PC Speaker -> Watch) combo
     SendMessageW(app.cbLoop, CB_RESETCONTENT, 0, 0);
-    int selLoop = 0;
     for (size_t i = 0; i < app.loopbacks.size(); ++i) {
         SendMessageW(app.cbLoop, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(app.loopbacks[i].name.c_str()));
-        if (app.loopbacks[i].isDefault) selLoop = static_cast<int>(i);
     }
-    if (!app.loopbacks.empty()) {
+    int selLoop = nomi::resolveLoopbackSelection(app.loopbacks, preferredLoopId);
+    if (selLoop >= 0) {
         SendMessageW(app.cbLoop, CB_SETCURSEL, selLoop, 0);
     }
 
     // Bluetooth devices combo
     SendMessageW(app.cbBt, CB_RESETCONTENT, 0, 0);
-    int selBt = 0;
     for (size_t i = 0; i < app.btDevices.size(); ++i) {
         std::wstring label = app.btDevices[i].name + L"  [" + app.btDevices[i].macStr + L"]";
         SendMessageW(app.cbBt, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(label.c_str()));
-        if (nomi::containsInsensitive(app.btDevices[i].name, L"watch")
-            || nomi::containsInsensitive(app.btDevices[i].name, L"mi")
-            || nomi::containsInsensitive(app.btDevices[i].name, L"xiaomi")) {
-            selBt = static_cast<int>(i);
-        }
     }
-    if (!app.btDevices.empty()) {
+    int selBt = nomi::resolveBluetoothSelection(app.btDevices, preferredBtMac);
+    if (selBt >= 0) {
         SendMessageW(app.cbBt, CB_SETCURSEL, selBt, 0);
-        app.engine.setBluetoothTarget(app.btDevices[selBt].btAddr, app.btDevices[selBt].macStr);
     } else {
         SendMessageW(app.cbBt, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"(未检测到已配对蓝牙设备)"));
         SendMessageW(app.cbBt, CB_SETCURSEL, 0, 0);
     }
 
-    std::wstring outId = (!app.outputs.empty()) ? app.outputs[selOut].id : L"";
-    std::wstring loopId = (!app.loopbacks.empty()) ? app.loopbacks[selLoop].id : L"";
+    std::wstring outId = (selOut >= 0) ? app.outputs[selOut].id : L"";
+    std::wstring loopId = (selLoop >= 0) ? app.loopbacks[selLoop].id : L"";
+    uint64_t btAddr = (selBt >= 0) ? app.btDevices[selBt].btAddr : 0;
+    std::wstring btMac = (selBt >= 0) ? app.btDevices[selBt].macStr : L"";
+
     if (startEngine) {
+        if (selBt >= 0) {
+            app.engine.setBluetoothTarget(btAddr, btMac);
+        }
+        app.activeOutputId = outId;
+        app.activeLoopbackId = loopId;
+        app.activeBtAddr = btAddr;
+        app.activeBtMac = btMac;
         app.engine.start(outId, loopId);
     } else {
-        app.engine.setOutputDevice(outId);
-        app.engine.setLoopbackDevice(loopId);
+        if (!nomi::detail::equalsInsensitive(btMac, app.activeBtMac) || btAddr != app.activeBtAddr) {
+            app.activeBtAddr = btAddr;
+            app.activeBtMac = btMac;
+            app.engine.setBluetoothTarget(btAddr, btMac);
+        }
+        if (outId != app.activeOutputId) {
+            app.activeOutputId = outId;
+            app.engine.setOutputDevice(outId);
+        }
+        if (loopId != app.activeLoopbackId) {
+            app.activeLoopbackId = loopId;
+            app.engine.setLoopbackDevice(loopId);
+        }
     }
 }
 
@@ -522,7 +604,15 @@ void createUiControls(HWND hwnd, AppState& app) {
         SendMessageW(rb, WM_SETFONT, reinterpret_cast<WPARAM>(app.hFont), TRUE);
         SetWindowTheme(rb, L"", L"");
     }
-    SendMessageW(app.rbAuto, BM_SETCHECK, BST_CHECKED, 0);
+    HWND activeModeRb = app.rbAuto;
+    switch (app.config.mode) {
+    case nomi::ModePref::Auto:      activeModeRb = app.rbAuto; break;
+    case nomi::ModePref::Usb:       activeModeRb = app.rbUsb; break;
+    case nomi::ModePref::Wifi:      activeModeRb = app.rbWifi; break;
+    case nomi::ModePref::WifiMic:   activeModeRb = app.rbWifiMic; break;
+    case nomi::ModePref::Bluetooth: activeModeRb = app.rbBt; break;
+    }
+    SendMessageW(activeModeRb, BM_SETCHECK, BST_CHECKED, 0);
 
     // Bluetooth device selector (y = 214)
     mkLabel(18, 218, 96, 20, L"蓝牙手表设备:");
@@ -547,21 +637,31 @@ void createUiControls(HWND hwnd, AppState& app) {
     SendMessageW(app.cbLoop, WM_SETFONT, reinterpret_cast<WPARAM>(app.hFont), TRUE);
 
     // Gain sliders (y = 352)
+    int micPos = nomi::micGainToSliderPos(app.config.micGain);
+    app.config.micGain = micPos / 10.0f;
+    wchar_t micBuf[16]{};
+    swprintf_s(micBuf, L"%.1fx", app.config.micGain);
+
     mkLabel(18, 354, 96, 20, L"软件麦增益:");
     app.slMic = CreateWindowExW(0, TRACKBAR_CLASSW, nullptr,
         WS_CHILD | WS_VISIBLE | TBS_HORZ | TBS_NOTICKS,
         118, 350, 285, 26, hwnd, reinterpret_cast<HMENU>(ID_SLIDER_MIC), app.hInst, nullptr);
-    SendMessageW(app.slMic, TBM_SETRANGE, TRUE, MAKELPARAM(5, 40));
-    SendMessageW(app.slMic, TBM_SETPOS, TRUE, 10);
-    app.lblMicVal = mkLabel(410, 354, 56, 20, L"1.0x");
+    SendMessageW(app.slMic, TBM_SETRANGE, TRUE, MAKELPARAM(nomi::kMicSliderMin, nomi::kMicSliderMax));
+    SendMessageW(app.slMic, TBM_SETPOS, TRUE, micPos);
+    app.lblMicVal = mkLabel(410, 354, 56, 20, micBuf);
+
+    int spkPos = nomi::speakerGainToSliderPos(app.config.speakerGain);
+    app.config.speakerGain = spkPos / 10.0f;
+    wchar_t spkBuf[16]{};
+    swprintf_s(spkBuf, L"%.1fx", app.config.speakerGain);
 
     mkLabel(18, 386, 96, 20, L"手表外放音量:");
     app.slSpk = CreateWindowExW(0, TRACKBAR_CLASSW, nullptr,
         WS_CHILD | WS_VISIBLE | TBS_HORZ | TBS_NOTICKS,
         118, 382, 285, 26, hwnd, reinterpret_cast<HMENU>(ID_SLIDER_SPK), app.hInst, nullptr);
-    SendMessageW(app.slSpk, TBM_SETRANGE, TRUE, MAKELPARAM(2, 20));
-    SendMessageW(app.slSpk, TBM_SETPOS, TRUE, 10);
-    app.lblSpkVal = mkLabel(410, 386, 56, 20, L"1.0x");
+    SendMessageW(app.slSpk, TBM_SETRANGE, TRUE, MAKELPARAM(nomi::kSpkSliderMin, nomi::kSpkSliderMax));
+    SendMessageW(app.slSpk, TBM_SETPOS, TRUE, spkPos);
+    app.lblSpkVal = mkLabel(410, 386, 56, 20, spkBuf);
 
     // Checkboxes (y = 422)
     app.chkGate = CreateWindowExW(0, L"BUTTON", L"底噪门限",
@@ -578,7 +678,12 @@ void createUiControls(HWND hwnd, AppState& app) {
         SendMessageW(c, WM_SETFONT, reinterpret_cast<WPARAM>(app.hFont), TRUE);
         SetWindowTheme(c, L"", L"");
     }
-    SendMessageW(app.chkEcho, BM_SETCHECK, BST_CHECKED, 0);
+    if (app.config.noiseGate) {
+        SendMessageW(app.chkGate, BM_SETCHECK, BST_CHECKED, 0);
+    }
+    if (app.config.echoInterlock) {
+        SendMessageW(app.chkEcho, BM_SETCHECK, BST_CHECKED, 0);
+    }
     if (isAutostartEnabled()) {
         SendMessageW(app.chkAutostart, BM_SETCHECK, BST_CHECKED, 0);
     }
@@ -688,20 +793,31 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     case WM_HSCROLL: {
         if (!app) break;
         HWND src = reinterpret_cast<HWND>(lParam);
+        UINT scrollCode = LOWORD(wParam);
         if (src == app->slMic) {
             int pos = static_cast<int>(SendMessageW(app->slMic, TBM_GETPOS, 0, 0));
             float val = pos / 10.0f;
+            app->config.micGain = val;
+            app->configDirty = true;
             app->engine.setMicGain(val);
             wchar_t buf[16];
             swprintf_s(buf, L"%.1fx", val);
             SetWindowTextW(app->lblMicVal, buf);
+            if (scrollCode == TB_ENDTRACK) {
+                saveConfig(*app);
+            }
         } else if (src == app->slSpk) {
             int pos = static_cast<int>(SendMessageW(app->slSpk, TBM_GETPOS, 0, 0));
             float val = pos / 10.0f;
+            app->config.speakerGain = val;
+            app->configDirty = true;
             app->engine.setSpeakerGain(val);
             wchar_t buf[16];
             swprintf_s(buf, L"%.1fx", val);
             SetWindowTextW(app->lblSpkVal, buf);
+            if (scrollCode == TB_ENDTRACK) {
+                saveConfig(*app);
+            }
         }
         return 0;
     }
@@ -712,17 +828,50 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         int code = HIWORD(wParam);
 
         switch (id) {
-        case ID_RADIO_AUTO:     app->engine.setMode(nomi::ModePref::Auto); break;
-        case ID_RADIO_USB:      app->engine.setMode(nomi::ModePref::Usb); break;
-        case ID_RADIO_WIFI:     app->engine.setMode(nomi::ModePref::Wifi); break;
-        case ID_RADIO_WIFI_MIC: app->engine.setMode(nomi::ModePref::WifiMic); break;
-        case ID_RADIO_BT:       app->engine.setMode(nomi::ModePref::Bluetooth); break;
+        case ID_RADIO_AUTO:
+            if (code == BN_CLICKED) {
+                app->config.mode = nomi::ModePref::Auto;
+                app->engine.setMode(nomi::ModePref::Auto);
+                saveConfig(*app);
+            }
+            break;
+        case ID_RADIO_USB:
+            if (code == BN_CLICKED) {
+                app->config.mode = nomi::ModePref::Usb;
+                app->engine.setMode(nomi::ModePref::Usb);
+                saveConfig(*app);
+            }
+            break;
+        case ID_RADIO_WIFI:
+            if (code == BN_CLICKED) {
+                app->config.mode = nomi::ModePref::Wifi;
+                app->engine.setMode(nomi::ModePref::Wifi);
+                saveConfig(*app);
+            }
+            break;
+        case ID_RADIO_WIFI_MIC:
+            if (code == BN_CLICKED) {
+                app->config.mode = nomi::ModePref::WifiMic;
+                app->engine.setMode(nomi::ModePref::WifiMic);
+                saveConfig(*app);
+            }
+            break;
+        case ID_RADIO_BT:
+            if (code == BN_CLICKED) {
+                app->config.mode = nomi::ModePref::Bluetooth;
+                app->engine.setMode(nomi::ModePref::Bluetooth);
+                saveConfig(*app);
+            }
+            break;
 
         case ID_COMBO_OUT:
             if (code == CBN_SELCHANGE) {
                 int sel = static_cast<int>(SendMessageW(app->cbOut, CB_GETCURSEL, 0, 0));
                 if (sel >= 0 && static_cast<size_t>(sel) < app->outputs.size()) {
+                    app->activeOutputId = app->outputs[sel].id;
+                    app->config.outputDeviceId = app->outputs[sel].id;
                     app->engine.setOutputDevice(app->outputs[sel].id);
+                    saveConfig(*app);
                 }
             }
             break;
@@ -731,7 +880,10 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             if (code == CBN_SELCHANGE) {
                 int sel = static_cast<int>(SendMessageW(app->cbLoop, CB_GETCURSEL, 0, 0));
                 if (sel >= 0 && static_cast<size_t>(sel) < app->loopbacks.size()) {
+                    app->activeLoopbackId = app->loopbacks[sel].id;
+                    app->config.loopbackDeviceId = app->loopbacks[sel].id;
                     app->engine.setLoopbackDevice(app->loopbacks[sel].id);
+                    saveConfig(*app);
                 }
             }
             break;
@@ -740,19 +892,35 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             if (code == CBN_SELCHANGE) {
                 int sel = static_cast<int>(SendMessageW(app->cbBt, CB_GETCURSEL, 0, 0));
                 if (sel >= 0 && static_cast<size_t>(sel) < app->btDevices.size()) {
+                    app->activeBtAddr = app->btDevices[sel].btAddr;
+                    app->activeBtMac = app->btDevices[sel].macStr;
+                    app->config.btMac = app->btDevices[sel].macStr;
                     app->engine.setBluetoothTarget(app->btDevices[sel].btAddr, app->btDevices[sel].macStr);
+                    saveConfig(*app);
                 }
             }
             break;
 
         case ID_CHK_GATE:
-            app->engine.setNoiseGate(SendMessageW(app->chkGate, BM_GETCHECK, 0, 0) == BST_CHECKED);
+            if (code == BN_CLICKED) {
+                bool en = (SendMessageW(app->chkGate, BM_GETCHECK, 0, 0) == BST_CHECKED);
+                app->config.noiseGate = en;
+                app->engine.setNoiseGate(en);
+                saveConfig(*app);
+            }
             break;
         case ID_CHK_ECHO:
-            app->engine.setEchoInterlock(SendMessageW(app->chkEcho, BM_GETCHECK, 0, 0) == BST_CHECKED);
+            if (code == BN_CLICKED) {
+                bool en = (SendMessageW(app->chkEcho, BM_GETCHECK, 0, 0) == BST_CHECKED);
+                app->config.echoInterlock = en;
+                app->engine.setEchoInterlock(en);
+                saveConfig(*app);
+            }
             break;
         case ID_CHK_AUTOSTART:
-            setAutostartEnabled(SendMessageW(app->chkAutostart, BM_GETCHECK, 0, 0) == BST_CHECKED);
+            if (code == BN_CLICKED) {
+                setAutostartEnabled(SendMessageW(app->chkAutostart, BM_GETCHECK, 0, 0) == BST_CHECKED);
+            }
             break;
 
         case ID_BTN_MUTE:
@@ -764,6 +932,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             app->engine.reconnectUsb();
             break;
         case ID_BTN_TRAY:
+            flushDirtyConfig(*app);
             hideToTray(*app);
             break;
         case ID_TRAY_SHOW:
@@ -809,6 +978,8 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     case WM_CLOSE: {
         if (app && !app->quitting) {
             hideToTray(*app);
+            showFirstTrayNotice(*app);
+            flushDirtyConfig(*app);
             return 0;
         }
         DestroyWindow(hwnd);
@@ -817,6 +988,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
     case WM_DESTROY: {
         if (app) {
+            flushDirtyConfig(*app);
             KillTimer(hwnd, TIMER_UI);
             if (app->trayAdded) {
                 Shell_NotifyIconW(NIM_DELETE, &app->nid);
@@ -897,7 +1069,11 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow) 
         style, sx, sy, winW, winH,
         nullptr, nullptr, hInst, nullptr);
 
+    app.configPath = nomi::getConfigDir() + L"\\config.ini";
+    app.config = nomi::loadAppConfig(app.configPath);
+
     createUiControls(app.hwnd, app);
+    applyConfigToEngine(app);
     populateDeviceCombos(app, true);
 
     // Add system tray icon
