@@ -26,6 +26,7 @@
 #include <thread>
 #include <vector>
 
+#include "adb_discovery.hpp"
 #include "protocol.hpp"
 #include "wasapi_audio.hpp"
 
@@ -740,7 +741,11 @@ public:
             if (m == ModePref::Usb) {
                 std::lock_guard<std::mutex> lk(statusMtx_);
                 if (!adbReachable_.load()) {
-                    st.detail = L"正在拉起 ADB 服务 (127.0.0.1:5037)...";
+                    if (adbNotFound_.load()) {
+                        st.detail = L"未找到受信任的 adb.exe，请通过 Android Studio / WinGet 安装或在 %APPDATA%\\NomiWatchMic\\adb_path.txt 配置路径";
+                    } else {
+                        st.detail = L"正在拉起 ADB 服务 (127.0.0.1:5037)...";
+                    }
                 } else if (!usbSerials_.empty()) {
                     st.detail = L"已识别 USB (" + utf8ToWide(usbSerials_[0]) + L")，等待手表进入 USB 模式...";
                 } else if (!usbDiagState_.empty()) {
@@ -758,6 +763,8 @@ public:
                     st.detail = L"已识别 USB (" + utf8ToWide(usbSerials_[0]) + L") · 监听 USB / Wi-Fi...";
                 } else if (!usbDiagState_.empty()) {
                     st.detail = usbDiagState_;
+                } else if (!adbReachable_.load() && adbNotFound_.load()) {
+                    st.detail = L"未找到受信任的 adb.exe（可在 %APPDATA%\\NomiWatchMic\\adb_path.txt 配置）· 监听 Wi-Fi...";
                 } else {
                     st.detail = L"自动监听 USB 底座 / Wi-Fi...";
                 }
@@ -859,54 +866,36 @@ private:
         if (prev != 0 && (now - prev) < 8000) return;
         if (!lastAdbStartAttemptMs_.compare_exchange_strong(prev, now)) return;
 
-        std::vector<std::wstring> candidates;
-        wchar_t exePath[MAX_PATH]{};
-        if (GetModuleFileNameW(nullptr, exePath, MAX_PATH) > 0) {
-            std::wstring dir(exePath);
-            size_t slash = dir.find_last_of(L"\\/");
-            if (slash != std::wstring::npos) {
-                dir = dir.substr(0, slash);
-                candidates.push_back(dir + L"\\adb.exe");
-                candidates.push_back(dir + L"\\..\\..\\tools\\android-sdk\\platform-tools\\adb.exe");
-                candidates.push_back(dir + L"\\..\\tools\\android-sdk\\platform-tools\\adb.exe");
-            }
-        }
-        wchar_t localAppData[MAX_PATH]{};
-        if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_LOCAL_APPDATA, nullptr, 0, localAppData))) {
-            std::wstring lad(localAppData);
-            candidates.push_back(lad + L"\\Android\\Sdk\\platform-tools\\adb.exe");
-            // Check WinGet Google.PlatformTools package installation
-            WIN32_FIND_DATAW fd{};
-            std::wstring wingetGlob = lad + L"\\Microsoft\\WinGet\\Packages\\Google.PlatformTools*";
-            HANDLE hFind = FindFirstFileW(wingetGlob.c_str(), &fd);
-            if (hFind != INVALID_HANDLE_VALUE) {
-                do {
-                    if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
-                        candidates.push_back(lad + L"\\Microsoft\\WinGet\\Packages\\" + fd.cFileName + L"\\platform-tools\\adb.exe");
-                    }
-                } while (FindNextFileW(hFind, &fd));
-                FindClose(hFind);
-            }
-        }
-        candidates.push_back(L"C:\\platform-tools\\adb.exe");
-        candidates.push_back(L"adb.exe");
+        AdbDiscoveryContext ctx = buildWindowsAdbDiscoveryContext();
+        auto candidates = collectAdbCandidates(ctx);
 
-        for (const auto& path : candidates) {
-            if (path != L"adb.exe" && GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) {
-                continue;
-            }
-            std::wstring cmd = L"\"" + path + L"\" start-server";
+        bool launched = false;
+        for (const auto& cand : candidates) {
+            std::wstring canonicalPath = canonicalizeExistingAdbFile(cand.path);
+            if (canonicalPath.empty()) continue;
+
+            // Re-validate after resolving symlinks/reparse points
+            bool pathOk = cand.explicitlyConfigured
+                ? isValidConfiguredAdbPath(canonicalPath)
+                : isTrustedAutomaticAdbPath(canonicalPath, ctx);
+            if (!pathOk) continue;
+
+            if (!verifyAdbBinaryTrust(canonicalPath)) continue;
+
+            std::wstring cmd = L"\"" + canonicalPath + L"\" start-server";
             STARTUPINFOW si{};
             si.cb = sizeof(si);
             PROCESS_INFORMATION pi{};
-            if (CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE,
+            if (CreateProcessW(canonicalPath.c_str(), cmd.data(), nullptr, nullptr, FALSE,
                                CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
                 WaitForSingleObject(pi.hProcess, 4500);
                 CloseHandle(pi.hProcess);
                 CloseHandle(pi.hThread);
+                launched = true;
                 break;
             }
         }
+        adbNotFound_.store(!launched);
     }
 
     /**
@@ -933,6 +922,7 @@ private:
             setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&noTimeout), sizeof(noTimeout));
             adbTrackSock_.store(s);
             adbReachable_.store(true);
+            adbNotFound_.store(false);
 
             if (adbSendRequest(s, "host:track-devices")) {
                 while (running_.load()) {
@@ -1765,6 +1755,7 @@ private:
     std::atomic<bool> forceAdbRestartRequested_{false};
     std::atomic<bool> adbRestarting_{false};
     std::atomic<bool> adbReachable_{false};
+    std::atomic<bool> adbNotFound_{false};
     std::atomic<uint32_t> usbKick_{0};
 
     std::atomic<bool> usbConnected_{false};

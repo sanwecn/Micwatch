@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import os
 import queue
-import shutil
 import socket
 import struct
 import subprocess
@@ -17,6 +16,7 @@ from typing import Callable, List, Optional, Tuple
 import numpy as np
 import pyaudiowpatch as pyaudio
 
+from adb_discovery import find_adb, is_trusted_adb_path
 import protocol as P
 
 
@@ -40,20 +40,6 @@ class EngineStatus:
     spk_level: float = 0.0
     sample_rate: int = 0
     vbcable_found: bool = False
-
-
-def find_adb() -> Optional[str]:
-    adb = shutil.which("adb")
-    if adb:
-        return adb
-    candidates = [
-        os.path.expandvars(r"%LOCALAPPDATA%\Android\Sdk\platform-tools\adb.exe"),
-        r"C:\platform-tools\adb.exe",
-    ]
-    for c in candidates:
-        if os.path.isfile(c):
-            return c
-    return None
 
 
 def list_paired_bt_devices() -> List[Tuple[str, str]]:
@@ -420,8 +406,19 @@ class NomiAudioEngine:
                 offline_attempts = 0
             if not adb_path:
                 adb_path = find_adb()
+                if not adb_path:
+                    if self.mode_preference == "USB":
+                        self._update_detail(
+                            "未找到受信任的 adb.exe，请通过 Android Studio / WinGet 安装或在 %APPDATA%\\NomiWatchMic\\adb_path.txt 配置路径"
+                        )
+                    time.sleep(2.0)
+                    continue
+            if not is_trusted_adb_path(adb_path, check_exists=True):
+                adb_path = None
                 if self.mode_preference == "USB":
-                    self._update_detail("未找到 adb.exe，请检查环境变量")
+                    self._update_detail(
+                        "未找到受信任的 adb.exe，请通过 Android Studio / WinGet 安装或在 %APPDATA%\\NomiWatchMic\\adb_path.txt 配置路径"
+                    )
                 time.sleep(2.0)
                 continue
             try:
