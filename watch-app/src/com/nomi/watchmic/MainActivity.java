@@ -317,7 +317,7 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
         }
         if (bridgeService == null) return;
 
-        if (activeMode == Mode.WIFI) {
+        if (bridgeService.isDuplexActive()) {
             float vol = bridgeService.adjustSpeakerVolume(step);
             nomiFaceView.showCrownHud("音量 " + Math.round(vol * 100) + "%", vol);
         } else {
@@ -360,6 +360,18 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
     @Override
     public void onMuteChanged(boolean muted) {
         runOnUiThread(() -> nomiFaceView.setMuted(muted));
+    }
+
+    @Override
+    public void onModeChanged(Mode mode, boolean duplex) {
+        runOnUiThread(() -> {
+            if (activeMode == Mode.WIFI || activeMode == Mode.WIFI_MIC) {
+                activeMode = mode;
+                if (nomiFaceView != null) {
+                    nomiFaceView.setMode(mode);
+                }
+            }
+        });
     }
 
     // ==================== HARDWARE HELPERS ====================

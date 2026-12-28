@@ -21,6 +21,25 @@ public final class Protocol {
 
     public static final byte FLAG_MUTED = 0x01;
     public static final byte FLAG_DUPLEX = 0x02;
+    public static final byte FLAG_SET_MUTE = 0x04;
+    public static final byte FLAG_SET_DUPLEX = 0x08;
+    public static final byte FLAG_SET_MIC_GAIN = 0x10;
+    public static final byte FLAG_CTRL_ACK = 0x20;
+    public static final byte FLAG_TELEMETRY = 0x40;
+
+    public static final int TELEMETRY_PAYLOAD_LEN = 3; // [ctrlAckSeq, micGainX2, spkVolPct]
+    public static final int SPK_VOL_UNKNOWN = 0xFF;
+
+    public static byte encodeMicGain(float gain) {
+        float clamped = Math.max(6.0f, Math.min(50.0f, gain));
+        return (byte) (Math.round(clamped * 2.0f) & 0xFF);
+    }
+
+    public static float decodeMicGain(int encoded) {
+        int v = encoded & 0xFF;
+        if (v < 12 || v > 100) return -1.0f;
+        return v * 0.5f;
+    }
 
     public static final int SR_USB = 48000;
     public static final int SR_WIFI = 16000;

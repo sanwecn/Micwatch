@@ -21,6 +21,24 @@ constexpr uint8_t TYPE_HEARTBEAT = 0x04;
 
 constexpr uint8_t FLAG_MUTED = 0x01;
 constexpr uint8_t FLAG_DUPLEX = 0x02;
+constexpr uint8_t FLAG_SET_MUTE = 0x04;
+constexpr uint8_t FLAG_SET_DUPLEX = 0x08;
+constexpr uint8_t FLAG_SET_MIC_GAIN = 0x10;
+constexpr uint8_t FLAG_CTRL_ACK = 0x20;
+constexpr uint8_t FLAG_TELEMETRY = 0x40;
+
+constexpr uint8_t TELEMETRY_PAYLOAD_LEN = 3; // [ctrlAckSeq, micGainX2, spkVolPct]
+constexpr uint8_t SPK_VOL_UNKNOWN = 0xFF;
+
+constexpr uint8_t encodeWatchMicGain(float gain) {
+    float clamped = gain < 6.0f ? 6.0f : (gain > 50.0f ? 50.0f : gain);
+    return static_cast<uint8_t>(static_cast<int>(clamped * 2.0f + 0.5f) & 0xFF);
+}
+
+constexpr float decodeWatchMicGain(uint8_t encoded) {
+    if (encoded < 12 || encoded > 100) return -1.0f;
+    return static_cast<float>(encoded) * 0.5f;
+}
 
 constexpr const char* DISCOVER_WATCH_PREFIX = "NOMI_WATCH_HELLO:";
 constexpr const char* DISCOVER_PC_PREFIX = "NOMI_PC_HERE:";
@@ -53,6 +71,9 @@ struct EngineStatus {
     std::wstring detail = L"等待手表连接...";
     int battery = -1;
     bool muted = false;
+    bool mutePending = false;
+    float watchMicGain = -1.0f;
+    int watchSpkVolPct = -1;
     float micLevel = 0.0f;
     float spkLevel = 0.0f;
     int sampleRate = 0;

@@ -61,11 +61,13 @@ public class AudioBridgeService extends Service {
     private static final String CHANNEL_ID = "nomi_mic_channel";
     private static final int NOTIF_ID = 1001;
     private static final long DTX_HEARTBEAT_MS = 350L;
+    private static final long TELEMETRY_HEARTBEAT_MS = 1000L;
 
     public interface BridgeCallback {
         void onConnectionChanged(boolean connected, String peerInfo);
         void onAudioLevel(float level);
         void onMuteChanged(boolean muted);
+        void onModeChanged(Mode mode, boolean duplex);
     }
 
     public class LocalBinder extends Binder {
@@ -78,9 +80,12 @@ public class AudioBridgeService extends Service {
     private volatile BridgeCallback callback;
 
     private volatile Mode currentMode = Mode.NONE;
+    private volatile boolean wifiDuplexEnabled = false;
     private volatile boolean muted = false;
     private volatile float micGain = 24.0f; // 6.0 .. 50.0 calibrated for Mi Watch -45dBFS MEMS mic
     private volatile boolean connected = false;
+    private volatile int lastCtrlAckSeq = 0;
+    private final AtomicBoolean telemetryDirty = new AtomicBoolean(false);
     private volatile float lastMicVis = 0f;
     private volatile float lastSpkVis = 0f;
     private volatile long lastSpkActiveMs = 0L;
@@ -117,8 +122,11 @@ public class AudioBridgeService extends Service {
     private volatile DatagramSocket udpDiscoverySocket;
     private volatile InetAddress wifiPeerAddress;
     private volatile long lastWifiPeerSeenMs = 0L;
+    private final Object wifiPlayerLock = new Object();
+    private AudioTrack wifiPlayer;
 
     private AudioManager audioManager;
+    private boolean audioRoutingActive = false;
     private int savedAudioMode = AudioManager.MODE_NORMAL;
     private boolean savedSpeakerphone = false;
     private PowerManager.WakeLock wakeLock;
@@ -164,6 +172,11 @@ public class AudioBridgeService extends Service {
         return currentMode;
     }
 
+    public boolean isDuplexActive() {
+        Mode m = currentMode;
+        return (m == Mode.WIFI || m == Mode.WIFI_MIC) && wifiDuplexEnabled;
+    }
+
     public boolean isMuted() {
         return muted;
     }
@@ -176,8 +189,14 @@ public class AudioBridgeService extends Service {
         return micGain;
     }
 
+    public void setMicGain(float gain) {
+        micGain = Math.max(6.0f, Math.min(50.0f, gain));
+        telemetryDirty.set(true);
+    }
+
     public void setMuted(boolean m) {
         this.muted = m;
+        telemetryDirty.set(true);
         BridgeCallback cb = callback;
         if (cb != null) cb.onMuteChanged(m);
     }
@@ -189,6 +208,7 @@ public class AudioBridgeService extends Service {
 
     public float adjustMicGain(float delta) {
         micGain = Math.max(6.0f, Math.min(50.0f, micGain + delta));
+        telemetryDirty.set(true);
         return micGain;
     }
 
@@ -199,7 +219,17 @@ public class AudioBridgeService extends Service {
         int cur = audioManager.getStreamVolume(stream);
         int next = Math.max(0, Math.min(max, cur + (direction > 0 ? 1 : -1)));
         audioManager.setStreamVolume(stream, next, 0);
+        telemetryDirty.set(true);
         return next / (float) max;
+    }
+
+    public int getSpeakerVolumePercent() {
+        if (audioManager == null) return Protocol.SPK_VOL_UNKNOWN;
+        int stream = AudioManager.STREAM_MUSIC;
+        int max = audioManager.getStreamMaxVolume(stream);
+        if (max <= 0) return Protocol.SPK_VOL_UNKNOWN;
+        int cur = audioManager.getStreamVolume(stream);
+        return Math.max(0, Math.min(100, Math.round((cur * 100.0f) / max)));
     }
 
     public void startMode(final Mode mode) {
@@ -235,7 +265,10 @@ public class AudioBridgeService extends Service {
 
         final int gen = sessionGen.incrementAndGet();
         currentMode = mode;
+        wifiDuplexEnabled = (mode == Mode.WIFI);
         muted = false;
+        lastCtrlAckSeq = 0;
+        telemetryDirty.set(true);
         running.set(true);
 
         startForeground(NOTIF_ID, buildNotification("正在运行: " + mode.label));
@@ -265,6 +298,8 @@ public class AudioBridgeService extends Service {
         sessionGen.incrementAndGet();
         running.set(false);
         currentMode = Mode.NONE;
+        wifiDuplexEnabled = false;
+        lastCtrlAckSeq = 0;
         notifyConnected(false, "");
         notifyLevel(0f);
 
@@ -488,14 +523,23 @@ public class AudioBridgeService extends Service {
                     if (b1 != Protocol.MAGIC_1) continue;
                     int type = dis.readUnsignedByte();
                     int flags = dis.readUnsignedByte();
-                    dis.readUnsignedByte();
+                    int ctrlSeq = dis.readUnsignedByte();
                     dis.readUnsignedByte();
                     int len = dis.readUnsignedShort();
                     if (len > 4096) break;
-                    if (len > 0) dis.skipBytes(len);
+                    byte[] ctrlPayload = null;
+                    if (len > 0) {
+                        if (type == Protocol.TYPE_CTRL && len <= 16) {
+                            ctrlPayload = new byte[len];
+                            dis.readFully(ctrlPayload);
+                        } else {
+                            skipExactBytes(dis, len);
+                        }
+                    }
                     lastPeerRxMs[0] = SystemClock.elapsedRealtime();
                     if (type == Protocol.TYPE_CTRL) {
-                        handleControlFlags(flags);
+                        handleControlPacket(flags, ctrlSeq, ctrlPayload, 0,
+                                ctrlPayload != null ? ctrlPayload.length : 0);
                     }
                 }
             } catch (IOException ignored) {
@@ -554,16 +598,20 @@ public class AudioBridgeService extends Service {
             audioPacket[6] = (byte) ((frameBytes >> 8) & 0xFF);
             audioPacket[7] = (byte) (frameBytes & 0xFF);
 
-            byte[] hbPacket = new byte[8];
+            byte[] hbPacket = new byte[8 + Protocol.TELEMETRY_PAYLOAD_LEN];
             hbPacket[0] = Protocol.MAGIC_0;
             hbPacket[1] = Protocol.MAGIC_1;
             hbPacket[2] = Protocol.TYPE_HEARTBEAT;
             hbPacket[5] = (byte) (sampleRate / 1000);
+            hbPacket[6] = 0;
+            hbPacket[7] = (byte) Protocol.TELEMETRY_PAYLOAD_LEN;
 
             int battCounter = 0;
             int battInterval = Math.max(1, 3000 / frameMs);
             byte battPct = (byte) getBatteryPercent();
             long lastDtxHbMs = 0L;
+            long lastTelemetryHbMs = 0L;
+            telemetryDirty.set(true);
 
             while (isSessionActive(gen) && sessionAlive.get()) {
                 int read = readExactShorts(recorder, pcmShorts, samples, gen, sessionAlive);
@@ -582,15 +630,24 @@ public class AudioBridgeService extends Service {
                     battPct = (byte) getBatteryPercent();
                 }
 
-                byte flags = (byte) ((muted ? Protocol.FLAG_MUTED : 0) | (duplex ? Protocol.FLAG_DUPLEX : 0));
+                int ackSeq = lastCtrlAckSeq & 0xFF;
+                byte flags = (byte) ((muted ? Protocol.FLAG_MUTED : 0)
+                        | (duplex ? Protocol.FLAG_DUPLEX : 0)
+                        | (ackSeq != 0 ? Protocol.FLAG_CTRL_ACK : 0));
+                boolean dirty = telemetryDirty.compareAndSet(true, false);
+
                 if (muted) {
-                    // DTX: send 8-byte heartbeat every 350ms instead of 96 KB/s zero PCM
+                    // DTX: send compact telemetry heartbeat every 350ms (or immediately on control/state change)
                     lastMicVis = 0f;
                     notifyLevel(0f);
-                    if (now - lastDtxHbMs >= DTX_HEARTBEAT_MS) {
+                    if (dirty || (now - lastDtxHbMs >= DTX_HEARTBEAT_MS)) {
                         lastDtxHbMs = now;
-                        hbPacket[3] = flags;
+                        lastTelemetryHbMs = now;
+                        hbPacket[3] = (byte) (flags | Protocol.FLAG_TELEMETRY);
                         hbPacket[4] = battPct;
+                        hbPacket[8] = (byte) ackSeq;
+                        hbPacket[9] = Protocol.encodeMicGain(micGain);
+                        hbPacket[10] = (byte) (getSpeakerVolumePercent() & 0xFF);
                         out.write(hbPacket);
                         out.flush();
                     }
@@ -604,6 +661,15 @@ public class AudioBridgeService extends Service {
                 audioPacket[3] = flags;
                 audioPacket[4] = battPct;
                 out.write(audioPacket);
+                if (dirty || (now - lastTelemetryHbMs >= TELEMETRY_HEARTBEAT_MS)) {
+                    lastTelemetryHbMs = now;
+                    hbPacket[3] = (byte) (flags | Protocol.FLAG_TELEMETRY);
+                    hbPacket[4] = battPct;
+                    hbPacket[8] = (byte) ackSeq;
+                    hbPacket[9] = Protocol.encodeMicGain(micGain);
+                    hbPacket[10] = (byte) (getSpeakerVolumePercent() & 0xFF);
+                    out.write(hbPacket);
+                }
                 out.flush();
             }
         } catch (Exception e) {
@@ -622,8 +688,9 @@ public class AudioBridgeService extends Service {
 
     // ==================== MODE 2 & 2B: WI-FI (FULL-DUPLEX NECKLACE / MIC-ONLY NO-SPEAKER, 16kHz / 20ms) ====================
 
-    private void runWifiLoop(final int gen, final boolean duplex) {
-        if (duplex) {
+    private void runWifiLoop(final int gen, final boolean initialDuplex) {
+        wifiDuplexEnabled = initialDuplex;
+        if (initialDuplex) {
             setupDuplexAudioRouting();
         }
 
@@ -633,7 +700,6 @@ public class AudioBridgeService extends Service {
         resetDspForRate(sampleRate, Protocol.WIRELESS_FRAME_MS);
 
         AudioRecord recorder = null;
-        AudioTrack player = null;
 
         try {
             udpUplinkSocket = new DatagramSocket();
@@ -659,33 +725,17 @@ public class AudioBridgeService extends Service {
                     AudioFormat.ENCODING_PCM_16BIT,
                     Math.max(minRec * 2, frameBytes * 4));
 
-            if (duplex) {
-                int minPlay = AudioTrack.getMinBufferSize(
-                        sampleRate, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT);
-                AudioAttributes attrs = new AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_MEDIA)
-                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                        .build();
-                AudioFormat playFmt = new AudioFormat.Builder()
-                        .setSampleRate(sampleRate)
-                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                        .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
-                        .build();
-                player = new AudioTrack(
-                        attrs,
-                        playFmt,
-                        Math.max(minPlay, frameBytes * 4),
-                        AudioTrack.MODE_STREAM,
-                        AudioManager.AUDIO_SESSION_ID_GENERATE);
-                player.play();
+            if (initialDuplex) {
+                synchronized (wifiPlayerLock) {
+                    wifiPlayer = createWifiAudioTrack(sampleRate, frameBytes);
+                }
             }
             recorder.startRecording();
 
-            discoveryThread = new Thread(() -> runWifiDiscoveryLoop(gen, duplex), "NomiWiFiDisc");
+            discoveryThread = new Thread(() -> runWifiDiscoveryLoop(gen), "NomiWiFiDisc");
             discoveryThread.start();
 
-            final AudioTrack trackRef = player;
-            downlinkThread = new Thread(() -> runWifiDownlinkLoop(trackRef, gen, duplex), "NomiWiFiDown");
+            downlinkThread = new Thread(() -> runWifiDownlinkLoop(gen), "NomiWiFiDown");
             downlinkThread.start();
 
             // Pre-allocated zero-GC uplink buffers & reusable DatagramPacket
@@ -695,7 +745,7 @@ public class AudioBridgeService extends Service {
             audioPkt[3] = (byte) (sampleRate / 1000);
             DatagramPacket audioDp = new DatagramPacket(audioPkt, audioPkt.length);
 
-            byte[] hbPkt = new byte[6];
+            byte[] hbPkt = new byte[6 + Protocol.TELEMETRY_PAYLOAD_LEN];
             hbPkt[0] = Protocol.TYPE_HEARTBEAT;
             hbPkt[3] = (byte) (sampleRate / 1000);
             DatagramPacket hbDp = new DatagramPacket(hbPkt, hbPkt.length);
@@ -704,6 +754,8 @@ public class AudioBridgeService extends Service {
             int battCounter = 0;
             byte battPct = (byte) getBatteryPercent();
             long lastDtxHbMs = 0L;
+            long lastTelemetryHbMs = 0L;
+            telemetryDirty.set(true);
 
             while (isSessionActive(gen)) {
                 int read = readExactShorts(recorder, pcmShorts, samples, gen, null);
@@ -714,6 +766,7 @@ public class AudioBridgeService extends Service {
                     battPct = (byte) getBatteryPercent();
                 }
 
+                boolean duplex = wifiDuplexEnabled;
                 InetAddress peer = wifiPeerAddress;
                 long now = System.currentTimeMillis();
                 if (peer != null && (now - lastWifiPeerSeenMs) > 6500L) {
@@ -725,7 +778,11 @@ public class AudioBridgeService extends Service {
 
                 long sinceSpk = now - lastSpkActiveMs;
                 boolean echoSuppressed = duplex && (sinceSpk < 360L);
-                byte flags = (byte) ((muted ? Protocol.FLAG_MUTED : 0) | (duplex ? Protocol.FLAG_DUPLEX : 0));
+                int ackSeq = lastCtrlAckSeq & 0xFF;
+                byte flags = (byte) ((muted ? Protocol.FLAG_MUTED : 0)
+                        | (duplex ? Protocol.FLAG_DUPLEX : 0)
+                        | (ackSeq != 0 ? Protocol.FLAG_CTRL_ACK : 0));
+                boolean dirty = telemetryDirty.compareAndSet(true, false);
 
                 if (muted || echoSuppressed) {
                     // DTX during mute or speaker echo-interlock: zero radio spam & freeze AGC
@@ -736,13 +793,17 @@ public class AudioBridgeService extends Service {
                     } else {
                         notifyLevel(0f);
                     }
-                    if (peer != null && (now - lastDtxHbMs) >= DTX_HEARTBEAT_MS) {
+                    if (peer != null && (dirty || (now - lastDtxHbMs) >= DTX_HEARTBEAT_MS)) {
                         lastDtxHbMs = now;
+                        lastTelemetryHbMs = now;
                         seq = (seq + 1) & 0xFFFF;
-                        hbPkt[1] = flags;
+                        hbPkt[1] = (byte) (flags | Protocol.FLAG_TELEMETRY);
                         hbPkt[2] = battPct;
-                        hbPkt[4] = (byte) ((seq >> 8) & 0xFF);
+                        hbPkt[4] = (byte) ackSeq;
                         hbPkt[5] = (byte) (seq & 0xFF);
+                        hbPkt[6] = (byte) ackSeq;
+                        hbPkt[7] = Protocol.encodeMicGain(micGain);
+                        hbPkt[8] = (byte) (getSpeakerVolumePercent() & 0xFF);
                         hbDp.setAddress(peer);
                         hbDp.setPort(Protocol.UDP_UPLINK_PORT);
                         try {
@@ -763,13 +824,29 @@ public class AudioBridgeService extends Service {
                     seq = (seq + 1) & 0xFFFF;
                     audioPkt[1] = flags;
                     audioPkt[2] = battPct;
-                    audioPkt[4] = (byte) ((seq >> 8) & 0xFF);
+                    audioPkt[4] = ackSeq != 0 ? (byte) ackSeq : (byte) ((seq >> 8) & 0xFF);
                     audioPkt[5] = (byte) (seq & 0xFF);
                     audioDp.setAddress(peer);
                     audioDp.setPort(Protocol.UDP_UPLINK_PORT);
                     try {
                         udpUplinkSocket.send(audioDp);
                     } catch (IOException ignored) {}
+
+                    if (dirty || (now - lastTelemetryHbMs) >= TELEMETRY_HEARTBEAT_MS) {
+                        lastTelemetryHbMs = now;
+                        hbPkt[1] = (byte) (flags | Protocol.FLAG_TELEMETRY);
+                        hbPkt[2] = battPct;
+                        hbPkt[4] = (byte) ackSeq;
+                        hbPkt[5] = (byte) (seq & 0xFF);
+                        hbPkt[6] = (byte) ackSeq;
+                        hbPkt[7] = Protocol.encodeMicGain(micGain);
+                        hbPkt[8] = (byte) (getSpeakerVolumePercent() & 0xFF);
+                        hbDp.setAddress(peer);
+                        hbDp.setPort(Protocol.UDP_UPLINK_PORT);
+                        try {
+                            udpUplinkSocket.send(hbDp);
+                        } catch (IOException ignored) {}
+                    }
                 }
             }
         } catch (Exception e) {
@@ -779,17 +856,12 @@ public class AudioBridgeService extends Service {
                 try { recorder.stop(); } catch (Exception ignored) {}
                 try { recorder.release(); } catch (Exception ignored) {}
             }
-            if (player != null) {
-                try { player.stop(); } catch (Exception ignored) {}
-                try { player.release(); } catch (Exception ignored) {}
-            }
-            if (duplex) {
-                restoreAudioRouting();
-            }
+            releaseWifiAudioTrack();
+            restoreAudioRouting();
         }
     }
 
-    private void runWifiDiscoveryLoop(final int gen, final boolean duplex) {
+    private void runWifiDiscoveryLoop(final int gen) {
         byte[] rxBuf = new byte[256];
         DatagramPacket rx = new DatagramPacket(rxBuf, rxBuf.length);
         long lastHelloMs = 0L;
@@ -811,7 +883,7 @@ public class AudioBridgeService extends Service {
                     wifiPeerAddress = addr;
                     lastWifiPeerSeenMs = System.currentTimeMillis();
                     if (!connected) {
-                        notifyConnected(true, (duplex ? "Wi-Fi · " : "Wi-Fi 纯麦 · ") + addr.getHostAddress());
+                        notifyConnected(true, (wifiDuplexEnabled ? "Wi-Fi · " : "Wi-Fi 纯麦 · ") + addr.getHostAddress());
                     }
                 }
             } catch (SocketTimeoutException ignored) {
@@ -847,7 +919,7 @@ public class AudioBridgeService extends Service {
         } catch (Exception ignored) {}
     }
 
-    private void runWifiDownlinkLoop(AudioTrack player, final int gen, final boolean duplex) {
+    private void runWifiDownlinkLoop(final int gen) {
         byte[] rxBuf = new byte[2048];
         DatagramPacket rx = new DatagramPacket(rxBuf, rxBuf.length);
         long lastAudioMs = 0L;
@@ -864,16 +936,24 @@ public class AudioBridgeService extends Service {
                 long nowMs = System.currentTimeMillis();
                 lastWifiPeerSeenMs = nowMs;
                 if (!connected) {
-                    notifyConnected(true, (duplex ? "Wi-Fi · " : "Wi-Fi 纯麦 · ") + rx.getAddress().getHostAddress());
+                    notifyConnected(true, (wifiDuplexEnabled ? "Wi-Fi · " : "Wi-Fi 纯麦 · ") + rx.getAddress().getHostAddress());
                 }
 
                 byte type = rxBuf[0];
-                byte flags = rxBuf[1];
+                int flags = rxBuf[1] & 0xFF;
+                int ctrlSeq = rxBuf[2] & 0xFF;
                 int seq = ((rxBuf[4] & 0xFF) << 8) | (rxBuf[5] & 0xFF);
 
                 if (type == Protocol.TYPE_SPK_AUDIO && len > 6) {
-                    if (!duplex || player == null) {
+                    if (!wifiDuplexEnabled) {
                         // Wi-Fi mic-only mode: never play speaker audio or trigger echo interlock
+                        continue;
+                    }
+                    AudioTrack activePlayer;
+                    synchronized (wifiPlayerLock) {
+                        activePlayer = wifiPlayer;
+                    }
+                    if (activePlayer == null) {
                         continue;
                     }
                     // Drop duplicate or out-of-order stale UDP audio packets
@@ -894,12 +974,16 @@ public class AudioBridgeService extends Service {
                     if (spkRms > 0.012f) {
                         lastSpkActiveMs = nowMs;
                     }
-                    player.write(rxBuf, 6, pcmLen);
+                    synchronized (wifiPlayerLock) {
+                        if (wifiDuplexEnabled && wifiPlayer == activePlayer) {
+                            activePlayer.write(rxBuf, 6, pcmLen);
+                        }
+                    }
                     if (spkRms > 0.012f) {
                         lastSpkActiveMs = System.currentTimeMillis();
                     }
                 } else if (type == Protocol.TYPE_CTRL) {
-                    handleControlFlags(flags);
+                    handleControlPacket(flags, ctrlSeq, rxBuf, 6, len - 6);
                 } else if (type == Protocol.TYPE_HEARTBEAT) {
                     if (nowMs - lastAudioMs > 380L) {
                         lastSpkVis = 0f;
@@ -931,29 +1015,158 @@ public class AudioBridgeService extends Service {
         noiseFloorUpAlpha = Math.min(0.01f, frameMs / 4500.0f);
     }
 
+    private AudioTrack createWifiAudioTrack(int sampleRate, int frameBytes) {
+        int minPlay = AudioTrack.getMinBufferSize(
+                sampleRate, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT);
+        AudioAttributes attrs = new AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_MEDIA)
+                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                .build();
+        AudioFormat playFmt = new AudioFormat.Builder()
+                .setSampleRate(sampleRate)
+                .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                .build();
+        AudioTrack track = new AudioTrack(
+                attrs,
+                playFmt,
+                Math.max(minPlay, frameBytes * 4),
+                AudioTrack.MODE_STREAM,
+                AudioManager.AUDIO_SESSION_ID_GENERATE);
+        track.play();
+        return track;
+    }
+
+    private void releaseWifiAudioTrack() {
+        synchronized (wifiPlayerLock) {
+            if (wifiPlayer != null) {
+                try { wifiPlayer.pause(); } catch (Exception ignored) {}
+                try { wifiPlayer.flush(); } catch (Exception ignored) {}
+                try { wifiPlayer.stop(); } catch (Exception ignored) {}
+                try { wifiPlayer.release(); } catch (Exception ignored) {}
+                wifiPlayer = null;
+            }
+        }
+    }
+
+    private void setWifiDuplexDynamic(boolean enableDuplex) {
+        Mode cur = currentMode;
+        if (cur != Mode.WIFI && cur != Mode.WIFI_MIC) {
+            return;
+        }
+        synchronized (wifiPlayerLock) {
+            if (enableDuplex == wifiDuplexEnabled) {
+                Mode expected = enableDuplex ? Mode.WIFI : Mode.WIFI_MIC;
+                if (currentMode != expected) {
+                    currentMode = expected;
+                    notifyModeChanged(expected, enableDuplex);
+                }
+                return;
+            }
+            if (!enableDuplex) {
+                // Switch duplex -> mic-only without dropping Wi-Fi session or resetting muted
+                wifiDuplexEnabled = false;
+                currentMode = Mode.WIFI_MIC;
+                lastSpkVis = 0f;
+                lastSpkActiveMs = 0L;
+                if (wifiPlayer != null) {
+                    try { wifiPlayer.pause(); } catch (Exception ignored) {}
+                    try { wifiPlayer.flush(); } catch (Exception ignored) {}
+                    try { wifiPlayer.stop(); } catch (Exception ignored) {}
+                    try { wifiPlayer.release(); } catch (Exception ignored) {}
+                    wifiPlayer = null;
+                }
+                restoreAudioRouting();
+                notifyModeChanged(Mode.WIFI_MIC, false);
+            } else {
+                // Switch mic-only -> duplex without dropping Wi-Fi session or resetting muted
+                setupDuplexAudioRouting();
+                int frameBytes = Protocol.frameBytes(Protocol.SR_WIFI, Protocol.WIRELESS_FRAME_MS);
+                try {
+                    wifiPlayer = createWifiAudioTrack(Protocol.SR_WIFI, frameBytes);
+                    wifiDuplexEnabled = true;
+                    currentMode = Mode.WIFI;
+                    notifyModeChanged(Mode.WIFI, true);
+                } catch (Exception e) {
+                    Log.w(TAG, "Dynamic AudioTrack create failed: " + e.getMessage());
+                    releaseWifiAudioTrack();
+                    restoreAudioRouting();
+                    wifiDuplexEnabled = false;
+                    currentMode = Mode.WIFI_MIC;
+                    notifyModeChanged(Mode.WIFI_MIC, false);
+                }
+            }
+        }
+        telemetryDirty.set(true);
+    }
+
     private void setupDuplexAudioRouting() {
-        if (audioManager == null) return;
+        if (audioManager == null || audioRoutingActive) return;
         try {
             savedAudioMode = audioManager.getMode();
             savedSpeakerphone = audioManager.isSpeakerphoneOn();
             audioManager.setMode(AudioManager.MODE_NORMAL);
+            audioRoutingActive = true;
         } catch (Exception e) {
             Log.w(TAG, "Audio routing error: " + e.getMessage());
         }
     }
 
     private void restoreAudioRouting() {
-        if (audioManager == null) return;
+        if (audioManager == null || !audioRoutingActive) return;
         try {
             audioManager.setSpeakerphoneOn(savedSpeakerphone);
             audioManager.setMode(savedAudioMode);
-        } catch (Exception ignored) {}
+        } catch (Exception ignored) {
+        } finally {
+            audioRoutingActive = false;
+        }
     }
 
     private void handleControlFlags(int flags) {
-        boolean remoteMute = (flags & Protocol.FLAG_MUTED) != 0;
-        if (remoteMute != muted) {
-            setMuted(remoteMute);
+        handleControlPacket(flags, 0, null, 0, 0);
+    }
+
+    private void handleControlPacket(int flags, int ctrlSeq, byte[] payload, int payloadOffset, int payloadLen) {
+        boolean hasExplicitCmd = (flags & (Protocol.FLAG_SET_MUTE | Protocol.FLAG_SET_DUPLEX | Protocol.FLAG_SET_MIC_GAIN)) != 0;
+        boolean applyMute = !hasExplicitCmd || ((flags & Protocol.FLAG_SET_MUTE) != 0);
+        boolean applyDuplex = (flags & Protocol.FLAG_SET_DUPLEX) != 0;
+        boolean applyMicGain = (flags & Protocol.FLAG_SET_MIC_GAIN) != 0;
+
+        if (applyDuplex) {
+            boolean targetDuplex = (flags & Protocol.FLAG_DUPLEX) != 0;
+            setWifiDuplexDynamic(targetDuplex);
+        }
+        if (applyMute) {
+            boolean remoteMute = (flags & Protocol.FLAG_MUTED) != 0;
+            if (remoteMute != muted) {
+                setMuted(remoteMute);
+            }
+        }
+        if (applyMicGain && payload != null && payloadLen >= 1 && payloadOffset + 1 <= payload.length) {
+            float targetGain = Protocol.decodeMicGain(payload[payloadOffset] & 0xFF);
+            if (targetGain > 0f) {
+                setMicGain(targetGain);
+            }
+        }
+        if (ctrlSeq > 0) {
+            lastCtrlAckSeq = ctrlSeq & 0xFF;
+        }
+        telemetryDirty.set(true);
+    }
+
+    private static void skipExactBytes(DataInputStream dis, int len) throws IOException {
+        int remaining = len;
+        while (remaining > 0) {
+            int skipped = dis.skipBytes(remaining);
+            if (skipped <= 0) {
+                if (dis.read() < 0) {
+                    throw new IOException("EOF while skipping control payload");
+                }
+                remaining--;
+            } else {
+                remaining -= skipped;
+            }
         }
     }
 
@@ -1076,6 +1289,11 @@ public class AudioBridgeService extends Service {
     private void notifyLevel(float level) {
         BridgeCallback cb = callback;
         if (cb != null) cb.onAudioLevel(level);
+    }
+
+    private void notifyModeChanged(Mode mode, boolean duplex) {
+        BridgeCallback cb = callback;
+        if (cb != null) cb.onModeChanged(mode, duplex);
     }
 
     private void createNotificationChannel() {

@@ -27,6 +27,7 @@
 #include <vector>
 
 #include "protocol.hpp"
+#include "control_sync.hpp"
 #include "wasapi_audio.hpp"
 
 namespace nomi {
@@ -600,17 +601,27 @@ public:
         if (mode == ModePref::Wifi || mode == ModePref::WifiMic || mode == ModePref::Bluetooth) {
             closeSocketAtomic(usbStreamSock_);
         }
-        if (mode != ModePref::Bluetooth) {
+        if (mode != ModePref::Bluetooth && mode != ModePref::Auto) {
             closeSocketAtomic(btSock_);
         }
         if (mode == ModePref::Usb || mode == ModePref::Bluetooth) {
             disconnectWifi();
         } else if (mode == ModePref::WifiMic && wifiConnected_.load()) {
-            // Immediately stop PC speaker loopback when switching to Wi-Fi no-speaker mode
+            // Immediately stop PC speaker loopback and instruct watch to clear FLAG_DUPLEX
             if (wifiDuplexActive_.exchange(false)) {
                 audio_.stopLoopback();
                 spkLevel_.store(0.0f);
             }
+            wifiModeSyncSent_.store(true);
+            auto cmd = ctrlSync_.requestWifiDuplex(true, false, GetTickCount64());
+            sendControlCommand(cmd, 16);
+        } else if (mode == ModePref::Wifi && wifiConnected_.load()) {
+            // Instruct watch to enable FLAG_DUPLEX when returning to Wi-Fi necklace mode
+            wifiModeSyncSent_.store(true);
+            auto cmd = ctrlSync_.requestWifiDuplex(true, true, GetTickCount64());
+            sendControlCommand(cmd, 16);
+        } else {
+            wifiModeSyncSent_.store(false);
         }
         if (mode == ModePref::Usb || mode == ModePref::Auto) {
             // Wake USB stream loop immediately from any backoff sleep
@@ -667,6 +678,7 @@ public:
             btAddr_ = btAddr;
             btMacStr_ = macStr;
         }
+        hasBtTarget_.store(btAddr != 0);
         closeSocketAtomic(btSock_);
     }
 
@@ -675,33 +687,44 @@ public:
     void setNoiseGate(bool en) { noiseGate_.store(en); }
     void setEchoInterlock(bool en) { echoInterlock_.store(en); }
 
-    bool sendStreamPacket(SOCKET s, uint8_t type, uint8_t flags, uint8_t byte4, uint8_t srKhz) {
+    bool sendStreamPacket(SOCKET s, uint8_t type, uint8_t flags, uint8_t byte4, uint8_t srKhz,
+                          const uint8_t* payload = nullptr, uint16_t payloadLen = 0) {
         if (s == INVALID_SOCKET) return false;
         std::lock_guard<std::mutex> lk(ctrlWriteMtx_);
-        uint8_t pkt[8] = {MAGIC_0, MAGIC_1, type, flags, byte4, srKhz, 0, 0};
-        return sendAll(s, pkt, sizeof(pkt));
+        uint8_t hdr[8] = {
+            MAGIC_0, MAGIC_1, type, flags, byte4, srKhz,
+            static_cast<uint8_t>((payloadLen >> 8) & 0xFF),
+            static_cast<uint8_t>(payloadLen & 0xFF)
+        };
+        if (!sendAll(s, hdr, sizeof(hdr))) return false;
+        if (payload && payloadLen > 0) {
+            return sendAll(s, payload, payloadLen);
+        }
+        return true;
     }
 
     void toggleWatchMute() {
-        bool nextMuted = !muted_.load();
-        muted_.store(nextMuted);
-        uint8_t flags = nextMuted ? FLAG_MUTED : 0;
+        bool usb = usbConnected_.load();
+        bool bt = btConnected_.load();
+        bool wifi = wifiConnected_.load();
+        if (!usb && !bt && !wifi) {
+            return;
+        }
+        bool isWifi = wifi && !usb && !bt;
+        auto cmd = ctrlSync_.requestToggleMute(true, isWifi, GetTickCount64());
+        sendControlCommand(cmd, usb ? 48 : 16);
+    }
 
-        // Send over USB or BT stream if connected
-        SOCKET sUsb = usbStreamSock_.load();
-        if (usbConnected_.load() && sUsb != INVALID_SOCKET) {
-            sendStreamPacket(sUsb, TYPE_CTRL, flags, 0, 48);
+    void setWatchMicGain(float gain) {
+        bool usb = usbConnected_.load();
+        bool bt = btConnected_.load();
+        bool wifi = wifiConnected_.load();
+        if (!usb && !bt && !wifi) {
             return;
         }
-        SOCKET sBt = btSock_.load();
-        if (btConnected_.load() && sBt != INVALID_SOCKET) {
-            sendStreamPacket(sBt, TYPE_CTRL, flags, 0, 16);
-            return;
-        }
-        // Send over Wi-Fi UDP downlink
-        if (wifiConnected_.load()) {
-            sendWifiControl(flags);
-        }
+        bool isWifi = wifi && !usb && !bt;
+        auto cmd = ctrlSync_.requestWatchMicGain(true, isWifi, gain, GetTickCount64());
+        sendControlCommand(cmd, usb ? 48 : 16);
     }
 
     EngineStatus getStatus() {
@@ -709,6 +732,9 @@ public:
         st.vbcableFound = vbCableFound_.load();
         st.battery = battery_.load();
         st.muted = muted_.load();
+        st.mutePending = ctrlSync_.isMutePending();
+        st.watchMicGain = watchMicGain_.load();
+        st.watchSpkVolPct = watchSpkVolPct_.load();
         st.micLevel = micLevel_.load();
         st.spkLevel = spkLevel_.load();
         st.bufferMs = audio_.getBufferMs();
@@ -758,6 +784,8 @@ public:
                     st.detail = L"已识别 USB (" + utf8ToWide(usbSerials_[0]) + L") · 监听 USB / Wi-Fi...";
                 } else if (!usbDiagState_.empty()) {
                     st.detail = usbDiagState_;
+                } else if (hasBtTarget_.load()) {
+                    st.detail = L"自动监听 USB 底座 / Wi-Fi / 蓝牙...";
                 } else {
                     st.detail = L"自动监听 USB 底座 / Wi-Fi...";
                 }
@@ -767,6 +795,53 @@ public:
     }
 
 private:
+    void clearConnectedControlState() {
+        ctrlSync_.reset();
+        muted_.store(false);
+        watchMicGain_.store(-1.0f);
+        watchSpkVolPct_.store(-1);
+    }
+
+    void sendControlCommand(const ControlSyncManager::OutgoingCtrl& cmd, uint8_t streamSrKhz) {
+        if (!cmd.shouldSend) return;
+        if (cmd.isWifi) {
+            if (wifiConnected_.load()) {
+                sendWifiControl(cmd.flags, cmd.seq, cmd.hasPayload, cmd.payloadByte);
+            }
+            return;
+        }
+        SOCKET sUsb = usbStreamSock_.load();
+        if (usbConnected_.load() && sUsb != INVALID_SOCKET) {
+            sendStreamPacket(sUsb, TYPE_CTRL, cmd.flags, cmd.seq, streamSrKhz,
+                             cmd.hasPayload ? &cmd.payloadByte : nullptr,
+                             cmd.hasPayload ? 1 : 0);
+            return;
+        }
+        SOCKET sBt = btSock_.load();
+        if (btConnected_.load() && sBt != INVALID_SOCKET) {
+            sendStreamPacket(sBt, TYPE_CTRL, cmd.flags, cmd.seq, 16,
+                             cmd.hasPayload ? &cmd.payloadByte : nullptr,
+                             cmd.hasPayload ? 1 : 0);
+        }
+    }
+
+    void handleUplinkTelemetryAndAck(uint8_t type, uint8_t flags,
+                                     bool hasHeaderAck, uint8_t headerAckSeq,
+                                     const uint8_t* payload, size_t payloadLen,
+                                     ULONGLONG nowMs) {
+        auto outcome = ctrlSync_.onUplinkPacket(
+            type, flags, hasHeaderAck, headerAckSeq, payload, payloadLen, nowMs);
+        if (outcome.hasMuteState) {
+            muted_.store(outcome.effectiveMuted);
+        }
+        if (outcome.watchGainUpdated) {
+            watchMicGain_.store(outcome.watchMicGain);
+        }
+        if (outcome.watchSpkVolUpdated) {
+            watchSpkVolPct_.store(outcome.watchSpkVolPct);
+        }
+    }
+
     static void closeSocketAtomic(std::atomic<SOCKET>& s) {
         SOCKET cur = s.exchange(INVALID_SOCKET);
         if (cur != INVALID_SOCKET) {
@@ -1223,6 +1298,7 @@ private:
             parser.reset();
             bool verified = false;
             ULONGLONG lastHbSentMs = GetTickCount64();
+            ULONGLONG lastMicAudioMs = 0;
 
             FramedStreamParser::Packet pkt;
             while (running_.load() && (mode_.load() == ModePref::Auto || mode_.load() == ModePref::Usb)) {
@@ -1239,8 +1315,9 @@ private:
                         std::lock_guard<std::mutex> lk(statusMtx_);
                         lastGoodWatchSerial_ = connectedSerial;
                     }
-                    // USB verified -> preempt Wi-Fi if active
+                    // USB verified -> preempt Wi-Fi and Bluetooth if active
                     disconnectWifi();
+                    closeSocketAtomic(btSock_);
                     usbConnected_.store(true);
                     audio_.clearMicBuffer();
                 }
@@ -1255,9 +1332,11 @@ private:
                 }
 
                 battery_.store(pkt.battery);
-                muted_.store((pkt.flags & FLAG_MUTED) != 0);
+                handleUplinkTelemetryAndAck(pkt.type, pkt.flags, false, 0,
+                                            pkt.payload, pkt.payloadLen, now);
 
                 if (pkt.type == TYPE_MIC_AUDIO && pkt.payloadLen >= 2) {
+                    lastMicAudioMs = now;
                     uint32_t sr = (pkt.srKhz > 0) ? (static_cast<uint32_t>(pkt.srKhz) * 1000u) : 48000u;
                     float lvl = 0.0f;
                     audio_.pushWatchMicPcm(
@@ -1270,7 +1349,9 @@ private:
                         lvl);
                     micLevel_.store(lvl, std::memory_order_relaxed);
                 } else if (pkt.type == TYPE_HEARTBEAT) {
-                    micLevel_.store(0.0f, std::memory_order_relaxed);
+                    if (muted_.load() || (now - lastMicAudioMs) > 150) {
+                        micLevel_.store(0.0f, std::memory_order_relaxed);
+                    }
                 }
             }
 
@@ -1283,6 +1364,9 @@ private:
                 usbConnected_.store(false);
                 micLevel_.store(0.0f);
                 audio_.clearMicBuffer();
+                if (!wifiConnected_.load() && !btConnected_.load()) {
+                    clearConnectedControlState();
+                }
             }
             sleepUsbBackoff(350, usbKick_.load());
         }
@@ -1347,8 +1431,7 @@ private:
 
         while (running_.load()) {
             ModePref m = mode_.load();
-            bool allowWifi = (m == ModePref::Wifi) || (m == ModePref::WifiMic)
-                          || (m == ModePref::Auto && !usbConnected_.load());
+            bool allowWifi = shouldAllowWifiTransport(m, usbConnected_.load(), btConnected_.load());
             bool needDiscovery = allowWifi && !wifiConnected_.load();
 
             if (!needDiscovery) {
@@ -1424,10 +1507,14 @@ private:
 
     void disconnectWifi() {
         wifiDuplexActive_.store(false);
+        wifiModeSyncSent_.store(false);
         if (wifiConnected_.exchange(false)) {
             audio_.stopLoopback();
             micLevel_.store(0.0f);
             spkLevel_.store(0.0f);
+            if (!usbConnected_.load() && !btConnected_.load()) {
+                clearConnectedControlState();
+            }
         }
     }
 
@@ -1455,7 +1542,8 @@ private:
                reinterpret_cast<sockaddr*>(&dst), sizeof(dst));
     }
 
-    void sendWifiControl(uint8_t flags) {
+    void sendWifiControl(uint8_t flags, uint8_t ctrlSeq = 0,
+                         bool hasPayload = false, uint8_t payloadByte = 0) {
         SOCKET s = wifiDownlinkSock_.load();
         if (s == INVALID_SOCKET) return;
         std::string ip;
@@ -1470,12 +1558,14 @@ private:
         if (inet_pton(AF_INET, ip.c_str(), &dst.sin_addr) != 1) return;
 
         uint16_t seq = wifiDownSeq_.fetch_add(1);
-        uint8_t pkt[6] = {
-            TYPE_CTRL, flags, 0, 16,
+        uint8_t pkt[7] = {
+            TYPE_CTRL, flags, ctrlSeq, 16,
             static_cast<uint8_t>((seq >> 8) & 0xFF),
-            static_cast<uint8_t>(seq & 0xFF)
+            static_cast<uint8_t>(seq & 0xFF),
+            payloadByte
         };
-        sendto(s, reinterpret_cast<const char*>(pkt), sizeof(pkt), 0,
+        int pktLen = hasPayload ? 7 : 6;
+        sendto(s, reinterpret_cast<const char*>(pkt), pktLen, 0,
                reinterpret_cast<sockaddr*>(&dst), sizeof(dst));
     }
 
@@ -1533,7 +1623,8 @@ private:
     void wifiUplinkLoop() {
         SOCKET s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
         if (s == INVALID_SOCKET) return;
-        DWORD to = 400;
+        // 60ms recv timeout enables timely 120ms UDP TYPE_CTRL retries even during DTX mute
+        DWORD to = 60;
         setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&to), sizeof(to));
 
         sockaddr_in bindAddr{};
@@ -1551,6 +1642,7 @@ private:
 
         uint8_t rxBuf[2048];
         ULONGLONG lastRxMs = 0;
+        ULONGLONG lastMicAudioMs = 0;
 
         while (running_.load()) {
             sockaddr_in from{};
@@ -1560,8 +1652,14 @@ private:
 
             ULONGLONG now = GetTickCount64();
             ModePref m = mode_.load();
-            bool allowWifi = (m == ModePref::Wifi) || (m == ModePref::WifiMic)
-                          || (m == ModePref::Auto && !usbConnected_.load());
+            bool allowWifi = shouldAllowWifiTransport(m, usbConnected_.load(), btConnected_.load());
+
+            if (wifiConnected_.load() && allowWifi) {
+                auto retry = ctrlSync_.pollRetry(now);
+                if (retry.shouldSend && retry.isWifi) {
+                    sendWifiControl(retry.flags, retry.seq, retry.hasPayload, retry.payloadByte);
+                }
+            }
 
             if (n < 6 || !allowWifi) {
                 if (wifiConnected_.load() && (!allowWifi || (now - lastRxMs > 6500))) {
@@ -1579,9 +1677,11 @@ private:
             uint8_t flags = rxBuf[1];
             uint8_t batt = rxBuf[2];
             uint8_t srKhz = rxBuf[3];
-            bool wantDuplex = (m != ModePref::WifiMic) && ((flags & FLAG_DUPLEX) != 0);
+            bool watchDuplex = (flags & FLAG_DUPLEX) != 0;
+            bool wantDuplex = (m != ModePref::WifiMic) && watchDuplex;
 
             if (!wifiConnected_.exchange(true)) {
+                wifiModeSyncSent_.store(false);
                 audio_.clearMicBuffer();
                 if (wantDuplex) {
                     wifiDuplexActive_.store(true);
@@ -1617,6 +1717,19 @@ private:
                 }
             }
 
+            // If PC explicitly selected WifiMic or Wifi and watch duplex disagrees, sync once per session/mode
+            if (!wifiModeSyncSent_.load()) {
+                if (m == ModePref::WifiMic && watchDuplex) {
+                    wifiModeSyncSent_.store(true);
+                    auto cmd = ctrlSync_.requestWifiDuplex(true, false, now);
+                    sendControlCommand(cmd, 16);
+                } else if (m == ModePref::Wifi && !watchDuplex) {
+                    wifiModeSyncSent_.store(true);
+                    auto cmd = ctrlSync_.requestWifiDuplex(true, true, now);
+                    sendControlCommand(cmd, 16);
+                }
+            }
+
             // In Wi-Fi no-speaker mode (loopback stopped), send lightweight 6-byte keepalive every 1.2s
             // so the watch's 6.5s peer watchdog stays alive with zero PC audio capture overhead.
             if (!wantDuplex && (now - lastDownlinkSentMs_.load(std::memory_order_relaxed)) >= 1200) {
@@ -1625,9 +1738,16 @@ private:
             }
 
             battery_.store(batt);
-            muted_.store((flags & FLAG_MUTED) != 0);
+            bool hasHeaderAck = (flags & FLAG_CTRL_ACK) != 0;
+            uint8_t headerAckSeq = hasHeaderAck ? rxBuf[4] : 0;
+            handleUplinkTelemetryAndAck(
+                type, flags, hasHeaderAck, headerAckSeq,
+                (n > 6) ? (rxBuf + 6) : nullptr,
+                (n > 6) ? static_cast<size_t>(n - 6) : 0,
+                now);
 
             if (type == TYPE_MIC_AUDIO && n > 6) {
+                lastMicAudioMs = now;
                 bool echoBlocked = wantDuplex
                                 && echoInterlock_.load(std::memory_order_relaxed)
                                 && ((now - lastDownlinkActiveMs_.load(std::memory_order_relaxed)) < 420);
@@ -1647,7 +1767,9 @@ private:
                     micLevel_.store(lvl, std::memory_order_relaxed);
                 }
             } else if (type == TYPE_HEARTBEAT) {
-                micLevel_.store(0.0f, std::memory_order_relaxed);
+                if (muted_.load() || (now - lastMicAudioMs) > 150) {
+                    micLevel_.store(0.0f, std::memory_order_relaxed);
+                }
             }
         }
 
@@ -1658,12 +1780,18 @@ private:
 
     /**
      * Native Bluetooth SPP RFCOMM stream using SDP lookup (~0.3s connect).
+     * Runs in explicit Bluetooth mode and as a throttled fallback in Auto mode
+     * when USB and Wi-Fi are idle and a paired watch is configured.
      */
     void btStreamLoop() {
+        constexpr ULONGLONG kAutoBtProbeIntervalMs = 3000;
         FramedStreamParser parser;
+        ULONGLONG lastAutoProbeMs = 0;
+
         while (running_.load()) {
-            if (mode_.load() != ModePref::Bluetooth) {
-                Sleep(200);
+            ModePref m = mode_.load();
+            if (!shouldAllowBluetoothTransport(m, usbConnected_.load(), wifiConnected_.load())) {
+                Sleep(250);
                 continue;
             }
 
@@ -1679,18 +1807,32 @@ private:
                 continue;
             }
 
+            bool isAutoFallback = (m == ModePref::Auto);
+            if (isAutoFallback) {
+                ULONGLONG now = GetTickCount64();
+                if (lastAutoProbeMs != 0 && (now - lastAutoProbeMs) < kAutoBtProbeIntervalMs) {
+                    Sleep(200);
+                    continue;
+                }
+                lastAutoProbeMs = now;
+            }
+
             // Step 1: Fast native Windows SDP query (~0.3s)
             int ch = resolveBluetoothSppChannel(mac);
             std::vector<int> channels;
             if (ch > 0) {
                 channels.push_back(ch);
-            } else {
+            } else if (!isAutoFallback) {
+                // Only brute-force RFCOMM channels 1..12 in explicit Bluetooth mode
                 for (int c = 1; c <= 12; ++c) channels.push_back(c);
             }
 
             SOCKET connectedSock = INVALID_SOCKET;
             for (int port : channels) {
-                if (!running_.load() || mode_.load() != ModePref::Bluetooth) break;
+                if (!running_.load()
+                    || !shouldAllowBluetoothTransport(mode_.load(), usbConnected_.load(), wifiConnected_.load())) {
+                    break;
+                }
                 SOCKET s = socket(AF_BTH, SOCK_STREAM, BTHPROTO_RFCOMM);
                 if (s == INVALID_SOCKET) break;
 
@@ -1709,7 +1851,9 @@ private:
             }
 
             if (connectedSock == INVALID_SOCKET) {
-                for (int i = 0; i < 15 && running_.load() && mode_.load() == ModePref::Bluetooth; ++i) {
+                int waitSteps = isAutoFallback ? 6 : 15;
+                for (int i = 0; i < waitSteps && running_.load()
+                                && shouldAllowBluetoothTransport(mode_.load(), usbConnected_.load(), wifiConnected_.load()); ++i) {
                     Sleep(100);
                 }
                 continue;
@@ -1719,14 +1863,28 @@ private:
             parser.reset();
             btConnected_.store(true);
             audio_.clearMicBuffer();
+            ULONGLONG lastHbSentMs = GetTickCount64();
+            ULONGLONG lastMicAudioMs = 0;
 
             FramedStreamParser::Packet pkt;
-            while (running_.load() && mode_.load() == ModePref::Bluetooth) {
+            while (running_.load()
+                   && shouldAllowBluetoothTransport(mode_.load(), usbConnected_.load(), wifiConnected_.load())) {
                 if (!parser.nextPacket(connectedSock, pkt)) break;
+
+                ULONGLONG now = GetTickCount64();
+                if (now - lastHbSentMs >= 1000) {
+                    lastHbSentMs = now;
+                    if (!sendStreamPacket(connectedSock, TYPE_HEARTBEAT, 0, 0, 16)) {
+                        break;
+                    }
+                }
+
                 battery_.store(pkt.battery);
-                muted_.store((pkt.flags & FLAG_MUTED) != 0);
+                handleUplinkTelemetryAndAck(pkt.type, pkt.flags, false, 0,
+                                            pkt.payload, pkt.payloadLen, now);
 
                 if (pkt.type == TYPE_MIC_AUDIO && pkt.payloadLen >= 2) {
+                    lastMicAudioMs = now;
                     uint32_t sr = (pkt.srKhz > 0) ? (static_cast<uint32_t>(pkt.srKhz) * 1000u) : 16000u;
                     float lvl = 0.0f;
                     audio_.pushWatchMicPcm(
@@ -1739,7 +1897,9 @@ private:
                         lvl);
                     micLevel_.store(lvl, std::memory_order_relaxed);
                 } else if (pkt.type == TYPE_HEARTBEAT) {
-                    micLevel_.store(0.0f, std::memory_order_relaxed);
+                    if (muted_.load() || (now - lastMicAudioMs) > 150) {
+                        micLevel_.store(0.0f, std::memory_order_relaxed);
+                    }
                 }
             }
 
@@ -1747,6 +1907,9 @@ private:
             btConnected_.store(false);
             micLevel_.store(0.0f);
             audio_.clearMicBuffer();
+            if (!usbConnected_.load() && !wifiConnected_.load()) {
+                clearConnectedControlState();
+            }
             Sleep(500);
         }
     }
@@ -1770,16 +1933,22 @@ private:
     std::atomic<bool> usbConnected_{false};
     std::atomic<bool> wifiConnected_{false};
     std::atomic<bool> wifiDuplexActive_{false};
+    std::atomic<bool> wifiModeSyncSent_{false};
     std::atomic<bool> btConnected_{false};
+    std::atomic<bool> hasBtTarget_{false};
     std::atomic<bool> vbCableFound_{false};
 
     std::atomic<int> battery_{-1};
     std::atomic<bool> muted_{false};
+    std::atomic<float> watchMicGain_{-1.0f};
+    std::atomic<int> watchSpkVolPct_{-1};
     std::atomic<float> micLevel_{0.0f};
     std::atomic<float> spkLevel_{0.0f};
     std::atomic<float> micGain_{1.0f};
     std::atomic<bool> noiseGate_{false};
     std::atomic<bool> echoInterlock_{true};
+
+    ControlSyncManager ctrlSync_;
 
     std::atomic<uint16_t> wifiDownSeq_{0};
     std::atomic<ULONGLONG> lastDownlinkActiveMs_{0};

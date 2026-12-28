@@ -84,6 +84,12 @@ struct AppState {
     float animPhase = 0.0f;
     float smoothMic = 0.0f;
     float smoothSpk = 0.0f;
+    float pcMicGain = 1.0f;
+    float pcSpkGain = 1.0f;
+    std::wstring lastMicLabel;
+    std::wstring lastSpkLabel;
+    std::wstring lastMuteBtnText;
+    bool lastMuteBtnEnabled = true;
 
     // Controls
     HWND rbAuto = nullptr, rbUsb = nullptr, rbWifi = nullptr, rbWifiMic = nullptr, rbBt = nullptr;
@@ -324,7 +330,8 @@ void drawStatusHeader(HDC hdc, const RECT& rc, const AppState& app) {
     SetTextColor(mem, st.connected ? kColOk : kColText);
     RECT rTitle{132, 22, w - 26, 46};
     std::wstring title = st.transport;
-    if (st.muted) title += L"  [已静音]";
+    if (st.mutePending) title += L"  [静音同步中...]";
+    else if (st.muted) title += L"  [已静音]";
     DrawTextW(mem, title.c_str(), -1, &rTitle, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
     SelectObject(mem, app.hFontSmall);
@@ -442,18 +449,18 @@ void createUiControls(HWND hwnd, AppState& app) {
     mkLabel(18, 354, 96, 20, L"软件麦增益:");
     app.slMic = CreateWindowExW(0, TRACKBAR_CLASSW, nullptr,
         WS_CHILD | WS_VISIBLE | TBS_HORZ | TBS_NOTICKS,
-        118, 350, 285, 26, hwnd, reinterpret_cast<HMENU>(ID_SLIDER_MIC), app.hInst, nullptr);
+        118, 350, 210, 26, hwnd, reinterpret_cast<HMENU>(ID_SLIDER_MIC), app.hInst, nullptr);
     SendMessageW(app.slMic, TBM_SETRANGE, TRUE, MAKELPARAM(5, 40));
     SendMessageW(app.slMic, TBM_SETPOS, TRUE, 10);
-    app.lblMicVal = mkLabel(410, 354, 56, 20, L"1.0x");
+    app.lblMicVal = mkLabel(334, 354, 136, 20, L"1.0x");
 
     mkLabel(18, 386, 96, 20, L"手表外放音量:");
     app.slSpk = CreateWindowExW(0, TRACKBAR_CLASSW, nullptr,
         WS_CHILD | WS_VISIBLE | TBS_HORZ | TBS_NOTICKS,
-        118, 382, 285, 26, hwnd, reinterpret_cast<HMENU>(ID_SLIDER_SPK), app.hInst, nullptr);
+        118, 382, 210, 26, hwnd, reinterpret_cast<HMENU>(ID_SLIDER_SPK), app.hInst, nullptr);
     SendMessageW(app.slSpk, TBM_SETRANGE, TRUE, MAKELPARAM(2, 20));
     SendMessageW(app.slSpk, TBM_SETPOS, TRUE, 10);
-    app.lblSpkVal = mkLabel(410, 386, 56, 20, L"1.0x");
+    app.lblSpkVal = mkLabel(334, 386, 136, 20, L"1.0x");
 
     // Checkboxes (y = 422)
     app.chkGate = CreateWindowExW(0, L"BUTTON", L"底噪门限",
@@ -489,12 +496,61 @@ void createUiControls(HWND hwnd, AppState& app) {
     for (HWND b : {app.btnMute, app.btnRefresh, app.btnTray}) {
         SendMessageW(b, WM_SETFONT, reinterpret_cast<WPARAM>(app.hFont), TRUE);
     }
+    EnableWindow(app.btnMute, FALSE);
+    app.lastMuteBtnEnabled = false;
+    app.lastMuteBtnText = L"静音切换";
+}
+
+void refreshDynamicControls(AppState& app) {
+    const auto& st = app.lastStatus;
+
+    bool muteEnabled = st.connected;
+    if (muteEnabled != app.lastMuteBtnEnabled) {
+        app.lastMuteBtnEnabled = muteEnabled;
+        EnableWindow(app.btnMute, muteEnabled ? TRUE : FALSE);
+    }
+
+    std::wstring muteText = L"静音切换";
+    if (st.connected) {
+        if (st.mutePending) muteText = L"静音同步中...";
+        else if (st.muted) muteText = L"取消静音";
+    }
+    if (muteText != app.lastMuteBtnText) {
+        app.lastMuteBtnText = muteText;
+        SetWindowTextW(app.btnMute, muteText.c_str());
+    }
+
+    wchar_t micBuf[64];
+    if (st.connected && st.watchMicGain > 0.0f) {
+        swprintf_s(micBuf, L"%.1fx (表 %.0fx)", app.pcMicGain, st.watchMicGain);
+    } else {
+        swprintf_s(micBuf, L"%.1fx", app.pcMicGain);
+    }
+    if (app.lastMicLabel != micBuf) {
+        app.lastMicLabel = micBuf;
+        SetWindowTextW(app.lblMicVal, micBuf);
+    }
+
+    wchar_t spkBuf[64];
+    if (st.connected && st.watchSpkVolPct >= 0) {
+        swprintf_s(spkBuf, L"%.1fx (表 %d%%)", app.pcSpkGain, st.watchSpkVolPct);
+    } else {
+        swprintf_s(spkBuf, L"%.1fx", app.pcSpkGain);
+    }
+    if (app.lastSpkLabel != spkBuf) {
+        app.lastSpkLabel = spkBuf;
+        SetWindowTextW(app.lblSpkVal, spkBuf);
+    }
 }
 
 void showTrayMenu(AppState& app) {
     HMENU menu = CreatePopupMenu();
     AppendMenuW(menu, MF_STRING, ID_TRAY_SHOW, L"打开 Nomi Watch Mic");
-    AppendMenuW(menu, MF_STRING, ID_TRAY_MUTE, app.lastStatus.muted ? L"取消静音" : L"静音麦克风");
+    UINT muteFlags = MF_STRING | (app.lastStatus.connected ? 0 : MF_GRAYED);
+    const wchar_t* muteLabel = app.lastStatus.mutePending
+        ? L"静音同步中..."
+        : (app.lastStatus.muted ? L"取消静音" : L"静音麦克风");
+    AppendMenuW(menu, muteFlags, ID_TRAY_MUTE, muteLabel);
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, ID_TRAY_EXIT, L"退出");
 
@@ -569,6 +625,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             app->animPhase += 0.06f;
             app->smoothMic += (app->lastStatus.micLevel - app->smoothMic) * 0.35f;
             app->smoothSpk += (app->lastStatus.spkLevel - app->smoothSpk) * 0.35f;
+            refreshDynamicControls(*app);
             RECT rc{};
             GetClientRect(hwnd, &rc);
             rc.bottom = 152;
@@ -582,18 +639,14 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         HWND src = reinterpret_cast<HWND>(lParam);
         if (src == app->slMic) {
             int pos = static_cast<int>(SendMessageW(app->slMic, TBM_GETPOS, 0, 0));
-            float val = pos / 10.0f;
-            app->engine.setMicGain(val);
-            wchar_t buf[16];
-            swprintf_s(buf, L"%.1fx", val);
-            SetWindowTextW(app->lblMicVal, buf);
+            app->pcMicGain = pos / 10.0f;
+            app->engine.setMicGain(app->pcMicGain);
+            refreshDynamicControls(*app);
         } else if (src == app->slSpk) {
             int pos = static_cast<int>(SendMessageW(app->slSpk, TBM_GETPOS, 0, 0));
-            float val = pos / 10.0f;
-            app->engine.setSpeakerGain(val);
-            wchar_t buf[16];
-            swprintf_s(buf, L"%.1fx", val);
-            SetWindowTextW(app->lblSpkVal, buf);
+            app->pcSpkGain = pos / 10.0f;
+            app->engine.setSpeakerGain(app->pcSpkGain);
+            refreshDynamicControls(*app);
         }
         return 0;
     }
