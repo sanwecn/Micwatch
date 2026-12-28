@@ -60,6 +60,27 @@ constexpr COLORREF kColSub = RGB(138, 148, 166);   // #8A94A6
 constexpr COLORREF kColOk = RGB(96, 224, 152);
 constexpr COLORREF kColWarn = RGB(240, 176, 80);
 
+// Action button palette
+constexpr COLORREF kColBtnBg = RGB(28, 30, 36);
+constexpr COLORREF kColBtnPressed = RGB(38, 41, 50);
+constexpr COLORREF kColBtnBorder = RGB(50, 54, 64);
+constexpr COLORREF kColBtnText = RGB(209, 213, 219);
+constexpr COLORREF kColBtnDisabledBg = RGB(22, 24, 30);
+constexpr COLORREF kColBtnDisabledBorder = RGB(38, 42, 50);
+constexpr COLORREF kColBtnDisabledText = RGB(110, 118, 130);
+constexpr COLORREF kColBtnLiveBg = RGB(28, 33, 40);
+constexpr COLORREF kColBtnLivePressed = RGB(38, 46, 56);
+constexpr COLORREF kColBtnLiveBorder = RGB(52, 211, 153);
+constexpr COLORREF kColBtnLiveText = RGB(243, 244, 246);
+constexpr COLORREF kColBtnMutedBg = RGB(75, 40, 44);
+constexpr COLORREF kColBtnMutedPressed = RGB(96, 49, 54);
+constexpr COLORREF kColBtnMutedBorder = RGB(248, 113, 113);
+constexpr COLORREF kColBtnMutedText = RGB(254, 226, 226);
+
+constexpr int kClientWidth = 488;
+constexpr int kCardHeightCompact = 132;
+constexpr int kCardHeightDuplex = 148;
+
 struct AppState {
     HWND hwnd = nullptr;
     HINSTANCE hInst = nullptr;
@@ -81,11 +102,24 @@ struct AppState {
     bool vbCableFound = false;
 
     nomi::EngineStatus lastStatus;
+    nomi::ModePref selectedMode = nomi::ModePref::Auto;
+    bool layoutInitialized = false;
+    bool layoutShowBt = false;
+    bool layoutShowWifiDuplex = false;
+    int cardHeight = kCardHeightCompact;
+    int currentClientHeight = 0;
+    bool muteUiInitialized = false;
+    bool lastMuteConnected = false;
+    bool lastMuteMuted = false;
+
     float animPhase = 0.0f;
     float smoothMic = 0.0f;
     float smoothSpk = 0.0f;
 
     // Controls
+    HWND hTooltip = nullptr;
+    HWND lblMode = nullptr, lblBt = nullptr, lblAudio = nullptr;
+    HWND lblOut = nullptr, lblLoop = nullptr, lblMic = nullptr, lblSpk = nullptr;
     HWND rbAuto = nullptr, rbUsb = nullptr, rbWifi = nullptr, rbWifiMic = nullptr, rbBt = nullptr;
     HWND cbBt = nullptr, cbOut = nullptr, cbLoop = nullptr;
     HWND slMic = nullptr, slSpk = nullptr;
@@ -247,7 +281,13 @@ void hideToTray(AppState& app) {
     ShowWindow(app.hwnd, SW_HIDE);
 }
 
+void syncModeLayout(AppState& app, bool force = false);
+void syncMuteButton(AppState& app, bool force = false);
+
 void restoreFromTray(AppState& app) {
+    app.lastStatus = app.engine.getStatus();
+    syncModeLayout(app);
+    syncMuteButton(app);
     ShowWindow(app.hwnd, SW_RESTORE);
     SetForegroundWindow(app.hwnd);
     app.uiVisible = true;
@@ -255,10 +295,236 @@ void restoreFromTray(AppState& app) {
     InvalidateRect(app.hwnd, nullptr, FALSE);
 }
 
+void addTooltip(HWND hTooltip, HWND parent, HWND target, const wchar_t* text) {
+    if (!hTooltip || !target) return;
+    TTTOOLINFOW ti{};
+    ti.cbSize = TTTOOLINFOW_V1_SIZE;
+    ti.uFlags = TTF_IDISHWND | TTF_SUBCLASS;
+    ti.hwnd = parent;
+    ti.uId = reinterpret_cast<UINT_PTR>(target);
+    ti.lpszText = const_cast<LPWSTR>(text);
+    SendMessageW(hTooltip, TTM_ADDTOOLW, 0, reinterpret_cast<LPARAM>(&ti));
+}
+
+void syncMuteButton(AppState& app, bool force) {
+    if (!app.btnMute) return;
+    bool connected = app.lastStatus.connected;
+    bool muted = app.lastStatus.muted;
+    if (!force && app.muteUiInitialized
+        && connected == app.lastMuteConnected
+        && muted == app.lastMuteMuted) {
+        return;
+    }
+    app.muteUiInitialized = true;
+    app.lastMuteConnected = connected;
+    app.lastMuteMuted = muted;
+
+    EnableWindow(app.btnMute, connected ? TRUE : FALSE);
+    const wchar_t* label = !connected ? L"未连接" : (muted ? L"取消静音" : L"静音麦克风");
+    SetWindowTextW(app.btnMute, label);
+    InvalidateRect(app.btnMute, nullptr, FALSE);
+}
+
+void syncModeLayout(AppState& app, bool force) {
+    if (!app.hwnd || !app.lblMode) return;
+
+    bool showBt = (app.selectedMode == nomi::ModePref::Bluetooth);
+    bool showWifiDuplex = (app.selectedMode == nomi::ModePref::Wifi)
+        || (app.selectedMode == nomi::ModePref::Auto && app.lastStatus.connected && app.lastStatus.wifiDuplex);
+
+    if (!force && app.layoutInitialized
+        && showBt == app.layoutShowBt
+        && showWifiDuplex == app.layoutShowWifiDuplex) {
+        return;
+    }
+
+    app.layoutInitialized = true;
+    app.layoutShowBt = showBt;
+    app.layoutShowWifiDuplex = showWifiDuplex;
+    app.cardHeight = showWifiDuplex ? kCardHeightDuplex : kCardHeightCompact;
+
+    bool visible = (IsWindowVisible(app.hwnd) != FALSE);
+    if (visible) {
+        SendMessageW(app.hwnd, WM_SETREDRAW, FALSE, 0);
+    }
+
+    auto setVisibleEnabled = [](HWND ctl, bool vis) {
+        if (!ctl) return;
+        ShowWindow(ctl, vis ? SW_SHOW : SW_HIDE);
+        EnableWindow(ctl, vis ? TRUE : FALSE);
+    };
+
+    setVisibleEnabled(app.lblBt, showBt);
+    setVisibleEnabled(app.cbBt, showBt);
+    setVisibleEnabled(app.lblLoop, showWifiDuplex);
+    setVisibleEnabled(app.cbLoop, showWifiDuplex);
+    setVisibleEnabled(app.lblSpk, showWifiDuplex);
+    setVisibleEnabled(app.slSpk, showWifiDuplex);
+    setVisibleEnabled(app.lblSpkVal, showWifiDuplex);
+    setVisibleEnabled(app.chkEcho, showWifiDuplex);
+
+    HDWP hdwp = BeginDeferWindowPos(24);
+    auto place = [&](HWND ctl, int x, int y, int w, int h, bool keepSize = false) {
+        if (!ctl) return;
+        UINT flags = SWP_NOZORDER | SWP_NOACTIVATE | (keepSize ? SWP_NOSIZE : 0);
+        if (hdwp) {
+            HDWP next = DeferWindowPos(hdwp, ctl, nullptr, x, y, w, h, flags);
+            if (next) {
+                hdwp = next;
+                return;
+            }
+            hdwp = nullptr;
+        }
+        SetWindowPos(ctl, nullptr, x, y, w, h, flags);
+    };
+
+    int y = app.cardHeight + 12;
+
+    // Connection mode section
+    place(app.lblMode, 18, y, 440, 20);
+    int radioY = y + 24;
+    place(app.rbAuto, 16, radioY, 54, 22);
+    place(app.rbUsb, 74, radioY, 82, 22);
+    place(app.rbWifi, 160, radioY, 92, 22);
+    place(app.rbWifiMic, 256, radioY, 106, 22);
+    place(app.rbBt, 366, radioY, 86, 22);
+    y += 54;
+
+    // Bluetooth watch selector (Bluetooth mode only)
+    if (showBt) {
+        place(app.lblBt, 18, y + 4, 96, 20);
+        place(app.cbBt, 118, y, 348, 200, true);
+        y += 38;
+    }
+
+    // Audio settings section
+    place(app.lblAudio, 18, y, 440, 20);
+    y += 28;
+
+    // Virtual mic output
+    place(app.lblOut, 18, y + 4, 96, 20);
+    place(app.cbOut, 118, y, 348, 240, true);
+    y += 34;
+
+    // PC loopback source (Wi-Fi duplex only)
+    if (showWifiDuplex) {
+        place(app.lblLoop, 18, y + 4, 96, 20);
+        place(app.cbLoop, 118, y, 348, 240, true);
+        y += 34;
+    }
+
+    // Software mic gain
+    place(app.lblMic, 18, y + 4, 96, 20);
+    place(app.slMic, 118, y, 285, 26);
+    place(app.lblMicVal, 410, y + 4, 56, 20);
+    y += 34;
+
+    // Watch speaker volume (Wi-Fi duplex only)
+    if (showWifiDuplex) {
+        place(app.lblSpk, 18, y + 4, 96, 20);
+        place(app.slSpk, 118, y, 285, 26);
+        place(app.lblSpkVal, 410, y + 4, 56, 20);
+        y += 34;
+    }
+
+    // Checkboxes row
+    y += 4;
+    place(app.chkGate, 18, y, 110, 22);
+    if (showWifiDuplex) {
+        place(app.chkEcho, 142, y, 148, 22);
+        place(app.chkAutostart, 308, y, 160, 22);
+    } else {
+        place(app.chkAutostart, 142, y, 160, 22);
+    }
+    y += 38;
+
+    // Bottom action bar
+    place(app.btnMute, 18, y, 140, 32);
+    place(app.btnRefresh, 172, y, 140, 32);
+    place(app.btnTray, 326, y, 140, 32);
+    y += 32 + 20;
+
+    if (hdwp) {
+        EndDeferWindowPos(hdwp);
+    }
+
+    if (y != app.currentClientHeight) {
+        app.currentClientHeight = y;
+        DWORD style = static_cast<DWORD>(GetWindowLongW(app.hwnd, GWL_STYLE));
+        DWORD exStyle = static_cast<DWORD>(GetWindowLongW(app.hwnd, GWL_EXSTYLE));
+        RECT wr{0, 0, kClientWidth, y};
+        AdjustWindowRectEx(&wr, style, FALSE, exStyle);
+        SetWindowPos(app.hwnd, nullptr, 0, 0, wr.right - wr.left, wr.bottom - wr.top,
+                     SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+
+    if (visible) {
+        SendMessageW(app.hwnd, WM_SETREDRAW, TRUE, 0);
+        RedrawWindow(app.hwnd, nullptr, nullptr,
+                     RDW_ERASE | RDW_FRAME | RDW_INVALIDATE | RDW_ALLCHILDREN);
+    }
+}
+
+void drawOwnerButton(const DRAWITEMSTRUCT& dis, const AppState& app) {
+    HDC hdc = dis.hDC;
+    RECT rc = dis.rcItem;
+    bool pressed = (dis.itemState & ODS_SELECTED) != 0;
+    bool disabled = (dis.itemState & ODS_DISABLED) != 0;
+    bool focused = (dis.itemState & ODS_FOCUS) != 0;
+
+    COLORREF bgCol = pressed ? kColBtnPressed : kColBtnBg;
+    COLORREF borderCol = kColBtnBorder;
+    COLORREF textCol = kColBtnText;
+
+    if (dis.CtlID == ID_BTN_MUTE) {
+        if (disabled || !app.lastStatus.connected) {
+            bgCol = kColBtnDisabledBg;
+            borderCol = kColBtnDisabledBorder;
+            textCol = kColBtnDisabledText;
+        } else if (app.lastStatus.muted) {
+            bgCol = pressed ? kColBtnMutedPressed : kColBtnMutedBg;
+            borderCol = kColBtnMutedBorder;
+            textCol = kColBtnMutedText;
+        } else {
+            bgCol = pressed ? kColBtnLivePressed : kColBtnLiveBg;
+            borderCol = kColBtnLiveBorder;
+            textCol = kColBtnLiveText;
+        }
+    }
+
+    FillRect(hdc, &rc, app.hBrBg);
+
+    HBRUSH brFill = CreateSolidBrush(bgCol);
+    HPEN penBorder = CreatePen(PS_SOLID, 1, borderCol);
+    HGDIOBJ oldBr = SelectObject(hdc, brFill);
+    HGDIOBJ oldPen = SelectObject(hdc, penBorder);
+    RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom, 8, 8);
+    SelectObject(hdc, oldBr);
+    SelectObject(hdc, oldPen);
+    DeleteObject(brFill);
+    DeleteObject(penBorder);
+
+    if (focused && !disabled) {
+        RECT focusRc = rc;
+        InflateRect(&focusRc, -3, -3);
+        DrawFocusRect(hdc, &focusRc);
+    }
+
+    wchar_t text[64]{};
+    GetWindowTextW(dis.hwndItem, text, static_cast<int>(sizeof(text) / sizeof(text[0])));
+    SetBkMode(hdc, TRANSPARENT);
+    SetTextColor(hdc, textCol);
+    HGDIOBJ oldFont = SelectObject(hdc, app.hFont);
+    RECT textRc = rc;
+    if (pressed) OffsetRect(&textRc, 0, 1);
+    DrawTextW(hdc, text, -1, &textRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    SelectObject(hdc, oldFont);
+}
+
 void drawStatusHeader(HDC hdc, const RECT& rc, const AppState& app) {
-    // Double-buffered top NOMI card (y: 12..148)
+    // Double-buffered top NOMI card
     int w = rc.right - rc.left;
-    int h = 148;
+    int h = app.cardHeight;
     HDC mem = CreateCompatibleDC(hdc);
     HBITMAP bmp = CreateCompatibleBitmap(hdc, w, h);
     HGDIOBJ oldBmp = SelectObject(mem, bmp);
@@ -281,8 +547,9 @@ void drawStatusHeader(HDC hdc, const RECT& rc, const AppState& app) {
 
     const auto& st = app.lastStatus;
 
-    // Mini monochrome NOMI face on the left (center 74, 76, radius 42)
-    int cx = 74, cy = 76;
+    // Mini monochrome NOMI face on the left
+    int cx = 74;
+    int cy = app.layoutShowWifiDuplex ? 76 : 69;
     int r = 40;
     float breath = 0.5f + 0.5f * std::sin(app.animPhase * 2.2f);
     int ringBright = st.connected
@@ -331,8 +598,11 @@ void drawStatusHeader(HDC hdc, const RECT& rc, const AppState& app) {
     SetTextColor(mem, kColSub);
     wchar_t subBuf[256];
     if (st.connected) {
-        swprintf_s(subBuf, L"%s   |   电量 %d%%   |   缓冲 %.1f ms",
-                   st.detail.c_str(), st.battery >= 0 ? st.battery : 0, st.bufferMs);
+        if (st.battery >= 0) {
+            swprintf_s(subBuf, L"%s   |   电量 %d%%", st.detail.c_str(), st.battery);
+        } else {
+            swprintf_s(subBuf, L"%s", st.detail.c_str());
+        }
     } else {
         swprintf_s(subBuf, L"%s   |   VB-Cable: %s",
                    st.detail.c_str(), st.vbcableFound ? L"已就绪" : L"未检测到");
@@ -340,7 +610,7 @@ void drawStatusHeader(HDC hdc, const RECT& rc, const AppState& app) {
     RECT rSub{132, 48, w - 26, 68};
     DrawTextW(mem, subBuf, -1, &rSub, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
-    // Mic & Speaker Level Bars
+    // Mic & optional Speaker Level Bars
     auto drawBar = [&](int y, const wchar_t* label, float level, COLORREF fillCol) {
         RECT rLbl{132, y - 2, 186, y + 14};
         SetTextColor(mem, kColSub);
@@ -362,19 +632,22 @@ void drawStatusHeader(HDC hdc, const RECT& rc, const AppState& app) {
         }
     };
 
-    drawBar(78, L"手表麦", app.smoothMic, st.muted ? RGB(100, 108, 120) : RGB(230, 245, 255));
-    drawBar(102, L"外放流", app.smoothSpk, RGB(140, 200, 255));
+    drawBar(app.layoutShowWifiDuplex ? 78 : 76, L"手表麦", app.smoothMic,
+            st.muted ? RGB(100, 108, 120) : RGB(230, 245, 255));
+    if (app.layoutShowWifiDuplex) {
+        drawBar(102, L"外放流", app.smoothSpk, RGB(140, 200, 255));
+    }
 
-    // Tiny footer line inside card: VB-Cable warning if missing
+    // Tiny footer line inside card: readiness status or VB-Cable warning
+    int footY = app.layoutShowWifiDuplex ? 123 : 103;
+    RECT rFoot{132, footY, w - 26, footY + 17};
     if (!st.vbcableFound) {
         SetTextColor(mem, kColWarn);
-        RECT rWarn{132, 123, w - 26, 140};
-        DrawTextW(mem, L"提示: 未找到 VB-Cable Input，请确认虚拟声卡已安装", -1, &rWarn,
+        DrawTextW(mem, L"提示: 未找到 VB-Cable Input，请确认虚拟声卡已安装", -1, &rFoot,
                   DT_LEFT | DT_VCENTER | DT_SINGLELINE);
     } else {
-        SetTextColor(mem, RGB(96, 114, 132));
-        RECT rFoot{132, 123, w - 26, 140};
-        DrawTextW(mem, L"Native C++20 · Event WASAPI · 0 adb.exe 轮询 · 零拷贝", -1, &rFoot,
+        SetTextColor(mem, RGB(124, 130, 141));
+        DrawTextW(mem, L"虚拟麦克风已就绪", -1, &rFoot,
                   DT_LEFT | DT_VCENTER | DT_SINGLELINE);
     }
 
@@ -385,15 +658,16 @@ void drawStatusHeader(HDC hdc, const RECT& rc, const AppState& app) {
 }
 
 void createUiControls(HWND hwnd, AppState& app) {
-    auto mkLabel = [&](int x, int y, int w, int h, const wchar_t* text, HFONT font = nullptr) {
-        HWND ctl = CreateWindowExW(0, L"STATIC", text, WS_CHILD | WS_VISIBLE | SS_LEFT,
+    auto mkLabel = [&](int x, int y, int w, int h, const wchar_t* text,
+                       HFONT font = nullptr, DWORD extraStyle = 0) {
+        HWND ctl = CreateWindowExW(0, L"STATIC", text, WS_CHILD | WS_VISIBLE | SS_LEFT | extraStyle,
                                    x, y, w, h, hwnd, nullptr, app.hInst, nullptr);
         SendMessageW(ctl, WM_SETFONT, reinterpret_cast<WPARAM>(font ? font : app.hFont), TRUE);
         return ctl;
     };
 
-    // Mode Section (y = 160)
-    mkLabel(18, 160, 440, 20, L"连接模式", app.hFontBold);
+    // Mode Section
+    app.lblMode = mkLabel(18, 160, 440, 20, L"连接模式", app.hFontBold);
     app.rbAuto = CreateWindowExW(0, L"BUTTON", L"自动",
         WS_CHILD | WS_VISIBLE | WS_GROUP | BS_AUTORADIOBUTTON,
         16, 184, 54, 22, hwnd, reinterpret_cast<HMENU>(ID_RADIO_AUTO), app.hInst, nullptr);
@@ -416,30 +690,30 @@ void createUiControls(HWND hwnd, AppState& app) {
     }
     SendMessageW(app.rbAuto, BM_SETCHECK, BST_CHECKED, 0);
 
-    // Bluetooth device selector (y = 214)
-    mkLabel(18, 218, 96, 20, L"蓝牙手表设备:");
+    // Bluetooth device selector
+    app.lblBt = mkLabel(18, 218, 96, 20, L"蓝牙手表设备:");
     app.cbBt = CreateWindowExW(0, L"COMBOBOX", nullptr,
         WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_VSCROLL,
         118, 214, 348, 200, hwnd, reinterpret_cast<HMENU>(ID_COMBO_BT), app.hInst, nullptr);
     SendMessageW(app.cbBt, WM_SETFONT, reinterpret_cast<WPARAM>(app.hFont), TRUE);
 
-    // Audio routing section (y = 254)
-    mkLabel(18, 252, 440, 20, L"音频路由 (原生 WASAPI)", app.hFontBold);
+    // Audio settings section
+    app.lblAudio = mkLabel(18, 252, 440, 20, L"音频设置", app.hFontBold);
 
-    mkLabel(18, 280, 96, 20, L"虚拟麦输出:");
+    app.lblOut = mkLabel(18, 280, 96, 20, L"虚拟麦输出:", nullptr, SS_NOTIFY);
     app.cbOut = CreateWindowExW(0, L"COMBOBOX", nullptr,
         WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_VSCROLL,
         118, 276, 348, 240, hwnd, reinterpret_cast<HMENU>(ID_COMBO_OUT), app.hInst, nullptr);
     SendMessageW(app.cbOut, WM_SETFONT, reinterpret_cast<WPARAM>(app.hFont), TRUE);
 
-    mkLabel(18, 314, 96, 20, L"电脑内录源:");
+    app.lblLoop = mkLabel(18, 314, 96, 20, L"电脑内录源:", nullptr, SS_NOTIFY);
     app.cbLoop = CreateWindowExW(0, L"COMBOBOX", nullptr,
         WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_VSCROLL,
         118, 310, 348, 240, hwnd, reinterpret_cast<HMENU>(ID_COMBO_LOOP), app.hInst, nullptr);
     SendMessageW(app.cbLoop, WM_SETFONT, reinterpret_cast<WPARAM>(app.hFont), TRUE);
 
-    // Gain sliders (y = 352)
-    mkLabel(18, 354, 96, 20, L"软件麦增益:");
+    // Gain sliders
+    app.lblMic = mkLabel(18, 354, 96, 20, L"软件麦增益:");
     app.slMic = CreateWindowExW(0, TRACKBAR_CLASSW, nullptr,
         WS_CHILD | WS_VISIBLE | TBS_HORZ | TBS_NOTICKS,
         118, 350, 285, 26, hwnd, reinterpret_cast<HMENU>(ID_SLIDER_MIC), app.hInst, nullptr);
@@ -447,7 +721,7 @@ void createUiControls(HWND hwnd, AppState& app) {
     SendMessageW(app.slMic, TBM_SETPOS, TRUE, 10);
     app.lblMicVal = mkLabel(410, 354, 56, 20, L"1.0x");
 
-    mkLabel(18, 386, 96, 20, L"手表外放音量:");
+    app.lblSpk = mkLabel(18, 386, 96, 20, L"手表外放音量:");
     app.slSpk = CreateWindowExW(0, TRACKBAR_CLASSW, nullptr,
         WS_CHILD | WS_VISIBLE | TBS_HORZ | TBS_NOTICKS,
         118, 382, 285, 26, hwnd, reinterpret_cast<HMENU>(ID_SLIDER_SPK), app.hInst, nullptr);
@@ -455,16 +729,16 @@ void createUiControls(HWND hwnd, AppState& app) {
     SendMessageW(app.slSpk, TBM_SETPOS, TRUE, 10);
     app.lblSpkVal = mkLabel(410, 386, 56, 20, L"1.0x");
 
-    // Checkboxes (y = 422)
+    // Checkboxes
     app.chkGate = CreateWindowExW(0, L"BUTTON", L"底噪门限",
         WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
         18, 422, 110, 22, hwnd, reinterpret_cast<HMENU>(ID_CHK_GATE), app.hInst, nullptr);
-    app.chkEcho = CreateWindowExW(0, L"BUTTON", L"防回声互锁 (Wi-Fi)",
+    app.chkEcho = CreateWindowExW(0, L"BUTTON", L"防回声互锁",
         WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
-        142, 422, 165, 22, hwnd, reinterpret_cast<HMENU>(ID_CHK_ECHO), app.hInst, nullptr);
+        142, 422, 148, 22, hwnd, reinterpret_cast<HMENU>(ID_CHK_ECHO), app.hInst, nullptr);
     app.chkAutostart = CreateWindowExW(0, L"BUTTON", L"开机自启(静默托盘)",
         WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
-        318, 422, 152, 22, hwnd, reinterpret_cast<HMENU>(ID_CHK_AUTOSTART), app.hInst, nullptr);
+        308, 422, 160, 22, hwnd, reinterpret_cast<HMENU>(ID_CHK_AUTOSTART), app.hInst, nullptr);
 
     for (HWND c : {app.chkGate, app.chkEcho, app.chkAutostart}) {
         SendMessageW(c, WM_SETFONT, reinterpret_cast<WPARAM>(app.hFont), TRUE);
@@ -475,20 +749,48 @@ void createUiControls(HWND hwnd, AppState& app) {
         SendMessageW(app.chkAutostart, BM_SETCHECK, BST_CHECKED, 0);
     }
 
-    // Bottom buttons (y = 462)
-    app.btnMute = CreateWindowExW(0, L"BUTTON", L"静音切换",
-        WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+    // Bottom buttons (owner-drawn for crisp dark styling and distinct mute state feedback)
+    app.btnMute = CreateWindowExW(0, L"BUTTON", L"未连接",
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
         18, 460, 140, 32, hwnd, reinterpret_cast<HMENU>(ID_BTN_MUTE), app.hInst, nullptr);
     app.btnRefresh = CreateWindowExW(0, L"BUTTON", L"刷新设备",
-        WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
         172, 460, 140, 32, hwnd, reinterpret_cast<HMENU>(ID_BTN_REFRESH), app.hInst, nullptr);
     app.btnTray = CreateWindowExW(0, L"BUTTON", L"隐藏到托盘",
-        WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
         326, 460, 140, 32, hwnd, reinterpret_cast<HMENU>(ID_BTN_TRAY), app.hInst, nullptr);
 
     for (HWND b : {app.btnMute, app.btnRefresh, app.btnTray}) {
         SendMessageW(b, WM_SETFONT, reinterpret_cast<WPARAM>(app.hFont), TRUE);
     }
+
+    // Native Win32 tooltips for audio controls
+    app.hTooltip = CreateWindowExW(
+        WS_EX_TOPMOST, TOOLTIPS_CLASSW, nullptr,
+        WS_POPUP | TTS_NOPREFIX | TTS_ALWAYSTIP,
+        CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT,
+        hwnd, nullptr, app.hInst, nullptr);
+    if (app.hTooltip) {
+        SetWindowPos(app.hTooltip, HWND_TOPMOST, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        SendMessageW(app.hTooltip, TTM_SETMAXTIPWIDTH, 0, 280);
+        SetWindowTheme(app.hTooltip, L"DarkMode_Explorer", nullptr);
+
+        constexpr wchar_t kTipGate[] = L"自动过滤安静时的环境背景底噪";
+        constexpr wchar_t kTipEcho[] = L"手表外放声音时自动暂停收音，避免通话产生回声";
+        constexpr wchar_t kTipOut[] = L"选择将手表麦克风音频输出到的虚拟麦克风设备";
+        constexpr wchar_t kTipLoop[] = L"选择要转发到手表扬声器播放的电脑声音设备";
+
+        addTooltip(app.hTooltip, hwnd, app.chkGate, kTipGate);
+        addTooltip(app.hTooltip, hwnd, app.chkEcho, kTipEcho);
+        addTooltip(app.hTooltip, hwnd, app.cbOut, kTipOut);
+        addTooltip(app.hTooltip, hwnd, app.lblOut, kTipOut);
+        addTooltip(app.hTooltip, hwnd, app.cbLoop, kTipLoop);
+        addTooltip(app.hTooltip, hwnd, app.lblLoop, kTipLoop);
+    }
+
+    syncModeLayout(app, true);
+    syncMuteButton(app, true);
 }
 
 void showTrayMenu(AppState& app) {
@@ -541,11 +843,22 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         if (app) {
             HWND ctl = reinterpret_cast<HWND>(lParam);
             LONG st = GetWindowLongW(ctl, GWL_STYLE) & BS_TYPEMASK;
-            if (st != BS_PUSHBUTTON && st != BS_DEFPUSHBUTTON) {
+            if (st != BS_PUSHBUTTON && st != BS_DEFPUSHBUTTON && st != BS_OWNERDRAW) {
                 HDC hdc = reinterpret_cast<HDC>(wParam);
                 SetTextColor(hdc, kColText);
                 SetBkColor(hdc, kColBg);
                 return reinterpret_cast<LRESULT>(app->hBrBg);
+            }
+        }
+        break;
+    }
+
+    case WM_DRAWITEM: {
+        if (app && lParam) {
+            const auto* dis = reinterpret_cast<const DRAWITEMSTRUCT*>(lParam);
+            if (dis->CtlType == ODT_BUTTON) {
+                drawOwnerButton(*dis, *app);
+                return TRUE;
             }
         }
         break;
@@ -569,9 +882,11 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             app->animPhase += 0.06f;
             app->smoothMic += (app->lastStatus.micLevel - app->smoothMic) * 0.35f;
             app->smoothSpk += (app->lastStatus.spkLevel - app->smoothSpk) * 0.35f;
+            syncModeLayout(*app);
+            syncMuteButton(*app);
             RECT rc{};
             GetClientRect(hwnd, &rc);
-            rc.bottom = 152;
+            rc.bottom = app->cardHeight + 4;
             InvalidateRect(hwnd, &rc, FALSE);
         }
         return 0;
@@ -604,11 +919,31 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         int code = HIWORD(wParam);
 
         switch (id) {
-        case ID_RADIO_AUTO:     app->engine.setMode(nomi::ModePref::Auto); break;
-        case ID_RADIO_USB:      app->engine.setMode(nomi::ModePref::Usb); break;
-        case ID_RADIO_WIFI:     app->engine.setMode(nomi::ModePref::Wifi); break;
-        case ID_RADIO_WIFI_MIC: app->engine.setMode(nomi::ModePref::WifiMic); break;
-        case ID_RADIO_BT:       app->engine.setMode(nomi::ModePref::Bluetooth); break;
+        case ID_RADIO_AUTO:
+            app->selectedMode = nomi::ModePref::Auto;
+            app->engine.setMode(app->selectedMode);
+            syncModeLayout(*app);
+            break;
+        case ID_RADIO_USB:
+            app->selectedMode = nomi::ModePref::Usb;
+            app->engine.setMode(app->selectedMode);
+            syncModeLayout(*app);
+            break;
+        case ID_RADIO_WIFI:
+            app->selectedMode = nomi::ModePref::Wifi;
+            app->engine.setMode(app->selectedMode);
+            syncModeLayout(*app);
+            break;
+        case ID_RADIO_WIFI_MIC:
+            app->selectedMode = nomi::ModePref::WifiMic;
+            app->engine.setMode(app->selectedMode);
+            syncModeLayout(*app);
+            break;
+        case ID_RADIO_BT:
+            app->selectedMode = nomi::ModePref::Bluetooth;
+            app->engine.setMode(app->selectedMode);
+            syncModeLayout(*app);
+            break;
 
         case ID_COMBO_OUT:
             if (code == CBN_SELCHANGE) {
@@ -650,6 +985,14 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         case ID_BTN_MUTE:
         case ID_TRAY_MUTE:
             app->engine.toggleWatchMute();
+            app->lastStatus = app->engine.getStatus();
+            syncMuteButton(*app);
+            if (app->uiVisible) {
+                RECT rc{};
+                GetClientRect(hwnd, &rc);
+                rc.bottom = app->cardHeight + 4;
+                InvalidateRect(hwnd, &rc, FALSE);
+            }
             break;
         case ID_BTN_REFRESH:
             populateDeviceCombos(*app, false);
@@ -772,7 +1115,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow) 
     RegisterClassExW(&wc);
 
     DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
-    RECT wr{0, 0, 488, 512};
+    RECT wr{0, 0, kClientWidth, 388};
     AdjustWindowRect(&wr, style, FALSE);
 
     int winW = wr.right - wr.left;

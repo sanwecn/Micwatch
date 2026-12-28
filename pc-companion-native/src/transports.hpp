@@ -715,20 +715,20 @@ public:
 
         if (usbConnected_.load()) {
             st.connected = true;
-            st.transport = L"USB 有线 (48kHz · 10ms)";
+            st.transport = L"USB 有线 (48kHz)";
             st.sampleRate = 48000;
-            std::lock_guard<std::mutex> lk(statusMtx_);
-            st.detail = L"直连 5037 · " + utf8ToWide(activeUsbSerial_);
+            st.detail = L"USB 已连接";
         } else if (wifiConnected_.load()) {
             st.connected = true;
             st.sampleRate = 16000;
             bool duplex = wifiDuplexActive_.load();
-            st.transport = duplex ? L"Wi-Fi 项链全双工 (16kHz)" : L"Wi-Fi 无外放纯麦 (16kHz)";
+            st.wifiDuplex = duplex;
+            st.transport = duplex ? L"Wi-Fi 项链 (16kHz)" : L"Wi-Fi 无外放 (16kHz)";
             std::lock_guard<std::mutex> lk(statusMtx_);
-            st.detail = (duplex ? L"双向音频 · " : L"仅收音(无外放) · ") + utf8ToWide(wifiPeerIp_);
+            st.detail = (duplex ? L"双向音频 · " : L"仅收音 · ") + utf8ToWide(wifiPeerIp_);
         } else if (btConnected_.load()) {
             st.connected = true;
-            st.transport = L"蓝牙 SPP 纯麦 (16kHz)";
+            st.transport = L"蓝牙纯麦 (16kHz)";
             st.sampleRate = 16000;
             std::lock_guard<std::mutex> lk(statusMtx_);
             st.detail = L"已连接 · " + btMacStr_;
@@ -740,9 +740,9 @@ public:
             if (m == ModePref::Usb) {
                 std::lock_guard<std::mutex> lk(statusMtx_);
                 if (!adbReachable_.load()) {
-                    st.detail = L"正在拉起 ADB 服务 (127.0.0.1:5037)...";
+                    st.detail = L"正在连接 USB 服务...";
                 } else if (!usbSerials_.empty()) {
-                    st.detail = L"已识别 USB (" + utf8ToWide(usbSerials_[0]) + L")，等待手表进入 USB 模式...";
+                    st.detail = L"已检测到手表，等待进入 USB 模式...";
                 } else if (!usbDiagState_.empty()) {
                     st.detail = usbDiagState_;
                 } else {
@@ -751,11 +751,11 @@ public:
             }
             else if (m == ModePref::Wifi) st.detail = L"局域网搜索手表 Wi-Fi...";
             else if (m == ModePref::WifiMic) st.detail = L"局域网搜索手表 Wi-Fi (无外放)...";
-            else if (m == ModePref::Bluetooth) st.detail = L"等待蓝牙 SPP 连接...";
+            else if (m == ModePref::Bluetooth) st.detail = L"等待蓝牙手表连接...";
             else {
                 std::lock_guard<std::mutex> lk(statusMtx_);
                 if (!usbSerials_.empty()) {
-                    st.detail = L"已识别 USB (" + utf8ToWide(usbSerials_[0]) + L") · 监听 USB / Wi-Fi...";
+                    st.detail = L"已检测到手表，等待 USB 或 Wi-Fi 连接...";
                 } else if (!usbDiagState_.empty()) {
                     st.detail = usbDiagState_;
                 } else {
@@ -1058,7 +1058,7 @@ private:
                     if (hasOfflineUsb_.load() || hasPresentAdbUsbDevice()) {
                         {
                             std::lock_guard<std::mutex> lk(statusMtx_);
-                            usbDiagState_ = L"正在重置 WinUSB 通道与 ADB 服务...";
+                            usbDiagState_ = L"正在重新连接 USB，请稍候...";
                         }
                         restartAdbServerCleanly(true);
                     }
@@ -1097,13 +1097,13 @@ private:
                         adbRecoveryAttempts_.store(attempts + 1);
                         {
                             std::lock_guard<std::mutex> lk(statusMtx_);
-                            usbDiagState_ = L"USB 设备离线，正在重置 WinUSB 通道并重连 ADB...";
+                            usbDiagState_ = L"USB 连接异常，正在重新连接 USB，请稍候...";
                         }
                         restartAdbServerCleanly(true);
                     } else if (attempts >= 2 && (now - lastRec) >= 6000) {
                         {
                             std::lock_guard<std::mutex> lk(statusMtx_);
-                            usbDiagState_ = L"手表 ADB 仍离线，请重插底座或在手表重开「ADB调试」";
+                            usbDiagState_ = L"手表 USB 仍离线，请重插底座或在手表重开「USB 调试」";
                         }
                         // Retry gently every 45s with full WinUSB pipe reset (never thrash!)
                         if ((now - lastRec) >= 45000) {
@@ -1129,12 +1129,12 @@ private:
                     adbRecoveryAttempts_.store(attempts + 1);
                     {
                         std::lock_guard<std::mutex> lk(statusMtx_);
-                        usbDiagState_ = L"检测到 USB 底座但 ADB 未识别，正在重置 WinUSB 与 ADB...";
+                        usbDiagState_ = L"检测到 USB 底座，正在重新连接 USB，请稍候...";
                     }
                     restartAdbServerCleanly(true);
                 } else if (attempts >= 2 && (now - lastRec) >= 6000) {
                     std::lock_guard<std::mutex> lk(statusMtx_);
-                    usbDiagState_ = L"手表 ADB 无响应，请重插底座或在手表重开「ADB调试」";
+                    usbDiagState_ = L"手表 USB 无响应，请重插底座或在手表重开「USB 调试」";
                 }
             } else {
                 ghostUsbSinceMs_.store(0);

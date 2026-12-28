@@ -58,6 +58,7 @@ struct EngineStatus {
     int sampleRate = 0;
     float bufferMs = 0.0f;
     bool vbcableFound = false;
+    bool wifiDuplex = false;
 };
 
 } // namespace nomi
