@@ -97,17 +97,6 @@ public:
                 info.name = getDeviceFriendlyName(dev);
                 info.isDefault = (info.id == defaultRenderId);
 
-                IAudioClient* ac = nullptr;
-                if (SUCCEEDED(dev->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(&ac))) && ac) {
-                    WAVEFORMATEX* wf = nullptr;
-                    if (SUCCEEDED(ac->GetMixFormat(&wf)) && wf) {
-                        info.sampleRate = wf->nSamplesPerSec;
-                        info.channels = wf->nChannels;
-                        CoTaskMemFree(wf);
-                    }
-                    ac->Release();
-                }
-
                 bool isVbCable = containsInsensitive(info.name, L"cable input")
                               || containsInsensitive(info.name, L"vb-audio");
                 if (containsInsensitive(info.name, L"cable input")) {
@@ -367,7 +356,6 @@ private:
         AntiAliasDownsampler downsampler;
         float monoIn[4096];
         int16_t pcm16kBuf[1024];
-        size_t pcmAccum = 0;
 
         while (loopbackRunning_.load()) {
             loopbackReopen_.store(false);
@@ -412,7 +400,7 @@ private:
                 uint16_t srcCh = wf->nChannels;
                 bool useFloat = isFloatFormat(wf);
                 downsampler.reset();
-                pcmAccum = 0;
+                size_t pcmAccum = 0;
                 ULONGLONG lastEmitTick = GetTickCount64();
 
                 while (loopbackRunning_.load() && !loopbackReopen_.load()) {

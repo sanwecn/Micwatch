@@ -38,8 +38,6 @@ enum ControlIds : int {
     ID_COMBO_LOOP = 107,
     ID_SLIDER_MIC = 108,
     ID_SLIDER_SPK = 109,
-    ID_LABEL_MIC_VAL = 110,
-    ID_LABEL_SPK_VAL = 111,
     ID_CHK_GATE = 112,
     ID_CHK_ECHO = 113,
     ID_CHK_AUTOSTART = 114,
@@ -68,7 +66,6 @@ struct AppState {
     HFONT hFontBold = nullptr;
     HFONT hFontSmall = nullptr;
     HBRUSH hBrBg = nullptr;
-    HBRUSH hBrCard = nullptr;
     NOTIFYICONDATAW nid{};
     bool trayAdded = false;
     bool uiVisible = true;
@@ -78,7 +75,6 @@ struct AppState {
     std::vector<nomi::AudioDeviceInfo> outputs;
     std::vector<nomi::AudioDeviceInfo> loopbacks;
     std::vector<nomi::BtDeviceInfo> btDevices;
-    bool vbCableFound = false;
 
     nomi::EngineStatus lastStatus;
     float animPhase = 0.0f;
@@ -184,7 +180,7 @@ void setAutostartEnabled(bool enable) {
 }
 
 void populateDeviceCombos(AppState& app, bool startEngine) {
-    app.engine.refreshDevices(app.outputs, app.loopbacks, app.btDevices, app.vbCableFound);
+    app.engine.refreshDevices(app.outputs, app.loopbacks, app.btDevices);
 
     // Output (Virtual Mic) combo
     SendMessageW(app.cbOut, CB_RESETCONTENT, 0, 0);
@@ -748,7 +744,6 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow) 
     app.hInst = hInst;
     app.hIcon = createNomiIcon();
     app.hBrBg = CreateSolidBrush(kColBg);
-    app.hBrCard = CreateSolidBrush(kColCard);
     app.hFont = CreateFontW(-14, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
                             OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
                             DEFAULT_PITCH | FF_SWISS, L"Microsoft YaHei UI");
@@ -817,7 +812,6 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow) 
     DeleteObject(app.hFontBold);
     DeleteObject(app.hFontSmall);
     DeleteObject(app.hBrBg);
-    DeleteObject(app.hBrCard);
     DestroyIcon(app.hIcon);
     if (hMutex) CloseHandle(hMutex);
     return 0;
