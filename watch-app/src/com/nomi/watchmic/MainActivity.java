@@ -10,7 +10,6 @@ import android.content.IntentFilter;
 import android.content.ServiceConnection;
 import android.content.pm.PackageManager;
 import android.os.BatteryManager;
-import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.IBinder;
@@ -381,19 +380,11 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
 
     private void vibrateOneShot(long ms, int amp) {
         if (vibrator == null || !vibrator.hasVibrator()) return;
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            vibrator.vibrate(VibrationEffect.createOneShot(ms, amp));
-        } else {
-            vibrator.vibrate(ms);
-        }
+        vibrator.vibrate(VibrationEffect.createOneShot(ms, amp));
     }
 
     private void vibratePattern(long[] timings, int[] amps) {
         if (vibrator == null || !vibrator.hasVibrator()) return;
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            vibrator.vibrate(VibrationEffect.createWaveform(timings, amps, -1));
-        } else {
-            vibrator.vibrate(timings, -1);
-        }
+        vibrator.vibrate(VibrationEffect.createWaveform(timings, amps, -1));
     }
 }
