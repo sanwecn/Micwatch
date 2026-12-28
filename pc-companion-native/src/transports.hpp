@@ -359,8 +359,14 @@ public:
         const uint8_t* payload = nullptr;
     };
 
-    // Blocks on socket recv only when buffer doesn't already hold a complete frame.
-    bool nextPacket(SOCKET s, Packet& out) {
+    enum class ReadResult {
+        Packet,
+        Timeout,
+        Closed
+    };
+
+    // Waits up to timeoutMs for a complete frame; returns immediately if buffered.
+    ReadResult nextPacketWithTimeout(SOCKET s, Packet& out, int timeoutMs) {
         while (true) {
             size_t avail = tail_ - head_;
             if (avail >= 8) {
@@ -390,7 +396,7 @@ public:
                         out.payloadLen = payLen;
                         out.payload = buf_ + head_ + 8;
                         head_ += 8 + payLen;
-                        return true;
+                        return ReadResult::Packet;
                     }
                 }
             }
@@ -409,10 +415,27 @@ public:
                 tail_ = 0;
             }
 
+            if (timeoutMs >= 0) {
+                fd_set rfds;
+                FD_ZERO(&rfds);
+                FD_SET(s, &rfds);
+                timeval tv{};
+                tv.tv_sec = timeoutMs / 1000;
+                tv.tv_usec = (timeoutMs % 1000) * 1000;
+                int sel = select(0, &rfds, nullptr, nullptr, &tv);
+                if (sel == 0) return ReadResult::Timeout;
+                if (sel < 0) return ReadResult::Closed;
+            }
+
             int r = recv(s, reinterpret_cast<char*>(buf_ + tail_), static_cast<int>(kBufSize - tail_), 0);
-            if (r <= 0) return false;
+            if (r <= 0) return ReadResult::Closed;
             tail_ += static_cast<size_t>(r);
         }
+    }
+
+    // Blocks on socket recv only when buffer doesn't already hold a complete frame.
+    bool nextPacket(SOCKET s, Packet& out) {
+        return nextPacketWithTimeout(s, out, -1) == ReadResult::Packet;
     }
 
 private:
@@ -604,11 +627,15 @@ public:
             closeSocketAtomic(btSock_);
         }
         if (mode == ModePref::Usb || mode == ModePref::Bluetooth) {
-            disconnectWifi();
+            wifiDisconnectRequested_.store(true);
+            wifiDuplexActive_.store(false);
+            wifiConnected_.store(false);
+            micLevel_.store(0.0f);
+            spkLevel_.store(0.0f);
         } else if (mode == ModePref::WifiMic && wifiConnected_.load()) {
-            // Immediately stop PC speaker loopback when switching to Wi-Fi no-speaker mode
+            // Signal wifiUplinkLoop to stop PC speaker loopback off the UI thread
             if (wifiDuplexActive_.exchange(false)) {
-                audio_.stopLoopback();
+                wifiLoopbackStopRequested_.store(true);
                 spkLevel_.store(0.0f);
             }
         }
@@ -683,25 +710,13 @@ public:
     }
 
     void toggleWatchMute() {
-        bool nextMuted = !muted_.load();
+        bool cur = (muteCtrlGen_.load() != muteCtrlSentGen_.load())
+            ? desiredMuted_.load()
+            : muted_.load();
+        bool nextMuted = !cur;
+        desiredMuted_.store(nextMuted);
         muted_.store(nextMuted);
-        uint8_t flags = nextMuted ? FLAG_MUTED : 0;
-
-        // Send over USB or BT stream if connected
-        SOCKET sUsb = usbStreamSock_.load();
-        if (usbConnected_.load() && sUsb != INVALID_SOCKET) {
-            sendStreamPacket(sUsb, TYPE_CTRL, flags, 0, 48);
-            return;
-        }
-        SOCKET sBt = btSock_.load();
-        if (btConnected_.load() && sBt != INVALID_SOCKET) {
-            sendStreamPacket(sBt, TYPE_CTRL, flags, 0, 16);
-            return;
-        }
-        // Send over Wi-Fi UDP downlink
-        if (wifiConnected_.load()) {
-            sendWifiControl(flags);
-        }
+        muteCtrlGen_.fetch_add(1);
     }
 
     EngineStatus getStatus() {
@@ -1223,10 +1238,32 @@ private:
             parser.reset();
             bool verified = false;
             ULONGLONG lastHbSentMs = GetTickCount64();
+            ULONGLONG lastRxMs = lastHbSentMs;
 
             FramedStreamParser::Packet pkt;
             while (running_.load() && (mode_.load() == ModePref::Auto || mode_.load() == ModePref::Usb)) {
-                if (!parser.nextPacket(s, pkt)) break;
+                if (verified) {
+                    if (!flushPendingStreamMute(s, 48)) break;
+
+                    // Periodic 1s keepalive heartbeat to watch (allows fast dead-socket detection on watch)
+                    ULONGLONG nowHb = GetTickCount64();
+                    if (nowHb - lastHbSentMs >= 1000) {
+                        lastHbSentMs = nowHb;
+                        if (!sendStreamPacket(s, TYPE_HEARTBEAT, 0, 0, 48)) {
+                            break;
+                        }
+                    }
+                }
+
+                auto res = parser.nextPacketWithTimeout(s, pkt, 25);
+                if (res == FramedStreamParser::ReadResult::Closed) break;
+                if (res == FramedStreamParser::ReadResult::Timeout) {
+                    ULONGLONG nowTo = GetTickCount64();
+                    ULONGLONG limitMs = verified ? 5000ULL : 2500ULL;
+                    if (nowTo - lastRxMs >= limitMs) break;
+                    continue;
+                }
+                lastRxMs = GetTickCount64();
 
                 if (!verified) {
                     verified = true;
@@ -1241,6 +1278,7 @@ private:
                     }
                     // USB verified -> preempt Wi-Fi if active
                     disconnectWifi();
+                    muteCtrlSentGen_.store(muteCtrlGen_.load());
                     usbConnected_.store(true);
                     audio_.clearMicBuffer();
                 }
@@ -1255,7 +1293,9 @@ private:
                 }
 
                 battery_.store(pkt.battery);
-                muted_.store((pkt.flags & FLAG_MUTED) != 0);
+                if (muteCtrlGen_.load() == muteCtrlSentGen_.load()) {
+                    muted_.store((pkt.flags & FLAG_MUTED) != 0);
+                }
 
                 if (pkt.type == TYPE_MIC_AUDIO && pkt.payloadLen >= 2) {
                     uint32_t sr = (pkt.srKhz > 0) ? (static_cast<uint32_t>(pkt.srKhz) * 1000u) : 48000u;
@@ -1422,10 +1462,22 @@ private:
         }
     }
 
+    bool flushPendingStreamMute(SOCKET s, uint8_t srKhz) {
+        uint32_t pendingGen = muteCtrlGen_.load();
+        if (pendingGen == muteCtrlSentGen_.load()) return true;
+        uint8_t flags = desiredMuted_.load() ? FLAG_MUTED : 0;
+        if (!sendStreamPacket(s, TYPE_CTRL, flags, 0, srKhz)) {
+            return false;
+        }
+        muteCtrlSentGen_.store(pendingGen);
+        return true;
+    }
+
     void disconnectWifi() {
         wifiDuplexActive_.store(false);
-        if (wifiConnected_.exchange(false)) {
-            audio_.stopLoopback();
+        bool wasConnected = wifiConnected_.exchange(false);
+        audio_.stopLoopback();
+        if (wasConnected) {
             micLevel_.store(0.0f);
             spkLevel_.store(0.0f);
         }
@@ -1553,6 +1605,45 @@ private:
         ULONGLONG lastRxMs = 0;
 
         while (running_.load()) {
+            if (wifiDisconnectRequested_.exchange(false)) {
+                disconnectWifi();
+            }
+            if (wifiLoopbackStopRequested_.exchange(false)) {
+                wifiDuplexActive_.store(false);
+                audio_.stopLoopback();
+                spkLevel_.store(0.0f);
+            }
+            if (wifiConnected_.load()) {
+                uint32_t pendingGen = muteCtrlGen_.load();
+                if (pendingGen != muteCtrlSentGen_.load()) {
+                    uint8_t ctrlFlags = desiredMuted_.load() ? FLAG_MUTED : 0;
+                    sendWifiControl(ctrlFlags);
+                    muteCtrlSentGen_.store(pendingGen);
+                }
+            }
+
+            fd_set rfds;
+            FD_ZERO(&rfds);
+            FD_SET(s, &rfds);
+            timeval tv{};
+            tv.tv_sec = 0;
+            tv.tv_usec = 30000; // 30ms bounded wait for responsive mute & loopback teardown
+            int sel = select(0, &rfds, nullptr, nullptr, &tv);
+            if (sel < 0) {
+                if (!running_.load()) break;
+                continue;
+            }
+            if (sel == 0) {
+                ULONGLONG nowTo = GetTickCount64();
+                ModePref mTo = mode_.load();
+                bool allowTo = (mTo == ModePref::Wifi) || (mTo == ModePref::WifiMic)
+                            || (mTo == ModePref::Auto && !usbConnected_.load());
+                if (wifiConnected_.load() && (!allowTo || (nowTo - lastRxMs > 6500))) {
+                    disconnectWifi();
+                }
+                continue;
+            }
+
             sockaddr_in from{};
             int fromLen = sizeof(from);
             int n = recvfrom(s, reinterpret_cast<char*>(rxBuf), sizeof(rxBuf), 0,
@@ -1581,7 +1672,9 @@ private:
             uint8_t srKhz = rxBuf[3];
             bool wantDuplex = (m != ModePref::WifiMic) && ((flags & FLAG_DUPLEX) != 0);
 
-            if (!wifiConnected_.exchange(true)) {
+            if (!wifiConnected_.load()) {
+                muteCtrlSentGen_.store(muteCtrlGen_.load());
+                wifiConnected_.store(true);
                 audio_.clearMicBuffer();
                 if (wantDuplex) {
                     wifiDuplexActive_.store(true);
@@ -1625,7 +1718,9 @@ private:
             }
 
             battery_.store(batt);
-            muted_.store((flags & FLAG_MUTED) != 0);
+            if (muteCtrlGen_.load() == muteCtrlSentGen_.load()) {
+                muted_.store((flags & FLAG_MUTED) != 0);
+            }
 
             if (type == TYPE_MIC_AUDIO && n > 6) {
                 bool echoBlocked = wantDuplex
@@ -1717,14 +1812,27 @@ private:
 
             btSock_.store(connectedSock);
             parser.reset();
+            muteCtrlSentGen_.store(muteCtrlGen_.load());
             btConnected_.store(true);
             audio_.clearMicBuffer();
 
+            ULONGLONG lastRxMs = GetTickCount64();
             FramedStreamParser::Packet pkt;
             while (running_.load() && mode_.load() == ModePref::Bluetooth) {
-                if (!parser.nextPacket(connectedSock, pkt)) break;
+                if (!flushPendingStreamMute(connectedSock, 16)) break;
+
+                auto res = parser.nextPacketWithTimeout(connectedSock, pkt, 25);
+                if (res == FramedStreamParser::ReadResult::Closed) break;
+                if (res == FramedStreamParser::ReadResult::Timeout) {
+                    if (GetTickCount64() - lastRxMs >= 2500ULL) break;
+                    continue;
+                }
+                lastRxMs = GetTickCount64();
+
                 battery_.store(pkt.battery);
-                muted_.store((pkt.flags & FLAG_MUTED) != 0);
+                if (muteCtrlGen_.load() == muteCtrlSentGen_.load()) {
+                    muted_.store((pkt.flags & FLAG_MUTED) != 0);
+                }
 
                 if (pkt.type == TYPE_MIC_AUDIO && pkt.payloadLen >= 2) {
                     uint32_t sr = (pkt.srKhz > 0) ? (static_cast<uint32_t>(pkt.srKhz) * 1000u) : 16000u;
@@ -1770,11 +1878,16 @@ private:
     std::atomic<bool> usbConnected_{false};
     std::atomic<bool> wifiConnected_{false};
     std::atomic<bool> wifiDuplexActive_{false};
+    std::atomic<bool> wifiDisconnectRequested_{false};
+    std::atomic<bool> wifiLoopbackStopRequested_{false};
     std::atomic<bool> btConnected_{false};
     std::atomic<bool> vbCableFound_{false};
 
     std::atomic<int> battery_{-1};
     std::atomic<bool> muted_{false};
+    std::atomic<bool> desiredMuted_{false};
+    std::atomic<uint32_t> muteCtrlGen_{0};
+    std::atomic<uint32_t> muteCtrlSentGen_{0};
     std::atomic<float> micLevel_{0.0f};
     std::atomic<float> spkLevel_{0.0f};
     std::atomic<float> micGain_{1.0f};

@@ -57,8 +57,16 @@ class WasapiAudioSystem {
 public:
     using LoopbackCallback = std::function<void(const int16_t* pcm16k, size_t samples, float rms)>;
 
-    WasapiAudioSystem() = default;
-    ~WasapiAudioSystem() { stop(); }
+    WasapiAudioSystem() {
+        loopbackStopEvent_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    }
+    ~WasapiAudioSystem() {
+        stop();
+        if (loopbackStopEvent_) {
+            CloseHandle(loopbackStopEvent_);
+            loopbackStopEvent_ = nullptr;
+        }
+    }
 
     void enumerateDevices(std::vector<AudioDeviceInfo>& outOutputs,
                           std::vector<AudioDeviceInfo>& outLoopbacks,
@@ -96,17 +104,6 @@ public:
                 info.id = getDeviceIdString(dev);
                 info.name = getDeviceFriendlyName(dev);
                 info.isDefault = (info.id == defaultRenderId);
-
-                IAudioClient* ac = nullptr;
-                if (SUCCEEDED(dev->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(&ac))) && ac) {
-                    WAVEFORMATEX* wf = nullptr;
-                    if (SUCCEEDED(ac->GetMixFormat(&wf)) && wf) {
-                        info.sampleRate = wf->nSamplesPerSec;
-                        info.channels = wf->nChannels;
-                        CoTaskMemFree(wf);
-                    }
-                    ac->Release();
-                }
 
                 bool isVbCable = containsInsensitive(info.name, L"cable input")
                               || containsInsensitive(info.name, L"vb-audio");
@@ -162,6 +159,7 @@ public:
             loopbackDeviceId_ = loopbackDeviceId;
             loopbackCb_ = std::move(cb);
         }
+        if (loopbackStopEvent_) ResetEvent(loopbackStopEvent_);
         loopbackRunning_.store(true);
         loopbackThread_ = std::thread(&WasapiAudioSystem::loopbackLoop, this);
     }
@@ -425,7 +423,11 @@ private:
                             lastEmitTick = now;
                             cb(nullptr, 0, 0.0f);
                         }
-                        Sleep(8);
+                        if (loopbackStopEvent_) {
+                            if (WaitForSingleObject(loopbackStopEvent_, 8) == WAIT_OBJECT_0) break;
+                        } else {
+                            Sleep(8);
+                        }
                         continue;
                     }
 
@@ -493,7 +495,11 @@ private:
                 }
                 ac->Stop();
             } else {
-                Sleep(400);
+                if (loopbackStopEvent_) {
+                    WaitForSingleObject(loopbackStopEvent_, 400);
+                } else {
+                    Sleep(400);
+                }
             }
 
             if (wf) CoTaskMemFree(wf);
@@ -507,6 +513,7 @@ private:
 
     void stopLoopbackLocked() {
         loopbackRunning_.store(false);
+        if (loopbackStopEvent_) SetEvent(loopbackStopEvent_);
         if (loopbackThread_.joinable()) loopbackThread_.join();
     }
 
@@ -530,6 +537,7 @@ private:
     std::atomic<float> lastBufferMs_{0.0f};
 
     HANDLE renderWakeEvent_ = nullptr;
+    HANDLE loopbackStopEvent_ = nullptr;
     std::thread renderThread_;
     std::thread loopbackThread_;
 };
