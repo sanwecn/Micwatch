@@ -4,14 +4,12 @@ import android.content.Context;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Color;
-import android.graphics.Matrix;
 import android.graphics.Paint;
 import android.graphics.Path;
 import android.graphics.PixelFormat;
 import android.graphics.RadialGradient;
 import android.graphics.RectF;
 import android.graphics.Shader;
-import android.graphics.SweepGradient;
 import android.os.SystemClock;
 import android.view.MotionEvent;
 import android.view.SurfaceHolder;
@@ -52,6 +50,9 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
 
     // Precomputed LUTs (0 calls to Math.pow / per-vertex sin/cos in hot render loop!)
     private static final int HALO_STEPS = 80;
+    private static final int COMET_SEGMENTS = 4;
+    private static final int COMET_SEG_STEPS = 9; // 4 * 9 = 36 steps = 45% visible comet arc
+    private static final float[] COMET_SEG_ALPHAS = {0.16f, 0.36f, 0.64f, 0.92f};
     private static final float[] SQUIRCLE_UX = new float[HALO_STEPS + 1];
     private static final float[] SQUIRCLE_UY = new float[HALO_STEPS + 1];
     private static final float[] HARM_SIN2 = new float[HALO_STEPS + 1];
@@ -89,13 +90,9 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
 
     private final Path tempPath = new Path();
     private final Path wavePath = new Path();
-    private final Path squircleUnitPath = new Path();
-    private float cachedSquircleW = -1f, cachedSquircleH = -1f;
     private final RectF tempRect = new RectF();
-    private final Matrix sweepMatrix = new Matrix();
-    private SweepGradient cometShader;
     private Bitmap eyeGlowSprite;
-    private final Paint spritePaint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
+    private final Paint spritePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
 
     private final Object surfaceLock = new Object();
     private volatile boolean surfaceReady = false;
@@ -105,6 +102,7 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
 
     // External state
     private volatile Mode mode = Mode.USB;
+    private volatile String connectingHint = Mode.USB.label + " · 等待连接";
     private volatile boolean connected = false;
     private volatile boolean muted = false;
     private volatile float targetLevel = 0f;
@@ -183,12 +181,14 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
         haloPaint.setStyle(Paint.Style.STROKE);
         haloPaint.setColor(COLOR_FG);
         haloPaint.setStrokeCap(Paint.Cap.ROUND);
-        haloPaint.setStrokeJoin(Paint.Join.ROUND);
+        haloPaint.setStrokeJoin(Paint.Join.BEVEL);
 
         haloGlowPaint.setStyle(Paint.Style.STROKE);
         haloGlowPaint.setColor(COLOR_FG);
         haloGlowPaint.setStrokeCap(Paint.Cap.ROUND);
-        haloGlowPaint.setStrokeJoin(Paint.Join.ROUND);
+        haloGlowPaint.setStrokeJoin(Paint.Join.BEVEL);
+
+        spritePaint.setColor(COLOR_FG);
 
         arcPaint.setStyle(Paint.Style.STROKE);
         arcPaint.setColor(COLOR_FG);
@@ -213,7 +213,9 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
     }
 
     public void setMode(Mode mode) {
-        this.mode = mode;
+        Mode safeMode = (mode != null) ? mode : Mode.NONE;
+        this.mode = safeMode;
+        this.connectingHint = safeMode.label + " · 等待连接";
         wakeUp();
     }
 
@@ -657,7 +659,9 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
         int nomiAlpha = baseAlpha;
         canvas.save();
         canvas.translate(faceCx, faceCy + breatheY);
-        canvas.rotate(headTilt);
+        if (Math.abs(headTilt) >= 0.05f) {
+            canvas.rotate(headTilt);
+        }
 
         float domeOffsetX = gazeX * w * 0.095f;
         float domeOffsetY = gazeY * h * 0.065f;
@@ -761,7 +765,7 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
             float hintAlpha = (1f - connectBlend) * (0.55f + 0.25f * breatheWave);
             textPaint.setAlpha(Math.round(baseAlpha * hintAlpha));
             textPaint.setTextSize(19f);
-            canvas.drawText(mode.label + " · 等待连接", w * 0.5f + driftX * 0.3f, h - 32f, textPaint);
+            canvas.drawText(connectingHint, w * 0.5f + driftX * 0.3f, h - 32f, textPaint);
         }
 
         // 5. Long-press Return Progress Ring (rounded-square frame matching 368x448 screen)
@@ -903,21 +907,6 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
 
     // ==================== 368x448 ROUNDED-SQUARE HALO (LUT ZERO-TRIG), EYES & RIBBON ====================
 
-    private void ensureCachedStaticSquircle(float halfW, float halfH) {
-        if (Math.abs(cachedSquircleW - halfW) > 0.5f || Math.abs(cachedSquircleH - halfH) > 0.5f) {
-            cachedSquircleW = halfW;
-            cachedSquircleH = halfH;
-            squircleUnitPath.reset();
-            for (int i = 0; i <= HALO_STEPS; i++) {
-                float px = SQUIRCLE_UX[i] * halfW;
-                float py = SQUIRCLE_UY[i] * halfH;
-                if (i == 0) squircleUnitPath.moveTo(px, py);
-                else squircleUnitPath.lineTo(px, py);
-            }
-            squircleUnitPath.close();
-        }
-    }
-
     /**
      * Builds animated wave-modulated squircle using precomputed LUT + angle-addition identities:
      * 0 calls to Math.pow/sin/cos inside the 81-vertex loop (~23x faster on Cortex-A7).
@@ -947,36 +936,44 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
     }
 
     private void drawNomiHalo(Canvas canvas, float cx, float cy, float halfW, float halfH, double tSec, float breathe, int baseAlpha) {
-        // A. Subtle connecting comet while waiting for connection
+        // A. Subtle connecting comet while waiting for connection (4 stepped LUT segments covering 45% arc)
         if (connectBlend < 0.99f) {
             float disAlpha = 1f - connectBlend;
-            if (cometShader == null) {
-                cometShader = new SweepGradient(
-                        0f, 0f,
-                        new int[]{
-                                Color.argb(0, FG_R, FG_G, FG_B),
-                                Color.argb(0, FG_R, FG_G, FG_B),
-                                Color.argb(95, FG_R, FG_G, FG_B),
-                                Color.argb(235, FG_R, FG_G, FG_B),
-                                Color.argb(0, FG_R, FG_G, FG_B)
-                        },
-                        new float[]{0.0f, 0.55f, 0.82f, 0.97f, 1.0f}
-                );
-            }
-            float rotDeg = (float) ((tSec * 105.0) % 360.0);
-            sweepMatrix.reset();
-            sweepMatrix.setRotate(rotDeg, 0f, 0f);
-            cometShader.setLocalMatrix(sweepMatrix);
+            float tailPos = (float) (((tSec * (105.0 / 360.0)) % 1.0) * HALO_STEPS);
+            if (tailPos < 0f) tailPos += HALO_STEPS;
 
-            ensureCachedStaticSquircle(halfW, halfH);
-            canvas.save();
-            canvas.translate(cx, cy);
-            haloPaint.setShader(cometShader);
             haloPaint.setStrokeWidth(3.4f);
-            haloPaint.setAlpha(Math.round(baseAlpha * 0.88f * disAlpha));
-            canvas.drawPath(squircleUnitPath, haloPaint);
-            haloPaint.setShader(null);
-            canvas.restore();
+            float baseCometAlpha = baseAlpha * 0.88f * disAlpha;
+            for (int seg = 0; seg < COMET_SEGMENTS; seg++) {
+                float sPos = tailPos + seg * COMET_SEG_STEPS;
+                float ePos = sPos + COMET_SEG_STEPS;
+
+                int sFloor = (int) sPos;
+                float sFrac = sPos - sFloor;
+                int sIdx = sFloor % HALO_STEPS;
+                float startUx = SQUIRCLE_UX[sIdx] + (SQUIRCLE_UX[sIdx + 1] - SQUIRCLE_UX[sIdx]) * sFrac;
+                float startUy = SQUIRCLE_UY[sIdx] + (SQUIRCLE_UY[sIdx + 1] - SQUIRCLE_UY[sIdx]) * sFrac;
+
+                tempPath.reset();
+                tempPath.moveTo(cx + startUx * halfW, cy + startUy * halfH);
+
+                int eFloor = (int) ePos;
+                for (int k = sFloor + 1; k <= eFloor; k++) {
+                    int idx = k % HALO_STEPS;
+                    tempPath.lineTo(cx + SQUIRCLE_UX[idx] * halfW, cy + SQUIRCLE_UY[idx] * halfH);
+                }
+
+                float eFrac = ePos - eFloor;
+                if (eFrac > 0.001f) {
+                    int eIdx = eFloor % HALO_STEPS;
+                    float endUx = SQUIRCLE_UX[eIdx] + (SQUIRCLE_UX[eIdx + 1] - SQUIRCLE_UX[eIdx]) * eFrac;
+                    float endUy = SQUIRCLE_UY[eIdx] + (SQUIRCLE_UY[eIdx + 1] - SQUIRCLE_UY[eIdx]) * eFrac;
+                    tempPath.lineTo(cx + endUx * halfW, cy + endUy * halfH);
+                }
+
+                haloPaint.setAlpha(Math.round(baseCometAlpha * COMET_SEG_ALPHAS[seg]));
+                canvas.drawPath(tempPath, haloPaint);
+            }
         }
 
         // B. Ultra-fine restrained original NOMI wave halo: invisible when quiet, softly fades in when sound > noise floor
@@ -1001,8 +998,8 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
 
     private Bitmap getOrCreateEyeGlowSprite() {
         if (eyeGlowSprite == null) {
-            int sz = 128;
-            Bitmap bmp = Bitmap.createBitmap(sz, sz, Bitmap.Config.ARGB_8888);
+            int sz = 64;
+            Bitmap bmp = Bitmap.createBitmap(sz, sz, Bitmap.Config.ALPHA_8);
             Canvas c = new Canvas(bmp);
             Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
             p.setShader(new RadialGradient(
