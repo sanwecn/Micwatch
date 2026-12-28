@@ -18,6 +18,7 @@ import numpy as np
 import pyaudiowpatch as pyaudio
 
 import protocol as P
+import crypto as C
 
 
 @dataclass
@@ -146,6 +147,12 @@ class NomiAudioEngine:
         # Noise gate state
         self._gate_gain = 1.0
 
+        # Paired 256-bit key & per-session Wi-Fi AEAD state
+        self._paired_key: bytes = C.load_or_create_paired_key(self._paired_key_path())
+        self._wifi_crypto_lock = threading.Lock()
+        self._wifi_rx_cipher: Optional[C.DirectionalCipher] = None
+        self._wifi_tx_cipher: Optional[C.DirectionalCipher] = None
+
     # ==================== DEVICE ENUMERATION ====================
 
     def refresh_devices(self) -> Tuple[List[AudioDevice], List[AudioDevice]]:
@@ -261,6 +268,7 @@ class NomiAudioEngine:
             self._safe_close(self._bt_sock)
         if mode not in ("WIFI", "WIFI_MIC", "AUTO"):
             self._wifi_peer_ip = None
+            self._reset_wifi_crypto()
         elif mode == "WIFI_MIC":
             self._wifi_duplex_active = False
 
@@ -291,8 +299,9 @@ class NomiAudioEngine:
                 pass
         if self._wifi_peer_ip and self._udp_down_sock:
             try:
-                pkt = struct.pack("!BBBBH", P.TYPE_CTRL, flags, 0, 0, 0)
-                self._udp_down_sock.sendto(pkt, (self._wifi_peer_ip, P.UDP_DOWNLINK_PORT))
+                pkt = self._encrypt_wifi_downlink(P.TYPE_CTRL, flags, b"")
+                if pkt is not None:
+                    self._udp_down_sock.sendto(pkt, (self._wifi_peer_ip, P.UDP_DOWNLINK_PORT))
             except Exception:
                 pass
 
@@ -502,10 +511,16 @@ class NomiAudioEngine:
                     try:
                         sock.connect(("127.0.0.1", P.TCP_USB_PORT))
                         sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-                        # Send lightweight keepalive so watch confirms fresh PC connection immediately
+                        # Send lightweight keepalive and sync 256-bit paired key over USB ADB loopback
                         try:
                             hb = P.MAGIC + struct.pack("!BBBBH", P.TYPE_HEARTBEAT, 0, 0, 48, 0)
                             sock.sendall(hb)
+                            key_sync = (
+                                P.MAGIC
+                                + struct.pack("!BBBBH", P.TYPE_KEY_SYNC, 0, 0, 48, len(self._paired_key))
+                                + self._paired_key
+                            )
+                            sock.sendall(key_sync)
                         except Exception:
                             pass
                         # Verify watch actually streams NOMI magic bytes before claiming USB active!
@@ -716,6 +731,7 @@ class NomiAudioEngine:
             except socket.timeout:
                 if self._wifi_peer_ip and (time.monotonic() - self._wifi_last_seen > 6.5):
                     self._wifi_peer_ip = None
+                    self._reset_wifi_crypto()
                     if self.status.active_transport in ("Wi-Fi 项链", "Wi-Fi 无外放"):
                         self._set_connected(False, "未连接", "Wi-Fi 手表信号超时，等待重连...")
             except OSError:
@@ -745,24 +761,52 @@ class NomiAudioEngine:
 
             if self.mode_preference not in ("AUTO", "WIFI", "WIFI_MIC") or self._usb_active or self._bt_active:
                 continue
-            if len(data) < 6:
+
+            # Handle authenticated session handshake init from watch
+            if (
+                len(data) == P.HANDSHAKE_PACKET_LEN
+                and data[0] == P.CRYPTO_VERSION_V1
+                and data[1] == P.TYPE_HANDSHAKE_INIT
+            ):
+                accepted = C.accept_handshake_init(self._paired_key, data)
+                if accepted is not None:
+                    resp_pkt, keys = accepted
+                    with self._wifi_crypto_lock:
+                        self._wifi_rx_cipher = C.DirectionalCipher(keys.uplink_key, keys.session_id, P.DIR_UPLINK)
+                        self._wifi_tx_cipher = C.DirectionalCipher(keys.downlink_key, keys.session_id, P.DIR_DOWNLINK)
+                    self._wifi_peer_ip = addr[0]
+                    self._wifi_last_seen = time.monotonic()
+                    if self._udp_down_sock is not None:
+                        try:
+                            self._udp_down_sock.sendto(resp_pkt, (addr[0], P.UDP_DOWNLINK_PORT))
+                        except Exception:
+                            pass
                 continue
 
-            pkt_type, flags, battery, sr_khz, _seq = struct.unpack("!BBBBH", data[:6])
+            # Strictly verify AES-256-GCM tag and replay window; silently drop unauthenticated/replayed packets
+            with self._wifi_crypto_lock:
+                rx_cipher = self._wifi_rx_cipher
+            if rx_cipher is None:
+                continue
+            decrypted = rx_cipher.decrypt(data)
+            if decrypted is None:
+                continue
+
+            pkt_type, flags, battery, sr_khz, _counter, plaintext = decrypted
             want_duplex = (self.mode_preference != "WIFI_MIC") and bool(flags & P.FLAG_DUPLEX)
             self._wifi_duplex_active = want_duplex
             self._wifi_peer_ip = addr[0]
             self._wifi_last_seen = time.monotonic()
             target_label = "Wi-Fi 项链" if want_duplex else "Wi-Fi 无外放"
             if not self.status.connected or self.status.active_transport != target_label:
-                detail = f"Wi-Fi 双向已连接 ({addr[0]})" if want_duplex else f"Wi-Fi 仅收音(无外放)已连接 ({addr[0]})"
+                detail = f"Wi-Fi 双向加密已连接 ({addr[0]})" if want_duplex else f"Wi-Fi 仅收音加密已连接 ({addr[0]})"
                 self._set_connected(True, target_label, detail)
 
             self.status.battery = battery
-            if pkt_type == P.TYPE_MIC_AUDIO:
+            if pkt_type == P.TYPE_MIC_AUDIO and plaintext:
                 sr = max(8000, sr_khz * 1000)
                 muted = bool(flags & P.FLAG_MUTED)
-                self._push_mic_pcm(data[6:], sr, muted)
+                self._push_mic_pcm(plaintext, sr, muted)
 
             now = time.monotonic()
             if now - last_ui >= 0.06:
@@ -770,10 +814,9 @@ class NomiAudioEngine:
                 self._emit_status()
 
     def _wifi_downlink_worker(self):
-        """Captures selected Windows WASAPI loopback audio and streams 16kHz PCM to watch speaker."""
+        """Captures selected Windows WASAPI loopback audio and streams AES-256-GCM 16kHz PCM to watch speaker."""
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self._udp_down_sock = sock
-        seq = 0
 
         while self._running:
             peer = self._wifi_peer_ip
@@ -787,13 +830,13 @@ class NomiAudioEngine:
                 time.sleep(0.25)
                 continue
 
-            # In Wi-Fi no-speaker mode, skip WASAPI loopback capture completely and send only 1.2s keepalive heartbeats
+            # In Wi-Fi no-speaker mode, skip WASAPI loopback capture completely and send only 1.2s encrypted keepalives
             if not self._wifi_duplex_active or self.mode_preference == "WIFI_MIC" or self.loopback_device_index is None:
                 self.status.spk_level = 0.0
                 try:
-                    seq = (seq + 1) & 0xFFFF
-                    hb = struct.pack("!BBBBH", P.TYPE_HEARTBEAT, 0, 0, 16, seq)
-                    sock.sendto(hb, (peer, P.UDP_DOWNLINK_PORT))
+                    hb = self._encrypt_wifi_downlink(P.TYPE_HEARTBEAT, 0, b"")
+                    if hb is not None:
+                        sock.sendto(hb, (peer, P.UDP_DOWNLINK_PORT))
                 except Exception:
                     pass
                 time.sleep(1.2)
@@ -829,13 +872,14 @@ class NomiAudioEngine:
                 ):
                     avail = stream.get_read_available()
                     if avail < chunk_frames:
-                        # Send lightweight heartbeat when PC is completely silent (WASAPI loopback pauses on silence)
+                        # Send lightweight encrypted heartbeat when PC is completely silent
                         now = time.monotonic()
                         if now - last_hb >= 0.4:
                             last_hb = now
                             self.status.spk_level = 0.0
-                            hb = struct.pack("!BBBBH", P.TYPE_HEARTBEAT, 0, 0, 16, seq & 0xFFFF)
-                            sock.sendto(hb, (peer, P.UDP_DOWNLINK_PORT))
+                            hb = self._encrypt_wifi_downlink(P.TYPE_HEARTBEAT, 0, b"")
+                            if hb is not None:
+                                sock.sendto(hb, (peer, P.UDP_DOWNLINK_PORT))
                         time.sleep(0.015)
                         continue
 
@@ -851,19 +895,20 @@ class NomiAudioEngine:
                     rms = float(np.sqrt(np.mean((mono16k.astype(np.float32) / 32768.0) ** 2))) if len(mono16k) else 0.0
                     self.status.spk_level = min(1.0, rms * 3.5)
 
-                    # Only stream audible frames to keep watch speaker crisp & NOMI accurate
+                    # Only stream audible frames (encrypted with AES-256-GCM) to keep watch speaker crisp
                     if rms > 0.005:
                         self._last_downlink_ts = time.monotonic()
-                        seq = (seq + 1) & 0xFFFF
-                        hdr = struct.pack("!BBBBH", P.TYPE_SPK_AUDIO, 0, 0, 16, seq)
-                        sock.sendto(hdr + mono16k.tobytes(), (peer, P.UDP_DOWNLINK_PORT))
+                        pkt = self._encrypt_wifi_downlink(P.TYPE_SPK_AUDIO, 0, mono16k.tobytes())
+                        if pkt is not None:
+                            sock.sendto(pkt, (peer, P.UDP_DOWNLINK_PORT))
                         last_hb = time.monotonic()
                     else:
                         now = time.monotonic()
                         if now - last_hb >= 0.4:
                             last_hb = now
-                            hb = struct.pack("!BBBBH", P.TYPE_HEARTBEAT, 0, 0, 16, seq & 0xFFFF)
-                            sock.sendto(hb, (peer, P.UDP_DOWNLINK_PORT))
+                            hb = self._encrypt_wifi_downlink(P.TYPE_HEARTBEAT, 0, b"")
+                            if hb is not None:
+                                sock.sendto(hb, (peer, P.UDP_DOWNLINK_PORT))
             except Exception:
                 time.sleep(0.5)
             finally:
@@ -918,12 +963,31 @@ class NomiAudioEngine:
             pass
         return targets
 
+    def _reset_wifi_crypto(self):
+        with self._wifi_crypto_lock:
+            self._wifi_rx_cipher = None
+            self._wifi_tx_cipher = None
+
+    def _encrypt_wifi_downlink(self, pkt_type: int, flags: int, plaintext: bytes) -> Optional[bytes]:
+        with self._wifi_crypto_lock:
+            tx_cipher = self._wifi_tx_cipher
+            if tx_cipher is None or tx_cipher.needs_rekey:
+                return None
+            return tx_cipher.encrypt(pkt_type, flags, 0, 16, plaintext)
+
     @staticmethod
     def _last_ip_path() -> str:
         base = os.environ.get("APPDATA") or os.path.expanduser("~")
         d = os.path.join(base, "NomiWatchMic")
         os.makedirs(d, exist_ok=True)
         return os.path.join(d, "last_ip.txt")
+
+    @staticmethod
+    def _paired_key_path() -> str:
+        base = os.environ.get("APPDATA") or os.path.expanduser("~")
+        d = os.path.join(base, "NomiWatchMic")
+        os.makedirs(d, exist_ok=True)
+        return os.path.join(d, "paired_key.hex")
 
     def _load_last_ip(self) -> Optional[str]:
         try:
