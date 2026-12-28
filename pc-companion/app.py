@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 import socket
 import sys
@@ -10,7 +11,7 @@ import tkinter as tk
 from tkinter import ttk
 import webbrowser
 import winreg
-from typing import Dict, List
+from typing import Dict, List, Tuple
 
 from PIL import Image, ImageDraw
 import pystray
@@ -27,6 +28,28 @@ MUTED_C = "#6A7480"
 
 RUN_REG_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
 APP_REG_NAME = "NomiWatchMic"
+
+
+def format_meter_percent(level: float) -> str:
+    """Clamp an audio meter level to [0.0, 1.0] and format as an integer percentage."""
+    if math.isnan(level):
+        clamped = 0.0
+    else:
+        clamped = max(0.0, min(1.0, float(level)))
+    return f"{int(round(clamped * 100))}%"
+
+
+def describe_nomi_state(connected: bool, muted: bool, mic: float, spk: float) -> str:
+    """Return a concise text equivalent for the visual state drawn on face_canvas."""
+    if muted:
+        return "状态: 已静音"
+    if not connected:
+        return "状态: 未连接"
+    if spk > 0.06:
+        return "状态: 发声中"
+    if mic > 0.06:
+        return "状态: 收音中"
+    return "状态: 待机中"
 
 
 def create_nomi_icon_image(size: int = 64, active: bool = True) -> Image.Image:
@@ -120,11 +143,46 @@ class NomiCompanionApp:
         )
         style.map(
             "TCombobox",
-            fieldbackground=[("readonly", "#1B222C"), ("focus", "#1B222C")],
-            foreground=[("readonly", FG), ("focus", FG)],
-            selectbackground=[("readonly", "#1B222C")],
-            selectforeground=[("readonly", FG)],
-            background=[("readonly", "#242D3A"), ("active", "#2E3B4E")],
+            fieldbackground=[
+                ("readonly focus", "#243040"),
+                ("focus", "#243040"),
+                ("readonly", "#1B222C"),
+            ],
+            foreground=[
+                ("readonly focus", FG),
+                ("focus", FG),
+                ("readonly", FG),
+            ],
+            selectbackground=[
+                ("readonly focus", "#243040"),
+                ("focus", "#243040"),
+                ("readonly", "#1B222C"),
+            ],
+            selectforeground=[
+                ("readonly focus", FG),
+                ("focus", FG),
+                ("readonly", FG),
+            ],
+            bordercolor=[
+                ("readonly focus", ACCENT),
+                ("focus", ACCENT),
+                ("readonly", "#2C3542"),
+            ],
+            lightcolor=[
+                ("readonly focus", ACCENT),
+                ("focus", ACCENT),
+                ("readonly", "#1B222C"),
+            ],
+            darkcolor=[
+                ("readonly focus", ACCENT),
+                ("focus", ACCENT),
+                ("readonly", "#1B222C"),
+            ],
+            background=[
+                ("readonly focus", "#2E3B4E"),
+                ("active", "#2E3B4E"),
+                ("readonly", "#242D3A"),
+            ],
         )
 
         # Header + mini NOMI canvas
@@ -133,7 +191,6 @@ class NomiCompanionApp:
 
         self.face_canvas = tk.Canvas(top, width=64, height=64, bg="#000000", highlightthickness=1, highlightbackground="#252C36")
         self.face_canvas.pack(side="left", padx=(0, 14))
-        self._draw_mini_nomi(False, False, 0.0, 0.0)
 
         info_col = tk.Frame(top, bg=BG)
         info_col.pack(side="left", fill="x", expand=True)
@@ -144,6 +201,10 @@ class NomiCompanionApp:
         self.lbl_detail.pack(fill="x", pady=(2, 0))
         self.lbl_batt = tk.Label(info_col, text="电量: --   采样率: --", font=("Microsoft YaHei UI", 9), fg=SUB, bg=BG, anchor="w")
         self.lbl_batt.pack(fill="x", pady=(2, 0))
+        self._last_face_status = describe_nomi_state(False, False, 0.0, 0.0)
+        self.lbl_face_status = tk.Label(info_col, text=self._last_face_status, font=("Microsoft YaHei UI", 9), fg=SUB, bg=BG, anchor="w")
+        self.lbl_face_status.pack(fill="x", pady=(2, 0))
+        self._draw_mini_nomi(False, False, 0.0, 0.0)
 
         # VB-Cable alert banner (hidden if VB-Cable detected)
         self.vb_banner = tk.Frame(self.root, bg="#1B222C", highlightbackground="#364252", highlightthickness=1)
@@ -205,8 +266,8 @@ class NomiCompanionApp:
 
         # Level meters card
         meter_card = self._card("实时音频状态")
-        self.mic_bar = self._meter_row(meter_card, "手表收音 (听)")
-        self.spk_bar = self._meter_row(meter_card, "项链发声 (说)")
+        self.mic_bar, self.mic_val_lbl = self._meter_row(meter_card, "手表收音 (听)")
+        self.spk_bar, self.spk_val_lbl = self._meter_row(meter_card, "项链发声 (说)")
 
         # Audio routing card
         route_card = self._card("音频路由配置")
@@ -237,7 +298,9 @@ class NomiCompanionApp:
             bg=CARD,
             fg=FG,
             troughcolor="#0B0D10",
-            highlightthickness=0,
+            highlightthickness=2,
+            highlightbackground=CARD,
+            highlightcolor=ACCENT,
             activebackground=FG,
         )
         self.gain_scale.set(1.0)
@@ -336,13 +399,15 @@ class NomiCompanionApp:
         inner.pack(fill="x", padx=12, pady=(0, 10))
         return inner
 
-    def _meter_row(self, parent: tk.Frame, label: str) -> tk.Canvas:
+    def _meter_row(self, parent: tk.Frame, label: str) -> Tuple[tk.Canvas, tk.Label]:
         row = tk.Frame(parent, bg=CARD)
         row.pack(fill="x", pady=3)
         tk.Label(row, text=label, width=13, font=("Microsoft YaHei UI", 9), fg=FG, bg=CARD, anchor="w").pack(side="left")
-        c = tk.Canvas(row, height=10, bg="#090B0E", highlightthickness=0)
+        val_lbl = tk.Label(row, text="0%", width=5, font=("Microsoft YaHei UI", 9), fg=SUB, bg=CARD, anchor="e")
+        val_lbl.pack(side="right", padx=(6, 0))
+        c = tk.Canvas(row, width=1, height=10, bg="#090B0E", highlightthickness=0)
         c.pack(side="left", fill="x", expand=True)
-        return c
+        return c, val_lbl
 
     def _reload_devices(self):
         self.outputs, self.loopbacks = self.engine.refresh_devices()
@@ -419,21 +484,31 @@ class NomiCompanionApp:
             bg="#4B282C" if st.muted else "#252E3A",
         )
 
-        self._draw_bar(self.mic_bar, 0.0 if st.muted else st.mic_level)
-        self._draw_bar(self.spk_bar, st.spk_level)
+        self._draw_bar(self.mic_bar, 0.0 if st.muted else st.mic_level, self.mic_val_lbl)
+        self._draw_bar(self.spk_bar, st.spk_level, self.spk_val_lbl)
         self._draw_mini_nomi(st.connected, st.muted, st.mic_level, st.spk_level)
 
         self.root.after(70, self._poll_ui)
 
-    def _draw_bar(self, canvas: tk.Canvas, level: float):
+    def _draw_bar(self, canvas: tk.Canvas, level: float, label: tk.Label | None = None):
         canvas.delete("all")
         w = max(1, canvas.winfo_width())
         h = max(1, canvas.winfo_height())
-        fill_w = int(w * max(0.0, min(1.0, level)))
+        clamped = 0.0 if math.isnan(level) else max(0.0, min(1.0, float(level)))
+        fill_w = int(w * clamped)
         if fill_w > 0:
             canvas.create_rectangle(0, 0, fill_w, h, fill=FG, outline="")
+        if label is not None:
+            pct_text = format_meter_percent(clamped)
+            if label.cget("text") != pct_text:
+                label.config(text=pct_text)
 
     def _draw_mini_nomi(self, connected: bool, muted: bool, mic: float, spk: float):
+        status_text = describe_nomi_state(connected, muted, mic, spk)
+        if status_text != self._last_face_status:
+            self._last_face_status = status_text
+            self.lbl_face_status.config(text=status_text)
+
         c = self.face_canvas
         c.delete("all")
         color = FG if connected else MUTED_C
