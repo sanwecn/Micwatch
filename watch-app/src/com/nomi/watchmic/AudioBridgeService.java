@@ -324,7 +324,8 @@ public class AudioBridgeService extends Service {
                     }
                     usbServerSocket = ss;
                 }
-                ss.bind(new InetSocketAddress(Protocol.TCP_USB_PORT));
+                InetAddress loopbackV4 = InetAddress.getByAddress(new byte[]{127, 0, 0, 1});
+                ss.bind(new InetSocketAddress(loopbackV4, Protocol.TCP_USB_PORT));
                 if (!isSessionActive(gen)) {
                     break;
                 }
@@ -340,6 +341,12 @@ public class AudioBridgeService extends Service {
                     if (!isSessionActive(gen)) {
                         closeQuietly(sock);
                         break;
+                    }
+                    InetAddress remoteAddr = sock.getInetAddress();
+                    if (remoteAddr == null || !remoteAddr.isLoopbackAddress()) {
+                        Log.w(TAG, "Rejected non-loopback USB peer: " + remoteAddr);
+                        closeQuietly(sock);
+                        continue;
                     }
 
                     // Preempt any stale/half-open prior USB client immediately so new PC connections NEVER deadlock!
