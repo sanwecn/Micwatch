@@ -723,6 +723,9 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 } // namespace
 
 int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow) {
+    // Restrict default DLL search order to System32 to prevent DLL hijacking
+    SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
+
     // Single-instance check: wake existing window and exit immediately
     HANDLE hMutex = CreateMutexW(nullptr, FALSE, kMutexName);
     if (hMutex && GetLastError() == ERROR_ALREADY_EXISTS) {
