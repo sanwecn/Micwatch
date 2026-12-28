@@ -8,7 +8,9 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.ServiceConnection;
+import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
+import android.net.Uri;
 import android.os.BatteryManager;
 import android.os.Build;
 import android.os.Bundle;
@@ -17,6 +19,7 @@ import android.os.IBinder;
 import android.os.Looper;
 import android.os.VibrationEffect;
 import android.os.Vibrator;
+import android.provider.Settings;
 import android.view.InputDevice;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
@@ -28,15 +31,21 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
 
     private static final int REQ_RECORD_AUDIO = 101;
     private static final String ACTION_USB_STATE = "android.hardware.usb.action.USB_STATE";
+    private static final String PREFS_NAME = "nomi_watchmic_prefs";
+    private static final String KEY_MIC_PERM_REQUESTED = "mic_perm_requested";
 
     private FrameLayout root;
     private ModePickerView modePickerView;
     private NomiFaceView nomiFaceView;
+    private PermissionPromptView permissionPromptView;
 
     private AudioBridgeService bridgeService;
     private boolean serviceBound = false;
     private Mode activeMode = Mode.NONE;
     private Mode pendingModeAfterPermission = Mode.NONE;
+    private AudioBridgeService.BridgeState lastBridgeState = AudioBridgeService.BridgeState.CONNECTING;
+    private AudioBridgeService.ErrorCategory lastErrorCategory = AudioBridgeService.ErrorCategory.NONE;
+    private String lastStatusMessage = "";
 
     private Vibrator vibrator;
     private float crownAccum = 0f;
@@ -124,8 +133,30 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
 
         nomiFaceView = createNomiFaceView();
 
+        permissionPromptView = new PermissionPromptView(this);
+        permissionPromptView.setVisibility(View.GONE);
+        permissionPromptView.setActionListener(new PermissionPromptView.ActionListener() {
+            @Override
+            public void onRetryPermission() {
+                permissionPromptView.setVisibility(View.GONE);
+                requestMicPermission();
+            }
+
+            @Override
+            public void onOpenSettings() {
+                openAppSettings();
+            }
+
+            @Override
+            public void onDismiss() {
+                pendingModeAfterPermission = Mode.NONE;
+                permissionPromptView.setVisibility(View.GONE);
+            }
+        });
+
         root.addView(modePickerView);
         root.addView(nomiFaceView);
+        root.addView(permissionPromptView);
         setContentView(root);
 
         showModePickerUi();
@@ -146,12 +177,16 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
         }
         registerReceiver(powerReceiver, pf);
 
-        // Request mic permission upfront if needed
+        // Request mic permission upfront on first launch; if previously denied, show rationale/settings only when needed
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             if (isUsbPlugged()) {
                 pendingModeAfterPermission = Mode.USB;
             }
-            requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, REQ_RECORD_AUDIO);
+            if (!hasRequestedMicPermission()) {
+                requestMicPermission();
+            } else if (pendingModeAfterPermission != Mode.NONE) {
+                showPermissionRecoveryFor(pendingModeAfterPermission);
+            }
         }
     }
 
@@ -169,6 +204,11 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
                     vibrateOneShot(42, 180);
                     returnToModePicker();
                 });
+            }
+
+            @Override
+            public void onManualRetry() {
+                runOnUiThread(() -> retryActiveModeWithHaptic());
             }
 
             @Override
@@ -199,11 +239,21 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
         NomiFaceView fresh = createNomiFaceView();
         fresh.setMode(activeMode);
         if (bridgeService != null) {
-            fresh.setConnected(bridgeService.isConnected());
+            lastBridgeState = bridgeService.getBridgeState();
+            lastErrorCategory = bridgeService.getErrorCategory();
+            lastStatusMessage = bridgeService.getStatusMessage();
+            fresh.setBridgeState(lastBridgeState, lastErrorCategory, lastStatusMessage);
             fresh.setMuted(bridgeService.isMuted());
+        } else {
+            fresh.setBridgeState(lastBridgeState, lastErrorCategory, lastStatusMessage);
         }
         nomiFaceView = fresh;
-        root.addView(fresh);
+        int insertIndex = root.indexOfChild(permissionPromptView);
+        if (insertIndex >= 0) {
+            root.addView(fresh, insertIndex);
+        } else {
+            root.addView(fresh);
+        }
         fresh.setVisibility(View.VISIBLE);
         fresh.startAnimation();
     }
@@ -211,9 +261,24 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
     @Override
     protected void onResume() {
         super.onResume();
-        if (activeMode != Mode.NONE && nomiFaceView != null) {
+        if (bridgeService != null && activeMode != Mode.NONE
+                && bridgeService.getCurrentMode() == Mode.NONE) {
+            activeMode = Mode.NONE;
+            showModePickerUi();
+        } else if (activeMode != Mode.NONE && nomiFaceView != null) {
             nomiFaceView.setVisibility(View.VISIBLE);
             nomiFaceView.wakeUp();
+        }
+
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+            if (permissionPromptView != null && permissionPromptView.getVisibility() == View.VISIBLE) {
+                permissionPromptView.setVisibility(View.GONE);
+            }
+            if (pendingModeAfterPermission != Mode.NONE && activeMode == Mode.NONE) {
+                Mode m = pendingModeAfterPermission;
+                pendingModeAfterPermission = Mode.NONE;
+                enterMode(m);
+            }
         }
     }
 
@@ -235,34 +300,99 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
 
     @Override
     public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
-        if (requestCode == REQ_RECORD_AUDIO && grantResults.length > 0
-                && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
+        if (requestCode != REQ_RECORD_AUDIO) return;
+        if (grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
+            if (permissionPromptView != null) {
+                permissionPromptView.setVisibility(View.GONE);
+            }
             if (pendingModeAfterPermission != Mode.NONE) {
                 Mode m = pendingModeAfterPermission;
                 pendingModeAfterPermission = Mode.NONE;
                 enterMode(m);
             }
+        } else {
+            showPermissionRecoveryFor(pendingModeAfterPermission);
         }
     }
 
     private void enterMode(Mode mode) {
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             pendingModeAfterPermission = mode;
-            requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, REQ_RECORD_AUDIO);
+            if (shouldShowRequestPermissionRationale(Manifest.permission.RECORD_AUDIO)) {
+                permissionPromptView.showRationale(mode);
+            } else if (hasRequestedMicPermission()) {
+                permissionPromptView.showSettingsRecovery(mode);
+            } else {
+                requestMicPermission();
+            }
             return;
+        }
+        if (permissionPromptView != null) {
+            permissionPromptView.setVisibility(View.GONE);
         }
         activeMode = mode;
         vibrateOneShot(22, 150);
 
+        lastBridgeState = AudioBridgeService.BridgeState.CONNECTING;
+        lastErrorCategory = AudioBridgeService.ErrorCategory.NONE;
+        lastStatusMessage = mode.label + " · 等待连接";
+
         modePickerView.setVisibility(View.GONE);
         nomiFaceView.setMode(mode);
-        nomiFaceView.setConnected(false);
+        nomiFaceView.setBridgeState(lastBridgeState, lastErrorCategory, lastStatusMessage);
         nomiFaceView.setMuted(false);
         nomiFaceView.setVisibility(View.VISIBLE);
         nomiFaceView.startAnimation();
 
         if (bridgeService != null) {
             bridgeService.startMode(mode);
+        }
+    }
+
+    private void showPermissionRecoveryFor(Mode mode) {
+        if (permissionPromptView == null) return;
+        if (shouldShowRequestPermissionRationale(Manifest.permission.RECORD_AUDIO)) {
+            permissionPromptView.showRationale(mode);
+        } else {
+            permissionPromptView.showSettingsRecovery(mode);
+        }
+    }
+
+    private boolean hasRequestedMicPermission() {
+        SharedPreferences sp = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+        return sp.getBoolean(KEY_MIC_PERM_REQUESTED, false);
+    }
+
+    private void requestMicPermission() {
+        SharedPreferences sp = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+        sp.edit().putBoolean(KEY_MIC_PERM_REQUESTED, true).apply();
+        requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, REQ_RECORD_AUDIO);
+    }
+
+    private void openAppSettings() {
+        Intent intent = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS);
+        intent.setData(Uri.fromParts("package", getPackageName(), null));
+        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        try {
+            startActivity(intent);
+        } catch (Exception ignored) {
+            Intent fallback = new Intent(Settings.ACTION_APPLICATION_SETTINGS);
+            fallback.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            try { startActivity(fallback); } catch (Exception ignored2) {}
+        }
+    }
+
+    private void retryActiveModeWithHaptic() {
+        if (activeMode == Mode.NONE) return;
+        vibrateOneShot(22, 160);
+        lastBridgeState = AudioBridgeService.BridgeState.CONNECTING;
+        lastErrorCategory = AudioBridgeService.ErrorCategory.NONE;
+        lastStatusMessage = activeMode.label + " · 重试中";
+        if (nomiFaceView != null) {
+            nomiFaceView.setBridgeState(lastBridgeState, lastErrorCategory, lastStatusMessage);
+        }
+        if (bridgeService != null) {
+            bridgeService.retryCurrentMode();
         }
     }
 
@@ -329,10 +459,28 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
 
     @Override
     public boolean onKeyDown(int keyCode, KeyEvent event) {
+        if (permissionPromptView != null && permissionPromptView.getVisibility() == View.VISIBLE) {
+            if (keyCode == KeyEvent.KEYCODE_STEM_1 || keyCode == KeyEvent.KEYCODE_STEM_2
+                    || keyCode == KeyEvent.KEYCODE_STEM_3) {
+                permissionPromptView.triggerPrimaryAction();
+                return true;
+            }
+            if (keyCode == KeyEvent.KEYCODE_BACK) {
+                pendingModeAfterPermission = Mode.NONE;
+                permissionPromptView.setVisibility(View.GONE);
+                return true;
+            }
+            return super.onKeyDown(keyCode, event);
+        }
+
         if (keyCode == KeyEvent.KEYCODE_STEM_1 || keyCode == KeyEvent.KEYCODE_STEM_2
                 || keyCode == KeyEvent.KEYCODE_STEM_3) {
             if (activeMode == Mode.NONE) {
                 enterMode(modePickerView.getFocusedMode());
+            } else if (lastBridgeState == AudioBridgeService.BridgeState.ERROR
+                    || (bridgeService != null
+                        && bridgeService.getBridgeState() == AudioBridgeService.BridgeState.ERROR)) {
+                retryActiveModeWithHaptic();
             } else {
                 toggleMuteWithHaptic();
             }
@@ -348,18 +496,47 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
     // ==================== SERVICE CALLBACKS ====================
 
     @Override
-    public void onConnectionChanged(boolean connected, String peerInfo) {
-        runOnUiThread(() -> nomiFaceView.setConnected(connected));
+    public void onStateChanged(
+            AudioBridgeService.BridgeState state,
+            AudioBridgeService.ErrorCategory errorCategory,
+            String statusMessage) {
+        runOnUiThread(() -> {
+            lastBridgeState = state;
+            lastErrorCategory = errorCategory;
+            lastStatusMessage = (statusMessage != null) ? statusMessage : "";
+            if (nomiFaceView != null) {
+                nomiFaceView.setBridgeState(state, errorCategory, lastStatusMessage);
+            }
+        });
     }
 
     @Override
     public void onAudioLevel(float level) {
-        nomiFaceView.updateAudioLevel(level);
+        if (nomiFaceView != null) {
+            nomiFaceView.updateAudioLevel(level);
+        }
     }
 
     @Override
     public void onMuteChanged(boolean muted) {
-        runOnUiThread(() -> nomiFaceView.setMuted(muted));
+        runOnUiThread(() -> {
+            if (nomiFaceView != null) {
+                nomiFaceView.setMuted(muted);
+            }
+        });
+    }
+
+    @Override
+    public void onSessionStopped() {
+        runOnUiThread(() -> {
+            if (activeMode != Mode.NONE) {
+                activeMode = Mode.NONE;
+                lastBridgeState = AudioBridgeService.BridgeState.CONNECTING;
+                lastErrorCategory = AudioBridgeService.ErrorCategory.NONE;
+                lastStatusMessage = "";
+                showModePickerUi();
+            }
+        });
     }
 
     // ==================== HARDWARE HELPERS ====================

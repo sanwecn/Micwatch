@@ -27,6 +27,7 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
     public interface GestureListener {
         void onDoubleTapMute();
         void onLongPressBackToModes();
+        void onManualRetry();
         void onIdleSleepChanged(boolean sleeping);
         void onSurfaceWedged();
     }
@@ -106,6 +107,9 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
     // External state
     private volatile Mode mode = Mode.USB;
     private volatile boolean connected = false;
+    private volatile AudioBridgeService.BridgeState bridgeState = AudioBridgeService.BridgeState.CONNECTING;
+    private volatile AudioBridgeService.ErrorCategory errorCategory = AudioBridgeService.ErrorCategory.NONE;
+    private volatile String statusText = "";
     private volatile boolean muted = false;
     private volatile float targetLevel = 0f;
 
@@ -215,6 +219,33 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
     public void setMode(Mode mode) {
         this.mode = mode;
         wakeUp();
+    }
+
+    public void setBridgeState(
+            AudioBridgeService.BridgeState state,
+            AudioBridgeService.ErrorCategory category,
+            String status) {
+        AudioBridgeService.BridgeState safeState =
+                (state != null) ? state : AudioBridgeService.BridgeState.CONNECTING;
+        AudioBridgeService.ErrorCategory safeCategory =
+                (category != null) ? category : AudioBridgeService.ErrorCategory.NONE;
+        this.bridgeState = safeState;
+        this.errorCategory = safeCategory;
+        this.statusText = (status != null) ? status : "";
+        setConnected(safeState == AudioBridgeService.BridgeState.CONNECTED);
+        wakeUp();
+    }
+
+    public AudioBridgeService.BridgeState getBridgeState() {
+        return bridgeState;
+    }
+
+    public AudioBridgeService.ErrorCategory getErrorCategory() {
+        return errorCategory;
+    }
+
+    public String getStatusText() {
+        return statusText;
     }
 
     public void setConnected(boolean connected) {
@@ -373,7 +404,8 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
             // Calm awake idle -> 8 FPS (125ms)
             // Muted or OLED idle sleep -> 1.5 FPS (660ms)
             boolean isHaloActive = audioBlend > 0.03f;
-            boolean isActiveMotion = isHaloActive || waveBlend > 0.05f || connectBlend < 0.95f
+            boolean isErrorState = (bridgeState == AudioBridgeService.BridgeState.ERROR);
+            boolean isActiveMotion = isHaloActive || waveBlend > 0.05f || (!isErrorState && connectBlend < 0.95f)
                     || exprBlend > 0.05f || blinking || pointerDown
                     || SystemClock.uptimeMillis() < hudExpireTime;
             boolean isDeepRest = (sleepBlend > 0.95f || muteBlend > 0.95f) && !isActiveMotion;
@@ -414,18 +446,26 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
                 if (pointerDown && !longPressTriggered) {
                     long pressTime = now - pointerDownMs;
                     if (pressTime < 280L) {
-                        float dx = event.getX() - lastTapX;
-                        float dy = event.getY() - lastTapY;
-                        if (now - lastTapUpMs <= DOUBLE_TAP_WINDOW_MS && (dx * dx + dy * dy) < 90f * 90f) {
+                        if (bridgeState == AudioBridgeService.BridgeState.ERROR) {
                             lastTapUpMs = 0L;
                             wakeUp();
                             if (gestureListener != null) {
-                                gestureListener.onDoubleTapMute();
+                                gestureListener.onManualRetry();
                             }
                         } else {
-                            lastTapUpMs = now;
-                            lastTapX = event.getX();
-                            lastTapY = event.getY();
+                            float dx = event.getX() - lastTapX;
+                            float dy = event.getY() - lastTapY;
+                            if (now - lastTapUpMs <= DOUBLE_TAP_WINDOW_MS && (dx * dx + dy * dy) < 90f * 90f) {
+                                lastTapUpMs = 0L;
+                                wakeUp();
+                                if (gestureListener != null) {
+                                    gestureListener.onDoubleTapMute();
+                                }
+                            } else {
+                                lastTapUpMs = now;
+                                lastTapX = event.getX();
+                                lastTapY = event.getY();
+                            }
                         }
                     }
                 }
@@ -756,12 +796,37 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
 
         canvas.restore();
 
-        // 4. Minimal Bottom Mode Hint (fades cleanly to 0 once connected)
-        if (connectBlend < 0.98f) {
-            float hintAlpha = (1f - connectBlend) * (0.55f + 0.25f * breatheWave);
-            textPaint.setAlpha(Math.round(baseAlpha * hintAlpha));
-            textPaint.setTextSize(19f);
-            canvas.drawText(mode.label + " · 等待连接", w * 0.5f + driftX * 0.3f, h - 32f, textPaint);
+        // 4. Minimal Bottom Status Hint (fades cleanly to 0 once connected; hidden while crown HUD is active)
+        if (connectBlend < 0.98f && now >= hudExpireTime) {
+            String liveStatus = statusText;
+            String displayText = (liveStatus != null && !liveStatus.isEmpty())
+                    ? liveStatus
+                    : (mode.label + " · 等待连接");
+            boolean isError = (bridgeState == AudioBridgeService.BridgeState.ERROR);
+            float maxTextWidth = Math.max(120f, w - 36f);
+            float size = 19f;
+            textPaint.setTextSize(size);
+            float measured = textPaint.measureText(displayText);
+            if (measured > maxTextWidth && measured > 0f) {
+                size = Math.max(13.5f, size * (maxTextWidth / measured));
+                textPaint.setTextSize(size);
+            }
+
+            float textCx = w * 0.5f + driftX * 0.3f;
+            if (isError) {
+                float errAlpha = (1f - connectBlend) * 0.92f;
+                textPaint.setAlpha(Math.round(baseAlpha * errAlpha));
+                canvas.drawText(displayText, textCx, h - 46f, textPaint);
+
+                float hintAlpha = (1f - connectBlend) * (0.48f + 0.14f * breatheWave);
+                textPaint.setTextSize(14f);
+                textPaint.setAlpha(Math.round(baseAlpha * hintAlpha));
+                canvas.drawText("轻触屏幕或按侧键重试", textCx, h - 22f, textPaint);
+            } else {
+                float hintAlpha = (1f - connectBlend) * (0.55f + 0.25f * breatheWave);
+                textPaint.setAlpha(Math.round(baseAlpha * hintAlpha));
+                canvas.drawText(displayText, textCx, h - 32f, textPaint);
+            }
         }
 
         // 5. Long-press Return Progress Ring (rounded-square frame matching 368x448 screen)
@@ -947,35 +1012,42 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
     }
 
     private void drawNomiHalo(Canvas canvas, float cx, float cy, float halfW, float halfH, double tSec, float breathe, int baseAlpha) {
-        // A. Subtle connecting comet while waiting for connection
+        // A. Subtle connecting comet while waiting/retrying; paused static dim ring in ERROR state
         if (connectBlend < 0.99f) {
             float disAlpha = 1f - connectBlend;
-            if (cometShader == null) {
-                cometShader = new SweepGradient(
-                        0f, 0f,
-                        new int[]{
-                                Color.argb(0, FG_R, FG_G, FG_B),
-                                Color.argb(0, FG_R, FG_G, FG_B),
-                                Color.argb(95, FG_R, FG_G, FG_B),
-                                Color.argb(235, FG_R, FG_G, FG_B),
-                                Color.argb(0, FG_R, FG_G, FG_B)
-                        },
-                        new float[]{0.0f, 0.55f, 0.82f, 0.97f, 1.0f}
-                );
-            }
-            float rotDeg = (float) ((tSec * 105.0) % 360.0);
-            sweepMatrix.reset();
-            sweepMatrix.setRotate(rotDeg, 0f, 0f);
-            cometShader.setLocalMatrix(sweepMatrix);
-
             ensureCachedStaticSquircle(halfW, halfH);
             canvas.save();
             canvas.translate(cx, cy);
-            haloPaint.setShader(cometShader);
-            haloPaint.setStrokeWidth(3.4f);
-            haloPaint.setAlpha(Math.round(baseAlpha * 0.88f * disAlpha));
-            canvas.drawPath(squircleUnitPath, haloPaint);
-            haloPaint.setShader(null);
+            if (bridgeState == AudioBridgeService.BridgeState.ERROR) {
+                haloPaint.setShader(null);
+                haloPaint.setStrokeWidth(2.4f);
+                haloPaint.setAlpha(Math.round(baseAlpha * 0.24f * disAlpha));
+                canvas.drawPath(squircleUnitPath, haloPaint);
+            } else {
+                if (cometShader == null) {
+                    cometShader = new SweepGradient(
+                            0f, 0f,
+                            new int[]{
+                                    Color.argb(0, FG_R, FG_G, FG_B),
+                                    Color.argb(0, FG_R, FG_G, FG_B),
+                                    Color.argb(95, FG_R, FG_G, FG_B),
+                                    Color.argb(235, FG_R, FG_G, FG_B),
+                                    Color.argb(0, FG_R, FG_G, FG_B)
+                            },
+                            new float[]{0.0f, 0.55f, 0.82f, 0.97f, 1.0f}
+                    );
+                }
+                float rotDeg = (float) ((tSec * 105.0) % 360.0);
+                sweepMatrix.reset();
+                sweepMatrix.setRotate(rotDeg, 0f, 0f);
+                cometShader.setLocalMatrix(sweepMatrix);
+
+                haloPaint.setShader(cometShader);
+                haloPaint.setStrokeWidth(3.4f);
+                haloPaint.setAlpha(Math.round(baseAlpha * 0.88f * disAlpha));
+                canvas.drawPath(squircleUnitPath, haloPaint);
+                haloPaint.setShader(null);
+            }
             canvas.restore();
         }
 
