@@ -8,6 +8,7 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.ServiceConnection;
+import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.os.BatteryManager;
 import android.os.Bundle;
@@ -27,6 +28,8 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
 
     private static final int REQ_RECORD_AUDIO = 101;
     private static final String ACTION_USB_STATE = "android.hardware.usb.action.USB_STATE";
+    private static final String PREFS_NAME = "nomi_watch_prefs";
+    private static final String PREF_SKIN = "skin_id";
 
     private FrameLayout root;
     private ModePickerView modePickerView;
@@ -34,6 +37,7 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
 
     private AudioBridgeService bridgeService;
     private boolean serviceBound = false;
+    private Skin activeSkin = Skin.NOMI;
     private Mode activeMode = Mode.NONE;
     private Mode pendingModeAfterPermission = Mode.NONE;
 
@@ -115,11 +119,26 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         vibrator = (Vibrator) getSystemService(Context.VIBRATOR_SERVICE);
 
+        SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+        activeSkin = Skin.fromId(prefs.getString(PREF_SKIN, Skin.NOMI.id));
+
         root = new FrameLayout(this);
         root.setBackgroundColor(android.graphics.Color.BLACK);
 
         modePickerView = new ModePickerView(this);
+        modePickerView.setSkin(activeSkin);
         modePickerView.setOnModeSelectedListener(this::enterMode);
+        modePickerView.setOnSkinChangedListener(skin -> {
+            activeSkin = skin;
+            getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+                    .edit()
+                    .putString(PREF_SKIN, skin.id)
+                    .apply();
+            vibrateOneShot(14, 130);
+            if (nomiFaceView != null) {
+                nomiFaceView.setSkin(skin);
+            }
+        });
 
         nomiFaceView = createNomiFaceView();
 
@@ -156,6 +175,7 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
 
     private NomiFaceView createNomiFaceView() {
         NomiFaceView view = new NomiFaceView(this);
+        view.setSkin(activeSkin);
         view.setGestureListener(new NomiFaceView.GestureListener() {
             @Override
             public void onDoubleTapMute() {
@@ -248,6 +268,7 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
         vibrateOneShot(22, 150);
 
         modePickerView.setVisibility(View.GONE);
+        nomiFaceView.setSkin(activeSkin);
         nomiFaceView.setMode(mode);
         nomiFaceView.setConnected(false);
         nomiFaceView.setMuted(false);
