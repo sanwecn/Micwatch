@@ -9,6 +9,7 @@
 
 #include <atomic>
 #include <cmath>
+#include <cstdio>
 #include <functional>
 #include <mutex>
 #include <string>
@@ -210,6 +211,9 @@ public:
         }
 
         outMicLevel = std::min(1.0f, rms * 3.5f);
+        if (renderStandby_.load(std::memory_order_relaxed)) {
+            return;
+        }
         size_t maxLat = isWirelessMode ? (srcRate / 5) : (srcRate / 12); // ~200ms wireless, ~83ms USB cap
         ring_.push(pushScratch_, samples, std::max<size_t>(1024, maxLat));
     }
@@ -220,6 +224,24 @@ public:
     }
 
     float getBufferMs() const { return lastBufferMs_.load(std::memory_order_relaxed); }
+
+    bool isRenderStandby() const { return renderStandby_.load(std::memory_order_relaxed); }
+
+    std::wstring getRenderError() const {
+        std::lock_guard<std::mutex> lk(errMtx_);
+        return renderError_;
+    }
+
+    std::wstring getLoopbackError() const {
+        std::lock_guard<std::mutex> lk(errMtx_);
+        return loopbackError_;
+    }
+
+    void retryAudio() {
+        renderReopen_.store(true);
+        loopbackReopen_.store(true);
+        if (renderWakeEvent_) SetEvent(renderWakeEvent_);
+    }
 
     std::atomic<float> speakerGain{1.0f};
 
@@ -234,6 +256,22 @@ private:
             return IsEqualGUID(wfe->SubFormat, kSubtypeIeeeFloat) != 0;
         }
         return false;
+    }
+
+    static std::wstring formatHrError(const wchar_t* prefix, HRESULT hr) {
+        wchar_t buf[160];
+        swprintf_s(buf, L"%s (0x%08lX)", prefix, static_cast<unsigned long>(hr));
+        return buf;
+    }
+
+    void setRenderError(const std::wstring& msg) {
+        std::lock_guard<std::mutex> lk(errMtx_);
+        renderError_ = msg;
+    }
+
+    void setLoopbackError(const std::wstring& msg) {
+        std::lock_guard<std::mutex> lk(errMtx_);
+        loopbackError_ = msg;
     }
 
     void renderLoop() {
@@ -255,6 +293,19 @@ private:
                 devId = outputDeviceId_;
             }
 
+            // Explicit safe standby: never fall back to physical default speaker when output device is unconfirmed
+            if (devId.empty()) {
+                renderStandby_.store(true, std::memory_order_relaxed);
+                setRenderError(L"");
+                lastBufferMs_.store(0.0f, std::memory_order_relaxed);
+                ring_.clear();
+                while (running_.load() && !renderReopen_.load()) {
+                    WaitForSingleObject(wakeEvt, 250);
+                }
+                continue;
+            }
+            renderStandby_.store(false, std::memory_order_relaxed);
+
             IMMDeviceEnumerator* en = nullptr;
             IMMDevice* dev = nullptr;
             IAudioClient* ac = nullptr;
@@ -262,14 +313,16 @@ private:
             WAVEFORMATEX* wf = nullptr;
 
             bool ok = false;
-            if (SUCCEEDED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
-                                           __uuidof(IMMDeviceEnumerator), reinterpret_cast<void**>(&en))) && en) {
-                HRESULT hrDev = devId.empty()
-                    ? en->GetDefaultAudioEndpoint(eRender, eConsole, &dev)
-                    : en->GetDevice(devId.c_str(), &dev);
-                if (SUCCEEDED(hrDev) && dev) {
-                    if (SUCCEEDED(dev->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(&ac))) && ac) {
-                        if (SUCCEEDED(ac->GetMixFormat(&wf)) && wf) {
+            HRESULT lastHr = E_FAIL;
+            lastHr = CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
+                                      __uuidof(IMMDeviceEnumerator), reinterpret_cast<void**>(&en));
+            if (SUCCEEDED(lastHr) && en) {
+                lastHr = en->GetDevice(devId.c_str(), &dev);
+                if (SUCCEEDED(lastHr) && dev) {
+                    lastHr = dev->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(&ac));
+                    if (SUCCEEDED(lastHr) && ac) {
+                        lastHr = ac->GetMixFormat(&wf);
+                        if (SUCCEEDED(lastHr) && wf) {
                             REFERENCE_TIME defPeriod = 0, minPeriod = 0;
                             ac->GetDevicePeriod(&defPeriod, &minPeriod);
                             REFERENCE_TIME bufDur = (minPeriod > 0) ? minPeriod : 100000; // ~10ms low-latency shared
@@ -284,9 +337,16 @@ private:
                                     AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
                                     defPeriod, 0, wf, nullptr);
                             }
-                            if (SUCCEEDED(hrInit) && SUCCEEDED(ac->SetEventHandle(wakeEvt))
-                                && SUCCEEDED(ac->GetService(__uuidof(IAudioRenderClient), reinterpret_cast<void**>(&rc))) && rc) {
-                                ok = SUCCEEDED(ac->Start());
+                            lastHr = hrInit;
+                            if (SUCCEEDED(hrInit)) {
+                                lastHr = ac->SetEventHandle(wakeEvt);
+                                if (SUCCEEDED(lastHr)) {
+                                    lastHr = ac->GetService(__uuidof(IAudioRenderClient), reinterpret_cast<void**>(&rc));
+                                    if (SUCCEEDED(lastHr) && rc) {
+                                        lastHr = ac->Start();
+                                        ok = SUCCEEDED(lastHr);
+                                    }
+                                }
                             }
                         }
                     }
@@ -294,6 +354,7 @@ private:
             }
 
             if (ok) {
+                setRenderError(L"");
                 UINT32 bufFrames = 0;
                 ac->GetBufferSize(&bufFrames);
                 uint32_t dstRate = wf->nSamplesPerSec;
@@ -346,7 +407,8 @@ private:
                 }
                 ac->Stop();
             } else {
-                Sleep(500);
+                setRenderError(formatHrError(L"虚拟麦输出设备初始化失败", lastHr));
+                WaitForSingleObject(wakeEvt, 500);
             }
 
             if (wf) CoTaskMemFree(wf);
@@ -386,21 +448,28 @@ private:
             WAVEFORMATEX* wf = nullptr;
 
             bool ok = false;
-            if (SUCCEEDED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
-                                           __uuidof(IMMDeviceEnumerator), reinterpret_cast<void**>(&en))) && en) {
-                HRESULT hrDev = devId.empty()
+            HRESULT lastHr = E_FAIL;
+            lastHr = CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
+                                      __uuidof(IMMDeviceEnumerator), reinterpret_cast<void**>(&en));
+            if (SUCCEEDED(lastHr) && en) {
+                lastHr = devId.empty()
                     ? en->GetDefaultAudioEndpoint(eRender, eConsole, &dev)
                     : en->GetDevice(devId.c_str(), &dev);
-                if (SUCCEEDED(hrDev) && dev) {
-                    if (SUCCEEDED(dev->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(&ac))) && ac) {
-                        if (SUCCEEDED(ac->GetMixFormat(&wf)) && wf) {
-                            HRESULT hrInit = ac->Initialize(
+                if (SUCCEEDED(lastHr) && dev) {
+                    lastHr = dev->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(&ac));
+                    if (SUCCEEDED(lastHr) && ac) {
+                        lastHr = ac->GetMixFormat(&wf);
+                        if (SUCCEEDED(lastHr) && wf) {
+                            lastHr = ac->Initialize(
                                 AUDCLNT_SHAREMODE_SHARED,
                                 AUDCLNT_STREAMFLAGS_LOOPBACK,
                                 200000, 0, wf, nullptr); // 20ms loopback buffer
-                            if (SUCCEEDED(hrInit)
-                                && SUCCEEDED(ac->GetService(__uuidof(IAudioCaptureClient), reinterpret_cast<void**>(&cc))) && cc) {
-                                ok = SUCCEEDED(ac->Start());
+                            if (SUCCEEDED(lastHr)) {
+                                lastHr = ac->GetService(__uuidof(IAudioCaptureClient), reinterpret_cast<void**>(&cc));
+                                if (SUCCEEDED(lastHr) && cc) {
+                                    lastHr = ac->Start();
+                                    ok = SUCCEEDED(lastHr);
+                                }
                             }
                         }
                     }
@@ -408,6 +477,7 @@ private:
             }
 
             if (ok) {
+                setLoopbackError(L"");
                 uint32_t srcRate = wf->nSamplesPerSec;
                 uint16_t srcCh = wf->nChannels;
                 bool useFloat = isFloatFormat(wf);
@@ -493,7 +563,10 @@ private:
                 }
                 ac->Stop();
             } else {
-                Sleep(400);
+                setLoopbackError(formatHrError(L"电脑内录源初始化失败", lastHr));
+                for (int i = 0; i < 8 && loopbackRunning_.load() && !loopbackReopen_.load(); ++i) {
+                    Sleep(50);
+                }
             }
 
             if (wf) CoTaskMemFree(wf);
@@ -508,12 +581,16 @@ private:
     void stopLoopbackLocked() {
         loopbackRunning_.store(false);
         if (loopbackThread_.joinable()) loopbackThread_.join();
+        setLoopbackError(L"");
     }
 
     std::mutex cfgMtx_;
     std::mutex loopbackMtx_;
+    mutable std::mutex errMtx_;
     std::wstring outputDeviceId_;
     std::wstring loopbackDeviceId_;
+    std::wstring renderError_;
+    std::wstring loopbackError_;
     LoopbackCallback loopbackCb_;
 
     AudioRingBuffer ring_;
@@ -521,6 +598,7 @@ private:
     float gateGain_ = 1.0f;
 
     std::atomic<bool> running_{false};
+    std::atomic<bool> renderStandby_{false};
     std::atomic<bool> renderReopen_{false};
     std::atomic<bool> resetResampler_{false};
     std::atomic<bool> loopbackRunning_{false};

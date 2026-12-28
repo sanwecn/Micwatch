@@ -47,6 +47,13 @@ struct BtDeviceInfo {
     uint64_t btAddr = 0;
 };
 
+enum class AdbState : int {
+    Unknown = 0,
+    Ready = 1,
+    Starting = 2,
+    Missing = 3
+};
+
 struct EngineStatus {
     bool connected = false;
     std::wstring transport = L"未连接";
@@ -58,6 +65,11 @@ struct EngineStatus {
     int sampleRate = 0;
     float bufferMs = 0.0f;
     bool vbcableFound = false;
+    AdbState adbState = AdbState::Unknown;
+    bool outputStandby = false;
+    std::wstring udpBindError;
+    std::wstring wasapiRenderError;
+    std::wstring wasapiLoopbackError;
 };
 
 } // namespace nomi

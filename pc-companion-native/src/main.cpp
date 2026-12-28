@@ -46,10 +46,22 @@ enum ControlIds : int {
     ID_BTN_MUTE = 115,
     ID_BTN_REFRESH = 116,
     ID_BTN_TRAY = 117,
+    ID_BTN_BANNER_PRIMARY = 119,
+    ID_BTN_BANNER_RECHECK = 120,
     ID_TRAY_SHOW = 201,
     ID_TRAY_MUTE = 202,
     ID_TRAY_EXIT = 203
 };
+
+constexpr wchar_t kStandbyPlaceholder[] = L"未检测到 VB-Cable (已暂停输出)";
+constexpr wchar_t kUrlVbCable[] = L"https://vb-audio.com/Cable/";
+constexpr wchar_t kUrlPlatformTools[] = L"https://developer.android.com/tools/releases/platform-tools";
+
+constexpr int kClientWidth = 488;
+constexpr int kBaseClientHeight = 512;
+constexpr int kBannerTop = 152;
+constexpr int kBannerHeight = 56;
+constexpr int kBannerOffset = 66;
 
 // Dark monochrome NOMI palette
 constexpr COLORREF kColBg = RGB(11, 13, 16);       // #0B0D10
@@ -60,6 +72,47 @@ constexpr COLORREF kColSub = RGB(138, 148, 166);   // #8A94A6
 constexpr COLORREF kColOk = RGB(96, 224, 152);
 constexpr COLORREF kColWarn = RGB(240, 176, 80);
 
+// Inline amber recovery banner palette
+constexpr COLORREF kColBannerBg = RGB(27, 23, 16);          // #1B1710
+constexpr COLORREF kColBannerBorder = RGB(124, 88, 32);     // #7C5820
+constexpr COLORREF kColBannerAmber = RGB(245, 185, 66);     // #F5B942
+constexpr COLORREF kColBannerAmberPress = RGB(217, 158, 43);// #D99E2B
+constexpr COLORREF kColBannerTitle = RGB(247, 208, 122);    // #F7D07A
+constexpr COLORREF kColBannerDetail = RGB(199, 169, 107);   // #C7A96B
+constexpr COLORREF kColBannerBtnDarkText = RGB(20, 17, 11); // #14110B
+constexpr COLORREF kColBannerSecBg = RGB(34, 34, 34);       // #222222
+constexpr COLORREF kColBannerSecPress = RGB(48, 48, 48);    // #303030
+constexpr COLORREF kColBannerSecBorder = RGB(68, 68, 68);   // #444444
+constexpr COLORREF kColBannerSecText = RGB(224, 224, 224);  // #E0E0E0
+constexpr COLORREF kColStandbyBg = RGB(36, 29, 18);         // #241D12
+
+enum class BannerIssue : int {
+    None = 0,
+    MissingVbCable,
+    WasapiRenderError,
+    WasapiLoopbackError,
+    UdpPortConflict,
+    MissingAdb
+};
+
+struct BannerContent {
+    BannerIssue issue = BannerIssue::None;
+    std::wstring title;
+    std::wstring detail;
+    std::wstring primaryLabel;
+
+    bool operator==(const BannerContent& o) const {
+        return issue == o.issue && title == o.title
+            && detail == o.detail && primaryLabel == o.primaryLabel;
+    }
+};
+
+struct LayoutItem {
+    HWND hwnd = nullptr;
+    int x = 0;
+    int baseY = 0;
+};
+
 struct AppState {
     HWND hwnd = nullptr;
     HINSTANCE hInst = nullptr;
@@ -67,6 +120,7 @@ struct AppState {
     HFONT hFont = nullptr;
     HFONT hFontBold = nullptr;
     HFONT hFontSmall = nullptr;
+    HFONT hFontBannerTitle = nullptr;
     HBRUSH hBrBg = nullptr;
     HBRUSH hBrCard = nullptr;
     NOTIFYICONDATAW nid{};
@@ -79,13 +133,20 @@ struct AppState {
     std::vector<nomi::AudioDeviceInfo> loopbacks;
     std::vector<nomi::BtDeviceInfo> btDevices;
     bool vbCableFound = false;
+    bool outComboHasStandbyPlaceholder = false;
+    bool outputStandbySelected = false;
 
     nomi::EngineStatus lastStatus;
+    BannerContent banner;
+    bool bannerVisible = false;
+    std::vector<LayoutItem> lowerControls;
+
     float animPhase = 0.0f;
     float smoothMic = 0.0f;
     float smoothSpk = 0.0f;
 
     // Controls
+    HWND btnBannerPrimary = nullptr, btnBannerRecheck = nullptr;
     HWND rbAuto = nullptr, rbUsb = nullptr, rbWifi = nullptr, rbWifiMic = nullptr, rbBt = nullptr;
     HWND cbBt = nullptr, cbOut = nullptr, cbLoop = nullptr;
     HWND slMic = nullptr, slSpk = nullptr;
@@ -183,21 +244,136 @@ void setAutostartEnabled(bool enable) {
     RegCloseKey(hKey);
 }
 
+BannerContent resolveBannerContent(const nomi::EngineStatus& st,
+                                   nomi::ModePref mode,
+                                   bool outputStandbySelected) {
+    BannerContent b;
+    if (!st.vbcableFound && outputStandbySelected) {
+        b.issue = BannerIssue::MissingVbCable;
+        b.title = L"未检测到 VB-Cable 虚拟声卡";
+        b.detail = L"已暂停虚拟麦输出以防止扬声器啸叫";
+        b.primaryLabel = L"去下载 VB-Cable";
+        return b;
+    }
+    if (!st.wasapiRenderError.empty()) {
+        b.issue = BannerIssue::WasapiRenderError;
+        b.title = L"虚拟麦输出设备初始化失败";
+        b.detail = st.wasapiRenderError;
+        b.primaryLabel = L"重试";
+        return b;
+    }
+    if (!st.wasapiLoopbackError.empty()) {
+        b.issue = BannerIssue::WasapiLoopbackError;
+        b.title = L"电脑内录源初始化失败";
+        b.detail = st.wasapiLoopbackError;
+        b.primaryLabel = L"重试";
+        return b;
+    }
+    bool wifiRelevant = (mode == nomi::ModePref::Auto || mode == nomi::ModePref::Wifi || mode == nomi::ModePref::WifiMic);
+    if (!st.udpBindError.empty() && wifiRelevant) {
+        b.issue = BannerIssue::UdpPortConflict;
+        b.title = L"Wi-Fi 端口 UDP 19679 冲突";
+        b.detail = st.udpBindError;
+        b.primaryLabel = L"重试";
+        return b;
+    }
+    bool adbRelevant = (mode == nomi::ModePref::Usb)
+                    || (mode == nomi::ModePref::Auto && !st.connected);
+    if (st.adbState == nomi::AdbState::Missing && adbRelevant) {
+        b.issue = BannerIssue::MissingAdb;
+        b.title = L"未检测到 ADB 工具 (adb.exe)";
+        b.detail = L"请安装 Platform-Tools 或切换 Wi-Fi";
+        b.primaryLabel = L"获取 ADB 工具";
+        return b;
+    }
+    if (!st.vbcableFound) {
+        b.issue = BannerIssue::MissingVbCable;
+        b.title = L"未检测到 VB-Cable 虚拟声卡";
+        b.detail = L"当前为手动输出，建议安装 VB-Cable";
+        b.primaryLabel = L"去下载 VB-Cable";
+        return b;
+    }
+    return b;
+}
+
+void updateBannerState(AppState& app) {
+    BannerContent next = resolveBannerContent(app.lastStatus, app.engine.getMode(), app.outputStandbySelected);
+    bool nextVisible = (next.issue != BannerIssue::None);
+    bool visChanged = (nextVisible != app.bannerVisible);
+    bool contentChanged = !(next == app.banner);
+
+    if (!visChanged && !contentChanged) {
+        return;
+    }
+
+    app.banner = next;
+    if (app.btnBannerPrimary) {
+        SetWindowTextW(app.btnBannerPrimary, next.primaryLabel.c_str());
+    }
+
+    if (visChanged) {
+        app.bannerVisible = nextVisible;
+        int dy = nextVisible ? kBannerOffset : 0;
+
+        if (app.btnBannerPrimary) ShowWindow(app.btnBannerPrimary, nextVisible ? SW_SHOW : SW_HIDE);
+        if (app.btnBannerRecheck) ShowWindow(app.btnBannerRecheck, nextVisible ? SW_SHOW : SW_HIDE);
+
+        if (!app.lowerControls.empty()) {
+            HDWP hdwp = BeginDeferWindowPos(static_cast<int>(app.lowerControls.size()));
+            for (const auto& item : app.lowerControls) {
+                if (hdwp) {
+                    hdwp = DeferWindowPos(hdwp, item.hwnd, nullptr, item.x, item.baseY + dy, 0, 0,
+                                          SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+                }
+            }
+            if (hdwp) EndDeferWindowPos(hdwp);
+        }
+
+        DWORD style = static_cast<DWORD>(GetWindowLongW(app.hwnd, GWL_STYLE));
+        RECT wr{0, 0, kClientWidth, kBaseClientHeight + dy};
+        AdjustWindowRect(&wr, style, FALSE);
+        SetWindowPos(app.hwnd, nullptr, 0, 0, wr.right - wr.left, wr.bottom - wr.top,
+                     SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+        InvalidateRect(app.hwnd, nullptr, TRUE);
+    } else if (nextVisible) {
+        RECT rBanner{0, kBannerTop - 2, kClientWidth, kBannerTop + kBannerHeight + 2};
+        InvalidateRect(app.hwnd, &rBanner, FALSE);
+        if (app.btnBannerPrimary) InvalidateRect(app.btnBannerPrimary, nullptr, FALSE);
+        if (app.btnBannerRecheck) InvalidateRect(app.btnBannerRecheck, nullptr, FALSE);
+    }
+}
+
 void populateDeviceCombos(AppState& app, bool startEngine) {
     app.engine.refreshDevices(app.outputs, app.loopbacks, app.btDevices, app.vbCableFound);
 
-    // Output (Virtual Mic) combo
+    // Output (Virtual Mic) combo: hold in safe standby when VB-Cable is absent
     SendMessageW(app.cbOut, CB_RESETCONTENT, 0, 0);
-    int selOut = 0;
-    for (size_t i = 0; i < app.outputs.size(); ++i) {
-        SendMessageW(app.cbOut, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(app.outputs[i].name.c_str()));
-        if (nomi::containsInsensitive(app.outputs[i].name, L"cable input")) {
-            selOut = static_cast<int>(i);
+    std::wstring outId;
+    if (app.vbCableFound) {
+        app.outComboHasStandbyPlaceholder = false;
+        app.outputStandbySelected = false;
+        int selOut = 0;
+        for (size_t i = 0; i < app.outputs.size(); ++i) {
+            SendMessageW(app.cbOut, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(app.outputs[i].name.c_str()));
+            if (nomi::containsInsensitive(app.outputs[i].name, L"cable input")) {
+                selOut = static_cast<int>(i);
+            }
         }
+        if (!app.outputs.empty()) {
+            SendMessageW(app.cbOut, CB_SETCURSEL, selOut, 0);
+            outId = app.outputs[selOut].id;
+        }
+    } else {
+        app.outComboHasStandbyPlaceholder = true;
+        app.outputStandbySelected = true;
+        SendMessageW(app.cbOut, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(kStandbyPlaceholder));
+        for (size_t i = 0; i < app.outputs.size(); ++i) {
+            SendMessageW(app.cbOut, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(app.outputs[i].name.c_str()));
+        }
+        SendMessageW(app.cbOut, CB_SETCURSEL, 0, 0);
+        outId.clear(); // Empty device ID keeps WasapiAudioSystem in safe standby
     }
-    if (!app.outputs.empty()) {
-        SendMessageW(app.cbOut, CB_SETCURSEL, selOut, 0);
-    }
+    InvalidateRect(app.cbOut, nullptr, TRUE);
 
     // Loopback (PC Speaker -> Watch) combo
     SendMessageW(app.cbLoop, CB_RESETCONTENT, 0, 0);
@@ -230,7 +406,6 @@ void populateDeviceCombos(AppState& app, bool startEngine) {
         SendMessageW(app.cbBt, CB_SETCURSEL, 0, 0);
     }
 
-    std::wstring outId = (!app.outputs.empty()) ? app.outputs[selOut].id : L"";
     std::wstring loopId = (!app.loopbacks.empty()) ? app.loopbacks[selLoop].id : L"";
     if (startEngine) {
         app.engine.start(outId, loopId);
@@ -365,18 +540,11 @@ void drawStatusHeader(HDC hdc, const RECT& rc, const AppState& app) {
     drawBar(78, L"手表麦", app.smoothMic, st.muted ? RGB(100, 108, 120) : RGB(230, 245, 255));
     drawBar(102, L"外放流", app.smoothSpk, RGB(140, 200, 255));
 
-    // Tiny footer line inside card: VB-Cable warning if missing
-    if (!st.vbcableFound) {
-        SetTextColor(mem, kColWarn);
-        RECT rWarn{132, 123, w - 26, 140};
-        DrawTextW(mem, L"提示: 未找到 VB-Cable Input，请确认虚拟声卡已安装", -1, &rWarn,
-                  DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-    } else {
-        SetTextColor(mem, RGB(96, 114, 132));
-        RECT rFoot{132, 123, w - 26, 140};
-        DrawTextW(mem, L"Native C++20 · Event WASAPI · 0 adb.exe 轮询 · 零拷贝", -1, &rFoot,
-                  DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-    }
+    // Engine info footer line inside card (dependency warnings render in the dedicated banner below)
+    SetTextColor(mem, RGB(96, 114, 132));
+    RECT rFoot{132, 123, w - 26, 140};
+    DrawTextW(mem, L"Native C++20 · Event WASAPI · 0 adb.exe 轮询 · 零拷贝", -1, &rFoot,
+              DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
     BitBlt(hdc, 0, 0, w, h, mem, 0, 0, SRCCOPY);
     SelectObject(mem, oldBmp);
@@ -384,31 +552,113 @@ void drawStatusHeader(HDC hdc, const RECT& rc, const AppState& app) {
     DeleteDC(mem);
 }
 
+void drawRecoveryBanner(HDC hdc, const RECT& rc, const AppState& app) {
+    if (!app.bannerVisible || app.banner.issue == BannerIssue::None) return;
+
+    int w = rc.right - rc.left;
+    int h = kBannerHeight;
+    HDC mem = CreateCompatibleDC(hdc);
+    HBITMAP bmp = CreateCompatibleBitmap(hdc, w, h);
+    HGDIOBJ oldBmp = SelectObject(mem, bmp);
+
+    HBRUSH brBg = CreateSolidBrush(kColBg);
+    RECT full{0, 0, w, h};
+    FillRect(mem, &full, brBg);
+    DeleteObject(brBg);
+
+    // Amber rounded banner card (14..w-14, 0..h)
+    HBRUSH brCard = CreateSolidBrush(kColBannerBg);
+    HPEN penBorder = CreatePen(PS_SOLID, 1, kColBannerBorder);
+    HGDIOBJ oldBr = SelectObject(mem, brCard);
+    HGDIOBJ oldPen = SelectObject(mem, penBorder);
+    RoundRect(mem, 14, 0, w - 14, h, 10, 10);
+    SelectObject(mem, oldBr);
+    SelectObject(mem, oldPen);
+    DeleteObject(brCard);
+    DeleteObject(penBorder);
+
+    // Amber warning triangle icon on left (centered around x=34, y=28)
+    POINT tri[3] = {{34, 19}, {43, 35}, {25, 35}};
+    HBRUSH brTri = CreateSolidBrush(kColBannerAmber);
+    HPEN penTri = CreatePen(PS_SOLID, 1, kColBannerAmber);
+    oldBr = SelectObject(mem, brTri);
+    oldPen = SelectObject(mem, penTri);
+    Polygon(mem, tri, 3);
+    SelectObject(mem, oldBr);
+    SelectObject(mem, oldPen);
+    DeleteObject(brTri);
+    DeleteObject(penTri);
+
+    // Exclamation mark inside triangle
+    HBRUSH brExcl = CreateSolidBrush(kColBannerBtnDarkText);
+    RECT rStem{33, 24, 35, 30};
+    RECT rDot{33, 31, 35, 33};
+    FillRect(mem, &rStem, brExcl);
+    FillRect(mem, &rDot, brExcl);
+    DeleteObject(brExcl);
+
+    // Two concise text lines to the left of the action buttons
+    SetBkMode(mem, TRANSPARENT);
+    int textRight = w - 202;
+    SelectObject(mem, app.hFontBannerTitle);
+    SetTextColor(mem, kColBannerTitle);
+    RECT rTitle{50, 9, textRight, 27};
+    DrawTextW(mem, app.banner.title.c_str(), -1, &rTitle,
+              DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+    SelectObject(mem, app.hFontSmall);
+    SetTextColor(mem, kColBannerDetail);
+    RECT rDetail{50, 29, textRight, 47};
+    DrawTextW(mem, app.banner.detail.c_str(), -1, &rDetail,
+              DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+    BitBlt(hdc, 0, kBannerTop, w, h, mem, 0, 0, SRCCOPY);
+    SelectObject(mem, oldBmp);
+    DeleteObject(bmp);
+    DeleteDC(mem);
+}
+
 void createUiControls(HWND hwnd, AppState& app) {
+    app.lowerControls.clear();
+    auto trackLower = [&](HWND ctl, int x, int y) {
+        app.lowerControls.push_back({ctl, x, y});
+        return ctl;
+    };
+
     auto mkLabel = [&](int x, int y, int w, int h, const wchar_t* text, HFONT font = nullptr) {
         HWND ctl = CreateWindowExW(0, L"STATIC", text, WS_CHILD | WS_VISIBLE | SS_LEFT,
                                    x, y, w, h, hwnd, nullptr, app.hInst, nullptr);
         SendMessageW(ctl, WM_SETFONT, reinterpret_cast<WPARAM>(font ? font : app.hFont), TRUE);
-        return ctl;
+        return trackLower(ctl, x, y);
     };
+
+    // Inline recovery banner buttons (initially hidden; shown when bannerVisible == true)
+    app.btnBannerPrimary = CreateWindowExW(0, L"BUTTON", L"去下载 VB-Cable",
+        WS_CHILD | WS_TABSTOP | BS_OWNERDRAW,
+        292, kBannerTop + 14, 102, 28, hwnd, reinterpret_cast<HMENU>(ID_BTN_BANNER_PRIMARY), app.hInst, nullptr);
+    app.btnBannerRecheck = CreateWindowExW(0, L"BUTTON", L"重新检测",
+        WS_CHILD | WS_TABSTOP | BS_OWNERDRAW,
+        400, kBannerTop + 14, 66, 28, hwnd, reinterpret_cast<HMENU>(ID_BTN_BANNER_RECHECK), app.hInst, nullptr);
+    SendMessageW(app.btnBannerPrimary, WM_SETFONT, reinterpret_cast<WPARAM>(app.hFontSmall), TRUE);
+    SendMessageW(app.btnBannerRecheck, WM_SETFONT, reinterpret_cast<WPARAM>(app.hFontSmall), TRUE);
 
     // Mode Section (y = 160)
     mkLabel(18, 160, 440, 20, L"连接模式", app.hFontBold);
-    app.rbAuto = CreateWindowExW(0, L"BUTTON", L"自动",
+    app.rbAuto = trackLower(CreateWindowExW(0, L"BUTTON", L"自动",
         WS_CHILD | WS_VISIBLE | WS_GROUP | BS_AUTORADIOBUTTON,
-        16, 184, 54, 22, hwnd, reinterpret_cast<HMENU>(ID_RADIO_AUTO), app.hInst, nullptr);
-    app.rbUsb = CreateWindowExW(0, L"BUTTON", L"USB 有线",
+        16, 184, 54, 22, hwnd, reinterpret_cast<HMENU>(ID_RADIO_AUTO), app.hInst, nullptr), 16, 184);
+    app.rbUsb = trackLower(CreateWindowExW(0, L"BUTTON", L"USB 有线",
         WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON,
-        74, 184, 82, 22, hwnd, reinterpret_cast<HMENU>(ID_RADIO_USB), app.hInst, nullptr);
-    app.rbWifi = CreateWindowExW(0, L"BUTTON", L"Wi-Fi 项链",
+        74, 184, 82, 22, hwnd, reinterpret_cast<HMENU>(ID_RADIO_USB), app.hInst, nullptr), 74, 184);
+    app.rbWifi = trackLower(CreateWindowExW(0, L"BUTTON", L"Wi-Fi 项链",
         WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON,
-        160, 184, 92, 22, hwnd, reinterpret_cast<HMENU>(ID_RADIO_WIFI), app.hInst, nullptr);
-    app.rbWifiMic = CreateWindowExW(0, L"BUTTON", L"Wi-Fi 无外放",
+        160, 184, 92, 22, hwnd, reinterpret_cast<HMENU>(ID_RADIO_WIFI), app.hInst, nullptr), 160, 184);
+    app.rbWifiMic = trackLower(CreateWindowExW(0, L"BUTTON", L"Wi-Fi 无外放",
         WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON,
-        256, 184, 106, 22, hwnd, reinterpret_cast<HMENU>(ID_RADIO_WIFI_MIC), app.hInst, nullptr);
-    app.rbBt = CreateWindowExW(0, L"BUTTON", L"蓝牙纯麦",
+        256, 184, 106, 22, hwnd, reinterpret_cast<HMENU>(ID_RADIO_WIFI_MIC), app.hInst, nullptr), 256, 184);
+    app.rbBt = trackLower(CreateWindowExW(0, L"BUTTON", L"蓝牙纯麦",
         WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON,
-        366, 184, 86, 22, hwnd, reinterpret_cast<HMENU>(ID_RADIO_BT), app.hInst, nullptr);
+        366, 184, 86, 22, hwnd, reinterpret_cast<HMENU>(ID_RADIO_BT), app.hInst, nullptr), 366, 184);
 
     for (HWND rb : {app.rbAuto, app.rbUsb, app.rbWifi, app.rbWifiMic, app.rbBt}) {
         SendMessageW(rb, WM_SETFONT, reinterpret_cast<WPARAM>(app.hFont), TRUE);
@@ -418,53 +668,53 @@ void createUiControls(HWND hwnd, AppState& app) {
 
     // Bluetooth device selector (y = 214)
     mkLabel(18, 218, 96, 20, L"蓝牙手表设备:");
-    app.cbBt = CreateWindowExW(0, L"COMBOBOX", nullptr,
+    app.cbBt = trackLower(CreateWindowExW(0, L"COMBOBOX", nullptr,
         WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_VSCROLL,
-        118, 214, 348, 200, hwnd, reinterpret_cast<HMENU>(ID_COMBO_BT), app.hInst, nullptr);
+        118, 214, 348, 200, hwnd, reinterpret_cast<HMENU>(ID_COMBO_BT), app.hInst, nullptr), 118, 214);
     SendMessageW(app.cbBt, WM_SETFONT, reinterpret_cast<WPARAM>(app.hFont), TRUE);
 
     // Audio routing section (y = 254)
     mkLabel(18, 252, 440, 20, L"音频路由 (原生 WASAPI)", app.hFontBold);
 
     mkLabel(18, 280, 96, 20, L"虚拟麦输出:");
-    app.cbOut = CreateWindowExW(0, L"COMBOBOX", nullptr,
-        WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_VSCROLL,
-        118, 276, 348, 240, hwnd, reinterpret_cast<HMENU>(ID_COMBO_OUT), app.hInst, nullptr);
+    app.cbOut = trackLower(CreateWindowExW(0, L"COMBOBOX", nullptr,
+        WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS | WS_VSCROLL,
+        118, 276, 348, 240, hwnd, reinterpret_cast<HMENU>(ID_COMBO_OUT), app.hInst, nullptr), 118, 276);
     SendMessageW(app.cbOut, WM_SETFONT, reinterpret_cast<WPARAM>(app.hFont), TRUE);
 
     mkLabel(18, 314, 96, 20, L"电脑内录源:");
-    app.cbLoop = CreateWindowExW(0, L"COMBOBOX", nullptr,
+    app.cbLoop = trackLower(CreateWindowExW(0, L"COMBOBOX", nullptr,
         WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_VSCROLL,
-        118, 310, 348, 240, hwnd, reinterpret_cast<HMENU>(ID_COMBO_LOOP), app.hInst, nullptr);
+        118, 310, 348, 240, hwnd, reinterpret_cast<HMENU>(ID_COMBO_LOOP), app.hInst, nullptr), 118, 310);
     SendMessageW(app.cbLoop, WM_SETFONT, reinterpret_cast<WPARAM>(app.hFont), TRUE);
 
     // Gain sliders (y = 352)
     mkLabel(18, 354, 96, 20, L"软件麦增益:");
-    app.slMic = CreateWindowExW(0, TRACKBAR_CLASSW, nullptr,
+    app.slMic = trackLower(CreateWindowExW(0, TRACKBAR_CLASSW, nullptr,
         WS_CHILD | WS_VISIBLE | TBS_HORZ | TBS_NOTICKS,
-        118, 350, 285, 26, hwnd, reinterpret_cast<HMENU>(ID_SLIDER_MIC), app.hInst, nullptr);
+        118, 350, 285, 26, hwnd, reinterpret_cast<HMENU>(ID_SLIDER_MIC), app.hInst, nullptr), 118, 350);
     SendMessageW(app.slMic, TBM_SETRANGE, TRUE, MAKELPARAM(5, 40));
     SendMessageW(app.slMic, TBM_SETPOS, TRUE, 10);
     app.lblMicVal = mkLabel(410, 354, 56, 20, L"1.0x");
 
     mkLabel(18, 386, 96, 20, L"手表外放音量:");
-    app.slSpk = CreateWindowExW(0, TRACKBAR_CLASSW, nullptr,
+    app.slSpk = trackLower(CreateWindowExW(0, TRACKBAR_CLASSW, nullptr,
         WS_CHILD | WS_VISIBLE | TBS_HORZ | TBS_NOTICKS,
-        118, 382, 285, 26, hwnd, reinterpret_cast<HMENU>(ID_SLIDER_SPK), app.hInst, nullptr);
+        118, 382, 285, 26, hwnd, reinterpret_cast<HMENU>(ID_SLIDER_SPK), app.hInst, nullptr), 118, 382);
     SendMessageW(app.slSpk, TBM_SETRANGE, TRUE, MAKELPARAM(2, 20));
     SendMessageW(app.slSpk, TBM_SETPOS, TRUE, 10);
     app.lblSpkVal = mkLabel(410, 386, 56, 20, L"1.0x");
 
     // Checkboxes (y = 422)
-    app.chkGate = CreateWindowExW(0, L"BUTTON", L"底噪门限",
+    app.chkGate = trackLower(CreateWindowExW(0, L"BUTTON", L"底噪门限",
         WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
-        18, 422, 110, 22, hwnd, reinterpret_cast<HMENU>(ID_CHK_GATE), app.hInst, nullptr);
-    app.chkEcho = CreateWindowExW(0, L"BUTTON", L"防回声互锁 (Wi-Fi)",
+        18, 422, 110, 22, hwnd, reinterpret_cast<HMENU>(ID_CHK_GATE), app.hInst, nullptr), 18, 422);
+    app.chkEcho = trackLower(CreateWindowExW(0, L"BUTTON", L"防回声互锁 (Wi-Fi)",
         WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
-        142, 422, 165, 22, hwnd, reinterpret_cast<HMENU>(ID_CHK_ECHO), app.hInst, nullptr);
-    app.chkAutostart = CreateWindowExW(0, L"BUTTON", L"开机自启(静默托盘)",
+        142, 422, 165, 22, hwnd, reinterpret_cast<HMENU>(ID_CHK_ECHO), app.hInst, nullptr), 142, 422);
+    app.chkAutostart = trackLower(CreateWindowExW(0, L"BUTTON", L"开机自启(静默托盘)",
         WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
-        318, 422, 152, 22, hwnd, reinterpret_cast<HMENU>(ID_CHK_AUTOSTART), app.hInst, nullptr);
+        318, 422, 152, 22, hwnd, reinterpret_cast<HMENU>(ID_CHK_AUTOSTART), app.hInst, nullptr), 318, 422);
 
     for (HWND c : {app.chkGate, app.chkEcho, app.chkAutostart}) {
         SendMessageW(c, WM_SETFONT, reinterpret_cast<WPARAM>(app.hFont), TRUE);
@@ -475,16 +725,16 @@ void createUiControls(HWND hwnd, AppState& app) {
         SendMessageW(app.chkAutostart, BM_SETCHECK, BST_CHECKED, 0);
     }
 
-    // Bottom buttons (y = 462)
-    app.btnMute = CreateWindowExW(0, L"BUTTON", L"静音切换",
+    // Bottom buttons (y = 460)
+    app.btnMute = trackLower(CreateWindowExW(0, L"BUTTON", L"静音切换",
         WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-        18, 460, 140, 32, hwnd, reinterpret_cast<HMENU>(ID_BTN_MUTE), app.hInst, nullptr);
-    app.btnRefresh = CreateWindowExW(0, L"BUTTON", L"刷新设备",
+        18, 460, 140, 32, hwnd, reinterpret_cast<HMENU>(ID_BTN_MUTE), app.hInst, nullptr), 18, 460);
+    app.btnRefresh = trackLower(CreateWindowExW(0, L"BUTTON", L"刷新设备",
         WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-        172, 460, 140, 32, hwnd, reinterpret_cast<HMENU>(ID_BTN_REFRESH), app.hInst, nullptr);
-    app.btnTray = CreateWindowExW(0, L"BUTTON", L"隐藏到托盘",
+        172, 460, 140, 32, hwnd, reinterpret_cast<HMENU>(ID_BTN_REFRESH), app.hInst, nullptr), 172, 460);
+    app.btnTray = trackLower(CreateWindowExW(0, L"BUTTON", L"隐藏到托盘",
         WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-        326, 460, 140, 32, hwnd, reinterpret_cast<HMENU>(ID_BTN_TRAY), app.hInst, nullptr);
+        326, 460, 140, 32, hwnd, reinterpret_cast<HMENU>(ID_BTN_TRAY), app.hInst, nullptr), 326, 460);
 
     for (HWND b : {app.btnMute, app.btnRefresh, app.btnTray}) {
         SendMessageW(b, WM_SETFONT, reinterpret_cast<WPARAM>(app.hFont), TRUE);
@@ -551,6 +801,99 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         break;
     }
 
+    case WM_MEASUREITEM: {
+        auto* mis = reinterpret_cast<MEASUREITEMSTRUCT*>(lParam);
+        if (mis && mis->CtlID == ID_COMBO_OUT) {
+            mis->itemHeight = 20;
+            return TRUE;
+        }
+        break;
+    }
+
+    case WM_DRAWITEM: {
+        auto* dis = reinterpret_cast<DRAWITEMSTRUCT*>(lParam);
+        if (!app || !dis) break;
+
+        if (dis->CtlID == ID_BTN_BANNER_PRIMARY || dis->CtlID == ID_BTN_BANNER_RECHECK) {
+            bool isPrimary = (dis->CtlID == ID_BTN_BANNER_PRIMARY);
+            bool pressed = (dis->itemState & ODS_SELECTED) != 0;
+            RECT r = dis->rcItem;
+
+            HBRUSH brParent = CreateSolidBrush(kColBannerBg);
+            FillRect(dis->hDC, &r, brParent);
+            DeleteObject(brParent);
+
+            COLORREF bgCol = isPrimary
+                ? (pressed ? kColBannerAmberPress : kColBannerAmber)
+                : (pressed ? kColBannerSecPress : kColBannerSecBg);
+            COLORREF borderCol = isPrimary ? bgCol : kColBannerSecBorder;
+            COLORREF textCol = isPrimary ? kColBannerBtnDarkText : kColBannerSecText;
+
+            HBRUSH br = CreateSolidBrush(bgCol);
+            HPEN pen = CreatePen(PS_SOLID, 1, borderCol);
+            HGDIOBJ oldBr = SelectObject(dis->hDC, br);
+            HGDIOBJ oldPen = SelectObject(dis->hDC, pen);
+            RoundRect(dis->hDC, r.left, r.top, r.right, r.bottom, 6, 6);
+            SelectObject(dis->hDC, oldBr);
+            SelectObject(dis->hDC, oldPen);
+            DeleteObject(br);
+            DeleteObject(pen);
+
+            wchar_t text[64]{};
+            GetWindowTextW(dis->hwndItem, text, 64);
+            SetBkMode(dis->hDC, TRANSPARENT);
+            SetTextColor(dis->hDC, textCol);
+            SelectObject(dis->hDC, isPrimary ? app->hFontBannerTitle : app->hFontSmall);
+            DrawTextW(dis->hDC, text, -1, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+
+            if (dis->itemState & ODS_FOCUS) {
+                RECT rf = r;
+                InflateRect(&rf, -3, -3);
+                DrawFocusRect(dis->hDC, &rf);
+            }
+            return TRUE;
+        }
+
+        if (dis->CtlID == ID_COMBO_OUT) {
+            RECT r = dis->rcItem;
+            bool isStandbyItem = app->outComboHasStandbyPlaceholder && (dis->itemID == 0);
+            bool isComboEdit = (dis->itemState & ODS_COMBOBOXEDIT) != 0;
+            bool isSelected = (dis->itemState & ODS_SELECTED) != 0;
+
+            COLORREF bgCol = RGB(243, 243, 243);
+            COLORREF textCol = RGB(17, 17, 17);
+            if (isStandbyItem && (isComboEdit || !isSelected)) {
+                bgCol = kColStandbyBg;
+                textCol = kColBannerAmber;
+            } else if (isSelected && !isComboEdit) {
+                bgCol = GetSysColor(COLOR_HIGHLIGHT);
+                textCol = GetSysColor(COLOR_HIGHLIGHTTEXT);
+            }
+
+            HBRUSH br = CreateSolidBrush(bgCol);
+            FillRect(dis->hDC, &r, br);
+            DeleteObject(br);
+
+            if (dis->itemID != static_cast<UINT>(-1)) {
+                int len = static_cast<int>(SendMessageW(dis->hwndItem, CB_GETLBTEXTLEN, dis->itemID, 0));
+                if (len > 0) {
+                    std::wstring txt(static_cast<size_t>(len), L'\0');
+                    SendMessageW(dis->hwndItem, CB_GETLBTEXT, dis->itemID, reinterpret_cast<LPARAM>(txt.data()));
+                    RECT rt = r;
+                    rt.left += 6;
+                    rt.right -= 4;
+                    SetBkMode(dis->hDC, TRANSPARENT);
+                    SetTextColor(dis->hDC, textCol);
+                    SelectObject(dis->hDC, app->hFont);
+                    DrawTextW(dis->hDC, txt.c_str(), -1, &rt,
+                              DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+                }
+            }
+            return TRUE;
+        }
+        break;
+    }
+
     case WM_PAINT: {
         PAINTSTRUCT ps{};
         HDC hdc = BeginPaint(hwnd, &ps);
@@ -558,6 +901,9 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             RECT rc{};
             GetClientRect(hwnd, &rc);
             drawStatusHeader(hdc, rc, *app);
+            if (app->bannerVisible) {
+                drawRecoveryBanner(hdc, rc, *app);
+            }
         }
         EndPaint(hwnd, &ps);
         return 0;
@@ -569,6 +915,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             app->animPhase += 0.06f;
             app->smoothMic += (app->lastStatus.micLevel - app->smoothMic) * 0.35f;
             app->smoothSpk += (app->lastStatus.spkLevel - app->smoothSpk) * 0.35f;
+            updateBannerState(*app);
             RECT rc{};
             GetClientRect(hwnd, &rc);
             rc.bottom = 152;
@@ -604,18 +951,50 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         int code = HIWORD(wParam);
 
         switch (id) {
-        case ID_RADIO_AUTO:     app->engine.setMode(nomi::ModePref::Auto); break;
-        case ID_RADIO_USB:      app->engine.setMode(nomi::ModePref::Usb); break;
-        case ID_RADIO_WIFI:     app->engine.setMode(nomi::ModePref::Wifi); break;
-        case ID_RADIO_WIFI_MIC: app->engine.setMode(nomi::ModePref::WifiMic); break;
-        case ID_RADIO_BT:       app->engine.setMode(nomi::ModePref::Bluetooth); break;
+        case ID_RADIO_AUTO:
+            app->engine.setMode(nomi::ModePref::Auto);
+            app->lastStatus = app->engine.getStatus();
+            updateBannerState(*app);
+            break;
+        case ID_RADIO_USB:
+            app->engine.setMode(nomi::ModePref::Usb);
+            app->lastStatus = app->engine.getStatus();
+            updateBannerState(*app);
+            break;
+        case ID_RADIO_WIFI:
+            app->engine.setMode(nomi::ModePref::Wifi);
+            app->lastStatus = app->engine.getStatus();
+            updateBannerState(*app);
+            break;
+        case ID_RADIO_WIFI_MIC:
+            app->engine.setMode(nomi::ModePref::WifiMic);
+            app->lastStatus = app->engine.getStatus();
+            updateBannerState(*app);
+            break;
+        case ID_RADIO_BT:
+            app->engine.setMode(nomi::ModePref::Bluetooth);
+            app->lastStatus = app->engine.getStatus();
+            updateBannerState(*app);
+            break;
 
         case ID_COMBO_OUT:
             if (code == CBN_SELCHANGE) {
                 int sel = static_cast<int>(SendMessageW(app->cbOut, CB_GETCURSEL, 0, 0));
-                if (sel >= 0 && static_cast<size_t>(sel) < app->outputs.size()) {
+                if (app->outComboHasStandbyPlaceholder) {
+                    if (sel == 0) {
+                        app->outputStandbySelected = true;
+                        app->engine.setOutputDevice(L"");
+                    } else if (sel > 0 && static_cast<size_t>(sel - 1) < app->outputs.size()) {
+                        app->outputStandbySelected = false;
+                        app->engine.setOutputDevice(app->outputs[sel - 1].id);
+                    }
+                } else if (sel >= 0 && static_cast<size_t>(sel) < app->outputs.size()) {
+                    app->outputStandbySelected = false;
                     app->engine.setOutputDevice(app->outputs[sel].id);
                 }
+                InvalidateRect(app->cbOut, nullptr, TRUE);
+                app->lastStatus = app->engine.getStatus();
+                updateBannerState(*app);
             }
             break;
 
@@ -647,6 +1026,34 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             setAutostartEnabled(SendMessageW(app->chkAutostart, BM_GETCHECK, 0, 0) == BST_CHECKED);
             break;
 
+        case ID_BTN_BANNER_PRIMARY:
+            switch (app->banner.issue) {
+            case BannerIssue::MissingVbCable:
+                ShellExecuteW(hwnd, L"open", kUrlVbCable, nullptr, nullptr, SW_SHOWNORMAL);
+                break;
+            case BannerIssue::MissingAdb:
+                ShellExecuteW(hwnd, L"open", kUrlPlatformTools, nullptr, nullptr, SW_SHOWNORMAL);
+                break;
+            case BannerIssue::UdpPortConflict:
+                app->engine.retryWifiBind();
+                break;
+            case BannerIssue::WasapiRenderError:
+            case BannerIssue::WasapiLoopbackError:
+                populateDeviceCombos(*app, false);
+                app->engine.retryAudio();
+                break;
+            case BannerIssue::None:
+                break;
+            }
+            break;
+        case ID_BTN_BANNER_RECHECK:
+            populateDeviceCombos(*app, false);
+            app->engine.reconnectUsb();
+            app->engine.retryWifiBind();
+            app->engine.retryAudio();
+            app->lastStatus = app->engine.getStatus();
+            updateBannerState(*app);
+            break;
         case ID_BTN_MUTE:
         case ID_TRAY_MUTE:
             app->engine.toggleWatchMute();
@@ -654,6 +1061,10 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         case ID_BTN_REFRESH:
             populateDeviceCombos(*app, false);
             app->engine.reconnectUsb();
+            app->engine.retryWifiBind();
+            app->engine.retryAudio();
+            app->lastStatus = app->engine.getStatus();
+            updateBannerState(*app);
             break;
         case ID_BTN_TRAY:
             hideToTray(*app);
@@ -758,6 +1169,9 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow) 
     app.hFontSmall = CreateFontW(-12, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
                                  OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
                                  DEFAULT_PITCH | FF_SWISS, L"Microsoft YaHei UI");
+    app.hFontBannerTitle = CreateFontW(-12, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                                       OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+                                       DEFAULT_PITCH | FF_SWISS, L"Microsoft YaHei UI");
 
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof(wc);
@@ -772,7 +1186,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow) 
     RegisterClassExW(&wc);
 
     DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
-    RECT wr{0, 0, 488, 512};
+    RECT wr{0, 0, kClientWidth, kBaseClientHeight};
     AdjustWindowRect(&wr, style, FALSE);
 
     int winW = wr.right - wr.left;
@@ -787,6 +1201,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow) 
 
     createUiControls(app.hwnd, app);
     populateDeviceCombos(app, true);
+    app.lastStatus = app.engine.getStatus();
+    updateBannerState(app);
 
     // Add system tray icon
     app.nid.cbSize = sizeof(app.nid);
@@ -816,6 +1232,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow) 
     DeleteObject(app.hFont);
     DeleteObject(app.hFontBold);
     DeleteObject(app.hFontSmall);
+    DeleteObject(app.hFontBannerTitle);
     DeleteObject(app.hBrBg);
     DeleteObject(app.hBrCard);
     DestroyIcon(app.hIcon);

@@ -627,12 +627,21 @@ public:
         offlineSinceMs_.store(0);
         ghostUsbSinceMs_.store(0);
         adbRecoveryAttempts_.store(0);
+        adbMissing_.store(false);
         if (!usbConnected_.load()) {
             forceAdbRestartRequested_.store(true);
         }
         usbKick_.fetch_add(1);
         closeSocketAtomic(usbStreamSock_);
         closeSocketAtomic(adbTrackSock_);
+    }
+
+    void retryWifiBind() {
+        wifiBindKick_.fetch_add(1);
+    }
+
+    void retryAudio() {
+        audio_.retryAudio();
     }
 
     void onSystemUsbOrPowerEvent() {
@@ -707,11 +716,27 @@ public:
     EngineStatus getStatus() {
         EngineStatus st;
         st.vbcableFound = vbCableFound_.load();
+        st.outputStandby = audio_.isRenderStandby();
         st.battery = battery_.load();
         st.muted = muted_.load();
         st.micLevel = micLevel_.load();
         st.spkLevel = spkLevel_.load();
         st.bufferMs = audio_.getBufferMs();
+        st.wasapiRenderError = audio_.getRenderError();
+        st.wasapiLoopbackError = audio_.getLoopbackError();
+
+        if (adbReachable_.load()) {
+            st.adbState = AdbState::Ready;
+        } else if (adbMissing_.load()) {
+            st.adbState = AdbState::Missing;
+        } else {
+            st.adbState = AdbState::Starting;
+        }
+
+        {
+            std::lock_guard<std::mutex> lk(statusMtx_);
+            st.udpBindError = udpBindError_;
+        }
 
         if (usbConnected_.load()) {
             st.connected = true;
@@ -740,7 +765,11 @@ public:
             if (m == ModePref::Usb) {
                 std::lock_guard<std::mutex> lk(statusMtx_);
                 if (!adbReachable_.load()) {
-                    st.detail = L"正在拉起 ADB 服务 (127.0.0.1:5037)...";
+                    if (adbMissing_.load()) {
+                        st.detail = L"未找到 adb.exe，请安装 Platform-Tools 或切换 Wi-Fi";
+                    } else {
+                        st.detail = L"正在拉起 ADB 服务 (127.0.0.1:5037)...";
+                    }
                 } else if (!usbSerials_.empty()) {
                     st.detail = L"已识别 USB (" + utf8ToWide(usbSerials_[0]) + L")，等待手表进入 USB 模式...";
                 } else if (!usbDiagState_.empty()) {
@@ -749,8 +778,12 @@ public:
                     st.detail = L"等待 USB 底座连接...";
                 }
             }
-            else if (m == ModePref::Wifi) st.detail = L"局域网搜索手表 Wi-Fi...";
-            else if (m == ModePref::WifiMic) st.detail = L"局域网搜索手表 Wi-Fi (无外放)...";
+            else if (m == ModePref::Wifi) {
+                st.detail = !st.udpBindError.empty() ? st.udpBindError : L"局域网搜索手表 Wi-Fi...";
+            }
+            else if (m == ModePref::WifiMic) {
+                st.detail = !st.udpBindError.empty() ? st.udpBindError : L"局域网搜索手表 Wi-Fi (无外放)...";
+            }
             else if (m == ModePref::Bluetooth) st.detail = L"等待蓝牙 SPP 连接...";
             else {
                 std::lock_guard<std::mutex> lk(statusMtx_);
@@ -891,6 +924,7 @@ private:
         candidates.push_back(L"C:\\platform-tools\\adb.exe");
         candidates.push_back(L"adb.exe");
 
+        bool launched = false;
         for (const auto& path : candidates) {
             if (path != L"adb.exe" && GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) {
                 continue;
@@ -901,12 +935,14 @@ private:
             PROCESS_INFORMATION pi{};
             if (CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE,
                                CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+                launched = true;
                 WaitForSingleObject(pi.hProcess, 4500);
                 CloseHandle(pi.hProcess);
                 CloseHandle(pi.hThread);
                 break;
             }
         }
+        adbMissing_.store(!launched);
     }
 
     /**
@@ -919,13 +955,14 @@ private:
                 Sleep(100);
                 continue;
             }
-            SOCKET s = connectLoopbackPort(ADB_SERVER_PORT, 2000);
+            uint32_t observedKick = usbKick_.load();
+            SOCKET s = connectLoopbackPort(ADB_SERVER_PORT, 1000);
             if (s == INVALID_SOCKET) {
                 adbReachable_.store(false);
                 if (!adbRestarting_.load()) {
                     ensureAdbServer();
                 }
-                for (int i = 0; i < 15 && running_.load(); ++i) Sleep(100);
+                sleepUsbBackoff(1500, observedKick);
                 continue;
             }
             // Disable recv timeout on track-devices so we sleep with 0% CPU until USB plug/unplug
@@ -933,6 +970,7 @@ private:
             setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&noTimeout), sizeof(noTimeout));
             adbTrackSock_.store(s);
             adbReachable_.store(true);
+            adbMissing_.store(false);
 
             if (adbSendRequest(s, "host:track-devices")) {
                 while (running_.load()) {
@@ -1530,130 +1568,159 @@ private:
         }
     }
 
-    void wifiUplinkLoop() {
-        SOCKET s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-        if (s == INVALID_SOCKET) return;
-        DWORD to = 400;
-        setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&to), sizeof(to));
+    void setUdpBindError(const std::wstring& msg) {
+        std::lock_guard<std::mutex> lk(statusMtx_);
+        udpBindError_ = msg;
+    }
 
-        sockaddr_in bindAddr{};
-        bindAddr.sin_family = AF_INET;
-        bindAddr.sin_port = htons(UDP_UPLINK_PORT);
-        bindAddr.sin_addr.s_addr = INADDR_ANY;
-        if (bind(s, reinterpret_cast<sockaddr*>(&bindAddr), sizeof(bindAddr)) != 0) {
-            closesocket(s);
-            return;
+    void sleepWifiBindBackoff(int totalMs, uint32_t observedKick) {
+        for (int elapsed = 0; elapsed < totalMs && running_.load(); elapsed += 50) {
+            if (wifiBindKick_.load() != observedKick) break;
+            Sleep(50);
         }
-        wifiUplinkSock_.store(s);
+    }
 
-        SOCKET dlSock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-        wifiDownlinkSock_.store(dlSock);
-
+    void wifiUplinkLoop() {
         uint8_t rxBuf[2048];
-        ULONGLONG lastRxMs = 0;
 
         while (running_.load()) {
-            sockaddr_in from{};
-            int fromLen = sizeof(from);
-            int n = recvfrom(s, reinterpret_cast<char*>(rxBuf), sizeof(rxBuf), 0,
-                             reinterpret_cast<sockaddr*>(&from), &fromLen);
-
-            ULONGLONG now = GetTickCount64();
-            ModePref m = mode_.load();
-            bool allowWifi = (m == ModePref::Wifi) || (m == ModePref::WifiMic)
-                          || (m == ModePref::Auto && !usbConnected_.load());
-
-            if (n < 6 || !allowWifi) {
-                if (wifiConnected_.load() && (!allowWifi || (now - lastRxMs > 6500))) {
-                    disconnectWifi();
-                }
+            uint32_t observedKick = wifiBindKick_.load();
+            SOCKET s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+            if (s == INVALID_SOCKET) {
+                int err = WSAGetLastError();
+                setUdpBindError(L"UDP 19679 套接字创建失败 (WSA " + std::to_wstring(err) + L")");
+                sleepWifiBindBackoff(2000, observedKick);
                 continue;
             }
+            DWORD to = 400;
+            setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&to), sizeof(to));
 
-            char ipBuf[64]{};
-            inet_ntop(AF_INET, &from.sin_addr, ipBuf, sizeof(ipBuf));
-            setWifiPeer(ipBuf);
-            lastRxMs = now;
-
-            uint8_t type = rxBuf[0];
-            uint8_t flags = rxBuf[1];
-            uint8_t batt = rxBuf[2];
-            uint8_t srKhz = rxBuf[3];
-            bool wantDuplex = (m != ModePref::WifiMic) && ((flags & FLAG_DUPLEX) != 0);
-
-            if (!wifiConnected_.exchange(true)) {
-                audio_.clearMicBuffer();
-                if (wantDuplex) {
-                    wifiDuplexActive_.store(true);
-                    std::wstring lbId;
-                    {
-                        std::lock_guard<std::mutex> lk(cfgMtx_);
-                        lbId = loopbackDeviceId_;
-                    }
-                    audio_.startLoopback(lbId, [this](const int16_t* pcm, size_t cnt, float rms) {
-                        onLoopbackFrame(pcm, cnt, rms);
-                    });
+            sockaddr_in bindAddr{};
+            bindAddr.sin_family = AF_INET;
+            bindAddr.sin_port = htons(UDP_UPLINK_PORT);
+            bindAddr.sin_addr.s_addr = INADDR_ANY;
+            if (bind(s, reinterpret_cast<sockaddr*>(&bindAddr), sizeof(bindAddr)) != 0) {
+                int err = WSAGetLastError();
+                closesocket(s);
+                if (err == WSAEADDRINUSE || err == WSAEACCES) {
+                    setUdpBindError(L"UDP 19679 端口被占用，请关闭冲突程序后重试");
                 } else {
-                    wifiDuplexActive_.store(false);
-                    spkLevel_.store(0.0f);
-                    sendWifiHeartbeat();
+                    setUdpBindError(L"UDP 19679 端口绑定失败 (WSA " + std::to_wstring(err) + L")");
+                }
+                sleepWifiBindBackoff(2000, observedKick);
+                continue;
+            }
+            setUdpBindError(L"");
+            wifiUplinkSock_.store(s);
+
+            SOCKET dlSock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+            wifiDownlinkSock_.store(dlSock);
+
+            ULONGLONG lastRxMs = 0;
+
+            while (running_.load()) {
+                sockaddr_in from{};
+                int fromLen = sizeof(from);
+                int n = recvfrom(s, reinterpret_cast<char*>(rxBuf), sizeof(rxBuf), 0,
+                                 reinterpret_cast<sockaddr*>(&from), &fromLen);
+
+                ULONGLONG now = GetTickCount64();
+                ModePref m = mode_.load();
+                bool allowWifi = (m == ModePref::Wifi) || (m == ModePref::WifiMic)
+                              || (m == ModePref::Auto && !usbConnected_.load());
+
+                if (n < 6 || !allowWifi) {
+                    if (wifiConnected_.load() && (!allowWifi || (now - lastRxMs > 6500))) {
+                        disconnectWifi();
+                    }
+                    continue;
+                }
+
+                char ipBuf[64]{};
+                inet_ntop(AF_INET, &from.sin_addr, ipBuf, sizeof(ipBuf));
+                setWifiPeer(ipBuf);
+                lastRxMs = now;
+
+                uint8_t type = rxBuf[0];
+                uint8_t flags = rxBuf[1];
+                uint8_t batt = rxBuf[2];
+                uint8_t srKhz = rxBuf[3];
+                bool wantDuplex = (m != ModePref::WifiMic) && ((flags & FLAG_DUPLEX) != 0);
+
+                if (!wifiConnected_.exchange(true)) {
+                    audio_.clearMicBuffer();
+                    if (wantDuplex) {
+                        wifiDuplexActive_.store(true);
+                        std::wstring lbId;
+                        {
+                            std::lock_guard<std::mutex> lk(cfgMtx_);
+                            lbId = loopbackDeviceId_;
+                        }
+                        audio_.startLoopback(lbId, [this](const int16_t* pcm, size_t cnt, float rms) {
+                            onLoopbackFrame(pcm, cnt, rms);
+                        });
+                    } else {
+                        wifiDuplexActive_.store(false);
+                        spkLevel_.store(0.0f);
+                        sendWifiHeartbeat();
+                        lastDownlinkSentMs_.store(now, std::memory_order_relaxed);
+                    }
+                } else if (wantDuplex != wifiDuplexActive_.load()) {
+                    if (wantDuplex) {
+                        wifiDuplexActive_.store(true);
+                        std::wstring lbId;
+                        {
+                            std::lock_guard<std::mutex> lk(cfgMtx_);
+                            lbId = loopbackDeviceId_;
+                        }
+                        audio_.startLoopback(lbId, [this](const int16_t* pcm, size_t cnt, float rms) {
+                            onLoopbackFrame(pcm, cnt, rms);
+                        });
+                    } else {
+                        wifiDuplexActive_.store(false);
+                        audio_.stopLoopback();
+                        spkLevel_.store(0.0f);
+                    }
+                }
+
+                // In Wi-Fi no-speaker mode (loopback stopped), send lightweight 6-byte keepalive every 1.2s
+                // so the watch's 6.5s peer watchdog stays alive with zero PC audio capture overhead.
+                if (!wantDuplex && (now - lastDownlinkSentMs_.load(std::memory_order_relaxed)) >= 1200) {
                     lastDownlinkSentMs_.store(now, std::memory_order_relaxed);
+                    sendWifiHeartbeat();
                 }
-            } else if (wantDuplex != wifiDuplexActive_.load()) {
-                if (wantDuplex) {
-                    wifiDuplexActive_.store(true);
-                    std::wstring lbId;
-                    {
-                        std::lock_guard<std::mutex> lk(cfgMtx_);
-                        lbId = loopbackDeviceId_;
+
+                battery_.store(batt);
+                muted_.store((flags & FLAG_MUTED) != 0);
+
+                if (type == TYPE_MIC_AUDIO && n > 6) {
+                    bool echoBlocked = wantDuplex
+                                    && echoInterlock_.load(std::memory_order_relaxed)
+                                    && ((now - lastDownlinkActiveMs_.load(std::memory_order_relaxed)) < 420);
+                    if (echoBlocked) {
+                        micLevel_.store(0.0f, std::memory_order_relaxed);
+                    } else {
+                        uint32_t sr = (srKhz > 0) ? (static_cast<uint32_t>(srKhz) * 1000u) : 16000u;
+                        float lvl = 0.0f;
+                        audio_.pushWatchMicPcm(
+                            reinterpret_cast<const int16_t*>(rxBuf + 6),
+                            static_cast<size_t>(n - 6) / 2,
+                            sr,
+                            true,
+                            micGain_.load(std::memory_order_relaxed),
+                            noiseGate_.load(std::memory_order_relaxed),
+                            lvl);
+                        micLevel_.store(lvl, std::memory_order_relaxed);
                     }
-                    audio_.startLoopback(lbId, [this](const int16_t* pcm, size_t cnt, float rms) {
-                        onLoopbackFrame(pcm, cnt, rms);
-                    });
-                } else {
-                    wifiDuplexActive_.store(false);
-                    audio_.stopLoopback();
-                    spkLevel_.store(0.0f);
-                }
-            }
-
-            // In Wi-Fi no-speaker mode (loopback stopped), send lightweight 6-byte keepalive every 1.2s
-            // so the watch's 6.5s peer watchdog stays alive with zero PC audio capture overhead.
-            if (!wantDuplex && (now - lastDownlinkSentMs_.load(std::memory_order_relaxed)) >= 1200) {
-                lastDownlinkSentMs_.store(now, std::memory_order_relaxed);
-                sendWifiHeartbeat();
-            }
-
-            battery_.store(batt);
-            muted_.store((flags & FLAG_MUTED) != 0);
-
-            if (type == TYPE_MIC_AUDIO && n > 6) {
-                bool echoBlocked = wantDuplex
-                                && echoInterlock_.load(std::memory_order_relaxed)
-                                && ((now - lastDownlinkActiveMs_.load(std::memory_order_relaxed)) < 420);
-                if (echoBlocked) {
+                } else if (type == TYPE_HEARTBEAT) {
                     micLevel_.store(0.0f, std::memory_order_relaxed);
-                } else {
-                    uint32_t sr = (srKhz > 0) ? (static_cast<uint32_t>(srKhz) * 1000u) : 16000u;
-                    float lvl = 0.0f;
-                    audio_.pushWatchMicPcm(
-                        reinterpret_cast<const int16_t*>(rxBuf + 6),
-                        static_cast<size_t>(n - 6) / 2,
-                        sr,
-                        true,
-                        micGain_.load(std::memory_order_relaxed),
-                        noiseGate_.load(std::memory_order_relaxed),
-                        lvl);
-                    micLevel_.store(lvl, std::memory_order_relaxed);
                 }
-            } else if (type == TYPE_HEARTBEAT) {
-                micLevel_.store(0.0f, std::memory_order_relaxed);
             }
-        }
 
-        disconnectWifi();
-        closeSocketAtomic(wifiDownlinkSock_);
-        closeSocketAtomic(wifiUplinkSock_);
+            disconnectWifi();
+            closeSocketAtomic(wifiDownlinkSock_);
+            closeSocketAtomic(wifiUplinkSock_);
+        }
     }
 
     /**
@@ -1765,7 +1832,9 @@ private:
     std::atomic<bool> forceAdbRestartRequested_{false};
     std::atomic<bool> adbRestarting_{false};
     std::atomic<bool> adbReachable_{false};
+    std::atomic<bool> adbMissing_{false};
     std::atomic<uint32_t> usbKick_{0};
+    std::atomic<uint32_t> wifiBindKick_{0};
 
     std::atomic<bool> usbConnected_{false};
     std::atomic<bool> wifiConnected_{false};
@@ -1803,6 +1872,7 @@ private:
     std::string activeUsbSerial_;
     std::string lastGoodWatchSerial_;
     std::wstring usbDiagState_;
+    std::wstring udpBindError_;
     std::string wifiPeerIp_;
     std::string lastWatchIp_;
 
