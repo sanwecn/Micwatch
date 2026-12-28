@@ -78,7 +78,7 @@ inline int resetAllAdbWinUsbPipes() {
     auto paths = listPresentAdbUsbDevicePaths();
     if (paths.empty()) return 0;
 
-    HMODULE hWinUsb = LoadLibraryW(L"winusb.dll");
+    HMODULE hWinUsb = LoadLibraryExW(L"winusb.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (!hWinUsb) return 0;
 
 #pragma pack(push, 1)
