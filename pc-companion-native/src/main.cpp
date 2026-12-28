@@ -59,6 +59,8 @@ constexpr COLORREF kColText = RGB(234, 244, 255);  // #EAF4FF
 constexpr COLORREF kColSub = RGB(138, 148, 166);   // #8A94A6
 constexpr COLORREF kColOk = RGB(96, 224, 152);
 constexpr COLORREF kColWarn = RGB(240, 176, 80);
+constexpr COLORREF kColFocus = RGB(130, 210, 255);
+constexpr UINT_PTR kFocusSubclassId = 1;
 
 struct AppState {
     HWND hwnd = nullptr;
@@ -92,6 +94,10 @@ struct AppState {
     HWND lblMicVal = nullptr, lblSpkVal = nullptr;
     HWND chkGate = nullptr, chkEcho = nullptr, chkAutostart = nullptr;
     HWND btnMute = nullptr, btnRefresh = nullptr, btnTray = nullptr;
+
+    HWND lastFocus = nullptr;
+    int lastMicPos = 10;
+    int lastSpkPos = 10;
 };
 
 AppState* g_app = nullptr;
@@ -240,7 +246,104 @@ void populateDeviceCombos(AppState& app, bool startEngine) {
     }
 }
 
+bool isFocusableChild(HWND parent, HWND ctl) {
+    return parent && ctl && IsWindow(ctl) && IsChild(parent, ctl)
+        && IsWindowVisible(ctl) && IsWindowEnabled(ctl);
+}
+
+bool getControlFocusRect(HWND parent, HWND ctl, RECT& out) {
+    if (!parent || !ctl || !IsWindow(ctl)) return false;
+    if (!GetWindowRect(ctl, &out)) return false;
+    MapWindowPoints(nullptr, parent, reinterpret_cast<POINT*>(&out), 2);
+    InflateRect(&out, 2, 2);
+    return true;
+}
+
+void invalidateControlFocusRing(HWND parent, HWND ctl) {
+    RECT rc{};
+    if (getControlFocusRect(parent, ctl, rc)) {
+        InflateRect(&rc, 2, 2);
+        InvalidateRect(parent, &rc, TRUE);
+    }
+}
+
+void showKeyboardFocusCues(HWND hwnd) {
+    if (!hwnd) return;
+    LRESULT uiState = SendMessageW(hwnd, WM_QUERYUISTATE, 0, 0);
+    if ((uiState & (UISF_HIDEFOCUS | UISF_HIDEACCEL)) != 0) {
+        SendMessageW(hwnd, WM_CHANGEUISTATE, MAKEWPARAM(UIS_CLEAR, UISF_HIDEFOCUS | UISF_HIDEACCEL), 0);
+        HWND focused = GetFocus();
+        if (focused && IsChild(hwnd, focused)) {
+            invalidateControlFocusRing(hwnd, focused);
+        }
+    }
+}
+
+HWND resolveFocusTarget(const AppState& app) {
+    if (isFocusableChild(app.hwnd, app.lastFocus)) {
+        return app.lastFocus;
+    }
+    for (HWND rb : {app.rbAuto, app.rbUsb, app.rbWifi, app.rbWifiMic, app.rbBt}) {
+        if (isFocusableChild(app.hwnd, rb) && SendMessageW(rb, BM_GETCHECK, 0, 0) == BST_CHECKED) {
+            return rb;
+        }
+    }
+    return isFocusableChild(app.hwnd, app.rbAuto) ? app.rbAuto : nullptr;
+}
+
+void restoreKeyboardFocus(AppState& app, bool showCues) {
+    if (showCues) {
+        showKeyboardFocusCues(app.hwnd);
+    }
+    HWND target = resolveFocusTarget(app);
+    if (target) {
+        app.lastFocus = target;
+        SetFocus(target);
+        invalidateControlFocusRing(app.hwnd, target);
+    }
+}
+
+void drawFocusRing(HDC hdc, HWND hwnd, const AppState& app) {
+    if (!app.uiVisible) return;
+    if ((SendMessageW(hwnd, WM_QUERYUISTATE, 0, 0) & UISF_HIDEFOCUS) != 0) return;
+    HWND focused = GetFocus();
+    if (!focused || !IsChild(hwnd, focused)) return;
+
+    RECT rc{};
+    if (!getControlFocusRect(hwnd, focused, rc)) return;
+
+    HPEN pen = CreatePen(PS_SOLID, 2, kColFocus);
+    HGDIOBJ oldPen = SelectObject(hdc, pen);
+    HGDIOBJ oldBr = SelectObject(hdc, GetStockObject(HOLLOW_BRUSH));
+    RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom, 6, 6);
+    SelectObject(hdc, oldBr);
+    SelectObject(hdc, oldPen);
+    DeleteObject(pen);
+}
+
+LRESULT CALLBACK focusTrackSubclassProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam,
+                                        UINT_PTR uIdSubclass, DWORD_PTR dwRefData) {
+    auto* app = reinterpret_cast<AppState*>(dwRefData);
+    if (uMsg == WM_SETFOCUS && app) {
+        HWND prev = reinterpret_cast<HWND>(wParam);
+        app->lastFocus = hWnd;
+        if (prev && IsChild(app->hwnd, prev)) {
+            invalidateControlFocusRing(app->hwnd, prev);
+        }
+        invalidateControlFocusRing(app->hwnd, hWnd);
+    } else if (uMsg == WM_KILLFOCUS && app) {
+        invalidateControlFocusRing(app->hwnd, hWnd);
+    } else if (uMsg == WM_NCDESTROY) {
+        RemoveWindowSubclass(hWnd, focusTrackSubclassProc, uIdSubclass);
+    }
+    return DefSubclassProc(hWnd, uMsg, wParam, lParam);
+}
+
 void hideToTray(AppState& app) {
+    HWND cur = GetFocus();
+    if (cur && IsChild(app.hwnd, cur)) {
+        app.lastFocus = cur;
+    }
     // Zero-wakeup tray: kill the UI timer completely while hidden!
     KillTimer(app.hwnd, TIMER_UI);
     app.uiVisible = false;
@@ -251,6 +354,7 @@ void restoreFromTray(AppState& app) {
     ShowWindow(app.hwnd, SW_RESTORE);
     SetForegroundWindow(app.hwnd);
     app.uiVisible = true;
+    restoreKeyboardFocus(app, true);
     SetTimer(app.hwnd, TIMER_UI, 60, nullptr);
     InvalidateRect(app.hwnd, nullptr, FALSE);
 }
@@ -392,82 +496,76 @@ void createUiControls(HWND hwnd, AppState& app) {
         return ctl;
     };
 
+    auto mkControl = [&](const wchar_t* cls, const wchar_t* text, DWORD extraStyle,
+                         int x, int y, int w, int h, int id) {
+        HWND ctl = CreateWindowExW(0, cls, text, WS_CHILD | WS_VISIBLE | extraStyle,
+                                   x, y, w, h, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)),
+                                   app.hInst, nullptr);
+        SendMessageW(ctl, WM_SETFONT, reinterpret_cast<WPARAM>(app.hFont), TRUE);
+        SetWindowSubclass(ctl, focusTrackSubclassProc, kFocusSubclassId, reinterpret_cast<DWORD_PTR>(&app));
+        return ctl;
+    };
+
     // Mode Section (y = 160)
     mkLabel(18, 160, 440, 20, L"连接模式", app.hFontBold);
-    app.rbAuto = CreateWindowExW(0, L"BUTTON", L"自动",
-        WS_CHILD | WS_VISIBLE | WS_GROUP | BS_AUTORADIOBUTTON,
-        16, 184, 54, 22, hwnd, reinterpret_cast<HMENU>(ID_RADIO_AUTO), app.hInst, nullptr);
-    app.rbUsb = CreateWindowExW(0, L"BUTTON", L"USB 有线",
-        WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON,
-        74, 184, 82, 22, hwnd, reinterpret_cast<HMENU>(ID_RADIO_USB), app.hInst, nullptr);
-    app.rbWifi = CreateWindowExW(0, L"BUTTON", L"Wi-Fi 项链",
-        WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON,
-        160, 184, 92, 22, hwnd, reinterpret_cast<HMENU>(ID_RADIO_WIFI), app.hInst, nullptr);
-    app.rbWifiMic = CreateWindowExW(0, L"BUTTON", L"Wi-Fi 无外放",
-        WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON,
-        256, 184, 106, 22, hwnd, reinterpret_cast<HMENU>(ID_RADIO_WIFI_MIC), app.hInst, nullptr);
-    app.rbBt = CreateWindowExW(0, L"BUTTON", L"蓝牙纯麦",
-        WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON,
-        366, 184, 86, 22, hwnd, reinterpret_cast<HMENU>(ID_RADIO_BT), app.hInst, nullptr);
+    app.rbAuto = mkControl(L"BUTTON", L"自动(&A)",
+        WS_GROUP | WS_TABSTOP | BS_AUTORADIOBUTTON, 16, 184, 74, 22, ID_RADIO_AUTO);
+    app.rbUsb = mkControl(L"BUTTON", L"&USB 有线",
+        BS_AUTORADIOBUTTON, 92, 184, 82, 22, ID_RADIO_USB);
+    app.rbWifi = mkControl(L"BUTTON", L"&Wi-Fi 项链",
+        BS_AUTORADIOBUTTON, 176, 184, 92, 22, ID_RADIO_WIFI);
+    app.rbWifiMic = mkControl(L"BUTTON", L"W&i-Fi 无外放",
+        BS_AUTORADIOBUTTON, 270, 184, 102, 22, ID_RADIO_WIFI_MIC);
+    app.rbBt = mkControl(L"BUTTON", L"蓝牙纯麦(&B)",
+        BS_AUTORADIOBUTTON, 374, 184, 102, 22, ID_RADIO_BT);
 
     for (HWND rb : {app.rbAuto, app.rbUsb, app.rbWifi, app.rbWifiMic, app.rbBt}) {
-        SendMessageW(rb, WM_SETFONT, reinterpret_cast<WPARAM>(app.hFont), TRUE);
         SetWindowTheme(rb, L"", L"");
     }
     SendMessageW(app.rbAuto, BM_SETCHECK, BST_CHECKED, 0);
 
-    // Bluetooth device selector (y = 214)
-    mkLabel(18, 218, 96, 20, L"蓝牙手表设备:");
-    app.cbBt = CreateWindowExW(0, L"COMBOBOX", nullptr,
-        WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_VSCROLL,
-        118, 214, 348, 200, hwnd, reinterpret_cast<HMENU>(ID_COMBO_BT), app.hInst, nullptr);
-    SendMessageW(app.cbBt, WM_SETFONT, reinterpret_cast<WPARAM>(app.hFont), TRUE);
+    // Bluetooth device selector (y = 214); WS_GROUP closes the mode radio group
+    mkLabel(18, 218, 116, 20, L"蓝牙手表设备(&D):");
+    app.cbBt = mkControl(L"COMBOBOX", nullptr,
+        WS_GROUP | WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL, 138, 214, 328, 200, ID_COMBO_BT);
 
     // Audio routing section (y = 254)
     mkLabel(18, 252, 440, 20, L"音频路由 (原生 WASAPI)", app.hFontBold);
 
-    mkLabel(18, 280, 96, 20, L"虚拟麦输出:");
-    app.cbOut = CreateWindowExW(0, L"COMBOBOX", nullptr,
-        WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_VSCROLL,
-        118, 276, 348, 240, hwnd, reinterpret_cast<HMENU>(ID_COMBO_OUT), app.hInst, nullptr);
-    SendMessageW(app.cbOut, WM_SETFONT, reinterpret_cast<WPARAM>(app.hFont), TRUE);
+    mkLabel(18, 280, 116, 20, L"虚拟麦输出(&O):");
+    app.cbOut = mkControl(L"COMBOBOX", nullptr,
+        WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL, 138, 276, 328, 240, ID_COMBO_OUT);
 
-    mkLabel(18, 314, 96, 20, L"电脑内录源:");
-    app.cbLoop = CreateWindowExW(0, L"COMBOBOX", nullptr,
-        WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_VSCROLL,
-        118, 310, 348, 240, hwnd, reinterpret_cast<HMENU>(ID_COMBO_LOOP), app.hInst, nullptr);
-    SendMessageW(app.cbLoop, WM_SETFONT, reinterpret_cast<WPARAM>(app.hFont), TRUE);
+    mkLabel(18, 314, 116, 20, L"电脑内录源(&L):");
+    app.cbLoop = mkControl(L"COMBOBOX", nullptr,
+        WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL, 138, 310, 328, 240, ID_COMBO_LOOP);
 
     // Gain sliders (y = 352)
-    mkLabel(18, 354, 96, 20, L"软件麦增益:");
-    app.slMic = CreateWindowExW(0, TRACKBAR_CLASSW, nullptr,
-        WS_CHILD | WS_VISIBLE | TBS_HORZ | TBS_NOTICKS,
-        118, 350, 285, 26, hwnd, reinterpret_cast<HMENU>(ID_SLIDER_MIC), app.hInst, nullptr);
+    mkLabel(18, 354, 116, 20, L"软件麦增益(&G):");
+    app.slMic = mkControl(TRACKBAR_CLASSW, nullptr,
+        WS_TABSTOP | TBS_HORZ | TBS_NOTICKS, 138, 350, 266, 26, ID_SLIDER_MIC);
     SendMessageW(app.slMic, TBM_SETRANGE, TRUE, MAKELPARAM(5, 40));
     SendMessageW(app.slMic, TBM_SETPOS, TRUE, 10);
+    app.lastMicPos = 10;
     app.lblMicVal = mkLabel(410, 354, 56, 20, L"1.0x");
 
-    mkLabel(18, 386, 96, 20, L"手表外放音量:");
-    app.slSpk = CreateWindowExW(0, TRACKBAR_CLASSW, nullptr,
-        WS_CHILD | WS_VISIBLE | TBS_HORZ | TBS_NOTICKS,
-        118, 382, 285, 26, hwnd, reinterpret_cast<HMENU>(ID_SLIDER_SPK), app.hInst, nullptr);
+    mkLabel(18, 386, 116, 20, L"手表外放音量(&V):");
+    app.slSpk = mkControl(TRACKBAR_CLASSW, nullptr,
+        WS_TABSTOP | TBS_HORZ | TBS_NOTICKS, 138, 382, 266, 26, ID_SLIDER_SPK);
     SendMessageW(app.slSpk, TBM_SETRANGE, TRUE, MAKELPARAM(2, 20));
     SendMessageW(app.slSpk, TBM_SETPOS, TRUE, 10);
+    app.lastSpkPos = 10;
     app.lblSpkVal = mkLabel(410, 386, 56, 20, L"1.0x");
 
     // Checkboxes (y = 422)
-    app.chkGate = CreateWindowExW(0, L"BUTTON", L"底噪门限",
-        WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
-        18, 422, 110, 22, hwnd, reinterpret_cast<HMENU>(ID_CHK_GATE), app.hInst, nullptr);
-    app.chkEcho = CreateWindowExW(0, L"BUTTON", L"防回声互锁 (Wi-Fi)",
-        WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
-        142, 422, 165, 22, hwnd, reinterpret_cast<HMENU>(ID_CHK_ECHO), app.hInst, nullptr);
-    app.chkAutostart = CreateWindowExW(0, L"BUTTON", L"开机自启(静默托盘)",
-        WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
-        318, 422, 152, 22, hwnd, reinterpret_cast<HMENU>(ID_CHK_AUTOSTART), app.hInst, nullptr);
+    app.chkGate = mkControl(L"BUTTON", L"底噪门限(&N)",
+        WS_TABSTOP | BS_AUTOCHECKBOX, 18, 422, 114, 22, ID_CHK_GATE);
+    app.chkEcho = mkControl(L"BUTTON", L"防回声互锁(&E)(Wi-Fi)",
+        WS_TABSTOP | BS_AUTOCHECKBOX, 136, 422, 166, 22, ID_CHK_ECHO);
+    app.chkAutostart = mkControl(L"BUTTON", L"开机自启(静默托盘)(&S)",
+        WS_TABSTOP | BS_AUTOCHECKBOX, 306, 422, 172, 22, ID_CHK_AUTOSTART);
 
     for (HWND c : {app.chkGate, app.chkEcho, app.chkAutostart}) {
-        SendMessageW(c, WM_SETFONT, reinterpret_cast<WPARAM>(app.hFont), TRUE);
         SetWindowTheme(c, L"", L"");
     }
     SendMessageW(app.chkEcho, BM_SETCHECK, BST_CHECKED, 0);
@@ -476,19 +574,12 @@ void createUiControls(HWND hwnd, AppState& app) {
     }
 
     // Bottom buttons (y = 462)
-    app.btnMute = CreateWindowExW(0, L"BUTTON", L"静音切换",
-        WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-        18, 460, 140, 32, hwnd, reinterpret_cast<HMENU>(ID_BTN_MUTE), app.hInst, nullptr);
-    app.btnRefresh = CreateWindowExW(0, L"BUTTON", L"刷新设备",
-        WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-        172, 460, 140, 32, hwnd, reinterpret_cast<HMENU>(ID_BTN_REFRESH), app.hInst, nullptr);
-    app.btnTray = CreateWindowExW(0, L"BUTTON", L"隐藏到托盘",
-        WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-        326, 460, 140, 32, hwnd, reinterpret_cast<HMENU>(ID_BTN_TRAY), app.hInst, nullptr);
-
-    for (HWND b : {app.btnMute, app.btnRefresh, app.btnTray}) {
-        SendMessageW(b, WM_SETFONT, reinterpret_cast<WPARAM>(app.hFont), TRUE);
-    }
+    app.btnMute = mkControl(L"BUTTON", L"静音切换(&M)",
+        WS_TABSTOP | BS_PUSHBUTTON, 18, 460, 140, 32, ID_BTN_MUTE);
+    app.btnRefresh = mkControl(L"BUTTON", L"刷新设备(&R)",
+        WS_TABSTOP | BS_PUSHBUTTON, 172, 460, 140, 32, ID_BTN_REFRESH);
+    app.btnTray = mkControl(L"BUTTON", L"隐藏到托盘(&H)",
+        WS_TABSTOP | BS_PUSHBUTTON, 326, 460, 140, 32, ID_BTN_TRAY);
 }
 
 void showTrayMenu(AppState& app) {
@@ -558,8 +649,29 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             RECT rc{};
             GetClientRect(hwnd, &rc);
             drawStatusHeader(hdc, rc, *app);
+            drawFocusRing(hdc, hwnd, *app);
         }
         EndPaint(hwnd, &ps);
+        return 0;
+    }
+
+    case WM_ACTIVATE: {
+        if (!app) break;
+        if (LOWORD(wParam) == WA_INACTIVE) {
+            HWND cur = GetFocus();
+            if (cur && IsChild(hwnd, cur)) {
+                app->lastFocus = cur;
+            }
+        } else if (app->uiVisible) {
+            restoreKeyboardFocus(*app, false);
+        }
+        return 0;
+    }
+
+    case WM_SETFOCUS: {
+        if (app && app->uiVisible) {
+            restoreKeyboardFocus(*app, false);
+        }
         return 0;
     }
 
@@ -582,18 +694,24 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         HWND src = reinterpret_cast<HWND>(lParam);
         if (src == app->slMic) {
             int pos = static_cast<int>(SendMessageW(app->slMic, TBM_GETPOS, 0, 0));
-            float val = pos / 10.0f;
-            app->engine.setMicGain(val);
-            wchar_t buf[16];
-            swprintf_s(buf, L"%.1fx", val);
-            SetWindowTextW(app->lblMicVal, buf);
+            if (pos != app->lastMicPos) {
+                app->lastMicPos = pos;
+                float val = pos / 10.0f;
+                app->engine.setMicGain(val);
+                wchar_t buf[16];
+                swprintf_s(buf, L"%.1fx", val);
+                SetWindowTextW(app->lblMicVal, buf);
+            }
         } else if (src == app->slSpk) {
             int pos = static_cast<int>(SendMessageW(app->slSpk, TBM_GETPOS, 0, 0));
-            float val = pos / 10.0f;
-            app->engine.setSpeakerGain(val);
-            wchar_t buf[16];
-            swprintf_s(buf, L"%.1fx", val);
-            SetWindowTextW(app->lblSpkVal, buf);
+            if (pos != app->lastSpkPos) {
+                app->lastSpkPos = pos;
+                float val = pos / 10.0f;
+                app->engine.setSpeakerGain(val);
+                wchar_t buf[16];
+                swprintf_s(buf, L"%.1fx", val);
+                SetWindowTextW(app->lblSpkVal, buf);
+            }
         }
         return 0;
     }
@@ -604,11 +722,26 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         int code = HIWORD(wParam);
 
         switch (id) {
-        case ID_RADIO_AUTO:     app->engine.setMode(nomi::ModePref::Auto); break;
-        case ID_RADIO_USB:      app->engine.setMode(nomi::ModePref::Usb); break;
-        case ID_RADIO_WIFI:     app->engine.setMode(nomi::ModePref::Wifi); break;
-        case ID_RADIO_WIFI_MIC: app->engine.setMode(nomi::ModePref::WifiMic); break;
-        case ID_RADIO_BT:       app->engine.setMode(nomi::ModePref::Bluetooth); break;
+        case IDOK:
+        case IDCANCEL:
+            // Prevent IsDialogMessageW Enter/Escape default commands from dismissing the main window
+            break;
+
+        case ID_RADIO_AUTO:
+            if (code == BN_CLICKED) app->engine.setMode(nomi::ModePref::Auto);
+            break;
+        case ID_RADIO_USB:
+            if (code == BN_CLICKED) app->engine.setMode(nomi::ModePref::Usb);
+            break;
+        case ID_RADIO_WIFI:
+            if (code == BN_CLICKED) app->engine.setMode(nomi::ModePref::Wifi);
+            break;
+        case ID_RADIO_WIFI_MIC:
+            if (code == BN_CLICKED) app->engine.setMode(nomi::ModePref::WifiMic);
+            break;
+        case ID_RADIO_BT:
+            if (code == BN_CLICKED) app->engine.setMode(nomi::ModePref::Bluetooth);
+            break;
 
         case ID_COMBO_OUT:
             if (code == CBN_SELCHANGE) {
@@ -638,25 +771,33 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             break;
 
         case ID_CHK_GATE:
-            app->engine.setNoiseGate(SendMessageW(app->chkGate, BM_GETCHECK, 0, 0) == BST_CHECKED);
+            if (code == BN_CLICKED) {
+                app->engine.setNoiseGate(SendMessageW(app->chkGate, BM_GETCHECK, 0, 0) == BST_CHECKED);
+            }
             break;
         case ID_CHK_ECHO:
-            app->engine.setEchoInterlock(SendMessageW(app->chkEcho, BM_GETCHECK, 0, 0) == BST_CHECKED);
+            if (code == BN_CLICKED) {
+                app->engine.setEchoInterlock(SendMessageW(app->chkEcho, BM_GETCHECK, 0, 0) == BST_CHECKED);
+            }
             break;
         case ID_CHK_AUTOSTART:
-            setAutostartEnabled(SendMessageW(app->chkAutostart, BM_GETCHECK, 0, 0) == BST_CHECKED);
+            if (code == BN_CLICKED) {
+                setAutostartEnabled(SendMessageW(app->chkAutostart, BM_GETCHECK, 0, 0) == BST_CHECKED);
+            }
             break;
 
         case ID_BTN_MUTE:
         case ID_TRAY_MUTE:
-            app->engine.toggleWatchMute();
+            if (code == BN_CLICKED) app->engine.toggleWatchMute();
             break;
         case ID_BTN_REFRESH:
-            populateDeviceCombos(*app, false);
-            app->engine.reconnectUsb();
+            if (code == BN_CLICKED) {
+                populateDeviceCombos(*app, false);
+                app->engine.reconnectUsb();
+            }
             break;
         case ID_BTN_TRAY:
-            hideToTray(*app);
+            if (code == BN_CLICKED) hideToTray(*app);
             break;
         case ID_TRAY_SHOW:
             restoreFromTray(*app);
@@ -804,11 +945,25 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow) 
         ShowWindow(app.hwnd, nCmdShow);
         UpdateWindow(app.hwnd);
         app.uiVisible = true;
+        restoreKeyboardFocus(app, true);
         SetTimer(app.hwnd, TIMER_UI, 60, nullptr);
     }
 
     MSG msg{};
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        if (app.hwnd && (msg.message == WM_KEYDOWN || msg.message == WM_SYSKEYDOWN)) {
+            showKeyboardFocusCues(app.hwnd);
+        }
+        bool comboDropped = false;
+        if (msg.message == WM_KEYDOWN && (msg.wParam == VK_ESCAPE || msg.wParam == VK_RETURN)) {
+            HWND focused = GetFocus();
+            if (focused && (focused == app.cbBt || focused == app.cbOut || focused == app.cbLoop)) {
+                comboDropped = (SendMessageW(focused, CB_GETDROPPEDSTATE, 0, 0) != 0);
+            }
+        }
+        if (!comboDropped && app.hwnd && IsDialogMessageW(app.hwnd, &msg)) {
+            continue;
+        }
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
