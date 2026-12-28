@@ -608,8 +608,7 @@ public:
         } else if (mode == ModePref::WifiMic && wifiConnected_.load()) {
             // Immediately stop PC speaker loopback when switching to Wi-Fi no-speaker mode
             if (wifiDuplexActive_.exchange(false)) {
-                audio_.stopLoopback();
-                spkLevel_.store(0.0f);
+                stopWifiLoopback();
             }
         }
         if (mode == ModePref::Usb || mode == ModePref::Auto) {
@@ -1254,24 +1253,8 @@ private:
                     }
                 }
 
-                battery_.store(pkt.battery);
-                muted_.store((pkt.flags & FLAG_MUTED) != 0);
-
-                if (pkt.type == TYPE_MIC_AUDIO && pkt.payloadLen >= 2) {
-                    uint32_t sr = (pkt.srKhz > 0) ? (static_cast<uint32_t>(pkt.srKhz) * 1000u) : 48000u;
-                    float lvl = 0.0f;
-                    audio_.pushWatchMicPcm(
-                        reinterpret_cast<const int16_t*>(pkt.payload),
-                        pkt.payloadLen / 2,
-                        sr,
-                        false, // USB ultra-low-latency path (~14ms target buffer)
-                        micGain_.load(std::memory_order_relaxed),
-                        noiseGate_.load(std::memory_order_relaxed),
-                        lvl);
-                    micLevel_.store(lvl, std::memory_order_relaxed);
-                } else if (pkt.type == TYPE_HEARTBEAT) {
-                    micLevel_.store(0.0f, std::memory_order_relaxed);
-                }
+                dispatchWatchPacket(pkt.type, pkt.flags, pkt.battery, pkt.srKhz,
+                                    pkt.payload, pkt.payloadLen, 48000u, false, false);
             }
 
             closeSocketAtomic(usbStreamSock_);
@@ -1347,8 +1330,7 @@ private:
 
         while (running_.load()) {
             ModePref m = mode_.load();
-            bool allowWifi = (m == ModePref::Wifi) || (m == ModePref::WifiMic)
-                          || (m == ModePref::Auto && !usbConnected_.load());
+            bool allowWifi = isWifiAllowed(m);
             bool needDiscovery = allowWifi && !wifiConnected_.load();
 
             if (!needDiscovery) {
@@ -1422,93 +1404,123 @@ private:
         }
     }
 
+    bool isWifiAllowed(ModePref m) const {
+        return (m == ModePref::Wifi) || (m == ModePref::WifiMic)
+            || (m == ModePref::Auto && !usbConnected_.load());
+    }
+
+    void startWifiLoopback() {
+        wifiDuplexActive_.store(true);
+        std::wstring lbId;
+        {
+            std::lock_guard<std::mutex> lk(cfgMtx_);
+            lbId = loopbackDeviceId_;
+        }
+        audio_.startLoopback(lbId, [this](const int16_t* pcm, size_t cnt, float rms) {
+            onLoopbackFrame(pcm, cnt, rms);
+        });
+    }
+
+    void stopWifiLoopback() {
+        audio_.stopLoopback();
+        spkLevel_.store(0.0f);
+    }
+
+    void dispatchWatchPacket(uint8_t type, uint8_t flags, uint8_t battery, uint8_t srKhz,
+                             const uint8_t* payload, size_t payloadLen,
+                             uint32_t defaultSampleRate, bool wireless, bool echoBlocked = false) {
+        battery_.store(battery);
+        muted_.store((flags & FLAG_MUTED) != 0);
+
+        if (type == TYPE_MIC_AUDIO && payloadLen >= 2) {
+            if (echoBlocked) {
+                micLevel_.store(0.0f, std::memory_order_relaxed);
+            } else if (payload) {
+                uint32_t sr = (srKhz > 0) ? (static_cast<uint32_t>(srKhz) * 1000u) : defaultSampleRate;
+                float lvl = 0.0f;
+                audio_.pushWatchMicPcm(
+                    reinterpret_cast<const int16_t*>(payload),
+                    payloadLen / 2,
+                    sr,
+                    wireless,
+                    micGain_.load(std::memory_order_relaxed),
+                    noiseGate_.load(std::memory_order_relaxed),
+                    lvl);
+                micLevel_.store(lvl, std::memory_order_relaxed);
+            }
+        } else if (type == TYPE_HEARTBEAT) {
+            micLevel_.store(0.0f, std::memory_order_relaxed);
+        }
+    }
+
     void disconnectWifi() {
         wifiDuplexActive_.store(false);
         if (wifiConnected_.exchange(false)) {
-            audio_.stopLoopback();
+            stopWifiLoopback();
             micLevel_.store(0.0f);
-            spkLevel_.store(0.0f);
         }
+    }
+
+    bool resolveWifiDownlinkTarget(SOCKET& outSock, sockaddr_in& outDst) {
+        SOCKET s = wifiDownlinkSock_.load();
+        if (s == INVALID_SOCKET) return false;
+        std::string ip;
+        {
+            std::lock_guard<std::mutex> lk(statusMtx_);
+            ip = wifiPeerIp_;
+        }
+        if (ip.empty()) return false;
+        outDst = {};
+        outDst.sin_family = AF_INET;
+        outDst.sin_port = htons(UDP_DOWNLINK_PORT);
+        if (inet_pton(AF_INET, ip.c_str(), &outDst.sin_addr) != 1) return false;
+        outSock = s;
+        return true;
+    }
+
+    void sendWifiDownlinkPacket(SOCKET s, const sockaddr_in& dst, uint8_t type, uint8_t flags,
+                                const uint8_t* payload = nullptr, size_t payloadLen = 0) {
+        uint16_t seq = wifiDownSeq_.fetch_add(1);
+        uint8_t pkt[6 + 640];
+        pkt[0] = type;
+        pkt[1] = flags;
+        pkt[2] = 0;
+        pkt[3] = 16;
+        pkt[4] = static_cast<uint8_t>((seq >> 8) & 0xFF);
+        pkt[5] = static_cast<uint8_t>(seq & 0xFF);
+        size_t copyLen = (payload && payloadLen > 0) ? std::min<size_t>(payloadLen, 640) : 0;
+        if (copyLen > 0) {
+            std::memcpy(pkt + 6, payload, copyLen);
+        }
+        sendto(s, reinterpret_cast<const char*>(pkt), static_cast<int>(6 + copyLen), 0,
+               reinterpret_cast<const sockaddr*>(&dst), sizeof(dst));
+    }
+
+    void sendWifiDownlink(uint8_t type, uint8_t flags) {
+        SOCKET s = INVALID_SOCKET;
+        sockaddr_in dst{};
+        if (!resolveWifiDownlinkTarget(s, dst)) return;
+        sendWifiDownlinkPacket(s, dst, type, flags);
     }
 
     void sendWifiHeartbeat() {
-        SOCKET s = wifiDownlinkSock_.load();
-        if (s == INVALID_SOCKET) return;
-        std::string ip;
-        {
-            std::lock_guard<std::mutex> lk(statusMtx_);
-            ip = wifiPeerIp_;
-        }
-        if (ip.empty()) return;
-        sockaddr_in dst{};
-        dst.sin_family = AF_INET;
-        dst.sin_port = htons(UDP_DOWNLINK_PORT);
-        if (inet_pton(AF_INET, ip.c_str(), &dst.sin_addr) != 1) return;
-
-        uint16_t seq = wifiDownSeq_.fetch_add(1);
-        uint8_t pkt[6] = {
-            TYPE_HEARTBEAT, 0, 0, 16,
-            static_cast<uint8_t>((seq >> 8) & 0xFF),
-            static_cast<uint8_t>(seq & 0xFF)
-        };
-        sendto(s, reinterpret_cast<const char*>(pkt), sizeof(pkt), 0,
-               reinterpret_cast<sockaddr*>(&dst), sizeof(dst));
+        sendWifiDownlink(TYPE_HEARTBEAT, 0);
     }
 
     void sendWifiControl(uint8_t flags) {
-        SOCKET s = wifiDownlinkSock_.load();
-        if (s == INVALID_SOCKET) return;
-        std::string ip;
-        {
-            std::lock_guard<std::mutex> lk(statusMtx_);
-            ip = wifiPeerIp_;
-        }
-        if (ip.empty()) return;
-        sockaddr_in dst{};
-        dst.sin_family = AF_INET;
-        dst.sin_port = htons(UDP_DOWNLINK_PORT);
-        if (inet_pton(AF_INET, ip.c_str(), &dst.sin_addr) != 1) return;
-
-        uint16_t seq = wifiDownSeq_.fetch_add(1);
-        uint8_t pkt[6] = {
-            TYPE_CTRL, flags, 0, 16,
-            static_cast<uint8_t>((seq >> 8) & 0xFF),
-            static_cast<uint8_t>(seq & 0xFF)
-        };
-        sendto(s, reinterpret_cast<const char*>(pkt), sizeof(pkt), 0,
-               reinterpret_cast<sockaddr*>(&dst), sizeof(dst));
+        sendWifiDownlink(TYPE_CTRL, flags);
     }
 
     void onLoopbackFrame(const int16_t* pcm16k, size_t samples, float rms) {
         if (!wifiConnected_.load() || !wifiDuplexActive_.load()) return;
-        SOCKET s = wifiDownlinkSock_.load();
-        if (s == INVALID_SOCKET) return;
-
-        std::string ip;
-        {
-            std::lock_guard<std::mutex> lk(statusMtx_);
-            ip = wifiPeerIp_;
-        }
-        if (ip.empty()) return;
-
+        SOCKET s = INVALID_SOCKET;
         sockaddr_in dst{};
-        dst.sin_family = AF_INET;
-        dst.sin_port = htons(UDP_DOWNLINK_PORT);
-        if (inet_pton(AF_INET, ip.c_str(), &dst.sin_addr) != 1) return;
+        if (!resolveWifiDownlinkTarget(s, dst)) return;
 
         ULONGLONG now = GetTickCount64();
         if (pcm16k && samples == 320 && rms > 0.0045f) {
-            uint16_t seq = wifiDownSeq_.fetch_add(1);
-            uint8_t pkt[6 + 640];
-            pkt[0] = TYPE_SPK_AUDIO;
-            pkt[1] = 0;
-            pkt[2] = 0;
-            pkt[3] = 16;
-            pkt[4] = static_cast<uint8_t>((seq >> 8) & 0xFF);
-            pkt[5] = static_cast<uint8_t>(seq & 0xFF);
-            std::memcpy(pkt + 6, pcm16k, 640);
-            sendto(s, reinterpret_cast<const char*>(pkt), sizeof(pkt), 0,
-                   reinterpret_cast<sockaddr*>(&dst), sizeof(dst));
+            sendWifiDownlinkPacket(s, dst, TYPE_SPK_AUDIO, 0,
+                                   reinterpret_cast<const uint8_t*>(pcm16k), 640);
             lastDownlinkActiveMs_.store(now, std::memory_order_relaxed);
             lastDownlinkSentMs_.store(now, std::memory_order_relaxed);
             spkLevel_.store(std::min(1.0f, rms * 4.2f), std::memory_order_relaxed);
@@ -1518,14 +1530,7 @@ private:
             }
             if (now - lastDownlinkSentMs_.load(std::memory_order_relaxed) >= 350) {
                 lastDownlinkSentMs_.store(now, std::memory_order_relaxed);
-                uint16_t seq = wifiDownSeq_.fetch_add(1);
-                uint8_t pkt[6] = {
-                    TYPE_HEARTBEAT, 0, 0, 16,
-                    static_cast<uint8_t>((seq >> 8) & 0xFF),
-                    static_cast<uint8_t>(seq & 0xFF)
-                };
-                sendto(s, reinterpret_cast<const char*>(pkt), sizeof(pkt), 0,
-                       reinterpret_cast<sockaddr*>(&dst), sizeof(dst));
+                sendWifiDownlinkPacket(s, dst, TYPE_HEARTBEAT, 0);
             }
         }
     }
@@ -1560,8 +1565,7 @@ private:
 
             ULONGLONG now = GetTickCount64();
             ModePref m = mode_.load();
-            bool allowWifi = (m == ModePref::Wifi) || (m == ModePref::WifiMic)
-                          || (m == ModePref::Auto && !usbConnected_.load());
+            bool allowWifi = isWifiAllowed(m);
 
             if (n < 6 || !allowWifi) {
                 if (wifiConnected_.load() && (!allowWifi || (now - lastRxMs > 6500))) {
@@ -1584,15 +1588,7 @@ private:
             if (!wifiConnected_.exchange(true)) {
                 audio_.clearMicBuffer();
                 if (wantDuplex) {
-                    wifiDuplexActive_.store(true);
-                    std::wstring lbId;
-                    {
-                        std::lock_guard<std::mutex> lk(cfgMtx_);
-                        lbId = loopbackDeviceId_;
-                    }
-                    audio_.startLoopback(lbId, [this](const int16_t* pcm, size_t cnt, float rms) {
-                        onLoopbackFrame(pcm, cnt, rms);
-                    });
+                    startWifiLoopback();
                 } else {
                     wifiDuplexActive_.store(false);
                     spkLevel_.store(0.0f);
@@ -1601,19 +1597,10 @@ private:
                 }
             } else if (wantDuplex != wifiDuplexActive_.load()) {
                 if (wantDuplex) {
-                    wifiDuplexActive_.store(true);
-                    std::wstring lbId;
-                    {
-                        std::lock_guard<std::mutex> lk(cfgMtx_);
-                        lbId = loopbackDeviceId_;
-                    }
-                    audio_.startLoopback(lbId, [this](const int16_t* pcm, size_t cnt, float rms) {
-                        onLoopbackFrame(pcm, cnt, rms);
-                    });
+                    startWifiLoopback();
                 } else {
                     wifiDuplexActive_.store(false);
-                    audio_.stopLoopback();
-                    spkLevel_.store(0.0f);
+                    stopWifiLoopback();
                 }
             }
 
@@ -1624,31 +1611,11 @@ private:
                 sendWifiHeartbeat();
             }
 
-            battery_.store(batt);
-            muted_.store((flags & FLAG_MUTED) != 0);
-
-            if (type == TYPE_MIC_AUDIO && n > 6) {
-                bool echoBlocked = wantDuplex
-                                && echoInterlock_.load(std::memory_order_relaxed)
-                                && ((now - lastDownlinkActiveMs_.load(std::memory_order_relaxed)) < 420);
-                if (echoBlocked) {
-                    micLevel_.store(0.0f, std::memory_order_relaxed);
-                } else {
-                    uint32_t sr = (srKhz > 0) ? (static_cast<uint32_t>(srKhz) * 1000u) : 16000u;
-                    float lvl = 0.0f;
-                    audio_.pushWatchMicPcm(
-                        reinterpret_cast<const int16_t*>(rxBuf + 6),
-                        static_cast<size_t>(n - 6) / 2,
-                        sr,
-                        true,
-                        micGain_.load(std::memory_order_relaxed),
-                        noiseGate_.load(std::memory_order_relaxed),
-                        lvl);
-                    micLevel_.store(lvl, std::memory_order_relaxed);
-                }
-            } else if (type == TYPE_HEARTBEAT) {
-                micLevel_.store(0.0f, std::memory_order_relaxed);
-            }
+            bool echoBlocked = wantDuplex
+                            && echoInterlock_.load(std::memory_order_relaxed)
+                            && ((now - lastDownlinkActiveMs_.load(std::memory_order_relaxed)) < 420);
+            dispatchWatchPacket(type, flags, batt, srKhz,
+                                rxBuf + 6, static_cast<size_t>(n - 6), 16000u, true, echoBlocked);
         }
 
         disconnectWifi();
@@ -1723,24 +1690,8 @@ private:
             FramedStreamParser::Packet pkt;
             while (running_.load() && mode_.load() == ModePref::Bluetooth) {
                 if (!parser.nextPacket(connectedSock, pkt)) break;
-                battery_.store(pkt.battery);
-                muted_.store((pkt.flags & FLAG_MUTED) != 0);
-
-                if (pkt.type == TYPE_MIC_AUDIO && pkt.payloadLen >= 2) {
-                    uint32_t sr = (pkt.srKhz > 0) ? (static_cast<uint32_t>(pkt.srKhz) * 1000u) : 16000u;
-                    float lvl = 0.0f;
-                    audio_.pushWatchMicPcm(
-                        reinterpret_cast<const int16_t*>(pkt.payload),
-                        pkt.payloadLen / 2,
-                        sr,
-                        true,
-                        micGain_.load(std::memory_order_relaxed),
-                        noiseGate_.load(std::memory_order_relaxed),
-                        lvl);
-                    micLevel_.store(lvl, std::memory_order_relaxed);
-                } else if (pkt.type == TYPE_HEARTBEAT) {
-                    micLevel_.store(0.0f, std::memory_order_relaxed);
-                }
+                dispatchWatchPacket(pkt.type, pkt.flags, pkt.battery, pkt.srKhz,
+                                    pkt.payload, pkt.payloadLen, 16000u, true, false);
             }
 
             closeSocketAtomic(btSock_);
