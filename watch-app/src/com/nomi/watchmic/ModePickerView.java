@@ -23,7 +23,6 @@ public class ModePickerView extends LinearLayout {
     private static final int FG_SUB = Color.rgb(138, 152, 168);
     private static final int CARD_BG = Color.rgb(18, 21, 26);
     private static final int CARD_STROKE = Color.rgb(52, 62, 74);
-    private static final int CARD_SEL_STROKE = Color.rgb(234, 244, 255);
 
     private final View[] cards = new View[4];
     private final Mode[] modes = new Mode[]{Mode.USB, Mode.WIFI, Mode.WIFI_MIC, Mode.BLUETOOTH};
@@ -47,10 +46,10 @@ public class ModePickerView extends LinearLayout {
         titleLp.bottomMargin = 10;
         addView(title, titleLp);
 
-        cards[0] = buildCard(context, 0, "USB 麦克风", "有线 48kHz · 插线自动连", Mode.USB);
-        cards[1] = buildCard(context, 1, "Wi-Fi 项链", "双向听+说 · 硬件回声消除", Mode.WIFI);
-        cards[2] = buildCard(context, 2, "Wi-Fi 纯麦", "无外放 · 无线纯收音省电", Mode.WIFI_MIC);
-        cards[3] = buildCard(context, 3, "蓝牙纯麦", "无网直连 · 离线省电", Mode.BLUETOOTH);
+        cards[0] = buildCard(context, 0, "有线 48kHz · 插线自动连", Mode.USB);
+        cards[1] = buildCard(context, 1, "双向听+说 · 硬件回声消除", Mode.WIFI);
+        cards[2] = buildCard(context, 2, "无外放 · 无线纯收音省电", Mode.WIFI_MIC);
+        cards[3] = buildCard(context, 3, "无网直连 · 离线省电", Mode.BLUETOOTH);
 
         for (View c : cards) {
             LayoutParams lp = new LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f);
@@ -60,7 +59,7 @@ public class ModePickerView extends LinearLayout {
         updateFocusStyles();
     }
 
-    private View buildCard(Context context, final int idx, String mainText, String subText, final Mode mode) {
+    private View buildCard(Context context, final int idx, String subText, final Mode mode) {
         LinearLayout box = new LinearLayout(context);
         box.setOrientation(VERTICAL);
         box.setGravity(Gravity.CENTER_VERTICAL);
@@ -68,7 +67,7 @@ public class ModePickerView extends LinearLayout {
         box.setClickable(true);
 
         TextView tvMain = new TextView(context);
-        tvMain.setText(mainText);
+        tvMain.setText(mode.label);
         tvMain.setTextColor(FG_PRIMARY);
         tvMain.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f);
         tvMain.setTypeface(Typeface.DEFAULT_BOLD);
@@ -116,7 +115,7 @@ public class ModePickerView extends LinearLayout {
             GradientDrawable gd = new GradientDrawable();
             gd.setCornerRadius(20f);
             gd.setColor(CARD_BG);
-            gd.setStroke(i == focusedIndex ? 3 : 1, i == focusedIndex ? CARD_SEL_STROKE : CARD_STROKE);
+            gd.setStroke(i == focusedIndex ? 3 : 1, i == focusedIndex ? FG_PRIMARY : CARD_STROKE);
             cards[i].setBackground(gd);
         }
     }

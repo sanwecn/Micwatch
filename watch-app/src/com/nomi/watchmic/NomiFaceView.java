@@ -180,28 +180,14 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
         eyeCorePaint.setStyle(Paint.Style.FILL);
         eyeCorePaint.setColor(COLOR_FG);
 
-        haloPaint.setStyle(Paint.Style.STROKE);
-        haloPaint.setColor(COLOR_FG);
-        haloPaint.setStrokeCap(Paint.Cap.ROUND);
-        haloPaint.setStrokeJoin(Paint.Join.ROUND);
-
-        haloGlowPaint.setStyle(Paint.Style.STROKE);
-        haloGlowPaint.setColor(COLOR_FG);
-        haloGlowPaint.setStrokeCap(Paint.Cap.ROUND);
-        haloGlowPaint.setStrokeJoin(Paint.Join.ROUND);
-
-        arcPaint.setStyle(Paint.Style.STROKE);
-        arcPaint.setColor(COLOR_FG);
-        arcPaint.setStrokeCap(Paint.Cap.ROUND);
-        arcPaint.setStrokeJoin(Paint.Join.ROUND);
+        initStrokePaint(haloPaint);
+        initStrokePaint(haloGlowPaint);
+        initStrokePaint(arcPaint);
 
         handFillPaint.setStyle(Paint.Style.FILL);
         handFillPaint.setColor(Color.BLACK);
 
-        handStrokePaint.setStyle(Paint.Style.STROKE);
-        handStrokePaint.setColor(COLOR_FG);
-        handStrokePaint.setStrokeCap(Paint.Cap.ROUND);
-        handStrokePaint.setStrokeJoin(Paint.Join.ROUND);
+        initStrokePaint(handStrokePaint);
 
         textPaint.setColor(COLOR_FG);
         textPaint.setTextAlign(Paint.Align.CENTER);
@@ -269,13 +255,7 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
     }
 
     public void stopAnimation() {
-        Thread toJoin;
-        synchronized (surfaceLock) {
-            running = false;
-            toJoin = renderThread;
-            renderThread = null;
-        }
-        joinRenderThread(toJoin);
+        detachAndJoinRenderThread(true, false);
     }
 
     @Override
@@ -295,9 +275,21 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
 
     @Override
     public void surfaceDestroyed(SurfaceHolder holder) {
+        detachAndJoinRenderThread(false, true);
+    }
+
+    private static void initStrokePaint(Paint paint) {
+        paint.setStyle(Paint.Style.STROKE);
+        paint.setColor(COLOR_FG);
+        paint.setStrokeCap(Paint.Cap.ROUND);
+        paint.setStrokeJoin(Paint.Join.ROUND);
+    }
+
+    private void detachAndJoinRenderThread(boolean clearRunning, boolean clearSurfaceReady) {
         Thread toJoin;
         synchronized (surfaceLock) {
-            surfaceReady = false;
+            if (clearRunning) running = false;
+            if (clearSurfaceReady) surfaceReady = false;
             toJoin = renderThread;
             renderThread = null;
         }

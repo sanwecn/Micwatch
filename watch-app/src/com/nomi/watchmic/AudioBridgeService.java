@@ -612,10 +612,7 @@ public class AudioBridgeService extends Service {
             sessionAlive.set(false);
             closeQuietly(sockRef);
             interruptAndJoinQuietly(ctrlReader, 400);
-            if (recorder != null) {
-                try { recorder.stop(); } catch (Exception ignored) {}
-                try { recorder.release(); } catch (Exception ignored) {}
-            }
+            stopAndReleaseQuietly(recorder);
             notifyLevel(0f);
         }
     }
@@ -639,16 +636,8 @@ public class AudioBridgeService extends Service {
             udpUplinkSocket = new DatagramSocket();
             udpUplinkSocket.setBroadcast(true);
 
-            udpDownlinkSocket = new DatagramSocket(null);
-            udpDownlinkSocket.setReuseAddress(true);
-            udpDownlinkSocket.bind(new InetSocketAddress(Protocol.UDP_DOWNLINK_PORT));
-            udpDownlinkSocket.setSoTimeout(500);
-
-            udpDiscoverySocket = new DatagramSocket(null);
-            udpDiscoverySocket.setReuseAddress(true);
-            udpDiscoverySocket.bind(new InetSocketAddress(Protocol.UDP_DISCOVERY_PORT));
-            udpDiscoverySocket.setBroadcast(true);
-            udpDiscoverySocket.setSoTimeout(800);
+            udpDownlinkSocket = openBoundUdpSocket(Protocol.UDP_DOWNLINK_PORT, 500, false);
+            udpDiscoverySocket = openBoundUdpSocket(Protocol.UDP_DISCOVERY_PORT, 800, true);
 
             int minRec = AudioRecord.getMinBufferSize(
                     sampleRate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT);
@@ -739,15 +728,7 @@ public class AudioBridgeService extends Service {
                     if (peer != null && (now - lastDtxHbMs) >= DTX_HEARTBEAT_MS) {
                         lastDtxHbMs = now;
                         seq = (seq + 1) & 0xFFFF;
-                        hbPkt[1] = flags;
-                        hbPkt[2] = battPct;
-                        hbPkt[4] = (byte) ((seq >> 8) & 0xFF);
-                        hbPkt[5] = (byte) (seq & 0xFF);
-                        hbDp.setAddress(peer);
-                        hbDp.setPort(Protocol.UDP_UPLINK_PORT);
-                        try {
-                            udpUplinkSocket.send(hbDp);
-                        } catch (IOException ignored) {}
+                        sendUdpUplink(hbPkt, hbDp, peer, flags, battPct, seq);
                     }
                     continue;
                 }
@@ -761,24 +742,13 @@ public class AudioBridgeService extends Service {
 
                 if (peer != null) {
                     seq = (seq + 1) & 0xFFFF;
-                    audioPkt[1] = flags;
-                    audioPkt[2] = battPct;
-                    audioPkt[4] = (byte) ((seq >> 8) & 0xFF);
-                    audioPkt[5] = (byte) (seq & 0xFF);
-                    audioDp.setAddress(peer);
-                    audioDp.setPort(Protocol.UDP_UPLINK_PORT);
-                    try {
-                        udpUplinkSocket.send(audioDp);
-                    } catch (IOException ignored) {}
+                    sendUdpUplink(audioPkt, audioDp, peer, flags, battPct, seq);
                 }
             }
         } catch (Exception e) {
             Log.e(TAG, "Wi-Fi loop error: " + e.getMessage());
         } finally {
-            if (recorder != null) {
-                try { recorder.stop(); } catch (Exception ignored) {}
-                try { recorder.release(); } catch (Exception ignored) {}
-            }
+            stopAndReleaseQuietly(recorder);
             if (player != null) {
                 try { player.stop(); } catch (Exception ignored) {}
                 try { player.release(); } catch (Exception ignored) {}
@@ -1101,8 +1071,45 @@ public class AudioBridgeService extends Service {
                 .build();
     }
 
+    private void sendUdpUplink(byte[] pkt, DatagramPacket dp, InetAddress peer,
+                               byte flags, byte battPct, int seq) {
+        pkt[1] = flags;
+        pkt[2] = battPct;
+        pkt[4] = (byte) ((seq >> 8) & 0xFF);
+        pkt[5] = (byte) (seq & 0xFF);
+        dp.setAddress(peer);
+        dp.setPort(Protocol.UDP_UPLINK_PORT);
+        try {
+            udpUplinkSocket.send(dp);
+        } catch (IOException ignored) {}
+    }
+
+    private static DatagramSocket openBoundUdpSocket(int port, int timeoutMs, boolean broadcast)
+            throws IOException {
+        DatagramSocket sock = new DatagramSocket(null);
+        try {
+            sock.setReuseAddress(true);
+            sock.bind(new InetSocketAddress(port));
+            if (broadcast) {
+                sock.setBroadcast(true);
+            }
+            sock.setSoTimeout(timeoutMs);
+            return sock;
+        } catch (IOException e) {
+            closeQuietly(sock);
+            throw e;
+        }
+    }
+
     private static void closeQuietly(Closeable c) {
         if (c != null) try { c.close(); } catch (Exception ignored) {}
+    }
+
+    private static void stopAndReleaseQuietly(AudioRecord recorder) {
+        if (recorder != null) {
+            try { recorder.stop(); } catch (Exception ignored) {}
+            try { recorder.release(); } catch (Exception ignored) {}
+        }
     }
 
     private static void interruptAndJoinQuietly(Thread t, long timeoutMs) {
