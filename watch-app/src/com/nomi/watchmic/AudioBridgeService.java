@@ -657,6 +657,7 @@ public class AudioBridgeService extends Service {
             if (duplex) {
                 int minPlay = AudioTrack.getMinBufferSize(
                         sampleRate, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT);
+                int playBufBytes = Math.max(minPlay, frameBytes * 2);
                 AudioAttributes attrs = new AudioAttributes.Builder()
                         .setUsage(AudioAttributes.USAGE_MEDIA)
                         .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
@@ -666,12 +667,10 @@ public class AudioBridgeService extends Service {
                         .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
                         .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
                         .build();
-                player = new AudioTrack(
-                        attrs,
-                        playFmt,
-                        Math.max(minPlay, frameBytes * 4),
-                        AudioTrack.MODE_STREAM,
-                        AudioManager.AUDIO_SESSION_ID_GENERATE);
+                player = createWifiAudioTrack(attrs, playFmt, playBufBytes);
+                Log.i(TAG, "Wi-Fi AudioTrack ready: perfMode=" + player.getPerformanceMode()
+                        + " bufBytes=" + playBufBytes
+                        + " bufFrames=" + player.getBufferSizeInFrames());
                 player.play();
             }
             recorder.startRecording();
@@ -776,6 +775,10 @@ public class AudioBridgeService extends Service {
                 try { recorder.release(); } catch (Exception ignored) {}
             }
             if (player != null) {
+                try {
+                    Log.i(TAG, "Wi-Fi AudioTrack stopping: perfMode=" + player.getPerformanceMode()
+                            + " underruns=" + player.getUnderrunCount());
+                } catch (Exception ignored) {}
                 try { player.stop(); } catch (Exception ignored) {}
                 try { player.release(); } catch (Exception ignored) {}
             }
@@ -947,6 +950,44 @@ public class AudioBridgeService extends Service {
             audioManager.setSpeakerphoneOn(savedSpeakerphone);
             audioManager.setMode(savedAudioMode);
         } catch (Exception ignored) {}
+    }
+
+    private AudioTrack createWifiAudioTrack(AudioAttributes attrs, AudioFormat format, int bufferSizeInBytes) {
+        AudioTrack track = null;
+        try {
+            track = buildWifiAudioTrack(attrs, format, bufferSizeInBytes, AudioTrack.PERFORMANCE_MODE_LOW_LATENCY);
+            if (track.getState() == AudioTrack.STATE_INITIALIZED) {
+                return track;
+            }
+            Log.w(TAG, "Low-latency AudioTrack not initialized (state=" + track.getState()
+                    + "), falling back to PERFORMANCE_MODE_NONE");
+        } catch (RuntimeException e) {
+            Log.w(TAG, "Low-latency AudioTrack failed (" + e.getMessage()
+                    + "), falling back to PERFORMANCE_MODE_NONE");
+        }
+        if (track != null) {
+            try { track.release(); } catch (Exception ignored) {}
+        }
+
+        AudioTrack fallback = buildWifiAudioTrack(attrs, format, bufferSizeInBytes, AudioTrack.PERFORMANCE_MODE_NONE);
+        int fallbackState = fallback.getState();
+        if (fallbackState != AudioTrack.STATE_INITIALIZED) {
+            try { fallback.release(); } catch (Exception ignored) {}
+            throw new IllegalStateException("AudioTrack init failed (state=" + fallbackState + ")");
+        }
+        return fallback;
+    }
+
+    private AudioTrack buildWifiAudioTrack(
+            AudioAttributes attrs, AudioFormat format, int bufferSizeInBytes, int performanceMode) {
+        return new AudioTrack.Builder()
+                .setAudioAttributes(attrs)
+                .setAudioFormat(format)
+                .setBufferSizeInBytes(bufferSizeInBytes)
+                .setTransferMode(AudioTrack.MODE_STREAM)
+                .setSessionId(AudioManager.AUDIO_SESSION_ID_GENERATE)
+                .setPerformanceMode(performanceMode)
+                .build();
     }
 
     private void handleControlFlags(int flags) {
