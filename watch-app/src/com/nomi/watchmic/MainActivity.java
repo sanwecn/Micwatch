@@ -218,7 +218,6 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
         if (serviceBound) {
             if (bridgeService != null) {
                 bridgeService.setCallback(null);
-                bridgeService.stopBridge();
             }
             unbindService(serviceConn);
             serviceBound = false;
