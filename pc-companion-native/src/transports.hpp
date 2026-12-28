@@ -653,6 +653,9 @@ public:
             std::lock_guard<std::mutex> lk(cfgMtx_);
             btAddr_ = btAddr;
             btMacStr_ = macStr;
+            btCachedChannel_ = 0;
+            btAddrAtomic_.store(btAddr, std::memory_order_release);
+            btTargetSeq_.fetch_add(1, std::memory_order_acq_rel);
         }
         closeSocketAtomic(btSock_);
     }
@@ -1639,72 +1642,248 @@ private:
         closeSocketAtomic(wifiUplinkSock_);
     }
 
+    bool isBtConnectCancelled(uint64_t expectedAddr, uint32_t expectedSeq, SOCKET expectedSock) const {
+        if (!running_.load(std::memory_order_acquire)) return true;
+        if (mode_.load(std::memory_order_acquire) != ModePref::Bluetooth) return true;
+        if (btAddrAtomic_.load(std::memory_order_acquire) != expectedAddr) return true;
+        if (btTargetSeq_.load(std::memory_order_acquire) != expectedSeq) return true;
+        if (expectedSock != INVALID_SOCKET && btSock_.load(std::memory_order_acquire) != expectedSock) return true;
+        return false;
+    }
+
+    void sleepBtCancellable(int totalMs, bool requireBtMode, uint64_t expectedAddr = 0, uint32_t expectedSeq = 0) const {
+        constexpr int kSliceMs = 50;
+        int remaining = totalMs;
+        while (remaining > 0) {
+            if (!running_.load(std::memory_order_acquire)) return;
+            if (requireBtMode && mode_.load(std::memory_order_acquire) != ModePref::Bluetooth) return;
+            if (expectedAddr != 0) {
+                if (btAddrAtomic_.load(std::memory_order_acquire) != expectedAddr ||
+                    btTargetSeq_.load(std::memory_order_acquire) != expectedSeq) {
+                    return;
+                }
+            }
+            int step = (remaining < kSliceMs) ? remaining : kSliceMs;
+            Sleep(static_cast<DWORD>(step));
+            remaining -= step;
+        }
+    }
+
+    SOCKET connectBtRfcommCancellable(uint64_t addr, uint32_t targetSeq, int port, ULONGLONG timeoutMs) {
+        constexpr ULONGLONG kSelectSliceMs = 100ULL;
+        if (timeoutMs == 0 || isBtConnectCancelled(addr, targetSeq, INVALID_SOCKET)) {
+            return INVALID_SOCKET;
+        }
+
+        closeSocketAtomic(btSock_);
+        SOCKET s = socket(AF_BTH, SOCK_STREAM, BTHPROTO_RFCOMM);
+        if (s == INVALID_SOCKET) {
+            return INVALID_SOCKET;
+        }
+
+        // Publish before connect() so stop()/setMode()/setBluetoothTarget() can cancel immediately.
+        btSock_.store(s, std::memory_order_release);
+        if (isBtConnectCancelled(addr, targetSeq, s)) {
+            closeSocketAtomic(btSock_);
+            return INVALID_SOCKET;
+        }
+
+        u_long nonBlocking = 1;
+        if (ioctlsocket(s, FIONBIO, &nonBlocking) != 0) {
+            closeSocketAtomic(btSock_);
+            return INVALID_SOCKET;
+        }
+
+        SOCKADDR_BTH sa{};
+        sa.addressFamily = AF_BTH;
+        sa.btAddr = addr;
+        sa.port = static_cast<ULONG>(port);
+
+        bool connected = false;
+        int rc = connect(s, reinterpret_cast<sockaddr*>(&sa), sizeof(sa));
+        if (rc == 0) {
+            connected = true;
+        } else {
+            int err = WSAGetLastError();
+            if (err == WSAEWOULDBLOCK || err == WSAEINPROGRESS) {
+                const ULONGLONG deadline = GetTickCount64() + timeoutMs;
+                while (!isBtConnectCancelled(addr, targetSeq, s)) {
+                    const ULONGLONG now = GetTickCount64();
+                    if (now >= deadline) break;
+                    const ULONGLONG remMs = deadline - now;
+                    const ULONGLONG sliceMs = (remMs < kSelectSliceMs) ? remMs : kSelectSliceMs;
+
+                    fd_set wfds;
+                    fd_set efds;
+                    FD_ZERO(&wfds);
+                    FD_ZERO(&efds);
+                    FD_SET(s, &wfds);
+                    FD_SET(s, &efds);
+
+                    timeval tv{};
+                    tv.tv_sec = static_cast<long>(sliceMs / 1000ULL);
+                    tv.tv_usec = static_cast<long>((sliceMs % 1000ULL) * 1000ULL);
+
+                    int sel = select(0, nullptr, &wfds, &efds, &tv);
+                    if (isBtConnectCancelled(addr, targetSeq, s)) break;
+                    if (sel < 0) break;
+                    if (sel == 0) continue;
+
+                    int soErr = 0;
+                    int soLen = sizeof(soErr);
+                    if (getsockopt(s, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&soErr), &soLen) == 0 &&
+                        soErr == 0 &&
+                        FD_ISSET(s, &wfds) &&
+                        !FD_ISSET(s, &efds)) {
+                        connected = true;
+                    }
+                    break;
+                }
+            }
+        }
+
+        if (!connected || isBtConnectCancelled(addr, targetSeq, s)) {
+            closeSocketAtomic(btSock_);
+            return INVALID_SOCKET;
+        }
+
+        u_long blocking = 0;
+        if (ioctlsocket(s, FIONBIO, &blocking) != 0) {
+            closeSocketAtomic(btSock_);
+            return INVALID_SOCKET;
+        }
+
+        DWORD to = 2500;
+        setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&to), sizeof(to));
+
+        if (isBtConnectCancelled(addr, targetSeq, s)) {
+            closeSocketAtomic(btSock_);
+            return INVALID_SOCKET;
+        }
+
+        return s;
+    }
+
     /**
-     * Native Bluetooth SPP RFCOMM stream using SDP lookup (~0.3s connect).
+     * Native Bluetooth SPP RFCOMM stream using SDP lookup (~0.3s connect) with
+     * non-blocking cancellable connect and bounded SDP-miss fallback.
      */
     void btStreamLoop() {
+        constexpr ULONGLONG kPerChannelTimeoutMs = 1500ULL;
+        constexpr ULONGLONG kFallbackBudgetMs = 4000ULL;
+        constexpr int kFallbackMaxChannel = 12;
+
         FramedStreamParser parser;
-        while (running_.load()) {
-            if (mode_.load() != ModePref::Bluetooth) {
-                Sleep(200);
+        uint64_t lastTargetAddr = 0;
+        uint32_t lastTargetSeq = 0;
+        int consecutiveSdpMisses = 0;
+
+        while (running_.load(std::memory_order_acquire)) {
+            if (mode_.load(std::memory_order_acquire) != ModePref::Bluetooth) {
+                sleepBtCancellable(200, false);
                 continue;
             }
 
             uint64_t addr = 0;
             std::wstring mac;
+            int cachedCh = 0;
+            uint32_t targetSeq = 0;
             {
                 std::lock_guard<std::mutex> lk(cfgMtx_);
                 addr = btAddr_;
                 mac = btMacStr_;
+                cachedCh = btCachedChannel_;
+                targetSeq = btTargetSeq_.load(std::memory_order_acquire);
             }
             if (addr == 0) {
-                Sleep(300);
+                sleepBtCancellable(300, true);
                 continue;
+            }
+
+            if (addr != lastTargetAddr || targetSeq != lastTargetSeq) {
+                lastTargetAddr = addr;
+                lastTargetSeq = targetSeq;
+                consecutiveSdpMisses = 0;
             }
 
             // Step 1: Fast native Windows SDP query (~0.3s)
             int ch = resolveBluetoothSppChannel(mac);
-            std::vector<int> channels;
-            if (ch > 0) {
-                channels.push_back(ch);
-            } else {
-                for (int c = 1; c <= 12; ++c) channels.push_back(c);
-            }
-
-            SOCKET connectedSock = INVALID_SOCKET;
-            for (int port : channels) {
-                if (!running_.load() || mode_.load() != ModePref::Bluetooth) break;
-                SOCKET s = socket(AF_BTH, SOCK_STREAM, BTHPROTO_RFCOMM);
-                if (s == INVALID_SOCKET) break;
-
-                SOCKADDR_BTH sa{};
-                sa.addressFamily = AF_BTH;
-                sa.btAddr = addr;
-                sa.port = static_cast<ULONG>(port);
-
-                DWORD to = 2500;
-                setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&to), sizeof(to));
-                if (connect(s, reinterpret_cast<sockaddr*>(&sa), sizeof(sa)) == 0) {
-                    connectedSock = s;
-                    break;
-                }
-                closesocket(s);
-            }
-
-            if (connectedSock == INVALID_SOCKET) {
-                for (int i = 0; i < 15 && running_.load() && mode_.load() == ModePref::Bluetooth; ++i) {
-                    Sleep(100);
-                }
+            if (isBtConnectCancelled(addr, targetSeq, INVALID_SOCKET)) {
                 continue;
             }
 
-            btSock_.store(connectedSock);
+            SOCKET connectedSock = INVALID_SOCKET;
+            int connectedPort = 0;
+
+            if (ch > 0) {
+                consecutiveSdpMisses = 0;
+                connectedSock = connectBtRfcommCancellable(addr, targetSeq, ch, kPerChannelTimeoutMs);
+                if (connectedSock != INVALID_SOCKET) {
+                    connectedPort = ch;
+                }
+            } else {
+                ++consecutiveSdpMisses;
+                const ULONGLONG fallbackDeadline = GetTickCount64() + kFallbackBudgetMs;
+
+                // Try the cached working channel first on SDP miss.
+                if (cachedCh > 0 && !isBtConnectCancelled(addr, targetSeq, INVALID_SOCKET)) {
+                    const ULONGLONG now = GetTickCount64();
+                    if (now < fallbackDeadline) {
+                        const ULONGLONG remMs = fallbackDeadline - now;
+                        const ULONGLONG chTimeout = (remMs < kPerChannelTimeoutMs) ? remMs : kPerChannelTimeoutMs;
+                        connectedSock = connectBtRfcommCancellable(addr, targetSeq, cachedCh, chTimeout);
+                        if (connectedSock != INVALID_SOCKET) {
+                            connectedPort = cachedCh;
+                        }
+                    }
+                }
+
+                // Only run a bounded 1..12 fallback probe on the initial SDP miss;
+                // skip repeated scans while the watch stays unreachable.
+                if (connectedSock == INVALID_SOCKET && consecutiveSdpMisses == 1) {
+                    for (int port = 1; port <= kFallbackMaxChannel; ++port) {
+                        if (port == cachedCh) continue;
+                        if (isBtConnectCancelled(addr, targetSeq, INVALID_SOCKET)) break;
+                        const ULONGLONG now = GetTickCount64();
+                        if (now >= fallbackDeadline) break;
+                        const ULONGLONG remMs = fallbackDeadline - now;
+                        const ULONGLONG chTimeout = (remMs < kPerChannelTimeoutMs) ? remMs : kPerChannelTimeoutMs;
+                        connectedSock = connectBtRfcommCancellable(addr, targetSeq, port, chTimeout);
+                        if (connectedSock != INVALID_SOCKET) {
+                            connectedPort = port;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if (connectedSock == INVALID_SOCKET) {
+                int backoffMs = 1500;
+                if (ch == 0) {
+                    if (consecutiveSdpMisses <= 1) backoffMs = 2000;
+                    else if (consecutiveSdpMisses == 2) backoffMs = 3500;
+                    else backoffMs = 5000;
+                }
+                sleepBtCancellable(backoffMs, true, addr, targetSeq);
+                continue;
+            }
+
+            consecutiveSdpMisses = 0;
+            if (connectedPort > 0) {
+                std::lock_guard<std::mutex> lk(cfgMtx_);
+                if (btAddr_ == addr) {
+                    btCachedChannel_ = connectedPort;
+                }
+            }
+
             parser.reset();
             btConnected_.store(true);
             audio_.clearMicBuffer();
 
             FramedStreamParser::Packet pkt;
-            while (running_.load() && mode_.load() == ModePref::Bluetooth) {
+            while (running_.load(std::memory_order_acquire) &&
+                   mode_.load(std::memory_order_acquire) == ModePref::Bluetooth &&
+                   btSock_.load(std::memory_order_acquire) == connectedSock) {
                 if (!parser.nextPacket(connectedSock, pkt)) break;
                 battery_.store(pkt.battery);
                 muted_.store((pkt.flags & FLAG_MUTED) != 0);
@@ -1730,7 +1909,7 @@ private:
             btConnected_.store(false);
             micLevel_.store(0.0f);
             audio_.clearMicBuffer();
-            Sleep(500);
+            sleepBtCancellable(500, true, addr, targetSeq);
         }
     }
 
@@ -1775,11 +1954,14 @@ private:
     std::atomic<SOCKET> wifiUplinkSock_{INVALID_SOCKET};
     std::atomic<SOCKET> wifiDownlinkSock_{INVALID_SOCKET};
     std::atomic<SOCKET> btSock_{INVALID_SOCKET};
+    std::atomic<uint64_t> btAddrAtomic_{0};
+    std::atomic<uint32_t> btTargetSeq_{0};
 
     std::mutex cfgMtx_;
     std::wstring loopbackDeviceId_;
     uint64_t btAddr_ = 0;
     std::wstring btMacStr_;
+    int btCachedChannel_ = 0;
 
     std::mutex statusMtx_;
     std::vector<std::string> usbSerials_;
