@@ -134,15 +134,14 @@ Micwatch/
 │   │   ├── Mode.java
 │   │   └── Protocol.java
 │   └── build.ps1                    # 一键命令行编译、打包、签名 APK（无需 Android Studio）
-├── pc-companion-native/        # 【推荐】原生 C++20 Windows 伴侣（322.5 KB 单文件 .exe）
-│   ├── src/
-│   │   ├── main.cpp                 # 深色单色 Win32 控制面板、零唤醒托盘、热插拔/休眠事件与单实例锁
-│   │   ├── transports.hpp           # ADB 5037 直连推送 / WinUSB 管道自愈 / Wi-Fi 双向与无外放 / 原生蓝牙 SDP
-│   │   ├── wasapi_audio.hpp         # 事件驱动 Pro Audio WASAPI 渲染 + Loopback 捕获
-│   │   ├── dsp.hpp                  # 零分配环形缓冲 / PI 晶振漂移重采样 / 7-tap FIR 抗混叠
-│   │   └── protocol.hpp             # 二进制音频帧协议定义
-│   └── build.ps1                    # LLVM-MinGW clang++ 一键静态编译 LTO 单文件 .exe
-└── pc-companion/               # 遗留参考版（Python 3.12 + Tkinter + PyAudioWPatch）
+└── pc-companion-native/        # 【推荐】原生 C++20 Windows 伴侣（322.5 KB 单文件 .exe）
+    ├── src/
+    │   ├── main.cpp                 # 深色单色 Win32 控制面板、零唤醒托盘、热插拔/休眠事件与单实例锁
+    │   ├── transports.hpp           # ADB 5037 直连推送 / WinUSB 管道自愈 / Wi-Fi 双向与无外放 / 原生蓝牙 SDP
+    │   ├── wasapi_audio.hpp         # 事件驱动 Pro Audio WASAPI 渲染 + Loopback 捕获
+    │   ├── dsp.hpp                  # 零分配环形缓冲 / PI 晶振漂移重采样 / 7-tap FIR 抗混叠
+    │   └── protocol.hpp             # 二进制音频帧协议定义
+    └── build.ps1                    # LLVM-MinGW clang++ 一键静态编译 LTO 单文件 .exe
 ```
 
 ---
