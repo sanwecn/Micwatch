@@ -19,16 +19,25 @@ public class ModePickerView extends LinearLayout {
         void onModeSelected(Mode mode);
     }
 
+    public interface OnSkinChangedListener {
+        void onSkinChanged(Skin skin);
+    }
+
     private static final int FG_PRIMARY = Color.rgb(234, 244, 255);
     private static final int FG_SUB = Color.rgb(138, 152, 168);
     private static final int CARD_BG = Color.rgb(18, 21, 26);
     private static final int CARD_STROKE = Color.rgb(52, 62, 74);
     private static final int CARD_SEL_STROKE = Color.rgb(234, 244, 255);
+    private static final int BLOUB_BLUE = Color.rgb(31, 135, 252);
+    private static final int BLOUB_CHIP_BG = Color.rgb(16, 36, 62);
 
     private final View[] cards = new View[4];
     private final Mode[] modes = new Mode[]{Mode.USB, Mode.WIFI, Mode.WIFI_MIC, Mode.BLUETOOTH};
     private int focusedIndex = 1; // Default highlight Wi-Fi necklace mode
+    private Skin currentSkin = Skin.NOMI;
+    private TextView skinChipView;
     private OnModeSelectedListener listener;
+    private OnSkinChangedListener skinListener;
 
     public ModePickerView(Context context) {
         super(context);
@@ -37,15 +46,40 @@ public class ModePickerView extends LinearLayout {
         setGravity(Gravity.CENTER_HORIZONTAL);
         setPadding(22, 16, 22, 12);
 
+        LinearLayout headerRow = new LinearLayout(context);
+        headerRow.setOrientation(HORIZONTAL);
+        headerRow.setGravity(Gravity.CENTER_VERTICAL);
+        LayoutParams headerLp = new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT);
+        headerLp.bottomMargin = 10;
+
         TextView title = new TextView(context);
-        title.setText("NOMI 音频模式");
+        title.setText("音频模式");
         title.setTextColor(FG_PRIMARY);
         title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f);
         title.setTypeface(Typeface.DEFAULT_BOLD);
-        title.setGravity(Gravity.CENTER);
-        LayoutParams titleLp = new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT);
-        titleLp.bottomMargin = 10;
-        addView(title, titleLp);
+        title.setGravity(Gravity.CENTER_VERTICAL | Gravity.START);
+        LayoutParams titleLp = new LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f);
+        headerRow.addView(title, titleLp);
+
+        skinChipView = new TextView(context);
+        skinChipView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+        skinChipView.setTypeface(Typeface.DEFAULT_BOLD);
+        skinChipView.setGravity(Gravity.CENTER);
+        skinChipView.setPadding(16, 6, 16, 6);
+        skinChipView.setClickable(true);
+        skinChipView.setOnClickListener(new OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                currentSkin = currentSkin.next();
+                updateSkinChipStyle();
+                if (skinListener != null) {
+                    skinListener.onSkinChanged(currentSkin);
+                }
+            }
+        });
+        headerRow.addView(skinChipView, new LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT));
+        addView(headerRow, headerLp);
+        updateSkinChipStyle();
 
         cards[0] = buildCard(context, 0, "USB 麦克风", "有线 48kHz · 插线自动连", Mode.USB);
         cards[1] = buildCard(context, 1, "Wi-Fi 项链", "双向听+说 · 硬件回声消除", Mode.WIFI);
@@ -95,6 +129,27 @@ public class ModePickerView extends LinearLayout {
 
     public void setOnModeSelectedListener(OnModeSelectedListener listener) {
         this.listener = listener;
+    }
+
+    public void setOnSkinChangedListener(OnSkinChangedListener listener) {
+        this.skinListener = listener;
+    }
+
+    public void setSkin(Skin skin) {
+        this.currentSkin = (skin != null) ? skin : Skin.NOMI;
+        updateSkinChipStyle();
+    }
+
+    private void updateSkinChipStyle() {
+        if (skinChipView == null) return;
+        boolean isCloud = currentSkin == Skin.BLOUB_CLOUD;
+        skinChipView.setText(isCloud ? "● 云朵皮肤" : "● NOMI皮肤");
+        skinChipView.setTextColor(isCloud ? Color.WHITE : FG_PRIMARY);
+        GradientDrawable gd = new GradientDrawable();
+        gd.setCornerRadius(99f);
+        gd.setColor(isCloud ? BLOUB_CHIP_BG : CARD_BG);
+        gd.setStroke(2, isCloud ? BLOUB_BLUE : CARD_STROKE);
+        skinChipView.setBackground(gd);
     }
 
     public void moveFocus(int delta) {
