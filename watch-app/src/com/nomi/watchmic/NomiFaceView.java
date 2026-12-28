@@ -13,9 +13,13 @@ import android.graphics.RectF;
 import android.graphics.Shader;
 import android.graphics.SweepGradient;
 import android.os.SystemClock;
+import android.util.DisplayMetrics;
+import android.util.TypedValue;
 import android.view.MotionEvent;
 import android.view.SurfaceHolder;
 import android.view.SurfaceView;
+import android.view.ViewConfiguration;
+import android.view.WindowInsets;
 
 /**
  * NIO NOMI Mate 2.0/3.0 inspired monochrome animation & gesture engine for 368x448 AMOLED.
@@ -54,12 +58,17 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
     private static final int HALO_STEPS = 80;
     private static final float[] SQUIRCLE_UX = new float[HALO_STEPS + 1];
     private static final float[] SQUIRCLE_UY = new float[HALO_STEPS + 1];
+    private static final float[] CIRCLE_UX = new float[HALO_STEPS + 1];
+    private static final float[] CIRCLE_UY = new float[HALO_STEPS + 1];
     private static final float[] HARM_SIN2 = new float[HALO_STEPS + 1];
     private static final float[] HARM_COS2 = new float[HALO_STEPS + 1];
     private static final float[] HARM_SIN3 = new float[HALO_STEPS + 1];
     private static final float[] HARM_COS3 = new float[HALO_STEPS + 1];
     private static final float[] HARM_SIN5 = new float[HALO_STEPS + 1];
     private static final float[] HARM_COS5 = new float[HALO_STEPS + 1];
+
+    private static final float ROUND_INSET_FACTOR = 0.1464f;
+    private static final float ROUND_HUD_ARC_HALF_SWEEP = 34f;
 
     static {
         final double exp = 2.0 / 4.2;
@@ -69,6 +78,8 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
             double st = Math.sin(theta);
             SQUIRCLE_UX[i] = (float) (Math.signum(ct) * Math.pow(Math.abs(ct), exp));
             SQUIRCLE_UY[i] = (float) (Math.signum(st) * Math.pow(Math.abs(st), exp));
+            CIRCLE_UX[i] = (float) ct;
+            CIRCLE_UY[i] = (float) st;
             HARM_SIN2[i] = (float) Math.sin(2.0 * theta);
             HARM_COS2[i] = (float) Math.cos(2.0 * theta);
             HARM_SIN3[i] = (float) Math.sin(3.0 * theta);
@@ -91,6 +102,7 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
     private final Path wavePath = new Path();
     private final Path squircleUnitPath = new Path();
     private float cachedSquircleW = -1f, cachedSquircleH = -1f;
+    private boolean cachedSquircleRound = false;
     private final RectF tempRect = new RectF();
     private final Matrix sweepMatrix = new Matrix();
     private SweepGradient cometShader;
@@ -171,8 +183,38 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
     private float pointerDownY = 0f;
     private volatile boolean longPressTriggered = false;
 
+    // Display shape, insets, and density-scaled UI / gesture constants
+    private volatile boolean isRoundScreen;
+    private volatile int bottomWindowInset = 0;
+    private final float touchSlopSq;
+    private final float doubleTapSlopSq;
+    private final float defaultTextSizePx;
+    private final float hintTextSizePx;
+    private final float hudTextSizePx;
+    private final float hudBarMarginPx;
+    private final float hudStrokeWidthPx;
+    private final float progressPadPx;
+    private final float bottomRectMarginPx;
+
     public NomiFaceView(Context context) {
         super(context);
+        isRoundScreen = context.getResources().getConfiguration().isScreenRound();
+
+        DisplayMetrics dm = context.getResources().getDisplayMetrics();
+        defaultTextSizePx = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, 10f, dm);
+        hintTextSizePx = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, 9.5f, dm);
+        hudTextSizePx = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, 10.5f, dm);
+        hudBarMarginPx = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, 8f, dm);
+        hudStrokeWidthPx = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, 2.25f, dm);
+        progressPadPx = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, 6f, dm);
+        bottomRectMarginPx = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, 16f, dm);
+
+        ViewConfiguration vc = ViewConfiguration.get(context);
+        float touchSlop = vc.getScaledTouchSlop();
+        float doubleTapSlop = vc.getScaledDoubleTapSlop();
+        touchSlopSq = touchSlop * touchSlop;
+        doubleTapSlopSq = doubleTapSlop * doubleTapSlop;
+
         getHolder().setFormat(PixelFormat.RGBA_8888);
         getHolder().addCallback(this);
         setFocusable(true);
@@ -205,7 +247,20 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
 
         textPaint.setColor(COLOR_FG);
         textPaint.setTextAlign(Paint.Align.CENTER);
-        textPaint.setTextSize(20f);
+        textPaint.setTextSize(defaultTextSizePx);
+    }
+
+    @Override
+    protected void onAttachedToWindow() {
+        super.onAttachedToWindow();
+        requestApplyInsets();
+    }
+
+    @Override
+    public WindowInsets onApplyWindowInsets(WindowInsets insets) {
+        isRoundScreen = insets.isRound() || getResources().getConfiguration().isScreenRound();
+        bottomWindowInset = insets.getSystemWindowInsetBottom();
+        return super.onApplyWindowInsets(insets);
     }
 
     public void setGestureListener(GestureListener listener) {
@@ -404,7 +459,7 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
                 if (pointerDown) {
                     float dx = event.getX() - pointerDownX;
                     float dy = event.getY() - pointerDownY;
-                    if (dx * dx + dy * dy > 42f * 42f) {
+                    if (dx * dx + dy * dy > touchSlopSq) {
                         pointerDown = false;
                     }
                 }
@@ -416,7 +471,7 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
                     if (pressTime < 280L) {
                         float dx = event.getX() - lastTapX;
                         float dy = event.getY() - lastTapY;
-                        if (now - lastTapUpMs <= DOUBLE_TAP_WINDOW_MS && (dx * dx + dy * dy) < 90f * 90f) {
+                        if (now - lastTapUpMs <= DOUBLE_TAP_WINDOW_MS && (dx * dx + dy * dy) < doubleTapSlopSq) {
                             lastTapUpMs = 0L;
                             wakeUp();
                             if (gestureListener != null) {
@@ -642,16 +697,20 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
         float breatheY = breatheWave * (2.6f - sleepBlend * 1.2f);
         float breatheScale = 1.0f + breatheWave * 0.014f;
 
+        boolean round = isRoundScreen;
+        int bottomInset = bottomWindowInset;
+        float minDim = Math.min(w, h);
+
         float faceCx = w * 0.5f + driftX;
         float faceCy = h * 0.485f + driftY;
-        float haloHalfW = w * 0.435f;
-        float haloHalfH = h * 0.440f;
+        float haloHalfW = round ? minDim * 0.435f : w * 0.435f;
+        float haloHalfH = round ? minDim * 0.435f : h * 0.440f;
 
         float lum = 1.0f - 0.50f * sleepBlend;
         int baseAlpha = Math.max(85, Math.min(255, Math.round(lum * 255f)));
 
         // 1. Connecting Comet (when disconnected) or Ultra-Fine Restrained Sound Ripple Halo (when sound > noise floor)
-        drawNomiHalo(canvas, faceCx, faceCy, haloHalfW, haloHalfH, tSec, breatheWave, baseAlpha);
+        drawNomiHalo(canvas, faceCx, faceCy, haloHalfW, haloHalfH, round, tSec, breatheWave, baseAlpha);
 
         // 2. Original NIO NOMI Face ALWAYS stays present (borderless pure black when quiet, subtle eye life when active)
         int nomiAlpha = baseAlpha;
@@ -756,23 +815,34 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
 
         canvas.restore();
 
+        float bottomTextMargin = round
+                ? Math.max(bottomRectMarginPx, ROUND_INSET_FACTOR * minDim) + bottomInset
+                : bottomRectMarginPx + bottomInset;
+        float bottomTextY = h - bottomTextMargin;
+
         // 4. Minimal Bottom Mode Hint (fades cleanly to 0 once connected)
         if (connectBlend < 0.98f) {
             float hintAlpha = (1f - connectBlend) * (0.55f + 0.25f * breatheWave);
             textPaint.setAlpha(Math.round(baseAlpha * hintAlpha));
-            textPaint.setTextSize(19f);
-            canvas.drawText(mode.label + " · 等待连接", w * 0.5f + driftX * 0.3f, h - 32f, textPaint);
+            textPaint.setTextSize(hintTextSizePx);
+            canvas.drawText(mode.label + " · 等待连接", w * 0.5f + driftX * 0.3f, bottomTextY, textPaint);
         }
 
-        // 5. Long-press Return Progress Ring (rounded-square frame matching 368x448 screen)
+        // 5. Long-press Return Progress Ring (centered square bounds on round screens, inset frame on rectangular)
         if (pointerDown && !longPressTriggered) {
             long held = now - pointerDownMs;
             if (held > 180L) {
                 float p = Math.min(1f, (held - 180f) / (LONG_PRESS_DURATION_MS - 180f));
-                arcPaint.setStrokeWidth(4.5f);
+                arcPaint.setStrokeWidth(hudStrokeWidthPx);
                 arcPaint.setAlpha(215);
-                float pad = 12f;
-                tempRect.set(pad, pad, w - pad, h - pad);
+                if (round) {
+                    float ringSize = Math.max(0f, minDim - 2f * progressPadPx);
+                    float left = (w - ringSize) * 0.5f;
+                    float top = (h - ringSize) * 0.5f;
+                    tempRect.set(left, top, left + ringSize, top + ringSize);
+                } else {
+                    tempRect.set(progressPadPx, progressPadPx, w - progressPadPx, h - progressPadPx);
+                }
                 canvas.drawArc(tempRect, -90f, 360f * p, false, arcPaint);
             }
         }
@@ -782,20 +852,34 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
             float remain = Math.min(1f, (hudExpireTime - now) / 360f);
             int hudAlpha = Math.round(remain * 225f);
 
-            float barX = w - 16f;
-            float barTop = h * 0.26f;
-            float barBottom = h * 0.74f;
-            arcPaint.setStrokeWidth(4.5f);
-            arcPaint.setAlpha(Math.round(hudAlpha * 0.20f));
-            canvas.drawLine(barX, barTop, barX, barBottom, arcPaint);
+            arcPaint.setStrokeWidth(hudStrokeWidthPx);
+            if (round) {
+                float arcSize = Math.max(0f, minDim - 2f * hudBarMarginPx);
+                float arcLeft = (w - arcSize) * 0.5f;
+                float arcTop = (h - arcSize) * 0.5f;
+                tempRect.set(arcLeft, arcTop, arcLeft + arcSize, arcTop + arcSize);
 
-            float fillTop = barBottom - (barBottom - barTop) * hudProgress;
-            arcPaint.setAlpha(hudAlpha);
-            canvas.drawLine(barX, barBottom, barX, fillTop, arcPaint);
+                float totalSweep = ROUND_HUD_ARC_HALF_SWEEP * 2f;
+                arcPaint.setAlpha(Math.round(hudAlpha * 0.20f));
+                canvas.drawArc(tempRect, -ROUND_HUD_ARC_HALF_SWEEP, totalSweep, false, arcPaint);
+
+                arcPaint.setAlpha(hudAlpha);
+                canvas.drawArc(tempRect, ROUND_HUD_ARC_HALF_SWEEP, -totalSweep * hudProgress, false, arcPaint);
+            } else {
+                float barX = w - hudBarMarginPx;
+                float barTop = h * 0.26f;
+                float barBottom = h * 0.74f;
+                arcPaint.setAlpha(Math.round(hudAlpha * 0.20f));
+                canvas.drawLine(barX, barTop, barX, barBottom, arcPaint);
+
+                float fillTop = barBottom - (barBottom - barTop) * hudProgress;
+                arcPaint.setAlpha(hudAlpha);
+                canvas.drawLine(barX, barBottom, barX, fillTop, arcPaint);
+            }
 
             textPaint.setAlpha(hudAlpha);
-            textPaint.setTextSize(21f);
-            canvas.drawText(hudLabel, w * 0.5f, h - 32f, textPaint);
+            textPaint.setTextSize(hudTextSizePx);
+            canvas.drawText(hudLabel, w * 0.5f, bottomTextY, textPaint);
         }
     }
 
@@ -903,14 +987,17 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
 
     // ==================== 368x448 ROUNDED-SQUARE HALO (LUT ZERO-TRIG), EYES & RIBBON ====================
 
-    private void ensureCachedStaticSquircle(float halfW, float halfH) {
-        if (Math.abs(cachedSquircleW - halfW) > 0.5f || Math.abs(cachedSquircleH - halfH) > 0.5f) {
+    private void ensureCachedStaticSquircle(float halfW, float halfH, boolean round) {
+        if (cachedSquircleRound != round || Math.abs(cachedSquircleW - halfW) > 0.5f || Math.abs(cachedSquircleH - halfH) > 0.5f) {
+            cachedSquircleRound = round;
             cachedSquircleW = halfW;
             cachedSquircleH = halfH;
+            final float[] ux = round ? CIRCLE_UX : SQUIRCLE_UX;
+            final float[] uy = round ? CIRCLE_UY : SQUIRCLE_UY;
             squircleUnitPath.reset();
             for (int i = 0; i <= HALO_STEPS; i++) {
-                float px = SQUIRCLE_UX[i] * halfW;
-                float py = SQUIRCLE_UY[i] * halfH;
+                float px = ux[i] * halfW;
+                float py = uy[i] * halfH;
                 if (i == 0) squircleUnitPath.moveTo(px, py);
                 else squircleUnitPath.lineTo(px, py);
             }
@@ -919,10 +1006,11 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
     }
 
     /**
-     * Builds animated wave-modulated squircle using precomputed LUT + angle-addition identities:
+     * Builds animated wave-modulated halo (circle on round displays, squircle on rectangular)
+     * using precomputed LUT + angle-addition identities:
      * 0 calls to Math.pow/sin/cos inside the 81-vertex loop (~23x faster on Cortex-A7).
      */
-    private void buildAnimatedSquirclePath(Path out, float cx, float cy, float halfW, float halfH, float waveAmp, float phase) {
+    private void buildAnimatedSquirclePath(Path out, float cx, float cy, float halfW, float halfH, float waveAmp, float phase, boolean round) {
         final float cosP1 = (float) Math.cos(phase);
         final float sinP1 = (float) Math.sin(phase);
         final float p2 = -phase * 1.35f;
@@ -931,6 +1019,8 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
         final float p3 = phase * 0.7f;
         final float cosP3 = (float) Math.cos(p3);
         final float sinP3 = (float) Math.sin(p3);
+        final float[] ux = round ? CIRCLE_UX : SQUIRCLE_UX;
+        final float[] uy = round ? CIRCLE_UY : SQUIRCLE_UY;
 
         out.reset();
         for (int i = 0; i <= HALO_STEPS; i++) {
@@ -938,15 +1028,15 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
             float s3 = HARM_SIN3[i] * cosP2 + HARM_COS3[i] * sinP2;
             float c5 = HARM_COS5[i] * cosP3 - HARM_SIN5[i] * sinP3;
             float radialMod = (0.55f * s2 + 0.30f * s3 + 0.15f * c5) * waveAmp;
-            float px = cx + SQUIRCLE_UX[i] * (halfW + radialMod);
-            float py = cy + SQUIRCLE_UY[i] * (halfH + radialMod);
+            float px = cx + ux[i] * (halfW + radialMod);
+            float py = cy + uy[i] * (halfH + radialMod);
             if (i == 0) out.moveTo(px, py);
             else out.lineTo(px, py);
         }
         out.close();
     }
 
-    private void drawNomiHalo(Canvas canvas, float cx, float cy, float halfW, float halfH, double tSec, float breathe, int baseAlpha) {
+    private void drawNomiHalo(Canvas canvas, float cx, float cy, float halfW, float halfH, boolean round, double tSec, float breathe, int baseAlpha) {
         // A. Subtle connecting comet while waiting for connection
         if (connectBlend < 0.99f) {
             float disAlpha = 1f - connectBlend;
@@ -968,7 +1058,7 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
             sweepMatrix.setRotate(rotDeg, 0f, 0f);
             cometShader.setLocalMatrix(sweepMatrix);
 
-            ensureCachedStaticSquircle(halfW, halfH);
+            ensureCachedStaticSquircle(halfW, halfH, round);
             canvas.save();
             canvas.translate(cx, cy);
             haloPaint.setShader(cometShader);
@@ -985,7 +1075,7 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
             float waveAmp = (1.8f + smoothLevel * 4.2f) * audioBlend; // Restrained +/-2..6px ripple
             float expand = breathe * 1.4f + smoothLevel * 2.5f;
 
-            buildAnimatedSquirclePath(wavePath, cx, cy, halfW + expand, halfH + expand, waveAmp, haloPhase);
+            buildAnimatedSquirclePath(wavePath, cx, cy, halfW + expand, halfH + expand, waveAmp, haloPhase, round);
 
             // Soft subtle outer bloom
             haloGlowPaint.setStrokeWidth(7.5f);
