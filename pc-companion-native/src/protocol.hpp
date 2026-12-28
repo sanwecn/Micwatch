@@ -7,8 +7,8 @@ namespace nomi {
 
 constexpr uint16_t TCP_USB_PORT = 19681;
 constexpr uint16_t UDP_DISCOVERY_PORT = 19678;
-constexpr uint16_t UDP_UPLINK_PORT = 19679;
-constexpr uint16_t UDP_DOWNLINK_PORT = 19680;
+constexpr uint16_t UDP_DTLS_PORT = 19679;
+constexpr uint16_t UDP_UPLINK_PORT = UDP_DTLS_PORT; // Consolidated single bidirectional DTLS port
 constexpr uint16_t ADB_SERVER_PORT = 5037;
 
 constexpr uint8_t MAGIC_0 = 0x4E; // 'N'
@@ -18,9 +18,14 @@ constexpr uint8_t TYPE_MIC_AUDIO = 0x01;
 constexpr uint8_t TYPE_SPK_AUDIO = 0x02;
 constexpr uint8_t TYPE_CTRL = 0x03;
 constexpr uint8_t TYPE_HEARTBEAT = 0x04;
+constexpr uint8_t TYPE_PAIR_PSK = 0x05; // USB-only 256-bit Wi-Fi PSK provisioning frame
 
 constexpr uint8_t FLAG_MUTED = 0x01;
 constexpr uint8_t FLAG_DUPLEX = 0x02;
+
+constexpr size_t PSK_LENGTH = 32;
+constexpr const char* DTLS_PSK_IDENTITY = "nomi-watch-v1";
+constexpr uint16_t DTLS_MTU = 1200;
 
 constexpr const char* DISCOVER_WATCH_PREFIX = "NOMI_WATCH_HELLO:";
 constexpr const char* DISCOVER_PC_PREFIX = "NOMI_PC_HERE:";

@@ -64,18 +64,33 @@ $UnalignedApk = Join-Path $BuildDir "app-unaligned.apk"
 if ($LASTEXITCODE -ne 0) { throw "aapt2 link failed" }
 
 Write-Host "[3/6] Compiling Java sources (JDK --release 8)..."
+$LibsDir = Join-Path $Root "libs"
+$LibJars = @()
+if (Test-Path $LibsDir) {
+    $LibJars = @(Get-ChildItem -Path $LibsDir -Filter "*.jar" | ForEach-Object { $_.FullName })
+}
+$RequiredBc = @("bcprov", "bctls", "bcutil")
+foreach ($prefix in $RequiredBc) {
+    if (-not ($LibJars | Where-Object { (Split-Path -Leaf $_) -like "$prefix-*.jar" })) {
+        throw "Missing BouncyCastle DTLS dependency ($prefix-*.jar) in $LibsDir. Place bcprov-jdk15to18, bctls-jdk15to18, and bcutil-jdk15to18 JARs in watch-app/libs/."
+    }
+}
+$ClassPath = (@($AndroidJar) + $LibJars) -join ";"
 $JavaFiles = @(Get-ChildItem -Path (Join-Path $Root "src"), $GenDir -Filter "*.java" -Recurse | ForEach-Object { $_.FullName })
-& javac --release 8 -encoding UTF-8 -classpath $AndroidJar -d $ClassesDir $JavaFiles
+& javac --release 8 -encoding UTF-8 -classpath $ClassPath -d $ClassesDir $JavaFiles
 if ($LASTEXITCODE -ne 0) { throw "javac failed" }
 
-Write-Host "[4/6] Converting bytecode to DEX with d8..."
+Write-Host "[4/6] Converting bytecode & BouncyCastle DTLS libraries to DEX with d8..."
 $ClassFiles = @(Get-ChildItem -Path $ClassesDir -Filter "*.class" -Recurse | ForEach-Object { $_.FullName })
-& $D8 --min-api 26 --lib $AndroidJar --output $DexDir $ClassFiles
+$D8Inputs = @($ClassFiles) + @($LibJars)
+& $D8 --min-api 26 --lib $AndroidJar --output $DexDir $D8Inputs
 if ($LASTEXITCODE -ne 0) { throw "d8 failed" }
 
-Write-Host "[5/6] Packaging classes.dex into APK & zipalign..."
+Write-Host "[5/6] Packaging DEX file(s) into APK & zipalign..."
 Push-Location $DexDir
-& jar uf $UnalignedApk "classes.dex"
+$DexFiles = @(Get-ChildItem -Filter "classes*.dex" | ForEach-Object { $_.Name })
+if ($DexFiles.Count -eq 0) { Pop-Location; throw "No classes*.dex produced by d8" }
+& jar uf $UnalignedApk $DexFiles
 if ($LASTEXITCODE -ne 0) { Pop-Location; throw "jar uf failed" }
 Pop-Location
 

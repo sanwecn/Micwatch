@@ -5,8 +5,8 @@ import java.util.UUID;
 public final class Protocol {
     public static final int TCP_USB_PORT = 19681;
     public static final int UDP_DISCOVERY_PORT = 19678;
-    public static final int UDP_UPLINK_PORT = 19679;
-    public static final int UDP_DOWNLINK_PORT = 19680;
+    public static final int UDP_DTLS_PORT = 19679;
+    public static final int UDP_UPLINK_PORT = UDP_DTLS_PORT; // Consolidated single bidirectional DTLS port
 
     public static final UUID BT_SPP_UUID =
             UUID.fromString("00001101-0000-1000-8000-00805F9B34FB");
@@ -18,9 +18,14 @@ public final class Protocol {
     public static final byte TYPE_SPK_AUDIO = 0x02;
     public static final byte TYPE_CTRL = 0x03;
     public static final byte TYPE_HEARTBEAT = 0x04; // Also used for DTX silence/mute keepalive
+    public static final byte TYPE_PAIR_PSK = 0x05;  // USB-only 256-bit Wi-Fi PSK provisioning frame
 
     public static final byte FLAG_MUTED = 0x01;
     public static final byte FLAG_DUPLEX = 0x02;
+
+    public static final int PSK_LENGTH = 32;
+    public static final String DTLS_PSK_IDENTITY = "nomi-watch-v1";
+    public static final int DTLS_MTU = 1200;
 
     public static final int SR_USB = 48000;
     public static final int SR_WIFI = 16000;

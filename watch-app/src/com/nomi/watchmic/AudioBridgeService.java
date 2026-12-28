@@ -112,11 +112,13 @@ public class AudioBridgeService extends Service {
     private volatile Socket usbClientSocket;
     private volatile BluetoothServerSocket btServerSocket;
     private volatile BluetoothSocket btClientSocket;
-    private volatile DatagramSocket udpUplinkSocket;
-    private volatile DatagramSocket udpDownlinkSocket;
+    private volatile DtlsPskClient wifiDtlsClient;
     private volatile DatagramSocket udpDiscoverySocket;
     private volatile InetAddress wifiPeerAddress;
+    private volatile InetAddress discoveredPcAddress;
+    private volatile int discoveredPcPort = Protocol.UDP_DTLS_PORT;
     private volatile long lastWifiPeerSeenMs = 0L;
+    private WifiPskStore pskStore;
 
     private AudioManager audioManager;
     private int savedAudioMode = AudioManager.MODE_NORMAL;
@@ -136,6 +138,7 @@ public class AudioBridgeService extends Service {
         if (wm != null) {
             wifiLock = wm.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "NomiWatchMic::Wifi");
         }
+        pskStore = new WifiPskStore(this);
         createNotificationChannel();
     }
 
@@ -278,10 +281,8 @@ public class AudioBridgeService extends Service {
         btClientSocket = null;
         closeQuietly(btServerSocket);
         btServerSocket = null;
-        closeQuietly(udpUplinkSocket);
-        udpUplinkSocket = null;
-        closeQuietly(udpDownlinkSocket);
-        udpDownlinkSocket = null;
+        closeQuietly(wifiDtlsClient);
+        wifiDtlsClient = null;
         closeQuietly(udpDiscoverySocket);
         udpDiscoverySocket = null;
 
@@ -294,6 +295,8 @@ public class AudioBridgeService extends Service {
         downlinkThread = null;
         discoveryThread = null;
         wifiPeerAddress = null;
+        discoveredPcAddress = null;
+        discoveredPcPort = Protocol.UDP_DTLS_PORT;
 
         restoreAudioRouting();
 
@@ -372,6 +375,7 @@ public class AudioBridgeService extends Service {
                                     Protocol.SR_USB,
                                     Protocol.USB_FRAME_MS,
                                     false,
+                                    true,
                                     gen);
                         } catch (Exception e) {
                             Log.w(TAG, "USB session err: " + e.getMessage());
@@ -441,6 +445,7 @@ public class AudioBridgeService extends Service {
                         Protocol.SR_BT,
                         Protocol.WIRELESS_FRAME_MS,
                         false,
+                        false,
                         gen);
 
                 closeQuietly(sock);
@@ -471,6 +476,7 @@ public class AudioBridgeService extends Service {
             int sampleRate,
             int frameMs,
             boolean duplex,
+            final boolean allowPskProvision,
             final int gen) {
         resetDspForRate(sampleRate, frameMs);
         final AtomicBoolean sessionAlive = new AtomicBoolean(true);
@@ -492,6 +498,15 @@ public class AudioBridgeService extends Service {
                     dis.readUnsignedByte();
                     int len = dis.readUnsignedShort();
                     if (len > 4096) break;
+                    if (type == Protocol.TYPE_PAIR_PSK && allowPskProvision && len == Protocol.PSK_LENGTH) {
+                        byte[] psk = new byte[Protocol.PSK_LENGTH];
+                        dis.readFully(psk);
+                        if (pskStore != null && pskStore.savePsk(psk)) {
+                            Log.i(TAG, "Provisioned 256-bit Wi-Fi DTLS PSK over USB");
+                        }
+                        lastPeerRxMs[0] = SystemClock.elapsedRealtime();
+                        continue;
+                    }
                     if (len > 0) dis.skipBytes(len);
                     lastPeerRxMs[0] = SystemClock.elapsedRealtime();
                     if (type == Protocol.TYPE_CTRL) {
@@ -620,9 +635,17 @@ public class AudioBridgeService extends Service {
         }
     }
 
-    // ==================== MODE 2 & 2B: WI-FI (FULL-DUPLEX NECKLACE / MIC-ONLY NO-SPEAKER, 16kHz / 20ms) ====================
+    // ==================== MODE 2 & 2B: WI-FI (DTLS-PSK FULL-DUPLEX / MIC-ONLY, 16kHz / 20ms) ====================
 
     private void runWifiLoop(final int gen, final boolean duplex) {
+        final byte[] psk = (pskStore != null) ? pskStore.loadPsk() : null;
+        if (psk == null || psk.length != Protocol.PSK_LENGTH) {
+            // Strictly disable unauthenticated fallback when no PSK is configured
+            notifyConnected(false, "Wi-Fi 未配对：请先插 USB 配对");
+            Log.w(TAG, "Wi-Fi mode refused: no 256-bit PSK provisioned");
+            return;
+        }
+
         if (duplex) {
             setupDuplexAudioRouting();
         }
@@ -636,19 +659,11 @@ public class AudioBridgeService extends Service {
         AudioTrack player = null;
 
         try {
-            udpUplinkSocket = new DatagramSocket();
-            udpUplinkSocket.setBroadcast(true);
-
-            udpDownlinkSocket = new DatagramSocket(null);
-            udpDownlinkSocket.setReuseAddress(true);
-            udpDownlinkSocket.bind(new InetSocketAddress(Protocol.UDP_DOWNLINK_PORT));
-            udpDownlinkSocket.setSoTimeout(500);
-
             udpDiscoverySocket = new DatagramSocket(null);
             udpDiscoverySocket.setReuseAddress(true);
             udpDiscoverySocket.bind(new InetSocketAddress(Protocol.UDP_DISCOVERY_PORT));
             udpDiscoverySocket.setBroadcast(true);
-            udpDiscoverySocket.setSoTimeout(800);
+            udpDiscoverySocket.setSoTimeout(500);
 
             int minRec = AudioRecord.getMinBufferSize(
                     sampleRate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT);
@@ -681,29 +696,27 @@ public class AudioBridgeService extends Service {
             }
             recorder.startRecording();
 
-            discoveryThread = new Thread(() -> runWifiDiscoveryLoop(gen, duplex), "NomiWiFiDisc");
+            notifyConnected(false, duplex ? "Wi-Fi DTLS 搜索中" : "Wi-Fi 纯麦 DTLS 搜索中");
+            discoveryThread = new Thread(() -> runWifiDiscoveryLoop(gen, psk), "NomiWiFiDisc");
             discoveryThread.start();
 
             final AudioTrack trackRef = player;
-            downlinkThread = new Thread(() -> runWifiDownlinkLoop(trackRef, gen, duplex), "NomiWiFiDown");
-            downlinkThread.start();
 
-            // Pre-allocated zero-GC uplink buffers & reusable DatagramPacket
+            // Pre-allocated zero-GC uplink buffers
             short[] pcmShorts = new short[samples];
             byte[] audioPkt = new byte[6 + frameBytes];
             audioPkt[0] = Protocol.TYPE_MIC_AUDIO;
             audioPkt[3] = (byte) (sampleRate / 1000);
-            DatagramPacket audioDp = new DatagramPacket(audioPkt, audioPkt.length);
 
             byte[] hbPkt = new byte[6];
             hbPkt[0] = Protocol.TYPE_HEARTBEAT;
             hbPkt[3] = (byte) (sampleRate / 1000);
-            DatagramPacket hbDp = new DatagramPacket(hbPkt, hbPkt.length);
 
             int seq = 0;
             int battCounter = 0;
             byte battPct = (byte) getBatteryPercent();
             long lastDtxHbMs = 0L;
+            long lastHandshakeAttemptMs = 0L;
 
             while (isSessionActive(gen)) {
                 int read = readExactShorts(recorder, pcmShorts, samples, gen, null);
@@ -714,13 +727,41 @@ public class AudioBridgeService extends Service {
                     battPct = (byte) getBatteryPercent();
                 }
 
-                InetAddress peer = wifiPeerAddress;
                 long now = System.currentTimeMillis();
-                if (peer != null && (now - lastWifiPeerSeenMs) > 6500L) {
-                    wifiPeerAddress = null;
-                    peer = null;
-                    lastSpkVis = 0f;
-                    notifyConnected(false, duplex ? "Wi-Fi 搜索中" : "Wi-Fi 纯麦搜索中");
+                DtlsPskClient client = wifiDtlsClient;
+
+                // Initiate DTLS-PSK handshake once authenticated discovery locates the PC companion
+                if (client == null) {
+                    InetAddress targetAddr = discoveredPcAddress;
+                    int targetPort = discoveredPcPort;
+                    if (targetAddr != null && (now - lastHandshakeAttemptMs) >= 1000L) {
+                        lastHandshakeAttemptMs = now;
+                        try {
+                            DtlsPskClient established = DtlsPskClient.connect(targetAddr, targetPort, psk);
+                            if (!isSessionActive(gen)) {
+                                closeQuietly(established);
+                                break;
+                            }
+                            wifiDtlsClient = established;
+                            wifiPeerAddress = targetAddr;
+                            lastWifiPeerSeenMs = System.currentTimeMillis();
+                            client = established;
+                            notifyConnected(true,
+                                    (duplex ? "Wi-Fi DTLS · " : "Wi-Fi 纯麦 DTLS · ") + targetAddr.getHostAddress());
+
+                            final DtlsPskClient sessionRef = established;
+                            downlinkThread = new Thread(
+                                    () -> runWifiDownlinkLoop(sessionRef, trackRef, gen, duplex),
+                                    "NomiWiFiDown");
+                            downlinkThread.start();
+                        } catch (IOException e) {
+                            Log.w(TAG, "DTLS-PSK handshake failed: " + e.getMessage());
+                            discoveredPcAddress = null;
+                        }
+                    }
+                } else if (client.isClosed() || (now - lastWifiPeerSeenMs) > 6500L) {
+                    teardownWifiDtlsClient(client, duplex);
+                    client = null;
                 }
 
                 long sinceSpk = now - lastSpkActiveMs;
@@ -736,18 +777,18 @@ public class AudioBridgeService extends Service {
                     } else {
                         notifyLevel(0f);
                     }
-                    if (peer != null && (now - lastDtxHbMs) >= DTX_HEARTBEAT_MS) {
+                    if (client != null && (now - lastDtxHbMs) >= DTX_HEARTBEAT_MS) {
                         lastDtxHbMs = now;
                         seq = (seq + 1) & 0xFFFF;
                         hbPkt[1] = flags;
                         hbPkt[2] = battPct;
                         hbPkt[4] = (byte) ((seq >> 8) & 0xFF);
                         hbPkt[5] = (byte) (seq & 0xFF);
-                        hbDp.setAddress(peer);
-                        hbDp.setPort(Protocol.UDP_UPLINK_PORT);
                         try {
-                            udpUplinkSocket.send(hbDp);
-                        } catch (IOException ignored) {}
+                            client.send(hbPkt, 0, hbPkt.length);
+                        } catch (IOException e) {
+                            teardownWifiDtlsClient(client, duplex);
+                        }
                     }
                     continue;
                 }
@@ -759,22 +800,26 @@ public class AudioBridgeService extends Service {
                 lastMicVis = micVis;
                 notifyLevel(micVis);
 
-                if (peer != null) {
+                if (client != null) {
                     seq = (seq + 1) & 0xFFFF;
                     audioPkt[1] = flags;
                     audioPkt[2] = battPct;
                     audioPkt[4] = (byte) ((seq >> 8) & 0xFF);
                     audioPkt[5] = (byte) (seq & 0xFF);
-                    audioDp.setAddress(peer);
-                    audioDp.setPort(Protocol.UDP_UPLINK_PORT);
                     try {
-                        udpUplinkSocket.send(audioDp);
-                    } catch (IOException ignored) {}
+                        client.send(audioPkt, 0, audioPkt.length);
+                    } catch (IOException e) {
+                        teardownWifiDtlsClient(client, duplex);
+                    }
                 }
             }
         } catch (Exception e) {
             Log.e(TAG, "Wi-Fi loop error: " + e.getMessage());
         } finally {
+            closeQuietly(wifiDtlsClient);
+            wifiDtlsClient = null;
+            wifiPeerAddress = null;
+            discoveredPcAddress = null;
             if (recorder != null) {
                 try { recorder.stop(); } catch (Exception ignored) {}
                 try { recorder.release(); } catch (Exception ignored) {}
@@ -789,30 +834,56 @@ public class AudioBridgeService extends Service {
         }
     }
 
-    private void runWifiDiscoveryLoop(final int gen, final boolean duplex) {
-        byte[] rxBuf = new byte[256];
+    private void teardownWifiDtlsClient(DtlsPskClient client, boolean duplex) {
+        closeQuietly(client);
+        if (wifiDtlsClient == client) {
+            wifiDtlsClient = null;
+        }
+        wifiPeerAddress = null;
+        discoveredPcAddress = null;
+        lastSpkVis = 0f;
+        if (running.get()) {
+            notifyConnected(false, duplex ? "Wi-Fi DTLS 搜索中" : "Wi-Fi 纯麦 DTLS 搜索中");
+        }
+    }
+
+    private void runWifiDiscoveryLoop(final int gen, final byte[] psk) {
+        byte[] rxBuf = new byte[512];
         DatagramPacket rx = new DatagramPacket(rxBuf, rxBuf.length);
         long lastHelloMs = 0L;
         while (isSessionActive(gen)) {
-            // Stop ALL discovery broadcasts once connected! Only broadcast while disconnected.
-            if (wifiPeerAddress == null) {
-                long now = System.currentTimeMillis();
-                if (now - lastHelloMs >= 1000L) {
-                    lastHelloMs = now;
-                    sendDiscoveryBroadcast();
-                }
+            // Stop ALL discovery broadcasts and ignore ALL discovery packets while a DTLS session is active
+            if (wifiDtlsClient != null) {
+                sleepQuietly(250);
+                continue;
+            }
+            long now = System.currentTimeMillis();
+            if (now - lastHelloMs >= 1000L) {
+                lastHelloMs = now;
+                sendDiscoveryBroadcast(psk);
             }
             try {
                 rx.setLength(rxBuf.length);
                 udpDiscoverySocket.receive(rx);
-                String msg = new String(rx.getData(), 0, rx.getLength(), StandardCharsets.UTF_8);
-                if (msg.startsWith(Protocol.DISCOVER_PC_PREFIX)) {
-                    InetAddress addr = rx.getAddress();
-                    wifiPeerAddress = addr;
-                    lastWifiPeerSeenMs = System.currentTimeMillis();
-                    if (!connected) {
-                        notifyConnected(true, (duplex ? "Wi-Fi · " : "Wi-Fi 纯麦 · ") + addr.getHostAddress());
+                if (wifiDtlsClient != null) {
+                    continue;
+                }
+                String body = WifiPskStore.verifySignedBeacon(
+                        rx.getData(), rx.getLength(), Protocol.DISCOVER_PC_PREFIX, psk);
+                if (body != null) {
+                    int port = Protocol.UDP_DTLS_PORT;
+                    String rest = body.substring(Protocol.DISCOVER_PC_PREFIX.length());
+                    int colon = rest.indexOf(':');
+                    if (colon > 0) {
+                        try {
+                            int parsed = Integer.parseInt(rest.substring(0, colon));
+                            if (parsed > 0 && parsed <= 65535) {
+                                port = parsed;
+                            }
+                        } catch (NumberFormatException ignored) {}
                     }
+                    discoveredPcPort = port;
+                    discoveredPcAddress = rx.getAddress();
                 }
             } catch (SocketTimeoutException ignored) {
             } catch (IOException e) {
@@ -821,10 +892,11 @@ public class AudioBridgeService extends Service {
         }
     }
 
-    private void sendDiscoveryBroadcast() {
-        if (udpDiscoverySocket == null) return;
-        String payload = Protocol.DISCOVER_WATCH_PREFIX + getBatteryPercent() + ":16";
-        byte[] data = payload.getBytes(StandardCharsets.UTF_8);
+    private void sendDiscoveryBroadcast(byte[] psk) {
+        if (udpDiscoverySocket == null || pskStore == null) return;
+        byte[] data = pskStore.buildSignedBeacon(
+                Protocol.DISCOVER_WATCH_PREFIX, getBatteryPercent() + ":16", psk);
+        if (data == null) return;
         try {
             InetAddress globalBcast = InetAddress.getByName("255.255.255.255");
             udpDiscoverySocket.send(new DatagramPacket(data, data.length, globalBcast, Protocol.UDP_DISCOVERY_PORT));
@@ -847,26 +919,24 @@ public class AudioBridgeService extends Service {
         } catch (Exception ignored) {}
     }
 
-    private void runWifiDownlinkLoop(AudioTrack player, final int gen, final boolean duplex) {
+    private void runWifiDownlinkLoop(DtlsPskClient client, AudioTrack player, final int gen, final boolean duplex) {
         byte[] rxBuf = new byte[2048];
-        DatagramPacket rx = new DatagramPacket(rxBuf, rxBuf.length);
         long lastAudioMs = 0L;
         int lastSeq = -1;
 
-        while (isSessionActive(gen)) {
+        while (isSessionActive(gen) && !client.isClosed() && wifiDtlsClient == client) {
             try {
-                rx.setLength(rxBuf.length);
-                udpDownlinkSocket.receive(rx);
-                int len = rx.getLength();
+                int len = client.receive(rxBuf, 0, rxBuf.length, 500);
+                long nowMs = System.currentTimeMillis();
+                if (len < 0) {
+                    if (nowMs - lastAudioMs > 380L) {
+                        lastSpkVis = 0f;
+                    }
+                    continue;
+                }
                 if (len < 6) continue;
 
-                wifiPeerAddress = rx.getAddress();
-                long nowMs = System.currentTimeMillis();
                 lastWifiPeerSeenMs = nowMs;
-                if (!connected) {
-                    notifyConnected(true, (duplex ? "Wi-Fi · " : "Wi-Fi 纯麦 · ") + rx.getAddress().getHostAddress());
-                }
-
                 byte type = rxBuf[0];
                 byte flags = rxBuf[1];
                 int seq = ((rxBuf[4] & 0xFF) << 8) | (rxBuf[5] & 0xFF);
@@ -876,7 +946,7 @@ public class AudioBridgeService extends Service {
                         // Wi-Fi mic-only mode: never play speaker audio or trigger echo interlock
                         continue;
                     }
-                    // Drop duplicate or out-of-order stale UDP audio packets
+                    // Drop duplicate or out-of-order stale audio packets
                     if (lastSeq >= 0) {
                         int diff = (short) (seq - lastSeq);
                         if (diff <= 0 && diff > -64) {
@@ -905,12 +975,11 @@ public class AudioBridgeService extends Service {
                         lastSpkVis = 0f;
                     }
                 }
-            } catch (SocketTimeoutException e) {
-                if (System.currentTimeMillis() - lastAudioMs > 380L) {
-                    lastSpkVis = 0f;
-                }
             } catch (IOException e) {
-                if (!isSessionActive(gen)) break;
+                if (!isSessionActive(gen) || client.isClosed()) break;
+                Log.i(TAG, "DTLS downlink ended: " + e.getMessage());
+                closeQuietly(client);
+                break;
             }
         }
     }

@@ -18,6 +18,13 @@ import numpy as np
 import pyaudiowpatch as pyaudio
 
 import protocol as P
+from dtls_transport import (
+    DtlsPskServer,
+    build_signed_beacon,
+    ensure_wifi_psk,
+    load_wifi_psk,
+    verify_signed_beacon,
+)
 
 
 @dataclass
@@ -134,7 +141,9 @@ class NomiAudioEngine:
         self._bt_sock: Optional[socket.socket] = None
         self._udp_disc_sock: Optional[socket.socket] = None
         self._udp_up_sock: Optional[socket.socket] = None
-        self._udp_down_sock: Optional[socket.socket] = None
+        self._dtls_lock = threading.Lock()
+        self._dtls_server: Optional[DtlsPskServer] = None
+        self._wifi_psk: Optional[bytes] = load_wifi_psk()
         self._wifi_peer_ip: Optional[str] = None
         self._wifi_duplex_active = True
         self._last_known_ip: Optional[str] = self._load_last_ip()
@@ -260,7 +269,7 @@ class NomiAudioEngine:
         if mode != "BT" and self._bt_sock:
             self._safe_close(self._bt_sock)
         if mode not in ("WIFI", "WIFI_MIC", "AUTO"):
-            self._wifi_peer_ip = None
+            self._disconnect_wifi_dtls()
         elif mode == "WIFI_MIC":
             self._wifi_duplex_active = False
 
@@ -289,10 +298,12 @@ class NomiAudioEngine:
                 self._bt_sock.sendall(pkt)
             except Exception:
                 pass
-        if self._wifi_peer_ip and self._udp_down_sock:
+        with self._dtls_lock:
+            dtls = self._dtls_server
+        if dtls is not None and dtls.is_established:
             try:
-                pkt = struct.pack("!BBBBH", P.TYPE_CTRL, flags, 0, 0, 0)
-                self._udp_down_sock.sendto(pkt, (self._wifi_peer_ip, P.UDP_DOWNLINK_PORT))
+                pkt = struct.pack("!BBBBH", P.TYPE_CTRL, flags, 0, 16, 0)
+                dtls.send(pkt)
             except Exception:
                 pass
 
@@ -511,6 +522,14 @@ class NomiAudioEngine:
                         # Verify watch actually streams NOMI magic bytes before claiming USB active!
                         probe = self._recv_exact(sock, 2, timeout_s=1.8)
                         if probe == P.MAGIC:
+                            # Provision 256-bit Wi-Fi DTLS PSK over trusted USB/ADB channel
+                            try:
+                                psk = ensure_wifi_psk()
+                                self._wifi_psk = psk
+                                pair_pkt = P.MAGIC + struct.pack("!BBBBH", P.TYPE_PAIR_PSK, 0, 0, 0, P.PSK_LENGTH) + psk
+                                sock.sendall(pair_pkt)
+                            except Exception:
+                                pass
                             connected_sock = sock
                             break
                     except Exception:
@@ -668,7 +687,21 @@ class NomiAudioEngine:
             buf.extend(chunk)
         return bytes(buf) if len(buf) == n else None
 
-    # ==================== MODE 2: WI-FI NECKLACE FULL-DUPLEX ====================
+    # ==================== MODE 2: WI-FI NECKLACE FULL-DUPLEX (DTLS-PSK) ====================
+
+    def _wifi_dtls_connected(self) -> bool:
+        with self._dtls_lock:
+            dtls = self._dtls_server
+        return dtls is not None and dtls.is_established and self._wifi_peer_ip is not None
+
+    def _disconnect_wifi_dtls(self, detail: Optional[str] = None):
+        with self._dtls_lock:
+            dtls = self._dtls_server
+        if dtls is not None:
+            dtls.reset_session()
+        self._wifi_peer_ip = None
+        if self.status.active_transport in ("Wi-Fi 项链", "Wi-Fi 无外放"):
+            self._set_connected(False, "未连接", detail or "Wi-Fi DTLS 会话已断开，等待重连...")
 
     def _wifi_discovery_worker(self):
         try:
@@ -676,23 +709,36 @@ class NomiAudioEngine:
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
             sock.bind(("", P.UDP_DISCOVERY_PORT))
-            sock.settimeout(0.8)
+            sock.settimeout(0.5)
             self._udp_disc_sock = sock
         except Exception as e:
             self._update_detail(f"Wi-Fi 发现端口占用: {e}")
             return
 
-        beacon = f"{P.DISCOVER_PC_PREFIX}{P.UDP_UPLINK_PORT}:{P.UDP_DOWNLINK_PORT}".encode("utf-8")
         last_bcast = 0.0
 
         while self._running:
-            if self.mode_preference not in ("AUTO", "WIFI", "WIFI_MIC") or self._usb_active or self._bt_active:
-                time.sleep(0.4)
+            if (
+                self.mode_preference not in ("AUTO", "WIFI", "WIFI_MIC")
+                or self._usb_active
+                or self._bt_active
+                or self._wifi_dtls_connected()
+            ):
+                # Ignore all discovery packets and stop broadcasting while DTLS session is active
+                time.sleep(0.25)
+                continue
+
+            psk = self._wifi_psk
+            if not psk or len(psk) != P.PSK_LENGTH:
+                if self.mode_preference in ("WIFI", "WIFI_MIC") and not self.status.connected:
+                    self._update_detail("Wi-Fi 未配对：请先用 USB 连接手表配对密钥")
+                time.sleep(0.5)
                 continue
 
             now = time.monotonic()
             if now - last_bcast >= 1.5:
                 last_bcast = now
+                beacon = build_signed_beacon(P.DISCOVER_PC_PREFIX, str(P.UDP_DTLS_PORT), psk)
                 for target_ip in self._get_broadcast_targets():
                     try:
                         sock.sendto(beacon, (target_ip, P.UDP_DISCOVERY_PORT))
@@ -700,24 +746,16 @@ class NomiAudioEngine:
                         pass
 
             try:
-                data, addr = sock.recvfrom(256)
-                text = data.decode("utf-8", errors="ignore")
-                if text.startswith(P.DISCOVER_WATCH_PREFIX):
-                    self._wifi_peer_ip = addr[0]
-                    self._save_last_ip(addr[0])
-                    self._wifi_last_seen = time.monotonic()
-                    sock.sendto(beacon, (addr[0], P.UDP_DISCOVERY_PORT))
-                    if not self.status.connected or self.status.active_transport not in ("Wi-Fi 项链", "Wi-Fi 无外放"):
-                        if self.mode_preference == "WIFI_MIC":
-                            self._wifi_duplex_active = False
-                            self._set_connected(True, "Wi-Fi 无外放", f"Wi-Fi 仅收音已连接 ({addr[0]})")
-                        else:
-                            self._set_connected(True, "Wi-Fi 项链", f"Wi-Fi 双向已连接 ({addr[0]})")
+                data, addr = sock.recvfrom(512)
+                if self._wifi_dtls_connected():
+                    continue
+                # Authenticate watch discovery beacon with HMAC-SHA256 keyed by PSK
+                if verify_signed_beacon(data, P.DISCOVER_WATCH_PREFIX, psk) is not None:
+                    reply = build_signed_beacon(P.DISCOVER_PC_PREFIX, str(P.UDP_DTLS_PORT), psk)
+                    sock.sendto(reply, (addr[0], P.UDP_DISCOVERY_PORT))
+                    # Do NOT persist last_ip.txt, mark connected, or start loopback until DTLS handshake succeeds!
             except socket.timeout:
-                if self._wifi_peer_ip and (time.monotonic() - self._wifi_last_seen > 6.5):
-                    self._wifi_peer_ip = None
-                    if self.status.active_transport in ("Wi-Fi 项链", "Wi-Fi 无外放"):
-                        self._set_connected(False, "未连接", "Wi-Fi 手表信号超时，等待重连...")
+                continue
             except OSError:
                 if not self._running:
                     break
@@ -726,59 +764,125 @@ class NomiAudioEngine:
         try:
             sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            sock.bind(("", P.UDP_UPLINK_PORT))
-            sock.settimeout(0.5)
+            sock.bind(("", P.UDP_DTLS_PORT))
+            sock.settimeout(0.4)
             self._udp_up_sock = sock
-        except Exception:
+        except Exception as e:
+            self._update_detail(f"Wi-Fi DTLS 端口占用: {e}")
             return
 
+        active_psk: Optional[bytes] = None
         last_ui = 0.0
+
         while self._running:
+            psk = self._wifi_psk
+            allow_wifi = (
+                self.mode_preference in ("AUTO", "WIFI", "WIFI_MIC")
+                and not self._usb_active
+                and not self._bt_active
+                and psk is not None
+                and len(psk) == P.PSK_LENGTH
+            )
+
+            if not allow_wifi:
+                if self._wifi_peer_ip is not None:
+                    self._disconnect_wifi_dtls()
+                time.sleep(0.25)
+                continue
+
+            if active_psk != psk or self._dtls_server is None:
+                with self._dtls_lock:
+                    if self._dtls_server is not None:
+                        self._dtls_server.close()
+                        self._dtls_server = None
+                    try:
+                        self._dtls_server = DtlsPskServer(sock, psk)
+                        active_psk = psk
+                    except Exception as e:
+                        self._update_detail(f"DTLS 初始化失败: {e}")
+                        time.sleep(1.0)
+                        continue
+
+            with self._dtls_lock:
+                dtls = self._dtls_server
+
             try:
-                data, addr = sock.recvfrom(4096)
+                raw, addr = sock.recvfrom(4096)
             except socket.timeout:
+                if self._wifi_peer_ip and (time.monotonic() - self._wifi_last_seen > 6.5):
+                    self._disconnect_wifi_dtls("Wi-Fi 手表信号超时，等待重连...")
                 continue
             except OSError:
                 if not self._running:
                     break
                 continue
 
-            if self.mode_preference not in ("AUTO", "WIFI", "WIFI_MIC") or self._usb_active or self._bt_active:
-                continue
-            if len(data) < 6:
+            plaintext, handshake_done = dtls.process_datagram(raw, addr)
+
+            if handshake_done:
+                # Persist last_ip.txt ONLY after DTLS-PSK handshake succeeds
+                self._wifi_peer_ip = addr[0]
+                self._save_last_ip(addr[0])
+                self._wifi_last_seen = time.monotonic()
+                if self.mode_preference == "WIFI_MIC":
+                    self._wifi_duplex_active = False
+                    self._set_connected(True, "Wi-Fi 无外放", f"Wi-Fi DTLS 仅收音已连接 ({addr[0]})")
+                else:
+                    self._set_connected(True, "Wi-Fi 项链", f"Wi-Fi DTLS 双向已连接 ({addr[0]})")
                 continue
 
-            pkt_type, flags, battery, sr_khz, _seq = struct.unpack("!BBBBH", data[:6])
+            if plaintext is None:
+                if not dtls.is_established and self._wifi_peer_ip is not None:
+                    self._disconnect_wifi_dtls()
+                continue
+
+            if len(plaintext) < 6:
+                continue
+
+            pkt_type, flags, battery, sr_khz, _seq = struct.unpack("!BBBBH", plaintext[:6])
             want_duplex = (self.mode_preference != "WIFI_MIC") and bool(flags & P.FLAG_DUPLEX)
             self._wifi_duplex_active = want_duplex
-            self._wifi_peer_ip = addr[0]
             self._wifi_last_seen = time.monotonic()
             target_label = "Wi-Fi 项链" if want_duplex else "Wi-Fi 无外放"
             if not self.status.connected or self.status.active_transport != target_label:
-                detail = f"Wi-Fi 双向已连接 ({addr[0]})" if want_duplex else f"Wi-Fi 仅收音(无外放)已连接 ({addr[0]})"
+                detail = (
+                    f"Wi-Fi DTLS 双向已连接 ({addr[0]})"
+                    if want_duplex
+                    else f"Wi-Fi DTLS 仅收音(无外放)已连接 ({addr[0]})"
+                )
                 self._set_connected(True, target_label, detail)
 
             self.status.battery = battery
             if pkt_type == P.TYPE_MIC_AUDIO:
                 sr = max(8000, sr_khz * 1000)
                 muted = bool(flags & P.FLAG_MUTED)
-                self._push_mic_pcm(data[6:], sr, muted)
+                self._push_mic_pcm(plaintext[6:], sr, muted)
+            elif pkt_type == P.TYPE_HEARTBEAT:
+                self.status.mic_level = 0.0
+                self.status.muted = bool(flags & P.FLAG_MUTED)
 
             now = time.monotonic()
             if now - last_ui >= 0.06:
                 last_ui = now
                 self._emit_status()
 
+        with self._dtls_lock:
+            if self._dtls_server is not None:
+                self._dtls_server.close()
+                self._dtls_server = None
+
     def _wifi_downlink_worker(self):
-        """Captures selected Windows WASAPI loopback audio and streams 16kHz PCM to watch speaker."""
-        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        self._udp_down_sock = sock
+        """Captures selected Windows WASAPI loopback audio and streams 16kHz PCM over the authenticated DTLS session."""
         seq = 0
 
         while self._running:
+            with self._dtls_lock:
+                dtls = self._dtls_server
             peer = self._wifi_peer_ip
             if (
-                not peer
+                dtls is None
+                or not dtls.is_established
+                or not peer
                 or self.mode_preference not in ("AUTO", "WIFI", "WIFI_MIC")
                 or self._usb_active
                 or self._bt_active
@@ -793,7 +897,7 @@ class NomiAudioEngine:
                 try:
                     seq = (seq + 1) & 0xFFFF
                     hb = struct.pack("!BBBBH", P.TYPE_HEARTBEAT, 0, 0, 16, seq)
-                    sock.sendto(hb, (peer, P.UDP_DOWNLINK_PORT))
+                    dtls.send(hb)
                 except Exception:
                     pass
                 time.sleep(1.2)
@@ -820,6 +924,7 @@ class NomiAudioEngine:
                 last_hb = 0.0
                 while (
                     self._running
+                    and dtls.is_established
                     and self._wifi_peer_ip == peer
                     and self.loopback_device_index == lb_idx
                     and self.mode_preference in ("AUTO", "WIFI")
@@ -835,7 +940,7 @@ class NomiAudioEngine:
                             last_hb = now
                             self.status.spk_level = 0.0
                             hb = struct.pack("!BBBBH", P.TYPE_HEARTBEAT, 0, 0, 16, seq & 0xFFFF)
-                            sock.sendto(hb, (peer, P.UDP_DOWNLINK_PORT))
+                            dtls.send(hb)
                         time.sleep(0.015)
                         continue
 
@@ -856,14 +961,14 @@ class NomiAudioEngine:
                         self._last_downlink_ts = time.monotonic()
                         seq = (seq + 1) & 0xFFFF
                         hdr = struct.pack("!BBBBH", P.TYPE_SPK_AUDIO, 0, 0, 16, seq)
-                        sock.sendto(hdr + mono16k.tobytes(), (peer, P.UDP_DOWNLINK_PORT))
+                        dtls.send(hdr + mono16k.tobytes())
                         last_hb = time.monotonic()
                     else:
                         now = time.monotonic()
                         if now - last_hb >= 0.4:
                             last_hb = now
                             hb = struct.pack("!BBBBH", P.TYPE_HEARTBEAT, 0, 0, 16, seq & 0xFFFF)
-                            sock.sendto(hb, (peer, P.UDP_DOWNLINK_PORT))
+                            dtls.send(hb)
             except Exception:
                 time.sleep(0.5)
             finally:
@@ -897,7 +1002,12 @@ class NomiAudioEngine:
                 pass
 
     def _close_sockets(self):
-        for s in (self._usb_sock, self._bt_sock, self._udp_disc_sock, self._udp_up_sock, self._udp_down_sock):
+        with self._dtls_lock:
+            dtls = self._dtls_server
+            self._dtls_server = None
+        if dtls is not None:
+            dtls.close()
+        for s in (self._usb_sock, self._bt_sock, self._udp_disc_sock, self._udp_up_sock):
             self._safe_close(s)
 
     def _get_broadcast_targets(self) -> List[str]:

@@ -28,6 +28,7 @@
 
 #include "protocol.hpp"
 #include "wasapi_audio.hpp"
+#include "dtls_psk.hpp"
 
 namespace nomi {
 
@@ -541,6 +542,7 @@ public:
         WSADATA wsa{};
         WSAStartup(MAKEWORD(2, 2), &wsa);
         lastWatchIp_ = loadLastWatchIp();
+        wifiPsk_ = loadWifiPskFromDir(getConfigDir());
     }
 
     ~NomiEngine() {
@@ -577,11 +579,11 @@ public:
 
     void stop() {
         running_.store(false);
+        dtlsServer_.shutdown();
         closeSocketAtomic(adbTrackSock_);
         closeSocketAtomic(usbStreamSock_);
         closeSocketAtomic(wifiDiscSock_);
         closeSocketAtomic(wifiUplinkSock_);
-        closeSocketAtomic(wifiDownlinkSock_);
         closeSocketAtomic(btSock_);
 
         if (adbTrackerThread_.joinable()) adbTrackerThread_.join();
@@ -676,10 +678,23 @@ public:
     void setEchoInterlock(bool en) { echoInterlock_.store(en); }
 
     bool sendStreamPacket(SOCKET s, uint8_t type, uint8_t flags, uint8_t byte4, uint8_t srKhz) {
+        return sendStreamPacketWithPayload(s, type, flags, byte4, srKhz, nullptr, 0);
+    }
+
+    bool sendStreamPacketWithPayload(SOCKET s, uint8_t type, uint8_t flags, uint8_t byte4, uint8_t srKhz,
+                                     const uint8_t* payload, uint16_t payloadLen) {
         if (s == INVALID_SOCKET) return false;
         std::lock_guard<std::mutex> lk(ctrlWriteMtx_);
-        uint8_t pkt[8] = {MAGIC_0, MAGIC_1, type, flags, byte4, srKhz, 0, 0};
-        return sendAll(s, pkt, sizeof(pkt));
+        uint8_t hdr[8] = {
+            MAGIC_0, MAGIC_1, type, flags, byte4, srKhz,
+            static_cast<uint8_t>((payloadLen >> 8) & 0xFF),
+            static_cast<uint8_t>(payloadLen & 0xFF)
+        };
+        if (!sendAll(s, hdr, sizeof(hdr))) return false;
+        if (payload && payloadLen > 0) {
+            return sendAll(s, payload, payloadLen);
+        }
+        return true;
     }
 
     void toggleWatchMute() {
@@ -723,9 +738,9 @@ public:
             st.connected = true;
             st.sampleRate = 16000;
             bool duplex = wifiDuplexActive_.load();
-            st.transport = duplex ? L"Wi-Fi 项链全双工 (16kHz)" : L"Wi-Fi 无外放纯麦 (16kHz)";
+            st.transport = duplex ? L"Wi-Fi DTLS 项链全双工 (16kHz)" : L"Wi-Fi DTLS 无外放纯麦 (16kHz)";
             std::lock_guard<std::mutex> lk(statusMtx_);
-            st.detail = (duplex ? L"双向音频 · " : L"仅收音(无外放) · ") + utf8ToWide(wifiPeerIp_);
+            st.detail = (duplex ? L"DTLS 双向音频 · " : L"DTLS 仅收音(无外放) · ") + utf8ToWide(wifiPeerIp_);
         } else if (btConnected_.load()) {
             st.connected = true;
             st.transport = L"蓝牙 SPP 纯麦 (16kHz)";
@@ -749,8 +764,12 @@ public:
                     st.detail = L"等待 USB 底座连接...";
                 }
             }
-            else if (m == ModePref::Wifi) st.detail = L"局域网搜索手表 Wi-Fi...";
-            else if (m == ModePref::WifiMic) st.detail = L"局域网搜索手表 Wi-Fi (无外放)...";
+            else if (m == ModePref::Wifi) {
+                st.detail = hasWifiPsk() ? L"局域网搜索手表 Wi-Fi (DTLS-PSK)..." : L"Wi-Fi 未配对，请先通过 USB 连接手表配对";
+            }
+            else if (m == ModePref::WifiMic) {
+                st.detail = hasWifiPsk() ? L"局域网搜索手表 Wi-Fi 无外放 (DTLS-PSK)..." : L"Wi-Fi 未配对，请先通过 USB 连接手表配对";
+            }
             else if (m == ModePref::Bluetooth) st.detail = L"等待蓝牙 SPP 连接...";
             else {
                 std::lock_guard<std::mutex> lk(statusMtx_);
@@ -1239,10 +1258,14 @@ private:
                         std::lock_guard<std::mutex> lk(statusMtx_);
                         lastGoodWatchSerial_ = connectedSerial;
                     }
-                    // USB verified -> preempt Wi-Fi if active
+                    // USB verified -> preempt Wi-Fi if active and provision 256-bit Wi-Fi DTLS PSK
                     disconnectWifi();
                     usbConnected_.store(true);
                     audio_.clearMicBuffer();
+                    if (auto psk = ensureAndGetWifiPsk(); psk.has_value()) {
+                        sendStreamPacketWithPayload(s, TYPE_PAIR_PSK, 0, 0, 0,
+                                                    psk->data(), static_cast<uint16_t>(psk->size()));
+                    }
                 }
 
                 // Periodic 1s keepalive heartbeat to watch (allows fast dead-socket detection on watch)
@@ -1321,6 +1344,24 @@ private:
         return targets;
     }
 
+    bool hasWifiPsk() const {
+        std::lock_guard<std::mutex> lk(pskMtx_);
+        return wifiPsk_.has_value();
+    }
+
+    std::optional<WifiPsk> getWifiPsk() const {
+        std::lock_guard<std::mutex> lk(pskMtx_);
+        return wifiPsk_;
+    }
+
+    std::optional<WifiPsk> ensureAndGetWifiPsk() {
+        std::lock_guard<std::mutex> lk(pskMtx_);
+        if (!wifiPsk_.has_value()) {
+            wifiPsk_ = ensureWifiPskInDir(getConfigDir());
+        }
+        return wifiPsk_;
+    }
+
     void wifiDiscoveryLoop() {
         SOCKET s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
         if (s == INVALID_SOCKET) return;
@@ -1338,50 +1379,53 @@ private:
         }
         wifiDiscSock_.store(s);
 
-        std::string pcHello = std::string(DISCOVER_PC_PREFIX)
-                            + std::to_string(UDP_UPLINK_PORT) + ":"
-                            + std::to_string(UDP_DOWNLINK_PORT);
-
         ULONGLONG lastBcastMs = 0;
-        char rxBuf[256];
+        char rxBuf[512];
 
         while (running_.load()) {
             ModePref m = mode_.load();
             bool allowWifi = (m == ModePref::Wifi) || (m == ModePref::WifiMic)
                           || (m == ModePref::Auto && !usbConnected_.load());
-            bool needDiscovery = allowWifi && !wifiConnected_.load();
+            auto pskOpt = getWifiPsk();
+            bool needDiscovery = allowWifi && pskOpt.has_value()
+                              && !wifiConnected_.load() && !dtlsServer_.isEstablished();
 
             if (!needDiscovery) {
-                // Zero broadcasts & zero CPU when connected or in USB/BT mode!
+                // Ignore discovery packets and emit zero broadcasts while DTLS session is active or unpaired
                 Sleep(250);
                 continue;
             }
 
+            const WifiPsk& psk = *pskOpt;
             ULONGLONG now = GetTickCount64();
             if (now - lastBcastMs >= 1200) {
                 lastBcastMs = now;
-                auto bcasts = getSubnetBroadcasts();
-                for (uint32_t ipNet : bcasts) {
-                    sockaddr_in dst{};
-                    dst.sin_family = AF_INET;
-                    dst.sin_port = htons(UDP_DISCOVERY_PORT);
-                    dst.sin_addr.s_addr = ipNet;
-                    sendto(s, pcHello.data(), static_cast<int>(pcHello.size()), 0,
-                           reinterpret_cast<sockaddr*>(&dst), sizeof(dst));
-                }
-                // Also unicast directly to last known watch IP (handles routers blocking broadcast)
-                std::string cachedIp;
-                {
-                    std::lock_guard<std::mutex> lk(statusMtx_);
-                    cachedIp = lastWatchIp_;
-                }
-                if (!cachedIp.empty()) {
-                    sockaddr_in dst{};
-                    dst.sin_family = AF_INET;
-                    dst.sin_port = htons(UDP_DISCOVERY_PORT);
-                    if (inet_pton(AF_INET, cachedIp.c_str(), &dst.sin_addr) == 1) {
+                std::string pcHello = buildSignedDiscoveryBeacon(
+                    DISCOVER_PC_PREFIX, std::to_string(UDP_DTLS_PORT), psk);
+                if (!pcHello.empty()) {
+                    auto bcasts = getSubnetBroadcasts();
+                    for (uint32_t ipNet : bcasts) {
+                        sockaddr_in dst{};
+                        dst.sin_family = AF_INET;
+                        dst.sin_port = htons(UDP_DISCOVERY_PORT);
+                        dst.sin_addr.s_addr = ipNet;
                         sendto(s, pcHello.data(), static_cast<int>(pcHello.size()), 0,
                                reinterpret_cast<sockaddr*>(&dst), sizeof(dst));
+                    }
+                    // Also unicast directly to last known watch IP (handles routers blocking broadcast)
+                    std::string cachedIp;
+                    {
+                        std::lock_guard<std::mutex> lk(statusMtx_);
+                        cachedIp = lastWatchIp_;
+                    }
+                    if (!cachedIp.empty()) {
+                        sockaddr_in dst{};
+                        dst.sin_family = AF_INET;
+                        dst.sin_port = htons(UDP_DISCOVERY_PORT);
+                        if (inet_pton(AF_INET, cachedIp.c_str(), &dst.sin_addr) == 1) {
+                            sendto(s, pcHello.data(), static_cast<int>(pcHello.size()), 0,
+                                   reinterpret_cast<sockaddr*>(&dst), sizeof(dst));
+                        }
                     }
                 }
             }
@@ -1389,17 +1433,18 @@ private:
             sockaddr_in from{};
             int fromLen = sizeof(from);
             int n = recvfrom(s, rxBuf, sizeof(rxBuf) - 1, 0, reinterpret_cast<sockaddr*>(&from), &fromLen);
-            if (n > 0) {
+            if (n > 0 && !wifiConnected_.load() && !dtlsServer_.isEstablished()) {
                 rxBuf[n] = '\0';
-                if (std::strncmp(rxBuf, DISCOVER_WATCH_PREFIX, std::strlen(DISCOVER_WATCH_PREFIX)) == 0) {
-                    // Reply immediately via unicast so watch pairs in <10ms
-                    from.sin_port = htons(UDP_DISCOVERY_PORT);
-                    sendto(s, pcHello.data(), static_cast<int>(pcHello.size()), 0,
-                           reinterpret_cast<sockaddr*>(&from), sizeof(from));
-
-                    char ipBuf[64]{};
-                    inet_ntop(AF_INET, &from.sin_addr, ipBuf, sizeof(ipBuf));
-                    setWifiPeer(ipBuf);
+                // Authenticate watch beacon with HMAC-SHA256 keyed by PSK
+                if (verifySignedDiscoveryBeacon(rxBuf, static_cast<size_t>(n), DISCOVER_WATCH_PREFIX, psk)) {
+                    // Reply via unicast with signed PC beacon; do NOT set peer IP or persist last_ip.txt until DTLS succeeds!
+                    std::string reply = buildSignedDiscoveryBeacon(
+                        DISCOVER_PC_PREFIX, std::to_string(UDP_DTLS_PORT), psk);
+                    if (!reply.empty()) {
+                        from.sin_port = htons(UDP_DISCOVERY_PORT);
+                        sendto(s, reply.data(), static_cast<int>(reply.size()), 0,
+                               reinterpret_cast<sockaddr*>(&from), sizeof(from));
+                    }
                 }
             }
         }
@@ -1423,6 +1468,7 @@ private:
     }
 
     void disconnectWifi() {
+        dtlsServer_.resetSession();
         wifiDuplexActive_.store(false);
         if (wifiConnected_.exchange(false)) {
             audio_.stopLoopback();
@@ -1432,69 +1478,29 @@ private:
     }
 
     void sendWifiHeartbeat() {
-        SOCKET s = wifiDownlinkSock_.load();
-        if (s == INVALID_SOCKET) return;
-        std::string ip;
-        {
-            std::lock_guard<std::mutex> lk(statusMtx_);
-            ip = wifiPeerIp_;
-        }
-        if (ip.empty()) return;
-        sockaddr_in dst{};
-        dst.sin_family = AF_INET;
-        dst.sin_port = htons(UDP_DOWNLINK_PORT);
-        if (inet_pton(AF_INET, ip.c_str(), &dst.sin_addr) != 1) return;
-
+        if (!dtlsServer_.isEstablished()) return;
         uint16_t seq = wifiDownSeq_.fetch_add(1);
         uint8_t pkt[6] = {
             TYPE_HEARTBEAT, 0, 0, 16,
             static_cast<uint8_t>((seq >> 8) & 0xFF),
             static_cast<uint8_t>(seq & 0xFF)
         };
-        sendto(s, reinterpret_cast<const char*>(pkt), sizeof(pkt), 0,
-               reinterpret_cast<sockaddr*>(&dst), sizeof(dst));
+        dtlsServer_.sendRecord(pkt, sizeof(pkt));
     }
 
     void sendWifiControl(uint8_t flags) {
-        SOCKET s = wifiDownlinkSock_.load();
-        if (s == INVALID_SOCKET) return;
-        std::string ip;
-        {
-            std::lock_guard<std::mutex> lk(statusMtx_);
-            ip = wifiPeerIp_;
-        }
-        if (ip.empty()) return;
-        sockaddr_in dst{};
-        dst.sin_family = AF_INET;
-        dst.sin_port = htons(UDP_DOWNLINK_PORT);
-        if (inet_pton(AF_INET, ip.c_str(), &dst.sin_addr) != 1) return;
-
+        if (!dtlsServer_.isEstablished()) return;
         uint16_t seq = wifiDownSeq_.fetch_add(1);
         uint8_t pkt[6] = {
             TYPE_CTRL, flags, 0, 16,
             static_cast<uint8_t>((seq >> 8) & 0xFF),
             static_cast<uint8_t>(seq & 0xFF)
         };
-        sendto(s, reinterpret_cast<const char*>(pkt), sizeof(pkt), 0,
-               reinterpret_cast<sockaddr*>(&dst), sizeof(dst));
+        dtlsServer_.sendRecord(pkt, sizeof(pkt));
     }
 
     void onLoopbackFrame(const int16_t* pcm16k, size_t samples, float rms) {
-        if (!wifiConnected_.load() || !wifiDuplexActive_.load()) return;
-        SOCKET s = wifiDownlinkSock_.load();
-        if (s == INVALID_SOCKET) return;
-
-        std::string ip;
-        {
-            std::lock_guard<std::mutex> lk(statusMtx_);
-            ip = wifiPeerIp_;
-        }
-        if (ip.empty()) return;
-
-        sockaddr_in dst{};
-        dst.sin_family = AF_INET;
-        dst.sin_port = htons(UDP_DOWNLINK_PORT);
-        if (inet_pton(AF_INET, ip.c_str(), &dst.sin_addr) != 1) return;
+        if (!wifiConnected_.load() || !wifiDuplexActive_.load() || !dtlsServer_.isEstablished()) return;
 
         ULONGLONG now = GetTickCount64();
         if (pcm16k && samples == 320 && rms > 0.0045f) {
@@ -1507,8 +1513,7 @@ private:
             pkt[4] = static_cast<uint8_t>((seq >> 8) & 0xFF);
             pkt[5] = static_cast<uint8_t>(seq & 0xFF);
             std::memcpy(pkt + 6, pcm16k, 640);
-            sendto(s, reinterpret_cast<const char*>(pkt), sizeof(pkt), 0,
-                   reinterpret_cast<sockaddr*>(&dst), sizeof(dst));
+            dtlsServer_.sendRecord(pkt, sizeof(pkt));
             lastDownlinkActiveMs_.store(now, std::memory_order_relaxed);
             lastDownlinkSentMs_.store(now, std::memory_order_relaxed);
             spkLevel_.store(std::min(1.0f, rms * 4.2f), std::memory_order_relaxed);
@@ -1524,8 +1529,7 @@ private:
                     static_cast<uint8_t>((seq >> 8) & 0xFF),
                     static_cast<uint8_t>(seq & 0xFF)
                 };
-                sendto(s, reinterpret_cast<const char*>(pkt), sizeof(pkt), 0,
-                       reinterpret_cast<sockaddr*>(&dst), sizeof(dst));
+                dtlsServer_.sendRecord(pkt, sizeof(pkt));
             }
         }
     }
@@ -1533,12 +1537,10 @@ private:
     void wifiUplinkLoop() {
         SOCKET s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
         if (s == INVALID_SOCKET) return;
-        DWORD to = 400;
-        setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&to), sizeof(to));
 
         sockaddr_in bindAddr{};
         bindAddr.sin_family = AF_INET;
-        bindAddr.sin_port = htons(UDP_UPLINK_PORT);
+        bindAddr.sin_port = htons(UDP_DTLS_PORT);
         bindAddr.sin_addr.s_addr = INADDR_ANY;
         if (bind(s, reinterpret_cast<sockaddr*>(&bindAddr), sizeof(bindAddr)) != 0) {
             closesocket(s);
@@ -1546,35 +1548,66 @@ private:
         }
         wifiUplinkSock_.store(s);
 
-        SOCKET dlSock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-        wifiDownlinkSock_.store(dlSock);
-
         uint8_t rxBuf[2048];
         ULONGLONG lastRxMs = 0;
+        std::optional<WifiPsk> activePsk;
 
         while (running_.load()) {
-            sockaddr_in from{};
-            int fromLen = sizeof(from);
-            int n = recvfrom(s, reinterpret_cast<char*>(rxBuf), sizeof(rxBuf), 0,
-                             reinterpret_cast<sockaddr*>(&from), &fromLen);
-
-            ULONGLONG now = GetTickCount64();
             ModePref m = mode_.load();
-            bool allowWifi = (m == ModePref::Wifi) || (m == ModePref::WifiMic)
-                          || (m == ModePref::Auto && !usbConnected_.load());
+            auto pskOpt = getWifiPsk();
+            bool allowWifi = pskOpt.has_value()
+                          && ((m == ModePref::Wifi) || (m == ModePref::WifiMic)
+                              || (m == ModePref::Auto && !usbConnected_.load()));
 
-            if (n < 6 || !allowWifi) {
-                if (wifiConnected_.load() && (!allowWifi || (now - lastRxMs > 6500))) {
+            if (!allowWifi) {
+                if (wifiConnected_.load() || dtlsServer_.isEstablished()) {
+                    disconnectWifi();
+                }
+                Sleep(200);
+                continue;
+            }
+
+            if (!activePsk.has_value() || *activePsk != *pskOpt) {
+                if (dtlsServer_.init(s, *pskOpt)) {
+                    activePsk = *pskOpt;
+                } else {
+                    Sleep(500);
+                    continue;
+                }
+            }
+
+            size_t rxLen = 0;
+            std::string peerIp;
+            auto st = dtlsServer_.pollAndRead(rxBuf, sizeof(rxBuf), rxLen, 30, peerIp);
+            ULONGLONG now = GetTickCount64();
+
+            if (st == DtlsPskServer::ReadStatus::HandshakeCompleted) {
+                // Persist last_ip.txt ONLY after DTLS-PSK handshake succeeds
+                setWifiPeer(peerIp);
+                lastRxMs = now;
+                continue;
+            }
+
+            if (st == DtlsPskServer::ReadStatus::ClosedOrError) {
+                if (wifiConnected_.load()) {
                     disconnectWifi();
                 }
                 continue;
             }
 
-            char ipBuf[64]{};
-            inet_ntop(AF_INET, &from.sin_addr, ipBuf, sizeof(ipBuf));
-            setWifiPeer(ipBuf);
-            lastRxMs = now;
+            if (st == DtlsPskServer::ReadStatus::WantRead) {
+                if (wifiConnected_.load() && (now - lastRxMs > 6500)) {
+                    disconnectWifi();
+                }
+                continue;
+            }
 
+            // ReadStatus::Data: authenticated & decrypted DTLS application record
+            if (rxLen < 6 || !dtlsServer_.isEstablished()) {
+                continue;
+            }
+
+            lastRxMs = now;
             uint8_t type = rxBuf[0];
             uint8_t flags = rxBuf[1];
             uint8_t batt = rxBuf[2];
@@ -1582,6 +1615,7 @@ private:
             bool wantDuplex = (m != ModePref::WifiMic) && ((flags & FLAG_DUPLEX) != 0);
 
             if (!wifiConnected_.exchange(true)) {
+                setWifiPeer(peerIp);
                 audio_.clearMicBuffer();
                 if (wantDuplex) {
                     wifiDuplexActive_.store(true);
@@ -1627,7 +1661,7 @@ private:
             battery_.store(batt);
             muted_.store((flags & FLAG_MUTED) != 0);
 
-            if (type == TYPE_MIC_AUDIO && n > 6) {
+            if (type == TYPE_MIC_AUDIO && rxLen > 6) {
                 bool echoBlocked = wantDuplex
                                 && echoInterlock_.load(std::memory_order_relaxed)
                                 && ((now - lastDownlinkActiveMs_.load(std::memory_order_relaxed)) < 420);
@@ -1638,7 +1672,7 @@ private:
                     float lvl = 0.0f;
                     audio_.pushWatchMicPcm(
                         reinterpret_cast<const int16_t*>(rxBuf + 6),
-                        static_cast<size_t>(n - 6) / 2,
+                        (rxLen - 6) / 2,
                         sr,
                         true,
                         micGain_.load(std::memory_order_relaxed),
@@ -1652,7 +1686,7 @@ private:
         }
 
         disconnectWifi();
-        closeSocketAtomic(wifiDownlinkSock_);
+        dtlsServer_.shutdown();
         closeSocketAtomic(wifiUplinkSock_);
     }
 
@@ -1790,8 +1824,11 @@ private:
     std::atomic<SOCKET> usbStreamSock_{INVALID_SOCKET};
     std::atomic<SOCKET> wifiDiscSock_{INVALID_SOCKET};
     std::atomic<SOCKET> wifiUplinkSock_{INVALID_SOCKET};
-    std::atomic<SOCKET> wifiDownlinkSock_{INVALID_SOCKET};
     std::atomic<SOCKET> btSock_{INVALID_SOCKET};
+
+    DtlsPskServer dtlsServer_;
+    mutable std::mutex pskMtx_;
+    std::optional<WifiPsk> wifiPsk_;
 
     std::mutex cfgMtx_;
     std::wstring loopbackDeviceId_;
