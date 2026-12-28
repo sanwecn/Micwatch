@@ -12,10 +12,16 @@ import android.graphics.RadialGradient;
 import android.graphics.RectF;
 import android.graphics.Shader;
 import android.graphics.SweepGradient;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.os.SystemClock;
 import android.view.MotionEvent;
 import android.view.SurfaceHolder;
 import android.view.SurfaceView;
+import android.view.View;
+import android.view.accessibility.AccessibilityManager;
+import android.view.accessibility.AccessibilityNodeInfo;
 
 /**
  * NIO NOMI Mate 2.0/3.0 inspired monochrome animation & gesture engine for 368x448 AMOLED.
@@ -25,11 +31,15 @@ import android.view.SurfaceView;
 public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback {
 
     public interface GestureListener {
+        void onSingleTap();
         void onDoubleTapMute();
         void onLongPressBackToModes();
         void onIdleSleepChanged(boolean sleeping);
         void onSurfaceWedged();
     }
+
+    public static final int ACTION_TOGGLE_MUTE = R.id.action_toggle_mute;
+    public static final int ACTION_RETURN_TO_MODES = R.id.action_return_to_modes;
 
     // Idle micro-expression catalog
     private static final int EXPR_NONE = 0;
@@ -48,6 +58,7 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
     private static final long LONG_PRESS_DURATION_MS = 720L;
     private static final long IDLE_SLEEP_DELAY_MS = 45000L;
     private static final long HUD_DURATION_MS = 1600L;
+    private static final long HUD_DURATION_ACCESSIBLE_MS = 8000L;
     private static final long WAVE_HELLO_DURATION_MS = 2300L;
 
     // Precomputed LUTs (0 calls to Math.pow / per-vertex sin/cos in hot render loop!)
@@ -98,10 +109,12 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
     private final Paint spritePaint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
 
     private final Object surfaceLock = new Object();
+    private final Handler uiHandler = new Handler(Looper.getMainLooper());
     private volatile boolean surfaceReady = false;
     private volatile boolean running = false;
     private Thread renderThread;
     private GestureListener gestureListener;
+    private volatile boolean accessibilityActive = false;
 
     // External state
     private volatile Mode mode = Mode.USB;
@@ -170,12 +183,27 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
     private float pointerDownX = 0f;
     private float pointerDownY = 0f;
     private volatile boolean longPressTriggered = false;
+    private final Runnable singleTapRunnable = () -> {
+        lastTapUpMs = 0L;
+        GestureListener gl = gestureListener;
+        if (gl != null) {
+            gl.onSingleTap();
+        }
+    };
 
     public NomiFaceView(Context context) {
         super(context);
         getHolder().setFormat(PixelFormat.RGBA_8888);
         getHolder().addCallback(this);
         setFocusable(true);
+        setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_YES);
+
+        AccessibilityManager am = (AccessibilityManager) context.getSystemService(Context.ACCESSIBILITY_SERVICE);
+        if (am != null) {
+            accessibilityActive = am.isEnabled() || am.isTouchExplorationEnabled();
+        }
+        installAccessibilityDelegate();
+        updateContentDescription();
 
         eyeCorePaint.setStyle(Paint.Style.FILL);
         eyeCorePaint.setColor(COLOR_FG);
@@ -212,9 +240,29 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
         this.gestureListener = listener;
     }
 
+    public void setAccessibilityActive(boolean active) {
+        boolean wasActive = this.accessibilityActive;
+        this.accessibilityActive = active;
+        if (active && !wasActive) {
+            long now = SystemClock.uptimeMillis();
+            if (hudExpireTime > now) {
+                hudExpireTime = Math.max(hudExpireTime, now + HUD_DURATION_ACCESSIBLE_MS);
+            }
+        }
+        updateContentDescription();
+    }
+
+    public boolean isAccessibilityActive() {
+        return accessibilityActive;
+    }
+
     public void setMode(Mode mode) {
-        this.mode = mode;
+        this.mode = (mode != null) ? mode : Mode.NONE;
+        this.hudLabel = "";
+        this.hudProgress = 0f;
+        this.hudExpireTime = 0L;
         wakeUp();
+        updateContentDescription();
     }
 
     public void setConnected(boolean connected) {
@@ -228,6 +276,7 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
                 eyeSquashVel = 2.8f;
             }
             wakeUp();
+            updateContentDescription();
         }
     }
 
@@ -236,6 +285,7 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
             this.muted = muted;
             if (muted) activeExpr = EXPR_NONE;
             wakeUp();
+            updateContentDescription();
         }
     }
 
@@ -247,10 +297,94 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
     }
 
     public void showCrownHud(String label, float progress01) {
-        this.hudLabel = label;
+        this.hudLabel = (label != null) ? label : "";
         this.hudProgress = Math.max(0f, Math.min(1f, progress01));
-        this.hudExpireTime = SystemClock.uptimeMillis() + HUD_DURATION_MS;
+        long duration = accessibilityActive ? HUD_DURATION_ACCESSIBLE_MS : HUD_DURATION_MS;
+        this.hudExpireTime = SystemClock.uptimeMillis() + duration;
         wakeUp();
+        updateContentDescription();
+    }
+
+    public void copyCrownHudStateFrom(NomiFaceView other) {
+        if (other == null) return;
+        this.hudLabel = other.hudLabel;
+        this.hudProgress = other.hudProgress;
+        this.hudExpireTime = other.hudExpireTime;
+        updateContentDescription();
+    }
+
+    public String buildContentDescription() {
+        Mode currentMode = this.mode;
+        String modeLabel = (currentMode != null) ? currentMode.label : "";
+        String connText = this.connected ? "已连接" : "等待连接";
+        String muteText = this.muted ? "已静音" : "麦克风开启";
+        StringBuilder sb = new StringBuilder();
+        if (!modeLabel.isEmpty()) {
+            sb.append(modeLabel).append("，");
+        }
+        sb.append(connText).append("，").append(muteText);
+        String latestHud = this.hudLabel;
+        if (latestHud != null && !latestHud.isEmpty()) {
+            sb.append("，").append(latestHud);
+        }
+        return sb.toString();
+    }
+
+    private void updateContentDescription() {
+        final String desc = buildContentDescription();
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            setContentDescription(desc);
+        } else {
+            uiHandler.post(() -> setContentDescription(desc));
+        }
+    }
+
+    private void installAccessibilityDelegate() {
+        setAccessibilityDelegate(new View.AccessibilityDelegate() {
+            @Override
+            public void onInitializeAccessibilityNodeInfo(View host, AccessibilityNodeInfo info) {
+                super.onInitializeAccessibilityNodeInfo(host, info);
+                info.setContentDescription(buildContentDescription());
+                info.setFocusable(true);
+                info.addAction(new AccessibilityNodeInfo.AccessibilityAction(
+                        ACTION_TOGGLE_MUTE, muted ? "取消静音" : "静音"));
+                info.addAction(new AccessibilityNodeInfo.AccessibilityAction(
+                        ACTION_RETURN_TO_MODES, "返回模式选择"));
+            }
+
+            @Override
+            public boolean performAccessibilityAction(View host, int action, Bundle args) {
+                if (action == ACTION_TOGGLE_MUTE) {
+                    runOnMainThread(() -> {
+                        wakeUp();
+                        GestureListener gl = gestureListener;
+                        if (gl != null) {
+                            gl.onDoubleTapMute();
+                        }
+                    });
+                    return true;
+                }
+                if (action == ACTION_RETURN_TO_MODES) {
+                    runOnMainThread(() -> {
+                        wakeUp();
+                        GestureListener gl = gestureListener;
+                        if (gl != null) {
+                            gl.onLongPressBackToModes();
+                        }
+                    });
+                    return true;
+                }
+                return super.performAccessibilityAction(host, action, args);
+            }
+        });
+    }
+
+    private void runOnMainThread(Runnable action) {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            action.run();
+        } else {
+            uiHandler.post(action);
+        }
     }
 
     public void wakeUp() {
@@ -269,6 +403,7 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
     }
 
     public void stopAnimation() {
+        uiHandler.removeCallbacks(singleTapRunnable);
         Thread toJoin;
         synchronized (surfaceLock) {
             running = false;
@@ -276,6 +411,12 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
             renderThread = null;
         }
         joinRenderThread(toJoin);
+    }
+
+    @Override
+    protected void onDetachedFromWindow() {
+        uiHandler.removeCallbacks(singleTapRunnable);
+        super.onDetachedFromWindow();
     }
 
     @Override
@@ -393,6 +534,7 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
         long now = SystemClock.uptimeMillis();
         switch (event.getActionMasked()) {
             case MotionEvent.ACTION_DOWN:
+                uiHandler.removeCallbacks(singleTapRunnable);
                 pointerDown = true;
                 longPressTriggered = false;
                 pointerDownMs = now;
@@ -417,6 +559,7 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
                         float dx = event.getX() - lastTapX;
                         float dy = event.getY() - lastTapY;
                         if (now - lastTapUpMs <= DOUBLE_TAP_WINDOW_MS && (dx * dx + dy * dy) < 90f * 90f) {
+                            uiHandler.removeCallbacks(singleTapRunnable);
                             lastTapUpMs = 0L;
                             wakeUp();
                             if (gestureListener != null) {
@@ -426,6 +569,9 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
                             lastTapUpMs = now;
                             lastTapX = event.getX();
                             lastTapY = event.getY();
+                            wakeUp();
+                            uiHandler.removeCallbacks(singleTapRunnable);
+                            uiHandler.postDelayed(singleTapRunnable, DOUBLE_TAP_WINDOW_MS);
                         }
                     }
                 }
@@ -433,6 +579,7 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
                 return true;
 
             case MotionEvent.ACTION_CANCEL:
+                uiHandler.removeCallbacks(singleTapRunnable);
                 pointerDown = false;
                 return true;
         }
