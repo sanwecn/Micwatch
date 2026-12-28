@@ -8,6 +8,7 @@ import android.app.Service;
 import android.bluetooth.BluetoothAdapter;
 import android.bluetooth.BluetoothServerSocket;
 import android.bluetooth.BluetoothSocket;
+import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
@@ -124,6 +125,15 @@ public class AudioBridgeService extends Service {
     private PowerManager.WakeLock wakeLock;
     private WifiManager.WifiLock wifiLock;
 
+    private volatile int cachedBatteryPct = 100;
+    private boolean batteryReceiverRegistered = false;
+    private final BroadcastReceiver batteryReceiver = new BroadcastReceiver() {
+        @Override
+        public void onReceive(Context context, Intent intent) {
+            updateBatteryFromIntent(intent);
+        }
+    };
+
     @Override
     public void onCreate() {
         super.onCreate();
@@ -135,6 +145,14 @@ public class AudioBridgeService extends Service {
         WifiManager wm = (WifiManager) getApplicationContext().getSystemService(Context.WIFI_SERVICE);
         if (wm != null) {
             wifiLock = wm.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "NomiWatchMic::Wifi");
+        }
+        try {
+            Intent stickyBattery = registerReceiver(
+                    batteryReceiver, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
+            batteryReceiverRegistered = true;
+            updateBatteryFromIntent(stickyBattery);
+        } catch (Exception e) {
+            Log.w(TAG, "Battery receiver register error: " + e.getMessage());
         }
         createNotificationChannel();
     }
@@ -151,6 +169,12 @@ public class AudioBridgeService extends Service {
 
     @Override
     public void onDestroy() {
+        if (batteryReceiverRegistered) {
+            batteryReceiverRegistered = false;
+            try {
+                unregisterReceiver(batteryReceiver);
+            } catch (IllegalArgumentException ignored) {}
+        }
         stopBridgeInternal();
         controlExecutor.shutdownNow();
         super.onDestroy();
@@ -1058,13 +1082,27 @@ public class AudioBridgeService extends Service {
         return (float) Math.sqrt(sumSq / samples);
     }
 
-    private int getBatteryPercent() {
-        Intent bi = registerReceiver(null, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
-        if (bi == null) return 100;
+    static int parseBatteryPercent(int level, int scale, int fallback) {
+        if (level < 0 || scale <= 0) return fallback;
+        long pct = (level * 100L) / scale;
+        if (pct < 0L) return 0;
+        if (pct > 100L) return 100;
+        return (int) pct;
+    }
+
+    static int parseBatteryPercent(Intent bi, int fallback) {
+        if (bi == null) return fallback;
         int level = bi.getIntExtra(BatteryManager.EXTRA_LEVEL, -1);
         int scale = bi.getIntExtra(BatteryManager.EXTRA_SCALE, 100);
-        if (level < 0 || scale <= 0) return 100;
-        return Math.max(0, Math.min(100, (level * 100) / scale));
+        return parseBatteryPercent(level, scale, fallback);
+    }
+
+    void updateBatteryFromIntent(Intent bi) {
+        cachedBatteryPct = parseBatteryPercent(bi, cachedBatteryPct);
+    }
+
+    int getBatteryPercent() {
+        return cachedBatteryPct;
     }
 
     private void notifyConnected(boolean conn, String info) {
