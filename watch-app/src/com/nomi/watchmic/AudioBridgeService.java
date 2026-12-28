@@ -22,6 +22,7 @@ import android.os.BatteryManager;
 import android.os.Binder;
 import android.os.IBinder;
 import android.os.PowerManager;
+import android.os.Process;
 import android.os.SystemClock;
 import android.util.Log;
 
@@ -502,6 +503,7 @@ public class AudioBridgeService extends Service {
 
         AudioRecord recorder = null;
         try {
+            setThreadPriorityQuietly(Process.THREAD_PRIORITY_URGENT_AUDIO);
             // Retry briefly if audio HAL is still releasing previous mode's AudioRecord
             for (int attempt = 0; attempt < 3 && isSessionActive(gen) && sessionAlive.get(); attempt++) {
                 AudioRecord candidate = new AudioRecord(
@@ -594,6 +596,7 @@ public class AudioBridgeService extends Service {
         } catch (Exception e) {
             Log.i(TAG, "Stream socket ended: " + e.getMessage());
         } finally {
+            setThreadPriorityQuietly(Process.THREAD_PRIORITY_DEFAULT);
             sessionAlive.set(false);
             closeQuietly(sockRef);
             interruptAndJoinQuietly(ctrlReader, 400);
@@ -672,6 +675,8 @@ public class AudioBridgeService extends Service {
             final AudioTrack trackRef = player;
             downlinkThread = new Thread(() -> runWifiDownlinkLoop(trackRef, gen, duplex), "NomiWiFiDown");
             downlinkThread.start();
+
+            setThreadPriorityQuietly(Process.THREAD_PRIORITY_URGENT_AUDIO);
 
             // Pre-allocated zero-GC uplink buffers & reusable DatagramPacket
             short[] pcmShorts = new short[samples];
@@ -758,6 +763,7 @@ public class AudioBridgeService extends Service {
         } catch (Exception e) {
             Log.e(TAG, "Wi-Fi loop error: " + e.getMessage());
         } finally {
+            setThreadPriorityQuietly(Process.THREAD_PRIORITY_DEFAULT);
             if (recorder != null) {
                 try { recorder.stop(); } catch (Exception ignored) {}
                 try { recorder.release(); } catch (Exception ignored) {}
@@ -831,6 +837,9 @@ public class AudioBridgeService extends Service {
     }
 
     private void runWifiDownlinkLoop(AudioTrack player, final int gen, final boolean duplex) {
+        if (duplex && player != null) {
+            setThreadPriorityQuietly(Process.THREAD_PRIORITY_URGENT_AUDIO);
+        }
         byte[] rxBuf = new byte[2048];
         DatagramPacket rx = new DatagramPacket(rxBuf, rxBuf.length);
         long lastAudioMs = 0L;
@@ -1088,6 +1097,14 @@ public class AudioBridgeService extends Service {
         if (t != null && t != Thread.currentThread()) {
             t.interrupt();
             try { t.join(timeoutMs); } catch (InterruptedException ignored) {}
+        }
+    }
+
+    private static void setThreadPriorityQuietly(int priority) {
+        try {
+            Process.setThreadPriority(priority);
+        } catch (RuntimeException e) {
+            Log.w(TAG, "Failed to set thread priority " + priority + ": " + e.getMessage());
         }
     }
 
