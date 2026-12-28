@@ -5,15 +5,15 @@
 <h1 align="center">Micwatch</h1>
 
 <p align="center">
-  <strong>把小米手表（Mi Watch / Wear OS）变成 Windows 四模超低延迟麦克风 & 桌搭 NOMI 随身伴侣</strong>
+  <strong>把小米手表（Mi Watch / Wear OS）变成 Windows 四模超低延迟麦克风 & 桌搭双皮肤伴侣（NOMI / Bloub 云朵）</strong>
 </p>
 
 <p align="center">
   <a href="https://github.com/sanwecn/Micwatch/releases/latest">
     <img src="https://img.shields.io/badge/Release-v1.3.0%20(APK%20%2B%20EXE)-111827?style=flat-square&logo=github" alt="Latest Release" />
   </a>
-  <img src="https://img.shields.io/badge/PC%20Companion-322.5%20KB%20Native%20C%2B%2B20-0f172a?style=flat-square" alt="322.5 KB Native C++20" />
-  <img src="https://img.shields.io/badge/Wear%20OS-368%C3%97448%20NOMI%20Engine-1e293b?style=flat-square" alt="Wear OS" />
+  <img src="https://img.shields.io/badge/PC%20Companion-342%20KB%20Native%20C%2B%2B20-0f172a?style=flat-square" alt="342 KB Native C++20" />
+  <img src="https://img.shields.io/badge/Wear%20OS-NOMI%20%26%20Bloub%20Cloud-1f87fc?style=flat-square" alt="Wear OS Dual Skins" />
   <img src="https://img.shields.io/badge/Coding%20by-Antigravity-000000?style=flat-square&logo=google" alt="Coding by Antigravity" />
   <img src="https://img.shields.io/badge/License-MIT-334155?style=flat-square" alt="MIT License" />
 </p>
@@ -24,13 +24,17 @@
 
 <table>
   <tr>
-    <td align="center" width="44%">
-      <img src="docs/images/watch-nomi.png" alt="Mi Watch Restrained NOMI Companion" width="260" /><br />
-      <sub><strong>手表端实屏截图（368×448 AMOLED）</strong><br />纯黑无边框原版 NOMI 伴侣：静默纯净可爱，高于环境噪底时边缘柔和浮现极细单色微波动光环</sub>
+    <td align="center" width="28%">
+      <img src="docs/images/watch-cloud.png" alt="Mi Watch Bloub Cloud Skin" width="210" /><br />
+      <sub><strong>Bloub 云朵皮肤（实屏 368×448）</strong><br />源自 <a href="https://github.com/meowsora/bloub">meowsora/bloub</a> <code>cloud</code> 轮廓：深色蓝云 <code>#1F87FC</code> + 3D 切平面白眼 + 软弹呼吸与拾音光环</sub>
     </td>
-    <td align="center" width="56%">
-      <img src="docs/images/pc-companion.png" alt="Native C++20 PC Companion" width="380" /><br />
-      <sub><strong>原生 C++20 Windows 伴侣（322.5 KB 单文件）</strong><br />事件驱动 WASAPI · 0 <code>adb.exe</code> 轮询 · WinUSB 管道自愈 · 隐藏托盘零唤醒</sub>
+    <td align="center" width="28%">
+      <img src="docs/images/watch-nomi.png" alt="Mi Watch Restrained NOMI Companion" width="210" /><br />
+      <sub><strong>原版 NOMI 皮肤（实屏 368×448）</strong><br />纯黑无边框单色伴侣：静默纯净可爱，高于环境噪底时边缘浮现极细单色微波动光环</sub>
+    </td>
+    <td align="center" width="44%">
+      <img src="docs/images/pc-companion.png" alt="Native C++20 PC Companion" width="360" /><br />
+      <sub><strong>原生 C++20 Windows 伴侣（342 KB 单文件）</strong><br />四模切换（含 Wi-Fi 无外放）· <code>config.ini</code> 记忆 · 事件驱动 WASAPI · 0 <code>adb.exe</code> 轮询 · 隐藏托盘零唤醒</sub>
     </td>
   </tr>
 </table>
@@ -39,10 +43,10 @@
 
 ## 一键下载预编译包（免编译）
 
-前往 **[GitHub Releases v1.3.0](https://github.com/sanwecn/Micwatch/releases/tag/v1.3.0)** 直接下载已编译好的双端安装包：
+前往 **[GitHub Releases](https://github.com/sanwecn/Micwatch/releases/latest)** 下载预编译双端安装包，或按文末说明一键从源码编译最新版：
 
-- **`NomiWatchMic.exe`**（`322.5 KB`）：Windows 原生 C++20 单文件绿软，无需 Python / 运行库，双击即用（支持 `--minimized` 静默托盘自启，内置四模调度与 WinUSB Bulk 管道自愈）。
-- **`NomiWatchMic.apk`**（`44.5 KB`）：小米手表 / Wear OS (API 28+) 安装包，通过 `adb install -r NomiWatchMic.apk` 一键装入。
+- **`NomiWatchMic.exe`**（`342 KB`）：Windows 原生 C++20 单文件绿软，无需 Python / 运行库，双击即用（支持 `--minimized` 静默托盘自启，配置自动持久化至 `%APPDATA%\NomiWatchMic\config.ini`，内置四模调度与 WinUSB Bulk 管道自愈）。
+- **`NomiWatchMic.apk`**（`52.5 KB`）：小米手表 / Wear OS (API 26+) 安装包，内置 **NOMI** 与 **Bloub 云朵** 双皮肤，通过 `adb install -r NomiWatchMic.apk` 一键装入。
 
 ---
 
@@ -53,16 +57,16 @@ flowchart LR
     subgraph Watch["小米手表 · Wear OS (368×448 AMOLED)"]
         MIC["MEMS 麦 + 动态80Hz HPF<br/>单遍 short[] AGC + AGC前自适应噪底"]
         SPK["手表扬声器<br/>16kHz UDP 乱序丢弃"]
-        NOMI["纯黑无框原版 NOMI 伴侣<br/>81点LUT · 极细柔光微波动环 · 画布自愈"]
+        NOMI["双皮肤伴侣引擎 (NOMI / Bloub 云朵)<br/>纯黑 AMOLED · 3D 切平面眼球 · 微波动光环 · 画布自愈"]
     end
 
     subgraph Link["四模零开销链路"]
-        USB["USB 48kHz · 10ms<br/>直连 127.0.0.1:5037 (0子进程)"]
+        USB["USB 48kHz · 10ms<br/>127.0.0.1:19681 ↔ 5037 (0子进程)"]
         WIFI["Wi-Fi 16kHz 双向 / 无外放纯麦<br/>UDP 19678-19680 + DTX心跳"]
-        BT["蓝牙 SPP 纯麦<br/>Windows SDP 秒连"]
+        BT["蓝牙 SPP 纯麦<br/>非阻塞可取消连接 + 通道缓存"]
     end
 
-    subgraph PC["Windows 原生 C++20 伴侣 (322.5 KB)"]
+    subgraph PC["Windows 原生 C++20 伴侣 (342 KB)"]
         PI["无锁环形缓冲 + ±0.15% PI 晶振漂移重采样"]
         WASAPI["事件驱动 Pro Audio WASAPI<br/>(仅 Wi-Fi 双向按需开启 Loopback)"]
         VBC["VB-Cable 虚拟麦克风<br/>(CABLE Output)"]
@@ -85,25 +89,30 @@ flowchart LR
 - **Wi-Fi 无外放 / 纯麦模式（16kHz 无线纯收音）**：适合桌搭有独立音箱/耳机、仅需无线收音的场景。手表端**不打开 `AudioTrack`、不切扬声器路由、关闭回声互锁**（电脑出声绝不截断你的语音）；电脑端自动识别手表 `FLAG_DUPLEX=0` 或由 PC 界面手动切至 **「Wi-Fi 无外放」**，**彻底关闭 WASAPI Loopback 内录**，仅每 1.2s 发送 6 字节 UDP 心跳保活，零内录开销且更省电。
 - **蓝牙纯麦模式（无网离线）**：基于 Classic Bluetooth SPP（RFCOMM）协议直连 Windows 蓝牙，电脑端采用原生 Windows SDP（`WSALookupServiceBeginW(NS_BTH)`）秒级解析 RFCOMM 通道（~0.3s 直连）。
 
-### 2. 第一性原理极限优化（手表端 + 原生 PC 端）
-- **原生 C++20 PC 伴侣（`pc-companion-native/`）**：
-  - 单一静态编译 `.exe` 仅 **322.5 KB**，零 Python/NumPy/Pillow/Tk 依赖、零解压冷启动。
-  - **事件驱动 WASAPI（`Pro Audio` MMCSS）** + **±0.15% PI 晶振漂移微调重采样**：全天插底座挂机无定期丢包/爆音/断流。
-  - **WinUSB Bulk 管道自愈与热插拔恢复**：内置 SetupAPI + 动态 `winusb.dll`（无需管理员权限）看门狗。遇到 Windows xHCI / `adb 37.x`（`LIBADBUSB`）导致的设备 `offline` 或重插丢设备（能充电但无法连接）时，加锁互斥停止 `adb` → `WinUsb_ResetPipe` 重置 Bulk IN/OUT 端点并排空最高 256 KB 残留 PCM FIFO → 发送 ADB `CNXN` 同步包强制手表 `adbd` 断开半开旧流并排空回包 → 再次重置同步 DATA0 → 重启 `adb` 秒级拉回；同时监听 `WM_DEVICECHANGE` 与 `WM_POWERBROADCAST`，支持 USB 插拔与睡眠唤醒后自动重连。
-  - **按需内录、零额外开销**：仅在 Wi-Fi 项链双向模式连接时才按需启动 WASAPI Loopback，USB / Wi-Fi 无外放 / 蓝牙模式下彻底关闭内录监听与扬声器下行包。
-  - **零唤醒托盘**：隐藏到系统托盘后彻底停掉 UI 定时器（0 次/秒界面重绘），实测 48kHz 持续推流仅占 **0.31% 单核 CPU / 2.84 MB 私有内存**。
-- **手表端深度优化（`watch-app/`）**：
-  - 按采样率动态校准的 **80Hz 一阶高通滤波**（16kHz / 48kHz 均精准 -3dB）+ 单遍零分配 `short[]` DSP 与 Padé `tanh` 软限幅。
-  - **DTX 不连续传输**：静音或回声互锁期间停止发送全零 PCM，改发 6–8 字节心跳（每 350ms 一次），流量降低 >2,000×。
-  - **克制原版 NOMI 动效 + AGC 前自适应噪底**：连接后保持纯黑无边框的可爱 NOMI 表情（含待机微笑/眨眼/好奇/哈欠及连接挥手、静音嘘声等经典微交互）；视觉能量直接取自 **AGC 之前的原始 `rawRms` 减自适应环境噪底**，稳态底噪自动归零；仅当真实声源高于背景噪底时，边缘柔和浮现极细单色微波动圆角方环（~2.5px）并伴随眼部轻微呼吸提亮，停声约 0.5s 后平滑淡回纯黑无框。
-  - **高可靠 USB 切换与重连**：手表端 `SO_REUSEADDR` 绑定前加锁注册与 1s `accept` 超时（彻底杜绝端口泄漏与 `EADDRINUSE`）、单调时钟（`SystemClock.elapsedRealtime()`）6.5s 双向心跳超时、新连接秒级抢占半开旧连接、支持粘性 `USB_STATE` 与插拔广播异步恢复；电脑端支持多 USB 设备识别、无线 ADB 过滤、WinUSB 管道重置与 ADB 离线自愈。
-  - **渲染 LUT + 降温护屏**：预计算 81 点圆角超椭圆 LUT 与静态外环 `Path` 缓存；待机静默 / 静音自动降至 **1.5 FPS** 深度降温（保持独立 `SurfaceView` + 毫秒级画布自愈看门狗，根治 Wear 3100 `SurfaceFlinger` 卡死）。
+### 2. 双皮肤桌搭伴侣（NOMI & Bloub 云朵）
+- **原版 NOMI 皮肤**：纯黑无边框冰白单色表情（含待机微笑、眨眼、好奇、哈欠、连接挥手、静音嘘声等微交互），视觉能量取自 **AGC 前原始 `rawRms` 减自适应环境噪底**，仅在真实声源高于底噪时边缘浮现极细单色微波动圆角方环（~2.5px）。
+- **Bloub 云朵皮肤**：基于开源项目 [meowsora/bloub](https://github.com/meowsora/bloub)（MIT）的 `cloud` 64 段三次贝塞尔轮廓与深色主题蓝 `#1F87FC` 打造，完整移植 3D 切平面眼球投影与软弹 `squash & stretch` 物理动态；静默呼吸可爱，说话/拾音时云朵轻晃抬眼并浮现克制蓝云光环，静音自动切为低饱和灰蓝闭眼态。
+- **一键切换与持久化**：长按屏幕回到模式选择页，点击右上角 **「● NOMI皮肤 / ● 云朵皮肤」** 胶囊按钮即可即时切换并持久化记忆（重启与画布自愈均保持生效）。
 
-### 3. 真机实测对比（Windows 11 + 小米手表 Wear 3100）
+### 3. 第一性原理极限优化与安全加固（手表端 + 原生 PC 端）
+- **原生 C++20 PC 伴侣（`pc-companion-native/`）**：
+  - 单一静态编译 `.exe` 仅 **342 KB**，零 Python/NumPy/Pillow/Tk 依赖、零解压冷启动；启动即限制默认 DLL 与 `winusb.dll` 仅从 `System32` 加载，杜绝下载目录 DLL 劫持。
+  - **配置持久化与稳定刷新**：连接模式、输出/内录/蓝牙设备选择、增益、降噪与防回声选项自动保存至 `%APPDATA%\NomiWatchMic\config.ini`；点击「刷新设备」按稳定设备 ID / 蓝牙 MAC 还原选中项，设备未变时不中断当前音频流。
+  - **双路事件驱动 WASAPI（`Pro Audio` MMCSS）** + **±0.15% PI 晶振漂移微调重采样**：渲染与 Wi-Fi 双向 Loopback 内录均采用 `Pro Audio` 线程优先级与事件驱动等待（驱动不支持时自动回退高精度可等待定时器），全天插底座挂机无定期丢包/爆音/断流。
+  - **WinUSB Bulk 管道自愈与蓝牙非阻塞重连**：内置 SetupAPI + 动态 `winusb.dll`（无需管理员权限）看门狗处理 USB `offline` / 丢设备自愈；蓝牙 RFCOMM 改用非阻塞可取消连接与工作通道缓存，切模式或退出程序 < 200ms 瞬时响应。
+  - **GDI 句柄缓存 + 零唤醒托盘**：头部卡片画笔/画刷/双缓冲全程缓存复用，彻底消除 GDI 句柄泄漏；隐藏到系统托盘后停掉 UI 定时器（0 次/秒界面重绘），实测 48kHz 持续推流仅占 **0.31% 单核 CPU / 2.84 MB 私有内存**。
+- **手表端深度优化（`watch-app/`）**：
+  - **实时音频提权 & 低延迟外放**：音频收发线程提升至 `THREAD_PRIORITY_URGENT_AUDIO`（nice `-19`），避免渲染抢占 10ms 帧；Wi-Fi 双向外放改用 `AudioTrack.Builder` + `PERFORMANCE_MODE_LOW_LATENCY`（失败自动回退）。
+  - **USB 回环安全绑定**：USB 模式 TCP `19681` 端口严格绑定 `127.0.0.1` 并拒绝非回环连接，防止同 Wi-Fi 局域网未授权直连监听。
+  - **零 Binder IPC 电量缓存 & 非阻塞退出**：改用 `BroadcastReceiver` 异步缓存电量，消除实时音频线程周期性跨进程 IPC；服务销毁采用非阻塞信号停机，杜绝退出 ANR。
+  - **动态 80Hz HPF + 单遍 `short[]` DSP + DTX**：静音或回声互锁期间停发全零 PCM，改发 6–8 字节心跳（流量降低 >2,000×）。
+  - **渲染 LUT + 降温护屏**：预计算 81 点圆角超椭圆 LUT 与静态云朵 `Path` 缓存；待机静默 / 静音自动降至 **1.5 FPS** 深度降温（保持独立 `SurfaceView` + 毫秒级画布自愈看门狗，根治 Wear 3100 `SurfaceFlinger` 卡死）。
+
+### 4. 真机实测对比（Windows 11 + 小米手表 Wear 3100）
 
 | 指标 | 旧版（Python + PyInstaller） | 极限优化版（原生 C++20 + 优化 APK） | 实测提升 |
 | :--- | :--- | :--- | :--- |
-| PC 伴侣可执行文件体积 | 29.9 MB | **322.5 KB** | **~95× 更小** |
+| PC 伴侣可执行文件体积 | 29.9 MB | **342 KB** | **~90× 更小** |
 | PC 伴侣冷启动（托盘就绪） | ~2,500–3,500 ms | **183 ms** | **~15×–20× 更快** |
 | PC 托盘后台内存（私有 / RSS） | ~70–110 MB | **2.84 MB 私有（15.9 MB RSS）** | **~25×–35× 更低** |
 | PC 托盘 48kHz 持续推流 CPU | ~3–6% + 14.3 Hz UI 唤醒 | **0.31%（0 次/秒 UI 唤醒）** | **~10×–20× 更低** |
@@ -112,10 +121,10 @@ flowchart LR
 | 静音 / 回声互锁发包流量 | 32–96 KB/s（50 pkt/s 全零） | **~20 B/s（DTX 心跳）** | **>2,000× 更省** |
 | 手表底座充电实测温度 | 34.0°C | **32.0°C** | **直降 2.0°C** |
 
-### 4. 挂脖防误触交互
+### 5. 挂脖防误触与皮肤切换交互
 - **单击屏幕**：忽略（防止挂脖时衣物蹭屏误触）
 - **双击屏幕 / 按侧键**：一键静音 / 取消静音（线性马达单震开麦、双震静音）
-- **长按屏幕（~0.7s）**：退回四模选择页
+- **长按屏幕（~0.7s）**：退回四模选择页（点击右上角胶囊按钮切换 **NOMI / Bloub 云朵** 皮肤）
 - **旋转表冠**：Wi-Fi 项链（双向）模式下调扬声器音量；USB / Wi-Fi 纯麦 / 蓝牙模式下调麦克风增益（带棘轮震感与右侧极简 HUD）
 
 ---
@@ -124,21 +133,24 @@ flowchart LR
 
 ```text
 Micwatch/
-├── docs/images/                # Hero 展示图与手表/PC 实机截图
-├── watch-app/                  # 原生零依赖 Wear OS / Android (API 28) 手表端 Java 源码
+├── docs/images/                # Hero 展示图与手表双皮肤 / PC 实机截图
+├── watch-app/                  # 原生零依赖 Wear OS / Android (API 26+) 手表端 Java 源码
 │   ├── src/com/nomi/watchmic/
-│   │   ├── MainActivity.java        # 四模调度、USB 自动检测、表冠/马达交互与画布自愈
-│   │   ├── AudioBridgeService.java  # 10ms USB / Wi-Fi 双向 / Wi-Fi 无外放纯麦 / BT SPP + 动态 HPF / AGC / DTX
-│   │   ├── NomiFaceView.java        # 368x448 方形屏克制原版 NOMI 引擎（LUT + 微波动光环 + 1.5 FPS）
-│   │   ├── ModePickerView.java      # 深色单色四模选择页
+│   │   ├── MainActivity.java        # 四模调度、皮肤记忆、USB 自动检测、表冠/马达交互与画布自愈
+│   │   ├── AudioBridgeService.java  # 10ms USB(回环) / Wi-Fi 双向与纯麦 / BT SPP + 实时提权 / HPF / AGC / DTX
+│   │   ├── NomiFaceView.java        # 368x448 双皮肤渲染宿主（原版 NOMI 引擎 + 1.5 FPS 降温）
+│   │   ├── BloubCloudRenderer.java  # Bloub 云朵皮肤渲染引擎（64段贝塞尔轮廓 + 3D切平面眼球 + 软弹物理）
+│   │   ├── ModePickerView.java      # 深色单色四模选择页 + 右上角皮肤切换胶囊
+│   │   ├── Skin.java                # 皮肤枚举定义（NOMI / Bloub 云朵）
 │   │   ├── Mode.java
 │   │   └── Protocol.java
 │   └── build.ps1                    # 一键命令行编译、打包、签名 APK（无需 Android Studio）
-├── pc-companion-native/        # 【推荐】原生 C++20 Windows 伴侣（322.5 KB 单文件 .exe）
+├── pc-companion-native/        # 【推荐】原生 C++20 Windows 伴侣（342 KB 单文件 .exe）
 │   ├── src/
-│   │   ├── main.cpp                 # 深色单色 Win32 控制面板、零唤醒托盘、热插拔/休眠事件与单实例锁
-│   │   ├── transports.hpp           # ADB 5037 直连推送 / WinUSB 管道自愈 / Wi-Fi 双向与无外放 / 原生蓝牙 SDP
-│   │   ├── wasapi_audio.hpp         # 事件驱动 Pro Audio WASAPI 渲染 + Loopback 捕获
+│   │   ├── main.cpp                 # 深色单色 Win32 控制面板、GDI 缓存、零唤醒托盘、热插拔/休眠事件与单实例锁
+│   │   ├── config.hpp               # %APPDATA%\NomiWatchMic\config.ini 配置持久化与稳定设备解析
+│   │   ├── transports.hpp           # ADB 5037 直连推送 / WinUSB 自愈 / Wi-Fi 双向与无外放 / 非阻塞蓝牙 SDP
+│   │   ├── wasapi_audio.hpp         # 双路事件驱动 Pro Audio WASAPI 渲染 + Loopback 捕获
 │   │   ├── dsp.hpp                  # 零分配环形缓冲 / PI 晶振漂移重采样 / 7-tap FIR 抗混叠
 │   │   └── protocol.hpp             # 二进制音频帧协议定义
 │   └── build.ps1                    # LLVM-MinGW clang++ 一键静态编译 LTO 单文件 .exe
@@ -188,4 +200,5 @@ powershell -ExecutionPolicy Bypass -File pc-companion-native/build.ps1
 ## 致谢与协议
 
 - **Coding by Antigravity**
+- **Bloub 云朵皮肤灵感与 `cloud` 轮廓参考**：[meowsora/bloub](https://github.com/meowsora/bloub)（MIT License）
 - 开源协议：**MIT License**
