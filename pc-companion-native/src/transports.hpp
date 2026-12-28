@@ -7,10 +7,15 @@
 #define NOMINMAX
 #endif
 
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0601
+#endif
+
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <ws2bth.h>
 #include <iphlpapi.h>
+#include <netioapi.h>
 #include <setupapi.h>
 #include <shlobj.h>
 #include <windows.h>
@@ -18,7 +23,9 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
 #include <mutex>
@@ -27,7 +34,9 @@
 #include <vector>
 
 #include "protocol.hpp"
+#ifndef NOMI_TEST_MOCK_AUDIO
 #include "wasapi_audio.hpp"
+#endif
 
 namespace nomi {
 
@@ -552,6 +561,7 @@ public:
                         std::vector<AudioDeviceInfo>& loopbacks,
                         std::vector<BtDeviceInfo>& btDevices,
                         bool& vbCableFound) {
+        invalidateSubnetBroadcastCache();
         audio_.enumerateDevices(outputs, loopbacks, vbCableFound);
         btDevices = listPairedBluetoothDevices();
         vbCableFound_.store(vbCableFound);
@@ -565,7 +575,15 @@ public:
         }
         audio_.start(outputDeviceId);
         // Zero overhead in USB/BT: WASAPI Loopback is only started while Wi-Fi necklace mode is connected!
+        usbProbeRequested_.store(false);
         running_.store(true);
+
+        if (!ipNotifyHandle_) {
+            HANDLE hNotify = nullptr;
+            if (NotifyIpInterfaceChange(AF_INET, &NomiEngine::onIpInterfaceChanged, this, FALSE, &hNotify) == NO_ERROR) {
+                ipNotifyHandle_ = hNotify;
+            }
+        }
 
         adbTrackerThread_ = std::thread(&NomiEngine::adbTrackerLoop, this);
         adbWatchdogThread_ = std::thread(&NomiEngine::adbWatchdogLoop, this);
@@ -576,6 +594,10 @@ public:
     }
 
     void stop() {
+        if (ipNotifyHandle_) {
+            CancelMibChangeNotify2(ipNotifyHandle_);
+            ipNotifyHandle_ = nullptr;
+        }
         running_.store(false);
         closeSocketAtomic(adbTrackSock_);
         closeSocketAtomic(usbStreamSock_);
@@ -583,6 +605,7 @@ public:
         closeSocketAtomic(wifiUplinkSock_);
         closeSocketAtomic(wifiDownlinkSock_);
         closeSocketAtomic(btSock_);
+        notifyStateChanged();
 
         if (adbTrackerThread_.joinable()) adbTrackerThread_.join();
         if (adbWatchdogThread_.joinable()) adbWatchdogThread_.join();
@@ -605,6 +628,8 @@ public:
         }
         if (mode == ModePref::Usb || mode == ModePref::Bluetooth) {
             disconnectWifi();
+            closeSocketAtomic(wifiDiscSock_);
+            closeSocketAtomic(wifiUplinkSock_);
         } else if (mode == ModePref::WifiMic && wifiConnected_.load()) {
             // Immediately stop PC speaker loopback when switching to Wi-Fi no-speaker mode
             if (wifiDuplexActive_.exchange(false)) {
@@ -613,15 +638,17 @@ public:
             }
         }
         if (mode == ModePref::Usb || mode == ModePref::Auto) {
-            // Wake USB stream loop immediately from any backoff sleep
+            // Wake USB stream loop immediately from any backoff wait
             usbKick_.fetch_add(1);
             if (!adbReachable_.load()) {
                 closeSocketAtomic(adbTrackSock_);
             }
         }
+        notifyStateChanged();
     }
 
     void reconnectUsb() {
+        invalidateSubnetBroadcastCache();
         lastAdbStartAttemptMs_.store(0);
         lastAdbRecoveryMs_.store(0);
         offlineSinceMs_.store(0);
@@ -630,14 +657,20 @@ public:
         if (!usbConnected_.load()) {
             forceAdbRestartRequested_.store(true);
         }
+        usbProbeRequested_.store(true);
+        watchdogSignalGen_.fetch_add(1);
         usbKick_.fetch_add(1);
         closeSocketAtomic(usbStreamSock_);
         closeSocketAtomic(adbTrackSock_);
+        notifyStateChanged();
     }
 
     void onSystemUsbOrPowerEvent() {
         // Called from WM_DEVICECHANGE / WM_POWERBROADCAST (non-blocking!)
+        invalidateSubnetBroadcastCache();
         usbKick_.fetch_add(1);
+        usbProbeRequested_.store(true);
+        watchdogSignalGen_.fetch_add(1);
         if (!usbConnected_.load()) {
             // Allow immediate watchdog evaluation on USB plug/unplug or sleep wake
             lastAdbRecoveryMs_.store(0);
@@ -645,6 +678,7 @@ public:
                 ghostUsbSinceMs_.store(1);
             }
         }
+        notifyStateChanged();
     }
 
     ModePref getMode() const { return mode_.load(); }
@@ -667,7 +701,10 @@ public:
             btAddr_ = btAddr;
             btMacStr_ = macStr;
         }
+        hasBtTarget_.store(btAddr != 0);
+        btTargetGen_.fetch_add(1);
         closeSocketAtomic(btSock_);
+        notifyStateChanged();
     }
 
     void setMicGain(float g) { micGain_.store(std::clamp(g, 0.2f, 4.0f)); }
@@ -767,6 +804,65 @@ public:
     }
 
 private:
+    static constexpr ULONGLONG kSubnetCacheTtlMs = 30000;
+    static constexpr ULONGLONG kWifiDiscoveryIntervalMs = 1200;
+    static constexpr ULONGLONG kWifiPeerTimeoutMs = 6500;
+
+    void notifyStateChanged() {
+        {
+            std::lock_guard<std::mutex> lk(stateMtx_);
+        }
+        stateCv_.notify_all();
+    }
+
+    bool isWifiAllowed() const {
+        ModePref m = mode_.load();
+        return (m == ModePref::Wifi) || (m == ModePref::WifiMic)
+            || (m == ModePref::Auto && !usbConnected_.load());
+    }
+
+    bool isWifiDiscoveryNeeded() const {
+        return isWifiAllowed() && !wifiConnected_.load();
+    }
+
+    void invalidateSubnetBroadcastCache() {
+        std::lock_guard<std::mutex> lk(bcastCacheMtx_);
+        ++bcastCacheGen_;
+        bcastCacheValid_ = false;
+        bcastCacheTimeMs_ = 0;
+    }
+
+    static VOID NETIOAPI_API_ onIpInterfaceChanged(
+        PVOID callerContext,
+        PMIB_IPINTERFACE_ROW /*row*/,
+        MIB_NOTIFICATION_TYPE /*notificationType*/) {
+        if (auto* self = static_cast<NomiEngine*>(callerContext)) {
+            self->invalidateSubnetBroadcastCache();
+        }
+    }
+
+    std::vector<uint32_t> getCachedSubnetBroadcasts() {
+        ULONGLONG now = GetTickCount64();
+        uint64_t gen = 0;
+        {
+            std::lock_guard<std::mutex> lk(bcastCacheMtx_);
+            if (bcastCacheValid_ && (now - bcastCacheTimeMs_) < kSubnetCacheTtlMs) {
+                return cachedSubnetBroadcasts_;
+            }
+            gen = bcastCacheGen_;
+        }
+        auto fresh = getSubnetBroadcasts();
+        {
+            std::lock_guard<std::mutex> lk(bcastCacheMtx_);
+            if (bcastCacheGen_ == gen) {
+                cachedSubnetBroadcasts_ = fresh;
+                bcastCacheTimeMs_ = now;
+                bcastCacheValid_ = true;
+            }
+        }
+        return fresh;
+    }
+
     static void closeSocketAtomic(std::atomic<SOCKET>& s) {
         SOCKET cur = s.exchange(INVALID_SOCKET);
         if (cur != INVALID_SOCKET) {
@@ -822,19 +918,31 @@ private:
         adbReachable_.store(false);
         // Wait until adb.exe releases port 5037 and its WinUSB handle
         for (int i = 0; i < 12 && running_.load(); ++i) {
-            Sleep(100);
+            {
+                std::unique_lock<std::mutex> lk(stateMtx_);
+                stateCv_.wait_for(lk, std::chrono::milliseconds(100), [this] {
+                    return !running_.load();
+                });
+            }
+            if (!running_.load()) break;
             SOCKET probe = connectLoopbackPort(ADB_SERVER_PORT, 150);
             if (probe == INVALID_SOCKET) break;
             closesocket(probe);
         }
         if (resetWinUsbPipes && running_.load()) {
             resetAllAdbWinUsbPipes();
-            Sleep(200);
+            std::unique_lock<std::mutex> lk(stateMtx_);
+            stateCv_.wait_for(lk, std::chrono::milliseconds(200), [this] {
+                return !running_.load();
+            });
         }
         lastAdbStartAttemptMs_.store(0);
-        ensureAdbServer();
+        if (running_.load()) {
+            ensureAdbServer();
+        }
         adbRestarting_.store(false);
         usbKick_.fetch_add(1);
+        notifyStateChanged();
     }
 
     static bool isPhysicalUsbSerial(const std::string& serial) {
@@ -846,10 +954,14 @@ private:
     }
 
     void sleepUsbBackoff(int totalMs, uint32_t observedKick) {
-        for (int elapsed = 0; elapsed < totalMs && running_.load(); elapsed += 50) {
-            if (usbKick_.load() != observedKick) break;
-            Sleep(50);
-        }
+        std::unique_lock<std::mutex> lk(stateMtx_);
+        stateCv_.wait_for(lk, std::chrono::milliseconds(totalMs), [this, observedKick] {
+            ModePref m = mode_.load();
+            return !running_.load()
+                || usbKick_.load() != observedKick
+                || (m != ModePref::Auto && m != ModePref::Usb)
+                || !hasOnlineUsb_.load();
+        });
     }
 
     // Rate-limited ADB server launcher: ONLY called when 127.0.0.1:5037 is unreachable (0 polling when up!).
@@ -916,16 +1028,35 @@ private:
     void adbTrackerLoop() {
         while (running_.load()) {
             if (adbRestarting_.load()) {
-                Sleep(100);
+                std::unique_lock<std::mutex> lk(stateMtx_);
+                stateCv_.wait(lk, [this] {
+                    return !running_.load() || !adbRestarting_.load();
+                });
                 continue;
             }
             SOCKET s = connectLoopbackPort(ADB_SERVER_PORT, 2000);
             if (s == INVALID_SOCKET) {
                 adbReachable_.store(false);
+                ModePref m = mode_.load();
+                if (m != ModePref::Auto && m != ModePref::Usb) {
+                    std::unique_lock<std::mutex> lk(stateMtx_);
+                    stateCv_.wait(lk, [this] {
+                        ModePref cur = mode_.load();
+                        return !running_.load() || cur == ModePref::Auto || cur == ModePref::Usb;
+                    });
+                    continue;
+                }
                 if (!adbRestarting_.load()) {
                     ensureAdbServer();
                 }
-                for (int i = 0; i < 15 && running_.load(); ++i) Sleep(100);
+                uint32_t kick = usbKick_.load();
+                std::unique_lock<std::mutex> lk(stateMtx_);
+                stateCv_.wait_for(lk, std::chrono::milliseconds(1500), [this, kick] {
+                    ModePref cur = mode_.load();
+                    return !running_.load()
+                        || usbKick_.load() != kick
+                        || (cur != ModePref::Auto && cur != ModePref::Usb);
+                });
                 continue;
             }
             // Disable recv timeout on track-devices so we sleep with 0% CPU until USB plug/unplug
@@ -933,6 +1064,7 @@ private:
             setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&noTimeout), sizeof(noTimeout));
             adbTrackSock_.store(s);
             adbReachable_.store(true);
+            notifyStateChanged();
 
             if (adbSendRequest(s, "host:track-devices")) {
                 while (running_.load()) {
@@ -984,8 +1116,8 @@ private:
                     } else {
                         offlineSinceMs_.store(0);
                     }
-                    hasOfflineUsb_.store(hasOfflineUsb);
-                    hasUnauthorizedUsb_.store(hasUnauthorizedUsb);
+                    bool prevOffline = hasOfflineUsb_.exchange(hasOfflineUsb);
+                    bool prevUnauth = hasUnauthorizedUsb_.exchange(hasUnauthorizedUsb);
 
                     bool listChanged = false;
                     bool activeGone = false;
@@ -1006,12 +1138,26 @@ private:
                             activeGone = true;
                         }
                     }
+                    hasOnlineUsb_.store(!foundUsb.empty());
                     if (activeGone) {
                         // Active USB watch removed or switched port -> break USB audio socket immediately
                         closeSocketAtomic(usbStreamSock_);
                     }
-                    if (listChanged) {
-                        usbKick_.fetch_add(1);
+                    bool stateChanged = listChanged
+                                     || (hasOfflineUsb != prevOffline)
+                                     || (hasUnauthorizedUsb != prevUnauth)
+                                     || activeGone;
+                    if (stateChanged) {
+                        if (foundUsb.empty()) {
+                            usbProbeRequested_.store(true);
+                        } else {
+                            usbProbeRequested_.store(false);
+                        }
+                        watchdogSignalGen_.fetch_add(1);
+                        if (listChanged) {
+                            usbKick_.fetch_add(1);
+                        }
+                        notifyStateChanged();
                     }
                 }
             }
@@ -1020,6 +1166,7 @@ private:
             adbReachable_.store(false);
             hasOfflineUsb_.store(false);
             hasUnauthorizedUsb_.store(false);
+            hasOnlineUsb_.store(false);
             {
                 std::lock_guard<std::mutex> lk(statusMtx_);
                 usbSerials_.clear();
@@ -1028,7 +1175,14 @@ private:
                 }
             }
             closeSocketAtomic(usbStreamSock_);
-            for (int i = 0; i < 10 && running_.load(); ++i) Sleep(100);
+            notifyStateChanged();
+            if (running_.load()) {
+                uint32_t kick = usbKick_.load();
+                std::unique_lock<std::mutex> lk(stateMtx_);
+                stateCv_.wait_for(lk, std::chrono::milliseconds(1000), [this, kick] {
+                    return !running_.load() || usbKick_.load() != kick;
+                });
+            }
         }
     }
 
@@ -1038,22 +1192,44 @@ private:
      * 2. Recovers 'offline' USB devices automatically (host:reconnect-offline -> ADB server restart -> actionable hint).
      * 3. Detects ADB 37.x LIBADBUSB hotplug bug where Windows sees a present WinUSB ADB interface
      *    yet adb reports 0 USB devices, and automatically restarts the wedged adb server.
+     * Event-driven: wakes only on WM_DEVICECHANGE, WM_POWERBROADCAST, reconnectUsb(),
+     * adbTrackerLoop changes, or active offline/ghost-device recovery timers.
      */
     void adbWatchdogLoop() {
-        while (running_.load()) {
-            for (int i = 0; i < 10 && running_.load(); ++i) {
-                if (forceAdbRestartRequested_.load()) break;
-                Sleep(100);
+        auto waitUntilEvent = [this](uint64_t observedGen, ULONGLONG timeoutMs) {
+            auto wakeupPred = [this, observedGen] {
+                if (!running_.load()) return true;
+                if (forceAdbRestartRequested_.load()) return true;
+                if (watchdogSignalGen_.load() != observedGen) return true;
+                ModePref m = mode_.load();
+                if (m != ModePref::Auto && m != ModePref::Usb) return false;
+                if (!usbConnected_.load() && adbReachable_.load()) {
+                    if (usbProbeRequested_.load() || hasOfflineUsb_.load() || ghostUsbSinceMs_.load() > 0) {
+                        return true;
+                    }
+                }
+                return false;
+            };
+            std::unique_lock<std::mutex> lk(stateMtx_);
+            if (timeoutMs == 0) {
+                stateCv_.wait(lk, wakeupPred);
+            } else {
+                stateCv_.wait_for(lk, std::chrono::milliseconds(timeoutMs), wakeupPred);
             }
-            if (!running_.load()) break;
+        };
+
+        while (running_.load()) {
+            uint64_t sigGen = watchdogSignalGen_.load();
 
             ModePref m = mode_.load();
             if (m != ModePref::Auto && m != ModePref::Usb) {
                 ghostUsbSinceMs_.store(0);
+                waitUntilEvent(sigGen, 0);
                 continue;
             }
 
             if (forceAdbRestartRequested_.exchange(false)) {
+                usbProbeRequested_.store(false);
                 if (!usbConnected_.load()) {
                     if (hasOfflineUsb_.load() || hasPresentAdbUsbDevice()) {
                         {
@@ -1068,16 +1244,14 @@ private:
 
             if (usbConnected_.load() || !adbReachable_.load()) {
                 ghostUsbSinceMs_.store(0);
+                waitUntilEvent(sigGen, 0);
                 continue;
             }
 
-            bool hasOnlineUsb = false;
-            {
-                std::lock_guard<std::mutex> lk(statusMtx_);
-                hasOnlineUsb = !usbSerials_.empty();
-            }
-            if (hasOnlineUsb || hasUnauthorizedUsb_.load()) {
+            if (hasOnlineUsb_.load() || hasUnauthorizedUsb_.load()) {
                 ghostUsbSinceMs_.store(0);
+                usbProbeRequested_.store(false);
+                waitUntilEvent(sigGen, 0);
                 continue;
             }
 
@@ -1087,12 +1261,21 @@ private:
             // (Avoid repeated host:reconnect-offline on adb 37.x LIBADBUSB which drops the device!)
             if (hasOfflineUsb_.load()) {
                 ghostUsbSinceMs_.store(0);
+                usbProbeRequested_.store(false);
                 ULONGLONG since = offlineSinceMs_.load();
                 ULONGLONG lastRec = lastAdbRecoveryMs_.load();
                 int attempts = adbRecoveryAttempts_.load();
 
-                if (since > 0 && (now - since) >= 2200) {
-                    if (attempts < 2 && (lastRec == 0 || (now - lastRec) >= 12000)) {
+                if (since == 0) {
+                    waitUntilEvent(sigGen, 0);
+                    continue;
+                }
+                if ((now - since) < 2200) {
+                    waitUntilEvent(sigGen, 2200 - (now - since));
+                    continue;
+                }
+                if (attempts < 2) {
+                    if (lastRec == 0 || (now - lastRec) >= 12000) {
                         lastAdbRecoveryMs_.store(now);
                         adbRecoveryAttempts_.store(attempts + 1);
                         {
@@ -1100,7 +1283,13 @@ private:
                             usbDiagState_ = L"USB 设备离线，正在重置 WinUSB 通道并重连 ADB...";
                         }
                         restartAdbServerCleanly(true);
-                    } else if (attempts >= 2 && (now - lastRec) >= 6000) {
+                    } else {
+                        waitUntilEvent(sigGen, 12000 - (now - lastRec));
+                    }
+                } else {
+                    if ((now - lastRec) < 6000) {
+                        waitUntilEvent(sigGen, 6000 - (now - lastRec));
+                    } else {
                         {
                             std::lock_guard<std::mutex> lk(statusMtx_);
                             usbDiagState_ = L"手表 ADB 仍离线，请重插底座或在手表重开「ADB调试」";
@@ -1109,13 +1298,22 @@ private:
                         if ((now - lastRec) >= 45000) {
                             lastAdbRecoveryMs_.store(now);
                             restartAdbServerCleanly(true);
+                        } else {
+                            waitUntilEvent(sigGen, 45000 - (now - lastRec));
                         }
                     }
                 }
                 continue;
             }
 
-            // Case B: ADB reports 0 USB devices, check if Windows PnP actually sees a WinUSB ADB interface
+            // Case B: ADB reports 0 USB devices; only probe SetupDi after an explicit USB/power/ADB event
+            // or while an active ghost-device recovery timer is running.
+            bool shouldProbe = usbProbeRequested_.exchange(false) || (ghostUsbSinceMs_.load() > 0);
+            if (!shouldProbe) {
+                waitUntilEvent(sigGen, 0);
+                continue;
+            }
+
             if (hasPresentAdbUsbDevice()) {
                 ULONGLONG expected = 0;
                 ghostUsbSinceMs_.compare_exchange_strong(expected, now);
@@ -1132,17 +1330,31 @@ private:
                         usbDiagState_ = L"检测到 USB 底座但 ADB 未识别，正在重置 WinUSB 与 ADB...";
                     }
                     restartAdbServerCleanly(true);
-                } else if (attempts >= 2 && (now - lastRec) >= 6000) {
-                    std::lock_guard<std::mutex> lk(statusMtx_);
-                    usbDiagState_ = L"手表 ADB 无响应，请重插底座或在手表重开「ADB调试」";
+                } else {
+                    if (attempts >= 2 && (now - lastRec) >= 6000) {
+                        std::lock_guard<std::mutex> lk(statusMtx_);
+                        usbDiagState_ = L"手表 ADB 无响应，请重插底座或在手表重开「ADB调试」";
+                    }
+                    ULONGLONG waitSince = (since > 1 && (now - since) < 3000) ? (3000 - (now - since)) : 0;
+                    ULONGLONG waitCooldown = (lastRec != 0 && (now - lastRec) < cooldown) ? (cooldown - (now - lastRec)) : 0;
+                    ULONGLONG nextDelay = std::max(waitSince, waitCooldown);
+                    if (attempts >= 2 && lastRec != 0 && (now - lastRec) < 6000) {
+                        ULONGLONG waitHint = 6000 - (now - lastRec);
+                        nextDelay = (nextDelay == 0) ? waitHint : std::min(nextDelay, waitHint);
+                    }
+                    if (nextDelay == 0) nextDelay = 100;
+                    waitUntilEvent(sigGen, nextDelay);
                 }
             } else {
                 ghostUsbSinceMs_.store(0);
                 adbRecoveryAttempts_.store(0);
-                std::lock_guard<std::mutex> lk(statusMtx_);
-                if (!usbDiagState_.empty() && !hasOfflineUsb_.load() && !hasUnauthorizedUsb_.load()) {
-                    usbDiagState_.clear();
+                {
+                    std::lock_guard<std::mutex> lk(statusMtx_);
+                    if (!usbDiagState_.empty() && !hasOfflineUsb_.load() && !hasUnauthorizedUsb_.load()) {
+                        usbDiagState_.clear();
+                    }
                 }
+                waitUntilEvent(sigGen, 0);
             }
         }
     }
@@ -1154,10 +1366,19 @@ private:
     void usbStreamLoop() {
         FramedStreamParser parser;
         while (running_.load()) {
+            {
+                std::unique_lock<std::mutex> lk(stateMtx_);
+                stateCv_.wait(lk, [this] {
+                    ModePref m = mode_.load();
+                    bool allowUsb = (m == ModePref::Auto || m == ModePref::Usb);
+                    return !running_.load() || (allowUsb && hasOnlineUsb_.load());
+                });
+            }
+            if (!running_.load()) break;
+
             uint32_t kick = usbKick_.load();
             ModePref m = mode_.load();
             if (m != ModePref::Auto && m != ModePref::Usb) {
-                sleepUsbBackoff(200, kick);
                 continue;
             }
 
@@ -1169,7 +1390,6 @@ private:
                 preferred = lastGoodWatchSerial_;
             }
             if (candidates.empty()) {
-                sleepUsbBackoff(200, kick);
                 continue;
             }
 
@@ -1240,8 +1460,13 @@ private:
                         lastGoodWatchSerial_ = connectedSerial;
                     }
                     // USB verified -> preempt Wi-Fi if active
-                    disconnectWifi();
                     usbConnected_.store(true);
+                    disconnectWifi();
+                    if (mode_.load() == ModePref::Auto) {
+                        closeSocketAtomic(wifiDiscSock_);
+                        closeSocketAtomic(wifiUplinkSock_);
+                    }
+                    notifyStateChanged();
                     audio_.clearMicBuffer();
                 }
 
@@ -1283,6 +1508,7 @@ private:
                 usbConnected_.store(false);
                 micLevel_.store(0.0f);
                 audio_.clearMicBuffer();
+                notifyStateChanged();
             }
             sleepUsbBackoff(350, usbKick_.load());
         }
@@ -1322,86 +1548,109 @@ private:
     }
 
     void wifiDiscoveryLoop() {
-        SOCKET s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-        if (s == INVALID_SOCKET) return;
-        BOOL bcast = TRUE;
-        setsockopt(s, SOL_SOCKET, SO_BROADCAST, reinterpret_cast<const char*>(&bcast), sizeof(bcast));
-        DWORD to = 400;
-        setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&to), sizeof(to));
-
-        sockaddr_in bindAddr{};
-        bindAddr.sin_family = AF_INET;
-        bindAddr.sin_port = htons(UDP_DISCOVERY_PORT);
-        bindAddr.sin_addr.s_addr = INADDR_ANY;
-        if (bind(s, reinterpret_cast<sockaddr*>(&bindAddr), sizeof(bindAddr)) != 0) {
-            // Even if port 19678 is busy, still allow sending probes from ephemeral port
-        }
-        wifiDiscSock_.store(s);
-
         std::string pcHello = std::string(DISCOVER_PC_PREFIX)
                             + std::to_string(UDP_UPLINK_PORT) + ":"
                             + std::to_string(UDP_DOWNLINK_PORT);
-
-        ULONGLONG lastBcastMs = 0;
         char rxBuf[256];
 
         while (running_.load()) {
-            ModePref m = mode_.load();
-            bool allowWifi = (m == ModePref::Wifi) || (m == ModePref::WifiMic)
-                          || (m == ModePref::Auto && !usbConnected_.load());
-            bool needDiscovery = allowWifi && !wifiConnected_.load();
-
-            if (!needDiscovery) {
-                // Zero broadcasts & zero CPU when connected or in USB/BT mode!
-                Sleep(250);
+            if (!isWifiDiscoveryNeeded()) {
+                closeSocketAtomic(wifiDiscSock_);
+                std::unique_lock<std::mutex> lk(stateMtx_);
+                stateCv_.wait(lk, [this] {
+                    return !running_.load() || isWifiDiscoveryNeeded();
+                });
                 continue;
             }
 
-            ULONGLONG now = GetTickCount64();
-            if (now - lastBcastMs >= 1200) {
-                lastBcastMs = now;
-                auto bcasts = getSubnetBroadcasts();
-                for (uint32_t ipNet : bcasts) {
-                    sockaddr_in dst{};
-                    dst.sin_family = AF_INET;
-                    dst.sin_port = htons(UDP_DISCOVERY_PORT);
-                    dst.sin_addr.s_addr = ipNet;
-                    sendto(s, pcHello.data(), static_cast<int>(pcHello.size()), 0,
-                           reinterpret_cast<sockaddr*>(&dst), sizeof(dst));
-                }
-                // Also unicast directly to last known watch IP (handles routers blocking broadcast)
-                std::string cachedIp;
-                {
-                    std::lock_guard<std::mutex> lk(statusMtx_);
-                    cachedIp = lastWatchIp_;
-                }
-                if (!cachedIp.empty()) {
-                    sockaddr_in dst{};
-                    dst.sin_family = AF_INET;
-                    dst.sin_port = htons(UDP_DISCOVERY_PORT);
-                    if (inet_pton(AF_INET, cachedIp.c_str(), &dst.sin_addr) == 1) {
+            SOCKET s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+            if (s == INVALID_SOCKET) {
+                std::unique_lock<std::mutex> lk(stateMtx_);
+                stateCv_.wait_for(lk, std::chrono::milliseconds(1000), [this] {
+                    return !running_.load() || !isWifiDiscoveryNeeded();
+                });
+                continue;
+            }
+            BOOL bcast = TRUE;
+            setsockopt(s, SOL_SOCKET, SO_BROADCAST, reinterpret_cast<const char*>(&bcast), sizeof(bcast));
+            BOOL reuse = TRUE;
+            setsockopt(s, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&reuse), sizeof(reuse));
+
+            sockaddr_in bindAddr{};
+            bindAddr.sin_family = AF_INET;
+            bindAddr.sin_port = htons(UDP_DISCOVERY_PORT);
+            bindAddr.sin_addr.s_addr = INADDR_ANY;
+            if (bind(s, reinterpret_cast<sockaddr*>(&bindAddr), sizeof(bindAddr)) != 0) {
+                // Even if port 19678 is busy, still allow sending probes from ephemeral port
+            }
+            wifiDiscSock_.store(s);
+            if (!running_.load() || !isWifiDiscoveryNeeded()) {
+                closeSocketAtomic(wifiDiscSock_);
+                continue;
+            }
+
+            ULONGLONG lastBcastMs = 0;
+            DWORD curTimeoutMs = 0;
+
+            while (running_.load() && isWifiDiscoveryNeeded() && wifiDiscSock_.load() == s) {
+                ULONGLONG now = GetTickCount64();
+                if (lastBcastMs == 0 || (now - lastBcastMs) >= kWifiDiscoveryIntervalMs) {
+                    lastBcastMs = now;
+                    auto bcasts = getCachedSubnetBroadcasts();
+                    for (uint32_t ipNet : bcasts) {
+                        sockaddr_in dst{};
+                        dst.sin_family = AF_INET;
+                        dst.sin_port = htons(UDP_DISCOVERY_PORT);
+                        dst.sin_addr.s_addr = ipNet;
                         sendto(s, pcHello.data(), static_cast<int>(pcHello.size()), 0,
                                reinterpret_cast<sockaddr*>(&dst), sizeof(dst));
                     }
+                    // Also unicast directly to last known watch IP (handles routers blocking broadcast)
+                    std::string cachedIp;
+                    {
+                        std::lock_guard<std::mutex> lk(statusMtx_);
+                        cachedIp = lastWatchIp_;
+                    }
+                    if (!cachedIp.empty()) {
+                        sockaddr_in dst{};
+                        dst.sin_family = AF_INET;
+                        dst.sin_port = htons(UDP_DISCOVERY_PORT);
+                        if (inet_pton(AF_INET, cachedIp.c_str(), &dst.sin_addr) == 1) {
+                            sendto(s, pcHello.data(), static_cast<int>(pcHello.size()), 0,
+                                   reinterpret_cast<sockaddr*>(&dst), sizeof(dst));
+                        }
+                    }
+                    now = GetTickCount64();
+                }
+
+                ULONGLONG elapsed = now - lastBcastMs;
+                DWORD remainingMs = (elapsed >= kWifiDiscoveryIntervalMs)
+                    ? 1u
+                    : static_cast<DWORD>(kWifiDiscoveryIntervalMs - elapsed);
+                if (remainingMs != curTimeoutMs) {
+                    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO,
+                               reinterpret_cast<const char*>(&remainingMs), sizeof(remainingMs));
+                    curTimeoutMs = remainingMs;
+                }
+
+                sockaddr_in from{};
+                int fromLen = sizeof(from);
+                int n = recvfrom(s, rxBuf, sizeof(rxBuf) - 1, 0, reinterpret_cast<sockaddr*>(&from), &fromLen);
+                if (n > 0) {
+                    rxBuf[n] = '\0';
+                    if (std::strncmp(rxBuf, DISCOVER_WATCH_PREFIX, std::strlen(DISCOVER_WATCH_PREFIX)) == 0) {
+                        // Reply immediately via unicast so watch pairs in <10ms
+                        from.sin_port = htons(UDP_DISCOVERY_PORT);
+                        sendto(s, pcHello.data(), static_cast<int>(pcHello.size()), 0,
+                               reinterpret_cast<sockaddr*>(&from), sizeof(from));
+
+                        char ipBuf[64]{};
+                        inet_ntop(AF_INET, &from.sin_addr, ipBuf, sizeof(ipBuf));
+                        setWifiPeer(ipBuf);
+                    }
                 }
             }
-
-            sockaddr_in from{};
-            int fromLen = sizeof(from);
-            int n = recvfrom(s, rxBuf, sizeof(rxBuf) - 1, 0, reinterpret_cast<sockaddr*>(&from), &fromLen);
-            if (n > 0) {
-                rxBuf[n] = '\0';
-                if (std::strncmp(rxBuf, DISCOVER_WATCH_PREFIX, std::strlen(DISCOVER_WATCH_PREFIX)) == 0) {
-                    // Reply immediately via unicast so watch pairs in <10ms
-                    from.sin_port = htons(UDP_DISCOVERY_PORT);
-                    sendto(s, pcHello.data(), static_cast<int>(pcHello.size()), 0,
-                           reinterpret_cast<sockaddr*>(&from), sizeof(from));
-
-                    char ipBuf[64]{};
-                    inet_ntop(AF_INET, &from.sin_addr, ipBuf, sizeof(ipBuf));
-                    setWifiPeer(ipBuf);
-                }
-            }
+            closeSocketAtomic(wifiDiscSock_);
         }
         closeSocketAtomic(wifiDiscSock_);
     }
@@ -1428,6 +1677,7 @@ private:
             audio_.stopLoopback();
             micLevel_.store(0.0f);
             spkLevel_.store(0.0f);
+            notifyStateChanged();
         }
     }
 
@@ -1531,124 +1781,175 @@ private:
     }
 
     void wifiUplinkLoop() {
-        SOCKET s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-        if (s == INVALID_SOCKET) return;
-        DWORD to = 400;
-        setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&to), sizeof(to));
-
-        sockaddr_in bindAddr{};
-        bindAddr.sin_family = AF_INET;
-        bindAddr.sin_port = htons(UDP_UPLINK_PORT);
-        bindAddr.sin_addr.s_addr = INADDR_ANY;
-        if (bind(s, reinterpret_cast<sockaddr*>(&bindAddr), sizeof(bindAddr)) != 0) {
-            closesocket(s);
-            return;
-        }
-        wifiUplinkSock_.store(s);
-
-        SOCKET dlSock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-        wifiDownlinkSock_.store(dlSock);
-
         uint8_t rxBuf[2048];
-        ULONGLONG lastRxMs = 0;
 
         while (running_.load()) {
-            sockaddr_in from{};
-            int fromLen = sizeof(from);
-            int n = recvfrom(s, reinterpret_cast<char*>(rxBuf), sizeof(rxBuf), 0,
-                             reinterpret_cast<sockaddr*>(&from), &fromLen);
-
-            ULONGLONG now = GetTickCount64();
-            ModePref m = mode_.load();
-            bool allowWifi = (m == ModePref::Wifi) || (m == ModePref::WifiMic)
-                          || (m == ModePref::Auto && !usbConnected_.load());
-
-            if (n < 6 || !allowWifi) {
-                if (wifiConnected_.load() && (!allowWifi || (now - lastRxMs > 6500))) {
-                    disconnectWifi();
-                }
+            if (!isWifiAllowed()) {
+                disconnectWifi();
+                closeSocketAtomic(wifiDownlinkSock_);
+                closeSocketAtomic(wifiUplinkSock_);
+                std::unique_lock<std::mutex> lk(stateMtx_);
+                stateCv_.wait(lk, [this] {
+                    return !running_.load() || isWifiAllowed();
+                });
                 continue;
             }
 
-            char ipBuf[64]{};
-            inet_ntop(AF_INET, &from.sin_addr, ipBuf, sizeof(ipBuf));
-            setWifiPeer(ipBuf);
-            lastRxMs = now;
+            SOCKET s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+            if (s == INVALID_SOCKET) {
+                std::unique_lock<std::mutex> lk(stateMtx_);
+                stateCv_.wait_for(lk, std::chrono::milliseconds(1000), [this] {
+                    return !running_.load() || !isWifiAllowed();
+                });
+                continue;
+            }
+            BOOL reuse = TRUE;
+            setsockopt(s, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&reuse), sizeof(reuse));
 
-            uint8_t type = rxBuf[0];
-            uint8_t flags = rxBuf[1];
-            uint8_t batt = rxBuf[2];
-            uint8_t srKhz = rxBuf[3];
-            bool wantDuplex = (m != ModePref::WifiMic) && ((flags & FLAG_DUPLEX) != 0);
+            sockaddr_in bindAddr{};
+            bindAddr.sin_family = AF_INET;
+            bindAddr.sin_port = htons(UDP_UPLINK_PORT);
+            bindAddr.sin_addr.s_addr = INADDR_ANY;
+            if (bind(s, reinterpret_cast<sockaddr*>(&bindAddr), sizeof(bindAddr)) != 0) {
+                closesocket(s);
+                return;
+            }
+            wifiUplinkSock_.store(s);
 
-            if (!wifiConnected_.exchange(true)) {
-                audio_.clearMicBuffer();
-                if (wantDuplex) {
-                    wifiDuplexActive_.store(true);
-                    std::wstring lbId;
-                    {
-                        std::lock_guard<std::mutex> lk(cfgMtx_);
-                        lbId = loopbackDeviceId_;
+            SOCKET dlSock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+            wifiDownlinkSock_.store(dlSock);
+
+            if (!running_.load() || !isWifiAllowed()) {
+                closeSocketAtomic(wifiDownlinkSock_);
+                closeSocketAtomic(wifiUplinkSock_);
+                continue;
+            }
+
+            ULONGLONG lastRxMs = 0;
+            DWORD curTimeoutMs = 0;
+            // Listening for a new peer: wait without a 400ms timeout (infinite SO_RCVTIMEO = 0)
+            setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&curTimeoutMs), sizeof(curTimeoutMs));
+
+            while (running_.load() && isWifiAllowed() && wifiUplinkSock_.load() == s) {
+                DWORD desiredTimeoutMs = 0;
+                if (wifiConnected_.load()) {
+                    ULONGLONG nowBefore = GetTickCount64();
+                    ULONGLONG elapsed = (nowBefore >= lastRxMs) ? (nowBefore - lastRxMs) : 0;
+                    if (elapsed > kWifiPeerTimeoutMs) {
+                        disconnectWifi();
+                        desiredTimeoutMs = 0;
+                    } else {
+                        desiredTimeoutMs = static_cast<DWORD>(kWifiPeerTimeoutMs - elapsed + 10);
                     }
-                    audio_.startLoopback(lbId, [this](const int16_t* pcm, size_t cnt, float rms) {
-                        onLoopbackFrame(pcm, cnt, rms);
-                    });
-                } else {
-                    wifiDuplexActive_.store(false);
-                    spkLevel_.store(0.0f);
-                    sendWifiHeartbeat();
+                }
+                if (desiredTimeoutMs != curTimeoutMs) {
+                    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO,
+                               reinterpret_cast<const char*>(&desiredTimeoutMs), sizeof(desiredTimeoutMs));
+                    curTimeoutMs = desiredTimeoutMs;
+                }
+
+                sockaddr_in from{};
+                int fromLen = sizeof(from);
+                int n = recvfrom(s, reinterpret_cast<char*>(rxBuf), sizeof(rxBuf), 0,
+                                 reinterpret_cast<sockaddr*>(&from), &fromLen);
+
+                ULONGLONG now = GetTickCount64();
+                ModePref m = mode_.load();
+                bool allowWifi = isWifiAllowed();
+
+                if (n < 6 || !allowWifi) {
+                    if (wifiConnected_.load() && (!allowWifi || (now - lastRxMs > kWifiPeerTimeoutMs))) {
+                        disconnectWifi();
+                    }
+                    continue;
+                }
+
+                char ipBuf[64]{};
+                inet_ntop(AF_INET, &from.sin_addr, ipBuf, sizeof(ipBuf));
+                setWifiPeer(ipBuf);
+                lastRxMs = now;
+
+                uint8_t type = rxBuf[0];
+                uint8_t flags = rxBuf[1];
+                uint8_t batt = rxBuf[2];
+                uint8_t srKhz = rxBuf[3];
+                bool wantDuplex = (m != ModePref::WifiMic) && ((flags & FLAG_DUPLEX) != 0);
+
+                if (!wifiConnected_.exchange(true)) {
+                    closeSocketAtomic(wifiDiscSock_);
+                    notifyStateChanged();
+                    audio_.clearMicBuffer();
+                    if (wantDuplex) {
+                        wifiDuplexActive_.store(true);
+                        std::wstring lbId;
+                        {
+                            std::lock_guard<std::mutex> lk(cfgMtx_);
+                            lbId = loopbackDeviceId_;
+                        }
+                        audio_.startLoopback(lbId, [this](const int16_t* pcm, size_t cnt, float rms) {
+                            onLoopbackFrame(pcm, cnt, rms);
+                        });
+                    } else {
+                        wifiDuplexActive_.store(false);
+                        spkLevel_.store(0.0f);
+                        sendWifiHeartbeat();
+                        lastDownlinkSentMs_.store(now, std::memory_order_relaxed);
+                    }
+                } else if (wantDuplex != wifiDuplexActive_.load()) {
+                    if (wantDuplex) {
+                        wifiDuplexActive_.store(true);
+                        std::wstring lbId;
+                        {
+                            std::lock_guard<std::mutex> lk(cfgMtx_);
+                            lbId = loopbackDeviceId_;
+                        }
+                        audio_.startLoopback(lbId, [this](const int16_t* pcm, size_t cnt, float rms) {
+                            onLoopbackFrame(pcm, cnt, rms);
+                        });
+                    } else {
+                        wifiDuplexActive_.store(false);
+                        audio_.stopLoopback();
+                        spkLevel_.store(0.0f);
+                    }
+                }
+
+                // In Wi-Fi no-speaker mode (loopback stopped), send lightweight 6-byte keepalive every 1.2s
+                // so the watch's 6.5s peer watchdog stays alive with zero PC audio capture overhead.
+                if (!wantDuplex && (now - lastDownlinkSentMs_.load(std::memory_order_relaxed)) >= 1200) {
                     lastDownlinkSentMs_.store(now, std::memory_order_relaxed);
+                    sendWifiHeartbeat();
                 }
-            } else if (wantDuplex != wifiDuplexActive_.load()) {
-                if (wantDuplex) {
-                    wifiDuplexActive_.store(true);
-                    std::wstring lbId;
-                    {
-                        std::lock_guard<std::mutex> lk(cfgMtx_);
-                        lbId = loopbackDeviceId_;
+
+                battery_.store(batt);
+                muted_.store((flags & FLAG_MUTED) != 0);
+
+                if (type == TYPE_MIC_AUDIO && n > 6) {
+                    bool echoBlocked = wantDuplex
+                                    && echoInterlock_.load(std::memory_order_relaxed)
+                                    && ((now - lastDownlinkActiveMs_.load(std::memory_order_relaxed)) < 420);
+                    if (echoBlocked) {
+                        micLevel_.store(0.0f, std::memory_order_relaxed);
+                    } else {
+                        uint32_t sr = (srKhz > 0) ? (static_cast<uint32_t>(srKhz) * 1000u) : 16000u;
+                        float lvl = 0.0f;
+                        audio_.pushWatchMicPcm(
+                            reinterpret_cast<const int16_t*>(rxBuf + 6),
+                            static_cast<size_t>(n - 6) / 2,
+                            sr,
+                            true,
+                            micGain_.load(std::memory_order_relaxed),
+                            noiseGate_.load(std::memory_order_relaxed),
+                            lvl);
+                        micLevel_.store(lvl, std::memory_order_relaxed);
                     }
-                    audio_.startLoopback(lbId, [this](const int16_t* pcm, size_t cnt, float rms) {
-                        onLoopbackFrame(pcm, cnt, rms);
-                    });
-                } else {
-                    wifiDuplexActive_.store(false);
-                    audio_.stopLoopback();
-                    spkLevel_.store(0.0f);
-                }
-            }
-
-            // In Wi-Fi no-speaker mode (loopback stopped), send lightweight 6-byte keepalive every 1.2s
-            // so the watch's 6.5s peer watchdog stays alive with zero PC audio capture overhead.
-            if (!wantDuplex && (now - lastDownlinkSentMs_.load(std::memory_order_relaxed)) >= 1200) {
-                lastDownlinkSentMs_.store(now, std::memory_order_relaxed);
-                sendWifiHeartbeat();
-            }
-
-            battery_.store(batt);
-            muted_.store((flags & FLAG_MUTED) != 0);
-
-            if (type == TYPE_MIC_AUDIO && n > 6) {
-                bool echoBlocked = wantDuplex
-                                && echoInterlock_.load(std::memory_order_relaxed)
-                                && ((now - lastDownlinkActiveMs_.load(std::memory_order_relaxed)) < 420);
-                if (echoBlocked) {
+                } else if (type == TYPE_HEARTBEAT) {
                     micLevel_.store(0.0f, std::memory_order_relaxed);
-                } else {
-                    uint32_t sr = (srKhz > 0) ? (static_cast<uint32_t>(srKhz) * 1000u) : 16000u;
-                    float lvl = 0.0f;
-                    audio_.pushWatchMicPcm(
-                        reinterpret_cast<const int16_t*>(rxBuf + 6),
-                        static_cast<size_t>(n - 6) / 2,
-                        sr,
-                        true,
-                        micGain_.load(std::memory_order_relaxed),
-                        noiseGate_.load(std::memory_order_relaxed),
-                        lvl);
-                    micLevel_.store(lvl, std::memory_order_relaxed);
                 }
-            } else if (type == TYPE_HEARTBEAT) {
-                micLevel_.store(0.0f, std::memory_order_relaxed);
             }
+
+            disconnectWifi();
+            closeSocketAtomic(wifiDownlinkSock_);
+            closeSocketAtomic(wifiUplinkSock_);
         }
 
         disconnectWifi();
@@ -1662,11 +1963,16 @@ private:
     void btStreamLoop() {
         FramedStreamParser parser;
         while (running_.load()) {
-            if (mode_.load() != ModePref::Bluetooth) {
-                Sleep(200);
-                continue;
+            {
+                std::unique_lock<std::mutex> lk(stateMtx_);
+                stateCv_.wait(lk, [this] {
+                    return !running_.load()
+                        || (mode_.load() == ModePref::Bluetooth && hasBtTarget_.load());
+                });
             }
+            if (!running_.load()) break;
 
+            uint32_t targetGen = btTargetGen_.load();
             uint64_t addr = 0;
             std::wstring mac;
             {
@@ -1675,7 +1981,6 @@ private:
                 mac = btMacStr_;
             }
             if (addr == 0) {
-                Sleep(300);
                 continue;
             }
 
@@ -1709,9 +2014,12 @@ private:
             }
 
             if (connectedSock == INVALID_SOCKET) {
-                for (int i = 0; i < 15 && running_.load() && mode_.load() == ModePref::Bluetooth; ++i) {
-                    Sleep(100);
-                }
+                std::unique_lock<std::mutex> lk(stateMtx_);
+                stateCv_.wait_for(lk, std::chrono::milliseconds(1500), [this, targetGen] {
+                    return !running_.load()
+                        || mode_.load() != ModePref::Bluetooth
+                        || btTargetGen_.load() != targetGen;
+                });
                 continue;
             }
 
@@ -1747,7 +2055,14 @@ private:
             btConnected_.store(false);
             micLevel_.store(0.0f);
             audio_.clearMicBuffer();
-            Sleep(500);
+            {
+                std::unique_lock<std::mutex> lk(stateMtx_);
+                stateCv_.wait_for(lk, std::chrono::milliseconds(500), [this, targetGen] {
+                    return !running_.load()
+                        || mode_.load() != ModePref::Bluetooth
+                        || btTargetGen_.load() != targetGen;
+                });
+            }
         }
     }
 
@@ -1765,7 +2080,22 @@ private:
     std::atomic<bool> forceAdbRestartRequested_{false};
     std::atomic<bool> adbRestarting_{false};
     std::atomic<bool> adbReachable_{false};
+    std::atomic<bool> hasOnlineUsb_{false};
+    std::atomic<bool> hasBtTarget_{false};
+    std::atomic<uint32_t> btTargetGen_{0};
+    std::atomic<uint64_t> watchdogSignalGen_{0};
+    std::atomic<bool> usbProbeRequested_{false};
     std::atomic<uint32_t> usbKick_{0};
+
+    std::mutex stateMtx_;
+    std::condition_variable stateCv_;
+
+    std::mutex bcastCacheMtx_;
+    std::vector<uint32_t> cachedSubnetBroadcasts_;
+    ULONGLONG bcastCacheTimeMs_{0};
+    bool bcastCacheValid_{false};
+    uint64_t bcastCacheGen_{0};
+    HANDLE ipNotifyHandle_{nullptr};
 
     std::atomic<bool> usbConnected_{false};
     std::atomic<bool> wifiConnected_{false};
