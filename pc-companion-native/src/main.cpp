@@ -10,6 +10,9 @@
 #include <commctrl.h>
 #include <dbt.h>
 #include <dwmapi.h>
+#ifndef DWMWA_USE_IMMERSIVE_DARK_MODE
+#define DWMWA_USE_IMMERSIVE_DARK_MODE 20
+#endif
 #include <shellapi.h>
 #include <uxtheme.h>
 
@@ -512,8 +515,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     case WM_CREATE: {
         // Enable dark title bar on Windows 10/11
         BOOL dark = TRUE;
-        DwmSetWindowAttribute(hwnd, 20, &dark, sizeof(dark));
-        DwmSetWindowAttribute(hwnd, 19, &dark, sizeof(dark));
+        DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark, sizeof(dark));
         return 0;
     }
 
