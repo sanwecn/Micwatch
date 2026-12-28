@@ -19,6 +19,10 @@
 #include <string>
 #include <vector>
 
+#ifndef SPI_GETCLIENTAREAANIMATION
+#define SPI_GETCLIENTAREAANIMATION 0x1042
+#endif
+
 namespace {
 
 constexpr wchar_t kWindowClass[] = L"NomiWatchMicNativeWindowClass";
@@ -46,9 +50,11 @@ enum ControlIds : int {
     ID_BTN_MUTE = 115,
     ID_BTN_REFRESH = 116,
     ID_BTN_TRAY = 117,
+    ID_CHK_REDUCE_MOTION = 119,
     ID_TRAY_SHOW = 201,
     ID_TRAY_MUTE = 202,
-    ID_TRAY_EXIT = 203
+    ID_TRAY_EXIT = 203,
+    ID_TRAY_REDUCE_MOTION = 204
 };
 
 // Dark monochrome NOMI palette
@@ -84,13 +90,15 @@ struct AppState {
     float animPhase = 0.0f;
     float smoothMic = 0.0f;
     float smoothSpk = 0.0f;
+    bool osReducedMotion = false;
+    bool userReducedMotion = false;
 
     // Controls
     HWND rbAuto = nullptr, rbUsb = nullptr, rbWifi = nullptr, rbWifiMic = nullptr, rbBt = nullptr;
     HWND cbBt = nullptr, cbOut = nullptr, cbLoop = nullptr;
     HWND slMic = nullptr, slSpk = nullptr;
     HWND lblMicVal = nullptr, lblSpkVal = nullptr;
-    HWND chkGate = nullptr, chkEcho = nullptr, chkAutostart = nullptr;
+    HWND chkGate = nullptr, chkEcho = nullptr, chkAutostart = nullptr, chkReduceMotion = nullptr;
     HWND btnMute = nullptr, btnRefresh = nullptr, btnTray = nullptr;
 };
 
@@ -181,6 +189,65 @@ void setAutostartEnabled(bool enable) {
         RegDeleteValueW(hKey, L"NomiWatchMic");
     }
     RegCloseKey(hKey);
+}
+
+bool isOsReducedMotionEnabled() {
+    BOOL animEnabled = TRUE;
+    if (SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &animEnabled, 0)) {
+        return animEnabled == FALSE;
+    }
+    return false;
+}
+
+bool isReduceMotionPrefEnabled() {
+    HKEY hKey = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\NomiWatchMic",
+                      0, KEY_READ, &hKey) != ERROR_SUCCESS) {
+        return false;
+    }
+    DWORD type = 0;
+    DWORD val = 0;
+    DWORD len = sizeof(val);
+    bool enabled = (RegQueryValueExW(hKey, L"ReduceMotion", nullptr, &type,
+                                     reinterpret_cast<BYTE*>(&val), &len) == ERROR_SUCCESS
+                    && type == REG_DWORD && val != 0);
+    RegCloseKey(hKey);
+    return enabled;
+}
+
+void setReduceMotionPrefEnabled(bool enable) {
+    HKEY hKey = nullptr;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\NomiWatchMic",
+                        0, nullptr, 0, KEY_WRITE, nullptr, &hKey, nullptr) != ERROR_SUCCESS) {
+        return;
+    }
+    DWORD val = enable ? 1u : 0u;
+    RegSetValueExW(hKey, L"ReduceMotion", 0, REG_DWORD,
+                   reinterpret_cast<const BYTE*>(&val), sizeof(val));
+    RegCloseKey(hKey);
+}
+
+bool isReducedMotionActive(const AppState& app) {
+    return app.osReducedMotion || app.userReducedMotion;
+}
+
+void syncReduceMotionState(AppState& app) {
+    app.engine.setReduceMotion(isReducedMotionActive(app));
+    if (app.hwnd && app.uiVisible) {
+        RECT rc{};
+        GetClientRect(app.hwnd, &rc);
+        rc.bottom = 152;
+        InvalidateRect(app.hwnd, &rc, FALSE);
+    }
+}
+
+void applyUserReducedMotion(AppState& app, bool enable) {
+    app.userReducedMotion = enable;
+    setReduceMotionPrefEnabled(enable);
+    if (app.chkReduceMotion) {
+        SendMessageW(app.chkReduceMotion, BM_SETCHECK, enable ? BST_CHECKED : BST_UNCHECKED, 0);
+    }
+    syncReduceMotionState(app);
 }
 
 void populateDeviceCombos(AppState& app, bool startEngine) {
@@ -284,10 +351,16 @@ void drawStatusHeader(HDC hdc, const RECT& rc, const AppState& app) {
     // Mini monochrome NOMI face on the left (center 74, 76, radius 42)
     int cx = 74, cy = 76;
     int r = 40;
-    float breath = 0.5f + 0.5f * std::sin(app.animPhase * 2.2f);
-    int ringBright = st.connected
-        ? static_cast<int>(185 + 65 * std::min(1.0f, app.smoothMic + app.smoothSpk + breath * 0.25f))
-        : static_cast<int>(70 + 35 * breath);
+    bool reduced = isReducedMotionActive(app);
+    int ringBright = 0;
+    if (reduced) {
+        ringBright = st.connected ? 215 : 95;
+    } else {
+        float breath = 0.5f + 0.5f * std::sin(app.animPhase * 2.2f);
+        ringBright = st.connected
+            ? static_cast<int>(185 + 65 * std::min(1.0f, app.smoothMic + app.smoothSpk + breath * 0.25f))
+            : static_cast<int>(70 + 35 * breath);
+    }
     COLORREF ringCol = st.muted ? RGB(105, 112, 125) : RGB(ringBright, ringBright, std::min(255, ringBright + 10));
 
     HBRUSH brFace = CreateSolidBrush(RGB(6, 7, 10));
@@ -305,7 +378,7 @@ void drawStatusHeader(HDC hdc, const RECT& rc, const AppState& app) {
     SelectObject(mem, brEye);
     SelectObject(mem, penEye);
 
-    int eyeH = st.muted ? 2 : static_cast<int>(10 + app.smoothMic * 7);
+    int eyeH = st.muted ? 2 : (reduced ? 11 : static_cast<int>(10 + app.smoothMic * 7));
     int eyeW = 5;
     int eyeY = cy - 2;
     if (st.muted) {
@@ -362,8 +435,10 @@ void drawStatusHeader(HDC hdc, const RECT& rc, const AppState& app) {
         }
     };
 
-    drawBar(78, L"手表麦", app.smoothMic, st.muted ? RGB(100, 108, 120) : RGB(230, 245, 255));
-    drawBar(102, L"外放流", app.smoothSpk, RGB(140, 200, 255));
+    float dispMic = reduced ? std::round(std::clamp(app.smoothMic, 0.0f, 1.0f) * 8.0f) / 8.0f : app.smoothMic;
+    float dispSpk = reduced ? std::round(std::clamp(app.smoothSpk, 0.0f, 1.0f) * 8.0f) / 8.0f : app.smoothSpk;
+    drawBar(78, L"手表麦", dispMic, st.muted ? RGB(100, 108, 120) : RGB(230, 245, 255));
+    drawBar(102, L"外放流", dispSpk, RGB(140, 200, 255));
 
     // Tiny footer line inside card: VB-Cable warning if missing
     if (!st.vbcableFound) {
@@ -455,7 +530,7 @@ void createUiControls(HWND hwnd, AppState& app) {
     SendMessageW(app.slSpk, TBM_SETPOS, TRUE, 10);
     app.lblSpkVal = mkLabel(410, 386, 56, 20, L"1.0x");
 
-    // Checkboxes (y = 422)
+    // Checkboxes (y = 422 & y = 450)
     app.chkGate = CreateWindowExW(0, L"BUTTON", L"底噪门限",
         WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
         18, 422, 110, 22, hwnd, reinterpret_cast<HMENU>(ID_CHK_GATE), app.hInst, nullptr);
@@ -465,8 +540,11 @@ void createUiControls(HWND hwnd, AppState& app) {
     app.chkAutostart = CreateWindowExW(0, L"BUTTON", L"开机自启(静默托盘)",
         WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
         318, 422, 152, 22, hwnd, reinterpret_cast<HMENU>(ID_CHK_AUTOSTART), app.hInst, nullptr);
+    app.chkReduceMotion = CreateWindowExW(0, L"BUTTON", L"减弱动态效果 (同步手表)",
+        WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
+        18, 450, 220, 22, hwnd, reinterpret_cast<HMENU>(ID_CHK_REDUCE_MOTION), app.hInst, nullptr);
 
-    for (HWND c : {app.chkGate, app.chkEcho, app.chkAutostart}) {
+    for (HWND c : {app.chkGate, app.chkEcho, app.chkAutostart, app.chkReduceMotion}) {
         SendMessageW(c, WM_SETFONT, reinterpret_cast<WPARAM>(app.hFont), TRUE);
         SetWindowTheme(c, L"", L"");
     }
@@ -474,17 +552,20 @@ void createUiControls(HWND hwnd, AppState& app) {
     if (isAutostartEnabled()) {
         SendMessageW(app.chkAutostart, BM_SETCHECK, BST_CHECKED, 0);
     }
+    if (app.userReducedMotion) {
+        SendMessageW(app.chkReduceMotion, BM_SETCHECK, BST_CHECKED, 0);
+    }
 
-    // Bottom buttons (y = 462)
+    // Bottom buttons (y = 486)
     app.btnMute = CreateWindowExW(0, L"BUTTON", L"静音切换",
         WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-        18, 460, 140, 32, hwnd, reinterpret_cast<HMENU>(ID_BTN_MUTE), app.hInst, nullptr);
+        18, 486, 140, 32, hwnd, reinterpret_cast<HMENU>(ID_BTN_MUTE), app.hInst, nullptr);
     app.btnRefresh = CreateWindowExW(0, L"BUTTON", L"刷新设备",
         WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-        172, 460, 140, 32, hwnd, reinterpret_cast<HMENU>(ID_BTN_REFRESH), app.hInst, nullptr);
+        172, 486, 140, 32, hwnd, reinterpret_cast<HMENU>(ID_BTN_REFRESH), app.hInst, nullptr);
     app.btnTray = CreateWindowExW(0, L"BUTTON", L"隐藏到托盘",
         WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-        326, 460, 140, 32, hwnd, reinterpret_cast<HMENU>(ID_BTN_TRAY), app.hInst, nullptr);
+        326, 486, 140, 32, hwnd, reinterpret_cast<HMENU>(ID_BTN_TRAY), app.hInst, nullptr);
 
     for (HWND b : {app.btnMute, app.btnRefresh, app.btnTray}) {
         SendMessageW(b, WM_SETFONT, reinterpret_cast<WPARAM>(app.hFont), TRUE);
@@ -495,6 +576,8 @@ void showTrayMenu(AppState& app) {
     HMENU menu = CreatePopupMenu();
     AppendMenuW(menu, MF_STRING, ID_TRAY_SHOW, L"打开 Nomi Watch Mic");
     AppendMenuW(menu, MF_STRING, ID_TRAY_MUTE, app.lastStatus.muted ? L"取消静音" : L"静音麦克风");
+    AppendMenuW(menu, MF_STRING | (app.userReducedMotion ? MF_CHECKED : MF_UNCHECKED),
+                ID_TRAY_REDUCE_MOTION, L"减弱动态效果");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, ID_TRAY_EXIT, L"退出");
 
@@ -566,13 +649,26 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     case WM_TIMER: {
         if (app && wParam == TIMER_UI && app->uiVisible) {
             app->lastStatus = app->engine.getStatus();
-            app->animPhase += 0.06f;
+            if (!isReducedMotionActive(*app)) {
+                app->animPhase += 0.06f;
+            }
             app->smoothMic += (app->lastStatus.micLevel - app->smoothMic) * 0.35f;
             app->smoothSpk += (app->lastStatus.spkLevel - app->smoothSpk) * 0.35f;
             RECT rc{};
             GetClientRect(hwnd, &rc);
             rc.bottom = 152;
             InvalidateRect(hwnd, &rc, FALSE);
+        }
+        return 0;
+    }
+
+    case WM_SETTINGCHANGE: {
+        if (app) {
+            bool nextOsReduced = isOsReducedMotionEnabled();
+            if (nextOsReduced != app->osReducedMotion) {
+                app->osReducedMotion = nextOsReduced;
+                syncReduceMotionState(*app);
+            }
         }
         return 0;
     }
@@ -645,6 +741,12 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             break;
         case ID_CHK_AUTOSTART:
             setAutostartEnabled(SendMessageW(app->chkAutostart, BM_GETCHECK, 0, 0) == BST_CHECKED);
+            break;
+        case ID_CHK_REDUCE_MOTION:
+            applyUserReducedMotion(*app, SendMessageW(app->chkReduceMotion, BM_GETCHECK, 0, 0) == BST_CHECKED);
+            break;
+        case ID_TRAY_REDUCE_MOTION:
+            applyUserReducedMotion(*app, !app->userReducedMotion);
             break;
 
         case ID_BTN_MUTE:
@@ -772,13 +874,17 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow) 
     RegisterClassExW(&wc);
 
     DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
-    RECT wr{0, 0, 488, 512};
+    RECT wr{0, 0, 488, 538};
     AdjustWindowRect(&wr, style, FALSE);
 
     int winW = wr.right - wr.left;
     int winH = wr.bottom - wr.top;
     int sx = (GetSystemMetrics(SM_CXSCREEN) - winW) / 2;
     int sy = (GetSystemMetrics(SM_CYSCREEN) - winH) / 2;
+
+    app.osReducedMotion = isOsReducedMotionEnabled();
+    app.userReducedMotion = isReduceMotionPrefEnabled();
+    app.engine.setReduceMotion(isReducedMotionActive(app));
 
     app.hwnd = CreateWindowExW(
         0, kWindowClass, L"Micwatch · Nomi Watch Mic",

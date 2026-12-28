@@ -682,11 +682,14 @@ public:
         return sendAll(s, pkt, sizeof(pkt));
     }
 
-    void toggleWatchMute() {
-        bool nextMuted = !muted_.load();
-        muted_.store(nextMuted);
-        uint8_t flags = nextMuted ? FLAG_MUTED : 0;
+    uint8_t buildControlFlags(bool muted, bool reduceMotion) const {
+        uint8_t flags = 0;
+        if (muted) flags |= FLAG_MUTED;
+        if (reduceMotion) flags |= FLAG_REDUCE_MOTION;
+        return flags;
+    }
 
+    void sendControlToActiveTransport(uint8_t flags) {
         // Send over USB or BT stream if connected
         SOCKET sUsb = usbStreamSock_.load();
         if (usbConnected_.load() && sUsb != INVALID_SOCKET) {
@@ -702,6 +705,21 @@ public:
         if (wifiConnected_.load()) {
             sendWifiControl(flags);
         }
+    }
+
+    void setReduceMotion(bool enabled) {
+        bool prev = reduceMotion_.exchange(enabled);
+        if (prev != enabled) {
+            uint8_t flags = buildControlFlags(muted_.load(), enabled);
+            sendControlToActiveTransport(flags);
+        }
+    }
+
+    void toggleWatchMute() {
+        bool nextMuted = !muted_.load();
+        muted_.store(nextMuted);
+        uint8_t flags = buildControlFlags(nextMuted, reduceMotion_.load());
+        sendControlToActiveTransport(flags);
     }
 
     EngineStatus getStatus() {
@@ -1228,8 +1246,10 @@ private:
             while (running_.load() && (mode_.load() == ModePref::Auto || mode_.load() == ModePref::Usb)) {
                 if (!parser.nextPacket(s, pkt)) break;
 
+                bool justConnected = false;
                 if (!verified) {
                     verified = true;
+                    justConnected = true;
                     // Relax steady-state recv timeout (5s) & enable keepalive so brief watch stalls don't drop USB
                     DWORD steadyTo = 5000;
                     setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&steadyTo), sizeof(steadyTo));
@@ -1256,6 +1276,11 @@ private:
 
                 battery_.store(pkt.battery);
                 muted_.store((pkt.flags & FLAG_MUTED) != 0);
+
+                if (justConnected) {
+                    uint8_t ctrlFlags = buildControlFlags(muted_.load(), reduceMotion_.load());
+                    sendStreamPacket(s, TYPE_CTRL, ctrlFlags, 0, 48);
+                }
 
                 if (pkt.type == TYPE_MIC_AUDIO && pkt.payloadLen >= 2) {
                     uint32_t sr = (pkt.srKhz > 0) ? (static_cast<uint32_t>(pkt.srKhz) * 1000u) : 48000u;
@@ -1581,7 +1606,9 @@ private:
             uint8_t srKhz = rxBuf[3];
             bool wantDuplex = (m != ModePref::WifiMic) && ((flags & FLAG_DUPLEX) != 0);
 
+            bool justConnected = false;
             if (!wifiConnected_.exchange(true)) {
+                justConnected = true;
                 audio_.clearMicBuffer();
                 if (wantDuplex) {
                     wifiDuplexActive_.store(true);
@@ -1626,6 +1653,10 @@ private:
 
             battery_.store(batt);
             muted_.store((flags & FLAG_MUTED) != 0);
+
+            if (justConnected) {
+                sendWifiControl(buildControlFlags(muted_.load(), reduceMotion_.load()));
+            }
 
             if (type == TYPE_MIC_AUDIO && n > 6) {
                 bool echoBlocked = wantDuplex
@@ -1721,10 +1752,17 @@ private:
             audio_.clearMicBuffer();
 
             FramedStreamParser::Packet pkt;
+            bool syncedCtrl = false;
             while (running_.load() && mode_.load() == ModePref::Bluetooth) {
                 if (!parser.nextPacket(connectedSock, pkt)) break;
                 battery_.store(pkt.battery);
                 muted_.store((pkt.flags & FLAG_MUTED) != 0);
+
+                if (!syncedCtrl) {
+                    syncedCtrl = true;
+                    uint8_t ctrlFlags = buildControlFlags(muted_.load(), reduceMotion_.load());
+                    sendStreamPacket(connectedSock, TYPE_CTRL, ctrlFlags, 0, 16);
+                }
 
                 if (pkt.type == TYPE_MIC_AUDIO && pkt.payloadLen >= 2) {
                     uint32_t sr = (pkt.srKhz > 0) ? (static_cast<uint32_t>(pkt.srKhz) * 1000u) : 16000u;
@@ -1775,6 +1813,7 @@ private:
 
     std::atomic<int> battery_{-1};
     std::atomic<bool> muted_{false};
+    std::atomic<bool> reduceMotion_{false};
     std::atomic<float> micLevel_{0.0f};
     std::atomic<float> spkLevel_{0.0f};
     std::atomic<float> micGain_{1.0f};

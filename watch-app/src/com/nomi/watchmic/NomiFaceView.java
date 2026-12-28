@@ -4,6 +4,7 @@ import android.content.Context;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Color;
+import android.graphics.DashPathEffect;
 import android.graphics.Matrix;
 import android.graphics.Paint;
 import android.graphics.Path;
@@ -94,12 +95,15 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
     private final RectF tempRect = new RectF();
     private final Matrix sweepMatrix = new Matrix();
     private SweepGradient cometShader;
+    private final DashPathEffect reducedDashEffect = new DashPathEffect(new float[]{18f, 14f}, 0f);
     private Bitmap eyeGlowSprite;
     private final Paint spritePaint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
 
     private final Object surfaceLock = new Object();
+    private final Object renderWakeLock = new Object();
     private volatile boolean surfaceReady = false;
     private volatile boolean running = false;
+    private volatile boolean dirty = true;
     private Thread renderThread;
     private GestureListener gestureListener;
 
@@ -107,7 +111,17 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
     private volatile Mode mode = Mode.USB;
     private volatile boolean connected = false;
     private volatile boolean muted = false;
+    private volatile boolean reducedMotion = false;
     private volatile float targetLevel = 0f;
+
+    // Reduced-motion change tracking to avoid redundant redraws
+    private int lastStaticAudioStep = -1;
+    private boolean lastStaticConnected = false;
+    private boolean lastStaticMuted = false;
+    private boolean lastStaticSleeping = false;
+    private boolean lastStaticHudVisible = false;
+    private boolean lastStaticPointerDown = false;
+    private Mode lastStaticMode = null;
 
     // Transient HUD (crown volume / gain)
     private volatile String hudLabel = "";
@@ -212,6 +226,29 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
         this.gestureListener = listener;
     }
 
+    private void requestRenderWakeup() {
+        dirty = true;
+        synchronized (renderWakeLock) {
+            renderWakeLock.notifyAll();
+        }
+    }
+
+    public void setReducedMotion(boolean reduced) {
+        if (this.reducedMotion != reduced) {
+            this.reducedMotion = reduced;
+            if (reduced) {
+                activeExpr = EXPR_NONE;
+                exprBlend = 0f;
+                waveBlend = 0f;
+                waveHelloEndMs = 0L;
+                blinking = false;
+                blinkClose = 0f;
+                doubleBlinkPending = false;
+            }
+            requestRenderWakeup();
+        }
+    }
+
     public void setMode(Mode mode) {
         this.mode = mode;
         wakeUp();
@@ -221,11 +258,16 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
         if (this.connected != connected) {
             this.connected = connected;
             if (connected) {
-                // Friendly NIO NOMI wave-hello gesture on connection
-                waveHelloEndMs = SystemClock.uptimeMillis() + WAVE_HELLO_DURATION_MS;
+                if (!reducedMotion) {
+                    // Friendly NIO NOMI wave-hello gesture on connection
+                    waveHelloEndMs = SystemClock.uptimeMillis() + WAVE_HELLO_DURATION_MS;
+                    eyeSquashVel = 2.8f;
+                } else {
+                    waveHelloEndMs = 0L;
+                    waveBlend = 0f;
+                }
                 activeExpr = EXPR_NONE;
                 nextExprMs = SystemClock.uptimeMillis() + 7500L;
-                eyeSquashVel = 2.8f;
             }
             wakeUp();
         }
@@ -240,9 +282,16 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
     }
 
     public void updateAudioLevel(float level) {
-        this.targetLevel = Math.max(0f, Math.min(1f, level));
-        if (this.targetLevel > 0.06f) {
+        float clamped = Math.max(0f, Math.min(1f, level));
+        this.targetLevel = clamped;
+        if (clamped > 0.06f) {
             lastActivityMs = SystemClock.uptimeMillis();
+        }
+        if (reducedMotion) {
+            int step = clamped > 0.06f ? Math.max(1, Math.min(4, Math.round(clamped * 4f))) : 0;
+            if (step != lastStaticAudioStep) {
+                requestRenderWakeup();
+            }
         }
     }
 
@@ -255,17 +304,20 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
 
     public void wakeUp() {
         lastActivityMs = SystemClock.uptimeMillis();
+        requestRenderWakeup();
     }
 
     public void startAnimation() {
         synchronized (surfaceLock) {
             running = true;
+            dirty = true;
             lastFrameMs = SystemClock.uptimeMillis();
             lastActivityMs = lastFrameMs;
             if (surfaceReady && renderThread == null) {
                 startRenderThreadLocked();
             }
         }
+        requestRenderWakeup();
     }
 
     public void stopAnimation() {
@@ -275,6 +327,7 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
             toJoin = renderThread;
             renderThread = null;
         }
+        requestRenderWakeup();
         joinRenderThread(toJoin);
     }
 
@@ -282,15 +335,18 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
     public void surfaceCreated(SurfaceHolder holder) {
         synchronized (surfaceLock) {
             surfaceReady = true;
+            dirty = true;
             if (running && renderThread == null) {
                 startRenderThreadLocked();
             }
         }
+        requestRenderWakeup();
     }
 
     @Override
     public void surfaceChanged(SurfaceHolder holder, int format, int width, int height) {
         // Canvas dimensions are read dynamically from lockCanvas() each frame
+        requestRenderWakeup();
     }
 
     @Override
@@ -301,6 +357,7 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
             toJoin = renderThread;
             renderThread = null;
         }
+        requestRenderWakeup();
         joinRenderThread(toJoin);
     }
 
@@ -326,45 +383,75 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
             long frameStart = SystemClock.uptimeMillis();
             stepAnimation();
 
-            boolean drewOk = false;
-            Canvas canvas = null;
-            SurfaceHolder holder = getHolder();
-            synchronized (surfaceLock) {
-                if (!running || !surfaceReady) break;
-                if (holder.getSurface() != null && holder.getSurface().isValid()) {
-                    try {
-                        canvas = holder.lockCanvas();
-                        if (canvas != null) {
-                            renderFrame(canvas, canvas.getWidth(), canvas.getHeight());
-                            drewOk = true;
-                        }
-                    } catch (Throwable ignored) {
-                    } finally {
-                        if (canvas != null) {
-                            try {
-                                holder.unlockCanvasAndPost(canvas);
-                            } catch (Throwable ignored) {
-                                drewOk = false;
+            boolean reduced = reducedMotion;
+            boolean shouldDraw = !reduced || dirty;
+            if (shouldDraw) {
+                boolean drewOk = false;
+                Canvas canvas = null;
+                SurfaceHolder holder = getHolder();
+                synchronized (surfaceLock) {
+                    if (!running || !surfaceReady) break;
+                    if (holder.getSurface() != null && holder.getSurface().isValid()) {
+                        try {
+                            canvas = holder.lockCanvas();
+                            if (canvas != null) {
+                                renderFrame(canvas, canvas.getWidth(), canvas.getHeight());
+                                drewOk = true;
+                            }
+                        } catch (Throwable ignored) {
+                        } finally {
+                            if (canvas != null) {
+                                try {
+                                    holder.unlockCanvasAndPost(canvas);
+                                } catch (Throwable ignored) {
+                                    drewOk = false;
+                                }
                             }
                         }
                     }
                 }
+
+                if (drewOk) {
+                    consecutiveLockFails = 0;
+                    dirty = false;
+                } else if (running && surfaceReady) {
+                    consecutiveLockFails++;
+                    if (consecutiveLockFails >= 2 && !recoveryRequested) {
+                        // Wear 3100 SurfaceFlinger wedged BufferQueueProducer (max dequeued buffer count = 2):
+                        // Immediately trigger transparent SurfaceView hot-swap!
+                        recoveryRequested = true;
+                        GestureListener gl = gestureListener;
+                        if (gl != null) {
+                            gl.onSurfaceWedged();
+                        }
+                        break;
+                    }
+                }
             }
 
-            if (drewOk) {
-                consecutiveLockFails = 0;
-            } else if (running && surfaceReady) {
-                consecutiveLockFails++;
-                if (consecutiveLockFails >= 2 && !recoveryRequested) {
-                    // Wear 3100 SurfaceFlinger wedged BufferQueueProducer (max dequeued buffer count = 2):
-                    // Immediately trigger transparent SurfaceView hot-swap!
-                    recoveryRequested = true;
-                    GestureListener gl = gestureListener;
-                    if (gl != null) {
-                        gl.onSurfaceWedged();
-                    }
-                    break;
+            if (reduced) {
+                // Reduced-motion mode: low-frequency ticks, waking immediately on state changes
+                long now = SystemClock.uptimeMillis();
+                long waitMs;
+                if (pointerDown && !longPressTriggered) {
+                    waitMs = 100L;
+                } else if (now < hudExpireTime) {
+                    waitMs = Math.min(250L, Math.max(20L, hudExpireTime - now));
+                } else if (audioBlend > 0.01f) {
+                    waitMs = 250L;
+                } else {
+                    waitMs = 1000L;
                 }
+                synchronized (renderWakeLock) {
+                    if (running && surfaceReady && !dirty) {
+                        try {
+                            renderWakeLock.wait(waitMs);
+                        } catch (InterruptedException e) {
+                            break;
+                        }
+                    }
+                }
+                continue;
             }
 
             // Adaptive FPS pacing for silky restrained halo + 24/7 USB dock cooling:
@@ -398,6 +485,7 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
                 pointerDownMs = now;
                 pointerDownX = event.getX();
                 pointerDownY = event.getY();
+                requestRenderWakeup();
                 return true;
 
             case MotionEvent.ACTION_MOVE:
@@ -406,6 +494,7 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
                     float dy = event.getY() - pointerDownY;
                     if (dx * dx + dy * dy > 42f * 42f) {
                         pointerDown = false;
+                        requestRenderWakeup();
                     }
                 }
                 return true;
@@ -430,10 +519,12 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
                     }
                 }
                 pointerDown = false;
+                requestRenderWakeup();
                 return true;
 
             case MotionEvent.ACTION_CANCEL:
                 pointerDown = false;
+                requestRenderWakeup();
                 return true;
         }
         return super.onTouchEvent(event);
@@ -456,15 +547,67 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
 
         // Pre-AGC SNR-gated acoustic energy -> restrained halo fade & gentle eye life
         float lvlIn = (connected && !muted) ? targetLevel : 0f;
-        float lvlRate = lvlIn > smoothLevel ? 14f : 5.5f;
-        smoothLevel += (lvlIn - smoothLevel) * Math.min(1f, dt * lvlRate);
-
         if (connected && !muted && lvlIn > 0.06f) {
             lastAudioSignalMs = now;
             lastActivityMs = now;
         }
         boolean isAudioActive = connected && !muted && lastAudioSignalMs > 0L
                 && (now - lastAudioSignalMs) <= AUDIO_HOLD_MS;
+
+        if (reducedMotion) {
+            int audioStep = isAudioActive ? Math.max(1, Math.min(4, Math.round(lvlIn * 4f))) : 0;
+            smoothLevel = audioStep / 4.0f;
+            audioBlend = isAudioActive ? 1f : 0f;
+            muteBlend = muted ? 1f : 0f;
+            connectBlend = connected ? 1f : 0f;
+            waveBlend = 0f;
+            waveHelloEndMs = 0L;
+            activeExpr = EXPR_NONE;
+            exprBlend = 0f;
+            gazeX = 0f; gazeVelX = 0f; targetGazeX = 0f;
+            gazeY = 0f; gazeVelY = 0f; targetGazeY = 0f;
+            headTilt = 0f; headTiltVel = 0f; targetHeadTilt = 0f;
+            eyeSquash = 0f; eyeSquashVel = 0f;
+            blinking = false;
+            blinkClose = 0f;
+            doubleBlinkPending = false;
+
+            boolean shouldSleep = connected && !muted && !isAudioActive
+                    && (now - lastActivityMs > IDLE_SLEEP_DELAY_MS)
+                    && (now > hudExpireTime) && !pointerDown;
+            sleepBlend = shouldSleep ? 1f : 0f;
+            if (shouldSleep != reportedSleeping) {
+                reportedSleeping = shouldSleep;
+                if (gestureListener != null) {
+                    gestureListener.onIdleSleepChanged(shouldSleep);
+                }
+            }
+
+            boolean hudVisible = now < hudExpireTime;
+            boolean curPointerDown = pointerDown && !longPressTriggered;
+            if (audioStep != lastStaticAudioStep
+                    || connected != lastStaticConnected
+                    || muted != lastStaticMuted
+                    || shouldSleep != lastStaticSleeping
+                    || hudVisible != lastStaticHudVisible
+                    || curPointerDown != lastStaticPointerDown
+                    || curPointerDown
+                    || mode != lastStaticMode) {
+                lastStaticAudioStep = audioStep;
+                lastStaticConnected = connected;
+                lastStaticMuted = muted;
+                lastStaticSleeping = shouldSleep;
+                lastStaticHudVisible = hudVisible;
+                lastStaticPointerDown = curPointerDown;
+                lastStaticMode = mode;
+                dirty = true;
+            }
+            return;
+        }
+
+        float lvlRate = lvlIn > smoothLevel ? 14f : 5.5f;
+        smoothLevel += (lvlIn - smoothLevel) * Math.min(1f, dt * lvlRate);
+
         boolean isWaving = connected && !muted && !isAudioActive && now < waveHelloEndMs;
 
         if (isAudioActive) {
@@ -632,15 +775,17 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
 
         long now = SystemClock.uptimeMillis();
         double tSec = (now - startTimeMs) / 1000.0;
+        boolean reduced = reducedMotion;
 
         // OLED anti-burn-in continuous Lissajous micro-orbit (+/- 9px X, +/- 11px Y)
-        float driftX = (float) (Math.sin(tSec * 0.041) * 9.0);
-        float driftY = (float) (Math.cos(tSec * 0.029) * 11.0);
+        // Disabled in reduced-motion mode (AMOLED protection uses static sleepBlend dimming instead)
+        float driftX = reduced ? 0f : (float) (Math.sin(tSec * 0.041) * 9.0);
+        float driftY = reduced ? 0f : (float) (Math.cos(tSec * 0.029) * 11.0);
 
-        // Gentle organic 0.28Hz breathing float
-        float breatheWave = (float) Math.sin(tSec * 1.75);
-        float breatheY = breatheWave * (2.6f - sleepBlend * 1.2f);
-        float breatheScale = 1.0f + breatheWave * 0.014f;
+        // Gentle organic 0.28Hz breathing float (disabled in reduced-motion mode)
+        float breatheWave = reduced ? 0f : (float) Math.sin(tSec * 1.75);
+        float breatheY = reduced ? 0f : breatheWave * (2.6f - sleepBlend * 1.2f);
+        float breatheScale = reduced ? 1.0f : (1.0f + breatheWave * 0.014f);
 
         float faceCx = w * 0.5f + driftX;
         float faceCy = h * 0.485f + driftY;
@@ -672,8 +817,8 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
         float rightArcY = gazeX * gazeX * 4.5f + (gazeX < 0 ? -gazeX * 3.5f : 0f);
 
         // Subtle restrained eye widening/breathing (~4-9%) when sound rises above ambient noise floor
-        float openBoost = 1.0f + audioBlend * (0.04f + smoothLevel * 0.05f) + eyeSquash * 0.06f;
-        float widthBoost = 1.0f + audioBlend * (0.015f + smoothLevel * 0.02f) - eyeSquash * 0.04f;
+        float openBoost = reduced ? 1.0f : (1.0f + audioBlend * (0.04f + smoothLevel * 0.05f) + eyeSquash * 0.06f);
+        float widthBoost = reduced ? 1.0f : (1.0f + audioBlend * (0.015f + smoothLevel * 0.02f) - eyeSquash * 0.04f);
 
         // Curious expression: asymmetric eye scale (one wide, one slightly narrowed) + eyebrow arc
         float leftCuriousScale = 1f;
@@ -758,7 +903,7 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
 
         // 4. Minimal Bottom Mode Hint (fades cleanly to 0 once connected)
         if (connectBlend < 0.98f) {
-            float hintAlpha = (1f - connectBlend) * (0.55f + 0.25f * breatheWave);
+            float hintAlpha = (1f - connectBlend) * (reduced ? 0.72f : (0.55f + 0.25f * breatheWave));
             textPaint.setAlpha(Math.round(baseAlpha * hintAlpha));
             textPaint.setTextSize(19f);
             canvas.drawText(mode.label + " · 等待连接", w * 0.5f + driftX * 0.3f, h - 32f, textPaint);
@@ -882,8 +1027,9 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
 
     private void drawThinkingChinHand(Canvas canvas, int w, int h, float blend, double tSec, int baseAlpha) {
         float slide = (1f - blend) * 24f;
+        float bob = reducedMotion ? 0f : (float) Math.sin(tSec * 2.0) * 2.0f;
         float hx = -w * 0.14f;
-        float hy = h * 0.165f + slide + (float) Math.sin(tSec * 2.0) * 2.0f;
+        float hy = h * 0.165f + slide + bob;
 
         canvas.save();
         canvas.translate(hx, hy);
@@ -947,55 +1093,80 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
     }
 
     private void drawNomiHalo(Canvas canvas, float cx, float cy, float halfW, float halfH, double tSec, float breathe, int baseAlpha) {
-        // A. Subtle connecting comet while waiting for connection
+        boolean reduced = reducedMotion;
+
+        // A. Subtle connecting comet (or static dashed muted ring in reduced-motion mode) while waiting for connection
         if (connectBlend < 0.99f) {
             float disAlpha = 1f - connectBlend;
-            if (cometShader == null) {
-                cometShader = new SweepGradient(
-                        0f, 0f,
-                        new int[]{
-                                Color.argb(0, FG_R, FG_G, FG_B),
-                                Color.argb(0, FG_R, FG_G, FG_B),
-                                Color.argb(95, FG_R, FG_G, FG_B),
-                                Color.argb(235, FG_R, FG_G, FG_B),
-                                Color.argb(0, FG_R, FG_G, FG_B)
-                        },
-                        new float[]{0.0f, 0.55f, 0.82f, 0.97f, 1.0f}
-                );
-            }
-            float rotDeg = (float) ((tSec * 105.0) % 360.0);
-            sweepMatrix.reset();
-            sweepMatrix.setRotate(rotDeg, 0f, 0f);
-            cometShader.setLocalMatrix(sweepMatrix);
-
             ensureCachedStaticSquircle(halfW, halfH);
             canvas.save();
             canvas.translate(cx, cy);
-            haloPaint.setShader(cometShader);
-            haloPaint.setStrokeWidth(3.4f);
-            haloPaint.setAlpha(Math.round(baseAlpha * 0.88f * disAlpha));
-            canvas.drawPath(squircleUnitPath, haloPaint);
-            haloPaint.setShader(null);
+            if (reduced) {
+                haloPaint.setShader(null);
+                haloPaint.setPathEffect(reducedDashEffect);
+                haloPaint.setStrokeWidth(3.0f);
+                haloPaint.setAlpha(Math.round(baseAlpha * 0.45f * disAlpha));
+                canvas.drawPath(squircleUnitPath, haloPaint);
+                haloPaint.setPathEffect(null);
+            } else {
+                if (cometShader == null) {
+                    cometShader = new SweepGradient(
+                            0f, 0f,
+                            new int[]{
+                                    Color.argb(0, FG_R, FG_G, FG_B),
+                                    Color.argb(0, FG_R, FG_G, FG_B),
+                                    Color.argb(95, FG_R, FG_G, FG_B),
+                                    Color.argb(235, FG_R, FG_G, FG_B),
+                                    Color.argb(0, FG_R, FG_G, FG_B)
+                            },
+                            new float[]{0.0f, 0.55f, 0.82f, 0.97f, 1.0f}
+                    );
+                }
+                float rotDeg = (float) ((tSec * 105.0) % 360.0);
+                sweepMatrix.reset();
+                sweepMatrix.setRotate(rotDeg, 0f, 0f);
+                cometShader.setLocalMatrix(sweepMatrix);
+
+                haloPaint.setShader(cometShader);
+                haloPaint.setStrokeWidth(3.4f);
+                haloPaint.setAlpha(Math.round(baseAlpha * 0.88f * disAlpha));
+                canvas.drawPath(squircleUnitPath, haloPaint);
+                haloPaint.setShader(null);
+            }
             canvas.restore();
         }
 
-        // B. Ultra-fine restrained original NOMI wave halo: invisible when quiet, softly fades in when sound > noise floor
+        // B. Ultra-fine restrained original NOMI wave halo (or static brightness indicator in reduced-motion mode)
         if (audioBlend > 0.01f && connectBlend > 0.05f) {
             float vis = audioBlend * connectBlend;
-            float waveAmp = (1.8f + smoothLevel * 4.2f) * audioBlend; // Restrained +/-2..6px ripple
-            float expand = breathe * 1.4f + smoothLevel * 2.5f;
+            if (reduced) {
+                ensureCachedStaticSquircle(halfW, halfH);
+                canvas.save();
+                canvas.translate(cx, cy);
+                haloGlowPaint.setStrokeWidth(6.5f);
+                haloGlowPaint.setAlpha(Math.round(baseAlpha * (0.10f + 0.10f * smoothLevel) * vis));
+                canvas.drawPath(squircleUnitPath, haloGlowPaint);
 
-            buildAnimatedSquirclePath(wavePath, cx, cy, halfW + expand, halfH + expand, waveAmp, haloPhase);
+                haloPaint.setStrokeWidth(2.6f);
+                haloPaint.setAlpha(Math.round(baseAlpha * (0.38f + 0.44f * smoothLevel) * vis));
+                canvas.drawPath(squircleUnitPath, haloPaint);
+                canvas.restore();
+            } else {
+                float waveAmp = (1.8f + smoothLevel * 4.2f) * audioBlend; // Restrained +/-2..6px ripple
+                float expand = breathe * 1.4f + smoothLevel * 2.5f;
 
-            // Soft subtle outer bloom
-            haloGlowPaint.setStrokeWidth(7.5f);
-            haloGlowPaint.setAlpha(Math.round(baseAlpha * 0.14f * vis));
-            canvas.drawPath(wavePath, haloGlowPaint);
+                buildAnimatedSquirclePath(wavePath, cx, cy, halfW + expand, halfH + expand, waveAmp, haloPhase);
 
-            // Crisp ultra-fine monochrome contour (~2.5px)
-            haloPaint.setStrokeWidth(2.5f);
-            haloPaint.setAlpha(Math.round(baseAlpha * (0.48f + 0.30f * smoothLevel) * vis));
-            canvas.drawPath(wavePath, haloPaint);
+                // Soft subtle outer bloom
+                haloGlowPaint.setStrokeWidth(7.5f);
+                haloGlowPaint.setAlpha(Math.round(baseAlpha * 0.14f * vis));
+                canvas.drawPath(wavePath, haloGlowPaint);
+
+                // Crisp ultra-fine monochrome contour (~2.5px)
+                haloPaint.setStrokeWidth(2.5f);
+                haloPaint.setAlpha(Math.round(baseAlpha * (0.48f + 0.30f * smoothLevel) * vis));
+                canvas.drawPath(wavePath, haloPaint);
+            }
         }
     }
 
@@ -1073,7 +1244,7 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
         float bottomLift = crescentBlend * ry * 0.48f;
 
         // Draw pre-baked silky radial bloom sprite (subtle lift during sound, 0 allocations)
-        float glowBoost = 1.0f + audioBlend * (0.06f + smoothLevel * 0.08f);
+        float glowBoost = reducedMotion ? 1.0f : (1.0f + audioBlend * (0.06f + smoothLevel * 0.08f));
         float glowRx = rx * 1.85f * glowBoost;
         float glowRy = ry * 1.80f * glowBoost;
         spritePaint.setAlpha(Math.min(255, Math.round(baseAlpha * (0.90f + 0.10f * audioBlend))));

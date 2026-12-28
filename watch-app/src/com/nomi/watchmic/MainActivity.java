@@ -9,6 +9,7 @@ import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.ServiceConnection;
 import android.content.pm.PackageManager;
+import android.database.ContentObserver;
 import android.os.BatteryManager;
 import android.os.Build;
 import android.os.Bundle;
@@ -17,6 +18,7 @@ import android.os.IBinder;
 import android.os.Looper;
 import android.os.VibrationEffect;
 import android.os.Vibrator;
+import android.provider.Settings;
 import android.view.InputDevice;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
@@ -41,6 +43,14 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
     private Vibrator vibrator;
     private float crownAccum = 0f;
     private final Handler uiHandler = new Handler(Looper.getMainLooper());
+    private boolean osReducedMotion = false;
+    private boolean remoteReducedMotion = false;
+    private final ContentObserver motionSettingsObserver = new ContentObserver(uiHandler) {
+        @Override
+        public void onChange(boolean selfChange) {
+            updateOsReducedMotion();
+        }
+    };
     private boolean lastUsbDataConnected = false;
     private final Runnable delayedUsbCheck = () -> {
         if (!isFinishing() && !isDestroyed() && activeMode != Mode.USB && isUsbPlugged()) {
@@ -54,6 +64,8 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
             bridgeService = ((AudioBridgeService.LocalBinder) binder).getService();
             serviceBound = true;
             bridgeService.setCallback(MainActivity.this);
+            remoteReducedMotion = bridgeService.isRemoteReduceMotion();
+            applyReducedMotion();
 
             if (activeMode != Mode.NONE) {
                 bridgeService.startMode(activeMode);
@@ -115,6 +127,15 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
         // to avoid Android 9 Wear OS SurfaceFlinger BufferQueue buffer leaks.
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         vibrator = (Vibrator) getSystemService(Context.VIBRATOR_SERVICE);
+        osReducedMotion = readOsReducedMotion();
+        try {
+            getContentResolver().registerContentObserver(
+                    Settings.Global.getUriFor(Settings.Global.ANIMATOR_DURATION_SCALE),
+                    false, motionSettingsObserver);
+            getContentResolver().registerContentObserver(
+                    Settings.Global.getUriFor(Settings.Global.TRANSITION_ANIMATION_SCALE),
+                    false, motionSettingsObserver);
+        } catch (Exception ignored) {}
 
         root = new FrameLayout(this);
         root.setBackgroundColor(android.graphics.Color.BLACK);
@@ -181,6 +202,7 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
                 runOnUiThread(() -> hotSwapNomiSurface());
             }
         });
+        view.setReducedMotion(isReducedMotionActive());
         return view;
     }
 
@@ -201,7 +223,9 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
         if (bridgeService != null) {
             fresh.setConnected(bridgeService.isConnected());
             fresh.setMuted(bridgeService.isMuted());
+            remoteReducedMotion = bridgeService.isRemoteReduceMotion();
         }
+        fresh.setReducedMotion(isReducedMotionActive());
         nomiFaceView = fresh;
         root.addView(fresh);
         fresh.setVisibility(View.VISIBLE);
@@ -211,6 +235,7 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
     @Override
     protected void onResume() {
         super.onResume();
+        updateOsReducedMotion();
         if (activeMode != Mode.NONE && nomiFaceView != null) {
             nomiFaceView.setVisibility(View.VISIBLE);
             nomiFaceView.wakeUp();
@@ -220,6 +245,7 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
     @Override
     protected void onDestroy() {
         uiHandler.removeCallbacks(delayedUsbCheck);
+        try { getContentResolver().unregisterContentObserver(motionSettingsObserver); } catch (Exception ignored) {}
         try { unregisterReceiver(powerReceiver); } catch (Exception ignored) {}
         if (serviceBound) {
             if (bridgeService != null) {
@@ -258,6 +284,7 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
         nomiFaceView.setMode(mode);
         nomiFaceView.setConnected(false);
         nomiFaceView.setMuted(false);
+        nomiFaceView.setReducedMotion(isReducedMotionActive());
         nomiFaceView.setVisibility(View.VISIBLE);
         nomiFaceView.startAnimation();
 
@@ -360,6 +387,46 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
     @Override
     public void onMuteChanged(boolean muted) {
         runOnUiThread(() -> nomiFaceView.setMuted(muted));
+    }
+
+    @Override
+    public void onReduceMotionChanged(boolean reduced) {
+        runOnUiThread(() -> {
+            remoteReducedMotion = reduced;
+            applyReducedMotion();
+        });
+    }
+
+    // ==================== REDUCED MOTION SETTINGS ====================
+
+    private boolean readOsReducedMotion() {
+        try {
+            float animatorScale = Settings.Global.getFloat(
+                    getContentResolver(), Settings.Global.ANIMATOR_DURATION_SCALE, 1.0f);
+            float transitionScale = Settings.Global.getFloat(
+                    getContentResolver(), Settings.Global.TRANSITION_ANIMATION_SCALE, 1.0f);
+            return animatorScale == 0f || transitionScale == 0f;
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    private void updateOsReducedMotion() {
+        boolean next = readOsReducedMotion();
+        if (next != osReducedMotion) {
+            osReducedMotion = next;
+            applyReducedMotion();
+        }
+    }
+
+    private boolean isReducedMotionActive() {
+        return osReducedMotion || remoteReducedMotion;
+    }
+
+    private void applyReducedMotion() {
+        if (nomiFaceView != null) {
+            nomiFaceView.setReducedMotion(isReducedMotionActive());
+        }
     }
 
     // ==================== HARDWARE HELPERS ====================

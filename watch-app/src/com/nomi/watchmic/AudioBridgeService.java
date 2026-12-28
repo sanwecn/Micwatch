@@ -66,6 +66,7 @@ public class AudioBridgeService extends Service {
         void onConnectionChanged(boolean connected, String peerInfo);
         void onAudioLevel(float level);
         void onMuteChanged(boolean muted);
+        void onReduceMotionChanged(boolean reduced);
     }
 
     public class LocalBinder extends Binder {
@@ -79,6 +80,7 @@ public class AudioBridgeService extends Service {
 
     private volatile Mode currentMode = Mode.NONE;
     private volatile boolean muted = false;
+    private volatile boolean remoteReduceMotion = false;
     private volatile float micGain = 24.0f; // 6.0 .. 50.0 calibrated for Mi Watch -45dBFS MEMS mic
     private volatile boolean connected = false;
     private volatile float lastMicVis = 0f;
@@ -166,6 +168,10 @@ public class AudioBridgeService extends Service {
 
     public boolean isMuted() {
         return muted;
+    }
+
+    public boolean isRemoteReduceMotion() {
+        return remoteReduceMotion;
     }
 
     public boolean isConnected() {
@@ -954,6 +960,12 @@ public class AudioBridgeService extends Service {
         boolean remoteMute = (flags & Protocol.FLAG_MUTED) != 0;
         if (remoteMute != muted) {
             setMuted(remoteMute);
+        }
+        boolean remoteReduce = (flags & Protocol.FLAG_REDUCE_MOTION) != 0;
+        if (remoteReduce != remoteReduceMotion) {
+            remoteReduceMotion = remoteReduce;
+            BridgeCallback cb = callback;
+            if (cb != null) cb.onReduceMotionChanged(remoteReduce);
         }
     }
 
