@@ -13,6 +13,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <vector>
 
 #include "dsp.hpp"
@@ -224,14 +225,72 @@ public:
     std::atomic<float> speakerGain{1.0f};
 
 private:
+    template <typename ServiceT>
+    struct WasapiSession {
+        IMMDeviceEnumerator* en = nullptr;
+        IMMDevice* dev = nullptr;
+        IAudioClient* ac = nullptr;
+        ServiceT* service = nullptr;
+        WAVEFORMATEX* wf = nullptr;
+
+        WasapiSession() = default;
+        WasapiSession(const WasapiSession&) = delete;
+        WasapiSession& operator=(const WasapiSession&) = delete;
+        WasapiSession(WasapiSession&&) = delete;
+        WasapiSession& operator=(WasapiSession&&) = delete;
+
+        ~WasapiSession() {
+            if (wf) CoTaskMemFree(wf);
+            if (service) service->Release();
+            if (ac) ac->Release();
+            if (dev) dev->Release();
+            if (en) en->Release();
+        }
+
+        bool openEndpoint(const std::wstring& devId) {
+            if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
+                                        __uuidof(IMMDeviceEnumerator), reinterpret_cast<void**>(&en))) || !en) {
+                return false;
+            }
+            HRESULT hrDev = devId.empty()
+                ? en->GetDefaultAudioEndpoint(eRender, eConsole, &dev)
+                : en->GetDevice(devId.c_str(), &dev);
+            if (FAILED(hrDev) || !dev) {
+                return false;
+            }
+            if (FAILED(dev->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr,
+                                     reinterpret_cast<void**>(&ac))) || !ac) {
+                return false;
+            }
+            if (FAILED(ac->GetMixFormat(&wf)) || !wf) {
+                return false;
+            }
+            return true;
+        }
+    };
+
+    template <typename SampleT>
+    static void downmixToMono(const BYTE* pData, UINT32 offset, UINT32 chunk, uint16_t srcCh, float* monoOut) {
+        const SampleT* src = reinterpret_cast<const SampleT*>(pData) + static_cast<size_t>(offset) * srcCh;
+        const uint16_t mixCh = std::min<uint16_t>(srcCh, 2);
+        for (UINT32 f = 0; f < chunk; ++f) {
+            float sum = 0.0f;
+            for (uint16_t c = 0; c < mixCh; ++c) {
+                if constexpr (std::is_same_v<SampleT, int16_t>) {
+                    sum += static_cast<float>(src[f * srcCh + c]) / 32768.0f;
+                } else {
+                    sum += src[f * srcCh + c];
+                }
+            }
+            monoOut[f] = sum / static_cast<float>(mixCh);
+        }
+    }
+
     static bool isFloatFormat(const WAVEFORMATEX* wf) {
         if (wf->wFormatTag == WAVE_FORMAT_IEEE_FLOAT) return true;
         if (wf->wFormatTag == WAVE_FORMAT_EXTENSIBLE && wf->cbSize >= 22) {
-            static constexpr GUID kSubtypeIeeeFloat = {
-                0x00000003, 0x0000, 0x0010, {0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71}
-            };
             auto* wfe = reinterpret_cast<const WAVEFORMATEXTENSIBLE*>(wf);
-            return IsEqualGUID(wfe->SubFormat, kSubtypeIeeeFloat) != 0;
+            return IsEqualGUID(wfe->SubFormat, KSDATAFORMAT_SUBTYPE_IEEE_FLOAT) != 0;
         }
         return false;
     }
@@ -255,50 +314,35 @@ private:
                 devId = outputDeviceId_;
             }
 
-            IMMDeviceEnumerator* en = nullptr;
-            IMMDevice* dev = nullptr;
-            IAudioClient* ac = nullptr;
-            IAudioRenderClient* rc = nullptr;
-            WAVEFORMATEX* wf = nullptr;
-
+            WasapiSession<IAudioRenderClient> session;
             bool ok = false;
-            if (SUCCEEDED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
-                                           __uuidof(IMMDeviceEnumerator), reinterpret_cast<void**>(&en))) && en) {
-                HRESULT hrDev = devId.empty()
-                    ? en->GetDefaultAudioEndpoint(eRender, eConsole, &dev)
-                    : en->GetDevice(devId.c_str(), &dev);
-                if (SUCCEEDED(hrDev) && dev) {
-                    if (SUCCEEDED(dev->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(&ac))) && ac) {
-                        if (SUCCEEDED(ac->GetMixFormat(&wf)) && wf) {
-                            REFERENCE_TIME defPeriod = 0, minPeriod = 0;
-                            ac->GetDevicePeriod(&defPeriod, &minPeriod);
-                            REFERENCE_TIME bufDur = (minPeriod > 0) ? minPeriod : 100000; // ~10ms low-latency shared
-                            HRESULT hrInit = ac->Initialize(
-                                AUDCLNT_SHAREMODE_SHARED,
-                                AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-                                bufDur, 0, wf, nullptr);
-                            if (FAILED(hrInit)) {
-                                // Fallback to default period if driver requires exact default
-                                hrInit = ac->Initialize(
-                                    AUDCLNT_SHAREMODE_SHARED,
-                                    AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-                                    defPeriod, 0, wf, nullptr);
-                            }
-                            if (SUCCEEDED(hrInit) && SUCCEEDED(ac->SetEventHandle(wakeEvt))
-                                && SUCCEEDED(ac->GetService(__uuidof(IAudioRenderClient), reinterpret_cast<void**>(&rc))) && rc) {
-                                ok = SUCCEEDED(ac->Start());
-                            }
-                        }
-                    }
+            if (session.openEndpoint(devId)) {
+                REFERENCE_TIME defPeriod = 0, minPeriod = 0;
+                session.ac->GetDevicePeriod(&defPeriod, &minPeriod);
+                REFERENCE_TIME bufDur = (minPeriod > 0) ? minPeriod : 100000; // ~10ms low-latency shared
+                HRESULT hrInit = session.ac->Initialize(
+                    AUDCLNT_SHAREMODE_SHARED,
+                    AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                    bufDur, 0, session.wf, nullptr);
+                if (FAILED(hrInit)) {
+                    // Fallback to default period if driver requires exact default
+                    hrInit = session.ac->Initialize(
+                        AUDCLNT_SHAREMODE_SHARED,
+                        AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                        defPeriod, 0, session.wf, nullptr);
+                }
+                if (SUCCEEDED(hrInit) && SUCCEEDED(session.ac->SetEventHandle(wakeEvt))
+                    && SUCCEEDED(session.ac->GetService(__uuidof(IAudioRenderClient), reinterpret_cast<void**>(&session.service))) && session.service) {
+                    ok = SUCCEEDED(session.ac->Start());
                 }
             }
 
             if (ok) {
                 UINT32 bufFrames = 0;
-                ac->GetBufferSize(&bufFrames);
-                uint32_t dstRate = wf->nSamplesPerSec;
-                uint16_t dstCh = wf->nChannels;
-                bool useFloat = isFloatFormat(wf);
+                session.ac->GetBufferSize(&bufFrames);
+                uint32_t dstRate = session.wf->nSamplesPerSec;
+                uint16_t dstCh = session.wf->nChannels;
+                bool useFloat = isFloatFormat(session.wf);
                 resampler.reset();
 
                 while (running_.load() && !renderReopen_.load()) {
@@ -311,13 +355,13 @@ private:
                     }
 
                     UINT32 padding = 0;
-                    if (FAILED(ac->GetCurrentPadding(&padding))) break;
+                    if (FAILED(session.ac->GetCurrentPadding(&padding))) break;
                     UINT32 avail = (bufFrames > padding) ? (bufFrames - padding) : 0;
                     if (avail == 0) continue;
                     if (avail > 4096) avail = 4096;
 
                     BYTE* pData = nullptr;
-                    if (FAILED(rc->GetBuffer(avail, &pData)) || !pData) break;
+                    if (FAILED(session.service->GetBuffer(avail, &pData)) || !pData) break;
 
                     uint32_t srcRate = srcSampleRate_.load(std::memory_order_relaxed);
                     float tgtMs = targetBufferMs_.load(std::memory_order_relaxed);
@@ -342,18 +386,12 @@ private:
                         }
                     }
 
-                    if (FAILED(rc->ReleaseBuffer(avail, 0))) break;
+                    if (FAILED(session.service->ReleaseBuffer(avail, 0))) break;
                 }
-                ac->Stop();
+                session.ac->Stop();
             } else {
                 Sleep(500);
             }
-
-            if (wf) CoTaskMemFree(wf);
-            if (rc) rc->Release();
-            if (ac) ac->Release();
-            if (dev) dev->Release();
-            if (en) en->Release();
         }
 
         renderWakeEvent_ = nullptr;
@@ -379,52 +417,40 @@ private:
                 cb = loopbackCb_;
             }
 
-            IMMDeviceEnumerator* en = nullptr;
-            IMMDevice* dev = nullptr;
-            IAudioClient* ac = nullptr;
-            IAudioCaptureClient* cc = nullptr;
-            WAVEFORMATEX* wf = nullptr;
-
+            WasapiSession<IAudioCaptureClient> session;
             bool ok = false;
-            if (SUCCEEDED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
-                                           __uuidof(IMMDeviceEnumerator), reinterpret_cast<void**>(&en))) && en) {
-                HRESULT hrDev = devId.empty()
-                    ? en->GetDefaultAudioEndpoint(eRender, eConsole, &dev)
-                    : en->GetDevice(devId.c_str(), &dev);
-                if (SUCCEEDED(hrDev) && dev) {
-                    if (SUCCEEDED(dev->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(&ac))) && ac) {
-                        if (SUCCEEDED(ac->GetMixFormat(&wf)) && wf) {
-                            HRESULT hrInit = ac->Initialize(
-                                AUDCLNT_SHAREMODE_SHARED,
-                                AUDCLNT_STREAMFLAGS_LOOPBACK,
-                                200000, 0, wf, nullptr); // 20ms loopback buffer
-                            if (SUCCEEDED(hrInit)
-                                && SUCCEEDED(ac->GetService(__uuidof(IAudioCaptureClient), reinterpret_cast<void**>(&cc))) && cc) {
-                                ok = SUCCEEDED(ac->Start());
-                            }
-                        }
-                    }
+            if (session.openEndpoint(devId)) {
+                HRESULT hrInit = session.ac->Initialize(
+                    AUDCLNT_SHAREMODE_SHARED,
+                    AUDCLNT_STREAMFLAGS_LOOPBACK,
+                    200000, 0, session.wf, nullptr); // 20ms loopback buffer
+                if (SUCCEEDED(hrInit)
+                    && SUCCEEDED(session.ac->GetService(__uuidof(IAudioCaptureClient), reinterpret_cast<void**>(&session.service))) && session.service) {
+                    ok = SUCCEEDED(session.ac->Start());
                 }
             }
 
             if (ok) {
-                uint32_t srcRate = wf->nSamplesPerSec;
-                uint16_t srcCh = wf->nChannels;
-                bool useFloat = isFloatFormat(wf);
+                uint32_t srcRate = session.wf->nSamplesPerSec;
+                uint16_t srcCh = session.wf->nChannels;
+                bool useFloat = isFloatFormat(session.wf);
                 downsampler.reset();
                 pcmAccum = 0;
                 ULONGLONG lastEmitTick = GetTickCount64();
+                auto maybeEmitSilence = [&]() {
+                    ULONGLONG now = GetTickCount64();
+                    if (now - lastEmitTick >= 140 && cb) {
+                        lastEmitTick = now;
+                        cb(nullptr, 0, 0.0f);
+                    }
+                };
 
                 while (loopbackRunning_.load() && !loopbackReopen_.load()) {
                     UINT32 pktLen = 0;
-                    if (FAILED(cc->GetNextPacketSize(&pktLen))) break;
+                    if (FAILED(session.service->GetNextPacketSize(&pktLen))) break;
                     if (pktLen == 0) {
                         // Emit silent callback promptly (~140ms) for timely speaking-end & Wi-Fi heartbeat
-                        ULONGLONG now = GetTickCount64();
-                        if (now - lastEmitTick >= 140 && cb) {
-                            lastEmitTick = now;
-                            cb(nullptr, 0, 0.0f);
-                        }
+                        maybeEmitSilence();
                         Sleep(8);
                         continue;
                     }
@@ -432,15 +458,11 @@ private:
                     BYTE* pData = nullptr;
                     UINT32 numFrames = 0;
                     DWORD flags = 0;
-                    if (FAILED(cc->GetBuffer(&pData, &numFrames, &flags, nullptr, nullptr))) break;
+                    if (FAILED(session.service->GetBuffer(&pData, &numFrames, &flags, nullptr, nullptr))) break;
 
                     if ((flags & AUDCLNT_BUFFERFLAGS_SILENT) || !pData) {
-                        cc->ReleaseBuffer(numFrames);
-                        ULONGLONG now = GetTickCount64();
-                        if (now - lastEmitTick >= 140 && cb) {
-                            lastEmitTick = now;
-                            cb(nullptr, 0, 0.0f);
-                        }
+                        session.service->ReleaseBuffer(numFrames);
+                        maybeEmitSilence();
                         continue;
                     }
 
@@ -448,21 +470,9 @@ private:
                     while (offset < numFrames) {
                         UINT32 chunk = std::min<UINT32>(numFrames - offset, 4096);
                         if (useFloat) {
-                            const float* src = reinterpret_cast<const float*>(pData) + offset * srcCh;
-                            for (UINT32 f = 0; f < chunk; ++f) {
-                                float sum = 0.0f;
-                                uint16_t mixCh = std::min<uint16_t>(srcCh, 2);
-                                for (uint16_t c = 0; c < mixCh; ++c) sum += src[f * srcCh + c];
-                                monoIn[f] = sum / static_cast<float>(mixCh);
-                            }
+                            downmixToMono<float>(pData, offset, chunk, srcCh, monoIn);
                         } else {
-                            const int16_t* src = reinterpret_cast<const int16_t*>(pData) + offset * srcCh;
-                            for (UINT32 f = 0; f < chunk; ++f) {
-                                float sum = 0.0f;
-                                uint16_t mixCh = std::min<uint16_t>(srcCh, 2);
-                                for (uint16_t c = 0; c < mixCh; ++c) sum += static_cast<float>(src[f * srcCh + c]) / 32768.0f;
-                                monoIn[f] = sum / static_cast<float>(mixCh);
-                            }
+                            downmixToMono<int16_t>(pData, offset, chunk, srcCh, monoIn);
                         }
 
                         size_t produced = downsampler.process(
@@ -489,18 +499,12 @@ private:
                         }
                         offset += chunk;
                     }
-                    cc->ReleaseBuffer(numFrames);
+                    session.service->ReleaseBuffer(numFrames);
                 }
-                ac->Stop();
+                session.ac->Stop();
             } else {
                 Sleep(400);
             }
-
-            if (wf) CoTaskMemFree(wf);
-            if (cc) cc->Release();
-            if (ac) ac->Release();
-            if (dev) dev->Release();
-            if (en) en->Release();
         }
         CoUninitialize();
     }
