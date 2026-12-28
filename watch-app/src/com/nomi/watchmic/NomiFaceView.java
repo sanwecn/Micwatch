@@ -370,23 +370,36 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
                 }
             }
 
-            // Adaptive FPS pacing for silky restrained halo + 24/7 USB dock cooling:
-            // Active subtle halo -> 22 FPS (45ms)
-            // Other active expression/connecting -> 20 FPS (48ms)
-            // Calm awake idle -> 8 FPS (125ms)
-            // Muted or OLED idle sleep -> 1.5 FPS (660ms)
-            boolean isHaloActive = audioBlend > 0.03f;
-            boolean isActiveMotion = isHaloActive || waveBlend > 0.05f || connectBlend < 0.95f
-                    || exprBlend > 0.05f || blinking || pointerDown
+            // Silky adaptive FPS pacing (pre-baked sprites keep CPU/thermal load low even at 45 FPS):
+            // Active motion (audio / expression / blink / gaze spring / transitions / HUD) -> 45 FPS (22ms)
+            // Calm awake breathing idle -> 30 FPS (33ms) for Bloub Cloud, 24 FPS (42ms) for NOMI
+            // Deep rest (sleep / mute, steady) -> 12 FPS (83ms) so slow breathing stays fluid
+            boolean isGazeMoving = Math.abs(targetGazeX - gazeX) > 0.008f
+                    || Math.abs(targetGazeY - gazeY) > 0.008f
+                    || Math.abs(gazeVelX) > 0.02f || Math.abs(gazeVelY) > 0.02f
+                    || Math.abs(targetHeadTilt - headTilt) > 0.08f
+                    || Math.abs(headTiltVel) > 0.08f
+                    || Math.abs(eyeSquash) > 0.01f || Math.abs(eyeSquashVel) > 0.02f;
+            boolean isTransitioning = (muteBlend > 0.01f && muteBlend < 0.99f)
+                    || (sleepBlend > 0.01f && sleepBlend < 0.99f)
+                    || (connectBlend > 0.01f && connectBlend < 0.99f)
+                    || (waveBlend > 0.01f && waveBlend < 0.99f)
+                    || (exprBlend > 0.01f && exprBlend < 0.99f)
+                    || (audioBlend > 0.01f && audioBlend < 0.99f);
+            boolean isActiveMotion = audioBlend > 0.02f || waveBlend > 0.02f || connectBlend < 0.98f
+                    || exprBlend > 0.02f || blinking || isGazeMoving || isTransitioning || pointerDown
                     || SystemClock.uptimeMillis() < hudExpireTime;
-            boolean isDeepRest = (sleepBlend > 0.95f || muteBlend > 0.95f) && !isActiveMotion;
-            long targetMs = isHaloActive ? 45L : (isActiveMotion ? 48L : (isDeepRest ? 660L : 125L));
+            boolean isDeepRest = (sleepBlend > 0.98f || muteBlend > 0.98f) && !isActiveMotion;
+            long idleTargetMs = (skin == Skin.BLOUB_CLOUD) ? 33L : 42L;
+            long targetMs = isActiveMotion ? 22L : (isDeepRest ? 83L : idleTargetMs);
             long spent = SystemClock.uptimeMillis() - frameStart;
-            long sleepMs = Math.max(8L, targetMs - spent);
-            try {
-                Thread.sleep(sleepMs);
-            } catch (InterruptedException e) {
-                break;
+            long sleepMs = targetMs - spent;
+            if (sleepMs > 0L) {
+                try {
+                    Thread.sleep(sleepMs);
+                } catch (InterruptedException e) {
+                    break;
+                }
             }
         }
     }
@@ -444,7 +457,7 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
 
     private void stepAnimation() {
         long now = SystemClock.uptimeMillis();
-        float dt = Math.min(0.06f, Math.max(0.005f, (now - lastFrameMs) / 1000f));
+        float dt = Math.min(0.10f, Math.max(0.004f, (now - lastFrameMs) / 1000f));
         lastFrameMs = now;
 
         // Long-press check
