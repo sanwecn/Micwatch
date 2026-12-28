@@ -333,8 +333,11 @@ class NomiAudioEngine:
             self._out_stream = None
 
     def _push_mic_pcm(self, pcm_bytes: bytes, src_rate: int, muted: bool):
-        if not pcm_bytes:
+        if not pcm_bytes or len(pcm_bytes) < 2:
             return
+        aligned_len = len(pcm_bytes) & ~1
+        if aligned_len != len(pcm_bytes):
+            pcm_bytes = pcm_bytes[:aligned_len]
         # Belt-and-suspenders round-trip echo interlock in Wi-Fi necklace duplex mode
         echo_muted = (
             self.echo_interlock_enabled
@@ -748,26 +751,29 @@ class NomiAudioEngine:
             if len(data) < 6:
                 continue
 
-            pkt_type, flags, battery, sr_khz, _seq = struct.unpack("!BBBBH", data[:6])
-            want_duplex = (self.mode_preference != "WIFI_MIC") and bool(flags & P.FLAG_DUPLEX)
-            self._wifi_duplex_active = want_duplex
-            self._wifi_peer_ip = addr[0]
-            self._wifi_last_seen = time.monotonic()
-            target_label = "Wi-Fi 项链" if want_duplex else "Wi-Fi 无外放"
-            if not self.status.connected or self.status.active_transport != target_label:
-                detail = f"Wi-Fi 双向已连接 ({addr[0]})" if want_duplex else f"Wi-Fi 仅收音(无外放)已连接 ({addr[0]})"
-                self._set_connected(True, target_label, detail)
+            try:
+                pkt_type, flags, battery, sr_khz, _seq = struct.unpack("!BBBBH", data[:6])
+                want_duplex = (self.mode_preference != "WIFI_MIC") and bool(flags & P.FLAG_DUPLEX)
+                self._wifi_duplex_active = want_duplex
+                self._wifi_peer_ip = addr[0]
+                self._wifi_last_seen = time.monotonic()
+                target_label = "Wi-Fi 项链" if want_duplex else "Wi-Fi 无外放"
+                if not self.status.connected or self.status.active_transport != target_label:
+                    detail = f"Wi-Fi 双向已连接 ({addr[0]})" if want_duplex else f"Wi-Fi 仅收音(无外放)已连接 ({addr[0]})"
+                    self._set_connected(True, target_label, detail)
 
-            self.status.battery = battery
-            if pkt_type == P.TYPE_MIC_AUDIO:
-                sr = max(8000, sr_khz * 1000)
-                muted = bool(flags & P.FLAG_MUTED)
-                self._push_mic_pcm(data[6:], sr, muted)
+                self.status.battery = battery
+                if pkt_type == P.TYPE_MIC_AUDIO:
+                    sr = max(8000, sr_khz * 1000)
+                    muted = bool(flags & P.FLAG_MUTED)
+                    self._push_mic_pcm(data[6:], sr, muted)
 
-            now = time.monotonic()
-            if now - last_ui >= 0.06:
-                last_ui = now
-                self._emit_status()
+                now = time.monotonic()
+                if now - last_ui >= 0.06:
+                    last_ui = now
+                    self._emit_status()
+            except (struct.error, ValueError):
+                continue
 
     def _wifi_downlink_worker(self):
         """Captures selected Windows WASAPI loopback audio and streams 16kHz PCM to watch speaker."""
