@@ -171,11 +171,6 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
             }
 
             @Override
-            public void onIdleSleepChanged(boolean sleeping) {
-                // Dimming is handled purely via AMOLED pixel luminance inside NomiFaceView
-            }
-
-            @Override
             public void onSurfaceWedged() {
                 runOnUiThread(() -> hotSwapNomiSurface());
             }
@@ -347,7 +342,7 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
     // ==================== SERVICE CALLBACKS ====================
 
     @Override
-    public void onConnectionChanged(boolean connected, String peerInfo) {
+    public void onConnectionChanged(boolean connected) {
         runOnUiThread(() -> nomiFaceView.setConnected(connected));
     }
 
@@ -368,14 +363,6 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
         if (bi == null) return false;
         int plugged = bi.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0);
         return (plugged & BatteryManager.BATTERY_PLUGGED_USB) != 0;
-    }
-
-    private void setScreenBrightness(float value) {
-        WindowManager.LayoutParams lp = getWindow().getAttributes();
-        if (Math.abs(lp.screenBrightness - value) > 0.01f) {
-            lp.screenBrightness = value;
-            getWindow().setAttributes(lp);
-        }
     }
 
     private void vibrateOneShot(long ms, int amp) {

@@ -62,7 +62,7 @@ public class AudioBridgeService extends Service {
     private static final long DTX_HEARTBEAT_MS = 350L;
 
     public interface BridgeCallback {
-        void onConnectionChanged(boolean connected, String peerInfo);
+        void onConnectionChanged(boolean connected);
         void onAudioLevel(float level);
         void onMuteChanged(boolean muted);
     }
@@ -80,7 +80,6 @@ public class AudioBridgeService extends Service {
     private volatile boolean muted = false;
     private volatile float micGain = 24.0f; // 6.0 .. 50.0 calibrated for Mi Watch -45dBFS MEMS mic
     private volatile boolean connected = false;
-    private volatile float lastMicVis = 0f;
     private volatile float lastSpkVis = 0f;
     private volatile long lastSpkActiveMs = 0L;
     private float echoReleaseGain = 1.0f;
@@ -159,20 +158,12 @@ public class AudioBridgeService extends Service {
         this.callback = cb;
     }
 
-    public Mode getCurrentMode() {
-        return currentMode;
-    }
-
     public boolean isMuted() {
         return muted;
     }
 
     public boolean isConnected() {
         return connected;
-    }
-
-    public float getMicGain() {
-        return micGain;
     }
 
     public void setMuted(boolean m) {
@@ -264,7 +255,7 @@ public class AudioBridgeService extends Service {
         sessionGen.incrementAndGet();
         running.set(false);
         currentMode = Mode.NONE;
-        notifyConnected(false, "");
+        notifyConnected(false);
         notifyLevel(0f);
 
         closeQuietly(usbClientSocket);
@@ -327,7 +318,7 @@ public class AudioBridgeService extends Service {
                 if (!isSessionActive(gen)) {
                     break;
                 }
-                notifyConnected(false, "等待 USB 伴侣");
+                notifyConnected(false);
 
                 while (isSessionActive(gen)) {
                     final Socket sock;
@@ -362,7 +353,7 @@ public class AudioBridgeService extends Service {
                     } catch (IOException ignored) {}
 
                     Thread session = new Thread(() -> {
-                        notifyConnected(true, "USB 有线已连接");
+                        notifyConnected(true);
                         try {
                             streamMicOverStreamSocket(
                                     sock,
@@ -370,7 +361,6 @@ public class AudioBridgeService extends Service {
                                     sock.getOutputStream(),
                                     Protocol.SR_USB,
                                     Protocol.USB_FRAME_MS,
-                                    false,
                                     gen);
                         } catch (Exception e) {
                             Log.w(TAG, "USB session err: " + e.getMessage());
@@ -379,7 +369,7 @@ public class AudioBridgeService extends Service {
                             if (usbClientSocket == sock) {
                                 usbClientSocket = null;
                                 if (isSessionActive(gen)) {
-                                    notifyConnected(false, "USB 已断开");
+                                    notifyConnected(false);
                                 }
                             }
                         }
@@ -410,7 +400,7 @@ public class AudioBridgeService extends Service {
     private void runBluetoothLoop(final int gen) {
         BluetoothAdapter adapter = BluetoothAdapter.getDefaultAdapter();
         if (adapter == null || !adapter.isEnabled()) {
-            notifyConnected(false, "请先开启手表蓝牙");
+            notifyConnected(false);
             return;
         }
         while (isSessionActive(gen)) {
@@ -419,7 +409,7 @@ public class AudioBridgeService extends Service {
                 server = adapter.listenUsingRfcommWithServiceRecord(
                         "NomiWatchMic", Protocol.BT_SPP_UUID);
                 btServerSocket = server;
-                notifyConnected(false, "等待电脑蓝牙连接");
+                notifyConnected(false);
 
                 BluetoothSocket sock = server.accept();
                 closeQuietly(server);
@@ -432,20 +422,19 @@ public class AudioBridgeService extends Service {
                 }
                 btClientSocket = sock;
 
-                notifyConnected(true, "蓝牙已连接");
+                notifyConnected(true);
                 streamMicOverStreamSocket(
                         sock,
                         sock.getInputStream(),
                         sock.getOutputStream(),
                         Protocol.SR_BT,
                         Protocol.WIRELESS_FRAME_MS,
-                        false,
                         gen);
 
                 closeQuietly(sock);
                 btClientSocket = null;
                 if (isSessionActive(gen)) {
-                    notifyConnected(false, "蓝牙已断开");
+                    notifyConnected(false);
                 }
             } catch (Exception e) {
                 if (isSessionActive(gen)) {
@@ -469,7 +458,6 @@ public class AudioBridgeService extends Service {
             OutputStream out,
             int sampleRate,
             int frameMs,
-            boolean duplex,
             final int gen) {
         resetDspForRate(sampleRate, frameMs);
         final AtomicBoolean sessionAlive = new AtomicBoolean(true);
@@ -581,10 +569,9 @@ public class AudioBridgeService extends Service {
                     battPct = (byte) getBatteryPercent();
                 }
 
-                byte flags = (byte) ((muted ? Protocol.FLAG_MUTED : 0) | (duplex ? Protocol.FLAG_DUPLEX : 0));
+                byte flags = muted ? Protocol.FLAG_MUTED : 0;
                 if (muted) {
                     // DTX: send 8-byte heartbeat every 350ms instead of 96 KB/s zero PCM
-                    lastMicVis = 0f;
                     notifyLevel(0f);
                     if (now - lastDtxHbMs >= DTX_HEARTBEAT_MS) {
                         lastDtxHbMs = now;
@@ -597,7 +584,6 @@ public class AudioBridgeService extends Service {
                 }
 
                 float visLevel = processShortsToLeBytes(pcmShorts, samples, audioPacket, 8, micGain, 1.0f);
-                lastMicVis = visLevel;
                 notifyLevel(visLevel);
 
                 audioPacket[3] = flags;
@@ -680,7 +666,7 @@ public class AudioBridgeService extends Service {
             }
             recorder.startRecording();
 
-            discoveryThread = new Thread(() -> runWifiDiscoveryLoop(gen, duplex), "NomiWiFiDisc");
+            discoveryThread = new Thread(() -> runWifiDiscoveryLoop(gen), "NomiWiFiDisc");
             discoveryThread.start();
 
             final AudioTrack trackRef = player;
@@ -719,7 +705,7 @@ public class AudioBridgeService extends Service {
                     wifiPeerAddress = null;
                     peer = null;
                     lastSpkVis = 0f;
-                    notifyConnected(false, duplex ? "Wi-Fi 搜索中" : "Wi-Fi 纯麦搜索中");
+                    notifyConnected(false);
                 }
 
                 long sinceSpk = now - lastSpkActiveMs;
@@ -728,7 +714,6 @@ public class AudioBridgeService extends Service {
 
                 if (muted || echoSuppressed) {
                     // DTX during mute or speaker echo-interlock: zero radio spam & freeze AGC
-                    lastMicVis = 0f;
                     echoReleaseGain = 0f;
                     if (!muted && echoSuppressed) {
                         notifyLevel(lastSpkVis);
@@ -755,7 +740,6 @@ public class AudioBridgeService extends Service {
                     echoReleaseGain = Math.min(1.0f, echoReleaseGain + 0.5f);
                 }
                 float micVis = processShortsToLeBytes(pcmShorts, samples, audioPkt, 6, micGain, echoReleaseGain);
-                lastMicVis = micVis;
                 notifyLevel(micVis);
 
                 if (peer != null) {
@@ -788,7 +772,7 @@ public class AudioBridgeService extends Service {
         }
     }
 
-    private void runWifiDiscoveryLoop(final int gen, final boolean duplex) {
+    private void runWifiDiscoveryLoop(final int gen) {
         byte[] rxBuf = new byte[256];
         DatagramPacket rx = new DatagramPacket(rxBuf, rxBuf.length);
         long lastHelloMs = 0L;
@@ -810,7 +794,7 @@ public class AudioBridgeService extends Service {
                     wifiPeerAddress = addr;
                     lastWifiPeerSeenMs = System.currentTimeMillis();
                     if (!connected) {
-                        notifyConnected(true, (duplex ? "Wi-Fi · " : "Wi-Fi 纯麦 · ") + addr.getHostAddress());
+                        notifyConnected(true);
                     }
                 }
             } catch (SocketTimeoutException ignored) {
@@ -863,7 +847,7 @@ public class AudioBridgeService extends Service {
                 long nowMs = System.currentTimeMillis();
                 lastWifiPeerSeenMs = nowMs;
                 if (!connected) {
-                    notifyConnected(true, (duplex ? "Wi-Fi · " : "Wi-Fi 纯麦 · ") + rx.getAddress().getHostAddress());
+                    notifyConnected(true);
                 }
 
                 byte type = rxBuf[0];
@@ -1066,10 +1050,10 @@ public class AudioBridgeService extends Service {
         return Math.max(0, Math.min(100, (level * 100) / scale));
     }
 
-    private void notifyConnected(boolean conn, String info) {
+    private void notifyConnected(boolean conn) {
         this.connected = conn;
         BridgeCallback cb = callback;
-        if (cb != null) cb.onConnectionChanged(conn, info);
+        if (cb != null) cb.onConnectionChanged(conn);
     }
 
     private void notifyLevel(float level) {
