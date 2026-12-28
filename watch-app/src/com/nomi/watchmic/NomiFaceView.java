@@ -758,8 +758,8 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
 
         // 4. Minimal Bottom Mode Hint (fades cleanly to 0 once connected)
         if (connectBlend < 0.98f) {
-            float hintAlpha = (1f - connectBlend) * (0.55f + 0.25f * breatheWave);
-            textPaint.setAlpha(Math.round(baseAlpha * hintAlpha));
+            float pulseAlpha = Math.max(128f, baseAlpha * (0.55f + 0.25f * breatheWave));
+            textPaint.setAlpha(Math.round(pulseAlpha * (1f - connectBlend)));
             textPaint.setTextSize(19f);
             canvas.drawText(mode.label + " · 等待连接", w * 0.5f + driftX * 0.3f, h - 32f, textPaint);
         }
@@ -786,7 +786,7 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
             float barTop = h * 0.26f;
             float barBottom = h * 0.74f;
             arcPaint.setStrokeWidth(4.5f);
-            arcPaint.setAlpha(Math.round(hudAlpha * 0.20f));
+            arcPaint.setAlpha(Math.round(hudAlpha * 0.46f));
             canvas.drawLine(barX, barTop, barX, barBottom, arcPaint);
 
             float fillTop = barBottom - (barBottom - barTop) * hudProgress;

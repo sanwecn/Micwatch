@@ -22,7 +22,7 @@ public class ModePickerView extends LinearLayout {
     private static final int FG_PRIMARY = Color.rgb(234, 244, 255);
     private static final int FG_SUB = Color.rgb(138, 152, 168);
     private static final int CARD_BG = Color.rgb(18, 21, 26);
-    private static final int CARD_STROKE = Color.rgb(52, 62, 74);
+    private static final int CARD_STROKE = Color.rgb(104, 116, 134);
     private static final int CARD_SEL_STROKE = Color.rgb(234, 244, 255);
 
     private final View[] cards = new View[4];

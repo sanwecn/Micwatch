@@ -114,7 +114,7 @@ class NomiCompanionApp:
             background="#1B222C",
             foreground=FG,
             arrowcolor=FG,
-            bordercolor="#2C3542",
+            bordercolor="#6B788A",
             lightcolor="#1B222C",
             darkcolor="#1B222C",
         )

@@ -54,7 +54,7 @@ enum ControlIds : int {
 // Dark monochrome NOMI palette
 constexpr COLORREF kColBg = RGB(11, 13, 16);       // #0B0D10
 constexpr COLORREF kColCard = RGB(20, 24, 31);     // #14181F
-constexpr COLORREF kColBorder = RGB(36, 43, 54);   // #242B36
+constexpr COLORREF kColBorder = RGB(104, 116, 134); // #687486
 constexpr COLORREF kColText = RGB(234, 244, 255);  // #EAF4FF
 constexpr COLORREF kColSub = RGB(138, 148, 166);   // #8A94A6
 constexpr COLORREF kColOk = RGB(96, 224, 152);
@@ -287,7 +287,7 @@ void drawStatusHeader(HDC hdc, const RECT& rc, const AppState& app) {
     float breath = 0.5f + 0.5f * std::sin(app.animPhase * 2.2f);
     int ringBright = st.connected
         ? static_cast<int>(185 + 65 * std::min(1.0f, app.smoothMic + app.smoothSpk + breath * 0.25f))
-        : static_cast<int>(70 + 35 * breath);
+        : static_cast<int>(94 + 35 * breath);
     COLORREF ringCol = st.muted ? RGB(105, 112, 125) : RGB(ringBright, ringBright, std::min(255, ringBright + 10));
 
     HBRUSH brFace = CreateSolidBrush(RGB(6, 7, 10));
@@ -353,16 +353,21 @@ void drawStatusHeader(HDC hdc, const RECT& rc, const AppState& app) {
         FillRect(mem, &rTrack, brTr);
         DeleteObject(brTr);
 
-        int fillW = static_cast<int>(std::clamp(level, 0.0f, 1.0f) * bw);
+        int innerW = std::max(0, bw - 2);
+        int fillW = static_cast<int>(std::clamp(level, 0.0f, 1.0f) * innerW);
         if (fillW > 0) {
-            RECT rFill{bx0, y + 2, bx0 + fillW, y + 11};
+            RECT rFill{bx0 + 1, y + 3, bx0 + 1 + fillW, y + 10};
             HBRUSH brFl = CreateSolidBrush(fillCol);
             FillRect(mem, &rFill, brFl);
             DeleteObject(brFl);
         }
+
+        HBRUSH brBorder = CreateSolidBrush(kColBorder);
+        FrameRect(mem, &rTrack, brBorder);
+        DeleteObject(brBorder);
     };
 
-    drawBar(78, L"手表麦", app.smoothMic, st.muted ? RGB(100, 108, 120) : RGB(230, 245, 255));
+    drawBar(78, L"手表麦", app.smoothMic, st.muted ? RGB(126, 136, 152) : RGB(230, 245, 255));
     drawBar(102, L"外放流", app.smoothSpk, RGB(140, 200, 255));
 
     // Tiny footer line inside card: VB-Cable warning if missing
@@ -372,7 +377,7 @@ void drawStatusHeader(HDC hdc, const RECT& rc, const AppState& app) {
         DrawTextW(mem, L"提示: 未找到 VB-Cable Input，请确认虚拟声卡已安装", -1, &rWarn,
                   DT_LEFT | DT_VCENTER | DT_SINGLELINE);
     } else {
-        SetTextColor(mem, RGB(96, 114, 132));
+        SetTextColor(mem, kColSub);
         RECT rFoot{132, 123, w - 26, 140};
         DrawTextW(mem, L"Native C++20 · Event WASAPI · 0 adb.exe 轮询 · 零拷贝", -1, &rFoot,
                   DT_LEFT | DT_VCENTER | DT_SINGLELINE);
