@@ -4,9 +4,13 @@ import android.content.Context;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
+import android.os.Build;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
+import android.view.accessibility.AccessibilityEvent;
+import android.view.accessibility.AccessibilityNodeInfo;
+import android.widget.Button;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 
@@ -43,6 +47,9 @@ public class ModePickerView extends LinearLayout {
         title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f);
         title.setTypeface(Typeface.DEFAULT_BOLD);
         title.setGravity(Gravity.CENTER);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            title.setAccessibilityHeading(true);
+        }
         LayoutParams titleLp = new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT);
         titleLp.bottomMargin = 10;
         addView(title, titleLp);
@@ -66,19 +73,42 @@ public class ModePickerView extends LinearLayout {
         box.setGravity(Gravity.CENTER_VERTICAL);
         box.setPadding(18, 6, 18, 6);
         box.setClickable(true);
+        box.setFocusable(true);
+        box.setContentDescription(mainText + "，" + subText);
 
         TextView tvMain = new TextView(context);
         tvMain.setText(mainText);
         tvMain.setTextColor(FG_PRIMARY);
         tvMain.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f);
         tvMain.setTypeface(Typeface.DEFAULT_BOLD);
+        tvMain.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
         box.addView(tvMain);
 
         TextView tvSub = new TextView(context);
         tvSub.setText(subText);
         tvSub.setTextColor(FG_SUB);
         tvSub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
+        tvSub.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
         box.addView(tvSub);
+
+        box.setAccessibilityDelegate(new View.AccessibilityDelegate() {
+            @Override
+            public void onInitializeAccessibilityNodeInfo(View host, AccessibilityNodeInfo info) {
+                super.onInitializeAccessibilityNodeInfo(host, info);
+                info.setClassName(Button.class.getName());
+                info.setSelected(host.isSelected());
+            }
+        });
+
+        box.setOnFocusChangeListener(new OnFocusChangeListener() {
+            @Override
+            public void onFocusChange(View v, boolean hasFocus) {
+                if (hasFocus && focusedIndex != idx) {
+                    focusedIndex = idx;
+                    updateFocusStyles();
+                }
+            }
+        });
 
         box.setOnClickListener(new OnClickListener() {
             @Override
@@ -104,6 +134,8 @@ public class ModePickerView extends LinearLayout {
         if (next != focusedIndex) {
             focusedIndex = next;
             updateFocusStyles();
+            cards[focusedIndex].requestFocus();
+            cards[focusedIndex].sendAccessibilityEvent(AccessibilityEvent.TYPE_VIEW_FOCUSED);
         }
     }
 
@@ -113,11 +145,13 @@ public class ModePickerView extends LinearLayout {
 
     private void updateFocusStyles() {
         for (int i = 0; i < cards.length; i++) {
+            boolean isFocused = (i == focusedIndex);
             GradientDrawable gd = new GradientDrawable();
             gd.setCornerRadius(20f);
             gd.setColor(CARD_BG);
-            gd.setStroke(i == focusedIndex ? 3 : 1, i == focusedIndex ? CARD_SEL_STROKE : CARD_STROKE);
+            gd.setStroke(isFocused ? 3 : 1, isFocused ? CARD_SEL_STROKE : CARD_STROKE);
             cards[i].setBackground(gd);
+            cards[i].setSelected(isFocused);
         }
     }
 }
