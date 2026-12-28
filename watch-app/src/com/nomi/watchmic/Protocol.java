@@ -34,10 +34,6 @@ public final class Protocol {
         return (sampleRate * frameMs) / 1000;
     }
 
-    public static int frameBytes(int sampleRate, int frameMs) {
-        return frameSamples(sampleRate, frameMs) * 2;
-    }
-
     public static final String DISCOVER_WATCH_PREFIX = "NOMI_WATCH_HELLO:";
     public static final String DISCOVER_PC_PREFIX = "NOMI_PC_HERE:";
 
