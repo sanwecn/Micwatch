@@ -60,6 +60,32 @@ constexpr COLORREF kColSub = RGB(138, 148, 166);   // #8A94A6
 constexpr COLORREF kColOk = RGB(96, 224, 152);
 constexpr COLORREF kColWarn = RGB(240, 176, 80);
 
+struct HeaderGdiCache {
+    HDC memDc = nullptr;
+    HBITMAP bmp = nullptr;
+    HGDIOBJ oldBmp = nullptr;
+    int width = 0;
+    int height = 0;
+
+    HPEN hPenBorder = nullptr;
+    HBRUSH hBrFace = nullptr;
+    HPEN hPenRing = nullptr;
+    int ringPenWidth = 0;
+    COLORREF ringPenCol = 0;
+
+    HBRUSH hBrEyeMuted = nullptr;
+    HPEN hPenEyeMuted = nullptr;
+    HBRUSH hBrEyeConnected = nullptr;
+    HPEN hPenEyeConnected = nullptr;
+    HBRUSH hBrEyeIdle = nullptr;
+    HPEN hPenEyeIdle = nullptr;
+
+    HBRUSH hBrBarTrack = nullptr;
+    HBRUSH hBrBarMicMuted = nullptr;
+    HBRUSH hBrBarMicActive = nullptr;
+    HBRUSH hBrBarSpk = nullptr;
+};
+
 struct AppState {
     HWND hwnd = nullptr;
     HINSTANCE hInst = nullptr;
@@ -69,6 +95,7 @@ struct AppState {
     HFONT hFontSmall = nullptr;
     HBRUSH hBrBg = nullptr;
     HBRUSH hBrCard = nullptr;
+    HeaderGdiCache headerGdi;
     NOTIFYICONDATAW nid{};
     bool trayAdded = false;
     bool uiVisible = true;
@@ -255,29 +282,114 @@ void restoreFromTray(AppState& app) {
     InvalidateRect(app.hwnd, nullptr, FALSE);
 }
 
-void drawStatusHeader(HDC hdc, const RECT& rc, const AppState& app) {
+void initHeaderGdi(AppState& app) {
+    auto& g = app.headerGdi;
+    g.hPenBorder = CreatePen(PS_SOLID, 1, kColBorder);
+    g.hBrFace = CreateSolidBrush(RGB(6, 7, 10));
+
+    g.hBrEyeMuted = CreateSolidBrush(RGB(120, 128, 140));
+    g.hPenEyeMuted = CreatePen(PS_SOLID, 2, RGB(120, 128, 140));
+    g.hBrEyeConnected = CreateSolidBrush(RGB(248, 252, 255));
+    g.hPenEyeConnected = CreatePen(PS_SOLID, 2, RGB(248, 252, 255));
+    g.hBrEyeIdle = CreateSolidBrush(RGB(145, 155, 170));
+    g.hPenEyeIdle = CreatePen(PS_SOLID, 2, RGB(145, 155, 170));
+
+    g.hBrBarTrack = CreateSolidBrush(RGB(30, 36, 46));
+    g.hBrBarMicMuted = CreateSolidBrush(RGB(100, 108, 120));
+    g.hBrBarMicActive = CreateSolidBrush(RGB(230, 245, 255));
+    g.hBrBarSpk = CreateSolidBrush(RGB(140, 200, 255));
+}
+
+void releaseHeaderGdi(AppState& app) {
+    auto& g = app.headerGdi;
+    if (g.memDc) {
+        if (g.oldBmp) {
+            SelectObject(g.memDc, g.oldBmp);
+            g.oldBmp = nullptr;
+        }
+        if (g.bmp) {
+            DeleteObject(g.bmp);
+            g.bmp = nullptr;
+        }
+        DeleteDC(g.memDc);
+        g.memDc = nullptr;
+    } else if (g.bmp) {
+        DeleteObject(g.bmp);
+        g.bmp = nullptr;
+    }
+    g.width = 0;
+    g.height = 0;
+
+    auto deleteObj = [](auto& handle) {
+        if (handle) {
+            DeleteObject(handle);
+            handle = nullptr;
+        }
+    };
+
+    deleteObj(g.hPenBorder);
+    deleteObj(g.hBrFace);
+    deleteObj(g.hPenRing);
+    g.ringPenWidth = 0;
+    g.ringPenCol = 0;
+
+    deleteObj(g.hBrEyeMuted);
+    deleteObj(g.hPenEyeMuted);
+    deleteObj(g.hBrEyeConnected);
+    deleteObj(g.hPenEyeConnected);
+    deleteObj(g.hBrEyeIdle);
+    deleteObj(g.hPenEyeIdle);
+
+    deleteObj(g.hBrBarTrack);
+    deleteObj(g.hBrBarMicMuted);
+    deleteObj(g.hBrBarMicActive);
+    deleteObj(g.hBrBarSpk);
+}
+
+void drawStatusHeader(HDC hdc, const RECT& rc, AppState& app) {
     // Double-buffered top NOMI card (y: 12..148)
     int w = rc.right - rc.left;
     int h = 148;
-    HDC mem = CreateCompatibleDC(hdc);
-    HBITMAP bmp = CreateCompatibleBitmap(hdc, w, h);
-    HGDIOBJ oldBmp = SelectObject(mem, bmp);
+    if (!hdc || w <= 0 || h <= 0) return;
 
-    HBRUSH brBg = CreateSolidBrush(kColBg);
+    auto& g = app.headerGdi;
+    if (!g.memDc) {
+        g.memDc = CreateCompatibleDC(hdc);
+        if (!g.memDc) return;
+    }
+    if (!g.bmp || g.width != w || g.height != h) {
+        if (g.bmp) {
+            if (g.oldBmp) {
+                SelectObject(g.memDc, g.oldBmp);
+                g.oldBmp = nullptr;
+            }
+            DeleteObject(g.bmp);
+            g.bmp = nullptr;
+            g.width = 0;
+            g.height = 0;
+        }
+        HBITMAP newBmp = CreateCompatibleBitmap(hdc, w, h);
+        if (!newBmp) return;
+        HGDIOBJ prevBmp = SelectObject(g.memDc, newBmp);
+        if (!prevBmp || prevBmp == HGDI_ERROR) {
+            DeleteObject(newBmp);
+            return;
+        }
+        g.bmp = newBmp;
+        g.oldBmp = prevBmp;
+        g.width = w;
+        g.height = h;
+    }
+
+    HDC mem = g.memDc;
+
     RECT full{0, 0, w, h};
-    FillRect(mem, &full, brBg);
-    DeleteObject(brBg);
+    FillRect(mem, &full, app.hBrBg);
 
     // Card rounded rectangle
-    HBRUSH brCard = CreateSolidBrush(kColCard);
-    HPEN penBorder = CreatePen(PS_SOLID, 1, kColBorder);
-    HGDIOBJ oldBr = SelectObject(mem, brCard);
-    HGDIOBJ oldPen = SelectObject(mem, penBorder);
+    HGDIOBJ oldBr = SelectObject(mem, app.hBrCard);
+    HGDIOBJ oldPen = SelectObject(mem, g.hPenBorder);
     RoundRect(mem, 14, 10, w - 14, h - 4, 14, 14);
-    SelectObject(mem, oldBr);
-    SelectObject(mem, oldPen);
-    DeleteObject(brCard);
-    DeleteObject(penBorder);
 
     const auto& st = app.lastStatus;
 
@@ -289,19 +401,24 @@ void drawStatusHeader(HDC hdc, const RECT& rc, const AppState& app) {
         ? static_cast<int>(185 + 65 * std::min(1.0f, app.smoothMic + app.smoothSpk + breath * 0.25f))
         : static_cast<int>(70 + 35 * breath);
     COLORREF ringCol = st.muted ? RGB(105, 112, 125) : RGB(ringBright, ringBright, std::min(255, ringBright + 10));
+    int ringWidth = st.connected ? 3 : 2;
+    if (!g.hPenRing || g.ringPenWidth != ringWidth || g.ringPenCol != ringCol) {
+        HPEN newPen = CreatePen(PS_SOLID, ringWidth, ringCol);
+        if (newPen) {
+            if (g.hPenRing) DeleteObject(g.hPenRing);
+            g.hPenRing = newPen;
+            g.ringPenWidth = ringWidth;
+            g.ringPenCol = ringCol;
+        }
+    }
 
-    HBRUSH brFace = CreateSolidBrush(RGB(6, 7, 10));
-    HPEN penRing = CreatePen(PS_SOLID, st.connected ? 3 : 2, ringCol);
-    SelectObject(mem, brFace);
-    SelectObject(mem, penRing);
+    SelectObject(mem, g.hBrFace);
+    if (g.hPenRing) SelectObject(mem, g.hPenRing);
     Ellipse(mem, cx - r, cy - r, cx + r, cy + r);
-    DeleteObject(brFace);
-    DeleteObject(penRing);
 
     // NOMI eyes
-    COLORREF eyeCol = st.muted ? RGB(120, 128, 140) : (st.connected ? RGB(248, 252, 255) : RGB(145, 155, 170));
-    HBRUSH brEye = CreateSolidBrush(eyeCol);
-    HPEN penEye = CreatePen(PS_SOLID, 2, eyeCol);
+    HBRUSH brEye = st.muted ? g.hBrEyeMuted : (st.connected ? g.hBrEyeConnected : g.hBrEyeIdle);
+    HPEN penEye = st.muted ? g.hPenEyeMuted : (st.connected ? g.hPenEyeConnected : g.hPenEyeIdle);
     SelectObject(mem, brEye);
     SelectObject(mem, penEye);
 
@@ -315,12 +432,10 @@ void drawStatusHeader(HDC hdc, const RECT& rc, const AppState& app) {
         RoundRect(mem, cx - 14 - eyeW, eyeY - eyeH, cx - 14 + eyeW, eyeY + eyeH, 8, 8);
         RoundRect(mem, cx + 14 - eyeW, eyeY - eyeH, cx + 14 + eyeW, eyeY + eyeH, 8, 8);
     }
-    DeleteObject(brEye);
-    DeleteObject(penEye);
 
     // Text info on right side of NOMI face
     SetBkMode(mem, TRANSPARENT);
-    SelectObject(mem, app.hFontBold);
+    HGDIOBJ oldFont = SelectObject(mem, app.hFontBold);
     SetTextColor(mem, st.connected ? kColOk : kColText);
     RECT rTitle{132, 22, w - 26, 46};
     std::wstring title = st.transport;
@@ -341,7 +456,7 @@ void drawStatusHeader(HDC hdc, const RECT& rc, const AppState& app) {
     DrawTextW(mem, subBuf, -1, &rSub, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
     // Mic & Speaker Level Bars
-    auto drawBar = [&](int y, const wchar_t* label, float level, COLORREF fillCol) {
+    auto drawBar = [&](int y, const wchar_t* label, float level, HBRUSH fillBrush) {
         RECT rLbl{132, y - 2, 186, y + 14};
         SetTextColor(mem, kColSub);
         DrawTextW(mem, label, -1, &rLbl, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
@@ -349,21 +464,17 @@ void drawStatusHeader(HDC hdc, const RECT& rc, const AppState& app) {
         int bx0 = 190, bx1 = w - 28;
         int bw = bx1 - bx0;
         RECT rTrack{bx0, y + 2, bx1, y + 11};
-        HBRUSH brTr = CreateSolidBrush(RGB(30, 36, 46));
-        FillRect(mem, &rTrack, brTr);
-        DeleteObject(brTr);
+        FillRect(mem, &rTrack, g.hBrBarTrack);
 
         int fillW = static_cast<int>(std::clamp(level, 0.0f, 1.0f) * bw);
         if (fillW > 0) {
             RECT rFill{bx0, y + 2, bx0 + fillW, y + 11};
-            HBRUSH brFl = CreateSolidBrush(fillCol);
-            FillRect(mem, &rFill, brFl);
-            DeleteObject(brFl);
+            FillRect(mem, &rFill, fillBrush);
         }
     };
 
-    drawBar(78, L"手表麦", app.smoothMic, st.muted ? RGB(100, 108, 120) : RGB(230, 245, 255));
-    drawBar(102, L"外放流", app.smoothSpk, RGB(140, 200, 255));
+    drawBar(78, L"手表麦", app.smoothMic, st.muted ? g.hBrBarMicMuted : g.hBrBarMicActive);
+    drawBar(102, L"外放流", app.smoothSpk, g.hBrBarSpk);
 
     // Tiny footer line inside card: VB-Cable warning if missing
     if (!st.vbcableFound) {
@@ -379,9 +490,9 @@ void drawStatusHeader(HDC hdc, const RECT& rc, const AppState& app) {
     }
 
     BitBlt(hdc, 0, 0, w, h, mem, 0, 0, SRCCOPY);
-    SelectObject(mem, oldBmp);
-    DeleteObject(bmp);
-    DeleteDC(mem);
+    if (oldFont && oldFont != HGDI_ERROR) SelectObject(mem, oldFont);
+    if (oldPen && oldPen != HGDI_ERROR) SelectObject(mem, oldPen);
+    if (oldBr && oldBr != HGDI_ERROR) SelectObject(mem, oldBr);
 }
 
 void createUiControls(HWND hwnd, AppState& app) {
@@ -749,6 +860,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow) 
     app.hIcon = createNomiIcon();
     app.hBrBg = CreateSolidBrush(kColBg);
     app.hBrCard = CreateSolidBrush(kColCard);
+    initHeaderGdi(app);
     app.hFont = CreateFontW(-14, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
                             OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
                             DEFAULT_PITCH | FF_SWISS, L"Microsoft YaHei UI");
@@ -813,6 +925,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow) 
         DispatchMessageW(&msg);
     }
 
+    releaseHeaderGdi(app);
     DeleteObject(app.hFont);
     DeleteObject(app.hFontBold);
     DeleteObject(app.hFontSmall);
