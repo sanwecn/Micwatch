@@ -27,7 +27,6 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
     public interface GestureListener {
         void onDoubleTapMute();
         void onLongPressBackToModes();
-        void onIdleSleepChanged(boolean sleeping);
         void onSurfaceWedged();
     }
 
@@ -128,7 +127,6 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
     private float muteBlend = 0f;
     private float sleepBlend = 0f;
     private float connectBlend = 0f;
-    private boolean reportedSleeping = false;
 
     // Wave-hello gesture on connect
     private long waveHelloEndMs = 0L;
@@ -320,7 +318,6 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
 
     private void renderLoop() {
         int consecutiveLockFails = 0;
-        boolean recoveryRequested = false;
 
         while (running && surfaceReady && !Thread.currentThread().isInterrupted()) {
             long frameStart = SystemClock.uptimeMillis();
@@ -355,10 +352,9 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
                 consecutiveLockFails = 0;
             } else if (running && surfaceReady) {
                 consecutiveLockFails++;
-                if (consecutiveLockFails >= 2 && !recoveryRequested) {
+                if (consecutiveLockFails >= 2) {
                     // Wear 3100 SurfaceFlinger wedged BufferQueueProducer (max dequeued buffer count = 2):
                     // Immediately trigger transparent SurfaceView hot-swap!
-                    recoveryRequested = true;
                     GestureListener gl = gestureListener;
                     if (gl != null) {
                         gl.onSurfaceWedged();
@@ -467,10 +463,6 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
                 && (now - lastAudioSignalMs) <= AUDIO_HOLD_MS;
         boolean isWaving = connected && !muted && !isAudioActive && now < waveHelloEndMs;
 
-        if (isAudioActive) {
-            activeExpr = EXPR_NONE;
-        }
-
         audioBlend = approach(audioBlend, isAudioActive ? 1f : 0f, dt, isAudioActive ? 5.8f : 3.2f);
         muteBlend = approach(muteBlend, muted ? 1f : 0f, dt, 7.0f);
         connectBlend = approach(connectBlend, connected ? 1f : 0f, dt, 4.5f);
@@ -483,14 +475,6 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
                 && (now - lastActivityMs > IDLE_SLEEP_DELAY_MS)
                 && (now > hudExpireTime) && !pointerDown;
         sleepBlend = approach(sleepBlend, shouldSleep ? 1f : 0f, dt, shouldSleep ? 1.1f : 6.5f);
-
-        boolean isSleepingNow = sleepBlend > 0.65f;
-        if (isSleepingNow != reportedSleeping) {
-            reportedSleeping = isSleepingNow;
-            if (gestureListener != null) {
-                gestureListener.onIdleSleepChanged(isSleepingNow);
-            }
-        }
 
         // Idle micro-expression scheduler (only in calm connected idle)
         boolean canExpress = connected && !muted && !isAudioActive && !isWaving
