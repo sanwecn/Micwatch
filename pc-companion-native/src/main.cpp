@@ -10,6 +10,7 @@
 #include <commctrl.h>
 #include <dbt.h>
 #include <dwmapi.h>
+#include <oleacc.h>
 #include <shellapi.h>
 #include <uxtheme.h>
 
@@ -46,6 +47,13 @@ enum ControlIds : int {
     ID_BTN_MUTE = 115,
     ID_BTN_REFRESH = 116,
     ID_BTN_TRAY = 117,
+    ID_LBL_STATUS_TITLE = 119,
+    ID_LBL_STATUS_DETAIL = 120,
+    ID_LBL_MIC_BAR = 121,
+    ID_LBL_MIC_LEVEL = 122,
+    ID_LBL_SPK_BAR = 123,
+    ID_LBL_SPK_LEVEL = 124,
+    ID_LBL_STATUS_FOOTER = 125,
     ID_TRAY_SHOW = 201,
     ID_TRAY_MUTE = 202,
     ID_TRAY_EXIT = 203
@@ -59,6 +67,7 @@ constexpr COLORREF kColText = RGB(234, 244, 255);  // #EAF4FF
 constexpr COLORREF kColSub = RGB(138, 148, 166);   // #8A94A6
 constexpr COLORREF kColOk = RGB(96, 224, 152);
 constexpr COLORREF kColWarn = RGB(240, 176, 80);
+constexpr COLORREF kColFoot = RGB(96, 114, 132);
 
 struct AppState {
     HWND hwnd = nullptr;
@@ -69,6 +78,8 @@ struct AppState {
     HFONT hFontSmall = nullptr;
     HBRUSH hBrBg = nullptr;
     HBRUSH hBrCard = nullptr;
+    IAccPropServices* accProp = nullptr;
+    bool comInitialized = false;
     NOTIFYICONDATAW nid{};
     bool trayAdded = false;
     bool uiVisible = true;
@@ -85,6 +96,26 @@ struct AppState {
     float smoothMic = 0.0f;
     float smoothSpk = 0.0f;
 
+    // Accessibility / status change tracking (prevents 60 ms timer flicker and speech chatter)
+    bool statusInitialized = false;
+    bool prevConnected = false;
+    std::wstring prevTransport;
+    bool prevMuted = false;
+    bool prevVbCableFound = true;
+    std::wstring cachedStatusTitle;
+    std::wstring cachedStatusDetail;
+    std::wstring cachedMicSummary;
+    std::wstring cachedSpkSummary;
+    std::wstring cachedStatusFooter;
+    int lastMicGainPos = 10;
+    int lastSpkGainPos = 10;
+
+    // Status card controls
+    HWND lblStatusTitle = nullptr, lblStatusDetail = nullptr;
+    HWND lblMicBar = nullptr, lblMicLevel = nullptr;
+    HWND lblSpkBar = nullptr, lblSpkLevel = nullptr;
+    HWND lblStatusFooter = nullptr;
+
     // Controls
     HWND rbAuto = nullptr, rbUsb = nullptr, rbWifi = nullptr, rbWifiMic = nullptr, rbBt = nullptr;
     HWND cbBt = nullptr, cbOut = nullptr, cbLoop = nullptr;
@@ -95,6 +126,142 @@ struct AppState {
 };
 
 AppState* g_app = nullptr;
+
+void setControlAccessibleName(AppState& app, HWND ctl, const wchar_t* name) {
+    if (!ctl || !name) return;
+    SetWindowTextW(ctl, name);
+    if (app.accProp) {
+        app.accProp->SetHwndPropStr(ctl, OBJID_CLIENT, CHILDID_SELF, PROPID_ACC_NAME, name);
+    }
+}
+
+void setControlAccessibleValue(AppState& app, HWND ctl, const wchar_t* value) {
+    if (!ctl || !value) return;
+    if (app.accProp) {
+        app.accProp->SetHwndPropStr(ctl, OBJID_CLIENT, CHILDID_SELF, PROPID_ACC_VALUE, value);
+    }
+}
+
+void releaseAccessibility(AppState& app) {
+    if (app.accProp) {
+        const MSAAPROPID nameProp[] = {PROPID_ACC_NAME};
+        const MSAAPROPID nameValProps[] = {PROPID_ACC_NAME, PROPID_ACC_VALUE};
+        for (HWND ctl : {app.cbBt, app.cbOut, app.cbLoop, app.lblMicLevel, app.lblSpkLevel}) {
+            if (ctl) {
+                app.accProp->ClearHwndProps(ctl, OBJID_CLIENT, CHILDID_SELF, nameProp, 1);
+            }
+        }
+        for (HWND ctl : {app.slMic, app.slSpk}) {
+            if (ctl) {
+                app.accProp->ClearHwndProps(ctl, OBJID_CLIENT, CHILDID_SELF, nameValProps, 2);
+            }
+        }
+        app.accProp->Release();
+        app.accProp = nullptr;
+    }
+}
+
+std::wstring formatLevelBucket(float level, bool muted) {
+    if (muted) return L"已静音";
+    int pct = static_cast<int>(std::lround(std::clamp(level, 0.0f, 1.0f) * 10.0f)) * 10;
+    wchar_t buf[16];
+    swprintf_s(buf, L"%d%%", pct);
+    return buf;
+}
+
+void syncStatusControls(AppState& app, bool allowAnnouncements) {
+    const auto& st = app.lastStatus;
+
+    const bool connectedChanged = app.statusInitialized && (st.connected != app.prevConnected);
+    const bool transportChanged = app.statusInitialized && (st.transport != app.prevTransport);
+    const bool mutedChanged = app.statusInitialized && (st.muted != app.prevMuted);
+    const bool vbCableChanged = (st.vbcableFound != app.prevVbCableFound);
+
+    std::wstring title = st.transport;
+    if (st.muted) title += L"  [已静音]";
+    if (title != app.cachedStatusTitle) {
+        app.cachedStatusTitle = title;
+        if (app.lblStatusTitle) SetWindowTextW(app.lblStatusTitle, title.c_str());
+    } else if (connectedChanged && app.lblStatusTitle) {
+        InvalidateRect(app.lblStatusTitle, nullptr, TRUE);
+    }
+
+    wchar_t subBuf[256];
+    if (st.connected) {
+        swprintf_s(subBuf, L"%s   |   电量 %d%%   |   缓冲 %.1f ms",
+                   st.detail.c_str(), st.battery >= 0 ? st.battery : 0, st.bufferMs);
+    } else {
+        swprintf_s(subBuf, L"%s   |   VB-Cable: %s",
+                   st.detail.c_str(), st.vbcableFound ? L"已就绪" : L"未检测到");
+    }
+    std::wstring detail(subBuf);
+    if (detail != app.cachedStatusDetail) {
+        app.cachedStatusDetail = detail;
+        if (app.lblStatusDetail) SetWindowTextW(app.lblStatusDetail, detail.c_str());
+    }
+
+    std::wstring micSummary = formatLevelBucket(app.smoothMic, st.muted);
+    if (micSummary != app.cachedMicSummary) {
+        app.cachedMicSummary = micSummary;
+        if (app.lblMicLevel) {
+            SetWindowTextW(app.lblMicLevel, micSummary.c_str());
+            if (app.accProp) {
+                std::wstring accName = L"手表麦电平: " + micSummary;
+                app.accProp->SetHwndPropStr(app.lblMicLevel, OBJID_CLIENT, CHILDID_SELF,
+                                            PROPID_ACC_NAME, accName.c_str());
+            }
+        }
+    }
+
+    std::wstring spkSummary = formatLevelBucket(app.smoothSpk, false);
+    if (spkSummary != app.cachedSpkSummary) {
+        app.cachedSpkSummary = spkSummary;
+        if (app.lblSpkLevel) {
+            SetWindowTextW(app.lblSpkLevel, spkSummary.c_str());
+            if (app.accProp) {
+                std::wstring accName = L"外放流电平: " + spkSummary;
+                app.accProp->SetHwndPropStr(app.lblSpkLevel, OBJID_CLIENT, CHILDID_SELF,
+                                            PROPID_ACC_NAME, accName.c_str());
+            }
+        }
+    }
+
+    std::wstring footer = st.vbcableFound
+        ? L"Native C++20 · Event WASAPI · 0 adb.exe 轮询 · 零拷贝"
+        : L"提示: 未找到 VB-Cable Input，请确认虚拟声卡已安装";
+    if (footer != app.cachedStatusFooter) {
+        app.cachedStatusFooter = footer;
+        if (app.lblStatusFooter) SetWindowTextW(app.lblStatusFooter, footer.c_str());
+    } else if (vbCableChanged && app.lblStatusFooter) {
+        InvalidateRect(app.lblStatusFooter, nullptr, TRUE);
+    }
+
+    if (!app.statusInitialized || mutedChanged) {
+        if (app.btnMute) {
+            SetWindowTextW(app.btnMute, st.muted ? L"取消静音" : L"静音麦克风");
+            if (allowAnnouncements && mutedChanged) {
+                NotifyWinEvent(EVENT_OBJECT_NAMECHANGE, app.btnMute, OBJID_CLIENT, CHILDID_SELF);
+            }
+        }
+    }
+
+    if (allowAnnouncements) {
+        if ((connectedChanged || transportChanged || mutedChanged) && app.lblStatusTitle) {
+            NotifyWinEvent(EVENT_OBJECT_NAMECHANGE, app.lblStatusTitle, OBJID_CLIENT, CHILDID_SELF);
+            NotifyWinEvent(EVENT_OBJECT_LIVEREGIONCHANGED, app.lblStatusTitle, OBJID_CLIENT, CHILDID_SELF);
+        }
+        if (vbCableChanged && app.lblStatusFooter) {
+            NotifyWinEvent(EVENT_OBJECT_NAMECHANGE, app.lblStatusFooter, OBJID_CLIENT, CHILDID_SELF);
+            NotifyWinEvent(EVENT_OBJECT_LIVEREGIONCHANGED, app.lblStatusFooter, OBJID_CLIENT, CHILDID_SELF);
+        }
+    }
+
+    app.statusInitialized = true;
+    app.prevConnected = st.connected;
+    app.prevTransport = st.transport;
+    app.prevMuted = st.muted;
+    app.prevVbCableFound = st.vbcableFound;
+}
 
 // Programmatic monochrome NOMI 32x32 ARGB icon (zero Pillow / zero .ico file!)
 HICON createNomiIcon() {
@@ -251,6 +418,8 @@ void restoreFromTray(AppState& app) {
     ShowWindow(app.hwnd, SW_RESTORE);
     SetForegroundWindow(app.hwnd);
     app.uiVisible = true;
+    app.lastStatus = app.engine.getStatus();
+    syncStatusControls(app, true);
     SetTimer(app.hwnd, TIMER_UI, 60, nullptr);
     InvalidateRect(app.hwnd, nullptr, FALSE);
 }
@@ -318,35 +487,9 @@ void drawStatusHeader(HDC hdc, const RECT& rc, const AppState& app) {
     DeleteObject(brEye);
     DeleteObject(penEye);
 
-    // Text info on right side of NOMI face
-    SetBkMode(mem, TRANSPARENT);
-    SelectObject(mem, app.hFontBold);
-    SetTextColor(mem, st.connected ? kColOk : kColText);
-    RECT rTitle{132, 22, w - 26, 46};
-    std::wstring title = st.transport;
-    if (st.muted) title += L"  [已静音]";
-    DrawTextW(mem, title.c_str(), -1, &rTitle, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-
-    SelectObject(mem, app.hFontSmall);
-    SetTextColor(mem, kColSub);
-    wchar_t subBuf[256];
-    if (st.connected) {
-        swprintf_s(subBuf, L"%s   |   电量 %d%%   |   缓冲 %.1f ms",
-                   st.detail.c_str(), st.battery >= 0 ? st.battery : 0, st.bufferMs);
-    } else {
-        swprintf_s(subBuf, L"%s   |   VB-Cable: %s",
-                   st.detail.c_str(), st.vbcableFound ? L"已就绪" : L"未检测到");
-    }
-    RECT rSub{132, 48, w - 26, 68};
-    DrawTextW(mem, subBuf, -1, &rSub, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-
-    // Mic & Speaker Level Bars
-    auto drawBar = [&](int y, const wchar_t* label, float level, COLORREF fillCol) {
-        RECT rLbl{132, y - 2, 186, y + 14};
-        SetTextColor(mem, kColSub);
-        DrawTextW(mem, label, -1, &rLbl, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-
-        int bx0 = 190, bx1 = w - 28;
+    // Mic & Speaker Level Bars (text labels and level summaries are rendered via child STATIC controls)
+    auto drawBar = [&](int y, float level, COLORREF fillCol) {
+        int bx0 = 190, bx1 = w - 82;
         int bw = bx1 - bx0;
         RECT rTrack{bx0, y + 2, bx1, y + 11};
         HBRUSH brTr = CreateSolidBrush(RGB(30, 36, 46));
@@ -362,21 +505,8 @@ void drawStatusHeader(HDC hdc, const RECT& rc, const AppState& app) {
         }
     };
 
-    drawBar(78, L"手表麦", app.smoothMic, st.muted ? RGB(100, 108, 120) : RGB(230, 245, 255));
-    drawBar(102, L"外放流", app.smoothSpk, RGB(140, 200, 255));
-
-    // Tiny footer line inside card: VB-Cable warning if missing
-    if (!st.vbcableFound) {
-        SetTextColor(mem, kColWarn);
-        RECT rWarn{132, 123, w - 26, 140};
-        DrawTextW(mem, L"提示: 未找到 VB-Cable Input，请确认虚拟声卡已安装", -1, &rWarn,
-                  DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-    } else {
-        SetTextColor(mem, RGB(96, 114, 132));
-        RECT rFoot{132, 123, w - 26, 140};
-        DrawTextW(mem, L"Native C++20 · Event WASAPI · 0 adb.exe 轮询 · 零拷贝", -1, &rFoot,
-                  DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-    }
+    drawBar(78, app.smoothMic, st.muted ? RGB(100, 108, 120) : RGB(230, 245, 255));
+    drawBar(102, app.smoothSpk, RGB(140, 200, 255));
 
     BitBlt(hdc, 0, 0, w, h, mem, 0, 0, SRCCOPY);
     SelectObject(mem, oldBmp);
@@ -391,6 +521,27 @@ void createUiControls(HWND hwnd, AppState& app) {
         SendMessageW(ctl, WM_SETFONT, reinterpret_cast<WPARAM>(font ? font : app.hFont), TRUE);
         return ctl;
     };
+
+    auto mkCardLabel = [&](int x, int y, int w, int h, const wchar_t* text, HFONT font,
+                           int id, DWORD extraStyle = SS_LEFT | SS_ENDELLIPSIS) {
+        HWND ctl = CreateWindowExW(0, L"STATIC", text,
+                                   WS_CHILD | WS_VISIBLE | SS_CENTERIMAGE | SS_NOPREFIX | extraStyle,
+                                   x, y, w, h, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)),
+                                   app.hInst, nullptr);
+        SendMessageW(ctl, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
+        return ctl;
+    };
+
+    // Status card child STATIC controls (x: 132..462 inside card)
+    app.lblStatusTitle = mkCardLabel(132, 22, 330, 24, L"未连接", app.hFontBold, ID_LBL_STATUS_TITLE);
+    app.lblStatusDetail = mkCardLabel(132, 48, 330, 20, L"等待手表连接...", app.hFontSmall, ID_LBL_STATUS_DETAIL);
+    app.lblMicBar = mkCardLabel(132, 76, 54, 16, L"手表麦", app.hFontSmall, ID_LBL_MIC_BAR, SS_LEFT);
+    app.lblMicLevel = mkCardLabel(410, 76, 52, 16, L"0%", app.hFontSmall, ID_LBL_MIC_LEVEL, SS_RIGHT);
+    app.lblSpkBar = mkCardLabel(132, 100, 54, 16, L"外放流", app.hFontSmall, ID_LBL_SPK_BAR, SS_LEFT);
+    app.lblSpkLevel = mkCardLabel(410, 100, 52, 16, L"0%", app.hFontSmall, ID_LBL_SPK_LEVEL, SS_RIGHT);
+    app.lblStatusFooter = mkCardLabel(132, 123, 330, 17,
+                                      L"Native C++20 · Event WASAPI · 0 adb.exe 轮询 · 零拷贝",
+                                      app.hFontSmall, ID_LBL_STATUS_FOOTER);
 
     // Mode Section (y = 160)
     mkLabel(18, 160, 440, 20, L"连接模式", app.hFontBold);
@@ -418,41 +569,48 @@ void createUiControls(HWND hwnd, AppState& app) {
 
     // Bluetooth device selector (y = 214)
     mkLabel(18, 218, 96, 20, L"蓝牙手表设备:");
-    app.cbBt = CreateWindowExW(0, L"COMBOBOX", nullptr,
+    app.cbBt = CreateWindowExW(0, L"COMBOBOX", L"蓝牙手表设备",
         WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_VSCROLL,
         118, 214, 348, 200, hwnd, reinterpret_cast<HMENU>(ID_COMBO_BT), app.hInst, nullptr);
     SendMessageW(app.cbBt, WM_SETFONT, reinterpret_cast<WPARAM>(app.hFont), TRUE);
+    setControlAccessibleName(app, app.cbBt, L"蓝牙手表设备");
 
     // Audio routing section (y = 254)
     mkLabel(18, 252, 440, 20, L"音频路由 (原生 WASAPI)", app.hFontBold);
 
     mkLabel(18, 280, 96, 20, L"虚拟麦输出:");
-    app.cbOut = CreateWindowExW(0, L"COMBOBOX", nullptr,
+    app.cbOut = CreateWindowExW(0, L"COMBOBOX", L"虚拟麦输出",
         WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_VSCROLL,
         118, 276, 348, 240, hwnd, reinterpret_cast<HMENU>(ID_COMBO_OUT), app.hInst, nullptr);
     SendMessageW(app.cbOut, WM_SETFONT, reinterpret_cast<WPARAM>(app.hFont), TRUE);
+    setControlAccessibleName(app, app.cbOut, L"虚拟麦输出");
 
     mkLabel(18, 314, 96, 20, L"电脑内录源:");
-    app.cbLoop = CreateWindowExW(0, L"COMBOBOX", nullptr,
+    app.cbLoop = CreateWindowExW(0, L"COMBOBOX", L"电脑内录源",
         WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_VSCROLL,
         118, 310, 348, 240, hwnd, reinterpret_cast<HMENU>(ID_COMBO_LOOP), app.hInst, nullptr);
     SendMessageW(app.cbLoop, WM_SETFONT, reinterpret_cast<WPARAM>(app.hFont), TRUE);
+    setControlAccessibleName(app, app.cbLoop, L"电脑内录源");
 
     // Gain sliders (y = 352)
     mkLabel(18, 354, 96, 20, L"软件麦增益:");
-    app.slMic = CreateWindowExW(0, TRACKBAR_CLASSW, nullptr,
+    app.slMic = CreateWindowExW(0, TRACKBAR_CLASSW, L"软件麦增益",
         WS_CHILD | WS_VISIBLE | TBS_HORZ | TBS_NOTICKS,
         118, 350, 285, 26, hwnd, reinterpret_cast<HMENU>(ID_SLIDER_MIC), app.hInst, nullptr);
     SendMessageW(app.slMic, TBM_SETRANGE, TRUE, MAKELPARAM(5, 40));
     SendMessageW(app.slMic, TBM_SETPOS, TRUE, 10);
+    setControlAccessibleName(app, app.slMic, L"软件麦增益");
+    setControlAccessibleValue(app, app.slMic, L"1.0x");
     app.lblMicVal = mkLabel(410, 354, 56, 20, L"1.0x");
 
     mkLabel(18, 386, 96, 20, L"手表外放音量:");
-    app.slSpk = CreateWindowExW(0, TRACKBAR_CLASSW, nullptr,
+    app.slSpk = CreateWindowExW(0, TRACKBAR_CLASSW, L"手表外放音量",
         WS_CHILD | WS_VISIBLE | TBS_HORZ | TBS_NOTICKS,
         118, 382, 285, 26, hwnd, reinterpret_cast<HMENU>(ID_SLIDER_SPK), app.hInst, nullptr);
     SendMessageW(app.slSpk, TBM_SETRANGE, TRUE, MAKELPARAM(2, 20));
     SendMessageW(app.slSpk, TBM_SETPOS, TRUE, 10);
+    setControlAccessibleName(app, app.slSpk, L"手表外放音量");
+    setControlAccessibleValue(app, app.slSpk, L"1.0x");
     app.lblSpkVal = mkLabel(410, 386, 56, 20, L"1.0x");
 
     // Checkboxes (y = 422)
@@ -476,7 +634,7 @@ void createUiControls(HWND hwnd, AppState& app) {
     }
 
     // Bottom buttons (y = 462)
-    app.btnMute = CreateWindowExW(0, L"BUTTON", L"静音切换",
+    app.btnMute = CreateWindowExW(0, L"BUTTON", L"静音麦克风",
         WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
         18, 460, 140, 32, hwnd, reinterpret_cast<HMENU>(ID_BTN_MUTE), app.hInst, nullptr);
     app.btnRefresh = CreateWindowExW(0, L"BUTTON", L"刷新设备",
@@ -530,6 +688,23 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     case WM_CTLCOLORSTATIC: {
         if (app) {
             HDC hdc = reinterpret_cast<HDC>(wParam);
+            HWND ctl = reinterpret_cast<HWND>(lParam);
+            if (ctl == app->lblStatusTitle) {
+                SetTextColor(hdc, app->lastStatus.connected ? kColOk : kColText);
+                SetBkColor(hdc, kColCard);
+                return reinterpret_cast<LRESULT>(app->hBrCard);
+            }
+            if (ctl == app->lblStatusDetail || ctl == app->lblMicBar || ctl == app->lblSpkBar ||
+                ctl == app->lblMicLevel || ctl == app->lblSpkLevel) {
+                SetTextColor(hdc, kColSub);
+                SetBkColor(hdc, kColCard);
+                return reinterpret_cast<LRESULT>(app->hBrCard);
+            }
+            if (ctl == app->lblStatusFooter) {
+                SetTextColor(hdc, app->lastStatus.vbcableFound ? kColFoot : kColWarn);
+                SetBkColor(hdc, kColCard);
+                return reinterpret_cast<LRESULT>(app->hBrCard);
+            }
             SetTextColor(hdc, kColText);
             SetBkColor(hdc, kColBg);
             return reinterpret_cast<LRESULT>(app->hBrBg);
@@ -569,6 +744,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             app->animPhase += 0.06f;
             app->smoothMic += (app->lastStatus.micLevel - app->smoothMic) * 0.35f;
             app->smoothSpk += (app->lastStatus.spkLevel - app->smoothSpk) * 0.35f;
+            syncStatusControls(*app, true);
             RECT rc{};
             GetClientRect(hwnd, &rc);
             rc.bottom = 152;
@@ -582,18 +758,28 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         HWND src = reinterpret_cast<HWND>(lParam);
         if (src == app->slMic) {
             int pos = static_cast<int>(SendMessageW(app->slMic, TBM_GETPOS, 0, 0));
-            float val = pos / 10.0f;
-            app->engine.setMicGain(val);
-            wchar_t buf[16];
-            swprintf_s(buf, L"%.1fx", val);
-            SetWindowTextW(app->lblMicVal, buf);
+            if (pos != app->lastMicGainPos) {
+                app->lastMicGainPos = pos;
+                float val = pos / 10.0f;
+                app->engine.setMicGain(val);
+                wchar_t buf[16];
+                swprintf_s(buf, L"%.1fx", val);
+                SetWindowTextW(app->lblMicVal, buf);
+                setControlAccessibleValue(*app, app->slMic, buf);
+                NotifyWinEvent(EVENT_OBJECT_VALUECHANGE, app->slMic, OBJID_CLIENT, CHILDID_SELF);
+            }
         } else if (src == app->slSpk) {
             int pos = static_cast<int>(SendMessageW(app->slSpk, TBM_GETPOS, 0, 0));
-            float val = pos / 10.0f;
-            app->engine.setSpeakerGain(val);
-            wchar_t buf[16];
-            swprintf_s(buf, L"%.1fx", val);
-            SetWindowTextW(app->lblSpkVal, buf);
+            if (pos != app->lastSpkGainPos) {
+                app->lastSpkGainPos = pos;
+                float val = pos / 10.0f;
+                app->engine.setSpeakerGain(val);
+                wchar_t buf[16];
+                swprintf_s(buf, L"%.1fx", val);
+                SetWindowTextW(app->lblSpkVal, buf);
+                setControlAccessibleValue(*app, app->slSpk, buf);
+                NotifyWinEvent(EVENT_OBJECT_VALUECHANGE, app->slSpk, OBJID_CLIENT, CHILDID_SELF);
+            }
         }
         return 0;
     }
@@ -650,10 +836,14 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         case ID_BTN_MUTE:
         case ID_TRAY_MUTE:
             app->engine.toggleWatchMute();
+            app->lastStatus = app->engine.getStatus();
+            syncStatusControls(*app, app->uiVisible);
             break;
         case ID_BTN_REFRESH:
             populateDeviceCombos(*app, false);
             app->engine.reconnectUsb();
+            app->lastStatus = app->engine.getStatus();
+            syncStatusControls(*app, app->uiVisible);
             break;
         case ID_BTN_TRAY:
             hideToTray(*app);
@@ -710,6 +900,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     case WM_DESTROY: {
         if (app) {
             KillTimer(hwnd, TIMER_UI);
+            releaseAccessibility(*app);
             if (app->trayAdded) {
                 Shell_NotifyIconW(NIM_DELETE, &app->nid);
                 app->trayAdded = false;
@@ -771,7 +962,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow) 
     wc.lpszClassName = kWindowClass;
     RegisterClassExW(&wc);
 
-    DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+    DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
     RECT wr{0, 0, 488, 512};
     AdjustWindowRect(&wr, style, FALSE);
 
@@ -785,8 +976,16 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow) 
         style, sx, sy, winW, winH,
         nullptr, nullptr, hInst, nullptr);
 
+    HRESULT hrCom = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    app.comInitialized = SUCCEEDED(hrCom);
+    if (SUCCEEDED(hrCom) || hrCom == RPC_E_CHANGED_MODE) {
+        CoCreateInstance(CLSID_AccPropServices, nullptr, CLSCTX_SERVER,
+                         IID_IAccPropServices, reinterpret_cast<void**>(&app.accProp));
+    }
+
     createUiControls(app.hwnd, app);
     populateDeviceCombos(app, true);
+    app.lastStatus = app.engine.getStatus();
 
     // Add system tray icon
     app.nid.cbSize = sizeof(app.nid);
@@ -799,11 +998,13 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow) 
     app.trayAdded = (Shell_NotifyIconW(NIM_ADD, &app.nid) == TRUE);
 
     if (startMinimized) {
+        syncStatusControls(app, false);
         hideToTray(app);
     } else {
         ShowWindow(app.hwnd, nCmdShow);
         UpdateWindow(app.hwnd);
         app.uiVisible = true;
+        syncStatusControls(app, true);
         SetTimer(app.hwnd, TIMER_UI, 60, nullptr);
     }
 
@@ -811,6 +1012,12 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow) 
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
+    }
+
+    releaseAccessibility(app);
+    if (app.comInitialized) {
+        CoUninitialize();
+        app.comInitialized = false;
     }
 
     DeleteObject(app.hFont);

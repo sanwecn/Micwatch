@@ -44,6 +44,8 @@ $Flags = @(
     $SrcMain,
     "-o", $OutExe,
     "-lole32",
+    "-loleacc",
+    "-loleaut32",
     "-luuid",
     "-lavrt",
     "-lws2_32",
