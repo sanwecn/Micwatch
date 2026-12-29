@@ -145,17 +145,18 @@ Micwatch/
 │   │   ├── Mode.java
 │   │   └── Protocol.java
 │   └── build.ps1                    # 一键命令行编译、打包、签名 APK（无需 Android Studio）
-├── pc-companion-native/        # 【推荐】原生 C++20 Windows 伴侣（342 KB 单文件 .exe）
-│   ├── src/
-│   │   ├── main.cpp                 # 深色单色 Win32 控制面板、GDI 缓存、零唤醒托盘、热插拔/休眠事件与单实例锁
-│   │   ├── config.hpp               # %APPDATA%\NomiWatchMic\config.ini 配置持久化与稳定设备解析
-│   │   ├── transports.hpp           # ADB 5037 直连推送 / WinUSB 自愈 / Wi-Fi 双向与无外放 / 非阻塞蓝牙 SDP
-│   │   ├── wasapi_audio.hpp         # 双路事件驱动 Pro Audio WASAPI 渲染 + Loopback 捕获
-│   │   ├── dsp.hpp                  # 零分配环形缓冲 / PI 晶振漂移重采样 / 7-tap FIR 抗混叠
-│   │   └── protocol.hpp             # 二进制音频帧协议定义
-│   └── build.ps1                    # LLVM-MinGW clang++ 一键静态编译 LTO 单文件 .exe
-└── pc-companion/               # 遗留参考版（Python 3.12 + Tkinter + PyAudioWPatch）
+└── pc-companion-native/        # 【推荐】原生 C++20 Windows 伴侣（342 KB 单文件 .exe）
+    ├── src/
+    │   ├── main.cpp                 # 深色单色 Win32 控制面板、GDI 缓存、零唤醒托盘、热插拔/休眠事件与单实例锁
+    │   ├── config.hpp               # %APPDATA%\NomiWatchMic\config.ini 配置持久化与稳定设备解析
+    │   ├── transports.hpp           # ADB 5037 直连推送 / WinUSB 自愈 / Wi-Fi 双向与无外放 / 非阻塞蓝牙 SDP
+    │   ├── wasapi_audio.hpp         # 双路事件驱动 Pro Audio WASAPI 渲染 + Loopback 捕获
+    │   ├── dsp.hpp                  # 零分配环形缓冲 / PI 晶振漂移重采样 / 7-tap FIR 抗混叠
+    │   └── protocol.hpp             # 二进制音频帧协议定义
+    └── build.ps1                    # LLVM-MinGW clang++ 一键静态编译 LTO 单文件 .exe
 ```
+
+> 注：遗留的 Python 3.12 伴侣已归档保留在 git tag [`v1.3.0`](https://github.com/sanwecn/Micwatch/releases/tag/v1.3.0)（可通过 `git checkout v1.3.0` 查看），当前分支仅维护原生 C++20 伴侣 `pc-companion-native/`。
 
 ---
 

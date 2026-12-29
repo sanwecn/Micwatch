@@ -4,13 +4,11 @@
 // Build on Windows (MinGW):
 //   x86_64-w64-mingw32-g++-posix -std=c++20 -O2 -Wall -Wextra pc-companion-native/tests/bt_connect_cancel_test.cpp -o /tmp/bt_connect_cancel_test.exe -lws2_32
 
-#include <algorithm>
 #include <atomic>
 #include <cassert>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
-#include <cstring>
 #include <functional>
 #include <mutex>
 #include <thread>
@@ -27,10 +25,7 @@
 #include <ws2tcpip.h>
 #include <windows.h>
 #else
-#include <arpa/inet.h>
-#include <cerrno>
 #include <fcntl.h>
-#include <netinet/in.h>
 #include <sys/select.h>
 #include <sys/socket.h>
 #include <unistd.h>

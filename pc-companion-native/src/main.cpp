@@ -119,12 +119,10 @@ struct AppState {
     float smoothSpk = 0.0f;
 
     // Controls
-    HWND rbAuto = nullptr, rbUsb = nullptr, rbWifi = nullptr, rbWifiMic = nullptr, rbBt = nullptr;
     HWND cbBt = nullptr, cbOut = nullptr, cbLoop = nullptr;
     HWND slMic = nullptr, slSpk = nullptr;
     HWND lblMicVal = nullptr, lblSpkVal = nullptr;
     HWND chkGate = nullptr, chkEcho = nullptr, chkAutostart = nullptr;
-    HWND btnMute = nullptr, btnRefresh = nullptr, btnTray = nullptr;
 };
 
 AppState* g_app = nullptr;
@@ -391,9 +389,6 @@ void releaseHeaderGdi(AppState& app) {
         }
         DeleteDC(g.memDc);
         g.memDc = nullptr;
-    } else if (g.bmp) {
-        DeleteObject(g.bmp);
-        g.bmp = nullptr;
     }
     g.width = 0;
     g.height = 0;
@@ -584,37 +579,38 @@ void createUiControls(HWND hwnd, AppState& app) {
 
     // Mode Section (y = 160)
     mkLabel(18, 160, 440, 20, L"连接模式", app.hFontBold);
-    app.rbAuto = CreateWindowExW(0, L"BUTTON", L"自动", WS_CHILD | WS_VISIBLE | WS_GROUP | BS_AUTORADIOBUTTON, 16, 184,
-                                 54, 22, hwnd, reinterpret_cast<HMENU>(ID_RADIO_AUTO), app.hInst, nullptr);
-    app.rbUsb = CreateWindowExW(0, L"BUTTON", L"USB 有线", WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON, 74, 184, 82, 22,
-                                hwnd, reinterpret_cast<HMENU>(ID_RADIO_USB), app.hInst, nullptr);
-    app.rbWifi = CreateWindowExW(0, L"BUTTON", L"Wi-Fi 项链", WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON, 160, 184, 92,
-                                 22, hwnd, reinterpret_cast<HMENU>(ID_RADIO_WIFI), app.hInst, nullptr);
-    app.rbWifiMic = CreateWindowExW(0, L"BUTTON", L"Wi-Fi 无外放", WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON, 256, 184,
-                                    106, 22, hwnd, reinterpret_cast<HMENU>(ID_RADIO_WIFI_MIC), app.hInst, nullptr);
-    app.rbBt = CreateWindowExW(0, L"BUTTON", L"蓝牙纯麦", WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON, 366, 184, 86, 22,
-                               hwnd, reinterpret_cast<HMENU>(ID_RADIO_BT), app.hInst, nullptr);
+    HWND rbAuto = CreateWindowExW(0, L"BUTTON", L"自动", WS_CHILD | WS_VISIBLE | WS_GROUP | BS_AUTORADIOBUTTON, 16, 184,
+                                  54, 22, hwnd, reinterpret_cast<HMENU>(ID_RADIO_AUTO), app.hInst, nullptr);
+    HWND rbUsb = CreateWindowExW(0, L"BUTTON", L"USB 有线", WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON, 74, 184, 82, 22,
+                                 hwnd, reinterpret_cast<HMENU>(ID_RADIO_USB), app.hInst, nullptr);
+    HWND rbWifi = CreateWindowExW(0, L"BUTTON", L"Wi-Fi 项链", WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON, 160, 184, 92,
+                                  22, hwnd, reinterpret_cast<HMENU>(ID_RADIO_WIFI), app.hInst, nullptr);
+    HWND rbWifiMic =
+        CreateWindowExW(0, L"BUTTON", L"Wi-Fi 无外放", WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON, 256, 184, 106, 22,
+                        hwnd, reinterpret_cast<HMENU>(ID_RADIO_WIFI_MIC), app.hInst, nullptr);
+    HWND rbBt = CreateWindowExW(0, L"BUTTON", L"蓝牙纯麦", WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON, 366, 184, 86, 22,
+                                hwnd, reinterpret_cast<HMENU>(ID_RADIO_BT), app.hInst, nullptr);
 
-    for (HWND rb : {app.rbAuto, app.rbUsb, app.rbWifi, app.rbWifiMic, app.rbBt}) {
+    for (HWND rb : {rbAuto, rbUsb, rbWifi, rbWifiMic, rbBt}) {
         SendMessageW(rb, WM_SETFONT, reinterpret_cast<WPARAM>(app.hFont), TRUE);
         SetWindowTheme(rb, L"", L"");
     }
-    HWND activeModeRb = app.rbAuto;
+    HWND activeModeRb = rbAuto;
     switch (app.config.mode) {
     case nomi::ModePref::Auto:
-        activeModeRb = app.rbAuto;
+        activeModeRb = rbAuto;
         break;
     case nomi::ModePref::Usb:
-        activeModeRb = app.rbUsb;
+        activeModeRb = rbUsb;
         break;
     case nomi::ModePref::Wifi:
-        activeModeRb = app.rbWifi;
+        activeModeRb = rbWifi;
         break;
     case nomi::ModePref::WifiMic:
-        activeModeRb = app.rbWifiMic;
+        activeModeRb = rbWifiMic;
         break;
     case nomi::ModePref::Bluetooth:
-        activeModeRb = app.rbBt;
+        activeModeRb = rbBt;
         break;
     }
     SendMessageW(activeModeRb, BM_SETCHECK, BST_CHECKED, 0);
@@ -687,14 +683,14 @@ void createUiControls(HWND hwnd, AppState& app) {
     }
 
     // Bottom buttons (y = 462)
-    app.btnMute = CreateWindowExW(0, L"BUTTON", L"静音切换", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 18, 460, 140, 32,
-                                  hwnd, reinterpret_cast<HMENU>(ID_BTN_MUTE), app.hInst, nullptr);
-    app.btnRefresh = CreateWindowExW(0, L"BUTTON", L"刷新设备", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 172, 460, 140,
-                                     32, hwnd, reinterpret_cast<HMENU>(ID_BTN_REFRESH), app.hInst, nullptr);
-    app.btnTray = CreateWindowExW(0, L"BUTTON", L"隐藏到托盘", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 326, 460, 140, 32,
-                                  hwnd, reinterpret_cast<HMENU>(ID_BTN_TRAY), app.hInst, nullptr);
+    HWND btnMute = CreateWindowExW(0, L"BUTTON", L"静音切换", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 18, 460, 140, 32,
+                                   hwnd, reinterpret_cast<HMENU>(ID_BTN_MUTE), app.hInst, nullptr);
+    HWND btnRefresh = CreateWindowExW(0, L"BUTTON", L"刷新设备", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 172, 460, 140,
+                                      32, hwnd, reinterpret_cast<HMENU>(ID_BTN_REFRESH), app.hInst, nullptr);
+    HWND btnTray = CreateWindowExW(0, L"BUTTON", L"隐藏到托盘", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 326, 460, 140,
+                                   32, hwnd, reinterpret_cast<HMENU>(ID_BTN_TRAY), app.hInst, nullptr);
 
-    for (HWND b : {app.btnMute, app.btnRefresh, app.btnTray}) {
+    for (HWND b : {btnMute, btnRefresh, btnTray}) {
         SendMessageW(b, WM_SETFONT, reinterpret_cast<WPARAM>(app.hFont), TRUE);
     }
 }
@@ -1101,7 +1097,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow) 
     DeleteObject(app.hBrBg);
     DeleteObject(app.hBrCard);
     DestroyIcon(app.hIcon);
-    g_app = nullptr;
     if (hMutex) CloseHandle(hMutex);
+    g_app = nullptr;
     return 0;
 }
