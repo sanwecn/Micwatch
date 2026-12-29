@@ -1,15 +1,25 @@
 package android.app;
 
 import android.content.Context;
+import android.content.Intent;
+import android.os.IBinder;
 
 import java.util.concurrent.atomic.AtomicInteger;
 
 public abstract class Service extends Context {
+    public static final int START_STICKY = 1;
+
     public final AtomicInteger stopForegroundCalls = new AtomicInteger(0);
     public final AtomicInteger onDestroyCalls = new AtomicInteger(0);
     public final AtomicInteger startForegroundCalls = new AtomicInteger(0);
 
     public void onCreate() {}
+
+    public abstract IBinder onBind(Intent intent);
+
+    public int onStartCommand(Intent intent, int flags, int startId) {
+        return START_STICKY;
+    }
 
     public void onDestroy() {
         onDestroyCalls.incrementAndGet();
