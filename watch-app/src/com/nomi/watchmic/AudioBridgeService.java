@@ -68,6 +68,8 @@ public class AudioBridgeService extends Service {
         void onConnectionChanged(boolean connected);
         void onAudioLevel(float level);
         void onMuteChanged(boolean muted);
+        void onBridgeError(BridgeError error, boolean recoverable);
+        void onBridgeErrorCleared();
     }
 
     public class LocalBinder extends Binder {
@@ -83,6 +85,8 @@ public class AudioBridgeService extends Service {
     private volatile boolean muted = false;
     private volatile float micGain = 24.0f; // 6.0 .. 50.0 calibrated for Mi Watch -45dBFS MEMS mic
     private volatile boolean connected = false;
+    private volatile BridgeError activeError = null;
+    private volatile boolean activeErrorRecoverable = false;
     private volatile float lastSpkVis = 0f;
     private volatile long lastSpkActiveMs = 0L;
     private float echoReleaseGain = 1.0f;
@@ -124,8 +128,19 @@ public class AudioBridgeService extends Service {
     private AudioManager audioManager;
     private int savedAudioMode = AudioManager.MODE_NORMAL;
     private boolean savedSpeakerphone = false;
+    private final Object powerLockGuard = new Object();
     private PowerManager.WakeLock wakeLock;
     private WifiManager.WifiLock wifiLock;
+
+    private final Object btReceiverLock = new Object();
+    private final AtomicBoolean waitingForBluetooth = new AtomicBoolean(false);
+    private boolean btStateReceiverRegistered = false;
+    private final BroadcastReceiver btStateReceiver = new BroadcastReceiver() {
+        @Override
+        public void onReceive(Context context, Intent intent) {
+            handleBluetoothStateIntent(intent);
+        }
+    };
 
     private volatile int cachedBatteryPct = 100;
     private boolean batteryReceiverRegistered = false;
@@ -172,6 +187,8 @@ public class AudioBridgeService extends Service {
     @Override
     public void onDestroy() {
         destroying.set(true);
+        waitingForBluetooth.set(false);
+        unregisterBluetoothReceiver();
         if (batteryReceiverRegistered) {
             batteryReceiverRegistered = false;
             try {
@@ -204,6 +221,18 @@ public class AudioBridgeService extends Service {
 
     public boolean isConnected() {
         return connected;
+    }
+
+    public Mode getCurrentMode() {
+        return currentMode;
+    }
+
+    public BridgeError getActiveError() {
+        return activeError;
+    }
+
+    public boolean isActiveErrorRecoverable() {
+        return activeErrorRecoverable;
     }
 
     public void setMuted(boolean m) {
@@ -285,11 +314,13 @@ public class AudioBridgeService extends Service {
         running.set(true);
 
         startForeground(NOTIF_ID, buildNotification("正在运行: " + mode.label));
-        if (wakeLock != null && !wakeLock.isHeld()) {
-            wakeLock.acquire();
-        }
-        if ((mode == Mode.WIFI || mode == Mode.WIFI_MIC) && wifiLock != null && !wifiLock.isHeld()) {
-            wifiLock.acquire();
+        synchronized (powerLockGuard) {
+            if (wakeLock != null && !wakeLock.isHeld()) {
+                wakeLock.acquire();
+            }
+            if ((mode == Mode.WIFI || mode == Mode.WIFI_MIC) && wifiLock != null && !wifiLock.isHeld()) {
+                wifiLock.acquire();
+            }
         }
 
         if (mode == Mode.USB) {
@@ -307,18 +338,7 @@ public class AudioBridgeService extends Service {
         }
     }
 
-    /**
-     * Non-blocking stop signal safe for the Android main thread: invalidates the current session,
-     * closes active sockets to unblock I/O, and interrupts worker threads without acquiring the
-     * service monitor lock or calling Thread.join().
-     */
-    private void signalStopNonBlocking() {
-        sessionGen.incrementAndGet();
-        running.set(false);
-        currentMode = Mode.NONE;
-        notifyConnected(false);
-        notifyLevel(0f);
-
+    private void closeActiveSockets() {
         closeQuietly(usbClientSocket);
         usbClientSocket = null;
         synchronized (usbServerLock) {
@@ -335,15 +355,78 @@ public class AudioBridgeService extends Service {
         udpDownlinkSocket = null;
         closeQuietly(udpDiscoverySocket);
         udpDiscoverySocket = null;
+    }
 
+    private void interruptAllWorkers() {
         interruptQuietly(usbSessionThread);
         interruptQuietly(workerThread);
         interruptQuietly(downlinkThread);
         interruptQuietly(discoveryThread);
     }
 
+    private void releasePowerLocks() {
+        synchronized (powerLockGuard) {
+            if (wifiLock != null && wifiLock.isHeld()) {
+                wifiLock.release();
+            }
+            if (wakeLock != null && wakeLock.isHeld()) {
+                wakeLock.release();
+            }
+        }
+    }
+
+    /**
+     * Centralized fatal session failure path: guards against stale session generations,
+     * closes active sockets, releases WakeLock/WifiLock, stops foreground mode, and notifies UI.
+     */
+    void failSession(final int gen, final BridgeError error) {
+        failSession(gen, error, error != null && error.defaultRecoverable);
+    }
+
+    void failSession(final int gen, final BridgeError error, final boolean recoverable) {
+        if (destroying.get() || error == null) return;
+        if (!sessionGen.compareAndSet(gen, gen + 1)) {
+            return;
+        }
+        running.set(false);
+        currentMode = Mode.NONE;
+        waitingForBluetooth.set(false);
+        unregisterBluetoothReceiver();
+
+        closeActiveSockets();
+        interruptAllWorkers();
+        wifiPeerAddress = null;
+        restoreAudioRouting();
+        releasePowerLocks();
+        if (!destroying.get()) {
+            stopForeground(true);
+        }
+        notifyConnected(false);
+        notifyLevel(0f);
+        notifyBridgeError(error, recoverable);
+    }
+
+    /**
+     * Non-blocking stop signal safe for the Android main thread: invalidates the current session,
+     * closes active sockets to unblock I/O, and interrupts worker threads without acquiring the
+     * service monitor lock or calling Thread.join().
+     */
+    private void signalStopNonBlocking() {
+        sessionGen.incrementAndGet();
+        running.set(false);
+        currentMode = Mode.NONE;
+        waitingForBluetooth.set(false);
+        notifyConnected(false);
+        notifyLevel(0f);
+
+        closeActiveSockets();
+        interruptAllWorkers();
+    }
+
     private synchronized void stopBridgeInternal() {
+        unregisterBluetoothReceiver();
         signalStopNonBlocking();
+        clearBridgeError();
 
         interruptAndJoinQuietly(usbSessionThread, 1500);
         interruptAndJoinQuietly(workerThread, 1500);
@@ -356,13 +439,7 @@ public class AudioBridgeService extends Service {
         wifiPeerAddress = null;
 
         restoreAudioRouting();
-
-        if (wifiLock != null && wifiLock.isHeld()) {
-            wifiLock.release();
-        }
-        if (wakeLock != null && wakeLock.isHeld()) {
-            wakeLock.release();
-        }
+        releasePowerLocks();
         if (!destroying.get()) {
             stopForeground(true);
         }
@@ -476,10 +553,76 @@ public class AudioBridgeService extends Service {
 
     // ==================== MODE 3: BLUETOOTH PURE MIC (SPP, 20ms FRAMES) ====================
 
-    private void runBluetoothLoop(final int gen) {
-        BluetoothAdapter adapter = BluetoothAdapter.getDefaultAdapter();
-        if (adapter == null || !adapter.isEnabled()) {
-            notifyConnected(false);
+    BluetoothAdapter getBluetoothAdapter() {
+        return BluetoothAdapter.getDefaultAdapter();
+    }
+
+    private void registerBluetoothReceiverLocked() {
+        if (btStateReceiverRegistered || destroying.get()) return;
+        try {
+            registerReceiver(btStateReceiver, new IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED));
+            btStateReceiverRegistered = true;
+        } catch (Exception e) {
+            Log.w(TAG, "BT state receiver register error: " + e.getMessage());
+        }
+    }
+
+    private void unregisterBluetoothReceiver() {
+        synchronized (btReceiverLock) {
+            if (!btStateReceiverRegistered) return;
+            btStateReceiverRegistered = false;
+            try {
+                unregisterReceiver(btStateReceiver);
+            } catch (IllegalArgumentException ignored) {}
+        }
+    }
+
+    private void enterBluetoothWaitingState(final int gen, final BluetoothAdapter adapter) {
+        synchronized (btReceiverLock) {
+            if (!isSessionActive(gen) || destroying.get()) return;
+            waitingForBluetooth.set(true);
+            registerBluetoothReceiverLocked();
+        }
+        releasePowerLocks();
+        if (!destroying.get()) {
+            stopForeground(true);
+        }
+        notifyConnected(false);
+        notifyLevel(0f);
+        notifyBridgeError(BridgeError.BLUETOOTH_DISABLED, true);
+
+        // Guard against Bluetooth turning on between initial check and receiver registration
+        if (adapter != null && adapter.isEnabled()) {
+            onBluetoothTurnedOn();
+        }
+    }
+
+    void handleBluetoothStateIntent(Intent intent) {
+        if (intent == null) return;
+        int state = intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR);
+        if (state == BluetoothAdapter.STATE_ON) {
+            onBluetoothTurnedOn();
+        }
+    }
+
+    private void onBluetoothTurnedOn() {
+        unregisterBluetoothReceiver();
+        if (!destroying.get()
+                && waitingForBluetooth.compareAndSet(true, false)
+                && currentMode == Mode.BLUETOOTH) {
+            clearBridgeError();
+            startMode(Mode.BLUETOOTH);
+        }
+    }
+
+    void runBluetoothLoop(final int gen) {
+        BluetoothAdapter adapter = getBluetoothAdapter();
+        if (adapter == null) {
+            failSession(gen, BridgeError.BLUETOOTH_UNAVAILABLE, false);
+            return;
+        }
+        if (!adapter.isEnabled()) {
+            enterBluetoothWaitingState(gen, adapter);
             return;
         }
         while (isSessionActive(gen)) {
@@ -518,6 +661,10 @@ public class AudioBridgeService extends Service {
             } catch (Exception e) {
                 if (isSessionActive(gen)) {
                     Log.w(TAG, "BT loop err: " + e.getMessage());
+                    if (!adapter.isEnabled()) {
+                        enterBluetoothWaitingState(gen, adapter);
+                        return;
+                    }
                 }
             } finally {
                 closeQuietly(server);
@@ -575,43 +722,28 @@ public class AudioBridgeService extends Service {
 
         int samples = Protocol.frameSamples(sampleRate, frameMs);
         int frameBytes = samples * 2;
-        int minBuf = AudioRecord.getMinBufferSize(
-                sampleRate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT);
-        int bufSize = Math.max(minBuf * 2, frameBytes * 4);
 
         AudioRecord recorder = null;
         try {
             setThreadPriorityQuietly(Process.THREAD_PRIORITY_URGENT_AUDIO);
-            // Retry briefly if audio HAL is still releasing previous mode's AudioRecord
-            for (int attempt = 0; attempt < 3 && isSessionActive(gen) && sessionAlive.get(); attempt++) {
-                AudioRecord candidate = new AudioRecord(
-                        MediaRecorder.AudioSource.MIC,
-                        sampleRate,
-                        AudioFormat.CHANNEL_IN_MONO,
-                        AudioFormat.ENCODING_PCM_16BIT,
-                        bufSize);
-                if (candidate.getState() != AudioRecord.STATE_INITIALIZED) {
-                    candidate.release();
-                    candidate = new AudioRecord(
-                            MediaRecorder.AudioSource.DEFAULT,
-                            sampleRate,
-                            AudioFormat.CHANNEL_IN_MONO,
-                            AudioFormat.ENCODING_PCM_16BIT,
-                            bufSize);
-                }
-                if (candidate.getState() == AudioRecord.STATE_INITIALIZED) {
-                    recorder = candidate;
-                    break;
-                }
-                candidate.release();
-                sleepQuietly(120);
-            }
+            recorder = createAudioRecordWithRetry(sampleRate, frameBytes, gen, sessionAlive);
             if (recorder == null) {
                 Log.e(TAG, "AudioRecord init failed for " + sampleRate + "Hz");
+                if (isSessionActive(gen) && sessionAlive.get()) {
+                    failSession(gen, BridgeError.AUDIO_INIT_FAILED, true);
+                }
                 return;
             }
 
-            recorder.startRecording();
+            try {
+                recorder.startRecording();
+            } catch (RuntimeException e) {
+                Log.e(TAG, "AudioRecord startRecording failed: " + e.getMessage());
+                if (isSessionActive(gen) && sessionAlive.get()) {
+                    failSession(gen, BridgeError.AUDIO_INIT_FAILED, true);
+                }
+                return;
+            }
             short[] pcmShorts = new short[samples];
             byte[] audioPacket = new byte[8 + frameBytes];
             audioPacket[0] = Protocol.MAGIC_0;
@@ -702,49 +834,62 @@ public class AudioBridgeService extends Service {
         AudioTrack player = null;
 
         try {
-            udpUplinkSocket = new DatagramSocket();
-            udpUplinkSocket.setBroadcast(true);
+            try {
+                udpUplinkSocket = new DatagramSocket();
+                udpUplinkSocket.setBroadcast(true);
 
-            udpDownlinkSocket = new DatagramSocket(null);
-            udpDownlinkSocket.setReuseAddress(true);
-            udpDownlinkSocket.bind(new InetSocketAddress(Protocol.UDP_DOWNLINK_PORT));
-            udpDownlinkSocket.setSoTimeout(500);
-
-            udpDiscoverySocket = new DatagramSocket(null);
-            udpDiscoverySocket.setReuseAddress(true);
-            udpDiscoverySocket.bind(new InetSocketAddress(Protocol.UDP_DISCOVERY_PORT));
-            udpDiscoverySocket.setBroadcast(true);
-            udpDiscoverySocket.setSoTimeout(800);
-
-            int minRec = AudioRecord.getMinBufferSize(
-                    sampleRate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT);
-            recorder = new AudioRecord(
-                    MediaRecorder.AudioSource.MIC,
-                    sampleRate,
-                    AudioFormat.CHANNEL_IN_MONO,
-                    AudioFormat.ENCODING_PCM_16BIT,
-                    Math.max(minRec * 2, frameBytes * 4));
-
-            if (duplex) {
-                int minPlay = AudioTrack.getMinBufferSize(
-                        sampleRate, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT);
-                int playBufBytes = Math.max(minPlay, frameBytes * 2);
-                AudioAttributes attrs = new AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_MEDIA)
-                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                        .build();
-                AudioFormat playFmt = new AudioFormat.Builder()
-                        .setSampleRate(sampleRate)
-                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                        .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
-                        .build();
-                player = createWifiAudioTrack(attrs, playFmt, playBufBytes);
-                Log.i(TAG, "Wi-Fi AudioTrack ready: perfMode=" + player.getPerformanceMode()
-                        + " bufBytes=" + playBufBytes
-                        + " bufFrames=" + player.getBufferSizeInFrames());
-                player.play();
+                udpDownlinkSocket = bindDatagramSocketWithRetry(
+                        Protocol.UDP_DOWNLINK_PORT, 500, false, gen);
+                udpDiscoverySocket = bindDatagramSocketWithRetry(
+                        Protocol.UDP_DISCOVERY_PORT, 800, true, gen);
+            } catch (IOException e) {
+                Log.e(TAG, "Wi-Fi UDP bind failed: " + e.getMessage());
+                if (isSessionActive(gen)) {
+                    failSession(gen, BridgeError.NETWORK_BIND_FAILED, true);
+                }
+                return;
             }
-            recorder.startRecording();
+
+            recorder = createAudioRecordWithRetry(sampleRate, frameBytes, gen, null);
+            if (recorder == null) {
+                Log.e(TAG, "Wi-Fi AudioRecord init failed for " + sampleRate + "Hz");
+                if (isSessionActive(gen)) {
+                    failSession(gen, BridgeError.AUDIO_INIT_FAILED, true);
+                }
+                return;
+            }
+
+            try {
+                if (duplex) {
+                    int minPlay = AudioTrack.getMinBufferSize(
+                            sampleRate, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT);
+                    int playBufBytes = Math.max(minPlay > 0 ? minPlay : frameBytes * 2, frameBytes * 2);
+                    AudioAttributes attrs = new AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_MEDIA)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                            .build();
+                    AudioFormat playFmt = new AudioFormat.Builder()
+                            .setSampleRate(sampleRate)
+                            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                            .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                            .build();
+                    player = createWifiAudioTrack(attrs, playFmt, playBufBytes);
+                    if (player == null || player.getState() != AudioTrack.STATE_INITIALIZED) {
+                        throw new IllegalStateException("Wi-Fi AudioTrack not initialized");
+                    }
+                    Log.i(TAG, "Wi-Fi AudioTrack ready: perfMode=" + player.getPerformanceMode()
+                            + " bufBytes=" + playBufBytes
+                            + " bufFrames=" + player.getBufferSizeInFrames());
+                    player.play();
+                }
+                recorder.startRecording();
+            } catch (RuntimeException e) {
+                Log.e(TAG, "Wi-Fi audio init/start failed: " + e.getMessage());
+                if (isSessionActive(gen)) {
+                    failSession(gen, BridgeError.AUDIO_INIT_FAILED, true);
+                }
+                return;
+            }
 
             discoveryThread = new Thread(() -> runWifiDiscoveryLoop(gen), "NomiWiFiDisc");
             discoveryThread.start();
@@ -839,6 +984,9 @@ public class AudioBridgeService extends Service {
             }
         } catch (Exception e) {
             Log.e(TAG, "Wi-Fi loop error: " + e.getMessage());
+            if (isSessionActive(gen)) {
+                failSession(gen, BridgeError.AUDIO_INIT_FAILED, true);
+            }
         } finally {
             setThreadPriorityQuietly(Process.THREAD_PRIORITY_DEFAULT);
             if (recorder != null) {
@@ -1023,6 +1171,86 @@ public class AudioBridgeService extends Service {
         } catch (Exception ignored) {}
     }
 
+    AudioRecord instantiateAudioRecord(int audioSource, int sampleRate, int bufSize) {
+        return new AudioRecord(
+                audioSource,
+                sampleRate,
+                AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT,
+                bufSize);
+    }
+
+    int getMinAudioRecordBufferSize(int sampleRate) {
+        return AudioRecord.getMinBufferSize(
+                sampleRate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT);
+    }
+
+    /**
+     * Shared AudioRecord initialization helper with STATE_INITIALIZED validation,
+     * up to 3 retry attempts, and MediaRecorder.AudioSource.DEFAULT fallback.
+     */
+    AudioRecord createAudioRecordWithRetry(
+            int sampleRate, int frameBytes, int gen, AtomicBoolean sessionAlive) {
+        int minBuf = getMinAudioRecordBufferSize(sampleRate);
+        int bufSize = Math.max(minBuf > 0 ? minBuf * 2 : frameBytes * 4, frameBytes * 4);
+        for (int attempt = 0; attempt < 3 && isSessionActive(gen)
+                && (sessionAlive == null || sessionAlive.get()); attempt++) {
+            AudioRecord candidate = null;
+            try {
+                candidate = instantiateAudioRecord(MediaRecorder.AudioSource.MIC, sampleRate, bufSize);
+            } catch (RuntimeException e) {
+                Log.w(TAG, "AudioRecord(MIC) attempt " + (attempt + 1) + " threw: " + e.getMessage());
+            }
+            if (candidate == null || candidate.getState() != AudioRecord.STATE_INITIALIZED) {
+                if (candidate != null) {
+                    try { candidate.release(); } catch (Exception ignored) {}
+                }
+                candidate = null;
+                try {
+                    candidate = instantiateAudioRecord(MediaRecorder.AudioSource.DEFAULT, sampleRate, bufSize);
+                } catch (RuntimeException e) {
+                    Log.w(TAG, "AudioRecord(DEFAULT) attempt " + (attempt + 1) + " threw: " + e.getMessage());
+                }
+            }
+            if (candidate != null && candidate.getState() == AudioRecord.STATE_INITIALIZED) {
+                return candidate;
+            }
+            if (candidate != null) {
+                try { candidate.release(); } catch (Exception ignored) {}
+            }
+            if (attempt < 2) {
+                sleepQuietly(120);
+            }
+        }
+        return null;
+    }
+
+    private DatagramSocket bindDatagramSocketWithRetry(
+            int port, int soTimeoutMs, boolean broadcast, int gen) throws IOException {
+        IOException lastErr = null;
+        for (int attempt = 0; attempt < 3 && isSessionActive(gen); attempt++) {
+            DatagramSocket sock = null;
+            try {
+                sock = new DatagramSocket(null);
+                sock.setReuseAddress(true);
+                sock.bind(new InetSocketAddress(port));
+                if (broadcast) {
+                    sock.setBroadcast(true);
+                }
+                sock.setSoTimeout(soTimeoutMs);
+                return sock;
+            } catch (IOException e) {
+                closeQuietly(sock);
+                lastErr = e;
+                Log.w(TAG, "UDP bind port " + port + " attempt " + (attempt + 1) + " failed: " + e.getMessage());
+                if (attempt < 2 && isSessionActive(gen)) {
+                    sleepQuietly(120);
+                }
+            }
+        }
+        throw (lastErr != null) ? lastErr : new IOException("UDP bind cancelled on port " + port);
+    }
+
     private AudioTrack createWifiAudioTrack(AudioAttributes attrs, AudioFormat format, int bufferSizeInBytes) {
         AudioTrack track = null;
         try {
@@ -1201,6 +1429,23 @@ public class AudioBridgeService extends Service {
     private void notifyLevel(float level) {
         BridgeCallback cb = callback;
         if (cb != null) cb.onAudioLevel(level);
+    }
+
+    private void notifyBridgeError(BridgeError error, boolean recoverable) {
+        this.activeError = error;
+        this.activeErrorRecoverable = recoverable;
+        BridgeCallback cb = callback;
+        if (cb != null) cb.onBridgeError(error, recoverable);
+    }
+
+    private void clearBridgeError() {
+        boolean hadError = (this.activeError != null);
+        this.activeError = null;
+        this.activeErrorRecoverable = false;
+        if (hadError) {
+            BridgeCallback cb = callback;
+            if (cb != null) cb.onBridgeErrorCleared();
+        }
     }
 
     private void createNotificationChannel() {
