@@ -10,9 +10,9 @@
 
 <p align="center">
   <a href="https://github.com/sanwecn/Micwatch/releases/latest">
-    <img src="https://img.shields.io/badge/Release-v1.4.0%20(APK%20%2B%20EXE)-111827?style=flat-square&logo=github" alt="Latest Release" />
+    <img src="https://img.shields.io/badge/Release-v1.5.0%20(APK%20%2B%20EXE)-111827?style=flat-square&logo=github" alt="Latest Release" />
   </a>
-  <img src="https://img.shields.io/badge/PC%20Companion-342%20KB%20Native%20C%2B%2B20-0f172a?style=flat-square" alt="342 KB Native C++20" />
+  <img src="https://img.shields.io/badge/PC%20Companion-498%20KB%20Native%20C%2B%2B20-0f172a?style=flat-square" alt="498 KB Native C++20" />
   <img src="https://img.shields.io/badge/Wear%20OS-NOMI%20%26%20Bloub%20Cloud-1f87fc?style=flat-square" alt="Wear OS Dual Skins" />
   <img src="https://img.shields.io/badge/Coding%20by-Antigravity-000000?style=flat-square&logo=google" alt="Coding by Antigravity" />
   <img src="https://img.shields.io/badge/License-MIT-334155?style=flat-square" alt="MIT License" />
@@ -34,7 +34,7 @@
     </td>
     <td align="center" width="44%">
       <img src="docs/images/pc-companion.png" alt="Native C++20 PC Companion" width="360" /><br />
-      <sub><strong>原生 C++20 Windows 伴侣（342 KB 单文件）</strong><br />四模切换（含 Wi-Fi 无外放）· <code>config.ini</code> 记忆 · 事件驱动 WASAPI · 0 <code>adb.exe</code> 轮询 · 隐藏托盘零唤醒</sub>
+      <sub><strong>原生 C++20 Windows 伴侣（498 KB 单文件）</strong><br />PerMonitorV2 深色 GDI+ 面板 · 四模自适应折叠 · <code>IMMNotificationClient</code> 热插拔 · 防啸叫门控 · 隐藏托盘零唤醒</sub>
     </td>
   </tr>
 </table>
@@ -43,10 +43,10 @@
 
 ## 一键下载预编译包（免编译）
 
-前往 **[GitHub Releases v1.4.0](https://github.com/sanwecn/Micwatch/releases/tag/v1.4.0)** 直接下载预编译双端安装包，或按文末说明一键从源码编译：
+前往 **[GitHub Releases v1.5.0](https://github.com/sanwecn/Micwatch/releases/tag/v1.5.0)** 直接下载预编译双端安装包（含 `SHA256SUMS.txt` 校验），或按文末说明一键从源码编译：
 
-- **`NomiWatchMic.exe`**（`342 KB`）：Windows 原生 C++20 单文件绿软，无需 Python / 运行库，双击即用（支持 `--minimized` 静默托盘自启，配置自动持久化至 `%APPDATA%\NomiWatchMic\config.ini`，内置四模调度与 WinUSB Bulk 管道自愈）。
-- **`NomiWatchMic.apk`**（`52.5 KB`）：小米手表 / Wear OS (API 26+) 安装包，内置 **NOMI** 与 **Bloub 云朵** 双皮肤，通过 `adb install -r NomiWatchMic.apk` 一键装入。
+- **`NomiWatchMic.exe`**（`498 KB`）：Windows 原生 C++20 单文件绿软，无需 Python / 运行库，双击即用（支持 `--minimized` 静默托盘自启、PerMonitorV2 高分屏深色界面、WASAPI 设备热插拔、三档缓冲预设与丢帧统计、本机试音监听、防啸叫门控与一键导出诊断报告）。
+- **`NomiWatchMic.apk`**（`74.2 KB`）：小米手表 / Wear OS (API 26+) 安装包，内置 **NOMI** 与 **Bloub 云朵** 双皮肤、圆/方表盘适配、手势提示与错误恢复覆盖层、无线省电门控及「仅 USB 底座 / 用户设置常亮」策略，通过 `adb install -r NomiWatchMic.apk` 一键装入。
 
 ### 首次运行前置条件（Windows）
 - **虚拟声卡 VB-Cable（必需）**：下载并安装免费的 [VB-Cable](https://vb-audio.com/Cable/)（解压后以管理员身份运行 `VBCABLE_Setup_x64.exe`），用于将手表拾音安全路由为系统虚拟麦克风 **`CABLE Output (VB-Audio Virtual Cable)`**。未安装时，`NomiWatchMic.exe` 会自动暂停扬声器输出以防止啸叫，并在主窗口顶部提供一键下载与重新检测引导。
@@ -70,7 +70,7 @@ flowchart LR
         BT["蓝牙 SPP 纯麦<br/>非阻塞可取消连接 + 通道缓存"]
     end
 
-    subgraph PC["Windows 原生 C++20 伴侣 (342 KB)"]
+    subgraph PC["Windows 原生 C++20 伴侣 (498 KB)"]
         PI["无锁环形缓冲 + ±0.15% PI 晶振漂移重采样<br/>config.ini 持久化 · System32 安全加载"]
         WASAPI["双路事件驱动 Pro Audio WASAPI<br/>(仅 Wi-Fi 双向按需开启 Loopback)"]
         VBC["VB-Cable 虚拟麦克风<br/>(CABLE Output) · 零泄漏 GDI 托盘"]
@@ -100,7 +100,7 @@ flowchart LR
 
 ### 3. 第一性原理极限优化与安全加固（手表端 + 原生 PC 端）
 - **原生 C++20 PC 伴侣（`pc-companion-native/`）**：
-  - 单一静态编译 `.exe` 仅 **342 KB**，零 Python/NumPy/Pillow/Tk 依赖、零解压冷启动；启动即限制默认 DLL 与 `winusb.dll` 仅从 `System32` 加载，杜绝下载目录 DLL 劫持。
+  - 单一静态编译 `.exe` 仅 **498 KB**，零 Python/NumPy/Pillow/Tk 依赖、零解压冷启动；启动即限制默认 DLL 与 `winusb.dll` 仅从 `System32` 加载，杜绝下载目录 DLL 劫持。
   - **配置持久化与稳定刷新**：连接模式、输出/内录/蓝牙设备选择、增益、降噪与防回声选项自动保存至 `%APPDATA%\NomiWatchMic\config.ini`；点击「刷新设备」按稳定设备 ID / 蓝牙 MAC 还原选中项，设备未变时不中断当前音频流。
   - **双路事件驱动 WASAPI（`Pro Audio` MMCSS）** + **±0.15% PI 晶振漂移微调重采样**：渲染与 Wi-Fi 双向 Loopback 内录均采用 `Pro Audio` 线程优先级与事件驱动等待（驱动不支持时自动回退高精度可等待定时器），全天插底座挂机无定期丢包/爆音/断流。
   - **WinUSB Bulk 管道自愈与蓝牙非阻塞重连**：内置 SetupAPI + 动态 `winusb.dll`（无需管理员权限）看门狗处理 USB `offline` / 丢设备自愈；蓝牙 RFCOMM 改用非阻塞可取消连接与工作通道缓存，切模式或退出程序 < 200ms 瞬时响应。
@@ -116,7 +116,7 @@ flowchart LR
 
 | 指标 | 旧版（Python + PyInstaller） | 极限优化版（原生 C++20 + 优化 APK） | 实测提升 |
 | :--- | :--- | :--- | :--- |
-| PC 伴侣可执行文件体积 | 29.9 MB | **342 KB** | **~90× 更小** |
+| PC 伴侣可执行文件体积 | 29.9 MB | **498 KB** | **~60× 更小** |
 | PC 伴侣冷启动（托盘就绪） | ~2,500–3,500 ms | **183 ms** | **~15×–20× 更快** |
 | PC 托盘后台内存（私有 / RSS） | ~70–110 MB | **2.84 MB 私有（15.9 MB RSS）** | **~25×–35× 更低** |
 | PC 托盘 48kHz 持续推流 CPU | ~3–6% + 14.3 Hz UI 唤醒 | **0.31%（0 次/秒 UI 唤醒）** | **~10×–20× 更低** |
@@ -149,7 +149,7 @@ Micwatch/
 │   │   ├── Mode.java
 │   │   └── Protocol.java
 │   └── build.ps1                    # 一键命令行编译、打包、签名 APK（无需 Android Studio）
-└── pc-companion-native/        # 【推荐】原生 C++20 Windows 伴侣（342 KB 单文件 .exe）
+└── pc-companion-native/        # 【推荐】原生 C++20 Windows 伴侣（498 KB 单文件 .exe）
     ├── src/
     │   ├── main.cpp                 # 深色单色 Win32 控制面板、GDI 缓存、零唤醒托盘、热插拔/休眠事件与单实例锁
     │   ├── config.hpp               # %APPDATA%\NomiWatchMic\config.ini 配置持久化与稳定设备解析
