@@ -125,13 +125,13 @@ void testDynamicUplinkPortFallbackAndUnicastDiscovery() {
     socklen_t watchDiscLen = sizeof(watchDiscAddr);
     assert(getsockname(watchDisc, reinterpret_cast<sockaddr*>(&watchDiscAddr), &watchDiscLen) == 0);
 
-    std::string pcHello = std::string(nomi::DISCOVER_PC_PREFIX)
-                        + std::to_string(fallbackPort) + ":"
-                        + std::to_string(nomi::UDP_DOWNLINK_PORT);
+    std::string pcHello = std::string(nomi::DISCOVER_PC_PREFIX) + std::to_string(fallbackPort) + ":" +
+                          std::to_string(nomi::UDP_DOWNLINK_PORT);
     SOCKET pcDisc = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
     assert(pcDisc != INVALID_SOCKET);
     assert(sendto(pcDisc, pcHello.data(), static_cast<int>(pcHello.size()), 0,
-                  reinterpret_cast<sockaddr*>(&watchDiscAddr), sizeof(watchDiscAddr)) == static_cast<int>(pcHello.size()));
+                  reinterpret_cast<sockaddr*>(&watchDiscAddr),
+                  sizeof(watchDiscAddr)) == static_cast<int>(pcHello.size()));
 
     char discRx[128]{};
     int nDisc = recvfrom(watchDisc, discRx, sizeof(discRx) - 1, 0, nullptr, nullptr);
@@ -163,8 +163,8 @@ void testDynamicUplinkPortFallbackAndUnicastDiscovery() {
     closeSock(watchDisc);
     closeSock(pcUplink);
     closeSock(blocker);
-    std::printf("[PASS] Dynamic UDP uplink port fallback (occupied=%u -> fallback=%u) + unicast probe\n",
-                occupiedPort, fallbackPort);
+    std::printf("[PASS] Dynamic UDP uplink port fallback (occupied=%u -> fallback=%u) + unicast probe\n", occupiedPort,
+                fallbackPort);
 }
 
 } // namespace

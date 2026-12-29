@@ -16,13 +16,8 @@ void testRingBufferWrapAround() {
     nomi::DiagRingBuffer buf;
     constexpr int kTotal = 310;
     for (int i = 0; i < kTotal; ++i) {
-        buf.recordAt(
-            nomi::DiagSeverity::Info,
-            L"TEST",
-            L"EVT_" + std::to_wstring(i),
-            L"msg " + std::to_wstring(i),
-            0ULL,
-            static_cast<uint64_t>(i * 10));
+        buf.recordAt(nomi::DiagSeverity::Info, L"TEST", L"EVT_" + std::to_wstring(i), L"msg " + std::to_wstring(i),
+                     0ULL, static_cast<uint64_t>(i * 10));
     }
     assert(buf.size() == nomi::DiagRingBuffer::kCapacity);
     auto snap = buf.snapshot();
@@ -38,8 +33,8 @@ void testRingBufferWrapAround() {
 void testInterleavedRateLimiting() {
     nomi::DiagRingBuffer buf;
     for (uint64_t t = 0; t < 9000; t += 500) {
-        buf.recordAt(nomi::DiagSeverity::Error, L"WASAPI_RENDER", L"WASAPI_OPEN_FAIL",
-                     L"GetDevice hr=0x88890004", 5000ULL, t);
+        buf.recordAt(nomi::DiagSeverity::Error, L"WASAPI_RENDER", L"WASAPI_OPEN_FAIL", L"GetDevice hr=0x88890004",
+                     5000ULL, t);
     }
     for (uint64_t t = 100; t < 9000; t += 400) {
         buf.recordAt(nomi::DiagSeverity::Error, L"WASAPI_LOOPBACK", L"WASAPI_LOOPBACK_OPEN_FAIL",
@@ -62,8 +57,7 @@ void testActiveErrorSetAndClear() {
     buf.getActiveError(code, summary);
     assert(code.empty() && summary.empty());
 
-    buf.recordAt(nomi::DiagSeverity::Error, L"WIFI", L"UDP_BIND_FAIL",
-                 L"port 19679 WSA=10048", 5000ULL, 1000ULL);
+    buf.recordAt(nomi::DiagSeverity::Error, L"WIFI", L"UDP_BIND_FAIL", L"port 19679 WSA=10048", 5000ULL, 1000ULL);
     buf.getActiveError(code, summary);
     assert(code == L"UDP_BIND_FAIL");
     assert(summary == L"port 19679 WSA=10048");
@@ -76,8 +70,7 @@ void testActiveErrorSetAndClear() {
     buf.getActiveError(code, summary);
     assert(code.empty() && summary.empty());
 
-    buf.recordAt(nomi::DiagSeverity::Warn, L"WIFI", L"UDP_DISC_BIND_FAIL",
-                 L"port 19678 WSA=10048", 5000ULL, 2000ULL);
+    buf.recordAt(nomi::DiagSeverity::Warn, L"WIFI", L"UDP_DISC_BIND_FAIL", L"port 19678 WSA=10048", 5000ULL, 2000ULL);
     buf.getActiveError(code, summary);
     assert(code.empty());
     std::printf("[PASS] testActiveErrorSetAndClear\n");
@@ -91,8 +84,7 @@ void testThreadSafety() {
     for (int t = 0; t < kThreads; ++t) {
         workers.emplace_back([&buf, t]() {
             for (int i = 0; i < kPerThread; ++i) {
-                buf.record(nomi::DiagSeverity::Info, L"T" + std::to_wstring(t),
-                           L"EV", L"n=" + std::to_wstring(i));
+                buf.record(nomi::DiagSeverity::Info, L"T" + std::to_wstring(t), L"EV", L"n=" + std::to_wstring(i));
             }
         });
     }
@@ -108,10 +100,8 @@ void testHresultAndReportFormatting() {
     assert(nomi::formatHresultHex(0x80070005u) == L"0x80070005");
 
     nomi::DiagRingBuffer buf;
-    buf.recordAt(nomi::DiagSeverity::Error, L"WIFI", L"UDP_BIND_FAIL",
-                 L"port 19679 WSA=10048", 5000ULL, 100ULL);
-    buf.recordAt(nomi::DiagSeverity::Error, L"WIFI", L"UDP_BIND_FAIL",
-                 L"port 19679 WSA=10048", 5000ULL, 500ULL);
+    buf.recordAt(nomi::DiagSeverity::Error, L"WIFI", L"UDP_BIND_FAIL", L"port 19679 WSA=10048", 5000ULL, 100ULL);
+    buf.recordAt(nomi::DiagSeverity::Error, L"WIFI", L"UDP_BIND_FAIL", L"port 19679 WSA=10048", 5000ULL, 500ULL);
 
     nomi::DiagReportContext ctx;
     ctx.mode = nomi::ModePref::Wifi;

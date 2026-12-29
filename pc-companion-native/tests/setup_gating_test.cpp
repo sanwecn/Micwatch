@@ -55,35 +55,35 @@ void testAutoRefreshVbCableSelection() {
     };
 
     // Scenario A: First-time user (paused / no saved output), VB-Cable newly installed -> auto-selects CABLE Input
-    int selA = nomi::resolveAutoRefreshOutputSelection(
-        afterInstall, L"", L"", /*wasVbCableFound=*/false, /*nowVbCableFound=*/true);
+    int selA = nomi::resolveAutoRefreshOutputSelection(afterInstall, L"", L"", /*wasVbCableFound=*/false,
+                                                       /*nowVbCableFound=*/true);
     assert(selA == 1);
     assert(afterInstall[selA].id == L"{vbc-1}");
 
     // Scenario B: Unrelated USB headset plugged in while VB-Cable was already present -> preserves active selection
     std::vector<nomi::AudioDeviceInfo> withUsbHeadset = afterInstall;
     withUsbHeadset.push_back({L"{usb-hs}", L"USB Gaming Headset", false});
-    int selB = nomi::resolveAutoRefreshOutputSelection(
-        withUsbHeadset, L"{vbc-1}", L"", /*wasVbCableFound=*/true, /*nowVbCableFound=*/true);
+    int selB = nomi::resolveAutoRefreshOutputSelection(withUsbHeadset, L"{vbc-1}", L"", /*wasVbCableFound=*/true,
+                                                       /*nowVbCableFound=*/true);
     assert(selB == 1);
     assert(withUsbHeadset[selB].id == L"{vbc-1}");
 
     // Scenario C: Unrelated USB headset plugged in while VB-Cable is still absent -> stays paused (-1) if no override
     std::vector<nomi::AudioDeviceInfo> beforePlusUsb = beforeInstall;
     beforePlusUsb.push_back({L"{usb-hs}", L"USB Gaming Headset", false});
-    int selC = nomi::resolveAutoRefreshOutputSelection(
-        beforePlusUsb, L"", L"", /*wasVbCableFound=*/false, /*nowVbCableFound=*/false);
+    int selC = nomi::resolveAutoRefreshOutputSelection(beforePlusUsb, L"", L"", /*wasVbCableFound=*/false,
+                                                       /*nowVbCableFound=*/false);
     assert(selC == -1);
 
     // Scenario D: User explicitly saved a custom physical output device in config.ini -> preserved even when VB-Cable appears
-    int selD = nomi::resolveAutoRefreshOutputSelection(
-        afterInstall, L"{hdmi-1}", L"{hdmi-1}", /*wasVbCableFound=*/false, /*nowVbCableFound=*/true);
+    int selD = nomi::resolveAutoRefreshOutputSelection(afterInstall, L"{hdmi-1}", L"{hdmi-1}",
+                                                       /*wasVbCableFound=*/false, /*nowVbCableFound=*/true);
     assert(selD == 2);
     assert(afterInstall[selD].id == L"{hdmi-1}");
 
     // Scenario E: Saved config device is gone and VB-Cable newly appears -> selects CABLE Input
-    int selE = nomi::resolveAutoRefreshOutputSelection(
-        afterInstall, L"{old-gone}", L"{old-gone}", /*wasVbCableFound=*/false, /*nowVbCableFound=*/true);
+    int selE = nomi::resolveAutoRefreshOutputSelection(afterInstall, L"{old-gone}", L"{old-gone}",
+                                                       /*wasVbCableFound=*/false, /*nowVbCableFound=*/true);
     assert(selE == 1);
     assert(afterInstall[selE].id == L"{vbc-1}");
 
@@ -146,32 +146,26 @@ void testSetupBannerStates() {
 }
 
 void testDisconnectedStatusDetails() {
-    auto usbDockMissingAdb = nomi::formatDisconnectedDetail(
-        nomi::ModePref::Usb, false, true, true, L"", L"");
+    auto usbDockMissingAdb = nomi::formatDisconnectedDetail(nomi::ModePref::Usb, false, true, true, L"", L"");
     assert(usbDockMissingAdb.find(L"USB 底座") != std::wstring::npos);
     assert(usbDockMissingAdb.find(L"adb.exe") != std::wstring::npos);
     assert(usbDockMissingAdb.find(L"正在拉起") == std::wstring::npos);
 
-    auto usbNoDockMissingAdb = nomi::formatDisconnectedDetail(
-        nomi::ModePref::Usb, false, true, false, L"", L"");
+    auto usbNoDockMissingAdb = nomi::formatDisconnectedDetail(nomi::ModePref::Usb, false, true, false, L"", L"");
     assert(usbNoDockMissingAdb.find(L"adb.exe") != std::wstring::npos);
     assert(usbNoDockMissingAdb.find(L"正在拉起") == std::wstring::npos);
 
-    auto usbStarting = nomi::formatDisconnectedDetail(
-        nomi::ModePref::Usb, false, false, false, L"", L"");
+    auto usbStarting = nomi::formatDisconnectedDetail(nomi::ModePref::Usb, false, false, false, L"", L"");
     assert(usbStarting.find(L"正在拉起 ADB 服务") != std::wstring::npos);
 
-    auto autoDockMissingAdb = nomi::formatDisconnectedDetail(
-        nomi::ModePref::Auto, false, true, true, L"", L"");
+    auto autoDockMissingAdb = nomi::formatDisconnectedDetail(nomi::ModePref::Auto, false, true, true, L"", L"");
     assert(autoDockMissingAdb.find(L"USB 底座") != std::wstring::npos);
     assert(autoDockMissingAdb.find(L"adb.exe") != std::wstring::npos);
 
-    auto autoNoDockMissingAdb = nomi::formatDisconnectedDetail(
-        nomi::ModePref::Auto, false, true, false, L"", L"");
+    auto autoNoDockMissingAdb = nomi::formatDisconnectedDetail(nomi::ModePref::Auto, false, true, false, L"", L"");
     assert(autoNoDockMissingAdb == L"自动监听 USB 底座 / Wi-Fi...");
 
-    auto wifiMissingAdb = nomi::formatDisconnectedDetail(
-        nomi::ModePref::Wifi, false, true, true, L"", L"");
+    auto wifiMissingAdb = nomi::formatDisconnectedDetail(nomi::ModePref::Wifi, false, true, true, L"", L"");
     assert(wifiMissingAdb == L"局域网搜索手表 Wi-Fi...");
 
     std::printf("[PASS] disconnected status detail formatting\n");

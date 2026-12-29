@@ -11,12 +11,7 @@ namespace nomi {
 constexpr int kLowBatteryThreshold = 15;
 constexpr int kLowBatteryRearmThreshold = 20;
 
-enum class TrayIconState {
-    Idle = 0,
-    Connected = 1,
-    Muted = 2,
-    LowBattery = 3
-};
+enum class TrayIconState { Idle = 0, Connected = 1, Muted = 2, LowBattery = 3 };
 
 struct TrayAlertDecision {
     bool triggerLowBattery = false;
