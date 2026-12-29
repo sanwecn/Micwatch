@@ -37,6 +37,7 @@ public class ModePickerViewTest {
         testCrownFocusTraversalAndActivation();
         testSetFocusedModeAndKeepScreenOnToggle();
         testTouchClickOnChipFocusesAndToggles();
+        testWifiUnpairFocusAndCallback();
         System.out.println("ModePickerViewTest: all " + passed + " assertions passed.");
     }
 
@@ -178,5 +179,35 @@ public class ModePickerViewTest {
         assertEquals("chip click moves focus to index 0", 0, view.getFocusedIndex());
         assertEquals("chip click toggles skin to BLOUB_CLOUD", Skin.BLOUB_CLOUD, changedSkins.get(0));
         assertEquals("chip text reflects BLOUB_CLOUD", "⇄ " + Skin.BLOUB_CLOUD.label, chip.getText().toString());
+    }
+
+    private static void testWifiUnpairFocusAndCallback() {
+        Context ctx = new Context();
+        ModePickerView view = new ModePickerView(ctx);
+        final int[] unpairCalls = new int[]{0};
+        view.setOnWifiUnpairListener(() -> unpairCalls[0]++);
+
+        TextView unpairView = (TextView) getContentContainer(view).getChildAt(7);
+        assertEquals("unpaired status label", "Wi-Fi 未配对 · 插 USB 自动配对", unpairView.getText().toString());
+
+        view.setFocusedMode(Mode.BLUETOOTH);
+        view.moveFocus(1); // index 5: keepScreenOn
+        view.moveFocus(1); // index 6: wifiUnpair
+        assertEquals("focus reaches FOCUS_WIFI_UNPAIR when listener set",
+                ModePickerView.FOCUS_WIFI_UNPAIR, view.getFocusedIndex());
+        view.moveFocus(1);
+        assertEquals("focus clamps at FOCUS_WIFI_UNPAIR",
+                ModePickerView.FOCUS_WIFI_UNPAIR, view.getFocusedIndex());
+
+        // Activating while unpaired does not fire unpair callback
+        view.activateFocusedItem();
+        assertEquals("unpaired activation does not invoke unpair", 0, unpairCalls[0]);
+
+        // Set paired -> label shows short key fingerprint and activation fires callback
+        view.setWifiPaired(true, "630DCD29");
+        assertEquals("paired status label includes keyId", "Wi-Fi 密钥 630DCD29 · 取消配对",
+                unpairView.getText().toString());
+        view.activateFocusedItem();
+        assertEquals("paired activation invokes unpair once", 1, unpairCalls[0]);
     }
 }

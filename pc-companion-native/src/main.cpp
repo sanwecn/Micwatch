@@ -80,6 +80,8 @@ enum ControlIds : int {
     ID_BTN_SETUP_VBCABLE = 127,
     ID_BTN_SETUP_ADB = 128,
     ID_BTN_SETUP_WIFI = 129,
+    ID_BTN_WIFI_ROTATE_KEY = 130,
+    ID_BTN_WIFI_UNPAIR = 131,
     ID_TRAY_SHOW = 201,
     ID_TRAY_MUTE = 202,
     ID_TRAY_EXIT = 203,
@@ -809,6 +811,10 @@ struct AppState {
     HWND lblWifiPort = nullptr, edWifiPort = nullptr;
     HWND btnWifiApply = nullptr;
     HWND lblWifiBind = nullptr, cbWifiBind = nullptr;
+    HWND lblWifiPair = nullptr, lblWifiPairStatus = nullptr;
+    HWND btnWifiRotateKey = nullptr, btnWifiUnpair = nullptr;
+    std::wstring lastWifiPairStatusText;
+    int lastBtnWifiUnpairEnabled = -1;
 
     // Audio controls
     HWND lblAudioTitle = nullptr;
@@ -1339,7 +1345,9 @@ void applyAdaptiveLayout(AppState& app, bool force = false, const RECT* dpiSugge
             hidingFocused = hidingFocused || isWindowOrChildFocused(app.edWifiIp, focused) ||
                             isWindowOrChildFocused(app.edWifiPort, focused) ||
                             isWindowOrChildFocused(app.btnWifiApply, focused) ||
-                            isWindowOrChildFocused(app.cbWifiBind, focused);
+                            isWindowOrChildFocused(app.cbWifiBind, focused) ||
+                            isWindowOrChildFocused(app.btnWifiRotateKey, focused) ||
+                            isWindowOrChildFocused(app.btnWifiUnpair, focused);
         }
         if (!layout.showSpeaker) {
             hidingFocused = hidingFocused || isWindowOrChildFocused(app.cbLoop, focused) ||
@@ -1362,7 +1370,7 @@ void applyAdaptiveLayout(AppState& app, bool force = false, const RECT* dpiSugge
         SendMessageW(app.hwnd, WM_SETREDRAW, FALSE, 0);
     }
 
-    HDWP hdwp = BeginDeferWindowPos(40);
+    HDWP hdwp = BeginDeferWindowPos(48);
     auto place = [&](HWND ctl, const nomi::UiRect& r, bool show) {
         if (!ctl) return;
         UINT flags =
@@ -1404,6 +1412,10 @@ void applyAdaptiveLayout(AppState& app, bool force = false, const RECT* dpiSugge
     place(app.btnWifiApply, layout.btnWifiApply, layout.showWifi);
     place(app.lblWifiBind, layout.lblWifiBind, layout.showWifi);
     place(app.cbWifiBind, layout.cbWifiBind, layout.showWifi);
+    place(app.lblWifiPair, layout.lblWifiPair, layout.showWifi);
+    place(app.lblWifiPairStatus, layout.lblWifiPairStatus, layout.showWifi);
+    place(app.btnWifiRotateKey, layout.btnWifiRotateKey, layout.showWifi);
+    place(app.btnWifiUnpair, layout.btnWifiUnpair, layout.showWifi);
 
     place(app.lblAudioTitle, layout.lblAudioTitle, true);
     place(app.lblOut, layout.lblOut, true);
@@ -1485,6 +1497,26 @@ void syncUiFromStatus(AppState& app, bool invalidateIfVisible) {
                                 : (app.lastConnectedTransport + L" 连接意外中断，正在等待重新连接。");
         showTrayWarningBalloon(app, L"Micwatch · 连接已断开", body.c_str());
         flashWindowOnDisconnect(app);
+    }
+
+    // Wi-Fi pairing status & unpair button enabled state
+    if (app.lblWifiPairStatus) {
+        std::wstring pairText = L"未配对 (请插 USB)";
+        if (st.wifiPaired) {
+            std::wstring shortId = (st.wifiKeyIdHex.size() > 8) ? st.wifiKeyIdHex.substr(0, 8) : st.wifiKeyIdHex;
+            pairText = shortId.empty() ? L"已配对 (加密)" : (L"已配对 (" + shortId + L")");
+        }
+        if (app.lastWifiPairStatusText != pairText) {
+            app.lastWifiPairStatusText = pairText;
+            SetWindowTextW(app.lblWifiPairStatus, pairText.c_str());
+        }
+    }
+    if (app.btnWifiUnpair) {
+        const int wantUnpairEnabled = st.wifiPaired ? 1 : 0;
+        if (app.lastBtnWifiUnpairEnabled != wantUnpairEnabled) {
+            app.lastBtnWifiUnpairEnabled = wantUnpairEnabled;
+            EnableWindow(app.btnWifiUnpair, st.wifiPaired ? TRUE : FALSE);
+        }
     }
 
     // Mute button enabled state & label (#60)
@@ -2243,6 +2275,13 @@ void createUiControls(HWND hwnd, AppState& app) {
     app.lblWifiBind = mkLabel(L"绑定网卡:");
     app.cbWifiBind = mkCombo(ID_COMBO_WIFI_BIND);
 
+    app.lblWifiPair = mkLabel(L"Wi-Fi 加密:");
+    app.lblWifiPairStatus = mkLabel(L"未配对 (请插 USB)");
+    app.btnWifiRotateKey =
+        mkButton(ID_BTN_WIFI_ROTATE_KEY, L"轮换密钥", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON);
+    app.btnWifiUnpair =
+        mkButton(ID_BTN_WIFI_UNPAIR, L"取消配对", WS_CHILD | WS_VISIBLE | WS_DISABLED | WS_TABSTOP | BS_PUSHBUTTON);
+
     // Audio settings section
     app.lblAudioTitle = mkLabel(L"音频设置", FontKind::Bold);
 
@@ -2755,6 +2794,8 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 case ID_BTN_EXPORT_DIAG:
                 case ID_BTN_TRAY:
                 case ID_BTN_WIFI_APPLY:
+                case ID_BTN_WIFI_ROTATE_KEY:
+                case ID_BTN_WIFI_UNPAIR:
                     if (cd->dwDrawStage == CDDS_PREPAINT) {
                         return drawCustomPushButton(*cd, *app, false);
                     }
@@ -2998,6 +3039,26 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         case ID_BTN_WIFI_APPLY:
             if (code == BN_CLICKED) {
                 applyManualWifiSettingsFromUi(*app);
+            }
+            break;
+
+        case ID_BTN_WIFI_ROTATE_KEY:
+            if (code == BN_CLICKED) {
+                bool usbSynced = app->engine.rotateWifiKey();
+                if (usbSynced) {
+                    setValidationHint(*app, L"已轮换 Wi-Fi 密钥并通过 USB 自动同步至手表");
+                } else {
+                    setValidationHint(*app, L"已生成新 Wi-Fi 密钥，请通过 USB 连接手表完成自动同步");
+                }
+                syncUiFromStatus(*app, true);
+            }
+            break;
+
+        case ID_BTN_WIFI_UNPAIR:
+            if (code == BN_CLICKED) {
+                app->engine.unpairWifi();
+                setValidationHint(*app, L"已取消 Wi-Fi 配对并清除密钥，重新插 USB 可自动配对");
+                syncUiFromStatus(*app, true);
             }
             break;
 

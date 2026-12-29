@@ -19,6 +19,8 @@ SERVICE_FILES+=(
     "$SCRIPT_DIR/src/com/nomi/watchmic/Protocol.java"
     "$SCRIPT_DIR/src/com/nomi/watchmic/BridgeError.java"
     "$SCRIPT_DIR/src/com/nomi/watchmic/WatchPolicy.java"
+    "$SCRIPT_DIR/src/com/nomi/watchmic/WifiCrypto.java"
+    "$SCRIPT_DIR/src/com/nomi/watchmic/WifiKeyStore.java"
     "$SCRIPT_DIR/src/com/nomi/watchmic/AudioBridgeService.java"
 )
 
@@ -28,18 +30,20 @@ SERVICE_TESTS=(
     PowerAndUsbGuardTest
     AudioBridgeServiceErrorTest
     WifiPairingTest
+    UsbPeerUidAuthTest
+    WifiCryptoTest
 )
 
 for test_name in "${SERVICE_TESTS[@]}"; do
     SERVICE_FILES+=("$SCRIPT_DIR/test/com/nomi/watchmic/${test_name}.java")
 done
 
-echo "[1/12] Compiling watch-app service & policy JVM tests (JDK --release 8)..."
+echo "[1/14] Compiling watch-app service & policy JVM tests (JDK --release 8)..."
 javac --release 8 -encoding UTF-8 -d "$SERVICE_OUT_DIR" "${SERVICE_FILES[@]}"
 
 STEP=2
 for test_name in "${SERVICE_TESTS[@]}"; do
-    echo "[$STEP/12] Running ${test_name}..."
+    echo "[$STEP/14] Running ${test_name}..."
     java -cp "$SERVICE_OUT_DIR" "com.nomi.watchmic.${test_name}"
     STEP=$((STEP + 1))
 done
@@ -70,14 +74,14 @@ for test_name in "${UI_TESTS[@]}"; do
     UI_FILES+=("$SCRIPT_DIR/test/com/nomi/watchmic/${test_name}.java")
 done
 
-echo "[$STEP/12] Compiling watch-app UI & geometry JVM tests (JDK --release 8)..."
+echo "[$STEP/14] Compiling watch-app UI & geometry JVM tests (JDK --release 8)..."
 javac --release 8 -encoding UTF-8 -d "$UI_OUT_DIR" "${UI_FILES[@]}"
 STEP=$((STEP + 1))
 
 for test_name in "${UI_TESTS[@]}"; do
-    echo "[$STEP/12] Running ${test_name}..."
+    echo "[$STEP/14] Running ${test_name}..."
     java -cp "$UI_OUT_DIR" "com.nomi.watchmic.${test_name}"
     STEP=$((STEP + 1))
 done
 
-echo "ALL 10 WATCH-APP JVM TEST SUITES PASSED!"
+echo "ALL 12 WATCH-APP JVM TEST SUITES PASSED!"

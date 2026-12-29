@@ -3,7 +3,9 @@ package com.nomi.watchmic;
 import java.util.UUID;
 
 public final class Protocol {
-    public static final int TCP_USB_PORT = 19681;
+    public static final String USB_SOCKET_NAME = "nomi_watchmic_usb";
+    // Android Process.SHELL_UID (AID_SHELL, used by adbd); defined explicitly for API 28 SDK compatibility.
+    public static final int USB_SHELL_UID = 2000;
     public static final int UDP_DISCOVERY_PORT = 19678;
     public static final int UDP_UPLINK_PORT = 19679;
     public static final int UDP_DOWNLINK_PORT = 19680;
@@ -18,9 +20,24 @@ public final class Protocol {
     public static final byte TYPE_SPK_AUDIO = 0x02;
     public static final byte TYPE_CTRL = 0x03;
     public static final byte TYPE_HEARTBEAT = 0x04; // Also used for DTX silence/mute keepalive
+    public static final byte TYPE_KEY_SYNC = 0x05;  // USB loopback-only 256-bit Wi-Fi PSK sync
 
     public static final byte FLAG_MUTED = 0x01;
     public static final byte FLAG_DUPLEX = 0x02;
+
+    // Wi-Fi per-packet AES-256-GCM framing & handshake constants
+    public static final byte WIFI_CRYPTO_VERSION = 0x01;
+    public static final int WIFI_CRYPTO_HEADER_LEN = 10;       // version(1) + type(1) + counter(8) [AAD]
+    public static final int WIFI_CRYPTO_INNER_HEADER_LEN = 5;  // flags(1) + batt(1) + srKhz(1) + seq(2)
+    public static final int WIFI_CRYPTO_TAG_LEN = 16;          // 128-bit GCM authentication tag
+    public static final int WIFI_CRYPTO_NONCE_LEN = 12;        // 4-byte direction salt + 8-byte counter BE
+    public static final int WIFI_CRYPTO_KEY_LEN = 32;          // 256-bit AES / PSK
+    public static final int WIFI_CRYPTO_SALT_LEN = 4;          // 32-bit per-direction nonce prefix
+    public static final int WIFI_CRYPTO_HS_NONCE_LEN = 16;     // 128-bit random session handshake nonce
+    public static final int WIFI_CRYPTO_HS_AUTH_LEN = 16;      // 128-bit truncated HMAC-SHA256 authenticator
+    public static final int WIFI_CRYPTO_MIN_PACKET_LEN =
+            WIFI_CRYPTO_HEADER_LEN + WIFI_CRYPTO_INNER_HEADER_LEN + WIFI_CRYPTO_TAG_LEN; // 31 bytes
+    public static final long WIFI_CRYPTO_MAX_COUNTER = 0xFFFFFF00L; // Trigger fresh handshake well before wrap
 
     public static final int SR_USB = 48000;
     public static final int SR_WIFI = 16000;

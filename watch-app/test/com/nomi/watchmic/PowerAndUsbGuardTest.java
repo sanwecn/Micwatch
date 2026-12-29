@@ -544,17 +544,24 @@ public class PowerAndUsbGuardTest {
             int gen = ((AtomicInteger) getField(service, "sessionGen")).get();
             InetAddress loopback = InetAddress.getLoopbackAddress();
 
-            // Connect peer via discovery port update so uplink targets pcPeerSocket
+            // Connect peer with an active encrypted Wi-Fi session so uplink targets pcPeerSocket
+            byte[] psk = WifiCrypto.generatePsk();
+            byte[] wn = WifiCrypto.generateHandshakeNonce();
+            byte[] pn = WifiCrypto.generateHandshakeNonce();
+            WifiCrypto.Session watchSession = new WifiCrypto.Session(psk, wn, pn);
+            WifiCrypto.Session pcSession = new WifiCrypto.Session(psk, wn, pn);
+            setField(service, "wifiCryptoSession", watchSession);
             service.fakeClockMs.set(1000L);
             service.onWifiPeerSeen(loopback, pcPeerSocket.getLocalPort(), gen);
             waitUntil(() -> service.isConnected() && service.testWifiLock.acquireCalls.get() == 1,
                     2000, "Peer connect must acquire wifiLock once");
 
-            // Confirm uplink is actively streaming frames to pcPeerSocket
+            // Confirm uplink is actively streaming encrypted frames to pcPeerSocket
             byte[] rxBuf = new byte[1024];
             DatagramPacket rxPkt = new DatagramPacket(rxBuf, rxBuf.length);
             pcPeerSocket.receive(rxPkt);
-            assertTrue(rxPkt.getLength() >= 6, "Initial uplink packet should be received");
+            assertTrue(rxPkt.getLength() >= Protocol.WIFI_CRYPTO_MIN_PACKET_LEN,
+                    "Initial encrypted uplink packet should be received");
 
             int isHeldAfterConnect = service.testWifiLock.isHeldCalls.get();
 
@@ -588,16 +595,19 @@ public class PowerAndUsbGuardTest {
                     service.maybeRenewWakeLock(gen);
                 }
 
-                // While wakeLock.acquire is blocked (holding lockStateMonitor), send downlink packets and
+                // While wakeLock.acquire is blocked (holding lockStateMonitor), send encrypted downlink packets and
                 // receive uplink packets to prove neither URGENT_AUDIO loop stalls!
                 int downPort = service.boundDownlinkPort.get();
-                byte[] downPayload = new byte[6];
-                downPayload[0] = Protocol.TYPE_HEARTBEAT;
-                DatagramPacket downDp = new DatagramPacket(downPayload, downPayload.length, loopback, downPort);
+                byte[] downWire = new byte[128];
 
                 for (int i = 1; i <= 4; i++) {
                     long pktTime = renewTime + (i * 20L);
                     service.fakeClockMs.set(pktTime);
+                    int downLen = pcSession.encryptDownlinkForTest(
+                            Protocol.TYPE_HEARTBEAT, (byte) 0, (byte) 0, (byte) 16, i, null, 0, 0, downWire);
+                    assertTrue(downLen >= Protocol.WIFI_CRYPTO_MIN_PACKET_LEN,
+                            "Encrypted downlink heartbeat should be built");
+                    DatagramPacket downDp = new DatagramPacket(downWire, downLen, loopback, downPort);
                     pcPeerSocket.send(downDp);
                     final long expectedTs = pktTime;
                     waitUntil(() -> {
@@ -613,7 +623,7 @@ public class PowerAndUsbGuardTest {
                 for (int i = 0; i < 3; i++) {
                     rxPkt.setLength(rxBuf.length);
                     pcPeerSocket.receive(rxPkt);
-                    assertTrue(rxPkt.getLength() >= 6,
+                    assertTrue(rxPkt.getLength() >= Protocol.WIFI_CRYPTO_MIN_PACKET_LEN,
                             "runWifiLoop must keep sending uplink frames while wakeLock.acquire is blocked");
                 }
 

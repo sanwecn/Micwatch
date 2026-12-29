@@ -441,7 +441,7 @@ inline std::string formatAdbRequest(const std::string& req) {
  * Probes attached ADB serial candidates concurrently (up to maxConcurrency, default 4)
  * by connecting to 127.0.0.1:<adbPort> and performing:
  *   1. host:transport:<serial> -> expect "OKAY"
- *   2. tcp:<watchTcpPort>      -> expect "OKAY"
+ *   2. <targetService>         -> expect "OKAY" (e.g. "localabstract:nomi_watchmic_usb")
  *
  * Each candidate has a short per-device timeout (default 500 ms). As soon as any
  * candidate completes both handshakes, all other probe sockets are closed immediately
@@ -449,9 +449,10 @@ inline std::string formatAdbRequest(const std::string& req) {
  */
 template <typename IsCancelledFn>
 std::pair<TransportSocket, std::string>
-probeAdbCandidatesParallel(const std::vector<std::string>& candidates, uint16_t adbPort, uint16_t watchTcpPort,
-                           IsCancelledFn&& isCancelled, uint64_t perDeviceTimeoutMs = 500ULL,
-                           size_t maxConcurrency = 4u, int postConnectTimeoutMs = 2500) {
+probeAdbCandidatesParallel(const std::vector<std::string>& candidates, uint16_t adbPort,
+                           const std::string& targetService, IsCancelledFn&& isCancelled,
+                           uint64_t perDeviceTimeoutMs = 500ULL, size_t maxConcurrency = 4u,
+                           int postConnectTimeoutMs = 2500) {
     constexpr uint64_t kSelectSliceMs = 50ULL;
 #ifdef _WIN32
     constexpr int kSendFlags = 0;
@@ -459,12 +460,12 @@ probeAdbCandidatesParallel(const std::vector<std::string>& candidates, uint16_t 
     constexpr int kSendFlags = MSG_NOSIGNAL;
 #endif
 
-    if (candidates.empty() || isCancelled()) {
+    if (candidates.empty() || targetService.empty() || isCancelled()) {
         return {kInvalidTransportSocket, ""};
     }
 
     const size_t concurrency = (maxConcurrency > 0) ? maxConcurrency : 1u;
-    const std::string tcpReq = formatAdbRequest("tcp:" + std::to_string(watchTcpPort));
+    const std::string serviceReq = formatAdbRequest(targetService);
 
     enum class Phase {
         Connecting,
@@ -636,7 +637,7 @@ probeAdbCandidatesParallel(const std::vector<std::string>& candidates, uint16_t 
                             if (std::memcmp(slot.rxBuf, "OKAY", 4) != 0) {
                                 failed = true;
                             } else if (slot.phase == Phase::ReadingTransportResp) {
-                                slot.txBuf = tcpReq;
+                                slot.txBuf = serviceReq;
                                 slot.txPos = 0;
                                 slot.phase = Phase::SendingTcp;
                             } else {
@@ -672,6 +673,16 @@ probeAdbCandidatesParallel(const std::vector<std::string>& candidates, uint16_t 
 
     closeAllActive();
     return {kInvalidTransportSocket, ""};
+}
+
+template <typename IsCancelledFn>
+std::pair<TransportSocket, std::string>
+probeAdbCandidatesParallel(const std::vector<std::string>& candidates, uint16_t adbPort, uint16_t watchTcpPort,
+                           IsCancelledFn&& isCancelled, uint64_t perDeviceTimeoutMs = 500ULL,
+                           size_t maxConcurrency = 4u, int postConnectTimeoutMs = 2500) {
+    return probeAdbCandidatesParallel(candidates, adbPort, "tcp:" + std::to_string(watchTcpPort),
+                                      std::forward<IsCancelledFn>(isCancelled), perDeviceTimeoutMs, maxConcurrency,
+                                      postConnectTimeoutMs);
 }
 
 } // namespace nomi

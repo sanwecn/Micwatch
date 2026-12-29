@@ -95,6 +95,9 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
             float savedGain = WatchPolicy.parseSavedMicGain(
                     prefs.getFloat(PREF_MIC_GAIN, AudioBridgeService.DEFAULT_MIC_GAIN));
             bridgeService.setMicGain(savedGain);
+            if (modePickerView != null) {
+                modePickerView.setWifiPaired(bridgeService.isWifiPaired(), bridgeService.getWifiKeyIdHex());
+            }
 
             BridgeError existingError = bridgeService.getActiveError();
             if (existingError != null) {
@@ -211,6 +214,12 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
             // Recreate Activity so FLAG_KEEP_SCREEN_ON is only ever applied cleanly in onCreate()
             recreatingForWindowFlag = true;
             recreate();
+        });
+        modePickerView.setOnWifiUnpairListener(() -> {
+            if (bridgeService != null && bridgeService.isWifiPaired()) {
+                bridgeService.unpairWifi();
+                vibratePattern(new long[]{0, 24, 55, 24}, new int[]{0, 200, 0, 200});
+            }
         });
 
         nomiFaceView = createNomiFaceView();
@@ -705,6 +714,15 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
             if (bridgeService != null && bridgeService.getCurrentMode() != Mode.NONE) return;
             activeMode = Mode.NONE;
             showModePickerUi();
+        });
+    }
+
+    @Override
+    public void onWifiPairingChanged(boolean paired, String keyIdHex) {
+        runOnUiThread(() -> {
+            if (modePickerView != null) {
+                modePickerView.setWifiPaired(paired, keyIdHex);
+            }
         });
     }
 

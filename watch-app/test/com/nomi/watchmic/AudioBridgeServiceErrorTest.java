@@ -7,12 +7,12 @@ import android.content.IntentFilter;
 import android.media.AudioManager;
 import android.media.AudioRecord;
 import android.media.MediaRecorder;
+import android.net.LocalServerSocket;
 import android.net.wifi.WifiManager;
 import android.os.PowerManager;
 
 import java.lang.reflect.Field;
 import java.net.DatagramSocket;
-import java.net.ServerSocket;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
@@ -96,7 +96,7 @@ public class AudioBridgeServiceErrorTest {
         ((AtomicInteger) getField(service, "sessionGen")).set(7);
         setField(service, "currentMode", Mode.WIFI);
 
-        ServerSocket usbServer = new ServerSocket(0);
+        LocalServerSocket usbServer = new LocalServerSocket(Protocol.USB_SOCKET_NAME);
         DatagramSocket udpUplink = new DatagramSocket(0);
         setField(service, "usbServerSocket", usbServer);
         setField(service, "udpUplinkSocket", udpUplink);
@@ -109,7 +109,7 @@ public class AudioBridgeServiceErrorTest {
                 "failSession must release wifiLock once");
         assertTrue(service.stopForegroundCalls.get() == 1,
                 "failSession must stop foreground service");
-        assertTrue(usbServer.isClosed() && udpUplink.isClosed(),
+        assertTrue(usbServer.closed.get() && udpUplink.isClosed(),
                 "failSession must close active sockets");
         assertTrue(service.getCurrentMode() == Mode.NONE,
                 "failSession must reset currentMode to NONE");
