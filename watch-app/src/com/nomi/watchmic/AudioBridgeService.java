@@ -6,6 +6,7 @@ import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.app.Service;
 import android.bluetooth.BluetoothAdapter;
+import android.bluetooth.BluetoothManager;
 import android.bluetooth.BluetoothServerSocket;
 import android.bluetooth.BluetoothSocket;
 import android.content.BroadcastReceiver;
@@ -178,7 +179,7 @@ public class AudioBridgeService extends Service {
                 unregisterReceiver(batteryReceiver);
             } catch (IllegalArgumentException ignored) {}
         }
-        stopForeground(true);
+        stopForeground(STOP_FOREGROUND_REMOVE);
         signalStopNonBlocking();
         if (!controlExecutor.isShutdown() && stopPending.compareAndSet(false, true)) {
             try {
@@ -364,7 +365,7 @@ public class AudioBridgeService extends Service {
             wakeLock.release();
         }
         if (!destroying.get()) {
-            stopForeground(true);
+            stopForeground(STOP_FOREGROUND_REMOVE);
         }
     }
 
@@ -477,7 +478,8 @@ public class AudioBridgeService extends Service {
     // ==================== MODE 3: BLUETOOTH PURE MIC (SPP, 20ms FRAMES) ====================
 
     private void runBluetoothLoop(final int gen) {
-        BluetoothAdapter adapter = BluetoothAdapter.getDefaultAdapter();
+        BluetoothManager btManager = getSystemService(BluetoothManager.class);
+        BluetoothAdapter adapter = btManager != null ? btManager.getAdapter() : null;
         if (adapter == null || !adapter.isEnabled()) {
             notifyConnected(false);
             return;

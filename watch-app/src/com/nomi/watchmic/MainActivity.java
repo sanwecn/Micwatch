@@ -117,7 +117,7 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
         // Set KEEP_SCREEN_ON once at creation — never mutate WindowManager.LayoutParams at runtime
         // to avoid Android 9 Wear OS SurfaceFlinger BufferQueue buffer leaks.
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-        vibrator = (Vibrator) getSystemService(Context.VIBRATOR_SERVICE);
+        vibrator = getSystemService(Vibrator.class);
 
         SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
         activeSkin = Skin.fromId(prefs.getString(PREF_SKIN, Skin.NOMI.id));
