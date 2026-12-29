@@ -22,6 +22,9 @@ import android.view.SurfaceView;
 import android.view.ViewConfiguration;
 import android.view.WindowInsets;
 
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
+
 /**
  * NIO NOMI Mate 2.0/3.0 inspired monochrome animation & gesture engine for square and round AMOLED.
  * Rendered on a dedicated SurfaceView + single-owner RenderThread (immune to ViewRootImpl
@@ -67,6 +70,7 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
     static final long SINGLE_TAP_HINT_DURATION_MS = 2600L;
     static final long ONBOARDING_HINT_DURATION_MS = 4000L;
     private static final long WAVE_HELLO_DURATION_MS = 2300L;
+    static final long SURFACE_DESTROY_JOIN_TIMEOUT_MS = 100L;
 
     // Precomputed LUTs (0 calls to Math.pow / per-vertex sin/cos in hot render loop!)
     private static final int HALO_STEPS = 80;
@@ -118,10 +122,38 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
     private Bitmap eyeGlowSprite;
     private final Paint spritePaint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
 
-    private final Object surfaceLock = new Object();
+    private static final class OffscreenBuffer {
+        final int width;
+        final int height;
+        final Bitmap bitmap;
+        final Canvas canvas;
+
+        OffscreenBuffer(int width, int height) {
+            this.width = width;
+            this.height = height;
+            this.bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
+            this.canvas = new Canvas(this.bitmap);
+        }
+
+        void recycle() {
+            if (!bitmap.isRecycled()) {
+                bitmap.recycle();
+            }
+        }
+    }
+
+    final Object surfaceLock = new Object();
+    private final Object lifecycleLock = new Object();
+    private final Object bufferPoolLock = new Object();
+    private final AtomicLong renderGeneration = new AtomicLong(0L);
+    private final AtomicReference<Thread> renderThread = new AtomicReference<>(null);
+    private final AtomicReference<Thread> lastDetachedThread = new AtomicReference<>(null);
+    private OffscreenBuffer cachedOffscreenBuffer;
+    private volatile int surfaceWidth = 0;
+    private volatile int surfaceHeight = 0;
+    private volatile boolean detached = false;
     private volatile boolean surfaceReady = false;
     private volatile boolean running = false;
-    private Thread renderThread;
     private GestureListener gestureListener;
     private final BloubCloudRenderer bloubCloudRenderer = new BloubCloudRenderer();
 
@@ -386,7 +418,16 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
     @Override
     protected void onAttachedToWindow() {
         super.onAttachedToWindow();
+        detached = false;
         requestApplyInsets();
+    }
+
+    @Override
+    protected void onDetachedFromWindow() {
+        detached = true;
+        stopAnimation();
+        recycleCachedOffscreenBuffer();
+        super.onDetachedFromWindow();
     }
 
     @Override
@@ -508,148 +549,285 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
         lastActivityMs = SystemClock.uptimeMillis();
     }
 
+    long getRenderGeneration() {
+        return renderGeneration.get();
+    }
+
     public void startAnimation() {
-        synchronized (surfaceLock) {
+        Thread prev;
+        synchronized (lifecycleLock) {
+            long gen = renderGeneration.incrementAndGet();
             running = true;
             lastFrameMs = SystemClock.uptimeMillis();
             lastActivityMs = lastFrameMs;
-            if (surfaceReady && renderThread == null) {
-                startRenderThreadLocked();
+            prev = renderThread.getAndSet(null);
+            if (prev != null) {
+                lastDetachedThread.set(prev);
             }
+            if (surfaceReady) {
+                startRenderThreadLocked(gen);
+            }
+        }
+        if (prev != null && prev != Thread.currentThread()) {
+            prev.interrupt();
         }
     }
 
     public void stopAnimation() {
-        Thread toJoin;
-        synchronized (surfaceLock) {
+        Thread toInterrupt;
+        synchronized (lifecycleLock) {
             running = false;
-            toJoin = renderThread;
-            renderThread = null;
+            renderGeneration.incrementAndGet();
+            toInterrupt = renderThread.getAndSet(null);
+            if (toInterrupt != null) {
+                lastDetachedThread.set(toInterrupt);
+            }
         }
-        joinRenderThread(toJoin);
+        if (toInterrupt != null && toInterrupt != Thread.currentThread()) {
+            toInterrupt.interrupt();
+        }
     }
 
     @Override
     public void surfaceCreated(SurfaceHolder holder) {
-        synchronized (surfaceLock) {
+        synchronized (lifecycleLock) {
             surfaceReady = true;
-            if (running && renderThread == null) {
-                startRenderThreadLocked();
+            if (running && renderThread.get() == null) {
+                startRenderThreadLocked(renderGeneration.get());
             }
         }
     }
 
     @Override
     public void surfaceChanged(SurfaceHolder holder, int format, int width, int height) {
-        // Canvas dimensions are read dynamically from lockCanvas() each frame
+        surfaceWidth = width;
+        surfaceHeight = height;
+        synchronized (bufferPoolLock) {
+            if (cachedOffscreenBuffer != null
+                    && (cachedOffscreenBuffer.width != width || cachedOffscreenBuffer.height != height)) {
+                cachedOffscreenBuffer.recycle();
+                cachedOffscreenBuffer = null;
+            }
+        }
     }
 
     @Override
     public void surfaceDestroyed(SurfaceHolder holder) {
-        Thread toJoin;
-        synchronized (surfaceLock) {
+        Thread active;
+        Thread detachedThread;
+        synchronized (lifecycleLock) {
             surfaceReady = false;
-            toJoin = renderThread;
-            renderThread = null;
+            renderGeneration.incrementAndGet();
+            active = renderThread.getAndSet(null);
+            detachedThread = lastDetachedThread.getAndSet(null);
         }
-        joinRenderThread(toJoin);
+        joinRenderThreadsBounded(active, detachedThread, SURFACE_DESTROY_JOIN_TIMEOUT_MS);
+        recycleCachedOffscreenBuffer();
     }
 
-    private void startRenderThreadLocked() {
+    private void startRenderThreadLocked(final long generation) {
         lastFrameMs = SystemClock.uptimeMillis();
-        Thread t = new Thread(this::renderLoop, "NomiSurfaceRender");
-        renderThread = t;
+        Thread t = new Thread(() -> renderLoop(generation), "NomiSurfaceRender");
+        renderThread.set(t);
         t.start();
     }
 
-    private static void joinRenderThread(Thread t) {
-        if (t != null && t != Thread.currentThread()) {
-            t.interrupt();
-            try { t.join(600); } catch (InterruptedException ignored) {}
+    private static void joinRenderThreadsBounded(Thread t1, Thread t2, long maxWaitMs) {
+        Thread current = Thread.currentThread();
+        if (t1 != null && t1 != current) {
+            t1.interrupt();
+        }
+        if (t2 != null && t2 != current && t2 != t1) {
+            t2.interrupt();
+        }
+        long deadlineNs = System.nanoTime() + maxWaitMs * 1_000_000L;
+        joinUntil(t1, current, deadlineNs);
+        if (t2 != t1) {
+            joinUntil(t2, current, deadlineNs);
         }
     }
 
-    private void renderLoop() {
+    private static void joinUntil(Thread t, Thread current, long deadlineNs) {
+        if (t == null || t == current) return;
+        long remainingNs = deadlineNs - System.nanoTime();
+        if (remainingNs <= 0L) return;
+        long waitMs = Math.max(1L, remainingNs / 1_000_000L);
+        try {
+            t.join(waitMs);
+        } catch (InterruptedException ignored) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    private OffscreenBuffer acquireOffscreenBuffer(int width, int height) {
+        OffscreenBuffer buf;
+        synchronized (bufferPoolLock) {
+            buf = cachedOffscreenBuffer;
+            cachedOffscreenBuffer = null;
+        }
+        if (buf != null) {
+            if (buf.width == width && buf.height == height && !buf.bitmap.isRecycled()) {
+                return buf;
+            }
+            buf.recycle();
+        }
+        return new OffscreenBuffer(width, height);
+    }
+
+    private void releaseOffscreenBuffer(OffscreenBuffer buf) {
+        if (buf == null) return;
+        boolean keep = false;
+        int targetW = (surfaceWidth > 0) ? surfaceWidth : getWidth();
+        int targetH = (surfaceHeight > 0) ? surfaceHeight : getHeight();
+        synchronized (bufferPoolLock) {
+            if (!detached && surfaceReady
+                    && buf.width == targetW && buf.height == targetH
+                    && cachedOffscreenBuffer == null && !buf.bitmap.isRecycled()) {
+                cachedOffscreenBuffer = buf;
+                keep = true;
+            }
+        }
+        if (!keep) {
+            buf.recycle();
+        }
+    }
+
+    private void recycleCachedOffscreenBuffer() {
+        OffscreenBuffer old;
+        synchronized (bufferPoolLock) {
+            old = cachedOffscreenBuffer;
+            cachedOffscreenBuffer = null;
+        }
+        if (old != null) {
+            old.recycle();
+        }
+    }
+
+    private boolean isActiveGeneration(long generation) {
+        return running && surfaceReady && renderGeneration.get() == generation;
+    }
+
+    private void renderLoop(final long generation) {
         int consecutiveLockFails = 0;
 
-        while (running && surfaceReady && !Thread.currentThread().isInterrupted()) {
-            long frameStart = SystemClock.uptimeMillis();
-            stepAnimation();
+        try {
+            while (isActiveGeneration(generation) && !Thread.currentThread().isInterrupted()) {
+                long frameStart = SystemClock.uptimeMillis();
+                stepAnimation();
 
-            boolean drewOk = false;
-            Canvas canvas = null;
-            SurfaceHolder holder = getHolder();
-            synchronized (surfaceLock) {
-                if (!running || !surfaceReady) break;
-                if (holder.getSurface() != null && holder.getSurface().isValid()) {
+                if (!isActiveGeneration(generation) || Thread.currentThread().isInterrupted()) {
+                    break;
+                }
+
+                int w = surfaceWidth;
+                int h = surfaceHeight;
+                if (w <= 0 || h <= 0) {
+                    w = getWidth();
+                    h = getHeight();
+                }
+
+                boolean drewOk = false;
+                if (w > 0 && h > 0) {
+                    OffscreenBuffer buffer = acquireOffscreenBuffer(w, h);
                     try {
-                        canvas = holder.lockCanvas();
-                        if (canvas != null) {
-                            renderFrame(canvas, canvas.getWidth(), canvas.getHeight());
-                            drewOk = true;
+                        // Software Skia rendering runs completely outside surfaceLock
+                        renderFrame(buffer.canvas, buffer.width, buffer.height);
+
+                        if (!isActiveGeneration(generation) || Thread.currentThread().isInterrupted()) {
+                            break;
                         }
-                    } catch (Throwable ignored) {
-                    } finally {
-                        if (canvas != null) {
-                            try {
-                                holder.unlockCanvasAndPost(canvas);
-                            } catch (Throwable ignored) {
-                                drewOk = false;
+
+                        SurfaceHolder holder = getHolder();
+                        Canvas canvas = null;
+                        synchronized (surfaceLock) {
+                            if (!isActiveGeneration(generation)) {
+                                break;
+                            }
+                            if (holder.getSurface() != null && holder.getSurface().isValid()) {
+                                try {
+                                    canvas = holder.lockCanvas();
+                                    if (canvas != null) {
+                                        canvas.drawBitmap(buffer.bitmap, 0f, 0f, null);
+                                        drewOk = true;
+                                    }
+                                } catch (Throwable ignored) {
+                                } finally {
+                                    if (canvas != null) {
+                                        try {
+                                            holder.unlockCanvasAndPost(canvas);
+                                        } catch (Throwable ignored) {
+                                            drewOk = false;
+                                        }
+                                    }
+                                }
                             }
                         }
+                    } finally {
+                        releaseOffscreenBuffer(buffer);
+                    }
+                } else {
+                    try {
+                        Thread.sleep(16L);
+                    } catch (InterruptedException e) {
+                        break;
+                    }
+                    continue;
+                }
+
+                if (drewOk) {
+                    consecutiveLockFails = 0;
+                } else if (isActiveGeneration(generation)) {
+                    consecutiveLockFails++;
+                    if (consecutiveLockFails >= 2) {
+                        // Wear 3100 SurfaceFlinger wedged BufferQueueProducer (max dequeued buffer count = 2):
+                        // Immediately trigger transparent SurfaceView hot-swap!
+                        GestureListener gl = gestureListener;
+                        if (gl != null) {
+                            gl.onSurfaceWedged();
+                        }
+                        break;
+                    }
+                }
+
+                // Silky adaptive FPS pacing (pre-baked sprites keep CPU/thermal load low even at 45 FPS):
+                // Active motion (audio / expression / blink / gaze spring / transitions / HUD) -> 45 FPS (22ms)
+                // Calm awake breathing idle -> 30 FPS (33ms) for Bloub Cloud, 24 FPS (42ms) for NOMI
+                // Deep rest (sleep / mute, steady) -> 12 FPS (83ms) so slow breathing stays fluid
+                boolean isGazeMoving = Math.abs(targetGazeX - gazeX) > 0.008f
+                        || Math.abs(targetGazeY - gazeY) > 0.008f
+                        || Math.abs(gazeVelX) > 0.02f || Math.abs(gazeVelY) > 0.02f
+                        || Math.abs(targetHeadTilt - headTilt) > 0.08f
+                        || Math.abs(headTiltVel) > 0.08f
+                        || Math.abs(eyeSquash) > 0.01f || Math.abs(eyeSquashVel) > 0.02f;
+                boolean isTransitioning = (muteBlend > 0.01f && muteBlend < 0.99f)
+                        || (sleepBlend > 0.01f && sleepBlend < 0.99f)
+                        || (connectBlend > 0.01f && connectBlend < 0.99f)
+                        || (waveBlend > 0.01f && waveBlend < 0.99f)
+                        || (exprBlend > 0.01f && exprBlend < 0.99f)
+                        || (audioBlend > 0.01f && audioBlend < 0.99f);
+                long nowLoop = SystemClock.uptimeMillis();
+                boolean isActiveMotion = audioBlend > 0.02f || waveBlend > 0.02f || connectBlend < 0.98f
+                        || exprBlend > 0.02f || blinking || isGazeMoving || isTransitioning || pointerDown
+                        || singleTapPending
+                        || nowLoop < hudExpireTime
+                        || nowLoop < gestureHintExpireTime;
+                boolean isDeepRest = (sleepBlend > 0.98f || muteBlend > 0.98f) && !isActiveMotion;
+                long idleTargetMs = (skin == Skin.BLOUB_CLOUD) ? 33L : 42L;
+                long targetMs = isActiveMotion ? 22L : (isDeepRest ? 83L : idleTargetMs);
+                long spent = SystemClock.uptimeMillis() - frameStart;
+                long sleepMs = targetMs - spent;
+                if (sleepMs > 0L) {
+                    try {
+                        Thread.sleep(sleepMs);
+                    } catch (InterruptedException e) {
+                        break;
                     }
                 }
             }
-
-            if (drewOk) {
-                consecutiveLockFails = 0;
-            } else if (running && surfaceReady) {
-                consecutiveLockFails++;
-                if (consecutiveLockFails >= 2) {
-                    // Wear 3100 SurfaceFlinger wedged BufferQueueProducer (max dequeued buffer count = 2):
-                    // Immediately trigger transparent SurfaceView hot-swap!
-                    GestureListener gl = gestureListener;
-                    if (gl != null) {
-                        gl.onSurfaceWedged();
-                    }
-                    break;
-                }
-            }
-
-            // Silky adaptive FPS pacing (pre-baked sprites keep CPU/thermal load low even at 45 FPS):
-            // Active motion (audio / expression / blink / gaze spring / transitions / HUD) -> 45 FPS (22ms)
-            // Calm awake breathing idle -> 30 FPS (33ms) for Bloub Cloud, 24 FPS (42ms) for NOMI
-            // Deep rest (sleep / mute, steady) -> 12 FPS (83ms) so slow breathing stays fluid
-            boolean isGazeMoving = Math.abs(targetGazeX - gazeX) > 0.008f
-                    || Math.abs(targetGazeY - gazeY) > 0.008f
-                    || Math.abs(gazeVelX) > 0.02f || Math.abs(gazeVelY) > 0.02f
-                    || Math.abs(targetHeadTilt - headTilt) > 0.08f
-                    || Math.abs(headTiltVel) > 0.08f
-                    || Math.abs(eyeSquash) > 0.01f || Math.abs(eyeSquashVel) > 0.02f;
-            boolean isTransitioning = (muteBlend > 0.01f && muteBlend < 0.99f)
-                    || (sleepBlend > 0.01f && sleepBlend < 0.99f)
-                    || (connectBlend > 0.01f && connectBlend < 0.99f)
-                    || (waveBlend > 0.01f && waveBlend < 0.99f)
-                    || (exprBlend > 0.01f && exprBlend < 0.99f)
-                    || (audioBlend > 0.01f && audioBlend < 0.99f);
-            long nowLoop = SystemClock.uptimeMillis();
-            boolean isActiveMotion = audioBlend > 0.02f || waveBlend > 0.02f || connectBlend < 0.98f
-                    || exprBlend > 0.02f || blinking || isGazeMoving || isTransitioning || pointerDown
-                    || singleTapPending
-                    || nowLoop < hudExpireTime
-                    || nowLoop < gestureHintExpireTime;
-            boolean isDeepRest = (sleepBlend > 0.98f || muteBlend > 0.98f) && !isActiveMotion;
-            long idleTargetMs = (skin == Skin.BLOUB_CLOUD) ? 33L : 42L;
-            long targetMs = isActiveMotion ? 22L : (isDeepRest ? 83L : idleTargetMs);
-            long spent = SystemClock.uptimeMillis() - frameStart;
-            long sleepMs = targetMs - spent;
-            if (sleepMs > 0L) {
-                try {
-                    Thread.sleep(sleepMs);
-                } catch (InterruptedException e) {
-                    break;
-                }
-            }
+        } finally {
+            Thread self = Thread.currentThread();
+            renderThread.compareAndSet(self, null);
+            lastDetachedThread.compareAndSet(self, null);
         }
     }
 
@@ -714,7 +892,7 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
         return super.onTouchEvent(event);
     }
 
-    private void stepAnimation() {
+    void stepAnimation() {
         long now = SystemClock.uptimeMillis();
         float dt = Math.min(0.10f, Math.max(0.004f, (now - lastFrameMs) / 1000f));
         lastFrameMs = now;
@@ -909,7 +1087,7 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
         }
     }
 
-    private void renderFrame(Canvas canvas, int w, int h) {
+    void renderFrame(Canvas canvas, int w, int h) {
         if (w <= 0 || h <= 0) return;
         canvas.drawColor(Color.BLACK);
 

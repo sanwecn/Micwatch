@@ -67,6 +67,7 @@ public class View {
 
     public void requestApplyInsets() {}
     protected void onAttachedToWindow() {}
+    protected void onDetachedFromWindow() {}
     public WindowInsets onApplyWindowInsets(WindowInsets insets) { return insets; }
     protected void onSizeChanged(int w, int h, int oldw, int oldh) {}
     protected void onConfigurationChanged(Configuration newConfig) {}
