@@ -1,0 +1,264 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  LLVM_MINGW_VERSION: "20241217"
+  ANDROID_API_LEVEL: "28"
+  ANDROID_BUILD_TOOLS_VERSION: "34.0.0"
+
+jobs:
+  native-unit-tests:
+    name: Native C++ & Watch JVM Unit Tests (Linux)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Temurin JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Compile and run native C++20 unit tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          for src in pc-companion-native/tests/*_test.cpp; do
+            name=$(basename "$src" .cpp)
+            echo "=== Building and running $name ==="
+            g++ -std=c++20 -O2 -Wall -Wextra -Werror -pthread "$src" -o "/tmp/$name"
+            "/tmp/$name"
+          done
+
+      - name: Run standalone watch-app JVM unit tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash watch-app/test.sh
+
+  pc-companion-native-build:
+    name: PC Companion Native Build (Windows)
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Cache LLVM-MinGW UCRT toolchain
+        id: cache-llvm-mingw
+        uses: actions/cache@v4
+        with:
+          path: C:\tools\llvm-mingw
+          key: llvm-mingw-ucrt-${{ env.LLVM_MINGW_VERSION }}-x86_64
+
+      - name: Provision LLVM-MinGW UCRT toolchain
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $InstallDir = "C:\tools\llvm-mingw"
+
+          if (-not (Test-Path $InstallDir)) {
+            New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
+          }
+
+          $ClangExe = Get-ChildItem -Path $InstallDir -Recurse -Filter "clang++.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $ClangExe) {
+            $Version = $env:LLVM_MINGW_VERSION
+            $ArchiveName = "llvm-mingw-$Version-ucrt-x86_64.zip"
+            $DownloadUrl = "https://github.com/mstorsjo/llvm-mingw/releases/download/$Version/$ArchiveName"
+            $ZipPath = Join-Path $env:RUNNER_TEMP $ArchiveName
+
+            try {
+              Write-Host "Downloading LLVM-MinGW UCRT $Version from $DownloadUrl..."
+              Invoke-WebRequest -Uri $DownloadUrl -OutFile $ZipPath -UseBasicParsing
+              tar -xf $ZipPath -C $InstallDir
+              if ($LASTEXITCODE -ne 0) {
+                throw "tar extraction failed with exit code $LASTEXITCODE"
+              }
+            } catch {
+              Write-Warning "Direct download failed ($($_.Exception.Message)); falling back to winget MartinStorsjo.LLVM-MinGW.UCRT..."
+              winget install --id MartinStorsjo.LLVM-MinGW.UCRT --exact --silent --accept-package-agreements --accept-source-agreements
+              if ($LASTEXITCODE -ne 0) {
+                throw "winget install MartinStorsjo.LLVM-MinGW.UCRT failed with exit code $LASTEXITCODE"
+              }
+              $WinGetClang = Get-ChildItem "$env:LOCALAPPDATA\Microsoft\WinGet\Packages\MartinStorsjo.LLVM-MinGW*" -Recurse -Filter "clang++.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
+              if (-not $WinGetClang) {
+                throw "clang++.exe not found after winget installation"
+              }
+              $WinGetRoot = Split-Path -Parent (Split-Path -Parent $WinGetClang.FullName)
+              Copy-Item -Path $WinGetRoot -Destination $InstallDir -Recurse -Force
+            }
+
+            $ClangExe = Get-ChildItem -Path $InstallDir -Recurse -Filter "clang++.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
+          }
+
+          if (-not $ClangExe) {
+            throw "LLVM-MinGW clang++.exe not found under $InstallDir"
+          }
+
+          $BinDir = Split-Path -Parent $ClangExe.FullName
+          Write-Host "Prepending LLVM-MinGW bin directory to PATH: $BinDir"
+          Add-Content -Path $env:GITHUB_PATH -Value $BinDir
+
+      - name: Verify LLVM-MinGW UCRT compiler
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ClangPath = (Get-Command clang++).Source
+          Write-Host "Resolved clang++: $ClangPath"
+          & clang++ --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $Target = (& clang++ -dumpmachine).Trim()
+          Write-Host "Target triple: $Target"
+          if ($Target -notmatch "windows-gnu|mingw") {
+            throw "Expected LLVM-MinGW clang++ target, got: $Target"
+          }
+
+      - name: Build NomiWatchMic.exe via pc-companion-native/build.ps1
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          powershell -ExecutionPolicy Bypass -File pc-companion-native/build.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $OutExe = "pc-companion-native/dist/NomiWatchMic.exe"
+          if (-not (Test-Path $OutExe)) {
+            throw "Expected build output missing: $OutExe"
+          }
+          $Size = (Get-Item $OutExe).Length
+          if ($Size -le 0) {
+            throw "Expected non-empty build output: $OutExe"
+          }
+          Write-Host "Verified $OutExe ($Size bytes)"
+
+      - name: Compile and run native C++20 unit tests on Windows
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $Tests = Get-ChildItem -Path "pc-companion-native/tests" -Filter "*_test.cpp" | Sort-Object Name
+          foreach ($t in $Tests) {
+            $TestExe = Join-Path $env:RUNNER_TEMP "$($t.BaseName).exe"
+            Write-Host "=== Compiling & running $($t.Name) ==="
+            & clang++ -std=c++20 -O2 -Wall -Wextra -Werror $t.FullName -o $TestExe -lws2_32
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            & $TestExe
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+      - name: Upload NomiWatchMic.exe artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: pc-companion-native-exe-ci
+          path: pc-companion-native/dist/NomiWatchMic.exe
+          retention-days: 7
+          if-no-files-found: error
+
+  watch-app-build-and-test:
+    name: Wear OS APK Build & JVM Unit Tests (Windows)
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Temurin JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Cache Android SDK (API 28 + build-tools)
+        id: cache-android-sdk
+        uses: actions/cache@v4
+        with:
+          path: tools/android-sdk
+          key: android-sdk-windows-api${{ env.ANDROID_API_LEVEL }}-bt${{ env.ANDROID_BUILD_TOOLS_VERSION }}
+
+      - name: Provision Android SDK API 28 and build-tools
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $SdkDir = Join-Path $PWD "tools\android-sdk"
+          $AndroidJar = Join-Path $SdkDir "platforms\android-$($env:ANDROID_API_LEVEL)\android.jar"
+          $Aapt2 = Join-Path $SdkDir "build-tools\$($env:ANDROID_BUILD_TOOLS_VERSION)\aapt2.exe"
+
+          if (-not ((Test-Path $AndroidJar) -and (Test-Path $Aapt2))) {
+            New-Item -ItemType Directory -Force -Path $SdkDir | Out-Null
+
+            $SdkManager = $null
+            $Candidates = @($env:ANDROID_HOME, $env:ANDROID_SDK_ROOT, "C:\Android\android-sdk") | Where-Object { $_ }
+            foreach ($Base in $Candidates) {
+              $Found = Get-ChildItem -Path (Join-Path $Base "cmdline-tools") -Recurse -Filter "sdkmanager.bat" -ErrorAction SilentlyContinue | Select-Object -First 1
+              if ($Found) {
+                $SdkManager = $Found.FullName
+                break
+              }
+            }
+            if (-not $SdkManager) {
+              throw "sdkmanager.bat not found on runner"
+            }
+
+            Write-Host "Using sdkmanager: $SdkManager"
+            1..20 | ForEach-Object { "y" } | & $SdkManager --sdk_root="$SdkDir" --licenses | Out-Null
+            & $SdkManager --sdk_root="$SdkDir" `
+              "platforms;android-$($env:ANDROID_API_LEVEL)" `
+              "build-tools;$($env:ANDROID_BUILD_TOOLS_VERSION)"
+            if ($LASTEXITCODE -ne 0) {
+              throw "sdkmanager failed with exit code $LASTEXITCODE"
+            }
+          }
+
+          if (-not (Test-Path $AndroidJar)) {
+            throw "Missing $AndroidJar after SDK provisioning"
+          }
+          if (-not (Test-Path $Aapt2)) {
+            throw "Missing $Aapt2 after SDK provisioning"
+          }
+          Write-Host "Android SDK ready at $SdkDir"
+
+      - name: Build NomiWatchMic.apk via watch-app/build.ps1
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          powershell -ExecutionPolicy Bypass -File watch-app/build.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $OutApk = "watch-app/build/NomiWatchMic.apk"
+          if (-not (Test-Path $OutApk)) {
+            throw "Expected APK output missing: $OutApk"
+          }
+          $Size = (Get-Item $OutApk).Length
+          if ($Size -le 0) {
+            throw "Expected non-empty APK output: $OutApk"
+          }
+          Write-Host "Verified $OutApk ($Size bytes)"
+
+      - name: Run Wear OS JVM unit tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          powershell -ExecutionPolicy Bypass -File watch-app/test.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Upload NomiWatchMic.apk artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: watch-app-apk-ci
+          path: watch-app/build/NomiWatchMic.apk
+          retention-days: 7
+          if-no-files-found: error

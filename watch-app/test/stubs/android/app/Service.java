@@ -8,6 +8,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 public abstract class Service extends Context {
     public static final int START_STICKY = 1;
+    public static final int STOP_FOREGROUND_REMOVE = 1;
 
     public final AtomicInteger stopForegroundCalls = new AtomicInteger(0);
     public final AtomicInteger onDestroyCalls = new AtomicInteger(0);
@@ -26,6 +27,10 @@ public abstract class Service extends Context {
     }
 
     public final void stopForeground(boolean removeNotification) {
+        stopForegroundCalls.incrementAndGet();
+    }
+
+    public final void stopForeground(int flags) {
         stopForegroundCalls.incrementAndGet();
     }
 

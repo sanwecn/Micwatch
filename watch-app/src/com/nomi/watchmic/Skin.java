@@ -1,17 +1,15 @@
 package com.nomi.watchmic;
 
 public enum Skin {
-    NOMI("nomi", "NOMI", "经典纯黑伴侣"),
-    BLOUB_CLOUD("bloub_cloud", "Bloub 云朵", "蓝云软弹伴侣");
+    NOMI("nomi", "NOMI"),
+    BLOUB_CLOUD("bloub_cloud", "Bloub 云朵");
 
     public final String id;
     public final String label;
-    public final String desc;
 
-    Skin(String id, String label, String desc) {
+    Skin(String id, String label) {
         this.id = id;
         this.label = label;
-        this.desc = desc;
     }
 
     public Skin next() {

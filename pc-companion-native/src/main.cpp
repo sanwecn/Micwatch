@@ -233,6 +233,44 @@ void applyConfigToEngine(AppState& app) {
     app.engine.setEchoInterlock(app.config.echoInterlock);
 }
 
+void handleGainSliderScroll(AppState& app, HWND slider, HWND valueLabel,
+                            UINT scrollCode, float& configGain,
+                            void (nomi::NomiEngine::*setEngineGain)(float)) {
+    int pos = static_cast<int>(SendMessageW(slider, TBM_GETPOS, 0, 0));
+    float val = pos / 10.0f;
+    configGain = val;
+    app.configDirty = true;
+    (app.engine.*setEngineGain)(val);
+    wchar_t buf[16];
+    swprintf_s(buf, L"%.1fx", val);
+    SetWindowTextW(valueLabel, buf);
+    if (scrollCode == TB_ENDTRACK) {
+        saveConfig(app);
+    }
+}
+
+bool modePrefForRadioControl(int id, nomi::ModePref& outMode) {
+    switch (id) {
+    case ID_RADIO_AUTO:     outMode = nomi::ModePref::Auto;      return true;
+    case ID_RADIO_USB:      outMode = nomi::ModePref::Usb;       return true;
+    case ID_RADIO_WIFI:     outMode = nomi::ModePref::Wifi;      return true;
+    case ID_RADIO_WIFI_MIC: outMode = nomi::ModePref::WifiMic;   return true;
+    case ID_RADIO_BT:       outMode = nomi::ModePref::Bluetooth; return true;
+    default:                return false;
+    }
+}
+
+bool handleModeRadioCommand(AppState& app, int id, int code) {
+    nomi::ModePref mode = nomi::ModePref::Auto;
+    if (!modePrefForRadioControl(id, mode)) return false;
+    if (code == BN_CLICKED) {
+        app.config.mode = mode;
+        app.engine.setMode(mode);
+        saveConfig(app);
+    }
+    return true;
+}
+
 void showFirstTrayNotice(AppState& app) {
     if (!app.trayAdded || app.config.trayNoticeShown) return;
     NOTIFYICONDATAW info = app.nid;
@@ -790,29 +828,11 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         HWND src = reinterpret_cast<HWND>(lParam);
         UINT scrollCode = LOWORD(wParam);
         if (src == app->slMic) {
-            int pos = static_cast<int>(SendMessageW(app->slMic, TBM_GETPOS, 0, 0));
-            float val = pos / 10.0f;
-            app->config.micGain = val;
-            app->configDirty = true;
-            app->engine.setMicGain(val);
-            wchar_t buf[16];
-            swprintf_s(buf, L"%.1fx", val);
-            SetWindowTextW(app->lblMicVal, buf);
-            if (scrollCode == TB_ENDTRACK) {
-                saveConfig(*app);
-            }
+            handleGainSliderScroll(*app, app->slMic, app->lblMicVal, scrollCode,
+                                   app->config.micGain, &nomi::NomiEngine::setMicGain);
         } else if (src == app->slSpk) {
-            int pos = static_cast<int>(SendMessageW(app->slSpk, TBM_GETPOS, 0, 0));
-            float val = pos / 10.0f;
-            app->config.speakerGain = val;
-            app->configDirty = true;
-            app->engine.setSpeakerGain(val);
-            wchar_t buf[16];
-            swprintf_s(buf, L"%.1fx", val);
-            SetWindowTextW(app->lblSpkVal, buf);
-            if (scrollCode == TB_ENDTRACK) {
-                saveConfig(*app);
-            }
+            handleGainSliderScroll(*app, app->slSpk, app->lblSpkVal, scrollCode,
+                                   app->config.speakerGain, &nomi::NomiEngine::setSpeakerGain);
         }
         return 0;
     }
@@ -822,42 +842,11 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         int id = LOWORD(wParam);
         int code = HIWORD(wParam);
 
+        if (handleModeRadioCommand(*app, id, code)) {
+            return 0;
+        }
+
         switch (id) {
-        case ID_RADIO_AUTO:
-            if (code == BN_CLICKED) {
-                app->config.mode = nomi::ModePref::Auto;
-                app->engine.setMode(nomi::ModePref::Auto);
-                saveConfig(*app);
-            }
-            break;
-        case ID_RADIO_USB:
-            if (code == BN_CLICKED) {
-                app->config.mode = nomi::ModePref::Usb;
-                app->engine.setMode(nomi::ModePref::Usb);
-                saveConfig(*app);
-            }
-            break;
-        case ID_RADIO_WIFI:
-            if (code == BN_CLICKED) {
-                app->config.mode = nomi::ModePref::Wifi;
-                app->engine.setMode(nomi::ModePref::Wifi);
-                saveConfig(*app);
-            }
-            break;
-        case ID_RADIO_WIFI_MIC:
-            if (code == BN_CLICKED) {
-                app->config.mode = nomi::ModePref::WifiMic;
-                app->engine.setMode(nomi::ModePref::WifiMic);
-                saveConfig(*app);
-            }
-            break;
-        case ID_RADIO_BT:
-            if (code == BN_CLICKED) {
-                app->config.mode = nomi::ModePref::Bluetooth;
-                app->engine.setMode(nomi::ModePref::Bluetooth);
-                saveConfig(*app);
-            }
-            break;
 
         case ID_COMBO_OUT:
             if (code == CBN_SELCHANGE) {
