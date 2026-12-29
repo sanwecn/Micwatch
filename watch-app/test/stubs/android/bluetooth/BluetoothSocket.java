@@ -1,19 +1,28 @@
 package android.bluetooth;
 
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.Closeable;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.util.concurrent.atomic.AtomicBoolean;
 
-public final class BluetoothSocket implements Closeable {
+public class BluetoothSocket implements Closeable {
+    public final AtomicBoolean closed = new AtomicBoolean(false);
+    private final InputStream in = new ByteArrayInputStream(new byte[0]);
+    private final OutputStream out = new ByteArrayOutputStream();
+
     public InputStream getInputStream() throws IOException {
-        throw new IOException("Bluetooth stub");
+        return in;
     }
 
     public OutputStream getOutputStream() throws IOException {
-        throw new IOException("Bluetooth stub");
+        return out;
     }
 
     @Override
-    public void close() throws IOException {}
+    public void close() throws IOException {
+        closed.set(true);
+    }
 }

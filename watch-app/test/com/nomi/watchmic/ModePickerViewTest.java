@@ -1,0 +1,182 @@
+package com.nomi.watchmic;
+
+import android.content.Context;
+import android.graphics.Color;
+import android.graphics.drawable.GradientDrawable;
+import android.widget.LinearLayout;
+import android.widget.ScrollView;
+import android.widget.TextView;
+
+import java.util.ArrayList;
+import java.util.List;
+
+/**
+ * Unit tests for ModePickerView compact touch-friendly skin switcher chip,
+ * keep-screen-on toggle, Skin.label display, unified crown focus traversal (index 0..5),
+ * setFocusedMode(Mode), and activateFocusedItem().
+ */
+public class ModePickerViewTest {
+    private static int passed = 0;
+
+    private static void assertTrue(String name, boolean cond) {
+        if (!cond) {
+            throw new AssertionError("FAILED: " + name);
+        }
+        passed++;
+    }
+
+    private static void assertEquals(String name, Object expected, Object actual) {
+        if (expected == null ? actual != null : !expected.equals(actual)) {
+            throw new AssertionError(name + ": expected [" + expected + "], got [" + actual + "]");
+        }
+        passed++;
+    }
+
+    public static void main(String[] args) {
+        testSkinChipDimensionsAndLabel();
+        testCrownFocusTraversalAndActivation();
+        testSetFocusedModeAndKeepScreenOnToggle();
+        testTouchClickOnChipFocusesAndToggles();
+        System.out.println("ModePickerViewTest: all " + passed + " assertions passed.");
+    }
+
+    private static LinearLayout getContentContainer(ModePickerView view) {
+        ScrollView scroll = (ScrollView) view.getChildAt(0);
+        return (LinearLayout) scroll.getChildAt(0);
+    }
+
+    private static TextView findSkinChip(ModePickerView view) {
+        LinearLayout headerRow = (LinearLayout) getContentContainer(view).getChildAt(0);
+        return (TextView) headerRow.getChildAt(1);
+    }
+
+    private static TextView findKeepScreenOnChip(ModePickerView view) {
+        // Children of contentContainer: 0=headerRow, 1..4=cards, 5=keepScreenOnView, 6=gestureFooter
+        return (TextView) getContentContainer(view).getChildAt(5);
+    }
+
+    private static void testSkinChipDimensionsAndLabel() {
+        Context ctx = new Context(); // DisplayMetrics.density = 2.0f -> 36dp = 72px
+        ModePickerView view = new ModePickerView(ctx);
+        TextView chip = findSkinChip(view);
+
+        assertTrue("skinChipView minHeight is compact touch-friendly (36-40dp => 72-80px at 2.0x)",
+                chip.getMinHeight() >= 72 && chip.getMinHeight() <= 80);
+        assertTrue("skinChipView minWidth >= 40dp (80px at 2.0x)", chip.getMinWidth() >= 80);
+        assertTrue("skinChipView uses dp-scaled horizontal padding (>= 20px at 2.0x)",
+                chip.getPaddingLeft() >= 20 && chip.getPaddingRight() >= 20);
+        assertEquals("default NOMI chip label uses swap arrow + Skin.NOMI.label",
+                "⇄ " + Skin.NOMI.label, chip.getText().toString());
+
+        view.setSkin(Skin.BLOUB_CLOUD);
+        assertEquals("Bloub Cloud chip label uses swap arrow + Skin.BLOUB_CLOUD.label",
+                "⇄ " + Skin.BLOUB_CLOUD.label, chip.getText().toString());
+    }
+
+    private static void testCrownFocusTraversalAndActivation() {
+        Context ctx = new Context();
+        ModePickerView view = new ModePickerView(ctx);
+        view.setSkin(Skin.BLOUB_CLOUD);
+        TextView chip = findSkinChip(view);
+
+        final List<Mode> selectedModes = new ArrayList<>();
+        final List<Skin> changedSkins = new ArrayList<>();
+        final List<Boolean> keepScreenOnEvents = new ArrayList<>();
+        view.setOnModeSelectedListener(selectedModes::add);
+        view.setOnSkinChangedListener(changedSkins::add);
+        view.setOnKeepScreenOnChangedListener(keepScreenOnEvents::add);
+
+        // Default focus is index 2 (Mode.WIFI)
+        assertEquals("default focus index is 2", 2, view.getFocusedIndex());
+        assertEquals("default focused mode is WIFI", Mode.WIFI, view.getFocusedMode());
+
+        // Rotate crown up to USB (1) then skin chip (0)
+        view.moveFocus(-1);
+        assertEquals("focus index 1 is USB", 1, view.getFocusedIndex());
+        assertEquals("focused mode at index 1 is USB", Mode.USB, view.getFocusedMode());
+
+        view.moveFocus(-1);
+        assertEquals("focus index 0 is skinChipView", 0, view.getFocusedIndex());
+        assertEquals("focused mode at index 0 is null", null, view.getFocusedMode());
+
+        // Clamps at 0
+        view.moveFocus(-1);
+        assertEquals("focus clamps at 0", 0, view.getFocusedIndex());
+
+        // Skin chip shows bright white focus border when focused
+        GradientDrawable chipBg = (GradientDrawable) chip.getBackground();
+        assertEquals("focused chip has 3px stroke at 2.0x density", 3, chipBg.strokeWidth);
+        assertEquals("focused chip has white focus border", Color.rgb(234, 244, 255), chipBg.strokeColor);
+
+        // Side button activates focused skin chip -> toggles skin, does not enter mode
+        view.activateFocusedItem();
+        assertEquals("activate at index 0 toggles skin once", 1, changedSkins.size());
+        assertEquals("toggled from BLOUB_CLOUD to NOMI", Skin.NOMI, changedSkins.get(0));
+        assertEquals("chip label updates to NOMI", "⇄ " + Skin.NOMI.label, chip.getText().toString());
+        assertEquals("activate at index 0 does not select mode", 0, selectedModes.size());
+
+        // Traverse down through all 4 mode cards (1..4) and keep-screen-on toggle (5), clamp at 5
+        view.moveFocus(1);
+        assertEquals("index 1 is USB", Mode.USB, view.getFocusedMode());
+        view.moveFocus(1);
+        assertEquals("index 2 is WIFI", Mode.WIFI, view.getFocusedMode());
+        view.moveFocus(1);
+        assertEquals("index 3 is WIFI_MIC", Mode.WIFI_MIC, view.getFocusedMode());
+        view.moveFocus(1);
+        assertEquals("index 4 is BLUETOOTH", Mode.BLUETOOTH, view.getFocusedMode());
+
+        // Side button activates focused mode card -> selects BLUETOOTH
+        view.activateFocusedItem();
+        assertEquals("activate at index 4 selects 1 mode", 1, selectedModes.size());
+        assertEquals("selected mode is BLUETOOTH", Mode.BLUETOOTH, selectedModes.get(0));
+        assertEquals("activate at index 4 does not toggle skin", 1, changedSkins.size());
+
+        // Move to index 5 (keep-screen-on toggle) and clamp at 5
+        view.moveFocus(1);
+        assertEquals("index 5 is keepScreenOnView", ModePickerView.FOCUS_KEEP_SCREEN_ON, view.getFocusedIndex());
+        assertEquals("focused mode at index 5 is null", null, view.getFocusedMode());
+        view.moveFocus(1);
+        assertEquals("focus clamps at 5", ModePickerView.FOCUS_KEEP_SCREEN_ON, view.getFocusedIndex());
+
+        // Side button activates keep-screen-on toggle -> toggles to true
+        view.activateFocusedItem();
+        assertEquals("activate at index 5 fires keepScreenOn listener", 1, keepScreenOnEvents.size());
+        assertEquals("keepScreenOn toggled to true", Boolean.TRUE, keepScreenOnEvents.get(0));
+        assertTrue("isKeepScreenOn returns true", view.isKeepScreenOn());
+    }
+
+    private static void testSetFocusedModeAndKeepScreenOnToggle() {
+        Context ctx = new Context();
+        ModePickerView view = new ModePickerView(ctx);
+        TextView keepChip = findKeepScreenOnChip(view);
+
+        assertEquals("default keep-screen-on text", "常亮: 关", keepChip.getText().toString());
+        view.setKeepScreenOn(true);
+        assertEquals("enabled keep-screen-on text", "常亮: 开", keepChip.getText().toString());
+
+        view.setFocusedMode(Mode.USB);
+        assertEquals("setFocusedMode(USB) sets index 1", 1, view.getFocusedIndex());
+        assertEquals("getFocusedMode returns USB", Mode.USB, view.getFocusedMode());
+
+        view.setFocusedMode(Mode.BLUETOOTH);
+        assertEquals("setFocusedMode(BLUETOOTH) sets index 4", 4, view.getFocusedIndex());
+        assertEquals("getFocusedMode returns BLUETOOTH", Mode.BLUETOOTH, view.getFocusedMode());
+
+        view.setFocusedMode(Mode.NONE); // ignored
+        assertEquals("setFocusedMode(NONE) preserves focus", 4, view.getFocusedIndex());
+    }
+
+    private static void testTouchClickOnChipFocusesAndToggles() {
+        Context ctx = new Context();
+        ModePickerView view = new ModePickerView(ctx);
+        TextView chip = findSkinChip(view);
+        final List<Skin> changedSkins = new ArrayList<>();
+        view.setOnSkinChangedListener(changedSkins::add);
+
+        assertEquals("starts focused on index 2", 2, view.getFocusedIndex());
+        assertTrue("chip click handled", chip.performClick());
+        assertEquals("chip click moves focus to index 0", 0, view.getFocusedIndex());
+        assertEquals("chip click toggles skin to BLOUB_CLOUD", Skin.BLOUB_CLOUD, changedSkins.get(0));
+        assertEquals("chip text reflects BLOUB_CLOUD", "⇄ " + Skin.BLOUB_CLOUD.label, chip.getText().toString());
+    }
+}

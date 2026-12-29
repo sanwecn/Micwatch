@@ -1,10 +1,13 @@
 package android.media;
 
 public class AudioTrack {
+    public static final int STATE_UNINITIALIZED = 0;
     public static final int STATE_INITIALIZED = 1;
     public static final int MODE_STREAM = 1;
     public static final int PERFORMANCE_MODE_NONE = 0;
     public static final int PERFORMANCE_MODE_LOW_LATENCY = 1;
+    public static final int WRITE_BLOCKING = 0;
+    public static final int WRITE_NON_BLOCKING = 1;
 
     public static int getMinBufferSize(int sampleRateInHz, int channelConfig, int audioFormat) {
         return 4096;
@@ -33,6 +36,10 @@ public class AudioTrack {
     public void release() {}
 
     public int write(byte[] audioData, int offsetInBytes, int sizeInBytes) {
+        return sizeInBytes;
+    }
+
+    public int write(byte[] audioData, int offsetInBytes, int sizeInBytes, int writeMode) {
         return sizeInBytes;
     }
 
