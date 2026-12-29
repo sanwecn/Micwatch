@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 
@@ -32,6 +33,12 @@ public:
     }
 
     void push(const float* samples, size_t count, size_t maxLatencySamples) {
+        if (count == 0) return;
+        if (count > kCap) {
+            samples += (count - kCap);
+            count = kCap;
+        }
+
         size_t w = writeIdx_.load(std::memory_order_relaxed);
         size_t r = readIdx_.load(std::memory_order_acquire);
         size_t avail = (w - r) & kMask;
@@ -48,8 +55,10 @@ public:
             }
         }
 
-        for (size_t i = 0; i < count; ++i) {
-            buf_[(w + i) & kMask] = samples[i];
+        size_t first = std::min(count, kCap - w);
+        std::memcpy(buf_ + w, samples, first * sizeof(float));
+        if (first < count) {
+            std::memcpy(buf_, samples + first, (count - first) * sizeof(float));
         }
         writeIdx_.store((w + count) & kMask, std::memory_order_release);
     }
@@ -60,6 +69,10 @@ public:
         return buf_[(r + offset) & kMask];
     }
 
+    size_t readIndex() const { return readIdx_.load(std::memory_order_relaxed); }
+
+    const float* data() const { return buf_; }
+
     void advance(size_t n) {
         size_t r = readIdx_.load(std::memory_order_relaxed);
         readIdx_.store((r + n) & kMask, std::memory_order_release);
@@ -69,8 +82,8 @@ public:
 
 private:
     float buf_[kCap]{};
-    std::atomic<size_t> writeIdx_{0};
-    std::atomic<size_t> readIdx_{0};
+    alignas(64) std::atomic<size_t> writeIdx_{0};
+    alignas(64) std::atomic<size_t> readIdx_{0};
     std::atomic<uint32_t> overflowDrops_{0};
 };
 
@@ -102,10 +115,12 @@ public:
             double primeSamples = std::max(64.0, targetSamples * 0.85);
             if (static_cast<double>(avail) < primeSamples) {
                 // Smooth fade to zero while waiting / during DTX mute
+                float lastSample = lastSample_;
                 for (size_t i = 0; i < outCount; ++i) {
-                    lastSample_ *= 0.92f;
-                    dstMono[i] = lastSample_;
+                    lastSample *= 0.92f;
+                    dstMono[i] = lastSample;
                 }
+                lastSample_ = lastSample;
                 return static_cast<float>(avail * 1000.0 / srcRate);
             }
             primed_ = true;
@@ -119,31 +134,66 @@ public:
 
         size_t consumed = 0;
         double pos = fracPos_;
+        float lastSample = lastSample_;
+        const size_t readBase = rb.readIndex();
+        const float* buf = rb.data();
+        constexpr size_t kMask = AudioRingBuffer::kMask;
 
-        for (size_t i = 0; i < outCount; ++i) {
-            size_t idx0 = static_cast<size_t>(pos);
-            if (idx0 + 1 >= avail) {
-                // Buffer depleted (watch entered DTX mute or brief gap): smooth fade-out
-                primed_ = false;
-                if (countUnderruns) {
-                    underruns_.fetch_add(1, std::memory_order_relaxed);
+        const size_t maxIdx0 = (outCount > 0) ? static_cast<size_t>(pos + static_cast<double>(outCount - 1) * step) : 0;
+        if (outCount == 0 || maxIdx0 + 2 < avail) {
+            if (outCount > 0 && readBase + maxIdx0 + 2 < AudioRingBuffer::kCap) {
+                const float* src = buf + readBase;
+                for (size_t i = 0; i < outCount; ++i) {
+                    size_t idx0 = static_cast<size_t>(pos);
+                    float s0 = src[idx0];
+                    float s1 = src[idx0 + 1];
+                    float frac = static_cast<float>(pos - static_cast<double>(idx0));
+                    dstMono[i] = s0 + (s1 - s0) * frac;
+                    pos += step;
                 }
-                for (size_t j = i; j < outCount; ++j) {
-                    lastSample_ *= 0.90f;
-                    dstMono[j] = lastSample_;
+                lastSample = dstMono[outCount - 1];
+            } else {
+                for (size_t i = 0; i < outCount; ++i) {
+                    size_t idx0 = static_cast<size_t>(pos);
+                    size_t ringIdx0 = (readBase + idx0) & kMask;
+                    float s0 = buf[ringIdx0];
+                    float s1 = buf[(ringIdx0 + 1) & kMask];
+                    float frac = static_cast<float>(pos - static_cast<double>(idx0));
+                    dstMono[i] = s0 + (s1 - s0) * frac;
+                    pos += step;
                 }
-                consumed = avail;
-                pos = 0.0;
-                break;
+                if (outCount > 0) {
+                    lastSample = dstMono[outCount - 1];
+                }
             }
-            float s0 = rb.peekAt(idx0);
-            float s1 = rb.peekAt(idx0 + 1);
-            float frac = static_cast<float>(pos - static_cast<double>(idx0));
-            float val = s0 + (s1 - s0) * frac;
-            dstMono[i] = val;
-            lastSample_ = val;
-            pos += step;
+        } else {
+            for (size_t i = 0; i < outCount; ++i) {
+                size_t idx0 = static_cast<size_t>(pos);
+                if (idx0 + 1 >= avail) {
+                    // Buffer depleted (watch entered DTX mute or brief gap): smooth fade-out
+                    primed_ = false;
+                    if (countUnderruns) {
+                        underruns_.fetch_add(1, std::memory_order_relaxed);
+                    }
+                    for (size_t j = i; j < outCount; ++j) {
+                        lastSample *= 0.90f;
+                        dstMono[j] = lastSample;
+                    }
+                    consumed = avail;
+                    pos = 0.0;
+                    break;
+                }
+                size_t ringIdx0 = (readBase + idx0) & kMask;
+                float s0 = buf[ringIdx0];
+                float s1 = buf[(ringIdx0 + 1) & kMask];
+                float frac = static_cast<float>(pos - static_cast<double>(idx0));
+                float val = s0 + (s1 - s0) * frac;
+                dstMono[i] = val;
+                lastSample = val;
+                pos += step;
+            }
         }
+        lastSample_ = lastSample;
 
         if (primed_) {
             consumed = static_cast<size_t>(pos);
@@ -262,38 +312,83 @@ public:
     size_t process(const float* inMono, size_t inCount, uint32_t srcRate, int16_t* outPcm16, size_t maxOut,
                    uint32_t dstRate, float gain) {
         if (srcRate == 0 || dstRate == 0 || inCount == 0) return 0;
-        // Exact 7-tap symmetric low-pass kernel (normalized sum = 1.0)
-        static constexpr float kTap[7] = {-0.044f, 0.0f, 0.294f, 0.500f, 0.294f, 0.0f, -0.044f};
+        // Exact 7-tap symmetric low-pass kernel (normalized sum = 1.0): {-0.044, 0, 0.294, 0.500, 0.294, 0, -0.044}
+        static constexpr float kTap0 = -0.044f;
+        static constexpr float kTap2 = 0.294f;
+        static constexpr float kTap3 = 0.500f;
 
-        double ratio = static_cast<double>(srcRate) / static_cast<double>(dstRate);
+        const double ratio = static_cast<double>(srcRate) / static_cast<double>(dstRate);
+        double phase = phase_;
         size_t outIdx = 0;
 
-        for (size_t i = 0; i < inCount; ++i) {
-            // Shift 7-sample FIR delay line
-            hist_[0] = hist_[1];
-            hist_[1] = hist_[2];
-            hist_[2] = hist_[3];
-            hist_[3] = hist_[4];
-            hist_[4] = hist_[5];
-            hist_[5] = hist_[6];
-            hist_[6] = inMono[i];
-
-            phase_ += 1.0;
-            if (phase_ >= ratio) {
-                phase_ -= ratio;
+        const size_t boundaryEnd = std::min<size_t>(inCount, 6);
+        for (size_t i = 0; i < boundaryEnd; ++i) {
+            phase += 1.0;
+            if (phase >= ratio) {
+                phase -= ratio;
                 if (outIdx < maxOut) {
-                    float y = kTap[0] * hist_[0] + kTap[2] * hist_[2] + kTap[3] * hist_[3] + kTap[4] * hist_[4] +
-                              kTap[6] * hist_[6];
+                    float x0 = hist_[i];
+                    float x2 = (i + 2 < 6) ? hist_[i + 2] : inMono[i - 4];
+                    float x3 = (i + 3 < 6) ? hist_[i + 3] : inMono[i - 3];
+                    float x4 = (i + 4 < 6) ? hist_[i + 4] : inMono[i - 2];
+                    float x6 = inMono[i];
+                    float y = kTap0 * (x0 + x6) + kTap2 * (x2 + x4) + kTap3 * x3;
                     y = std::clamp(y * gain, -1.0f, 1.0f);
                     outPcm16[outIdx++] = static_cast<int16_t>(y * 32767.0f);
                 }
             }
         }
+
+        if (boundaryEnd < inCount) {
+            if (srcRate >= dstRate && (srcRate % dstRate) == 0 && phase < ratio) {
+                const size_t intRatio = static_cast<size_t>(srcRate / dstRate);
+                const size_t delta = static_cast<size_t>(std::ceil(ratio - phase));
+                const size_t firstTrigger = boundaryEnd + delta - 1;
+                if (firstTrigger < inCount) {
+                    const size_t numTriggers = 1 + (inCount - 1 - firstTrigger) / intRatio;
+                    const size_t emitCount = (outIdx < maxOut) ? std::min(numTriggers, maxOut - outIdx) : 0;
+                    size_t i = firstTrigger;
+                    for (size_t e = 0; e < emitCount; ++e, i += intRatio) {
+                        float y = kTap0 * (inMono[i - 6] + inMono[i]) + kTap2 * (inMono[i - 4] + inMono[i - 2]) +
+                                  kTap3 * inMono[i - 3];
+                        y = std::clamp(y * gain, -1.0f, 1.0f);
+                        outPcm16[outIdx++] = static_cast<int16_t>(y * 32767.0f);
+                    }
+                    const size_t lastTrigger = firstTrigger + (numTriggers - 1) * intRatio;
+                    const size_t rem = (inCount - 1) - lastTrigger;
+                    phase = (phase + static_cast<double>(delta) - ratio) + static_cast<double>(rem);
+                } else {
+                    phase += static_cast<double>(inCount - boundaryEnd);
+                }
+            } else {
+                for (size_t i = boundaryEnd; i < inCount; ++i) {
+                    phase += 1.0;
+                    if (phase >= ratio) {
+                        phase -= ratio;
+                        if (outIdx < maxOut) {
+                            float y = kTap0 * (inMono[i - 6] + inMono[i]) + kTap2 * (inMono[i - 4] + inMono[i - 2]) +
+                                      kTap3 * inMono[i - 3];
+                            y = std::clamp(y * gain, -1.0f, 1.0f);
+                            outPcm16[outIdx++] = static_cast<int16_t>(y * 32767.0f);
+                        }
+                    }
+                }
+            }
+        }
+
+        phase_ = phase;
+        if (inCount >= 6) {
+            std::memcpy(hist_, inMono + (inCount - 6), 6 * sizeof(float));
+        } else {
+            size_t keep = 6 - inCount;
+            std::memmove(hist_, hist_ + inCount, keep * sizeof(float));
+            std::memcpy(hist_ + keep, inMono, inCount * sizeof(float));
+        }
         return outIdx;
     }
 
 private:
-    float hist_[7]{};
+    float hist_[6]{};
     double phase_ = 0.0;
 };
 
