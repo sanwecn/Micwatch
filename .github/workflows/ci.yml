@@ -21,7 +21,7 @@ env:
 
 jobs:
   native-unit-tests:
-    name: Native C++ Unit Tests & Python Checks (Linux)
+    name: Native C++ Unit Tests (Linux)
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -36,15 +36,6 @@ jobs:
             pc-companion-native/tests/bt_connect_cancel_test.cpp \
             -o /tmp/bt_connect_cancel_test
           /tmp/bt_connect_cancel_test
-
-      - name: Check Python companion syntax (py_compile)
-        shell: bash
-        run: |
-          set -euo pipefail
-          python3 -m py_compile \
-            pc-companion/app.py \
-            pc-companion/audio_engine.py \
-            pc-companion/protocol.py
 
   pc-companion-native-build:
     name: PC Companion Native Build (Windows)
@@ -247,29 +238,8 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          $AndroidJar = Join-Path $PWD "tools\android-sdk\platforms\android-$($env:ANDROID_API_LEVEL)\android.jar"
-          $AppClasses = Join-Path $PWD "watch-app\build\classes"
-          $TestStubsDir = Join-Path $PWD "watch-app\build\test-stubs"
-          $TestClassesDir = Join-Path $PWD "watch-app\build\test-classes"
-
-          New-Item -ItemType Directory -Force -Path $TestStubsDir, $TestClassesDir | Out-Null
-
-          $StubFiles = @(Get-ChildItem -Path "watch-app/test/stubs" -Filter "*.java" -Recurse | ForEach-Object { $_.FullName })
-          & javac --release 8 -encoding UTF-8 -d $TestStubsDir $StubFiles
-          if ($LASTEXITCODE -ne 0) { throw "Failed to compile Android test stubs" }
-
-          $TestClasspath = "$TestStubsDir;$AppClasses;$AndroidJar"
-          & javac --release 8 -encoding UTF-8 -classpath $TestClasspath -d $TestClassesDir `
-            "watch-app/test/com/nomi/watchmic/AudioBridgeServiceTeardownTest.java" `
-            "watch-app/test/com/nomi/watchmic/BatteryPercentTest.java"
-          if ($LASTEXITCODE -ne 0) { throw "Failed to compile Wear OS unit tests" }
-
-          $RunClasspath = "$TestClassesDir;$TestStubsDir;$AppClasses;$AndroidJar"
-          & java -cp $RunClasspath com.nomi.watchmic.AudioBridgeServiceTeardownTest
-          if ($LASTEXITCODE -ne 0) { throw "AudioBridgeServiceTeardownTest failed" }
-
-          & java -cp $RunClasspath com.nomi.watchmic.BatteryPercentTest
-          if ($LASTEXITCODE -ne 0) { throw "BatteryPercentTest failed" }
+          powershell -ExecutionPolicy Bypass -File watch-app/test.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Upload NomiWatchMic.apk artifact
         uses: actions/upload-artifact@v4

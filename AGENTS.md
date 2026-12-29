@@ -5,8 +5,7 @@ This file documents the exact local build and verification commands for `sanwecn
 ## Repository Layout
 
 - `pc-companion-native/`: Native C++20 Windows companion (`build.ps1` -> `pc-companion-native/dist/NomiWatchMic.exe`) and cross-platform C++ unit tests (`tests/bt_connect_cancel_test.cpp`).
-- `watch-app/`: Wear OS / Android (API 26+, target API 28) Java watch app (`build.ps1` -> `watch-app/build/NomiWatchMic.apk`) and JVM unit tests (`test/com/nomi/watchmic/` with stubs under `test/stubs/`).
-- `pc-companion/`: Legacy Python companion (`app.py`, `audio_engine.py`, `protocol.py`).
+- `watch-app/`: Wear OS / Android (API 26+, target API 28) Java watch app (`build.ps1` -> `watch-app/build/NomiWatchMic.apk`) and standalone JVM unit tests (`test/com/nomi/watchmic/` with stubs under `test/stubs/`, run via `test.sh` / `test.ps1`).
 - `.github/workflows/ci.yml`: Multi-OS CI matrix (`native-unit-tests`, `pc-companion-native-build`, `watch-app-build-and-test`).
 
 ## Local Verification Commands
@@ -22,24 +21,7 @@ g++ -std=c++20 -O2 -Wall -Wextra -pthread \
 /tmp/bt_connect_cancel_test
 ```
 
-### 2. Legacy Python Companion Syntax Check (Linux / Windows)
-
-Matches CI job `native-unit-tests` (`ubuntu-latest`):
-
-```bash
-python3 -m py_compile \
-  pc-companion/app.py \
-  pc-companion/audio_engine.py \
-  pc-companion/protocol.py
-```
-
-On Windows PowerShell (if `python` is used instead of `python3`):
-
-```powershell
-python -m py_compile pc-companion/app.py pc-companion/audio_engine.py pc-companion/protocol.py
-```
-
-### 3. Native Windows C++20 Companion Build & Windows Test Compilation (Windows)
+### 2. Native Windows C++20 Companion Build & Windows Test Compilation (Windows)
 
 Matches CI job `pc-companion-native-build` (`windows-latest`).
 
@@ -60,7 +42,7 @@ clang++ -std=c++20 -O2 -Wall -Wextra `
   -o "$env:TEMP\bt_connect_cancel_test.exe" -lws2_32
 ```
 
-### 4. Wear OS APK Build (Windows)
+### 3. Wear OS APK Build (Windows)
 
 Matches CI job `watch-app-build-and-test` (`windows-latest`).
 
@@ -74,57 +56,25 @@ Build and debug-sign `watch-app/build/NomiWatchMic.apk`:
 powershell -ExecutionPolicy Bypass -File watch-app/build.ps1
 ```
 
-### 5. Wear OS JVM Unit Tests (Windows PowerShell)
+### 4. Watch App JVM Unit Tests (Linux / macOS / Windows)
 
-Matches CI job `watch-app-build-and-test` (`windows-latest`). Run after `watch-app/build.ps1` has generated `watch-app/build/classes`:
+Matches CI job `watch-app-build-and-test` (`windows-latest`).
 
-```powershell
-$AndroidJar = (Get-ChildItem -Path "tools\android-sdk\platforms" -Filter "android.jar" -Recurse | Select-Object -First 1).FullName
-$AppClasses = "watch-app\build\classes"
-$TestStubsDir = "watch-app\build\test-stubs"
-$TestClassesDir = "watch-app\build\test-classes"
+The watch app includes standalone JVM unit tests (`BatteryPercentTest` and `AudioBridgeServiceTeardownTest`) under `watch-app/test/`. They compile against minimal Android stubs in `watch-app/test/stubs/` using `javac --release 8 -encoding UTF-8` and require only a JDK (no Android SDK or `android.jar`).
 
-New-Item -ItemType Directory -Force -Path $TestStubsDir, $TestClassesDir | Out-Null
-
-$StubFiles = @(Get-ChildItem -Path "watch-app/test/stubs" -Filter "*.java" -Recurse | ForEach-Object { $_.FullName })
-javac --release 8 -encoding UTF-8 -d $TestStubsDir $StubFiles
-
-javac --release 8 -encoding UTF-8 -classpath "$TestStubsDir;$AppClasses;$AndroidJar" -d $TestClassesDir `
-  watch-app/test/com/nomi/watchmic/AudioBridgeServiceTeardownTest.java `
-  watch-app/test/com/nomi/watchmic/BatteryPercentTest.java
-
-java -cp "$TestClassesDir;$TestStubsDir;$AppClasses;$AndroidJar" com.nomi.watchmic.AudioBridgeServiceTeardownTest
-java -cp "$TestClassesDir;$TestStubsDir;$AppClasses;$AndroidJar" com.nomi.watchmic.BatteryPercentTest
-```
-
-### 6. Wear OS JVM Unit Tests (Linux)
-
-If Android SDK (`aapt2` and `android.jar`) and JDK are available on Linux (for example under `/opt/android-sdk`):
+#### Linux / macOS
 
 ```bash
-ANDROID_JAR=/opt/android-sdk/platforms/android-28/android.jar
-AAPT2=/opt/android-sdk/build-tools/34.0.0/aapt2
-OUT=/tmp/micwatch-watch-test
-
-rm -rf "$OUT" && mkdir -p "$OUT/res" "$OUT/gen" "$OUT/classes" "$OUT/stubs" "$OUT/tests"
-
-"$AAPT2" compile --dir watch-app/res -o "$OUT/res/res.zip"
-"$AAPT2" link -o "$OUT/unaligned.apk" -I "$ANDROID_JAR" \
-  --manifest watch-app/AndroidManifest.xml --java "$OUT/gen" \
-  --min-sdk-version 26 --target-sdk-version 28 --version-code 4 --version-name "1.4.0" \
-  "$OUT/res/res.zip"
-
-javac --release 8 -encoding UTF-8 -classpath "$ANDROID_JAR" -d "$OUT/classes" \
-  $(find watch-app/src "$OUT/gen" -name "*.java")
-javac --release 8 -encoding UTF-8 -d "$OUT/stubs" \
-  $(find watch-app/test/stubs -name "*.java")
-javac --release 8 -encoding UTF-8 -classpath "$OUT/stubs:$OUT/classes:$ANDROID_JAR" -d "$OUT/tests" \
-  watch-app/test/com/nomi/watchmic/AudioBridgeServiceTeardownTest.java \
-  watch-app/test/com/nomi/watchmic/BatteryPercentTest.java
-
-java -cp "$OUT/tests:$OUT/stubs:$OUT/classes:$ANDROID_JAR" com.nomi.watchmic.AudioBridgeServiceTeardownTest
-java -cp "$OUT/tests:$OUT/stubs:$OUT/classes:$ANDROID_JAR" com.nomi.watchmic.BatteryPercentTest
+./watch-app/test.sh
 ```
+
+#### Windows (PowerShell)
+
+```powershell
+powershell -ExecutionPolicy Bypass -File watch-app/test.ps1
+```
+
+Both scripts clean `watch-app/build/test-classes`, compile the stubs, `Mode.java`, `Protocol.java`, `AudioBridgeService.java`, and test classes, and run `com.nomi.watchmic.BatteryPercentTest` and `com.nomi.watchmic.AudioBridgeServiceTeardownTest` in strict mode.
 
 ## Guardrails
 
