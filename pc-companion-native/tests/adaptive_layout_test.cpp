@@ -87,6 +87,10 @@ void verifyLayoutGeometry(nomi::ModePref mode, bool duplexActive,
         visible.push_back({"btnWifiApply", lo.btnWifiApply});
         visible.push_back({"lblWifiBind", lo.lblWifiBind});
         visible.push_back({"cbWifiBind", visualCombo(lo.cbWifiBind)});
+        visible.push_back({"lblWifiPair", lo.lblWifiPair});
+        visible.push_back({"lblWifiPairStatus", lo.lblWifiPairStatus});
+        visible.push_back({"btnWifiRotateKey", lo.btnWifiRotateKey});
+        visible.push_back({"btnWifiUnpair", lo.btnWifiUnpair});
     }
     if (lo.showSpeaker) {
         visible.push_back({"lblLoop", lo.lblLoop});

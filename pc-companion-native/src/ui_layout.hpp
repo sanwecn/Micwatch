@@ -64,6 +64,10 @@ struct WindowLayout {
     UiRect btnWifiApply;
     UiRect lblWifiBind;
     UiRect cbWifiBind;
+    UiRect lblWifiPair;
+    UiRect lblWifiPairStatus;
+    UiRect btnWifiRotateKey;
+    UiRect btnWifiUnpair;
 
     // Audio settings section
     UiRect lblAudioTitle;
@@ -169,7 +173,13 @@ inline WindowLayout computeWindowLayout(ModePref mode, bool duplexActive,
 
         lo.lblWifiBind = {18, y + 4, 96, 20};
         lo.cbWifiBind = {118, y, 348, 200};
-        y += 38;
+        y += 34;
+
+        lo.lblWifiPair = {18, y + 4, 96, 20};
+        lo.lblWifiPairStatus = {118, y + 4, 150, 20};
+        lo.btnWifiRotateKey = {274, y, 92, 24};
+        lo.btnWifiUnpair = {374, y, 92, 24};
+        y += 34;
     }
 
     // Audio settings section
