@@ -4,7 +4,6 @@
 
 #include <algorithm>
 #include <cmath>
-#include <cstdio>
 #include <cwchar>
 #include <cwctype>
 #include <string>
@@ -62,15 +61,20 @@ inline bool equalsInsensitive(const std::wstring& a, const std::wstring& b) {
     return true;
 }
 
-inline bool containsInsensitiveLocal(const std::wstring& hay, const std::wstring& needle) {
+inline int gainToSliderPos(float gain, float minGain, float maxGain, int minSlider, int maxSlider) {
+    float clamped = std::clamp(gain, minGain, maxGain);
+    return std::clamp(static_cast<int>(std::lround(clamped * 10.0f)), minSlider, maxSlider);
+}
+
+} // namespace detail
+
+inline bool containsInsensitive(const std::wstring& hay, const std::wstring& needle) {
     if (needle.empty()) return true;
     auto it = std::search(
         hay.begin(), hay.end(), needle.begin(), needle.end(),
         [](wchar_t a, wchar_t b) { return std::towlower(a) == std::towlower(b); });
     return it != hay.end();
 }
-
-} // namespace detail
 
 inline const wchar_t* modePrefToString(ModePref mode) {
     switch (mode) {
@@ -129,13 +133,11 @@ inline float parseFloatClamped(const std::wstring& raw, float defaultVal, float 
 }
 
 inline int micGainToSliderPos(float gain) {
-    float clamped = std::clamp(gain, kMicGainMin, kMicGainMax);
-    return std::clamp(static_cast<int>(std::lround(clamped * 10.0f)), kMicSliderMin, kMicSliderMax);
+    return detail::gainToSliderPos(gain, kMicGainMin, kMicGainMax, kMicSliderMin, kMicSliderMax);
 }
 
 inline int speakerGainToSliderPos(float gain) {
-    float clamped = std::clamp(gain, kSpkGainMin, kSpkGainMax);
-    return std::clamp(static_cast<int>(std::lround(clamped * 10.0f)), kSpkSliderMin, kSpkSliderMax);
+    return detail::gainToSliderPos(gain, kSpkGainMin, kSpkGainMax, kSpkSliderMin, kSpkSliderMax);
 }
 
 inline std::wstring formatGainValue(float gain) {
@@ -155,7 +157,7 @@ inline int resolveOutputSelection(const std::vector<AudioDeviceInfo>& outputs, c
     }
     int fallback = 0;
     for (size_t i = 0; i < outputs.size(); ++i) {
-        if (detail::containsInsensitiveLocal(outputs[i].name, L"cable input")) {
+        if (containsInsensitive(outputs[i].name, L"cable input")) {
             fallback = static_cast<int>(i);
         }
     }
@@ -191,9 +193,9 @@ inline int resolveBluetoothSelection(const std::vector<BtDeviceInfo>& btDevices,
     }
     int fallback = 0;
     for (size_t i = 0; i < btDevices.size(); ++i) {
-        if (detail::containsInsensitiveLocal(btDevices[i].name, L"watch") ||
-            detail::containsInsensitiveLocal(btDevices[i].name, L"mi") ||
-            detail::containsInsensitiveLocal(btDevices[i].name, L"xiaomi")) {
+        if (containsInsensitive(btDevices[i].name, L"watch") ||
+            containsInsensitive(btDevices[i].name, L"mi") ||
+            containsInsensitive(btDevices[i].name, L"xiaomi")) {
             fallback = static_cast<int>(i);
         }
     }

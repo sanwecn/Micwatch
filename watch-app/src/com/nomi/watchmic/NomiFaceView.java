@@ -36,11 +36,11 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
     }
 
     // Idle micro-expression catalog
-    private static final int EXPR_NONE = 0;
-    private static final int EXPR_HAPPY = 1;
-    private static final int EXPR_WINK = 2;
-    private static final int EXPR_CURIOUS = 3;
-    private static final int EXPR_YAWN = 4;
+    static final int EXPR_NONE = 0;
+    static final int EXPR_HAPPY = 1;
+    static final int EXPR_WINK = 2;
+    static final int EXPR_CURIOUS = 3;
+    static final int EXPR_YAWN = 4;
 
     // Strict monochrome NIO NOMI palette (pure black AMOLED + restrained ice-white glow)
     private static final int FG_R = 234;
@@ -260,33 +260,19 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
     }
 
     static float computeDragCancelSlopPx(int scaledTouchSlopPx, float density) {
-        float safeDensity = Math.max(0.5f, density);
-        float minWatchSlop = 16f * safeDensity;
-        return Math.max(scaledTouchSlopPx, minWatchSlop);
+        return WatchLayoutGeometry.computeDragCancelSlopPx(scaledTouchSlopPx, density);
     }
 
     static float computeDoubleTapSlopPx(int scaledDoubleTapSlopPx, float density) {
-        float safeDensity = Math.max(0.5f, density);
-        if (scaledDoubleTapSlopPx > 0) {
-            return scaledDoubleTapSlopPx;
-        }
-        return 45f * safeDensity;
+        return WatchLayoutGeometry.computeDoubleTapSlopPx(scaledDoubleTapSlopPx, density);
     }
 
     static float clampScaledSpPx(float rawSpPx, float baseSp, float density, float maxFontScale) {
-        float safeDensity = Math.max(0.5f, density);
-        float minPx = baseSp * safeDensity * 0.85f;
-        float maxPx = baseSp * safeDensity * Math.max(1.0f, maxFontScale);
-        if (rawSpPx <= 0f) {
-            return baseSp * safeDensity;
-        }
-        return Math.max(minPx, Math.min(maxPx, rawSpPx));
+        return WatchLayoutGeometry.clampScaledSpPx(rawSpPx, baseSp, density, maxFontScale);
     }
 
     static float computeClampedSpPx(float baseSp, float density, float scaledDensity, float maxFontScale) {
-        float safeDensity = Math.max(0.5f, density);
-        float rawSpPx = (scaledDensity > 0f) ? (baseSp * scaledDensity) : (baseSp * safeDensity);
-        return clampScaledSpPx(rawSpPx, baseSp, safeDensity, maxFontScale);
+        return WatchLayoutGeometry.computeClampedSpPx(baseSp, density, scaledDensity, maxFontScale);
     }
 
     static float computeBottomTextBaselineY(
@@ -296,25 +282,12 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
             int bottomChinPx,
             float squareBottomMarginPx,
             float textSizePx) {
-        if (w <= 0 || h <= 0) return 0f;
-        int chin = Math.max(0, bottomChinPx);
-        float baseMargin = Math.max(0f, squareBottomMarginPx);
-        float margin;
-        if (isRound) {
-            float roundSafe = Math.min(w, h) * ROUND_BOTTOM_INSET_FACTOR;
-            margin = Math.max(baseMargin, roundSafe) + chin;
-        } else {
-            margin = baseMargin + chin;
-        }
-        float baseline = h - margin;
-        float minBaseline = Math.max(textSizePx, h * 0.68f);
-        return Math.max(minBaseline, Math.min(h - 2f, baseline));
+        return WatchLayoutGeometry.computeBottomTextBaselineY(
+                w, h, isRound, bottomChinPx, squareBottomMarginPx, textSizePx);
     }
 
     static float computeRoundHudArcRadius(int w, int h, float arcInsetPx, float strokeWidthPx) {
-        if (w <= 0 || h <= 0) return 0f;
-        float inset = Math.max(Math.max(0f, arcInsetPx), Math.max(0f, strokeWidthPx) * 2f);
-        return Math.max(0f, Math.min(w, h) * 0.5f - inset);
+        return WatchLayoutGeometry.computeRoundHudArcRadius(w, h, arcInsetPx, strokeWidthPx);
     }
 
     @Override

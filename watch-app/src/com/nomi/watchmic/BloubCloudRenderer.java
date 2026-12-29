@@ -17,13 +17,6 @@ import android.graphics.RectF;
  */
 final class BloubCloudRenderer {
 
-    // Expression IDs matching NomiFaceView's scheduler
-    static final int EXPR_NONE = 0;
-    static final int EXPR_HAPPY = 1;
-    static final int EXPR_WINK = 2;
-    static final int EXPR_CURIOUS = 3;
-    static final int EXPR_YAWN = 4;
-
     // Bloub official dark-theme blue (#1F87FC) and calm muted slate-blue
     private static final int BODY_R = 31;
     private static final int BODY_G = 135;
@@ -147,35 +140,11 @@ final class BloubCloudRenderer {
     }
 
     static float computeBaseRadius(int w, int h, boolean isRound) {
-        if (w <= 0 || h <= 0) return 0f;
-        float peakPerBaseR = CLOUD_MAX_EXTENT * PEAK_BODY_SCALE * PEAK_WIDTH_FACTOR * PEAK_RING_EXPAND
-                + MAX_BODY_OFFSET_FRAC;
-        float avail;
-        if (isRound) {
-            float maxShiftY = MAX_OLED_DRIFT_Y_PX + h * CENTER_Y_SHIFT_FRAC;
-            float radialDrift = (float) Math.hypot(MAX_OLED_DRIFT_X_PX, maxShiftY);
-            avail = Math.min(w, h) * 0.5f - radialDrift - AURA_STROKE_PAD_PX - ROUND_BEZEL_MARGIN_PX;
-        } else {
-            float availX = w * 0.5f - MAX_OLED_DRIFT_X_PX - AURA_STROKE_PAD_PX;
-            float availY = h * 0.5f - (MAX_OLED_DRIFT_Y_PX + h * CENTER_Y_SHIFT_FRAC) - AURA_STROKE_PAD_PX;
-            avail = Math.min(availX, availY);
-        }
-        if (avail <= 0f) return 0f;
-        float desired = Math.min(w, h) * DEFAULT_BASE_RADIUS_FRACTION;
-        float bounded = avail / peakPerBaseR;
-        return Math.min(desired, bounded);
+        return WatchLayoutGeometry.computeBloubBaseRadius(w, h, isRound);
     }
 
     static float computePeakAuraExtentPx(float baseR, int h, boolean isRound) {
-        if (baseR <= 0f || h <= 0) return 0f;
-        float peakPerBaseR = CLOUD_MAX_EXTENT * PEAK_BODY_SCALE * PEAK_WIDTH_FACTOR * PEAK_RING_EXPAND
-                + MAX_BODY_OFFSET_FRAC;
-        if (isRound) {
-            float maxShiftY = MAX_OLED_DRIFT_Y_PX + h * CENTER_Y_SHIFT_FRAC;
-            float radialDrift = (float) Math.hypot(MAX_OLED_DRIFT_X_PX, maxShiftY);
-            return baseR * peakPerBaseR + radialDrift + AURA_STROKE_PAD_PX;
-        }
-        return baseR * peakPerBaseR + MAX_OLED_DRIFT_X_PX + AURA_STROKE_PAD_PX;
+        return WatchLayoutGeometry.computeBloubPeakAuraExtentPx(baseR, h, isRound);
     }
 
     // Reusable paints & scratch geometry (0 allocations in render loop)
@@ -432,8 +401,8 @@ final class BloubCloudRenderer {
 
         // Base eye parameters in reference-radius units (Bloub "natural": gap=0.535, w=0.216, h=0.453)
         float gap = 0.535f;
-        float lw = 0.216f, lh = 0.453f, ltilt = 0f, lbend = 0f, ldy = 0f;
-        float rw = 0.216f, rh = 0.453f, rtilt = 0f, rbend = 0f, rdy = 0f;
+        float lw = 0.216f, lh = 0.453f, lbend = 0f, ldy = 0f;
+        float rw = 0.216f, rh = 0.453f, rbend = 0f, rdy = 0f;
 
         // Subtle attentive eye lift during live voice (listen.ts / speak.ts)
         float audioLift = audioBlend * (0.05f + 0.14f * smoothLevel);
@@ -443,7 +412,7 @@ final class BloubCloudRenderer {
         rw *= (1.0f + audioLift * 0.35f);
 
         // Idle micro-expressions (Bloub catalog: smile, curious, wink, drowsy)
-        float happyAmt = Math.max(waveBlend, (activeExpr == EXPR_HAPPY ? exprBlend : 0f));
+        float happyAmt = Math.max(waveBlend, (activeExpr == NomiFaceView.EXPR_HAPPY ? exprBlend : 0f));
         if (happyAmt > 0.01f) {
             gap = lerp(gap, 0.66f, happyAmt);
             lw = lerp(lw, 0.46f, happyAmt);
@@ -457,7 +426,7 @@ final class BloubCloudRenderer {
             rdy = lerp(rdy, -0.050f, happyAmt);
         }
 
-        if (activeExpr == EXPR_WINK && exprBlend > 0.01f) {
+        if (activeExpr == NomiFaceView.EXPR_WINK && exprBlend > 0.01f) {
             gap = lerp(gap, 0.59f, exprBlend);
             // Right eye winks into a cheerful arc; left eye stays bright & slightly lifted
             lh = lerp(lh, 0.48f, exprBlend);
@@ -467,7 +436,7 @@ final class BloubCloudRenderer {
             rdy = lerp(rdy, -0.04f, exprBlend);
         }
 
-        if (activeExpr == EXPR_CURIOUS && exprBlend > 0.01f) {
+        if (activeExpr == NomiFaceView.EXPR_CURIOUS && exprBlend > 0.01f) {
             // Bloub "curious": iconic asymmetric wide + tiny eye!
             gap = lerp(gap, 0.605f, exprBlend);
             if (curiousSign >= 0f) {
@@ -485,7 +454,7 @@ final class BloubCloudRenderer {
             }
         }
 
-        if (activeExpr == EXPR_YAWN && exprBlend > 0.01f) {
+        if (activeExpr == NomiFaceView.EXPR_YAWN && exprBlend > 0.01f) {
             // Bloub "drowsy": soft downward relaxed lids
             gap = lerp(gap, 0.62f, exprBlend);
             lw = lerp(lw, 0.40f, exprBlend);
@@ -546,13 +515,13 @@ final class BloubCloudRenderer {
         drawProjectedEye(
                 canvas, baseR * fitScale,
                 faceDx - halfGap, faceDy + ldy - gap * rightY * 0.5f,
-                lw, lh, ltilt, lbend, open,
+                lw, lh, lbend, open,
                 -1f, rightX, rightY, downX, downY, sy, sp, cp);
 
         drawProjectedEye(
                 canvas, baseR * fitScale,
                 faceDx + halfGap, faceDy + rdy + gap * rightY * 0.5f,
-                rw, rh, rtilt, rbend, open,
+                rw, rh, rbend, open,
                 1f, rightX, rightY, downX, downY, sy, sp, cp);
 
         canvas.restore();
@@ -565,7 +534,6 @@ final class BloubCloudRenderer {
             float ey,
             float width,
             float height,
-            float tiltDeg,
             float bend,
             float open,
             float side,
@@ -581,21 +549,12 @@ final class BloubCloudRenderer {
                 + FRONT_WEIGHT * TANGENT_X;
         float acrossY = PROJECTION_WEIGHT * (rightY * TANGENT_X + side * sp * TANGENT_Z);
 
-        float tr = (float) Math.toRadians(tiltDeg);
-        float ct = (float) Math.cos(tr);
-        float st = (float) Math.sin(tr);
-
-        float a = acrossX * ct + downX * st;
-        float b = acrossY * ct + downY * st;
-        float c = (downX * ct - acrossX * st) * open;
-        float d = (downY * ct - acrossY * st) * open;
-
         // Set 2D affine matrix in pixel coordinates
-        eyeMatrixVals[0] = a;
-        eyeMatrixVals[1] = c;
+        eyeMatrixVals[0] = acrossX;
+        eyeMatrixVals[1] = downX * open;
         eyeMatrixVals[2] = ex * unitPx;
-        eyeMatrixVals[3] = b;
-        eyeMatrixVals[4] = d;
+        eyeMatrixVals[3] = acrossY;
+        eyeMatrixVals[4] = downY * open;
         eyeMatrixVals[5] = ey * unitPx;
         eyeMatrixVals[6] = 0f;
         eyeMatrixVals[7] = 0f;

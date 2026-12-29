@@ -101,10 +101,10 @@ public class ModePickerView extends LinearLayout {
         contentContainer.addView(headerRow, headerLp);
         updateSkinChipStyle();
 
-        cards[0] = buildCard(context, 0, "USB 麦克风", "有线 48kHz · 插线自动连", Mode.USB);
-        cards[1] = buildCard(context, 1, "Wi-Fi 项链", "双向听+说 · 硬件回声消除", Mode.WIFI);
-        cards[2] = buildCard(context, 2, "Wi-Fi 纯麦", "无外放 · 无线纯收音省电", Mode.WIFI_MIC);
-        cards[3] = buildCard(context, 3, "蓝牙纯麦", "无网直连 · 离线省电", Mode.BLUETOOTH);
+        cards[0] = buildCard(context, 0, "有线 48kHz · 插线自动连", Mode.USB);
+        cards[1] = buildCard(context, 1, "双向听+说 · 硬件回声消除", Mode.WIFI);
+        cards[2] = buildCard(context, 2, "无外放 · 无线纯收音省电", Mode.WIFI_MIC);
+        cards[3] = buildCard(context, 3, "无网直连 · 离线省电", Mode.BLUETOOTH);
 
         int cardBottomMargin = dp(5f);
         for (int i = 0; i < cards.length; i++) {
@@ -141,22 +141,8 @@ public class ModePickerView extends LinearLayout {
             int baseHorizPx,
             int baseTopPx,
             int baseBottomPx) {
-        int safeHoriz = Math.max(0, baseHorizPx);
-        int safeTop = Math.max(0, baseTopPx);
-        int safeBottom = Math.max(0, baseBottomPx);
-        int safeChin = Math.max(0, bottomChinPx);
-
-        int roundSafe = 0;
-        if (isRound && widthPx > 0 && heightPx > 0) {
-            int minDim = Math.min(widthPx, heightPx);
-            roundSafe = (int) Math.ceil(minDim * ROUND_INSET_FACTOR);
-        }
-
-        int left = Math.max(safeHoriz, roundSafe);
-        int right = Math.max(safeHoriz, roundSafe);
-        int top = Math.max(safeTop, roundSafe);
-        int bottom = Math.max(safeBottom, roundSafe) + safeChin;
-        return new int[]{left, top, right, bottom};
+        return WatchLayoutGeometry.computeModePickerSafePadding(
+                widthPx, heightPx, isRound, bottomChinPx, baseHorizPx, baseTopPx, baseBottomPx);
     }
 
     private void updateSafePadding(int widthPx, int heightPx) {
@@ -209,7 +195,7 @@ public class ModePickerView extends LinearLayout {
         }
     }
 
-    private View buildCard(Context context, final int idx, String mainText, String subText, final Mode mode) {
+    private View buildCard(Context context, final int idx, String subText, final Mode mode) {
         LinearLayout box = new LinearLayout(context);
         box.setOrientation(VERTICAL);
         box.setGravity(Gravity.CENTER_VERTICAL);
@@ -218,7 +204,7 @@ public class ModePickerView extends LinearLayout {
         box.setClickable(true);
 
         TextView tvMain = new TextView(context);
-        tvMain.setText(mainText);
+        tvMain.setText(mode.label);
         tvMain.setTextColor(FG_PRIMARY);
         tvMain.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f);
         tvMain.setTypeface(Typeface.DEFAULT_BOLD);
