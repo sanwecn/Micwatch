@@ -48,6 +48,10 @@
 - **`NomiWatchMic.exe`**（`342 KB`）：Windows 原生 C++20 单文件绿软，无需 Python / 运行库，双击即用（支持 `--minimized` 静默托盘自启，配置自动持久化至 `%APPDATA%\NomiWatchMic\config.ini`，内置四模调度与 WinUSB Bulk 管道自愈）。
 - **`NomiWatchMic.apk`**（`52.5 KB`）：小米手表 / Wear OS (API 26+) 安装包，内置 **NOMI** 与 **Bloub 云朵** 双皮肤，通过 `adb install -r NomiWatchMic.apk` 一键装入。
 
+### 首次运行前置条件（Windows）
+- **虚拟声卡 VB-Cable（必需）**：下载并安装免费的 [VB-Cable](https://vb-audio.com/Cable/)（解压后以管理员身份运行 `VBCABLE_Setup_x64.exe`），用于将手表拾音安全路由为系统虚拟麦克风 **`CABLE Output (VB-Audio Virtual Cable)`**。未安装时，`NomiWatchMic.exe` 会自动暂停扬声器输出以防止啸叫，并在主窗口顶部提供一键下载与重新检测引导。
+- **Android Platform-Tools / `adb.exe`（仅 USB 有线模式与安装 APK 需要）**：如使用 USB 有线直连或 `adb install` 安装手表端 APK，请安装 [Android Platform-Tools](https://developer.android.com/tools/releases/platform-tools)（或执行 `winget install Google.PlatformTools`）。仅使用 Wi-Fi 或蓝牙模式时无需安装 ADB。
+
 ---
 
 ## 系统架构
@@ -161,8 +165,9 @@ Micwatch/
 
 ## 从源码编译
 
-### 1. 安装虚拟声卡 VB-Cable（Windows）
-下载并安装免费的 [VB-Cable](https://vb-audio.com/Cable/)（解压后以管理员身份运行 `VBCABLE_Setup_x64.exe`），安装后微信、QQ、Discord、游戏、OBS 及 AI 语音软件均可将 **`CABLE Output (VB-Audio Virtual Cable)`** 当作标准麦克风使用。
+### 1. 确认前置依赖（VB-Cable 与 ADB）
+- **VB-Cable（虚拟麦克风必需）**：若尚未按上方「首次运行前置条件」安装，请先下载并安装 [VB-Cable](https://vb-audio.com/Cable/)（解压后以管理员身份运行 `VBCABLE_Setup_x64.exe`），安装后微信、QQ、Discord、游戏、OBS 及 AI 语音软件均可将 **`CABLE Output (VB-Audio Virtual Cable)`** 当作标准麦克风使用。
+- **Android Platform-Tools / `adb.exe`（USB 有线模式与 APK 安装必需）**：确保 `adb.exe` 已安装（如 [Android Platform-Tools](https://developer.android.com/tools/releases/platform-tools) 或 `winget install Google.PlatformTools`）。
 
 ### 2. 编译与安装手表端 APK
 准备 Android SDK `platforms/android-28` 与 `build-tools`（放置于 `tools/android-sdk/`）以及 JDK 和 ADB：

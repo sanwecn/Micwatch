@@ -55,6 +55,10 @@ struct EngineStatus {
     float spkLevel = 0.0f;
     float bufferMs = 0.0f;
     bool vbcableFound = false;
+    bool adbReachable = false;
+    bool adbMissing = false;
+    bool usbHardwarePresent = false;
+    bool outputPaused = false;
 };
 
 } // namespace nomi

@@ -135,6 +135,7 @@ public:
             std::lock_guard<std::mutex> lk(cfgMtx_);
             outputDeviceId_ = outputDeviceId;
         }
+        outputPaused_.store(outputDeviceId.empty(), std::memory_order_relaxed);
         running_.store(true);
         renderThread_ = std::thread(&WasapiAudioSystem::renderLoop, this);
     }
@@ -151,6 +152,7 @@ public:
             std::lock_guard<std::mutex> lk(cfgMtx_);
             outputDeviceId_ = deviceId;
         }
+        outputPaused_.store(deviceId.empty(), std::memory_order_relaxed);
         renderReopen_.store(true);
         if (renderWakeEvent_) SetEvent(renderWakeEvent_);
     }
@@ -223,6 +225,7 @@ public:
     }
 
     float getBufferMs() const { return lastBufferMs_.load(std::memory_order_relaxed); }
+    bool isOutputPaused() const { return outputPaused_.load(std::memory_order_relaxed); }
 
     std::atomic<float> speakerGain{1.0f};
 
@@ -258,6 +261,17 @@ private:
                 devId = outputDeviceId_;
             }
 
+            if (devId.empty()) {
+                outputPaused_.store(true, std::memory_order_relaxed);
+                lastBufferMs_.store(0.0f, std::memory_order_relaxed);
+                ring_.clear();
+                while (running_.load() && !renderReopen_.load()) {
+                    WaitForSingleObject(wakeEvt, 250);
+                }
+                continue;
+            }
+            outputPaused_.store(false, std::memory_order_relaxed);
+
             IMMDeviceEnumerator* en = nullptr;
             IMMDevice* dev = nullptr;
             IAudioClient* ac = nullptr;
@@ -267,9 +281,7 @@ private:
             bool ok = false;
             if (SUCCEEDED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
                                            __uuidof(IMMDeviceEnumerator), reinterpret_cast<void**>(&en))) && en) {
-                HRESULT hrDev = devId.empty()
-                    ? en->GetDefaultAudioEndpoint(eRender, eConsole, &dev)
-                    : en->GetDevice(devId.c_str(), &dev);
+                HRESULT hrDev = en->GetDevice(devId.c_str(), &dev);
                 if (SUCCEEDED(hrDev) && dev) {
                     if (SUCCEEDED(dev->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(&ac))) && ac) {
                         if (SUCCEEDED(ac->GetMixFormat(&wf)) && wf) {
@@ -615,6 +627,7 @@ private:
     float gateGain_ = 1.0f;
 
     std::atomic<bool> running_{false};
+    std::atomic<bool> outputPaused_{false};
     std::atomic<bool> renderReopen_{false};
     std::atomic<bool> resetResampler_{false};
     std::atomic<bool> loopbackRunning_{false};

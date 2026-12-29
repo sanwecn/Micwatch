@@ -153,7 +153,7 @@ inline int resolveOutputSelection(const std::vector<AudioDeviceInfo>& outputs, c
             }
         }
     }
-    int fallback = 0;
+    int fallback = -1;
     for (size_t i = 0; i < outputs.size(); ++i) {
         if (detail::containsInsensitiveLocal(outputs[i].name, L"cable input")) {
             fallback = static_cast<int>(i);

@@ -25,6 +25,7 @@
 #include <vector>
 
 #include "protocol.hpp"
+#include "setup_logic.hpp"
 #include "wasapi_audio.hpp"
 
 namespace nomi {
@@ -546,6 +547,8 @@ public:
         vbCableFound_.store(vbCableFound);
     }
 
+    bool isVbCableFound() const { return vbCableFound_.load(); }
+
     void start(const std::wstring& outputDeviceId, const std::wstring& loopbackDeviceId) {
         stop();
         {
@@ -604,7 +607,7 @@ public:
         if (mode == ModePref::Usb || mode == ModePref::Auto) {
             // Wake USB stream loop immediately from any backoff sleep
             usbKick_.fetch_add(1);
-            if (!adbReachable_.load()) {
+            if (!adbReachable_.load() && !adbMissing_.load()) {
                 closeSocketAtomic(adbTrackSock_);
             }
         }
@@ -616,6 +619,8 @@ public:
         offlineSinceMs_.store(0);
         ghostUsbSinceMs_.store(0);
         adbRecoveryAttempts_.store(0);
+        adbMissing_.store(false);
+        adbRetryRequested_.store(true);
         if (!usbConnected_.load()) {
             forceAdbRestartRequested_.store(true);
         }
@@ -627,6 +632,12 @@ public:
     void onSystemUsbOrPowerEvent() {
         // Called from WM_DEVICECHANGE / WM_POWERBROADCAST (non-blocking!)
         usbKick_.fetch_add(1);
+        bool usbPresent = hasPresentAdbUsbDevice();
+        usbHardwarePresent_.store(usbPresent);
+        if (usbPresent && adbMissing_.load()) {
+            lastAdbStartAttemptMs_.store(0);
+            adbRetryRequested_.store(true);
+        }
         if (!usbConnected_.load()) {
             // Allow immediate watchdog evaluation on USB plug/unplug or sleep wake
             lastAdbRecoveryMs_.store(0);
@@ -697,6 +708,10 @@ public:
     EngineStatus getStatus() {
         EngineStatus st;
         st.vbcableFound = vbCableFound_.load();
+        st.adbReachable = adbReachable_.load();
+        st.adbMissing = adbMissing_.load();
+        st.usbHardwarePresent = usbHardwarePresent_.load();
+        st.outputPaused = audio_.isOutputPaused();
         st.battery = battery_.load();
         st.muted = muted_.load();
         st.micLevel = micLevel_.load();
@@ -723,31 +738,17 @@ public:
             st.connected = false;
             st.transport = L"未连接";
             ModePref m = mode_.load();
-            if (m == ModePref::Usb) {
-                std::lock_guard<std::mutex> lk(statusMtx_);
-                if (!adbReachable_.load()) {
-                    st.detail = L"正在拉起 ADB 服务 (127.0.0.1:5037)...";
-                } else if (!usbSerials_.empty()) {
-                    st.detail = L"已识别 USB (" + utf8ToWide(usbSerials_[0]) + L")，等待手表进入 USB 模式...";
-                } else if (!usbDiagState_.empty()) {
-                    st.detail = usbDiagState_;
-                } else {
-                    st.detail = L"等待 USB 底座连接...";
-                }
-            }
-            else if (m == ModePref::Wifi) st.detail = L"局域网搜索手表 Wi-Fi...";
-            else if (m == ModePref::WifiMic) st.detail = L"局域网搜索手表 Wi-Fi (无外放)...";
-            else if (m == ModePref::Bluetooth) st.detail = L"等待蓝牙 SPP 连接...";
-            else {
+            std::wstring firstSerial;
+            std::wstring diagState;
+            {
                 std::lock_guard<std::mutex> lk(statusMtx_);
                 if (!usbSerials_.empty()) {
-                    st.detail = L"已识别 USB (" + utf8ToWide(usbSerials_[0]) + L") · 监听 USB / Wi-Fi...";
-                } else if (!usbDiagState_.empty()) {
-                    st.detail = usbDiagState_;
-                } else {
-                    st.detail = L"自动监听 USB 底座 / Wi-Fi...";
+                    firstSerial = utf8ToWide(usbSerials_[0]);
                 }
+                diagState = usbDiagState_;
             }
+            st.detail = formatDisconnectedDetail(
+                m, st.adbReachable, st.adbMissing, st.usbHardwarePresent, firstSerial, diagState);
         }
         return st;
     }
@@ -766,18 +767,58 @@ private:
         if (s == INVALID_SOCKET) return INVALID_SOCKET;
         int flag = 1;
         setsockopt(s, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&flag), sizeof(flag));
-        DWORD to = static_cast<DWORD>(timeoutMs);
-        setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&to), sizeof(to));
-        setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&to), sizeof(to));
+
+        u_long nonBlocking = 1;
+        bool useNonBlocking = (ioctlsocket(s, FIONBIO, &nonBlocking) == 0);
 
         sockaddr_in addr{};
         addr.sin_family = AF_INET;
         addr.sin_port = htons(port);
         inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
-        if (connect(s, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+
+        bool connected = false;
+        int rc = connect(s, reinterpret_cast<sockaddr*>(&addr), sizeof(addr));
+        if (rc == 0) {
+            connected = true;
+        } else if (useNonBlocking) {
+            int err = WSAGetLastError();
+            if (err == WSAEWOULDBLOCK || err == WSAEINPROGRESS) {
+                fd_set wfds;
+                fd_set efds;
+                FD_ZERO(&wfds);
+                FD_ZERO(&efds);
+                FD_SET(s, &wfds);
+                FD_SET(s, &efds);
+
+                timeval tv{};
+                int boundedMs = (timeoutMs > 0) ? timeoutMs : 500;
+                tv.tv_sec = boundedMs / 1000;
+                tv.tv_usec = (boundedMs % 1000) * 1000;
+
+                int sel = select(0, nullptr, &wfds, &efds, &tv);
+                if (sel > 0 && FD_ISSET(s, &wfds) && !FD_ISSET(s, &efds)) {
+                    int soErr = 0;
+                    int soLen = sizeof(soErr);
+                    if (getsockopt(s, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&soErr), &soLen) == 0 && soErr == 0) {
+                        connected = true;
+                    }
+                }
+            }
+        }
+
+        if (!connected) {
             closesocket(s);
             return INVALID_SOCKET;
         }
+
+        if (useNonBlocking) {
+            u_long blocking = 0;
+            ioctlsocket(s, FIONBIO, &blocking);
+        }
+
+        DWORD to = static_cast<DWORD>(timeoutMs);
+        setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&to), sizeof(to));
+        setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&to), sizeof(to));
         return s;
     }
 
@@ -838,13 +879,7 @@ private:
         }
     }
 
-    // Rate-limited ADB server launcher: ONLY called when 127.0.0.1:5037 is unreachable (0 polling when up!).
-    void ensureAdbServer() {
-        ULONGLONG now = GetTickCount64();
-        ULONGLONG prev = lastAdbStartAttemptMs_.load();
-        if (prev != 0 && (now - prev) < 8000) return;
-        if (!lastAdbStartAttemptMs_.compare_exchange_strong(prev, now)) return;
-
+    static std::wstring findAdbExecutable() {
         std::vector<std::wstring> candidates;
         wchar_t exePath[MAX_PATH]{};
         if (GetModuleFileNameW(nullptr, exePath, MAX_PATH) > 0) {
@@ -875,24 +910,49 @@ private:
             }
         }
         candidates.push_back(L"C:\\platform-tools\\adb.exe");
-        candidates.push_back(L"adb.exe");
 
         for (const auto& path : candidates) {
-            if (path != L"adb.exe" && GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) {
-                continue;
-            }
-            std::wstring cmd = L"\"" + path + L"\" start-server";
-            STARTUPINFOW si{};
-            si.cb = sizeof(si);
-            PROCESS_INFORMATION pi{};
-            if (CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE,
-                               CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
-                WaitForSingleObject(pi.hProcess, 4500);
-                CloseHandle(pi.hProcess);
-                CloseHandle(pi.hThread);
-                break;
+            DWORD attrs = GetFileAttributesW(path.c_str());
+            if (attrs != INVALID_FILE_ATTRIBUTES && !(attrs & FILE_ATTRIBUTE_DIRECTORY)) {
+                return path;
             }
         }
+
+        wchar_t pathBuf[MAX_PATH]{};
+        DWORD foundLen = SearchPathW(nullptr, L"adb.exe", nullptr, MAX_PATH, pathBuf, nullptr);
+        if (foundLen > 0 && foundLen < MAX_PATH) {
+            return std::wstring(pathBuf, foundLen);
+        }
+        return L"";
+    }
+
+    // Rate-limited ADB server launcher: ONLY called when 127.0.0.1:5037 is unreachable (0 polling when up!).
+    bool ensureAdbServer() {
+        std::wstring adbPath = findAdbExecutable();
+        if (adbPath.empty()) {
+            adbMissing_.store(true);
+            return false;
+        }
+
+        ULONGLONG now = GetTickCount64();
+        ULONGLONG prev = lastAdbStartAttemptMs_.load();
+        if (prev != 0 && (now - prev) < 8000) return true;
+        if (!lastAdbStartAttemptMs_.compare_exchange_strong(prev, now)) return true;
+
+        std::wstring cmd = L"\"" + adbPath + L"\" start-server";
+        STARTUPINFOW si{};
+        si.cb = sizeof(si);
+        PROCESS_INFORMATION pi{};
+        if (CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE,
+                           CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+            adbMissing_.store(false);
+            WaitForSingleObject(pi.hProcess, 4500);
+            CloseHandle(pi.hProcess);
+            CloseHandle(pi.hThread);
+            return true;
+        }
+        adbMissing_.store(true);
+        return false;
     }
 
     /**
@@ -905,19 +965,33 @@ private:
                 Sleep(100);
                 continue;
             }
-            SOCKET s = connectLoopbackPort(ADB_SERVER_PORT, 2000);
+            if (adbMissing_.load() && !adbRetryRequested_.load()) {
+                // Pause background ADB retries when adb.exe is absent until refresh or USB plug-in
+                Sleep(100);
+                continue;
+            }
+            adbRetryRequested_.store(false);
+
+            SOCKET s = connectLoopbackPort(ADB_SERVER_PORT, 500);
             if (s == INVALID_SOCKET) {
                 adbReachable_.store(false);
                 if (!adbRestarting_.load()) {
                     ensureAdbServer();
+                    if (adbMissing_.load()) {
+                        continue;
+                    }
                 }
-                for (int i = 0; i < 15 && running_.load(); ++i) Sleep(100);
+                for (int i = 0; i < 15 && running_.load(); ++i) {
+                    if (adbRetryRequested_.load()) break;
+                    Sleep(100);
+                }
                 continue;
             }
             // Disable recv timeout on track-devices so we sleep with 0% CPU until USB plug/unplug
             DWORD noTimeout = 0;
             setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&noTimeout), sizeof(noTimeout));
             adbTrackSock_.store(s);
+            adbMissing_.store(false);
             adbReachable_.store(true);
 
             if (adbSendRequest(s, "host:track-devices")) {
@@ -1026,6 +1100,7 @@ private:
      *    yet adb reports 0 USB devices, and automatically restarts the wedged adb server.
      */
     void adbWatchdogLoop() {
+        bool prevUsbPresent = false;
         while (running_.load()) {
             for (int i = 0; i < 10 && running_.load(); ++i) {
                 if (forceAdbRestartRequested_.load()) break;
@@ -1036,12 +1111,22 @@ private:
             ModePref m = mode_.load();
             if (m != ModePref::Auto && m != ModePref::Usb) {
                 ghostUsbSinceMs_.store(0);
+                prevUsbPresent = false;
                 continue;
             }
 
+            // Keep USB hardware presence detection active even when adbReachable_ is false
+            bool usbPresent = usbConnected_.load() ? true : hasPresentAdbUsbDevice();
+            usbHardwarePresent_.store(usbPresent);
+            if (usbPresent && !prevUsbPresent && adbMissing_.load()) {
+                lastAdbStartAttemptMs_.store(0);
+                adbRetryRequested_.store(true);
+            }
+            prevUsbPresent = usbPresent;
+
             if (forceAdbRestartRequested_.exchange(false)) {
                 if (!usbConnected_.load()) {
-                    if (hasOfflineUsb_.load() || hasPresentAdbUsbDevice()) {
+                    if ((hasOfflineUsb_.load() || usbPresent) && (adbReachable_.load() || !findAdbExecutable().empty())) {
                         {
                             std::lock_guard<std::mutex> lk(statusMtx_);
                             usbDiagState_ = L"正在重置 WinUSB 通道与 ADB 服务...";
@@ -1927,6 +2012,9 @@ private:
     std::atomic<bool> forceAdbRestartRequested_{false};
     std::atomic<bool> adbRestarting_{false};
     std::atomic<bool> adbReachable_{false};
+    std::atomic<bool> adbMissing_{false};
+    std::atomic<bool> usbHardwarePresent_{false};
+    std::atomic<bool> adbRetryRequested_{false};
     std::atomic<uint32_t> usbKick_{0};
 
     std::atomic<bool> usbConnected_{false};
