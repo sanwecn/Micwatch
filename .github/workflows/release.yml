@@ -1,0 +1,262 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+jobs:
+  build-watch:
+    name: Build Watch APK
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate tag matches AndroidManifest.xml versionName
+        shell: pwsh
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          [xml]$manifest = Get-Content -LiteralPath "watch-app/AndroidManifest.xml" -Raw -Encoding UTF8
+          $androidNs = "http://schemas.android.com/apk/res/android"
+          $versionName = $manifest.manifest.GetAttribute("versionName", $androidNs)
+          $versionCode = $manifest.manifest.GetAttribute("versionCode", $androidNs)
+          if ([string]::IsNullOrWhiteSpace($versionName) -or [string]::IsNullOrWhiteSpace($versionCode)) {
+            throw "watch-app/AndroidManifest.xml must define android:versionCode and android:versionName."
+          }
+          $expectedTag = "v$versionName"
+          if ($env:RELEASE_TAG -ne $expectedTag) {
+            throw "Tag '$($env:RELEASE_TAG)' does not match watch-app/AndroidManifest.xml android:versionName ('$versionName', expected tag '$expectedTag')."
+          }
+          Write-Host "Validated tag $($env:RELEASE_TAG) matches AndroidManifest.xml (versionName=$versionName, versionCode=$versionCode)."
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Ensure Android SDK platform 28 is installed
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $sdkRoot = if ($env:ANDROID_SDK_ROOT) { $env:ANDROID_SDK_ROOT } else { $env:ANDROID_HOME }
+          if (-not $sdkRoot -or -not (Test-Path -LiteralPath $sdkRoot)) {
+            throw "Android SDK not found in ANDROID_SDK_ROOT or ANDROID_HOME."
+          }
+          $platform28Jar = Join-Path $sdkRoot "platforms\android-28\android.jar"
+          if (-not (Test-Path -LiteralPath $platform28Jar)) {
+            $sdkManager = (Get-ChildItem -Path $sdkRoot -Filter "sdkmanager.bat" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1).FullName
+            if (-not $sdkManager) {
+              throw "sdkmanager.bat not found under $sdkRoot"
+            }
+            Write-Host "Installing platforms;android-28 via sdkmanager..."
+            "y" | & $sdkManager "platforms;android-28"
+            if ($LASTEXITCODE -ne 0) { throw "sdkmanager failed to install platforms;android-28" }
+          }
+
+      - name: Decode release keystore to runner temp directory
+        shell: pwsh
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $required = @(
+            "ANDROID_KEYSTORE_BASE64",
+            "ANDROID_KEYSTORE_PASSWORD",
+            "ANDROID_KEY_ALIAS",
+            "ANDROID_KEY_PASSWORD"
+          )
+          $missing = @($required | Where-Object { [string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable($_)) })
+          if ($missing.Count -gt 0) {
+            throw "Missing required release signing secret(s): $($missing -join ', ')"
+          }
+          $keystorePath = Join-Path $env:RUNNER_TEMP "nomiwatchmic-release.keystore"
+          $keystoreBytes = [Convert]::FromBase64String($env:ANDROID_KEYSTORE_BASE64.Trim())
+          [System.IO.File]::WriteAllBytes($keystorePath, $keystoreBytes)
+          "ANDROID_KEYSTORE_PATH=$keystorePath" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Build and sign Watch APK
+        shell: pwsh
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          powershell -ExecutionPolicy Bypass -File watch-app/build.ps1 -Release
+          if ($LASTEXITCODE -ne 0) { throw "watch-app/build.ps1 failed with exit code $LASTEXITCODE" }
+          if (Test-Path -LiteralPath "watch-app/debug.keystore") {
+            throw "Unexpected watch-app/debug.keystore created during release build."
+          }
+
+      - name: Verify APK signature
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $sdkRoot = if ($env:ANDROID_SDK_ROOT) { $env:ANDROID_SDK_ROOT } else { $env:ANDROID_HOME }
+          $apkSigner = (Get-ChildItem -Path (Join-Path $sdkRoot "build-tools") -Filter "apksigner.bat" -Recurse | Select-Object -First 1).FullName
+          if (-not $apkSigner) {
+            throw "apksigner.bat not found under $sdkRoot"
+          }
+          $verifyOutput = & $apkSigner verify --verbose --print-certs "watch-app/build/NomiWatchMic.apk" 2>&1
+          $verifyOutput | ForEach-Object { Write-Host $_ }
+          if ($LASTEXITCODE -ne 0) { throw "apksigner verify failed" }
+          $verifyText = $verifyOutput -join "`n"
+          if ($verifyText -match "CN=NomiWatchMic,\s*O=Local,\s*C=CN") {
+            throw "APK appears to be signed with local debug.keystore instead of the release keystore."
+          }
+
+      - name: Clean up temporary release keystore
+        if: always()
+        shell: pwsh
+        run: |
+          $keystorePath = if ($env:ANDROID_KEYSTORE_PATH) { $env:ANDROID_KEYSTORE_PATH } else { Join-Path $env:RUNNER_TEMP "nomiwatchmic-release.keystore" }
+          if (Test-Path -LiteralPath $keystorePath) {
+            Remove-Item -LiteralPath $keystorePath -Force
+            Write-Host "Deleted temporary release keystore."
+          }
+
+      - name: Upload Watch APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: nomiwatchmic-apk
+          path: watch-app/build/NomiWatchMic.apk
+          if-no-files-found: error
+
+  build-pc:
+    name: Build PC Companion EXE
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate tag matches AndroidManifest.xml versionName
+        shell: pwsh
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          [xml]$manifest = Get-Content -LiteralPath "watch-app/AndroidManifest.xml" -Raw -Encoding UTF8
+          $androidNs = "http://schemas.android.com/apk/res/android"
+          $versionName = $manifest.manifest.GetAttribute("versionName", $androidNs)
+          $expectedTag = "v$versionName"
+          if ($env:RELEASE_TAG -ne $expectedTag) {
+            throw "Tag '$($env:RELEASE_TAG)' does not match watch-app/AndroidManifest.xml android:versionName ('$versionName', expected tag '$expectedTag')."
+          }
+
+      - name: Install LLVM-MinGW UCRT
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $searchRoot = Join-Path $env:LOCALAPPDATA "Microsoft\WinGet\Packages"
+          $clang = Get-ChildItem -Path $searchRoot -Filter "clang++.exe" -Recurse -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -like "*MartinStorsjo.LLVM-MinGW*" } |
+            Select-Object -First 1
+          if (-not $clang) {
+            winget install --id MartinStorsjo.LLVM-MinGW.UCRT --exact --source winget --accept-package-agreements --accept-source-agreements --silent
+            if ($LASTEXITCODE -ne 0) { throw "winget failed to install MartinStorsjo.LLVM-MinGW.UCRT" }
+            $clang = Get-ChildItem -Path $searchRoot -Filter "clang++.exe" -Recurse -ErrorAction SilentlyContinue |
+              Where-Object { $_.FullName -like "*MartinStorsjo.LLVM-MinGW*" } |
+              Select-Object -First 1
+          }
+          if (-not $clang) {
+            throw "LLVM-MinGW UCRT clang++.exe not found after installation."
+          }
+          $binDir = Split-Path -Parent $clang.FullName
+          $binDir | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          Write-Host "Using LLVM-MinGW UCRT bin directory: $binDir"
+
+      - name: Build PC Companion EXE
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $target = & clang++ -dumpmachine
+          Write-Host "clang++ target: $target"
+          if ($target -notmatch "mingw|windows-gnu") {
+            throw "Expected LLVM-MinGW UCRT clang++ target, got: $target"
+          }
+          powershell -ExecutionPolicy Bypass -File pc-companion-native/build.ps1
+          if ($LASTEXITCODE -ne 0) { throw "pc-companion-native/build.ps1 failed with exit code $LASTEXITCODE" }
+
+      - name: Upload PC Companion EXE artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: nomiwatchmic-exe
+          path: pc-companion-native/dist/NomiWatchMic.exe
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release
+    runs-on: windows-latest
+    needs:
+      - build-watch
+      - build-pc
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Download Watch APK artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: nomiwatchmic-apk
+          path: release-assets
+
+      - name: Download PC Companion EXE artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: nomiwatchmic-exe
+          path: release-assets
+
+      - name: Generate SHA256SUMS.txt
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $releaseDir = (Resolve-Path "release-assets").Path
+          $files = @("NomiWatchMic.apk", "NomiWatchMic.exe")
+          $lines = foreach ($file in $files) {
+            $fullPath = Join-Path $releaseDir $file
+            if (-not (Test-Path -LiteralPath $fullPath -PathType Leaf)) {
+              throw "Expected release artifact not found: $fullPath"
+            }
+            $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $fullPath).Hash.ToLowerInvariant()
+            "$hash  $file"
+          }
+          $sumsPath = Join-Path $releaseDir "SHA256SUMS.txt"
+          $content = ($lines -join "`n") + "`n"
+          [System.IO.File]::WriteAllText($sumsPath, $content, (New-Object System.Text.UTF8Encoding($false)))
+          Write-Host "Generated SHA256SUMS.txt:"
+          Get-Content -LiteralPath $sumsPath
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            release-assets/NomiWatchMic.exe
+            release-assets/NomiWatchMic.apk
+            release-assets/SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          gh release create "$env:RELEASE_TAG" `
+            "release-assets/NomiWatchMic.exe" `
+            "release-assets/NomiWatchMic.apk" `
+            "release-assets/SHA256SUMS.txt" `
+            --title "$env:RELEASE_TAG" `
+            --generate-notes `
+            --verify-tag
+          if ($LASTEXITCODE -ne 0) { throw "gh release create failed with exit code $LASTEXITCODE" }
