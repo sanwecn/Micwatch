@@ -120,7 +120,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $Target = (& clang++ -dumpmachine).Trim()
           Write-Host "Target triple: $Target"
-          if ($Target -notmatch "mingw") {
+          if ($Target -notmatch "windows-gnu|mingw") {
             throw "Expected LLVM-MinGW clang++ target, got: $Target"
           }
 
