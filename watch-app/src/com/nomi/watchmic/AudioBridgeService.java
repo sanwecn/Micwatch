@@ -202,6 +202,10 @@ public class AudioBridgeService extends Service {
         this.callback = cb;
     }
 
+    public Mode getCurrentMode() {
+        return currentMode;
+    }
+
     public boolean isMuted() {
         return muted;
     }
