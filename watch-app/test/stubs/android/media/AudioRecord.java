@@ -15,8 +15,18 @@ public class AudioRecord {
         this.state = state;
     }
 
+    public AudioRecord(
+            int audioSource,
+            int sampleRateInHz,
+            int channelConfig,
+            int audioFormat,
+            int bufferSizeInBytes) {
+        this.audioSource = audioSource;
+        this.state = STATE_INITIALIZED;
+    }
+
     public static int getMinBufferSize(int sampleRateInHz, int channelConfig, int audioFormat) {
-        return 1024;
+        return 4096;
     }
 
     public int getState() {
@@ -29,5 +39,9 @@ public class AudioRecord {
 
     public void release() {
         released.set(true);
+    }
+
+    public int read(short[] audioData, int offsetInShorts, int sizeInShorts) {
+        return 0;
     }
 }

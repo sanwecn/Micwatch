@@ -4,6 +4,12 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
 public class PowerManager {
+    public static final int PARTIAL_WAKE_LOCK = 1;
+
+    public WakeLock newWakeLock(int levelAndFlags, String tag) {
+        return new WakeLock();
+    }
+
     public WakeLock createTestWakeLock() {
         return new WakeLock();
     }

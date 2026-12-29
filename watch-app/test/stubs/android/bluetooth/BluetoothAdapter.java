@@ -1,5 +1,8 @@
 package android.bluetooth;
 
+import java.io.IOException;
+import java.util.UUID;
+
 public class BluetoothAdapter {
     public static final String ACTION_STATE_CHANGED = "android.bluetooth.adapter.action.STATE_CHANGED";
     public static final String EXTRA_STATE = "android.bluetooth.adapter.extra.STATE";
@@ -15,5 +18,9 @@ public class BluetoothAdapter {
 
     public boolean isEnabled() {
         return enabled;
+    }
+
+    public BluetoothServerSocket listenUsingRfcommWithServiceRecord(String name, UUID uuid) throws IOException {
+        throw new IOException("Bluetooth stub");
     }
 }
