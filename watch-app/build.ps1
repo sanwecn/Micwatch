@@ -1,11 +1,47 @@
 param(
-    [string]$SdkDir = ""
+    [string]$SdkDir = "",
+    [switch]$Release
 )
 
 $ErrorActionPreference = "Stop"
 
 $Root = Split-Path -Parent $MyInvocation.MyCommand.Path
 $ProjRoot = Split-Path -Parent $Root
+
+$ReleaseEnvVars = @(
+    "ANDROID_KEYSTORE_PATH",
+    "ANDROID_KEYSTORE_PASSWORD",
+    "ANDROID_KEY_ALIAS",
+    "ANDROID_KEY_PASSWORD"
+)
+$ProvidedReleaseEnvVars = @($ReleaseEnvVars | Where-Object { -not [string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable($_)) })
+$UseReleaseSigning = $Release.IsPresent -or ($ProvidedReleaseEnvVars.Count -gt 0)
+
+if ($UseReleaseSigning) {
+    $MissingVars = @($ReleaseEnvVars | Where-Object { [string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable($_)) })
+    if ($MissingVars.Count -gt 0) {
+        throw "Release signing requires environment variables: $($MissingVars -join ', ')"
+    }
+    if (-not (Test-Path -LiteralPath $env:ANDROID_KEYSTORE_PATH -PathType Leaf)) {
+        throw "Release keystore file not found at ANDROID_KEYSTORE_PATH: $($env:ANDROID_KEYSTORE_PATH)"
+    }
+}
+
+$ManifestPath = Join-Path $Root "AndroidManifest.xml"
+if (-not (Test-Path -LiteralPath $ManifestPath -PathType Leaf)) {
+    throw "AndroidManifest.xml not found at $ManifestPath"
+}
+[xml]$ManifestXml = Get-Content -LiteralPath $ManifestPath -Raw -Encoding UTF8
+$AndroidNs = "http://schemas.android.com/apk/res/android"
+$VersionCode = $ManifestXml.manifest.GetAttribute("versionCode", $AndroidNs)
+$VersionName = $ManifestXml.manifest.GetAttribute("versionName", $AndroidNs)
+if ([string]::IsNullOrWhiteSpace($VersionCode) -or ($VersionCode -notmatch '^\d+$')) {
+    throw "Invalid or missing android:versionCode in $ManifestPath"
+}
+if ([string]::IsNullOrWhiteSpace($VersionName)) {
+    throw "Missing android:versionName in $ManifestPath"
+}
+Write-Host "Building watch-app version $VersionName (versionCode $VersionCode)..."
 
 if (-not $SdkDir) {
     $Candidates = @(
@@ -25,7 +61,12 @@ if (-not $SdkDir) {
     $SdkDir = Join-Path $ProjRoot "tools\android-sdk"
 }
 
-$AndroidJar = (Get-ChildItem -Path (Join-Path $SdkDir "platforms") -Filter "android.jar" -Recurse | Select-Object -First 1).FullName
+$PreferredJar = Join-Path $SdkDir "platforms\android-28\android.jar"
+if (Test-Path -LiteralPath $PreferredJar -PathType Leaf) {
+    $AndroidJar = $PreferredJar
+} else {
+    $AndroidJar = (Get-ChildItem -Path (Join-Path $SdkDir "platforms") -Filter "android.jar" -Recurse | Select-Object -First 1).FullName
+}
 $Aapt2 = (Get-ChildItem -Path (Join-Path $SdkDir "build-tools") -Filter "aapt2.exe" -Recurse | Select-Object -First 1).FullName
 $BtDir = Split-Path -Parent $Aapt2
 $D8 = Join-Path $BtDir "d8.bat"
@@ -54,12 +95,12 @@ $UnalignedApk = Join-Path $BuildDir "app-unaligned.apk"
 & $Aapt2 link `
     -o $UnalignedApk `
     -I $AndroidJar `
-    --manifest (Join-Path $Root "AndroidManifest.xml") `
+    --manifest $ManifestPath `
     --java $GenDir `
     --min-sdk-version 26 `
     --target-sdk-version 28 `
-    --version-code 4 `
-    --version-name "1.4.0" `
+    --version-code $VersionCode `
+    --version-name $VersionName `
     (Join-Path $ResCompiled "res.zip")
 if ($LASTEXITCODE -ne 0) { throw "aapt2 link failed" }
 
@@ -83,14 +124,26 @@ $AlignedApk = Join-Path $BuildDir "app-aligned.apk"
 & $ZipAlign -f 4 $UnalignedApk $AlignedApk
 if ($LASTEXITCODE -ne 0) { throw "zipalign failed" }
 
-Write-Host "[6/6] Signing APK..."
-$Keystore = Join-Path $Root "debug.keystore"
-if (-not (Test-Path $Keystore)) {
-    & keytool -genkeypair -v -keystore $Keystore -storepass android -alias nomi -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=NomiWatchMic,O=Local,C=CN"
-    if ($LASTEXITCODE -ne 0) { throw "keytool failed" }
-}
 $FinalApk = Join-Path $BuildDir "NomiWatchMic.apk"
-& $ApkSigner sign --ks $Keystore --ks-pass pass:android --key-pass pass:android --out $FinalApk $AlignedApk
-if ($LASTEXITCODE -ne 0) { throw "apksigner failed" }
+if ($UseReleaseSigning) {
+    Write-Host "[6/6] Signing APK (release keystore)..."
+    & $ApkSigner sign `
+        --ks $env:ANDROID_KEYSTORE_PATH `
+        --ks-key-alias $env:ANDROID_KEY_ALIAS `
+        --ks-pass env:ANDROID_KEYSTORE_PASSWORD `
+        --key-pass env:ANDROID_KEY_PASSWORD `
+        --out $FinalApk `
+        $AlignedApk
+    if ($LASTEXITCODE -ne 0) { throw "apksigner failed" }
+} else {
+    Write-Host "[6/6] Signing APK (local debug keystore)..."
+    $Keystore = Join-Path $Root "debug.keystore"
+    if (-not (Test-Path $Keystore)) {
+        & keytool -genkeypair -v -keystore $Keystore -storepass android -alias nomi -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=NomiWatchMic,O=Local,C=CN"
+        if ($LASTEXITCODE -ne 0) { throw "keytool failed" }
+    }
+    & $ApkSigner sign --ks $Keystore --ks-pass pass:android --key-pass pass:android --out $FinalApk $AlignedApk
+    if ($LASTEXITCODE -ne 0) { throw "apksigner failed" }
+}
 
 Write-Host "SUCCESS! Built APK: $FinalApk ($((Get-Item $FinalApk).Length) bytes)"

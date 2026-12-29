@@ -31,11 +31,11 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
     }
 
     // Idle micro-expression catalog
-    private static final int EXPR_NONE = 0;
-    private static final int EXPR_HAPPY = 1;
-    private static final int EXPR_WINK = 2;
-    private static final int EXPR_CURIOUS = 3;
-    private static final int EXPR_YAWN = 4;
+    static final int EXPR_NONE = 0;
+    static final int EXPR_HAPPY = 1;
+    static final int EXPR_WINK = 2;
+    static final int EXPR_CURIOUS = 3;
+    static final int EXPR_YAWN = 4;
 
     // Strict monochrome NIO NOMI palette (pure black AMOLED + restrained ice-white glow)
     private static final int FG_R = 234;

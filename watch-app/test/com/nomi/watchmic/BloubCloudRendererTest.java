@@ -34,7 +34,7 @@ public class BloubCloudRendererTest {
                 canvas, 368, 448, 1.0,
                 0f, 0f, lum,
                 0f, 0f, muteBlend, sleepBlend, 1.0f, 0f,
-                BloubCloudRenderer.EXPR_NONE, 0f, 1f,
+                NomiFaceView.EXPR_NONE, 0f, 1f,
                 0f, 0f, 0f, 0f, 0f, 0f);
         return canvas;
     }

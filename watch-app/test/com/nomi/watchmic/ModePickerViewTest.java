@@ -43,7 +43,7 @@ public class ModePickerViewTest {
     }
 
     private static void testSkinChipDimensionsAndLabel() {
-        Context ctx = new Context(); // DisplayMetrics.density = 2.0f -> 48dp = 96px
+        Context ctx = new Context() {}; // DisplayMetrics.density = 2.0f -> 48dp = 96px
         ModePickerView view = new ModePickerView(ctx);
         TextView chip = findSkinChip(view);
 
@@ -62,7 +62,7 @@ public class ModePickerViewTest {
     }
 
     private static void testCrownFocusTraversalAndActivation() {
-        Context ctx = new Context();
+        Context ctx = new Context() {};
         ModePickerView view = new ModePickerView(ctx);
         view.setSkin(Skin.BLOUB_CLOUD);
         TextView chip = findSkinChip(view);
@@ -121,7 +121,7 @@ public class ModePickerViewTest {
     }
 
     private static void testTouchClickOnChipFocusesAndToggles() {
-        Context ctx = new Context();
+        Context ctx = new Context() {};
         ModePickerView view = new ModePickerView(ctx);
         TextView chip = findSkinChip(view);
         final List<Skin> changedSkins = new ArrayList<>();

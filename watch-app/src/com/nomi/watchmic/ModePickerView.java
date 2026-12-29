@@ -85,10 +85,10 @@ public class ModePickerView extends LinearLayout {
         addView(headerRow, headerLp);
         updateSkinChipStyle();
 
-        cards[0] = buildCard(context, 0, "USB 麦克风", "有线 48kHz · 插线自动连", Mode.USB);
-        cards[1] = buildCard(context, 1, "Wi-Fi 项链", "双向听+说 · 硬件回声消除", Mode.WIFI);
-        cards[2] = buildCard(context, 2, "Wi-Fi 纯麦", "无外放 · 无线纯收音省电", Mode.WIFI_MIC);
-        cards[3] = buildCard(context, 3, "蓝牙纯麦", "无网直连 · 离线省电", Mode.BLUETOOTH);
+        cards[0] = buildCard(context, 0, "有线 48kHz · 插线自动连", Mode.USB);
+        cards[1] = buildCard(context, 1, "双向听+说 · 硬件回声消除", Mode.WIFI);
+        cards[2] = buildCard(context, 2, "无外放 · 无线纯收音省电", Mode.WIFI_MIC);
+        cards[3] = buildCard(context, 3, "无网直连 · 离线省电", Mode.BLUETOOTH);
 
         for (int i = 0; i < cards.length; i++) {
             LayoutParams lp = new LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f);
@@ -103,7 +103,7 @@ public class ModePickerView extends LinearLayout {
                 TypedValue.COMPLEX_UNIT_DIP, value, getResources().getDisplayMetrics()));
     }
 
-    private View buildCard(Context context, final int idx, String mainText, String subText, final Mode mode) {
+    private View buildCard(Context context, final int idx, String subText, final Mode mode) {
         LinearLayout box = new LinearLayout(context);
         box.setOrientation(VERTICAL);
         box.setGravity(Gravity.CENTER_VERTICAL);
@@ -111,7 +111,7 @@ public class ModePickerView extends LinearLayout {
         box.setClickable(true);
 
         TextView tvMain = new TextView(context);
-        tvMain.setText(mainText);
+        tvMain.setText(mode.label);
         tvMain.setTextColor(FG_PRIMARY);
         tvMain.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f);
         tvMain.setTypeface(Typeface.DEFAULT_BOLD);
