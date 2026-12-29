@@ -10,10 +10,25 @@ public class PowerManager {
 
     public class WakeLock {
         private final AtomicBoolean held = new AtomicBoolean(false);
+        public final AtomicInteger acquireCalls = new AtomicInteger(0);
         public final AtomicInteger releaseCalls = new AtomicInteger(0);
+        public volatile long lastAcquireTimeoutMs = -1L;
+        public volatile boolean referenceCounted = true;
+
+        public void setReferenceCounted(boolean value) {
+            referenceCounted = value;
+        }
 
         public void acquire() {
             held.set(true);
+            acquireCalls.incrementAndGet();
+            lastAcquireTimeoutMs = -1L;
+        }
+
+        public void acquire(long timeout) {
+            held.set(true);
+            acquireCalls.incrementAndGet();
+            lastAcquireTimeoutMs = timeout;
         }
 
         public void release() {

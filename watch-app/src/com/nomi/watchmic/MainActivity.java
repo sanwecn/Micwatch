@@ -21,7 +21,6 @@ import android.view.InputDevice;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.View;
-import android.view.WindowManager;
 import android.widget.FrameLayout;
 
 public class MainActivity extends Activity implements AudioBridgeService.BridgeCallback {
@@ -45,8 +44,12 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
     private float crownAccum = 0f;
     private final Handler uiHandler = new Handler(Looper.getMainLooper());
     private boolean lastUsbDataConnected = false;
+    static boolean shouldAutoEnterUsb(Mode mode) {
+        return mode == Mode.NONE;
+    }
+
     private final Runnable delayedUsbCheck = () -> {
-        if (!isFinishing() && !isDestroyed() && activeMode != Mode.USB && isUsbPlugged()) {
+        if (!isFinishing() && !isDestroyed() && shouldAutoEnterUsb(activeMode) && isUsbPlugged()) {
             enterMode(Mode.USB);
         }
     };
@@ -60,6 +63,9 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
 
             if (activeMode != Mode.NONE) {
                 bridgeService.startMode(activeMode);
+                if (nomiFaceView != null) {
+                    nomiFaceView.setMuted(bridgeService.isMuted());
+                }
             } else if (isUsbPlugged()) {
                 enterMode(Mode.USB);
             }
@@ -78,7 +84,7 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
             String action = intent.getAction();
             if (Intent.ACTION_POWER_CONNECTED.equals(action)) {
                 uiHandler.removeCallbacks(delayedUsbCheck);
-                if (activeMode != Mode.USB) {
+                if (shouldAutoEnterUsb(activeMode)) {
                     if (isUsbPlugged()) {
                         enterMode(Mode.USB);
                     } else {
@@ -101,7 +107,7 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
                 boolean risingEdge = dataActive && !lastUsbDataConnected;
                 boolean fallingEdge = !dataActive && lastUsbDataConnected;
                 lastUsbDataConnected = dataActive;
-                if (risingEdge && activeMode != Mode.USB) {
+                if (risingEdge && shouldAutoEnterUsb(activeMode)) {
                     uiHandler.removeCallbacks(delayedUsbCheck);
                     enterMode(Mode.USB);
                 } else if (fallingEdge && activeMode == Mode.USB && bridgeService != null) {
@@ -114,9 +120,8 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
-        // Set KEEP_SCREEN_ON once at creation — never mutate WindowManager.LayoutParams at runtime
-        // to avoid Android 9 Wear OS SurfaceFlinger BufferQueue buffer leaks.
-        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        // Do not set or mutate WindowManager.LayoutParams flags so normal system display sleep
+        // works while avoiding Android 9 Wear OS SurfaceFlinger BufferQueue buffer leaks.
         vibrator = (Vibrator) getSystemService(Context.VIBRATOR_SERVICE);
 
         SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
@@ -264,6 +269,7 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
             requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, REQ_RECORD_AUDIO);
             return;
         }
+        boolean startingFresh = (activeMode == Mode.NONE);
         activeMode = mode;
         vibrateOneShot(22, 150);
 
@@ -271,7 +277,8 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
         nomiFaceView.setSkin(activeSkin);
         nomiFaceView.setMode(mode);
         nomiFaceView.setConnected(false);
-        nomiFaceView.setMuted(false);
+        boolean initialMuted = !startingFresh && bridgeService != null && bridgeService.isMuted();
+        nomiFaceView.setMuted(initialMuted);
         nomiFaceView.setVisibility(View.VISIBLE);
         nomiFaceView.startAnimation();
 
@@ -374,6 +381,16 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
     @Override
     public void onMuteChanged(boolean muted) {
         runOnUiThread(() -> nomiFaceView.setMuted(muted));
+    }
+
+    @Override
+    public void onSessionStopped() {
+        runOnUiThread(() -> {
+            if (!isFinishing() && !isDestroyed() && activeMode != Mode.NONE) {
+                activeMode = Mode.NONE;
+                showModePickerUi();
+            }
+        });
     }
 
     // ==================== HARDWARE HELPERS ====================
