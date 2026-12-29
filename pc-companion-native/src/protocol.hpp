@@ -108,6 +108,15 @@ struct NetAdapterInfo {
 
 enum class ActiveTransport : int { None = 0, Usb = 1, WifiDuplex = 2, WifiMic = 3, Bluetooth = 4 };
 
+struct LiveMeters {
+    float micLevel = 0.0f;
+    float spkLevel = 0.0f;
+    bool connected = false;
+    bool muted = false;
+    float bufferMs = 0.0f;
+    int battery = -1;
+};
+
 struct EngineStatus {
     bool connected = false;
     ActiveTransport activeTransport = ActiveTransport::None;
