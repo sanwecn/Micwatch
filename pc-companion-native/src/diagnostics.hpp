@@ -14,28 +14,32 @@
 
 namespace nomi {
 
-enum class DiagSeverity : uint8_t {
-    Info = 0,
-    Warn = 1,
-    Error = 2
-};
+enum class DiagSeverity : uint8_t { Info = 0, Warn = 1, Error = 2 };
 
 inline const wchar_t* diagSeverityToString(DiagSeverity sev) {
     switch (sev) {
-    case DiagSeverity::Info:  return L"INFO";
-    case DiagSeverity::Warn:  return L"WARN";
-    case DiagSeverity::Error: return L"ERROR";
+    case DiagSeverity::Info:
+        return L"INFO";
+    case DiagSeverity::Warn:
+        return L"WARN";
+    case DiagSeverity::Error:
+        return L"ERROR";
     }
     return L"INFO";
 }
 
 inline const wchar_t* diagModePrefLabel(ModePref mode) {
     switch (mode) {
-    case ModePref::Auto:      return L"auto";
-    case ModePref::Usb:       return L"usb";
-    case ModePref::Wifi:      return L"wifi";
-    case ModePref::WifiMic:   return L"wifi_mic";
-    case ModePref::Bluetooth: return L"bluetooth";
+    case ModePref::Auto:
+        return L"auto";
+    case ModePref::Usb:
+        return L"usb";
+    case ModePref::Wifi:
+        return L"wifi";
+    case ModePref::WifiMic:
+        return L"wifi_mic";
+    case ModePref::Bluetooth:
+        return L"bluetooth";
     }
     return L"auto";
 }
@@ -58,16 +62,9 @@ inline std::wstring formatLocalTimestampNow() {
     localtime_r(&tt, &tmLocal);
 #endif
     wchar_t buf[40]{};
-    std::swprintf(
-        buf, sizeof(buf) / sizeof(buf[0]),
-        L"%04d-%02d-%02d %02d:%02d:%02d.%03d",
-        tmLocal.tm_year + 1900,
-        tmLocal.tm_mon + 1,
-        tmLocal.tm_mday,
-        tmLocal.tm_hour,
-        tmLocal.tm_min,
-        tmLocal.tm_sec,
-        static_cast<int>(ms.count()));
+    std::swprintf(buf, sizeof(buf) / sizeof(buf[0]), L"%04d-%02d-%02d %02d:%02d:%02d.%03d", tmLocal.tm_year + 1900,
+                  tmLocal.tm_mon + 1, tmLocal.tm_mday, tmLocal.tm_hour, tmLocal.tm_min, tmLocal.tm_sec,
+                  static_cast<int>(ms.count()));
     return std::wstring(buf);
 }
 
@@ -92,20 +89,13 @@ public:
     static constexpr size_t kCapacity = 256;
     static constexpr uint64_t kDefaultRetryCooldownMs = 5000ULL;
 
-    bool record(DiagSeverity severity,
-                const std::wstring& subsystem,
-                const std::wstring& code,
-                const std::wstring& message,
-                uint64_t minIntervalMs = 0ULL) {
+    bool record(DiagSeverity severity, const std::wstring& subsystem, const std::wstring& code,
+                const std::wstring& message, uint64_t minIntervalMs = 0ULL) {
         return recordAt(severity, subsystem, code, message, minIntervalMs, monotonicNowMs());
     }
 
-    bool recordAt(DiagSeverity severity,
-                  const std::wstring& subsystem,
-                  const std::wstring& code,
-                  const std::wstring& message,
-                  uint64_t minIntervalMs,
-                  uint64_t nowMs) {
+    bool recordAt(DiagSeverity severity, const std::wstring& subsystem, const std::wstring& code,
+                  const std::wstring& message, uint64_t minIntervalMs, uint64_t nowMs) {
         std::lock_guard<std::mutex> lk(mtx_);
 
         if (severity == DiagSeverity::Error) {
@@ -202,13 +192,10 @@ private:
 
     static uint64_t monotonicNowMs() {
         using namespace std::chrono;
-        return static_cast<uint64_t>(
-            duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count());
+        return static_cast<uint64_t>(duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count());
     }
 
-    size_t pushLocked(DiagSeverity severity,
-                      const std::wstring& subsystem,
-                      const std::wstring& code,
+    size_t pushLocked(DiagSeverity severity, const std::wstring& subsystem, const std::wstring& code,
                       const std::wstring& message) {
         size_t slot = writeIdx_;
         DiagEvent& ev = buf_[slot];
@@ -252,8 +239,7 @@ struct DiagReportContext {
     std::wstring lastErrorSummary;
 };
 
-inline std::wstring formatDiagnosticReport(const DiagReportContext& ctx,
-                                           const std::vector<DiagEvent>& events) {
+inline std::wstring formatDiagnosticReport(const DiagReportContext& ctx, const std::vector<DiagEvent>& events) {
     std::wstring out;
     out.reserve(1024 + events.size() * 96);
 
@@ -268,8 +254,8 @@ inline std::wstring formatDiagnosticReport(const DiagReportContext& ctx,
     line(L"VB-Cable Detected: " + std::wstring(ctx.vbcableFound ? L"Yes" : L"No"));
     line(L"Selected Output Device: " + (ctx.outputDeviceName.empty() ? L"(None)" : ctx.outputDeviceName));
     line(L"Selected Loopback Device: " + (ctx.loopbackDeviceName.empty() ? L"(None)" : ctx.loopbackDeviceName));
-    line(L"Transport State: " + std::wstring(ctx.connected ? L"Connected" : L"Disconnected")
-         + L" (" + (ctx.transport.empty() ? L"N/A" : ctx.transport) + L")");
+    line(L"Transport State: " + std::wstring(ctx.connected ? L"Connected" : L"Disconnected") + L" (" +
+         (ctx.transport.empty() ? L"N/A" : ctx.transport) + L")");
     if (!ctx.detail.empty()) {
         line(L"Transport Detail: " + ctx.detail);
     }
@@ -286,17 +272,15 @@ inline std::wstring formatDiagnosticReport(const DiagReportContext& ctx,
         line(errLine);
     }
     line(L"");
-    line(L"--- Recent Diagnostic Events (" + std::to_wstring(events.size())
-         + L" / " + std::to_wstring(DiagRingBuffer::kCapacity) + L") ---");
+    line(L"--- Recent Diagnostic Events (" + std::to_wstring(events.size()) + L" / " +
+         std::to_wstring(DiagRingBuffer::kCapacity) + L") ---");
 
     if (events.empty()) {
         line(L"(No diagnostic events recorded)");
     } else {
         for (const auto& ev : events) {
-            std::wstring row = L"[" + ev.timestamp + L"] ["
-                             + diagSeverityToString(ev.severity) + L"] ["
-                             + ev.subsystem + L"] "
-                             + ev.code;
+            std::wstring row = L"[" + ev.timestamp + L"] [" + diagSeverityToString(ev.severity) + L"] [" +
+                               ev.subsystem + L"] " + ev.code;
             if (!ev.message.empty()) {
                 row += L": " + ev.message;
             }

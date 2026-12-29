@@ -64,8 +64,10 @@ bool setNonBlocking(SOCKET s, bool nonBlocking) {
 #else
     int flags = fcntl(s, F_GETFL, 0);
     if (flags < 0) return false;
-    if (nonBlocking) flags |= O_NONBLOCK;
-    else flags &= ~O_NONBLOCK;
+    if (nonBlocking)
+        flags |= O_NONBLOCK;
+    else
+        flags &= ~O_NONBLOCK;
     return fcntl(s, F_SETFL, flags) == 0;
 #endif
 }
@@ -345,9 +347,7 @@ void testStopAbortLatency() {
     };
 
     int misses = 0;
-    std::thread worker([&]() {
-        h.runConnectCycle(misses);
-    });
+    std::thread worker([&]() { h.runConnectCycle(misses); });
 
     // Wait until the connect attempt has published btSock
     while (h.btSock.load(std::memory_order_acquire) == INVALID_SOCKET) {
@@ -359,8 +359,7 @@ void testStopAbortLatency() {
     worker.join();
     const ULONGLONG elapsed = nowMs() - t0;
 
-    std::printf("[PASS] stop() abort latency: %llu ms (limit < 200 ms)\n",
-                static_cast<unsigned long long>(elapsed));
+    std::printf("[PASS] stop() abort latency: %llu ms (limit < 200 ms)\n", static_cast<unsigned long long>(elapsed));
     assert(elapsed < 200ULL);
     assert(h.btSock.load() == INVALID_SOCKET);
     assert(h.closeCount.load() == h.socketCreateCount.load());
@@ -379,9 +378,7 @@ void testSetModeAbortLatency() {
     };
 
     int misses = 0;
-    std::thread worker([&]() {
-        h.runConnectCycle(misses);
-    });
+    std::thread worker([&]() { h.runConnectCycle(misses); });
 
     while (h.btSock.load(std::memory_order_acquire) == INVALID_SOCKET) {
         sleepMs(5);
@@ -392,8 +389,7 @@ void testSetModeAbortLatency() {
     worker.join();
     const ULONGLONG elapsed = nowMs() - t0;
 
-    std::printf("[PASS] setMode() abort latency: %llu ms (limit < 200 ms)\n",
-                static_cast<unsigned long long>(elapsed));
+    std::printf("[PASS] setMode() abort latency: %llu ms (limit < 200 ms)\n", static_cast<unsigned long long>(elapsed));
     assert(elapsed < 200ULL);
     assert(h.btSock.load() == INVALID_SOCKET);
     assert(h.closeCount.load() == h.socketCreateCount.load());
@@ -416,9 +412,7 @@ void testSetBluetoothTargetAbortAndCacheClear() {
     };
 
     int misses = 0;
-    std::thread worker([&]() {
-        h.runConnectCycle(misses);
-    });
+    std::thread worker([&]() { h.runConnectCycle(misses); });
 
     while (h.btSock.load(std::memory_order_acquire) == INVALID_SOCKET) {
         sleepMs(5);

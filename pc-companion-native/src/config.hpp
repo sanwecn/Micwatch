@@ -82,19 +82,23 @@ inline int gainToSliderPos(float gain, float minGain, float maxGain, int minSlid
 
 inline bool containsInsensitive(const std::wstring& hay, const std::wstring& needle) {
     if (needle.empty()) return true;
-    auto it = std::search(
-        hay.begin(), hay.end(), needle.begin(), needle.end(),
-        [](wchar_t a, wchar_t b) { return std::towlower(a) == std::towlower(b); });
+    auto it = std::search(hay.begin(), hay.end(), needle.begin(), needle.end(),
+                          [](wchar_t a, wchar_t b) { return std::towlower(a) == std::towlower(b); });
     return it != hay.end();
 }
 
 inline const wchar_t* modePrefToString(ModePref mode) {
     switch (mode) {
-    case ModePref::Auto:      return L"auto";
-    case ModePref::Usb:       return L"usb";
-    case ModePref::Wifi:      return L"wifi";
-    case ModePref::WifiMic:   return L"wifi_mic";
-    case ModePref::Bluetooth: return L"bt";
+    case ModePref::Auto:
+        return L"auto";
+    case ModePref::Usb:
+        return L"usb";
+    case ModePref::Wifi:
+        return L"wifi";
+    case ModePref::WifiMic:
+        return L"wifi_mic";
+    case ModePref::Bluetooth:
+        return L"bt";
     }
     return L"auto";
 }
@@ -115,9 +119,12 @@ inline ModePref parseModePref(const std::wstring& raw) {
 
 inline const wchar_t* bufferPresetToString(BufferPreset preset) {
     switch (preset) {
-    case BufferPreset::Low:      return L"low";
-    case BufferPreset::Balanced: return L"balanced";
-    case BufferPreset::Stable:   return L"stable";
+    case BufferPreset::Low:
+        return L"low";
+    case BufferPreset::Balanced:
+        return L"balanced";
+    case BufferPreset::Stable:
+        return L"stable";
     }
     return L"balanced";
 }
@@ -315,8 +322,7 @@ inline int resolveBluetoothSelection(const std::vector<BtDeviceInfo>& btDevices,
     }
     int fallback = 0;
     for (size_t i = 0; i < btDevices.size(); ++i) {
-        if (containsInsensitive(btDevices[i].name, L"watch") ||
-            containsInsensitive(btDevices[i].name, L"mi") ||
+        if (containsInsensitive(btDevices[i].name, L"watch") || containsInsensitive(btDevices[i].name, L"mi") ||
             containsInsensitive(btDevices[i].name, L"xiaomi")) {
             fallback = static_cast<int>(i);
         }
@@ -334,8 +340,7 @@ inline AppConfig loadAppConfig(const std::wstring& iniPath) {
     auto readKey = [&](const wchar_t* key, const wchar_t* defVal) -> std::wstring {
         wchar_t buf[512]{};
         DWORD len = GetPrivateProfileStringW(kSection, key, defVal, buf,
-                                             static_cast<DWORD>(sizeof(buf) / sizeof(buf[0])),
-                                             iniPath.c_str());
+                                             static_cast<DWORD>(sizeof(buf) / sizeof(buf[0])), iniPath.c_str());
         return std::wstring(buf, len);
     };
 

@@ -107,8 +107,7 @@ inline bool shouldShowSpeakerControls(ModePref mode, bool duplexActive) {
     return mode == ModePref::Wifi || (mode == ModePref::Auto && duplexActive);
 }
 
-inline WindowLayout computeWindowLayout(ModePref mode,
-                                        bool duplexActive,
+inline WindowLayout computeWindowLayout(ModePref mode, bool duplexActive,
                                         const SetupBannerState& banner = SetupBannerState{}) {
     WindowLayout lo;
     lo.showBanner = banner.visible;
@@ -135,7 +134,7 @@ inline WindowLayout computeWindowLayout(ModePref mode,
             rowY += kSetupBannerRowHeight;
         }
         if (lo.showBannerAdb) {
-            lo.btnSetupAdb  = {310, rowY + 10, 74, 26};
+            lo.btnSetupAdb = {310, rowY + 10, 74, 26};
             lo.btnSetupWifi = {390, rowY + 10, 74, 26};
         }
 
@@ -145,31 +144,31 @@ inline WindowLayout computeWindowLayout(ModePref mode,
     // Connection mode section
     lo.lblModeTitle = {18, y, 440, 20};
     y += 24;
-    lo.rbAuto    = {16,  y, 54,  22};
-    lo.rbUsb     = {74,  y, 82,  22};
-    lo.rbWifi    = {160, y, 92,  22};
+    lo.rbAuto = {16, y, 54, 22};
+    lo.rbUsb = {74, y, 82, 22};
+    lo.rbWifi = {160, y, 92, 22};
     lo.rbWifiMic = {256, y, 106, 22};
-    lo.rbBt      = {366, y, 86,  22};
+    lo.rbBt = {366, y, 86, 22};
     y += 30;
 
     // Bluetooth device row (Bluetooth mode only)
     if (lo.showBt) {
-        lo.lblBt = {18,  y + 4, 96,  20};
-        lo.cbBt  = {118, y,     348, 200};
+        lo.lblBt = {18, y + 4, 96, 20};
+        lo.cbBt = {118, y, 348, 200};
         y += 38;
     }
 
     // Wi-Fi settings rows (Wi-Fi / Wi-Fi Mic / Auto)
     if (lo.showWifi) {
-        lo.lblWifiIp    = {18,  y + 4, 96,  20};
-        lo.edWifiIp     = {118, y,     142, 24};
-        lo.lblWifiPort  = {268, y + 4, 36,  20};
-        lo.edWifiPort   = {306, y,     68,  24};
-        lo.btnWifiApply = {382, y,     84,  24};
+        lo.lblWifiIp = {18, y + 4, 96, 20};
+        lo.edWifiIp = {118, y, 142, 24};
+        lo.lblWifiPort = {268, y + 4, 36, 20};
+        lo.edWifiPort = {306, y, 68, 24};
+        lo.btnWifiApply = {382, y, 84, 24};
         y += 34;
 
-        lo.lblWifiBind  = {18,  y + 4, 96,  20};
-        lo.cbWifiBind   = {118, y,     348, 200};
+        lo.lblWifiBind = {18, y + 4, 96, 20};
+        lo.cbWifiBind = {118, y, 348, 200};
         y += 38;
     }
 
@@ -177,29 +176,29 @@ inline WindowLayout computeWindowLayout(ModePref mode,
     lo.lblAudioTitle = {18, y, 440, 20};
     y += 26;
 
-    lo.lblOut = {18,  y + 4, 96,  20};
-    lo.cbOut  = {118, y,     348, 240};
+    lo.lblOut = {18, y + 4, 96, 20};
+    lo.cbOut = {118, y, 348, 240};
     y += 34;
 
     if (lo.showSpeaker) {
-        lo.lblLoop = {18,  y + 4, 96,  20};
-        lo.cbLoop  = {118, y,     348, 240};
+        lo.lblLoop = {18, y + 4, 96, 20};
+        lo.cbLoop = {118, y, 348, 240};
         y += 34;
     }
 
-    lo.lblBufferPreset = {18,  y + 4, 96,  20};
-    lo.cbBufferPreset  = {118, y,     348, 160};
+    lo.lblBufferPreset = {18, y + 4, 96, 20};
+    lo.cbBufferPreset = {118, y, 348, 160};
     y += 38;
 
-    lo.lblMic    = {18,  y + 4, 96,  20};
-    lo.slMic     = {118, y,     285, 26};
-    lo.lblMicVal = {410, y + 4, 56,  20};
+    lo.lblMic = {18, y + 4, 96, 20};
+    lo.slMic = {118, y, 285, 26};
+    lo.lblMicVal = {410, y + 4, 56, 20};
     y += 32;
 
     if (lo.showSpeaker) {
-        lo.lblSpk    = {18,  y + 4, 96,  20};
-        lo.slSpk     = {118, y,     285, 26};
-        lo.lblSpkVal = {410, y + 4, 56,  20};
+        lo.lblSpk = {18, y + 4, 96, 20};
+        lo.slSpk = {118, y, 285, 26};
+        lo.lblSpkVal = {410, y + 4, 56, 20};
         y += 32;
     }
 
@@ -207,7 +206,7 @@ inline WindowLayout computeWindowLayout(ModePref mode,
 
     lo.chkGate = {18, y, 110, 22};
     if (lo.showSpeaker) {
-        lo.chkEcho      = {142, y, 165, 22};
+        lo.chkEcho = {142, y, 165, 22};
         lo.chkAutostart = {318, y, 152, 22};
     } else {
         lo.chkAutostart = {142, y, 152, 22};
@@ -217,10 +216,10 @@ inline WindowLayout computeWindowLayout(ModePref mode,
     lo.chkMonitor = {18, y, 210, 22};
     y += 36;
 
-    lo.btnMute       = {18,  y, 104, 32};
-    lo.btnRefresh    = {132, y, 104, 32};
+    lo.btnMute = {18, y, 104, 32};
+    lo.btnRefresh = {132, y, 104, 32};
     lo.btnExportDiag = {246, y, 104, 32};
-    lo.btnTray       = {360, y, 104, 32};
+    lo.btnTray = {360, y, 104, 32};
     y += 32 + 20;
 
     lo.clientHeight = y;
@@ -239,9 +238,8 @@ inline std::wstring trimCopy(const std::wstring& s) {
 
 inline std::wstring toLowerCopy(const std::wstring& s) {
     std::wstring out = s;
-    for (auto& ch : out) {
-        ch = static_cast<wchar_t>(std::towlower(ch));
-    }
+    std::transform(out.begin(), out.end(), out.begin(),
+                   [](wchar_t ch) { return static_cast<wchar_t>(std::towlower(ch)); });
     return out;
 }
 
@@ -321,9 +319,7 @@ inline void populatePlainStatusCopy(const StatusCopyInput& in, EngineStatus& st)
         st.duplexActive = false;
         st.transport = L"USB 有线";
         st.detail = L"已连接手表";
-        st.diagnosticDetail = in.activeUsbSerial.empty()
-            ? L"usb"
-            : (L"usb:" + in.activeUsbSerial);
+        st.diagnosticDetail = in.activeUsbSerial.empty() ? L"usb" : (L"usb:" + in.activeUsbSerial);
         return;
     }
 
@@ -363,9 +359,8 @@ inline void populatePlainStatusCopy(const StatusCopyInput& in, EngineStatus& st)
     if (in.mode == ModePref::Usb) {
         if (!in.adbReachable) {
             if (in.adbMissing) {
-                st.detail = in.usbHardwarePresent
-                    ? L"检测到 USB 底座，但未找到 adb.exe"
-                    : L"未找到 adb.exe，USB 模式需要 Android Platform-Tools";
+                st.detail = in.usbHardwarePresent ? L"检测到 USB 底座，但未找到 adb.exe"
+                                                  : L"未找到 adb.exe，USB 模式需要 Android Platform-Tools";
                 st.diagnosticDetail = L"adb-missing";
             } else {
                 st.detail = L"正在准备 USB 连接服务...";
@@ -384,12 +379,11 @@ inline void populatePlainStatusCopy(const StatusCopyInput& in, EngineStatus& st)
             st.detail = in.wifiError;
         } else {
             if (!in.wifiManualIp.empty()) {
-                st.detail = (in.mode == ModePref::Wifi ? L"直连手表 " : L"直连手表(无外放) ")
-                          + in.wifiManualIp + L"...";
+                st.detail =
+                    (in.mode == ModePref::Wifi ? L"直连手表 " : L"直连手表(无外放) ") + in.wifiManualIp + L"...";
             } else {
-                st.detail = (in.mode == ModePref::Wifi)
-                          ? L"局域网搜索手表 Wi-Fi..."
-                          : L"局域网搜索手表 Wi-Fi (无外放)...";
+                st.detail =
+                    (in.mode == ModePref::Wifi) ? L"局域网搜索手表 Wi-Fi..." : L"局域网搜索手表 Wi-Fi (无外放)...";
             }
             if (in.wifiPortFallbackActive && in.wifiUplinkPort >= 1024) {
                 st.detail += L" (动态端口 " + std::to_wstring(in.wifiUplinkPort) + L")";
