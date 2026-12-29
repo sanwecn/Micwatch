@@ -26,3 +26,9 @@ repos:
         language: system
         pass_filenames: false
         files: ^pc-companion-native/src/.*\.(cpp|hpp|h)$
+
+      - id: pin-github-actions
+        name: Require GitHub Actions to be pinned to 40-char commit SHAs
+        entry: '^\s*-?\s*uses:\s+(?!\./)[^@\s]+@(?![0-9a-f]{40}(\s|$))'
+        language: pygrep
+        files: ^\.github/workflows/.*\.ya?ml$

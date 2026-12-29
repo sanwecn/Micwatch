@@ -20,18 +20,27 @@ public class PowerManager {
         public final AtomicInteger releaseCalls = new AtomicInteger(0);
         public volatile long lastAcquireTimeoutMs = -1L;
         public volatile boolean referenceCounted = true;
+        public volatile Runnable onAcquireHook;
 
         public void setReferenceCounted(boolean value) {
             referenceCounted = value;
         }
 
         public void acquire() {
+            Runnable hook = onAcquireHook;
+            if (hook != null) {
+                hook.run();
+            }
             held.set(true);
             acquireCalls.incrementAndGet();
             lastAcquireTimeoutMs = -1L;
         }
 
         public void acquire(long timeout) {
+            Runnable hook = onAcquireHook;
+            if (hook != null) {
+                hook.run();
+            }
             held.set(true);
             acquireCalls.incrementAndGet();
             lastAcquireTimeoutMs = timeout;
