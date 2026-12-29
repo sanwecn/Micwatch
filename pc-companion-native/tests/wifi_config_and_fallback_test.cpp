@@ -2,10 +2,12 @@
 
 #include "../src/config.hpp"
 
+#include <atomic>
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -167,6 +169,191 @@ void testDynamicUplinkPortFallbackAndUnicastDiscovery() {
                 fallbackPort);
 }
 
+uint32_t ipv4Net(const char* ip) {
+    in_addr addr{};
+    assert(inet_pton(AF_INET, ip, &addr) == 1);
+    return static_cast<uint32_t>(addr.s_addr);
+}
+
+void testManualIpv4AddrMatching() {
+    uint32_t watchA = ipv4Net("192.168.1.50");
+    uint32_t watchB = ipv4Net("192.168.1.51");
+    uint32_t watchC = ipv4Net("10.24.0.8");
+
+    // Empty manual IP => 0 sentinel => allow any peer
+    assert(nomi::parseManualIpv4Addr("") == 0u);
+    assert(nomi::matchesManualIpv4Addr(0u, watchA));
+    assert(nomi::matchesManualIpv4Addr(0u, watchB));
+    assert(nomi::matchesManualIpv4Addr(0u, watchC));
+
+    // Valid manual IP => exact network-order match only
+    uint32_t manualA = nomi::parseManualIpv4Addr("192.168.1.50");
+    assert(manualA == watchA);
+    assert(nomi::matchesManualIpv4Addr(manualA, watchA));
+    assert(!nomi::matchesManualIpv4Addr(manualA, watchB));
+    assert(!nomi::matchesManualIpv4Addr(manualA, watchC));
+
+    // Non-empty invalid manual IP or 0.0.0.0 => INADDR_NONE => reject all packets
+    const uint32_t kInvalid = static_cast<uint32_t>(INADDR_NONE);
+    assert(nomi::parseManualIpv4Addr("not-an-ip") == kInvalid);
+    assert(nomi::parseManualIpv4Addr("999.1.1.1") == kInvalid);
+    assert(nomi::parseManualIpv4Addr("192.168.1.50:19679") == kInvalid);
+    assert(nomi::parseManualIpv4Addr("::1") == kInvalid);
+    assert(nomi::parseManualIpv4Addr("0.0.0.0") == kInvalid);
+    assert(!nomi::matchesManualIpv4Addr(kInvalid, watchA));
+    assert(!nomi::matchesManualIpv4Addr(kInvalid, watchB));
+    assert(!nomi::matchesManualIpv4Addr(kInvalid, kInvalid));
+    assert(!nomi::matchesManualIpv4Addr(kInvalid, 0u));
+
+    // Formatting round-trip
+    char buf[INET_ADDRSTRLEN]{};
+    assert(nomi::formatIpv4Addr(watchA, buf, sizeof(buf)));
+    assert(std::string(buf) == "192.168.1.50");
+    assert(nomi::formatIpv4Addr(watchC, buf, sizeof(buf)));
+    assert(std::string(buf) == "10.24.0.8");
+    assert(!nomi::formatIpv4Addr(watchA, nullptr, sizeof(buf)));
+    assert(!nomi::formatIpv4Addr(watchA, buf, 0));
+
+    std::printf("[PASS] Atomic IPv4 manual filter parsing, matching, and invalid rejection\n");
+}
+
+struct PeerTrackingHarness {
+    std::atomic<uint32_t> wifiManualAddr_{0};
+    std::atomic<uint32_t> wifiPeerAddr_{0};
+    std::atomic<uint32_t> pendingSavePeerAddr_{0};
+
+    std::mutex statusMtx_;
+    std::string wifiPeerIp_;
+    std::string lastWatchIp_;
+
+    size_t statusLockCount = 0;
+    size_t formatCount = 0;
+    size_t discWakeCount = 0;
+    std::vector<std::string> persistedIps;
+
+    void setManualIp(const std::string& manualIp) {
+        wifiManualAddr_.store(nomi::parseManualIpv4Addr(manualIp), std::memory_order_release);
+    }
+
+    void setWifiPeer(uint32_t peerAddr) {
+        if (peerAddr == 0u || peerAddr == static_cast<uint32_t>(INADDR_NONE)) return;
+        if (wifiPeerAddr_.load(std::memory_order_acquire) == peerAddr) return;
+
+        char ipBuf[INET_ADDRSTRLEN]{};
+        ++formatCount;
+        if (!nomi::formatIpv4Addr(peerAddr, ipBuf, sizeof(ipBuf))) return;
+
+        bool isNew = false;
+        {
+            std::lock_guard<std::mutex> lk(statusMtx_);
+            ++statusLockCount;
+            if (wifiPeerAddr_.load(std::memory_order_relaxed) != peerAddr) {
+                wifiPeerAddr_.store(peerAddr, std::memory_order_release);
+                wifiPeerIp_ = ipBuf;
+                lastWatchIp_ = ipBuf;
+                isNew = true;
+            }
+        }
+        if (isNew) {
+            pendingSavePeerAddr_.store(peerAddr, std::memory_order_release);
+            ++discWakeCount;
+        }
+    }
+
+    bool onUplinkPacket(uint32_t peerAddr) {
+        uint32_t manualAddr = wifiManualAddr_.load(std::memory_order_acquire);
+        if (!nomi::matchesManualIpv4Addr(manualAddr, peerAddr)) {
+            return false;
+        }
+        if (wifiPeerAddr_.load(std::memory_order_acquire) != peerAddr) {
+            setWifiPeer(peerAddr);
+        }
+        return true;
+    }
+
+    void flushPendingSaveWatchIp() {
+        uint32_t addrToSave = pendingSavePeerAddr_.exchange(0u, std::memory_order_acq_rel);
+        if (addrToSave == 0u || addrToSave == static_cast<uint32_t>(INADDR_NONE)) return;
+        char ipBuf[INET_ADDRSTRLEN]{};
+        if (nomi::formatIpv4Addr(addrToSave, ipBuf, sizeof(ipBuf))) {
+            persistedIps.emplace_back(ipBuf);
+        }
+    }
+
+    void stop() { flushPendingSaveWatchIp(); }
+};
+
+void testPeerChangeDetectionAndDeferredPersistence() {
+    PeerTrackingHarness h;
+    uint32_t peer1 = ipv4Net("192.168.1.50");
+    uint32_t peer2 = ipv4Net("192.168.1.60");
+    uint32_t peer3 = ipv4Net("192.168.1.70");
+
+    // Invalid peer addresses are ignored
+    h.setWifiPeer(0u);
+    h.setWifiPeer(static_cast<uint32_t>(INADDR_NONE));
+    assert(h.wifiPeerAddr_.load() == 0u);
+    assert(h.pendingSavePeerAddr_.load() == 0u);
+    assert(h.statusLockCount == 0);
+    assert(h.discWakeCount == 0);
+
+    // First packet from peer1 updates peer state, defers persistence, and wakes discovery loop
+    assert(h.onUplinkPacket(peer1));
+    assert(h.wifiPeerAddr_.load() == peer1);
+    assert(h.wifiPeerIp_ == "192.168.1.50");
+    assert(h.lastWatchIp_ == "192.168.1.50");
+    assert(h.pendingSavePeerAddr_.load() == peer1);
+    assert(h.statusLockCount == 1);
+    assert(h.formatCount == 1);
+    assert(h.discWakeCount == 1);
+    assert(h.persistedIps.empty());
+
+    // Steady-state 50 Hz packets from same peer acquire zero locks and format zero strings
+    for (int i = 0; i < 500; ++i) {
+        assert(h.onUplinkPacket(peer1));
+    }
+    assert(h.statusLockCount == 1);
+    assert(h.formatCount == 1);
+    assert(h.discWakeCount == 1);
+    assert(h.persistedIps.empty());
+
+    // Discovery loop flush persists once and clears pending address
+    h.flushPendingSaveWatchIp();
+    assert(h.persistedIps.size() == 1);
+    assert(h.persistedIps[0] == "192.168.1.50");
+    assert(h.pendingSavePeerAddr_.load() == 0u);
+
+    // Subsequent flush with no peer change is a no-op
+    h.flushPendingSaveWatchIp();
+    assert(h.persistedIps.size() == 1);
+
+    // Rapid peer changes coalesce to the latest peer and flush on stop()
+    assert(h.onUplinkPacket(peer2));
+    assert(h.onUplinkPacket(peer3));
+    assert(h.wifiPeerIp_ == "192.168.1.70");
+    assert(h.pendingSavePeerAddr_.load() == peer3);
+    assert(h.discWakeCount == 3);
+    assert(h.persistedIps.size() == 1);
+
+    h.stop();
+    assert(h.persistedIps.size() == 2);
+    assert(h.persistedIps[1] == "192.168.1.70");
+    assert(h.pendingSavePeerAddr_.load() == 0u);
+
+    // Manual IP filter rejects mismatched peers without mutating peer state
+    h.setManualIp("192.168.1.70");
+    assert(!h.onUplinkPacket(peer2));
+    assert(h.wifiPeerAddr_.load() == peer3);
+    assert(h.pendingSavePeerAddr_.load() == 0u);
+
+    // Invalid manual IP rejects all peers
+    h.setManualIp("invalid-ip");
+    assert(!h.onUplinkPacket(peer3));
+    assert(!h.onUplinkPacket(peer1));
+
+    std::printf("[PASS] Peer change detection, zero steady-state locks, and deferred persistence flush\n");
+}
+
 } // namespace
 
 int main() {
@@ -179,6 +366,8 @@ int main() {
     testPortValidation();
     testBindAdapterSelection();
     testDynamicUplinkPortFallbackAndUnicastDiscovery();
+    testManualIpv4AddrMatching();
+    testPeerChangeDetectionAndDeferredPersistence();
 
 #ifdef _WIN32
     WSACleanup();
