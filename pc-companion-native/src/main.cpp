@@ -151,7 +151,6 @@ struct AppState {
     HWND slMic = nullptr, slSpk = nullptr;
     HWND lblMicVal = nullptr, lblSpkVal = nullptr;
     HWND chkGate = nullptr, chkEcho = nullptr, chkAutostart = nullptr;
-    HWND btnMute = nullptr, btnRefresh = nullptr, btnTray = nullptr;
 };
 
 AppState* g_app = nullptr;
@@ -437,9 +436,6 @@ void releaseHeaderGdi(AppState& app) {
         }
         DeleteDC(g.memDc);
         g.memDc = nullptr;
-    } else if (g.bmp) {
-        DeleteObject(g.bmp);
-        g.bmp = nullptr;
     }
     g.width = 0;
     g.height = 0;
@@ -963,17 +959,17 @@ void createUiControls(HWND hwnd, AppState& app) {
     }
 
     // Bottom buttons (y = 462)
-    app.btnMute = trackBody(CreateWindowExW(0, L"BUTTON", L"静音切换",
+    HWND btnMute = trackBody(CreateWindowExW(0, L"BUTTON", L"静音切换",
         WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
         18, 460, 140, 32, hwnd, reinterpret_cast<HMENU>(ID_BTN_MUTE), app.hInst, nullptr), 18, 460);
-    app.btnRefresh = trackBody(CreateWindowExW(0, L"BUTTON", L"刷新设备",
+    HWND btnRefresh = trackBody(CreateWindowExW(0, L"BUTTON", L"刷新设备",
         WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
         172, 460, 140, 32, hwnd, reinterpret_cast<HMENU>(ID_BTN_REFRESH), app.hInst, nullptr), 172, 460);
-    app.btnTray = trackBody(CreateWindowExW(0, L"BUTTON", L"隐藏到托盘",
+    HWND btnTray = trackBody(CreateWindowExW(0, L"BUTTON", L"隐藏到托盘",
         WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
         326, 460, 140, 32, hwnd, reinterpret_cast<HMENU>(ID_BTN_TRAY), app.hInst, nullptr), 326, 460);
 
-    for (HWND b : {app.btnMute, app.btnRefresh, app.btnTray}) {
+    for (HWND b : {btnMute, btnRefresh, btnTray}) {
         SendMessageW(b, WM_SETFONT, reinterpret_cast<WPARAM>(app.hFont), TRUE);
     }
 }
