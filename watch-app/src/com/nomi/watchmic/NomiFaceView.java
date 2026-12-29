@@ -109,6 +109,7 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
     private volatile boolean connected = false;
     private volatile boolean muted = false;
     private volatile float targetLevel = 0f;
+    private volatile String localIp = "";
 
     // Transient HUD (crown volume / gain)
     private volatile String hudLabel = "";
@@ -215,6 +216,14 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
     public void setMode(Mode mode) {
         this.mode = mode;
         wakeUp();
+    }
+
+    public void setLocalIp(String ip) {
+        String normalized = (ip != null) ? ip : "";
+        if (!normalized.equals(this.localIp)) {
+            this.localIp = normalized;
+            wakeUp();
+        }
     }
 
     public void setSkin(Skin skin) {
@@ -769,12 +778,25 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
             canvas.restore();
         }
 
-        // 4. Minimal Bottom Mode Hint (fades cleanly to 0 once connected)
-        if (connectBlend < 0.98f) {
+        // 4. Minimal Bottom Mode Hint (fades cleanly to 0 once connected; yields to transient crown HUD)
+        if (connectBlend < 0.98f && now >= hudExpireTime) {
             float hintAlpha = (1f - connectBlend) * (0.55f + 0.25f * breatheWave);
-            textPaint.setAlpha(Math.round(baseAlpha * hintAlpha));
-            textPaint.setTextSize(19f);
-            canvas.drawText(mode.label + " · 等待连接", w * 0.5f + driftX * 0.3f, h - 32f, textPaint);
+            float hintX = w * 0.5f + driftX * 0.3f;
+            String ip = localIp;
+            boolean showWifiIp = (mode == Mode.WIFI || mode == Mode.WIFI_MIC)
+                    && ip != null && !ip.isEmpty();
+            if (showWifiIp) {
+                textPaint.setAlpha(Math.round(baseAlpha * hintAlpha));
+                textPaint.setTextSize(18f);
+                canvas.drawText(mode.label + " · 等待连接", hintX, h - 48f, textPaint);
+                textPaint.setAlpha(Math.round(baseAlpha * hintAlpha * 0.92f));
+                textPaint.setTextSize(17f);
+                canvas.drawText(ip, hintX, h - 24f, textPaint);
+            } else {
+                textPaint.setAlpha(Math.round(baseAlpha * hintAlpha));
+                textPaint.setTextSize(19f);
+                canvas.drawText(mode.label + " · 等待连接", hintX, h - 32f, textPaint);
+            }
         }
 
         // 5. Long-press Return Progress Ring (rounded-square frame matching 368x448 screen)

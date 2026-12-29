@@ -45,6 +45,10 @@ enum ControlIds : int {
     ID_BTN_MUTE = 115,
     ID_BTN_REFRESH = 116,
     ID_BTN_TRAY = 117,
+    ID_EDIT_WIFI_IP = 119,
+    ID_EDIT_WIFI_PORT = 120,
+    ID_COMBO_WIFI_BIND = 121,
+    ID_BTN_WIFI_APPLY = 122,
     ID_TRAY_SHOW = 201,
     ID_TRAY_MUTE = 202,
     ID_TRAY_EXIT = 203
@@ -112,8 +116,12 @@ struct AppState {
     std::vector<nomi::AudioDeviceInfo> outputs;
     std::vector<nomi::AudioDeviceInfo> loopbacks;
     std::vector<nomi::BtDeviceInfo> btDevices;
+    std::vector<nomi::NetAdapterInfo> netAdapters;
+    std::vector<std::wstring> bindComboIps;
 
     nomi::EngineStatus lastStatus;
+    std::wstring validationHint;
+    ULONGLONG validationHintUntilMs = 0;
     float animPhase = 0.0f;
     float smoothMic = 0.0f;
     float smoothSpk = 0.0f;
@@ -121,6 +129,7 @@ struct AppState {
     // Controls
     HWND rbAuto = nullptr, rbUsb = nullptr, rbWifi = nullptr, rbWifiMic = nullptr, rbBt = nullptr;
     HWND cbBt = nullptr, cbOut = nullptr, cbLoop = nullptr;
+    HWND edWifiIp = nullptr, edWifiPort = nullptr, cbWifiBind = nullptr, btnWifiApply = nullptr;
     HWND slMic = nullptr, slSpk = nullptr;
     HWND lblMicVal = nullptr, lblSpkVal = nullptr;
     HWND chkGate = nullptr, chkEcho = nullptr, chkAutostart = nullptr;
@@ -227,12 +236,66 @@ void flushDirtyConfig(AppState& app) {
     }
 }
 
+void applyWifiConfigToEngine(AppState& app) {
+    app.engine.setWifiConfig(
+        nomi::wideAsciiToString(app.config.wifiManualIp),
+        app.config.wifiUplinkPort,
+        nomi::wideAsciiToString(app.config.wifiBindIp));
+}
+
 void applyConfigToEngine(AppState& app) {
     app.engine.setMode(app.config.mode);
     app.engine.setMicGain(app.config.micGain);
     app.engine.setSpeakerGain(app.config.speakerGain);
     app.engine.setNoiseGate(app.config.noiseGate);
     app.engine.setEchoInterlock(app.config.echoInterlock);
+    applyWifiConfigToEngine(app);
+}
+
+void setValidationHint(AppState& app, const std::wstring& hint) {
+    app.validationHint = hint;
+    app.validationHintUntilMs = hint.empty() ? 0 : (GetTickCount64() + 6000ULL);
+    if (app.hwnd) {
+        RECT rc{};
+        GetClientRect(app.hwnd, &rc);
+        rc.bottom = 152;
+        InvalidateRect(app.hwnd, &rc, FALSE);
+    }
+}
+
+void applyManualWifiSettingsFromUi(AppState& app) {
+    wchar_t ipBuf[128]{};
+    wchar_t portBuf[32]{};
+    GetWindowTextW(app.edWifiIp, ipBuf, static_cast<int>(sizeof(ipBuf) / sizeof(ipBuf[0])));
+    GetWindowTextW(app.edWifiPort, portBuf, static_cast<int>(sizeof(portBuf) / sizeof(portBuf[0])));
+
+    std::wstring parsedIp;
+    if (!nomi::parseOptionalIpv4(ipBuf, parsedIp)) {
+        setValidationHint(app, L"提示: 无效 IPv4 地址，请输入如 192.168.1.50 或留空自动搜索");
+        return;
+    }
+
+    uint16_t parsedPort = nomi::UDP_UPLINK_PORT;
+    if (!nomi::parseWifiPort(portBuf, nomi::UDP_UPLINK_PORT, parsedPort)) {
+        setValidationHint(app, L"提示: 端口无效，请输入 1024-65535（默认 19679）");
+        return;
+    }
+
+    int selBind = static_cast<int>(SendMessageW(app.cbWifiBind, CB_GETCURSEL, 0, 0));
+    std::wstring selectedBindIp = (selBind >= 0 && static_cast<size_t>(selBind) < app.bindComboIps.size())
+                                ? app.bindComboIps[selBind]
+                                : app.config.wifiBindIp;
+
+    app.config.wifiManualIp = parsedIp;
+    app.config.wifiUplinkPort = parsedPort;
+    app.config.wifiBindIp = selectedBindIp;
+
+    SetWindowTextW(app.edWifiIp, parsedIp.c_str());
+    SetWindowTextW(app.edWifiPort, std::to_wstring(parsedPort).c_str());
+    setValidationHint(app, L"");
+
+    applyWifiConfigToEngine(app);
+    saveConfig(app);
 }
 
 void showFirstTrayNotice(AppState& app) {
@@ -280,6 +343,28 @@ void populateDeviceCombos(AppState& app, bool startEngine) {
     }
 
     app.engine.refreshDevices(app.outputs, app.loopbacks, app.btDevices);
+    app.netAdapters = nomi::listLocalIpv4Adapters();
+
+    // Wi-Fi Bind Adapter combo
+    std::wstring preferredBindIp = app.config.wifiBindIp;
+    SendMessageW(app.cbWifiBind, CB_RESETCONTENT, 0, 0);
+    app.bindComboIps.clear();
+    SendMessageW(app.cbWifiBind, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"自动 (全部网卡 · 0.0.0.0)"));
+    app.bindComboIps.push_back(L"");
+    for (const auto& adapter : app.netAdapters) {
+        std::wstring label = adapter.name + L"  [" + adapter.ip + L"]";
+        SendMessageW(app.cbWifiBind, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(label.c_str()));
+        app.bindComboIps.push_back(adapter.ip);
+    }
+    int selBind = nomi::resolveBindAdapterSelection(app.netAdapters, preferredBindIp);
+    if (selBind < 0 && !preferredBindIp.empty()) {
+        std::wstring offlineLabel = L"已保存网卡  [" + preferredBindIp + L"]";
+        SendMessageW(app.cbWifiBind, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(offlineLabel.c_str()));
+        app.bindComboIps.push_back(preferredBindIp);
+        selBind = static_cast<int>(app.bindComboIps.size()) - 1;
+    }
+    if (selBind < 0) selBind = 0;
+    SendMessageW(app.cbWifiBind, CB_SETCURSEL, selBind, 0);
 
     // Output (Virtual Mic) combo
     SendMessageW(app.cbOut, CB_RESETCONTENT, 0, 0);
@@ -555,8 +640,19 @@ void drawStatusHeader(HDC hdc, const RECT& rc, AppState& app) {
     drawBar(78, L"手表麦", app.smoothMic, st.muted ? g.hBrBarMicMuted : g.hBrBarMicActive);
     drawBar(102, L"外放流", app.smoothSpk, g.hBrBarSpk);
 
-    // Tiny footer line inside card: VB-Cable warning if missing
-    if (!st.vbcableFound) {
+    // Tiny footer line inside card: validation hint, Wi-Fi bind error, or VB-Cable warning
+    bool showValidationHint = !app.validationHint.empty() && GetTickCount64() < app.validationHintUntilMs;
+    if (showValidationHint) {
+        SetTextColor(mem, kColWarn);
+        RECT rWarn{132, 123, w - 26, 140};
+        DrawTextW(mem, app.validationHint.c_str(), -1, &rWarn,
+                  DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    } else if (!st.wifiError.empty()) {
+        SetTextColor(mem, kColWarn);
+        RECT rWarn{132, 123, w - 26, 140};
+        DrawTextW(mem, st.wifiError.c_str(), -1, &rWarn,
+                  DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    } else if (!st.vbcableFound) {
         SetTextColor(mem, kColWarn);
         RECT rWarn{132, 123, w - 26, 140};
         DrawTextW(mem, L"提示: 未找到 VB-Cable Input，请确认虚拟声卡已安装", -1, &rWarn,
@@ -621,58 +717,84 @@ void createUiControls(HWND hwnd, AppState& app) {
         118, 214, 348, 200, hwnd, reinterpret_cast<HMENU>(ID_COMBO_BT), app.hInst, nullptr);
     SendMessageW(app.cbBt, WM_SETFONT, reinterpret_cast<WPARAM>(app.hFont), TRUE);
 
-    // Audio routing section (y = 254)
-    mkLabel(18, 252, 440, 20, L"音频路由 (原生 WASAPI)", app.hFontBold);
+    // Wi-Fi manual target IP, port, and bind adapter (y = 250..308)
+    mkLabel(18, 254, 96, 20, L"手表 Wi-Fi IP:");
+    app.edWifiIp = CreateWindowExW(0, L"EDIT", app.config.wifiManualIp.c_str(),
+        WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL,
+        118, 250, 142, 24, hwnd, reinterpret_cast<HMENU>(ID_EDIT_WIFI_IP), app.hInst, nullptr);
+    SendMessageW(app.edWifiIp, WM_SETFONT, reinterpret_cast<WPARAM>(app.hFont), TRUE);
+    SendMessageW(app.edWifiIp, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"留空自动搜索"));
 
-    mkLabel(18, 280, 96, 20, L"虚拟麦输出:");
+    mkLabel(268, 254, 36, 20, L"端口:");
+    std::wstring portText = std::to_wstring(app.config.wifiUplinkPort);
+    app.edWifiPort = CreateWindowExW(0, L"EDIT", portText.c_str(),
+        WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL | ES_NUMBER,
+        306, 250, 68, 24, hwnd, reinterpret_cast<HMENU>(ID_EDIT_WIFI_PORT), app.hInst, nullptr);
+    SendMessageW(app.edWifiPort, WM_SETFONT, reinterpret_cast<WPARAM>(app.hFont), TRUE);
+
+    app.btnWifiApply = CreateWindowExW(0, L"BUTTON", L"应用",
+        WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+        382, 249, 84, 26, hwnd, reinterpret_cast<HMENU>(ID_BTN_WIFI_APPLY), app.hInst, nullptr);
+    SendMessageW(app.btnWifiApply, WM_SETFONT, reinterpret_cast<WPARAM>(app.hFont), TRUE);
+
+    mkLabel(18, 288, 96, 20, L"绑定网卡:");
+    app.cbWifiBind = CreateWindowExW(0, L"COMBOBOX", nullptr,
+        WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_VSCROLL,
+        118, 284, 348, 200, hwnd, reinterpret_cast<HMENU>(ID_COMBO_WIFI_BIND), app.hInst, nullptr);
+    SendMessageW(app.cbWifiBind, WM_SETFONT, reinterpret_cast<WPARAM>(app.hFont), TRUE);
+
+    // Audio routing section (y = 322)
+    mkLabel(18, 322, 440, 20, L"音频路由 (原生 WASAPI)", app.hFontBold);
+
+    mkLabel(18, 350, 96, 20, L"虚拟麦输出:");
     app.cbOut = CreateWindowExW(0, L"COMBOBOX", nullptr,
         WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_VSCROLL,
-        118, 276, 348, 240, hwnd, reinterpret_cast<HMENU>(ID_COMBO_OUT), app.hInst, nullptr);
+        118, 346, 348, 240, hwnd, reinterpret_cast<HMENU>(ID_COMBO_OUT), app.hInst, nullptr);
     SendMessageW(app.cbOut, WM_SETFONT, reinterpret_cast<WPARAM>(app.hFont), TRUE);
 
-    mkLabel(18, 314, 96, 20, L"电脑内录源:");
+    mkLabel(18, 384, 96, 20, L"电脑内录源:");
     app.cbLoop = CreateWindowExW(0, L"COMBOBOX", nullptr,
         WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_VSCROLL,
-        118, 310, 348, 240, hwnd, reinterpret_cast<HMENU>(ID_COMBO_LOOP), app.hInst, nullptr);
+        118, 380, 348, 240, hwnd, reinterpret_cast<HMENU>(ID_COMBO_LOOP), app.hInst, nullptr);
     SendMessageW(app.cbLoop, WM_SETFONT, reinterpret_cast<WPARAM>(app.hFont), TRUE);
 
-    // Gain sliders (y = 352)
+    // Gain sliders (y = 420)
     int micPos = nomi::micGainToSliderPos(app.config.micGain);
     app.config.micGain = micPos / 10.0f;
     wchar_t micBuf[16]{};
     swprintf_s(micBuf, L"%.1fx", app.config.micGain);
 
-    mkLabel(18, 354, 96, 20, L"软件麦增益:");
+    mkLabel(18, 424, 96, 20, L"软件麦增益:");
     app.slMic = CreateWindowExW(0, TRACKBAR_CLASSW, nullptr,
         WS_CHILD | WS_VISIBLE | TBS_HORZ | TBS_NOTICKS,
-        118, 350, 285, 26, hwnd, reinterpret_cast<HMENU>(ID_SLIDER_MIC), app.hInst, nullptr);
+        118, 420, 285, 26, hwnd, reinterpret_cast<HMENU>(ID_SLIDER_MIC), app.hInst, nullptr);
     SendMessageW(app.slMic, TBM_SETRANGE, TRUE, MAKELPARAM(nomi::kMicSliderMin, nomi::kMicSliderMax));
     SendMessageW(app.slMic, TBM_SETPOS, TRUE, micPos);
-    app.lblMicVal = mkLabel(410, 354, 56, 20, micBuf);
+    app.lblMicVal = mkLabel(410, 424, 56, 20, micBuf);
 
     int spkPos = nomi::speakerGainToSliderPos(app.config.speakerGain);
     app.config.speakerGain = spkPos / 10.0f;
     wchar_t spkBuf[16]{};
     swprintf_s(spkBuf, L"%.1fx", app.config.speakerGain);
 
-    mkLabel(18, 386, 96, 20, L"手表外放音量:");
+    mkLabel(18, 456, 96, 20, L"手表外放音量:");
     app.slSpk = CreateWindowExW(0, TRACKBAR_CLASSW, nullptr,
         WS_CHILD | WS_VISIBLE | TBS_HORZ | TBS_NOTICKS,
-        118, 382, 285, 26, hwnd, reinterpret_cast<HMENU>(ID_SLIDER_SPK), app.hInst, nullptr);
+        118, 452, 285, 26, hwnd, reinterpret_cast<HMENU>(ID_SLIDER_SPK), app.hInst, nullptr);
     SendMessageW(app.slSpk, TBM_SETRANGE, TRUE, MAKELPARAM(nomi::kSpkSliderMin, nomi::kSpkSliderMax));
     SendMessageW(app.slSpk, TBM_SETPOS, TRUE, spkPos);
-    app.lblSpkVal = mkLabel(410, 386, 56, 20, spkBuf);
+    app.lblSpkVal = mkLabel(410, 456, 56, 20, spkBuf);
 
-    // Checkboxes (y = 422)
+    // Checkboxes (y = 492)
     app.chkGate = CreateWindowExW(0, L"BUTTON", L"底噪门限",
         WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
-        18, 422, 110, 22, hwnd, reinterpret_cast<HMENU>(ID_CHK_GATE), app.hInst, nullptr);
+        18, 492, 110, 22, hwnd, reinterpret_cast<HMENU>(ID_CHK_GATE), app.hInst, nullptr);
     app.chkEcho = CreateWindowExW(0, L"BUTTON", L"防回声互锁 (Wi-Fi)",
         WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
-        142, 422, 165, 22, hwnd, reinterpret_cast<HMENU>(ID_CHK_ECHO), app.hInst, nullptr);
+        142, 492, 165, 22, hwnd, reinterpret_cast<HMENU>(ID_CHK_ECHO), app.hInst, nullptr);
     app.chkAutostart = CreateWindowExW(0, L"BUTTON", L"开机自启(静默托盘)",
         WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
-        318, 422, 152, 22, hwnd, reinterpret_cast<HMENU>(ID_CHK_AUTOSTART), app.hInst, nullptr);
+        318, 492, 152, 22, hwnd, reinterpret_cast<HMENU>(ID_CHK_AUTOSTART), app.hInst, nullptr);
 
     for (HWND c : {app.chkGate, app.chkEcho, app.chkAutostart}) {
         SendMessageW(c, WM_SETFONT, reinterpret_cast<WPARAM>(app.hFont), TRUE);
@@ -688,16 +810,16 @@ void createUiControls(HWND hwnd, AppState& app) {
         SendMessageW(app.chkAutostart, BM_SETCHECK, BST_CHECKED, 0);
     }
 
-    // Bottom buttons (y = 462)
+    // Bottom buttons (y = 530)
     app.btnMute = CreateWindowExW(0, L"BUTTON", L"静音切换",
         WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-        18, 460, 140, 32, hwnd, reinterpret_cast<HMENU>(ID_BTN_MUTE), app.hInst, nullptr);
+        18, 530, 140, 32, hwnd, reinterpret_cast<HMENU>(ID_BTN_MUTE), app.hInst, nullptr);
     app.btnRefresh = CreateWindowExW(0, L"BUTTON", L"刷新设备",
         WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-        172, 460, 140, 32, hwnd, reinterpret_cast<HMENU>(ID_BTN_REFRESH), app.hInst, nullptr);
+        172, 530, 140, 32, hwnd, reinterpret_cast<HMENU>(ID_BTN_REFRESH), app.hInst, nullptr);
     app.btnTray = CreateWindowExW(0, L"BUTTON", L"隐藏到托盘",
         WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-        326, 460, 140, 32, hwnd, reinterpret_cast<HMENU>(ID_BTN_TRAY), app.hInst, nullptr);
+        326, 530, 140, 32, hwnd, reinterpret_cast<HMENU>(ID_BTN_TRAY), app.hInst, nullptr);
 
     for (HWND b : {app.btnMute, app.btnRefresh, app.btnTray}) {
         SendMessageW(b, WM_SETFONT, reinterpret_cast<WPARAM>(app.hFont), TRUE);
@@ -746,6 +868,16 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             SetTextColor(hdc, kColText);
             SetBkColor(hdc, kColBg);
             return reinterpret_cast<LRESULT>(app->hBrBg);
+        }
+        break;
+    }
+
+    case WM_CTLCOLOREDIT: {
+        if (app) {
+            HDC hdc = reinterpret_cast<HDC>(wParam);
+            SetTextColor(hdc, kColText);
+            SetBkColor(hdc, kColCard);
+            return reinterpret_cast<LRESULT>(app->hBrCard);
         }
         break;
     }
@@ -898,6 +1030,24 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     app->engine.setBluetoothTarget(app->btDevices[sel].btAddr, app->btDevices[sel].macStr);
                     saveConfig(*app);
                 }
+            }
+            break;
+
+        case ID_COMBO_WIFI_BIND:
+            if (code == CBN_SELCHANGE) {
+                int sel = static_cast<int>(SendMessageW(app->cbWifiBind, CB_GETCURSEL, 0, 0));
+                if (sel >= 0 && static_cast<size_t>(sel) < app->bindComboIps.size()) {
+                    app->config.wifiBindIp = app->bindComboIps[sel];
+                    setValidationHint(*app, L"");
+                    applyWifiConfigToEngine(*app);
+                    saveConfig(*app);
+                }
+            }
+            break;
+
+        case ID_BTN_WIFI_APPLY:
+            if (code == BN_CLICKED) {
+                applyManualWifiSettingsFromUi(*app);
             }
             break;
 
@@ -1056,7 +1206,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow) 
     RegisterClassExW(&wc);
 
     DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
-    RECT wr{0, 0, 488, 512};
+    RECT wr{0, 0, 488, 582};
     AdjustWindowRect(&wr, style, FALSE);
 
     int winW = wr.right - wr.left;

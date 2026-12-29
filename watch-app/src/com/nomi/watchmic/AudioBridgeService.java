@@ -34,6 +34,7 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.DatagramPacket;
 import java.net.DatagramSocket;
+import java.net.Inet4Address;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.InterfaceAddress;
@@ -68,6 +69,7 @@ public class AudioBridgeService extends Service {
         void onConnectionChanged(boolean connected);
         void onAudioLevel(float level);
         void onMuteChanged(boolean muted);
+        default void onLocalIpChanged(String ip) {}
     }
 
     public class LocalBinder extends Binder {
@@ -119,6 +121,8 @@ public class AudioBridgeService extends Service {
     private volatile DatagramSocket udpDownlinkSocket;
     private volatile DatagramSocket udpDiscoverySocket;
     private volatile InetAddress wifiPeerAddress;
+    private volatile int wifiPeerUplinkPort = Protocol.UDP_UPLINK_PORT;
+    private volatile String localWifiIp = "";
     private volatile long lastWifiPeerSeenMs = 0L;
 
     private AudioManager audioManager;
@@ -204,6 +208,10 @@ public class AudioBridgeService extends Service {
 
     public boolean isConnected() {
         return connected;
+    }
+
+    public String getLocalWifiIp() {
+        return localWifiIp;
     }
 
     public void setMuted(boolean m) {
@@ -318,6 +326,7 @@ public class AudioBridgeService extends Service {
         currentMode = Mode.NONE;
         notifyConnected(false);
         notifyLevel(0f);
+        notifyLocalIp("");
 
         closeQuietly(usbClientSocket);
         usbClientSocket = null;
@@ -354,6 +363,8 @@ public class AudioBridgeService extends Service {
         downlinkThread = null;
         discoveryThread = null;
         wifiPeerAddress = null;
+        wifiPeerUplinkPort = Protocol.UDP_UPLINK_PORT;
+        notifyLocalIp("");
 
         restoreAudioRouting();
 
@@ -697,6 +708,8 @@ public class AudioBridgeService extends Service {
         final int samples = Protocol.frameSamples(sampleRate, Protocol.WIRELESS_FRAME_MS);
         final int frameBytes = samples * 2;
         resetDspForRate(sampleRate, Protocol.WIRELESS_FRAME_MS);
+        wifiPeerUplinkPort = Protocol.UDP_UPLINK_PORT;
+        notifyLocalIp(resolveLocalIpv4Address());
 
         AudioRecord recorder = null;
         AudioTrack player = null;
@@ -785,6 +798,7 @@ public class AudioBridgeService extends Service {
                 long now = System.currentTimeMillis();
                 if (peer != null && (now - lastWifiPeerSeenMs) > 6500L) {
                     wifiPeerAddress = null;
+                    wifiPeerUplinkPort = Protocol.UDP_UPLINK_PORT;
                     peer = null;
                     lastSpkVis = 0f;
                     notifyConnected(false);
@@ -810,7 +824,7 @@ public class AudioBridgeService extends Service {
                         hbPkt[4] = (byte) ((seq >> 8) & 0xFF);
                         hbPkt[5] = (byte) (seq & 0xFF);
                         hbDp.setAddress(peer);
-                        hbDp.setPort(Protocol.UDP_UPLINK_PORT);
+                        hbDp.setPort(wifiPeerUplinkPort);
                         try {
                             udpUplinkSocket.send(hbDp);
                         } catch (IOException ignored) {}
@@ -831,7 +845,7 @@ public class AudioBridgeService extends Service {
                     audioPkt[4] = (byte) ((seq >> 8) & 0xFF);
                     audioPkt[5] = (byte) (seq & 0xFF);
                     audioDp.setAddress(peer);
-                    audioDp.setPort(Protocol.UDP_UPLINK_PORT);
+                    audioDp.setPort(wifiPeerUplinkPort);
                     try {
                         udpUplinkSocket.send(audioDp);
                     } catch (IOException ignored) {}
@@ -869,6 +883,10 @@ public class AudioBridgeService extends Service {
                 long now = System.currentTimeMillis();
                 if (now - lastHelloMs >= 1000L) {
                     lastHelloMs = now;
+                    String ip = resolveLocalIpv4Address();
+                    if (!ip.equals(localWifiIp)) {
+                        notifyLocalIp(ip);
+                    }
                     sendDiscoveryBroadcast();
                 }
             }
@@ -878,6 +896,7 @@ public class AudioBridgeService extends Service {
                 String msg = new String(rx.getData(), 0, rx.getLength(), StandardCharsets.UTF_8);
                 if (msg.startsWith(Protocol.DISCOVER_PC_PREFIX)) {
                     InetAddress addr = rx.getAddress();
+                    wifiPeerUplinkPort = parseAdvertisedUplinkPort(msg, Protocol.UDP_UPLINK_PORT);
                     wifiPeerAddress = addr;
                     lastWifiPeerSeenMs = System.currentTimeMillis();
                     if (!connected) {
@@ -1201,6 +1220,73 @@ public class AudioBridgeService extends Service {
     private void notifyLevel(float level) {
         BridgeCallback cb = callback;
         if (cb != null) cb.onAudioLevel(level);
+    }
+
+    private void notifyLocalIp(String ip) {
+        String normalized = (ip != null) ? ip : "";
+        this.localWifiIp = normalized;
+        BridgeCallback cb = callback;
+        if (cb != null) cb.onLocalIpChanged(normalized);
+    }
+
+    static int parseAdvertisedUplinkPort(String msg, int defaultPort) {
+        if (msg == null || !msg.startsWith(Protocol.DISCOVER_PC_PREFIX)) {
+            return defaultPort;
+        }
+        String rest = msg.substring(Protocol.DISCOVER_PC_PREFIX.length()).trim();
+        int colon = rest.indexOf(':');
+        String portToken = (colon >= 0) ? rest.substring(0, colon).trim() : rest;
+        if (portToken.isEmpty()) {
+            return defaultPort;
+        }
+        try {
+            int port = Integer.parseInt(portToken);
+            if (port >= 1024 && port <= 65535) {
+                return port;
+            }
+        } catch (NumberFormatException ignored) {}
+        return defaultPort;
+    }
+
+    public static String resolveLocalIpv4Address() {
+        String wlanSiteLocal = "";
+        String anySiteLocal = "";
+        String anyGlobal = "";
+        String fallback = "";
+        try {
+            Enumeration<NetworkInterface> ifaces = NetworkInterface.getNetworkInterfaces();
+            while (ifaces != null && ifaces.hasMoreElements()) {
+                NetworkInterface ni = ifaces.nextElement();
+                if (ni.isLoopback() || !ni.isUp()) continue;
+                String name = ni.getName() != null ? ni.getName().toLowerCase() : "";
+                boolean isWlan = name.startsWith("wlan") || name.startsWith("wifi");
+                Enumeration<InetAddress> addrs = ni.getInetAddresses();
+                while (addrs != null && addrs.hasMoreElements()) {
+                    InetAddress addr = addrs.nextElement();
+                    if (!(addr instanceof Inet4Address) || addr.isLoopbackAddress()) continue;
+                    String host = addr.getHostAddress();
+                    if (host == null || host.isEmpty()) continue;
+                    if (addr.isLinkLocalAddress()) {
+                        if (fallback.isEmpty()) fallback = host;
+                        continue;
+                    }
+                    if (isWlan && addr.isSiteLocalAddress()) {
+                        return host;
+                    }
+                    if (isWlan && wlanSiteLocal.isEmpty()) {
+                        wlanSiteLocal = host;
+                    } else if (addr.isSiteLocalAddress() && anySiteLocal.isEmpty()) {
+                        anySiteLocal = host;
+                    } else if (anyGlobal.isEmpty()) {
+                        anyGlobal = host;
+                    }
+                }
+            }
+        } catch (Exception ignored) {}
+        if (!wlanSiteLocal.isEmpty()) return wlanSiteLocal;
+        if (!anySiteLocal.isEmpty()) return anySiteLocal;
+        if (!anyGlobal.isEmpty()) return anyGlobal;
+        return fallback;
     }
 
     private void createNotificationChannel() {

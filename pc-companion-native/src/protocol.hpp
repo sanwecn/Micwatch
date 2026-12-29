@@ -45,10 +45,17 @@ struct BtDeviceInfo {
     uint64_t btAddr = 0;
 };
 
+struct NetAdapterInfo {
+    std::wstring name;
+    std::wstring ip;
+};
+
 struct EngineStatus {
     bool connected = false;
     std::wstring transport = L"未连接";
     std::wstring detail = L"等待手表连接...";
+    std::wstring wifiError;
+    uint16_t wifiUplinkPort = UDP_UPLINK_PORT;
     int battery = -1;
     bool muted = false;
     float micLevel = 0.0f;

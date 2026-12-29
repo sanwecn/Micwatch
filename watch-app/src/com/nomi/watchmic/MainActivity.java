@@ -59,6 +59,9 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
             bridgeService.setCallback(MainActivity.this);
 
             if (activeMode != Mode.NONE) {
+                if (nomiFaceView != null) {
+                    nomiFaceView.setLocalIp(bridgeService.getLocalWifiIp());
+                }
                 bridgeService.startMode(activeMode);
             } else if (isUsbPlugged()) {
                 enterMode(Mode.USB);
@@ -215,6 +218,7 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
         if (bridgeService != null) {
             fresh.setConnected(bridgeService.isConnected());
             fresh.setMuted(bridgeService.isMuted());
+            fresh.setLocalIp(bridgeService.getLocalWifiIp());
         }
         nomiFaceView = fresh;
         root.addView(fresh);
@@ -272,6 +276,7 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
         nomiFaceView.setMode(mode);
         nomiFaceView.setConnected(false);
         nomiFaceView.setMuted(false);
+        nomiFaceView.setLocalIp("");
         nomiFaceView.setVisibility(View.VISIBLE);
         nomiFaceView.startAnimation();
 
@@ -374,6 +379,15 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
     @Override
     public void onMuteChanged(boolean muted) {
         runOnUiThread(() -> nomiFaceView.setMuted(muted));
+    }
+
+    @Override
+    public void onLocalIpChanged(String ip) {
+        runOnUiThread(() -> {
+            if (nomiFaceView != null) {
+                nomiFaceView.setLocalIp(ip);
+            }
+        });
     }
 
     // ==================== HARDWARE HELPERS ====================
