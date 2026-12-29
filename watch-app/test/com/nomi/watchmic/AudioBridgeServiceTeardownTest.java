@@ -1,12 +1,12 @@
 package com.nomi.watchmic;
 
 import android.media.AudioManager;
+import android.net.LocalServerSocket;
 import android.net.wifi.WifiManager;
 import android.os.PowerManager;
 
 import java.lang.reflect.Field;
 import java.net.DatagramSocket;
-import java.net.ServerSocket;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.TimeUnit;
@@ -60,7 +60,7 @@ public class AudioBridgeServiceTeardownTest {
         ((AtomicBoolean) getField(service, "running")).set(true);
         setField(service, "currentMode", Mode.WIFI);
 
-        ServerSocket usbServer = new ServerSocket(0);
+        LocalServerSocket usbServer = new LocalServerSocket(Protocol.USB_SOCKET_NAME);
         DatagramSocket udpUplink = new DatagramSocket(0);
         setField(service, "usbServerSocket", usbServer);
         setField(service, "udpUplinkSocket", udpUplink);
@@ -113,7 +113,7 @@ public class AudioBridgeServiceTeardownTest {
         assertTrue(service.onDestroyCalls.get() == 1, "super.onDestroy() must be called once");
         assertTrue(service.getCurrentMode() == Mode.NONE, "currentMode must be reset to NONE immediately");
         assertTrue(!((AtomicBoolean) getField(service, "running")).get(), "running must be false immediately");
-        assertTrue(usbServer.isClosed(), "usbServerSocket must be closed immediately");
+        assertTrue(usbServer.closed.get(), "usbServerSocket must be closed immediately");
         assertTrue(udpUplink.isClosed(), "udpUplinkSocket must be closed immediately");
 
         // Now allow the simulated blocked threads to finish so controlExecutor completes cleanup quickly

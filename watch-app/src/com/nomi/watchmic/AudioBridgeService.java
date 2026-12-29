@@ -19,6 +19,9 @@ import android.media.AudioManager;
 import android.media.AudioRecord;
 import android.media.AudioTrack;
 import android.media.MediaRecorder;
+import android.net.Credentials;
+import android.net.LocalServerSocket;
+import android.net.LocalSocket;
 import android.net.wifi.WifiManager;
 import android.os.BatteryManager;
 import android.os.Binder;
@@ -40,8 +43,6 @@ import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.InterfaceAddress;
 import java.net.NetworkInterface;
-import java.net.ServerSocket;
-import java.net.Socket;
 import java.net.SocketTimeoutException;
 import java.nio.charset.StandardCharsets;
 import java.util.Enumeration;
@@ -54,7 +55,8 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * High-efficiency foreground audio bridge:
- * - Mode 1 (USB): TCP 19681, 48kHz / 10ms low-latency frames, DTX on mute.
+ * - Mode 1 (USB): Abstract LocalServerSocket (nomi_watchmic_usb, SHELL_UID verified),
+ *   48kHz / 10ms low-latency frames, DTX on mute.
  * - Mode 2 (Wi-Fi Necklace): UDP 16kHz / 20ms full-duplex, stop-broadcast-on-connect,
  *   reusable DatagramPacket (zero GC), seq ordering, DTX on mute/echo-interlock.
  * - Mode 3 (Bluetooth Pure Mic): Classic BT RFCOMM SPP, 16kHz / 20ms frames, DTX on mute.
@@ -134,8 +136,8 @@ public class AudioBridgeService extends Service {
 
     // Active transport handles
     private final Object usbServerLock = new Object();
-    private volatile ServerSocket usbServerSocket;
-    private volatile Socket usbClientSocket;
+    private volatile LocalServerSocket usbServerSocket;
+    private volatile LocalSocket usbClientSocket;
     private volatile BluetoothServerSocket btServerSocket;
     private volatile BluetoothSocket btClientSocket;
     private volatile DatagramSocket udpUplinkSocket;
@@ -337,14 +339,14 @@ public class AudioBridgeService extends Service {
 
     /**
      * Drops any stale/half-open USB client socket immediately (e.g. on USB unplug/replug)
-     * without tearing down the USB ServerSocket accept loop.
+     * without tearing down the USB LocalServerSocket accept loop.
      */
     public void resetUsbClient() {
         if (currentMode != Mode.USB || destroying.get() || controlExecutor.isShutdown()) return;
         try {
             controlExecutor.execute(() -> {
                 if (destroying.get() || currentMode != Mode.USB) return;
-                Socket sock = usbClientSocket;
+                LocalSocket sock = usbClientSocket;
                 if (sock != null) {
                     closeQuietly(sock);
                 }
@@ -578,19 +580,28 @@ public class AudioBridgeService extends Service {
         }
     }
 
-    // ==================== MODE 1: USB (ADB DIRECT TCP TUNNEL, 10ms FRAMES) ====================
+    // ==================== MODE 1: USB (ADB ABSTRACT LOCAL SOCKET, 10ms FRAMES) ====================
+
+    LocalServerSocket createUsbServerSocket(String name) throws IOException {
+        return new LocalServerSocket(name);
+    }
+
+    static boolean isAllowedUsbPeerUid(int uid) {
+        return uid == Protocol.USB_SHELL_UID;
+    }
 
     private void runUsbLoop(final int gen) {
         try {
             while (isSessionActive(gen)) {
                 maybeRenewWakeLock(gen);
-                ServerSocket ss = null;
+                LocalServerSocket ss = null;
                 try {
-                    // MUST set SO_REUSEADDR BEFORE bind() and register usbServerSocket under lock
-                    // so rapid mode switches/stopBridgeInternal() can NEVER leak a bound ServerSocket (EADDRINUSE)!
-                    ss = new ServerSocket();
-                    ss.setReuseAddress(true);
-                    ss.setSoTimeout(1000);
+                    if (!isSessionActive(gen)) {
+                        break;
+                    }
+                    // Bind the abstract Unix socket and register usbServerSocket under lock
+                    // so rapid mode switches/stopBridgeInternal() can NEVER leak the socket name.
+                    ss = createUsbServerSocket(Protocol.USB_SOCKET_NAME);
                     synchronized (usbServerLock) {
                         if (!isSessionActive(gen)) {
                             closeQuietly(ss);
@@ -598,34 +609,35 @@ public class AudioBridgeService extends Service {
                         }
                         usbServerSocket = ss;
                     }
-                    InetAddress loopbackV4 = InetAddress.getByAddress(new byte[]{127, 0, 0, 1});
-                    ss.bind(new InetSocketAddress(loopbackV4, Protocol.TCP_USB_PORT));
-                    if (!isSessionActive(gen)) {
-                        break;
-                    }
                     notifyConnected(false);
 
                     while (isSessionActive(gen)) {
                         maybeRenewWakeLock(gen);
-                        final Socket sock;
-                        try {
-                            sock = ss.accept();
-                        } catch (SocketTimeoutException ignored) {
+                        final LocalSocket sock = ss.accept();
+                        if (sock == null) {
                             continue;
                         }
                         if (!isSessionActive(gen)) {
                             closeQuietly(sock);
                             break;
                         }
-                        InetAddress remoteAddr = sock.getInetAddress();
-                        if (remoteAddr == null || !remoteAddr.isLoopbackAddress()) {
-                            Log.w(TAG, "Rejected non-loopback USB peer: " + remoteAddr);
+                        final Credentials peerCreds;
+                        try {
+                            peerCreds = sock.getPeerCredentials();
+                        } catch (IOException e) {
+                            Log.w(TAG, "Rejected USB peer without credentials: " + e.getMessage());
+                            closeQuietly(sock);
+                            continue;
+                        }
+                        if (peerCreds == null || !isAllowedUsbPeerUid(peerCreds.getUid())) {
+                            Log.w(TAG, "Rejected unauthorized USB peer uid="
+                                    + (peerCreds != null ? peerCreds.getUid() : -1));
                             closeQuietly(sock);
                             continue;
                         }
 
                         // Preempt any stale/half-open prior USB client immediately so new PC connections NEVER deadlock!
-                        Socket prevSock = usbClientSocket;
+                        LocalSocket prevSock = usbClientSocket;
                         Thread prevSession = usbSessionThread;
                         if (prevSock != null) {
                             closeQuietly(prevSock);
@@ -639,10 +651,6 @@ public class AudioBridgeService extends Service {
                         }
 
                         usbClientSocket = sock;
-                        try {
-                            sock.setTcpNoDelay(true);
-                            sock.setKeepAlive(true);
-                        } catch (IOException ignored) {}
 
                         Thread session = new Thread(() -> {
                             notifyConnected(true);
@@ -1875,6 +1883,10 @@ public class AudioBridgeService extends Service {
 
     private static void closeQuietly(Closeable c) {
         if (c != null) try { c.close(); } catch (Exception ignored) {}
+    }
+
+    private static void closeQuietly(LocalServerSocket ss) {
+        if (ss != null) try { ss.close(); } catch (Exception ignored) {}
     }
 
     private static void interruptQuietly(Thread t) {

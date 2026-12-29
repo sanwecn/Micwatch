@@ -3,7 +3,9 @@ package com.nomi.watchmic;
 import java.util.UUID;
 
 public final class Protocol {
-    public static final int TCP_USB_PORT = 19681;
+    public static final String USB_SOCKET_NAME = "nomi_watchmic_usb";
+    // Android Process.SHELL_UID (AID_SHELL, used by adbd); defined explicitly for API 28 SDK compatibility.
+    public static final int USB_SHELL_UID = 2000;
     public static final int UDP_DISCOVERY_PORT = 19678;
     public static final int UDP_UPLINK_PORT = 19679;
     public static final int UDP_DOWNLINK_PORT = 19680;

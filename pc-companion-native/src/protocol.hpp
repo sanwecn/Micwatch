@@ -7,7 +7,7 @@
 
 namespace nomi {
 
-constexpr uint16_t TCP_USB_PORT = 19681;
+constexpr const char* USB_SOCKET_NAME = "nomi_watchmic_usb";
 constexpr uint16_t UDP_DISCOVERY_PORT = 19678;
 constexpr uint16_t UDP_UPLINK_PORT = 19679;
 constexpr uint16_t UDP_DOWNLINK_PORT = 19680;

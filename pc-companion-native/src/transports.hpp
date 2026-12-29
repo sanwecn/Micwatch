@@ -1445,7 +1445,7 @@ private:
                     break;
                 }
                 bool ready = adbSendRequest(trySock, "host:transport:" + serial) &&
-                             adbSendRequest(trySock, "tcp:" + std::to_string(TCP_USB_PORT));
+                             adbSendRequest(trySock, std::string("localabstract:") + USB_SOCKET_NAME);
                 if (ready) {
                     s = trySock;
                     connectedSerial = serial;
