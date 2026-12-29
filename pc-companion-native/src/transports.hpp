@@ -13,6 +13,7 @@
 #include <iphlpapi.h>
 #include <setupapi.h>
 #include <shlobj.h>
+#include <knownfolders.h>
 #include <windows.h>
 
 #include <algorithm>
@@ -295,10 +296,21 @@ inline bool sendAll(SOCKET s, const void* src, size_t len) {
     return true;
 }
 
+inline std::wstring getKnownFolderPath(REFKNOWNFOLDERID folderId) {
+    PWSTR rawPath = nullptr;
+    HRESULT hr = SHGetKnownFolderPath(folderId, 0, nullptr, &rawPath);
+    std::wstring path;
+    if (SUCCEEDED(hr) && rawPath != nullptr) {
+        path = rawPath;
+    }
+    CoTaskMemFree(rawPath);
+    return path;
+}
+
 inline std::wstring getConfigDir() {
-    wchar_t appData[MAX_PATH]{};
-    if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_APPDATA, nullptr, 0, appData))) {
-        std::wstring dir = std::wstring(appData) + L"\\NomiWatchMic";
+    std::wstring appData = getKnownFolderPath(FOLDERID_RoamingAppData);
+    if (!appData.empty()) {
+        std::wstring dir = appData + L"\\NomiWatchMic";
         CreateDirectoryW(dir.c_str(), nullptr);
         return dir;
     }
@@ -857,9 +869,8 @@ private:
                 candidates.push_back(dir + L"\\..\\tools\\android-sdk\\platform-tools\\adb.exe");
             }
         }
-        wchar_t localAppData[MAX_PATH]{};
-        if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_LOCAL_APPDATA, nullptr, 0, localAppData))) {
-            std::wstring lad(localAppData);
+        std::wstring lad = getKnownFolderPath(FOLDERID_LocalAppData);
+        if (!lad.empty()) {
             candidates.push_back(lad + L"\\Android\\Sdk\\platform-tools\\adb.exe");
             // Check WinGet Google.PlatformTools package installation
             WIN32_FIND_DATAW fd{};
