@@ -4,7 +4,7 @@ Guidance for contributors and coding agents working in `sanwecn/Micwatch`.
 
 ## Repository Layout
 
-- `watch-app/` — Native Wear OS / Android (API 26+) Java watch app (`AndroidManifest.xml`, `src/`, `res/`, `build.ps1`).
+- `watch-app/` — Native Wear OS / Android (API 26+) Java watch app (`AndroidManifest.xml`, `src/`, `res/`, `test/`, `build.ps1`, `test.sh`, `test.ps1`).
 - `pc-companion-native/` — Native C++20 Windows companion (`src/`, `build.ps1`).
 - `.github/workflows/release.yml` — Automated tag-triggered release pipeline (`build-watch`, `build-pc`, `publish-release`).
 
@@ -37,6 +37,24 @@ Requires LLVM-MinGW UCRT (`winget install --id MartinStorsjo.LLVM-MinGW.UCRT --e
 ```powershell
 powershell -ExecutionPolicy Bypass -File pc-companion-native/build.ps1
 ```
+
+## Watch App JVM Unit Tests
+
+The watch app includes standalone JVM unit tests (`BatteryPercentTest` and `AudioBridgeServiceTeardownTest`) under `watch-app/test/`. They compile against minimal Android stubs in `watch-app/test/stubs/` using `javac --release 8 -encoding UTF-8` and require only a JDK (no Android SDK or `android.jar`).
+
+### Linux / macOS
+
+```bash
+./watch-app/test.sh
+```
+
+### Windows (PowerShell)
+
+```powershell
+powershell -ExecutionPolicy Bypass -File watch-app/test.ps1
+```
+
+Both scripts clean `watch-app/build/test-classes`, compile the stubs, `Mode.java`, `Protocol.java`, `AudioBridgeService.java`, and test classes, and run `com.nomi.watchmic.BatteryPercentTest` and `com.nomi.watchmic.AudioBridgeServiceTeardownTest` in strict mode.
 
 ## Version Bumping
 
