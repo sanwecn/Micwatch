@@ -12,6 +12,7 @@
 #include "render_cache.hpp"
 #include "setup_logic.hpp"
 #include "ui_layout.hpp"
+#include "ui_timer_policy.hpp"
 
 #include <commctrl.h>
 #include <dbt.h>
@@ -42,9 +43,12 @@ constexpr UINT WM_TRAY_ICON = WM_APP + 1;
 constexpr UINT WM_WAKE_EXISTING = WM_APP + 2;
 constexpr UINT WM_APP_STATE_CHANGED = WM_APP + 3;
 constexpr UINT WM_APP_AUDIO_DEVICES_CHANGED = WM_APP + 4;
+constexpr UINT WM_APP_DEVICES_REFRESHED = WM_APP + 5;
 constexpr UINT_PTR TIMER_UI = 1;
 constexpr UINT_PTR TIMER_AUDIO_DEBOUNCE = 2;
+constexpr UINT_PTR TIMER_USB_DEBOUNCE = 3;
 constexpr UINT kAudioDeviceDebounceMs = 300;
+constexpr UINT kUsbDeviceDebounceMs = 200;
 constexpr wchar_t kVbCableDownloadUrl[] = L"https://vb-audio.com/Cable/";
 constexpr wchar_t kAdbDownloadUrl[] = L"https://developer.android.com/tools/releases/platform-tools";
 
@@ -737,6 +741,11 @@ struct AppState {
     bool trayAdded = false;
     bool uiVisible = true;
     bool quitting = false;
+    nomi::UiTimerPolicy uiTimer;
+    nomi::HeaderDirtyTracker headerDirty;
+    uint64_t headerStatusRevision = 0;
+    bool hasSyncedHeaderStatus = false;
+    nomi::EngineStatus lastSyncedHeaderStatus;
 
     nomi::NomiEngine engine;
     std::wstring configPath;
@@ -753,6 +762,10 @@ struct AppState {
     std::vector<nomi::NetAdapterInfo> netAdapters;
     std::vector<std::wstring> bindComboIps;
     bool outputHasPlaceholder = false;
+    uint64_t latestRequestedDeviceGen = 0;
+    uint64_t lastAppliedDeviceGen = 0;
+    bool lastAppliedVbCableFound = false;
+    bool engineStarted = false;
 
     nomi::EngineStatus lastStatus;
     nomi::TrayAlertPolicy alertPolicy;
@@ -964,8 +977,27 @@ void applyConfigToEngine(AppState& app) {
     applyWifiConfigToEngine(app);
 }
 
+void applyUiTimerAction(AppState& app, const nomi::UiTimerAction& action) {
+    if (!app.hwnd) return;
+    if (action.killTimer) {
+        KillTimer(app.hwnd, TIMER_UI);
+    }
+    if (action.startTimer) {
+        SetTimer(app.hwnd, TIMER_UI, nomi::kUiTimerIntervalMs, nullptr);
+    }
+}
+
+nomi::HeaderVisualKey currentHeaderVisualKey(const AppState& app, uint64_t nowMs) {
+    const int trackWidthPx = std::max(0, scaleDpi(app.currentLayout.clientWidth - 190 - 28, app.dpi));
+    const bool hintActive = !app.validationHint.empty() && nowMs < app.validationHintUntilMs;
+    return nomi::computeHeaderVisualKey(app.lastStatus.connected, app.lastStatus.muted, app.smoothMic, app.smoothSpk,
+                                        app.animPhase, trackWidthPx, app.currentLayout.showSpeakerMeter, hintActive,
+                                        app.headerStatusRevision);
+}
+
 void invalidateHeaderArea(AppState& app) {
-    if (!app.hwnd || !app.uiVisible) return;
+    if (!app.hwnd || !app.uiTimer.shouldRepaintHeader(IsIconic(app.hwnd) != FALSE)) return;
+    app.headerDirty.recordPainted(currentHeaderVisualKey(app, GetTickCount64()));
     RECT rc{};
     GetClientRect(app.hwnd, &rc);
     rc.bottom = scaleDpi(app.currentLayout.headerHeight + 4, app.dpi);
@@ -975,6 +1007,7 @@ void invalidateHeaderArea(AppState& app) {
 void setValidationHint(AppState& app, const std::wstring& hint) {
     app.validationHint = hint;
     app.validationHintUntilMs = hint.empty() ? 0 : (GetTickCount64() + 6000ULL);
+    ++app.headerStatusRevision;
     invalidateHeaderArea(app);
 }
 
@@ -1260,7 +1293,7 @@ void applyAdaptiveLayout(AppState& app, bool force = false, const RECT* dpiSugge
 
     if (!force && app.layoutInitialized && !dpiChanged && app.layoutMode == app.config.mode &&
         app.layoutDuplexActive == duplex && app.bannerState == nextBanner) {
-        if (usbPresentChanged && app.uiVisible) {
+        if (usbPresentChanged && app.uiVisible && !IsIconic(app.hwnd)) {
             app.lastBannerUsbPresent = app.lastStatus.usbHardwarePresent;
             RECT rBanner{scaleDpi(14, app.dpi), scaleDpi(app.currentLayout.bannerTop, app.dpi),
                          scaleDpi(nomi::kClientWidth - 14, app.dpi),
@@ -1278,6 +1311,7 @@ void applyAdaptiveLayout(AppState& app, bool force = false, const RECT* dpiSugge
     app.bannerState = nextBanner;
     app.lastBannerUsbPresent = app.lastStatus.usbHardwarePresent;
     app.currentLayout = layout;
+    app.headerDirty.reset();
 
     if (dpiChanged) {
         updateControlFontsForDpi(app, app.dpi);
@@ -1424,6 +1458,12 @@ void applyAdaptiveLayout(AppState& app, bool force = false, const RECT* dpiSugge
 
 void syncUiFromStatus(AppState& app, bool invalidateIfVisible) {
     nomi::EngineStatus st = app.engine.getStatus();
+    app.uiTimer.markFullRefresh(GetTickCount64());
+    if (!app.hasSyncedHeaderStatus || nomi::hasHeaderStatusChanged(app.lastSyncedHeaderStatus, st)) {
+        ++app.headerStatusRevision;
+        app.lastSyncedHeaderStatus = st;
+        app.hasSyncedHeaderStatus = true;
+    }
     if (st.connected && !st.transport.empty()) {
         app.lastConnectedTransport = st.transport;
     }
@@ -1468,8 +1508,12 @@ void syncUiFromStatus(AppState& app, bool invalidateIfVisible) {
     }
 }
 
-void populateDeviceCombos(AppState& app, bool startEngine) {
-    const bool wasVbCableFound = app.engine.isVbCableFound();
+void applyPopulatedDeviceSnapshot(AppState& app, nomi::DeviceRefreshSnapshot& snap, bool syncUiAfter) {
+    const bool startEngine = snap.startEngine || !app.engineStarted;
+    const bool wasVbCableFound = app.lastAppliedVbCableFound;
+    const bool nowVbCableFound = snap.nowVbCableFound;
+    app.lastAppliedVbCableFound = nowVbCableFound;
+
     std::wstring preferredOutId;
     std::wstring preferredLoopId;
     std::wstring preferredBtMac;
@@ -1504,11 +1548,12 @@ void populateDeviceCombos(AppState& app, bool startEngine) {
         }
     }
 
-    app.engine.refreshDevices(app.outputs, app.loopbacks, app.btDevices);
-    const bool nowVbCableFound = app.engine.isVbCableFound();
+    app.outputs = std::move(snap.outputs);
+    app.loopbacks = std::move(snap.loopbacks);
+    app.btDevices = std::move(snap.btDevices);
+    app.netAdapters = std::move(snap.netAdapters);
 
     // Wi-Fi Bind Adapter combo (#66)
-    app.netAdapters = nomi::listLocalIpv4Adapters();
     std::wstring preferredBindIp = app.config.wifiBindIp;
     SendMessageW(app.cbWifiBind, CB_RESETCONTENT, 0, 0);
     app.bindComboIps.clear();
@@ -1586,6 +1631,7 @@ void populateDeviceCombos(AppState& app, bool startEngine) {
         app.activeBtAddr = btAddr;
         app.activeBtMac = btMac;
         app.engine.start(outId, loopId);
+        app.engineStarted = true;
     } else {
         if (!nomi::detail::equalsInsensitive(btMac, app.activeBtMac) || btAddr != app.activeBtAddr) {
             app.activeBtAddr = btAddr;
@@ -1601,6 +1647,44 @@ void populateDeviceCombos(AppState& app, bool startEngine) {
             app.engine.setLoopbackDevice(loopId);
         }
     }
+
+    if (syncUiAfter) {
+        syncUiFromStatus(app, true);
+    }
+}
+
+void populateDeviceCombos(AppState& app, bool startEngine) {
+    if (startEngine) {
+        // Keep initial startup enumeration synchronous before applyAdaptiveLayout/ShowWindow
+        // so users with VB-Cable never see a false setup-banner flash or window resize jump.
+        nomi::DeviceRefreshSnapshot snap;
+        snap.startEngine = true;
+        snap.wasVbCableFound = app.engine.isVbCableFound();
+        app.engine.refreshDevices(snap.outputs, snap.loopbacks, snap.btDevices);
+        snap.nowVbCableFound = app.engine.isVbCableFound();
+        snap.netAdapters = nomi::listLocalIpv4Adapters();
+        applyPopulatedDeviceSnapshot(app, snap, false);
+        return;
+    }
+    app.latestRequestedDeviceGen = app.engine.requestDeviceRefresh(false);
+}
+
+void applyDeviceRefreshSnapshot(AppState& app, uint64_t postedGen) {
+    if (!nomi::shouldAcceptDeviceRefreshGeneration(postedGen, app.latestRequestedDeviceGen, app.lastAppliedDeviceGen)) {
+        return;
+    }
+
+    nomi::DeviceRefreshSnapshot snap;
+    if (!app.engine.takeDeviceRefreshSnapshot(snap)) {
+        return;
+    }
+    if (!nomi::shouldAcceptDeviceRefreshGeneration(snap.generation, app.latestRequestedDeviceGen,
+                                                   app.lastAppliedDeviceGen)) {
+        return;
+    }
+
+    app.lastAppliedDeviceGen = snap.generation;
+    applyPopulatedDeviceSnapshot(app, snap, true);
 }
 
 void setModeFromUi(AppState& app, nomi::ModePref mode, bool updateRadios) {
@@ -1651,7 +1735,7 @@ bool handleModeRadioCommand(AppState& app, int id, int code) {
 void hideToTray(AppState& app) {
     disableLocalMonitor(app);
     // Zero-wakeup tray: kill the UI timer completely while hidden!
-    KillTimer(app.hwnd, TIMER_UI);
+    applyUiTimerAction(app, app.uiTimer.onHideToTray());
     app.uiVisible = false;
     ShowWindow(app.hwnd, SW_HIDE);
 }
@@ -1659,10 +1743,12 @@ void hideToTray(AppState& app) {
 void restoreFromTray(AppState& app) {
     // Sync status and layout BEFORE showing window so no 1-frame jump occurs (#63)
     syncUiFromStatus(app, false);
+    const nomi::UiTimerAction action = app.uiTimer.onRestoreFromTray();
+    app.uiVisible = true;
     ShowWindow(app.hwnd, SW_RESTORE);
     SetForegroundWindow(app.hwnd);
-    app.uiVisible = true;
-    SetTimer(app.hwnd, TIMER_UI, 60, nullptr);
+    applyUiTimerAction(app, action);
+    app.headerDirty.reset();
     InvalidateRect(app.hwnd, nullptr, FALSE);
 }
 
@@ -1745,10 +1831,7 @@ void drawStatusHeader(HDC hdc, const RECT& rc, AppState& app) {
     const auto& st = app.lastStatus;
     const bool effectiveMuted = st.connected && st.muted;
 
-    float breath = 0.5f + 0.5f * std::sin(app.animPhase * 2.2f);
-    int ringBright = st.connected
-                         ? static_cast<int>(185 + 65 * std::min(1.0f, app.smoothMic + app.smoothSpk + breath * 0.25f))
-                         : static_cast<int>(70 + 35 * breath);
+    int ringBright = nomi::computeRingBright(st.connected, st.muted, app.smoothMic, app.smoothSpk, app.animPhase);
     COLORREF ringCol =
         effectiveMuted ? RGB(105, 112, 125) : RGB(ringBright, ringBright, std::min(255, ringBright + 10));
     COLORREF eyeCol = effectiveMuted ? RGB(120, 128, 140) : (st.connected ? RGB(248, 252, 255) : RGB(145, 155, 170));
@@ -2730,20 +2813,66 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         return 0;
     }
 
+    case WM_SIZE: {
+        if (app && !app->quitting) {
+            if (wParam == SIZE_MINIMIZED) {
+                applyUiTimerAction(*app, app->uiTimer.onSizeMinimized());
+            } else if (wParam == SIZE_RESTORED || wParam == SIZE_MAXIMIZED) {
+                const nomi::UiTimerAction action = app->uiTimer.onSizeRestoredOrMaximized();
+                if (action.syncFullUi) {
+                    syncUiFromStatus(*app, true);
+                }
+                applyUiTimerAction(*app, action);
+            }
+        }
+        return 0;
+    }
+
     case WM_TIMER: {
         if (!app) return 0;
-        if (wParam == TIMER_UI && app->uiVisible) {
-            app->lastStatus = app->engine.getStatus();
-            applyAdaptiveLayout(*app);
-            app->animPhase += 0.06f;
-            app->smoothMic += (app->lastStatus.micLevel - app->smoothMic) * 0.35f;
-            app->smoothSpk += (app->lastStatus.spkLevel - app->smoothSpk) * 0.35f;
-            invalidateHeaderArea(*app);
+        if (wParam == TIMER_UI) {
+            const bool iconic = (IsIconic(hwnd) != FALSE);
+            if (!app->uiTimer.shouldPollTimerTick(iconic)) {
+                if (iconic) {
+                    applyUiTimerAction(*app, app->uiTimer.onSizeMinimized());
+                }
+                return 0;
+            }
+
+            const ULONGLONG nowMs = GetTickCount64();
+            const nomi::LiveMeters meters = app->engine.getLiveMeters();
+            const bool stateMismatch =
+                (meters.connected != app->lastStatus.connected) || (meters.muted != app->lastStatus.muted);
+            if (stateMismatch || app->uiTimer.shouldPeriodicFullRefresh(meters.connected, nowMs)) {
+                syncUiFromStatus(*app, false);
+            }
+
+            app->lastStatus.micLevel = meters.micLevel;
+            app->lastStatus.spkLevel = meters.spkLevel;
+            app->lastStatus.bufferMs = meters.bufferMs;
+            app->lastStatus.battery = meters.battery;
+
+            const bool effectiveMuted = app->lastStatus.connected && app->lastStatus.muted;
+            if (!effectiveMuted) {
+                constexpr float kAnimWrap = 6.2831853f / 2.2f;
+                app->animPhase = std::fmod(app->animPhase + 0.06f, kAnimWrap);
+            }
+            app->smoothMic += (meters.micLevel - app->smoothMic) * 0.35f;
+            app->smoothSpk += (meters.spkLevel - app->smoothSpk) * 0.35f;
+
+            const nomi::HeaderVisualKey key = currentHeaderVisualKey(*app, nowMs);
+            if (app->headerDirty.shouldRepaint(key)) {
+                invalidateHeaderArea(*app);
+            }
         } else if (wParam == TIMER_AUDIO_DEBOUNCE) {
             KillTimer(hwnd, TIMER_AUDIO_DEBOUNCE);
             if (!app->quitting) {
                 populateDeviceCombos(*app, false);
-                syncUiFromStatus(*app, true);
+            }
+        } else if (wParam == TIMER_USB_DEBOUNCE) {
+            KillTimer(hwnd, TIMER_USB_DEBOUNCE);
+            if (!app->quitting) {
+                app->engine.onSystemUsbOrPowerEvent();
             }
         }
         return 0;
@@ -2759,6 +2888,13 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     case WM_APP_AUDIO_DEVICES_CHANGED: {
         if (app && !app->quitting) {
             SetTimer(hwnd, TIMER_AUDIO_DEBOUNCE, kAudioDeviceDebounceMs, nullptr);
+        }
+        return 0;
+    }
+
+    case WM_APP_DEVICES_REFRESHED: {
+        if (app && !app->quitting) {
+            applyDeviceRefreshSnapshot(*app, static_cast<uint64_t>(wParam));
         }
         return 0;
     }
@@ -2960,16 +3096,16 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     }
 
     case WM_DEVICECHANGE: {
-        if (app &&
+        if (app && !app->quitting &&
             (wParam == DBT_DEVICEARRIVAL || wParam == DBT_DEVNODES_CHANGED || wParam == DBT_DEVICEREMOVECOMPLETE)) {
-            app->engine.onSystemUsbOrPowerEvent();
+            SetTimer(hwnd, TIMER_USB_DEBOUNCE, kUsbDeviceDebounceMs, nullptr);
         }
         return TRUE;
     }
 
     case WM_POWERBROADCAST: {
-        if (app && (wParam == PBT_APMRESUMEAUTOMATIC || wParam == PBT_APMRESUMESUSPEND)) {
-            app->engine.onSystemUsbOrPowerEvent();
+        if (app && !app->quitting && (wParam == PBT_APMRESUMEAUTOMATIC || wParam == PBT_APMRESUMESUSPEND)) {
+            SetTimer(hwnd, TIMER_USB_DEBOUNCE, kUsbDeviceDebounceMs, nullptr);
         }
         return TRUE;
     }
@@ -2993,9 +3129,11 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             app->quitting = true;
             disableLocalMonitor(*app);
             flushDirtyConfig(*app);
+            app->uiTimer.onHideToTray();
             KillTimer(hwnd, TIMER_UI);
             KillTimer(hwnd, TIMER_AUDIO_DEBOUNCE);
-            app->engine.setNotificationWindow(nullptr, 0, 0);
+            KillTimer(hwnd, TIMER_USB_DEBOUNCE);
+            app->engine.setNotificationWindow(nullptr, 0, 0, 0);
             if (app->trayAdded) {
                 Shell_NotifyIconW(NIM_DELETE, &app->nid);
                 app->trayAdded = false;
@@ -3105,7 +3243,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow) 
     }
 
     createUiControls(app.hwnd, app);
-    app.engine.setNotificationWindow(app.hwnd, WM_APP_STATE_CHANGED, WM_APP_AUDIO_DEVICES_CHANGED);
+    app.engine.setNotificationWindow(app.hwnd, WM_APP_STATE_CHANGED, WM_APP_AUDIO_DEVICES_CHANGED,
+                                     WM_APP_DEVICES_REFRESHED);
     applyConfigToEngine(app);
     populateDeviceCombos(app, true);
 
@@ -3141,8 +3280,9 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow) 
     } else {
         ShowWindow(app.hwnd, nCmdShow);
         UpdateWindow(app.hwnd);
-        app.uiVisible = true;
-        SetTimer(app.hwnd, TIMER_UI, 60, nullptr);
+        const nomi::UiTimerAction action = app.uiTimer.onWindowShown(IsIconic(app.hwnd) != FALSE);
+        app.uiVisible = app.uiTimer.isUiVisible();
+        applyUiTimerAction(app, action);
     }
 
     MSG msg{};

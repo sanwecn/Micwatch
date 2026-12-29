@@ -198,6 +198,33 @@ inline bool isValidIpv4String(const std::string& ip) {
     return inet_pton(AF_INET, ip.c_str(), &addr) == 1;
 }
 
+inline uint32_t parseManualIpv4Addr(const std::string& manualIp) {
+    if (manualIp.empty()) return 0u;
+    in_addr addr{};
+    if (inet_pton(AF_INET, manualIp.c_str(), &addr) == 1) {
+        uint32_t netAddr = static_cast<uint32_t>(addr.s_addr);
+        return (netAddr != 0u) ? netAddr : static_cast<uint32_t>(INADDR_NONE);
+    }
+    return static_cast<uint32_t>(INADDR_NONE);
+}
+
+inline bool matchesManualIpv4Addr(uint32_t manualAddr, uint32_t peerAddr) {
+    if (manualAddr == 0u) return true;
+    if (manualAddr == static_cast<uint32_t>(INADDR_NONE)) return false;
+    return manualAddr == peerAddr;
+}
+
+inline bool formatIpv4Addr(uint32_t addrNetOrder, char* buf, size_t bufLen) {
+    if (!buf || bufLen == 0) return false;
+    in_addr addr{};
+    addr.s_addr = addrNetOrder;
+#ifdef _WIN32
+    return inet_ntop(AF_INET, &addr, buf, bufLen) != nullptr;
+#else
+    return inet_ntop(AF_INET, &addr, buf, static_cast<socklen_t>(bufLen)) != nullptr;
+#endif
+}
+
 inline bool parseOptionalIpv4(const std::wstring& raw, std::wstring& outNormalized) {
     std::wstring s = detail::trimWhitespace(raw);
     if (s.empty()) {
