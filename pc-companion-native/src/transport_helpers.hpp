@@ -1,0 +1,678 @@
+#pragma once
+
+#include <algorithm>
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <mutex>
+#include <string>
+#include <utility>
+#include <vector>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#else
+#include <arpa/inet.h>
+#include <cerrno>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <sys/select.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#endif
+
+namespace nomi {
+
+#ifdef _WIN32
+using TransportSocket = SOCKET;
+inline constexpr TransportSocket kInvalidTransportSocket = INVALID_SOCKET;
+#else
+using TransportSocket = int;
+inline constexpr TransportSocket kInvalidTransportSocket = -1;
+#endif
+
+inline uint64_t transportSteadyNowMs() {
+    using namespace std::chrono;
+    return static_cast<uint64_t>(duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count());
+}
+
+inline void transportCloseSocket(TransportSocket s) {
+    if (s == kInvalidTransportSocket) return;
+#ifdef _WIN32
+    shutdown(s, SD_BOTH);
+    closesocket(s);
+#else
+    shutdown(s, SHUT_RDWR);
+    close(s);
+#endif
+}
+
+inline bool transportSetNonBlocking(TransportSocket s, bool nonBlocking) {
+#ifdef _WIN32
+    u_long mode = nonBlocking ? 1UL : 0UL;
+    return ioctlsocket(s, FIONBIO, &mode) == 0;
+#else
+    int flags = fcntl(s, F_GETFL, 0);
+    if (flags < 0) return false;
+    if (nonBlocking)
+        flags |= O_NONBLOCK;
+    else
+        flags &= ~O_NONBLOCK;
+    return fcntl(s, F_SETFL, flags) == 0;
+#endif
+}
+
+inline bool transportIsInProgressOrWouldBlock() {
+#ifdef _WIN32
+    const int err = WSAGetLastError();
+    return err == WSAEWOULDBLOCK || err == WSAEINPROGRESS;
+#else
+    const int err = errno;
+    return err == EINPROGRESS || err == EWOULDBLOCK || err == EAGAIN || err == EINTR;
+#endif
+}
+
+inline bool transportGetSocketError(TransportSocket s, int& outErr) {
+    outErr = 0;
+#ifdef _WIN32
+    int len = static_cast<int>(sizeof(outErr));
+    return getsockopt(s, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&outErr), &len) == 0;
+#else
+    socklen_t len = static_cast<socklen_t>(sizeof(outErr));
+    return getsockopt(s, SOL_SOCKET, SO_ERROR, &outErr, &len) == 0;
+#endif
+}
+
+inline void transportSetSocketTimeouts(TransportSocket s, int timeoutMs) {
+    if (s == kInvalidTransportSocket || timeoutMs < 0) return;
+#ifdef _WIN32
+    const DWORD to = static_cast<DWORD>(timeoutMs);
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&to), sizeof(to));
+    setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&to), sizeof(to));
+#else
+    timeval tv{};
+    tv.tv_sec = timeoutMs / 1000;
+    tv.tv_usec = (timeoutMs % 1000) * 1000;
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+#endif
+}
+
+/**
+ * Thread-safe TTL + generation-invalidated cache for subnet broadcast targets,
+ * keyed by active bindIp. Avoids repeated GetAdaptersAddresses() calls during
+ * idle Wi-Fi discovery while refreshing immediately on interface/config changes.
+ */
+class SubnetBroadcastCache {
+public:
+    static constexpr uint64_t kTtlMs = 15000ULL;
+
+    template <typename FetchFn>
+    std::vector<uint32_t> getOrFetch(const std::string& bindIp, uint64_t nowMs, uint32_t currentGen,
+                                     FetchFn&& fetchFn) {
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            const bool valid = hasEntry_ && cachedGen_ == currentGen && cachedBindIp_ == bindIp &&
+                               nowMs >= cachedAtMs_ && (nowMs - cachedAtMs_) < kTtlMs;
+            if (valid) {
+                return cachedTargets_;
+            }
+        }
+
+        std::vector<uint32_t> fresh = fetchFn(bindIp);
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            cachedBindIp_ = bindIp;
+            cachedTargets_ = fresh;
+            cachedAtMs_ = nowMs;
+            cachedGen_ = currentGen;
+            hasEntry_ = true;
+        }
+        return fresh;
+    }
+
+    void clear() {
+        std::lock_guard<std::mutex> lk(mtx_);
+        hasEntry_ = false;
+        cachedBindIp_.clear();
+        cachedTargets_.clear();
+        cachedAtMs_ = 0;
+        cachedGen_ = 0;
+    }
+
+private:
+    std::mutex mtx_;
+    bool hasEntry_ = false;
+    std::string cachedBindIp_;
+    std::vector<uint32_t> cachedTargets_;
+    uint64_t cachedAtMs_ = 0;
+    uint32_t cachedGen_ = 0;
+};
+
+/**
+ * Bounded progressive backoff controller for idle Wi-Fi discovery probes.
+ * Starts at 1200 ms (or 800 ms with manual IP) and doubles up to a cap while
+ * disconnected, resetting immediately on probe kicks, interface changes, or
+ * discovery restarts.
+ */
+class WifiDiscoveryBackoff {
+public:
+    static constexpr uint64_t kInitialBroadcastMs = 1200ULL;
+    static constexpr uint64_t kMaxBroadcastMs = 8000ULL;
+    static constexpr uint64_t kInitialManualMs = 800ULL;
+    static constexpr uint64_t kMaxManualMs = 5000ULL;
+
+    uint64_t currentIntervalMs(bool hasManualIp) const {
+        const uint64_t base = hasManualIp ? kInitialManualMs : kInitialBroadcastMs;
+        const uint64_t cap = hasManualIp ? kMaxManualMs : kMaxBroadcastMs;
+        const uint32_t shift = (idleSteps_ < 4u) ? idleSteps_ : 4u;
+        const uint64_t scaled = base << shift;
+        return (scaled < cap) ? scaled : cap;
+    }
+
+    void onProbeSent() {
+        if (idleSteps_ < 4u) {
+            ++idleSteps_;
+        }
+    }
+
+    void reset() { idleSteps_ = 0; }
+
+private:
+    uint32_t idleSteps_ = 0;
+};
+
+struct BtConnectPlanResult {
+    TransportSocket sock = kInvalidTransportSocket;
+    int connectedPort = 0;
+    int sdpChannel = 0;
+    bool attemptedSdp = false;
+};
+
+/**
+ * Cache-first Bluetooth RFCOMM connection planner:
+ *  1. If cachedCh > 0, attempt direct connect on cachedCh first (zero SDP calls on hit).
+ *  2. Only invoke resolveSdp() when cachedCh == 0 or direct cached connect fails.
+ *  3. If SDP returns a valid channel != cachedCh, connect directly to it.
+ *  4. If SDP misses (returns 0), increment consecutiveSdpMisses; on the first miss,
+ *     run bounded parallel fallback probing across channels 1..maxChannel (excluding cachedCh).
+ */
+template <typename ConnectSingleFn, typename ResolveSdpFn, typename ProbeParallelFn, typename IsCancelledFn>
+BtConnectPlanResult runBtConnectPlan(int cachedCh, int& consecutiveSdpMisses, int maxFallbackChannel,
+                                     uint64_t perChannelTimeoutMs, uint64_t fallbackBudgetMs,
+                                     ConnectSingleFn&& connectSingle, ResolveSdpFn&& resolveSdp,
+                                     ProbeParallelFn&& probeParallel, IsCancelledFn&& isCancelled) {
+    BtConnectPlanResult res{};
+
+    if (cachedCh > 0 && !isCancelled()) {
+        TransportSocket s = connectSingle(cachedCh, perChannelTimeoutMs);
+        if (s != kInvalidTransportSocket) {
+            consecutiveSdpMisses = 0;
+            res.sock = s;
+            res.connectedPort = cachedCh;
+            return res;
+        }
+    }
+
+    if (isCancelled()) {
+        return res;
+    }
+
+    res.attemptedSdp = true;
+    const int ch = resolveSdp();
+    res.sdpChannel = ch;
+    if (isCancelled()) {
+        return res;
+    }
+
+    if (ch > 0) {
+        consecutiveSdpMisses = 0;
+        if (ch != cachedCh) {
+            TransportSocket s = connectSingle(ch, perChannelTimeoutMs);
+            if (s != kInvalidTransportSocket) {
+                res.sock = s;
+                res.connectedPort = ch;
+            }
+        }
+        return res;
+    }
+
+    ++consecutiveSdpMisses;
+    if (consecutiveSdpMisses == 1 && !isCancelled()) {
+        std::vector<int> fallbackChannels;
+        fallbackChannels.reserve(static_cast<size_t>(maxFallbackChannel));
+        for (int port = 1; port <= maxFallbackChannel; ++port) {
+            if (port != cachedCh) {
+                fallbackChannels.push_back(port);
+            }
+        }
+        if (!fallbackChannels.empty()) {
+            auto [sock, port] = probeParallel(fallbackChannels, fallbackBudgetMs, perChannelTimeoutMs);
+            if (sock != kInvalidTransportSocket) {
+                consecutiveSdpMisses = 0;
+                res.sock = sock;
+                res.connectedPort = port;
+            }
+        }
+    }
+    return res;
+}
+
+/**
+ * Bounded parallel non-blocking socket connector using a single select() loop.
+ *
+ * openNonBlockingFn(int channel, bool& immediateConnect) -> TransportSocket:
+ *   Creates a non-blocking socket and initiates connect().
+ *   - Returns kInvalidTransportSocket if socket creation or connect failed immediately.
+ *   - Sets immediateConnect = true if connect() succeeded synchronously.
+ *   - Sets immediateConnect = false if connect() is pending (WSAEWOULDBLOCK / EINPROGRESS).
+ *
+ * On first successful connection, closes all other active probe sockets immediately
+ * and returns {winningSocket, winningChannel}. Respects isCancelled() within ~50 ms.
+ */
+template <typename OpenNonBlockingFn, typename IsCancelledFn, typename CloseSocketFn>
+std::pair<TransportSocket, int> probeChannelsParallel(const std::vector<int>& channels, uint64_t totalBudgetMs,
+                                                      uint64_t perChannelTimeoutMs, size_t maxConcurrency,
+                                                      OpenNonBlockingFn&& openNonBlockingFn,
+                                                      IsCancelledFn&& isCancelled, CloseSocketFn&& closeSocketFn) {
+    constexpr uint64_t kSelectSliceMs = 50ULL;
+    if (channels.empty() || totalBudgetMs == 0 || perChannelTimeoutMs == 0 || isCancelled()) {
+        return {kInvalidTransportSocket, 0};
+    }
+    const size_t concurrency = (maxConcurrency > 0) ? maxConcurrency : 1u;
+
+    struct Slot {
+        TransportSocket sock = kInvalidTransportSocket;
+        int channel = 0;
+        uint64_t deadlineMs = 0;
+    };
+
+    std::vector<Slot> active;
+    active.reserve(concurrency);
+
+    auto closeAllActive = [&]() {
+        for (auto& slot : active) {
+            if (slot.sock != kInvalidTransportSocket) {
+                closeSocketFn(slot.sock);
+                slot.sock = kInvalidTransportSocket;
+            }
+        }
+        active.clear();
+    };
+
+    const uint64_t budgetDeadline = transportSteadyNowMs() + totalBudgetMs;
+    size_t nextIdx = 0;
+
+    while (!isCancelled()) {
+        const uint64_t now = transportSteadyNowMs();
+        if (now >= budgetDeadline) break;
+
+        // Fill up to maxConcurrency slots
+        while (active.size() < concurrency && nextIdx < channels.size() && !isCancelled()) {
+            const uint64_t curNow = transportSteadyNowMs();
+            if (curNow >= budgetDeadline) break;
+
+            const int ch = channels[nextIdx++];
+            bool immediateConnect = false;
+            TransportSocket s = openNonBlockingFn(ch, immediateConnect);
+            if (s == kInvalidTransportSocket) {
+                continue;
+            }
+            if (immediateConnect) {
+                closeAllActive();
+                if (isCancelled()) {
+                    closeSocketFn(s);
+                    return {kInvalidTransportSocket, 0};
+                }
+                return {s, ch};
+            }
+            const uint64_t remBudget = budgetDeadline - curNow;
+            const uint64_t slotTo = (remBudget < perChannelTimeoutMs) ? remBudget : perChannelTimeoutMs;
+            active.push_back(Slot{s, ch, curNow + slotTo});
+        }
+
+        if (active.empty()) {
+            if (nextIdx >= channels.size()) break;
+            continue;
+        }
+
+        const uint64_t selectNow = transportSteadyNowMs();
+        if (selectNow >= budgetDeadline) break;
+
+        auto nearestIt = std::min_element(active.begin(), active.end(),
+                                          [](const Slot& a, const Slot& b) { return a.deadlineMs < b.deadlineMs; });
+        const uint64_t nearestDeadline = (nearestIt != active.end() && nearestIt->deadlineMs < budgetDeadline)
+                                             ? nearestIt->deadlineMs
+                                             : budgetDeadline;
+        uint64_t waitMs = (nearestDeadline > selectNow) ? (nearestDeadline - selectNow) : 0ULL;
+        if (waitMs > kSelectSliceMs) waitMs = kSelectSliceMs;
+
+        fd_set wfds;
+        fd_set efds;
+        FD_ZERO(&wfds);
+        FD_ZERO(&efds);
+#ifndef _WIN32
+        TransportSocket maxFd = 0;
+#endif
+        for (const auto& slot : active) {
+            FD_SET(slot.sock, &wfds);
+            FD_SET(slot.sock, &efds);
+#ifndef _WIN32
+            if (slot.sock > maxFd) maxFd = slot.sock;
+#endif
+        }
+
+        timeval tv{};
+        tv.tv_sec = static_cast<long>(waitMs / 1000ULL);
+        tv.tv_usec = static_cast<long>((waitMs % 1000ULL) * 1000ULL);
+
+#ifdef _WIN32
+        int sel = select(0, nullptr, &wfds, &efds, &tv);
+#else
+        int sel = select(static_cast<int>(maxFd) + 1, nullptr, &wfds, &efds, &tv);
+#endif
+        if (isCancelled()) {
+            closeAllActive();
+            return {kInvalidTransportSocket, 0};
+        }
+
+        const uint64_t afterNow = transportSteadyNowMs();
+        if (sel > 0) {
+            for (size_t i = 0; i < active.size();) {
+                const TransportSocket s = active[i].sock;
+                const bool writable = FD_ISSET(s, &wfds) != 0;
+                const bool errored = FD_ISSET(s, &efds) != 0;
+                if (writable || errored) {
+                    int soErr = 0;
+                    if (writable && !errored && transportGetSocketError(s, soErr) && soErr == 0) {
+                        const int winCh = active[i].channel;
+                        active[i].sock = kInvalidTransportSocket;
+                        closeAllActive();
+                        if (isCancelled()) {
+                            closeSocketFn(s);
+                            return {kInvalidTransportSocket, 0};
+                        }
+                        return {s, winCh};
+                    }
+                    closeSocketFn(s);
+                    active.erase(active.begin() + static_cast<std::ptrdiff_t>(i));
+                    continue;
+                }
+                ++i;
+            }
+        } else if (sel < 0) {
+            closeAllActive();
+            return {kInvalidTransportSocket, 0};
+        }
+
+        // Expire any timed-out slots
+        for (size_t i = 0; i < active.size();) {
+            if (afterNow >= active[i].deadlineMs) {
+                closeSocketFn(active[i].sock);
+                active.erase(active.begin() + static_cast<std::ptrdiff_t>(i));
+                continue;
+            }
+            ++i;
+        }
+    }
+
+    closeAllActive();
+    return {kInvalidTransportSocket, 0};
+}
+
+inline std::string formatAdbRequest(const std::string& req) {
+    char hdr[8];
+    std::snprintf(hdr, sizeof(hdr), "%04x", static_cast<unsigned>(req.size()));
+    return std::string(hdr, 4) + req;
+}
+
+/**
+ * Bounded parallel non-blocking ADB device prober.
+ *
+ * Probes attached ADB serial candidates concurrently (up to maxConcurrency, default 4)
+ * by connecting to 127.0.0.1:<adbPort> and performing:
+ *   1. host:transport:<serial>          -> expect "OKAY"
+ *   2. localabstract:<watchSocketName>  -> expect "OKAY"
+ *
+ * Each candidate has a short per-device timeout (default 500 ms). As soon as any
+ * candidate completes both handshakes, all other probe sockets are closed immediately
+ * and the winning socket is restored to blocking mode with postConnectTimeoutMs.
+ */
+template <typename IsCancelledFn>
+std::pair<TransportSocket, std::string>
+probeAdbCandidatesParallel(const std::vector<std::string>& candidates, uint16_t adbPort,
+                           const std::string& watchSocketName, IsCancelledFn&& isCancelled,
+                           uint64_t perDeviceTimeoutMs = 500ULL, size_t maxConcurrency = 4u,
+                           int postConnectTimeoutMs = 2500) {
+    constexpr uint64_t kSelectSliceMs = 50ULL;
+#ifdef _WIN32
+    constexpr int kSendFlags = 0;
+#else
+    constexpr int kSendFlags = MSG_NOSIGNAL;
+#endif
+
+    if (candidates.empty() || watchSocketName.empty() || isCancelled()) {
+        return {kInvalidTransportSocket, ""};
+    }
+
+    const size_t concurrency = (maxConcurrency > 0) ? maxConcurrency : 1u;
+    const std::string serviceReq = formatAdbRequest("localabstract:" + watchSocketName);
+
+    enum class Phase {
+        Connecting,
+        SendingTransport,
+        ReadingTransportResp,
+        SendingService,
+        ReadingServiceResp,
+    };
+
+    struct AdbSlot {
+        TransportSocket sock = kInvalidTransportSocket;
+        std::string serial;
+        Phase phase = Phase::Connecting;
+        std::string txBuf;
+        size_t txPos = 0;
+        char rxBuf[4]{};
+        size_t rxPos = 0;
+        uint64_t deadlineMs = 0;
+    };
+
+    std::vector<AdbSlot> active;
+    active.reserve(concurrency);
+
+    auto closeAllActive = [&]() {
+        for (auto& slot : active) {
+            if (slot.sock != kInvalidTransportSocket) {
+                transportCloseSocket(slot.sock);
+                slot.sock = kInvalidTransportSocket;
+            }
+        }
+        active.clear();
+    };
+
+    auto openSlot = [&](const std::string& serial, AdbSlot& out) -> bool {
+        TransportSocket s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        if (s == kInvalidTransportSocket) return false;
+
+        const int flag = 1;
+        setsockopt(s, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&flag), sizeof(flag));
+        if (!transportSetNonBlocking(s, true)) {
+            transportCloseSocket(s);
+            return false;
+        }
+
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(adbPort);
+        inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+
+        int rc = connect(s, reinterpret_cast<sockaddr*>(&addr), sizeof(addr));
+        if (rc != 0 && !transportIsInProgressOrWouldBlock()) {
+            transportCloseSocket(s);
+            return false;
+        }
+
+        out.sock = s;
+        out.serial = serial;
+        out.txBuf = formatAdbRequest("host:transport:" + serial);
+        out.txPos = 0;
+        out.rxPos = 0;
+        out.phase = (rc == 0) ? Phase::SendingTransport : Phase::Connecting;
+        out.deadlineMs = transportSteadyNowMs() + perDeviceTimeoutMs;
+        return true;
+    };
+
+    size_t nextIdx = 0;
+    while (!isCancelled()) {
+        while (active.size() < concurrency && nextIdx < candidates.size() && !isCancelled()) {
+            AdbSlot slot;
+            if (openSlot(candidates[nextIdx++], slot)) {
+                active.push_back(std::move(slot));
+            }
+        }
+
+        if (active.empty()) {
+            if (nextIdx >= candidates.size()) break;
+            continue;
+        }
+
+        const uint64_t now = transportSteadyNowMs();
+        auto nearestIt = std::min_element(active.begin(), active.end(), [](const AdbSlot& a, const AdbSlot& b) {
+            return a.deadlineMs < b.deadlineMs;
+        });
+        const uint64_t nearestDeadline = nearestIt->deadlineMs;
+        uint64_t waitMs = (nearestDeadline > now) ? (nearestDeadline - now) : 0ULL;
+        if (waitMs > kSelectSliceMs) waitMs = kSelectSliceMs;
+
+        fd_set rfds;
+        fd_set wfds;
+        fd_set efds;
+        FD_ZERO(&rfds);
+        FD_ZERO(&wfds);
+        FD_ZERO(&efds);
+#ifndef _WIN32
+        TransportSocket maxFd = 0;
+#endif
+        for (const auto& slot : active) {
+            FD_SET(slot.sock, &efds);
+            if (slot.phase == Phase::Connecting || slot.phase == Phase::SendingTransport ||
+                slot.phase == Phase::SendingService) {
+                FD_SET(slot.sock, &wfds);
+            } else {
+                FD_SET(slot.sock, &rfds);
+            }
+#ifndef _WIN32
+            if (slot.sock > maxFd) maxFd = slot.sock;
+#endif
+        }
+
+        timeval tv{};
+        tv.tv_sec = static_cast<long>(waitMs / 1000ULL);
+        tv.tv_usec = static_cast<long>((waitMs % 1000ULL) * 1000ULL);
+
+#ifdef _WIN32
+        int sel = select(0, &rfds, &wfds, &efds, &tv);
+#else
+        int sel = select(static_cast<int>(maxFd) + 1, &rfds, &wfds, &efds, &tv);
+#endif
+        if (isCancelled()) {
+            closeAllActive();
+            return {kInvalidTransportSocket, ""};
+        }
+        if (sel < 0) {
+            closeAllActive();
+            return {kInvalidTransportSocket, ""};
+        }
+
+        const uint64_t afterNow = transportSteadyNowMs();
+        for (size_t i = 0; i < active.size();) {
+            auto& slot = active[i];
+            const TransportSocket s = slot.sock;
+            bool failed = false;
+            bool won = false;
+
+            if (sel > 0) {
+                if (FD_ISSET(s, &efds)) {
+                    failed = true;
+                } else if (slot.phase == Phase::Connecting && FD_ISSET(s, &wfds)) {
+                    int soErr = 0;
+                    if (!transportGetSocketError(s, soErr) || soErr != 0) {
+                        failed = true;
+                    } else {
+                        slot.phase = Phase::SendingTransport;
+                    }
+                }
+
+                if (!failed && (slot.phase == Phase::SendingTransport || slot.phase == Phase::SendingService) &&
+                    FD_ISSET(s, &wfds)) {
+                    int n = send(s, slot.txBuf.data() + slot.txPos, static_cast<int>(slot.txBuf.size() - slot.txPos),
+                                 kSendFlags);
+                    if (n > 0) {
+                        slot.txPos += static_cast<size_t>(n);
+                        if (slot.txPos == slot.txBuf.size()) {
+                            slot.rxPos = 0;
+                            slot.phase = (slot.phase == Phase::SendingTransport) ? Phase::ReadingTransportResp
+                                                                                 : Phase::ReadingServiceResp;
+                        }
+                    } else if (n == 0 || !transportIsInProgressOrWouldBlock()) {
+                        failed = true;
+                    }
+                }
+
+                if (!failed && (slot.phase == Phase::ReadingTransportResp || slot.phase == Phase::ReadingServiceResp) &&
+                    FD_ISSET(s, &rfds)) {
+                    int n = recv(s, slot.rxBuf + slot.rxPos, static_cast<int>(4u - slot.rxPos), 0);
+                    if (n > 0) {
+                        slot.rxPos += static_cast<size_t>(n);
+                        if (slot.rxPos == 4u) {
+                            if (std::memcmp(slot.rxBuf, "OKAY", 4) != 0) {
+                                failed = true;
+                            } else if (slot.phase == Phase::ReadingTransportResp) {
+                                slot.txBuf = serviceReq;
+                                slot.txPos = 0;
+                                slot.phase = Phase::SendingService;
+                            } else {
+                                won = true;
+                            }
+                        }
+                    } else if (n == 0 || !transportIsInProgressOrWouldBlock()) {
+                        failed = true;
+                    }
+                }
+            }
+
+            if (won) {
+                std::string winSerial = slot.serial;
+                slot.sock = kInvalidTransportSocket;
+                closeAllActive();
+                if (isCancelled() || !transportSetNonBlocking(s, false)) {
+                    transportCloseSocket(s);
+                    return {kInvalidTransportSocket, ""};
+                }
+                transportSetSocketTimeouts(s, postConnectTimeoutMs);
+                return {s, winSerial};
+            }
+
+            if (failed || afterNow >= slot.deadlineMs) {
+                transportCloseSocket(s);
+                active.erase(active.begin() + static_cast<std::ptrdiff_t>(i));
+                continue;
+            }
+            ++i;
+        }
+    }
+
+    closeAllActive();
+    return {kInvalidTransportSocket, ""};
+}
+
+} // namespace nomi

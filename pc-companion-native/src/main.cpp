@@ -9,8 +9,10 @@
 #include "config.hpp"
 #include "alert_policy.hpp"
 #include "diagnostics.hpp"
+#include "render_cache.hpp"
 #include "setup_logic.hpp"
 #include "ui_layout.hpp"
+#include "ui_timer_policy.hpp"
 
 #include <commctrl.h>
 #include <dbt.h>
@@ -23,6 +25,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -40,9 +43,12 @@ constexpr UINT WM_TRAY_ICON = WM_APP + 1;
 constexpr UINT WM_WAKE_EXISTING = WM_APP + 2;
 constexpr UINT WM_APP_STATE_CHANGED = WM_APP + 3;
 constexpr UINT WM_APP_AUDIO_DEVICES_CHANGED = WM_APP + 4;
+constexpr UINT WM_APP_DEVICES_REFRESHED = WM_APP + 5;
 constexpr UINT_PTR TIMER_UI = 1;
 constexpr UINT_PTR TIMER_AUDIO_DEBOUNCE = 2;
+constexpr UINT_PTR TIMER_USB_DEBOUNCE = 3;
 constexpr UINT kAudioDeviceDebounceMs = 300;
+constexpr UINT kUsbDeviceDebounceMs = 200;
 constexpr wchar_t kVbCableDownloadUrl[] = L"https://vb-audio.com/Cable/";
 constexpr wchar_t kAdbDownloadUrl[] = L"https://developer.android.com/tools/releases/platform-tools";
 
@@ -299,6 +305,406 @@ struct OffscreenBuffer {
     }
 };
 
+struct HeaderRenderCache {
+    nomi::HeaderStaticCacheState staticState;
+    nomi::DpiResourceCacheState dpiState;
+    nomi::HaloPenCacheState gdiRingPenState;
+
+    // Cached static/DPI-scaled geometry
+    float cardX = 0.0f;
+    float cardY = 0.0f;
+    float cardW = 0.0f;
+    float cardH = 0.0f;
+    float cardR = 0.0f;
+    float cx = 0.0f;
+    float cy = 0.0f;
+    float r = 0.0f;
+    int icx = 0;
+    int icy = 0;
+    int ir = 0;
+    float eyeY = 0.0f;
+    float eyeMutedInner = 0.0f;
+    float eyeMutedOuter = 0.0f;
+    float eyeW = 0.0f;
+    float eyeOffX = 0.0f;
+    float meterBx0 = 0.0f;
+    float meterBw = 0.0f;
+    float meterBh = 0.0f;
+    float meterBr = 0.0f;
+    float micMeterBy = 0.0f;
+    float spkMeterBy = 0.0f;
+    float ringWConnected = 0.0f;
+    float ringWIdle = 0.0f;
+
+    int gdiCardX = 0;
+    int gdiCardY = 0;
+    int gdiCardRight = 0;
+    int gdiCardBottom = 0;
+    int gdiCardRad = 0;
+    int gdiEyeY = 0;
+    int gdiEyeMutedInner = 0;
+    int gdiEyeMutedOuter = 0;
+    int gdiEyeW = 0;
+    int gdiEyeOffX = 0;
+    int gdiEyeRad = 0;
+    int gdiMeterBx0 = 0;
+    int gdiMeterBx1 = 0;
+    int gdiMeterBw = 0;
+    int gdiMicTop = 0;
+    int gdiMicBottom = 0;
+    int gdiSpkTop = 0;
+    int gdiSpkBottom = 0;
+    int gdiRingWConnected = 1;
+    int gdiRingWIdle = 1;
+
+    // Persistent GDI+ resources (explicitly reset before GdiplusShutdown)
+    std::unique_ptr<Gdiplus::SolidBrush> gpCardBrush;
+    std::unique_ptr<Gdiplus::Pen> gpCardPen;
+    std::unique_ptr<Gdiplus::SolidBrush> gpFaceBrush;
+    std::unique_ptr<Gdiplus::SolidBrush> gpTrackBrush;
+    std::unique_ptr<Gdiplus::Pen> gpRingPen;
+    std::unique_ptr<Gdiplus::Pen> gpEyePen;
+    std::unique_ptr<Gdiplus::SolidBrush> gpEyeBrush;
+    std::unique_ptr<Gdiplus::SolidBrush> gpMeterFillBrush;
+    std::unique_ptr<Gdiplus::GraphicsPath> gpScratchPath;
+
+    // Persistent GDI fallback resources
+    HPEN hPenBorder = nullptr;
+    HBRUSH hBrFace = nullptr;
+    HPEN hPenRing = nullptr;
+    HBRUSH hBrEyeIdle = nullptr;
+    HBRUSH hBrEyeConnected = nullptr;
+    HBRUSH hBrEyeMuted = nullptr;
+    HPEN hPenEyeIdle = nullptr;
+    HPEN hPenEyeConnected = nullptr;
+    HPEN hPenEyeMuted = nullptr;
+    HBRUSH hBrTrack = nullptr;
+    HBRUSH hBrMicActive = nullptr;
+    HBRUSH hBrMicMuted = nullptr;
+    HBRUSH hBrSpk = nullptr;
+
+    HeaderRenderCache() = default;
+    ~HeaderRenderCache() { release(); }
+    HeaderRenderCache(const HeaderRenderCache&) = delete;
+    HeaderRenderCache& operator=(const HeaderRenderCache&) = delete;
+
+    void computeGeometry(int w, int h, UINT dpi, bool showSpeakerMeter) {
+        cardX = scaleDpiF(14.0f, dpi);
+        cardY = scaleDpiF(10.0f, dpi);
+        cardW = static_cast<float>(w) - scaleDpiF(28.0f, dpi);
+        cardH = static_cast<float>(h) - scaleDpiF(14.0f, dpi);
+        cardR = scaleDpiF(10.0f, dpi);
+
+        cx = scaleDpiF(74.0f, dpi);
+        cy = cardY + cardH * 0.5f;
+        r = scaleDpiF(showSpeakerMeter ? 40.0f : 36.0f, dpi);
+        icx = static_cast<int>(cx);
+        icy = static_cast<int>(cy);
+        ir = static_cast<int>(r);
+
+        eyeY = cy - scaleDpiF(2.0f, dpi);
+        eyeMutedInner = scaleDpiF(8.0f, dpi);
+        eyeMutedOuter = scaleDpiF(18.0f, dpi);
+        eyeW = scaleDpiF(4.8f, dpi);
+        eyeOffX = scaleDpiF(13.5f, dpi);
+
+        meterBx0 = scaleDpiF(190.0f, dpi);
+        float bx1 = static_cast<float>(w) - scaleDpiF(28.0f, dpi);
+        meterBw = std::max(0.0f, bx1 - meterBx0);
+        meterBh = scaleDpiF(8.0f, dpi);
+        meterBr = meterBh * 0.5f;
+        micMeterBy = scaleDpiF(78.0f + 2.5f, dpi);
+        spkMeterBy = scaleDpiF(102.0f + 2.5f, dpi);
+
+        ringWConnected = scaleDpiF(3.0f, dpi);
+        ringWIdle = scaleDpiF(2.0f, dpi);
+
+        gdiCardX = scaleDpi(14, dpi);
+        gdiCardY = scaleDpi(10, dpi);
+        gdiCardRight = w - scaleDpi(14, dpi);
+        gdiCardBottom = h - scaleDpi(4, dpi);
+        gdiCardRad = scaleDpi(14, dpi);
+        gdiEyeY = icy - scaleDpi(2, dpi);
+        gdiEyeMutedInner = scaleDpi(8, dpi);
+        gdiEyeMutedOuter = scaleDpi(18, dpi);
+        gdiEyeW = scaleDpi(5, dpi);
+        gdiEyeOffX = scaleDpi(14, dpi);
+        gdiEyeRad = scaleDpi(6, dpi);
+        gdiMeterBx0 = scaleDpi(190, dpi);
+        gdiMeterBx1 = w - scaleDpi(28, dpi);
+        gdiMeterBw = std::max(0, gdiMeterBx1 - gdiMeterBx0);
+        gdiMicTop = scaleDpi(78 + 2, dpi);
+        gdiMicBottom = scaleDpi(78 + 11, dpi);
+        gdiSpkTop = scaleDpi(102 + 2, dpi);
+        gdiSpkBottom = scaleDpi(102 + 11, dpi);
+        gdiRingWConnected = std::max(1, scaleDpi(3, dpi));
+        gdiRingWIdle = std::max(1, scaleDpi(2, dpi));
+    }
+
+    bool ensureDpiResources(UINT dpi, bool gdiplusOk) {
+        if (!dpiState.needsRebuild(dpi, gdiplusOk)) {
+            return true;
+        }
+        if (gdiplusOk) {
+            releaseGdi();
+            if (!gpCardBrush) gpCardBrush = std::make_unique<Gdiplus::SolidBrush>(toGpColor(kColCard));
+            if (!gpFaceBrush) gpFaceBrush = std::make_unique<Gdiplus::SolidBrush>(Gdiplus::Color(255, 6, 7, 10));
+            if (!gpTrackBrush) gpTrackBrush = std::make_unique<Gdiplus::SolidBrush>(Gdiplus::Color(255, 30, 36, 46));
+            if (!gpEyeBrush) gpEyeBrush = std::make_unique<Gdiplus::SolidBrush>(toGpColor(kColText));
+            if (!gpMeterFillBrush) gpMeterFillBrush = std::make_unique<Gdiplus::SolidBrush>(toGpColor(kColText));
+            if (!gpScratchPath) gpScratchPath = std::make_unique<Gdiplus::GraphicsPath>();
+
+            float borderW = std::max(1.0f, scaleDpiF(1.0f, dpi));
+            if (!gpCardPen) {
+                gpCardPen = std::make_unique<Gdiplus::Pen>(toGpColor(kColBorder), borderW);
+            } else {
+                gpCardPen->SetWidth(borderW);
+            }
+
+            float ringInitW = scaleDpiF(2.0f, dpi);
+            if (!gpRingPen) {
+                gpRingPen = std::make_unique<Gdiplus::Pen>(toGpColor(kColText), ringInitW);
+            } else {
+                gpRingPen->SetWidth(ringInitW);
+            }
+
+            float eyePenW = scaleDpiF(2.4f, dpi);
+            if (!gpEyePen) {
+                gpEyePen = std::make_unique<Gdiplus::Pen>(toGpColor(kColText), eyePenW);
+                gpEyePen->SetStartCap(Gdiplus::LineCapRound);
+                gpEyePen->SetEndCap(Gdiplus::LineCapRound);
+            } else {
+                gpEyePen->SetWidth(eyePenW);
+            }
+
+            if (!gpCardBrush || !gpCardPen || !gpFaceBrush || !gpTrackBrush || !gpRingPen || !gpEyePen || !gpEyeBrush ||
+                !gpMeterFillBrush || !gpScratchPath) {
+                return false;
+            }
+        } else {
+            releaseGdiplus();
+            if (!hBrFace) hBrFace = CreateSolidBrush(RGB(6, 7, 10));
+            if (!hBrTrack) hBrTrack = CreateSolidBrush(RGB(30, 36, 46));
+            if (!hBrMicActive) hBrMicActive = CreateSolidBrush(RGB(230, 245, 255));
+            if (!hBrMicMuted) hBrMicMuted = CreateSolidBrush(RGB(100, 108, 120));
+            if (!hBrSpk) hBrSpk = CreateSolidBrush(RGB(140, 200, 255));
+            if (!hBrEyeIdle) hBrEyeIdle = CreateSolidBrush(RGB(145, 155, 170));
+            if (!hBrEyeConnected) hBrEyeConnected = CreateSolidBrush(RGB(248, 252, 255));
+            if (!hBrEyeMuted) hBrEyeMuted = CreateSolidBrush(RGB(120, 128, 140));
+
+            auto replacePen = [](HPEN& dst, int width, COLORREF col) {
+                HPEN next = CreatePen(PS_SOLID, width, col);
+                if (next) {
+                    if (dst) DeleteObject(dst);
+                    dst = next;
+                }
+            };
+            int borderW = std::max(1, scaleDpi(1, dpi));
+            int eyeWpx = std::max(1, scaleDpi(2, dpi));
+            replacePen(hPenBorder, borderW, kColBorder);
+            replacePen(hPenEyeIdle, eyeWpx, RGB(145, 155, 170));
+            replacePen(hPenEyeConnected, eyeWpx, RGB(248, 252, 255));
+            replacePen(hPenEyeMuted, eyeWpx, RGB(120, 128, 140));
+            gdiRingPenState.invalidate();
+
+            if (!hBrFace || !hBrTrack || !hBrMicActive || !hBrMicMuted || !hBrSpk || !hBrEyeIdle || !hBrEyeConnected ||
+                !hBrEyeMuted || !hPenBorder || !hPenEyeIdle || !hPenEyeConnected || !hPenEyeMuted) {
+                return false;
+            }
+        }
+
+        dpiState.markBuilt(dpi, gdiplusOk);
+        return true;
+    }
+
+    HPEN ensureGdiRingPen(COLORREF ringCol, int ringWidth) {
+        if (!hPenRing || gdiRingPenState.needsUpdate(static_cast<uint32_t>(ringCol), ringWidth)) {
+            HPEN next = CreatePen(PS_SOLID, ringWidth, ringCol);
+            if (!next) return hPenRing;
+            if (hPenRing) DeleteObject(hPenRing);
+            hPenRing = next;
+            gdiRingPenState.markUpdated(static_cast<uint32_t>(ringCol), ringWidth);
+        }
+        return hPenRing;
+    }
+
+    void invalidateForDpi() {
+        staticState.invalidate();
+        dpiState.invalidate();
+        gdiRingPenState.invalidate();
+    }
+
+    void releaseGdiplus() {
+        gpScratchPath.reset();
+        gpMeterFillBrush.reset();
+        gpEyeBrush.reset();
+        gpEyePen.reset();
+        gpRingPen.reset();
+        gpTrackBrush.reset();
+        gpFaceBrush.reset();
+        gpCardPen.reset();
+        gpCardBrush.reset();
+    }
+
+    void releaseGdi() {
+        auto delObj = [](auto& handle) {
+            if (handle) {
+                DeleteObject(handle);
+                handle = nullptr;
+            }
+        };
+        delObj(hPenBorder);
+        delObj(hBrFace);
+        delObj(hPenRing);
+        delObj(hBrEyeIdle);
+        delObj(hBrEyeConnected);
+        delObj(hBrEyeMuted);
+        delObj(hPenEyeIdle);
+        delObj(hPenEyeConnected);
+        delObj(hPenEyeMuted);
+        delObj(hBrTrack);
+        delObj(hBrMicActive);
+        delObj(hBrMicMuted);
+        delObj(hBrSpk);
+        gdiRingPenState.invalidate();
+    }
+
+    void release() {
+        releaseGdiplus();
+        releaseGdi();
+        staticState.invalidate();
+        dpiState.invalidate();
+    }
+};
+
+struct TrackbarRenderCache {
+    nomi::DpiResourceCacheState dpiState;
+
+    // Persistent GDI+ resources (explicitly reset before GdiplusShutdown)
+    std::unique_ptr<Gdiplus::SolidBrush> gpTrackBgBrush;
+    std::unique_ptr<Gdiplus::SolidBrush> gpTrackFgBrush;
+    std::unique_ptr<Gdiplus::SolidBrush> gpThumbOuterBrush;
+    std::unique_ptr<Gdiplus::SolidBrush> gpThumbInnerBrush;
+    std::unique_ptr<Gdiplus::Pen> gpThumbBorderNormalPen;
+    std::unique_ptr<Gdiplus::Pen> gpThumbBorderHotPen;
+    std::unique_ptr<Gdiplus::GraphicsPath> gpPath;
+
+    // Persistent GDI fallback resources
+    HBRUSH hBrTrack = nullptr;
+    HBRUSH hBrActive = nullptr;
+    HBRUSH hBrThumbOuter = nullptr;
+    HBRUSH hBrThumbInner = nullptr;
+    HPEN hPenThumbBorderNormal = nullptr;
+    HPEN hPenThumbBorderHot = nullptr;
+    HPEN hPenThumbInner = nullptr;
+
+    TrackbarRenderCache() = default;
+    ~TrackbarRenderCache() { release(); }
+    TrackbarRenderCache(const TrackbarRenderCache&) = delete;
+    TrackbarRenderCache& operator=(const TrackbarRenderCache&) = delete;
+
+    bool ensureResources(UINT dpi, bool gdiplusOk) {
+        if (!dpiState.needsRebuild(dpi, gdiplusOk)) {
+            return true;
+        }
+        if (gdiplusOk) {
+            releaseGdi();
+            if (!gpTrackBgBrush) {
+                gpTrackBgBrush = std::make_unique<Gdiplus::SolidBrush>(Gdiplus::Color(255, 36, 43, 54));
+            }
+            if (!gpTrackFgBrush) {
+                gpTrackFgBrush = std::make_unique<Gdiplus::SolidBrush>(toGpColor(kColAccent));
+            }
+            if (!gpThumbOuterBrush) {
+                gpThumbOuterBrush = std::make_unique<Gdiplus::SolidBrush>(toGpColor(kColCard));
+            }
+            if (!gpThumbInnerBrush) {
+                gpThumbInnerBrush = std::make_unique<Gdiplus::SolidBrush>(toGpColor(kColText));
+            }
+            if (!gpPath) {
+                gpPath = std::make_unique<Gdiplus::GraphicsPath>();
+            }
+
+            float penW = std::max(1.5f, scaleDpiF(1.8f, dpi));
+            if (!gpThumbBorderNormalPen) {
+                gpThumbBorderNormalPen = std::make_unique<Gdiplus::Pen>(toGpColor(kColAccent), penW);
+            } else {
+                gpThumbBorderNormalPen->SetWidth(penW);
+            }
+            if (!gpThumbBorderHotPen) {
+                gpThumbBorderHotPen = std::make_unique<Gdiplus::Pen>(toGpColor(kColText), penW);
+            } else {
+                gpThumbBorderHotPen->SetWidth(penW);
+            }
+
+            if (!gpTrackBgBrush || !gpTrackFgBrush || !gpThumbOuterBrush || !gpThumbInnerBrush ||
+                !gpThumbBorderNormalPen || !gpThumbBorderHotPen || !gpPath) {
+                return false;
+            }
+        } else {
+            releaseGdiplus();
+            if (!hBrTrack) hBrTrack = CreateSolidBrush(kColBorder);
+            if (!hBrActive) hBrActive = CreateSolidBrush(kColAccent);
+            if (!hBrThumbOuter) hBrThumbOuter = CreateSolidBrush(kColCard);
+            if (!hBrThumbInner) hBrThumbInner = CreateSolidBrush(kColText);
+            if (!hPenThumbInner) hPenThumbInner = CreatePen(PS_SOLID, 1, kColText);
+
+            auto replacePen = [](HPEN& dst, int width, COLORREF col) {
+                HPEN next = CreatePen(PS_SOLID, width, col);
+                if (next) {
+                    if (dst) DeleteObject(dst);
+                    dst = next;
+                }
+            };
+            int borderW = std::max(1, scaleDpi(2, dpi));
+            replacePen(hPenThumbBorderNormal, borderW, kColAccent);
+            replacePen(hPenThumbBorderHot, borderW, kColText);
+
+            if (!hBrTrack || !hBrActive || !hBrThumbOuter || !hBrThumbInner || !hPenThumbInner ||
+                !hPenThumbBorderNormal || !hPenThumbBorderHot) {
+                return false;
+            }
+        }
+
+        dpiState.markBuilt(dpi, gdiplusOk);
+        return true;
+    }
+
+    void invalidateForDpi() { dpiState.invalidate(); }
+
+    void releaseGdiplus() {
+        gpPath.reset();
+        gpThumbBorderHotPen.reset();
+        gpThumbBorderNormalPen.reset();
+        gpThumbInnerBrush.reset();
+        gpThumbOuterBrush.reset();
+        gpTrackFgBrush.reset();
+        gpTrackBgBrush.reset();
+    }
+
+    void releaseGdi() {
+        auto delObj = [](auto& handle) {
+            if (handle) {
+                DeleteObject(handle);
+                handle = nullptr;
+            }
+        };
+        delObj(hBrTrack);
+        delObj(hBrActive);
+        delObj(hBrThumbOuter);
+        delObj(hBrThumbInner);
+        delObj(hPenThumbBorderNormal);
+        delObj(hPenThumbBorderHot);
+        delObj(hPenThumbInner);
+    }
+
+    void release() {
+        releaseGdiplus();
+        releaseGdi();
+        dpiState.invalidate();
+    }
+};
+
 enum class FontKind { Normal, Bold, Small };
 
 struct ControlMeta {
@@ -326,12 +732,20 @@ struct AppState {
     HBRUSH hBrControl = nullptr;
     HBRUSH hBrControlHover = nullptr;
     OffscreenBuffer headerGdi;
+    OffscreenBuffer headerStaticGdi;
     OffscreenBuffer bannerGdi;
+    HeaderRenderCache headerCache;
+    TrackbarRenderCache trackbarCache;
 
     NOTIFYICONDATAW nid{};
     bool trayAdded = false;
     bool uiVisible = true;
     bool quitting = false;
+    nomi::UiTimerPolicy uiTimer;
+    nomi::HeaderDirtyTracker headerDirty;
+    uint64_t headerStatusRevision = 0;
+    bool hasSyncedHeaderStatus = false;
+    nomi::EngineStatus lastSyncedHeaderStatus;
 
     nomi::NomiEngine engine;
     std::wstring configPath;
@@ -348,6 +762,10 @@ struct AppState {
     std::vector<nomi::NetAdapterInfo> netAdapters;
     std::vector<std::wstring> bindComboIps;
     bool outputHasPlaceholder = false;
+    uint64_t latestRequestedDeviceGen = 0;
+    uint64_t lastAppliedDeviceGen = 0;
+    bool lastAppliedVbCableFound = false;
+    bool engineStarted = false;
 
     nomi::EngineStatus lastStatus;
     nomi::TrayAlertPolicy alertPolicy;
@@ -559,8 +977,27 @@ void applyConfigToEngine(AppState& app) {
     applyWifiConfigToEngine(app);
 }
 
+void applyUiTimerAction(AppState& app, const nomi::UiTimerAction& action) {
+    if (!app.hwnd) return;
+    if (action.killTimer) {
+        KillTimer(app.hwnd, TIMER_UI);
+    }
+    if (action.startTimer) {
+        SetTimer(app.hwnd, TIMER_UI, nomi::kUiTimerIntervalMs, nullptr);
+    }
+}
+
+nomi::HeaderVisualKey currentHeaderVisualKey(const AppState& app, uint64_t nowMs) {
+    const int trackWidthPx = std::max(0, scaleDpi(app.currentLayout.clientWidth - 190 - 28, app.dpi));
+    const bool hintActive = !app.validationHint.empty() && nowMs < app.validationHintUntilMs;
+    return nomi::computeHeaderVisualKey(app.lastStatus.connected, app.lastStatus.muted, app.smoothMic, app.smoothSpk,
+                                        app.animPhase, trackWidthPx, app.currentLayout.showSpeakerMeter, hintActive,
+                                        app.headerStatusRevision);
+}
+
 void invalidateHeaderArea(AppState& app) {
-    if (!app.hwnd || !app.uiVisible) return;
+    if (!app.hwnd || !app.uiTimer.shouldRepaintHeader(IsIconic(app.hwnd) != FALSE)) return;
+    app.headerDirty.recordPainted(currentHeaderVisualKey(app, GetTickCount64()));
     RECT rc{};
     GetClientRect(app.hwnd, &rc);
     rc.bottom = scaleDpi(app.currentLayout.headerHeight + 4, app.dpi);
@@ -570,6 +1007,7 @@ void invalidateHeaderArea(AppState& app) {
 void setValidationHint(AppState& app, const std::wstring& hint) {
     app.validationHint = hint;
     app.validationHintUntilMs = hint.empty() ? 0 : (GetTickCount64() + 6000ULL);
+    ++app.headerStatusRevision;
     invalidateHeaderArea(app);
 }
 
@@ -855,7 +1293,7 @@ void applyAdaptiveLayout(AppState& app, bool force = false, const RECT* dpiSugge
 
     if (!force && app.layoutInitialized && !dpiChanged && app.layoutMode == app.config.mode &&
         app.layoutDuplexActive == duplex && app.bannerState == nextBanner) {
-        if (usbPresentChanged && app.uiVisible) {
+        if (usbPresentChanged && app.uiVisible && !IsIconic(app.hwnd)) {
             app.lastBannerUsbPresent = app.lastStatus.usbHardwarePresent;
             RECT rBanner{scaleDpi(14, app.dpi), scaleDpi(app.currentLayout.bannerTop, app.dpi),
                          scaleDpi(nomi::kClientWidth - 14, app.dpi),
@@ -873,6 +1311,7 @@ void applyAdaptiveLayout(AppState& app, bool force = false, const RECT* dpiSugge
     app.bannerState = nextBanner;
     app.lastBannerUsbPresent = app.lastStatus.usbHardwarePresent;
     app.currentLayout = layout;
+    app.headerDirty.reset();
 
     if (dpiChanged) {
         updateControlFontsForDpi(app, app.dpi);
@@ -1019,6 +1458,12 @@ void applyAdaptiveLayout(AppState& app, bool force = false, const RECT* dpiSugge
 
 void syncUiFromStatus(AppState& app, bool invalidateIfVisible) {
     nomi::EngineStatus st = app.engine.getStatus();
+    app.uiTimer.markFullRefresh(GetTickCount64());
+    if (!app.hasSyncedHeaderStatus || nomi::hasHeaderStatusChanged(app.lastSyncedHeaderStatus, st)) {
+        ++app.headerStatusRevision;
+        app.lastSyncedHeaderStatus = st;
+        app.hasSyncedHeaderStatus = true;
+    }
     if (st.connected && !st.transport.empty()) {
         app.lastConnectedTransport = st.transport;
     }
@@ -1063,8 +1508,12 @@ void syncUiFromStatus(AppState& app, bool invalidateIfVisible) {
     }
 }
 
-void populateDeviceCombos(AppState& app, bool startEngine) {
-    const bool wasVbCableFound = app.engine.isVbCableFound();
+void applyPopulatedDeviceSnapshot(AppState& app, nomi::DeviceRefreshSnapshot& snap, bool syncUiAfter) {
+    const bool startEngine = snap.startEngine || !app.engineStarted;
+    const bool wasVbCableFound = app.lastAppliedVbCableFound;
+    const bool nowVbCableFound = snap.nowVbCableFound;
+    app.lastAppliedVbCableFound = nowVbCableFound;
+
     std::wstring preferredOutId;
     std::wstring preferredLoopId;
     std::wstring preferredBtMac;
@@ -1099,11 +1548,12 @@ void populateDeviceCombos(AppState& app, bool startEngine) {
         }
     }
 
-    app.engine.refreshDevices(app.outputs, app.loopbacks, app.btDevices);
-    const bool nowVbCableFound = app.engine.isVbCableFound();
+    app.outputs = std::move(snap.outputs);
+    app.loopbacks = std::move(snap.loopbacks);
+    app.btDevices = std::move(snap.btDevices);
+    app.netAdapters = std::move(snap.netAdapters);
 
     // Wi-Fi Bind Adapter combo (#66)
-    app.netAdapters = nomi::listLocalIpv4Adapters();
     std::wstring preferredBindIp = app.config.wifiBindIp;
     SendMessageW(app.cbWifiBind, CB_RESETCONTENT, 0, 0);
     app.bindComboIps.clear();
@@ -1181,6 +1631,7 @@ void populateDeviceCombos(AppState& app, bool startEngine) {
         app.activeBtAddr = btAddr;
         app.activeBtMac = btMac;
         app.engine.start(outId, loopId);
+        app.engineStarted = true;
     } else {
         if (!nomi::detail::equalsInsensitive(btMac, app.activeBtMac) || btAddr != app.activeBtAddr) {
             app.activeBtAddr = btAddr;
@@ -1196,6 +1647,44 @@ void populateDeviceCombos(AppState& app, bool startEngine) {
             app.engine.setLoopbackDevice(loopId);
         }
     }
+
+    if (syncUiAfter) {
+        syncUiFromStatus(app, true);
+    }
+}
+
+void populateDeviceCombos(AppState& app, bool startEngine) {
+    if (startEngine) {
+        // Keep initial startup enumeration synchronous before applyAdaptiveLayout/ShowWindow
+        // so users with VB-Cable never see a false setup-banner flash or window resize jump.
+        nomi::DeviceRefreshSnapshot snap;
+        snap.startEngine = true;
+        snap.wasVbCableFound = app.engine.isVbCableFound();
+        app.engine.refreshDevices(snap.outputs, snap.loopbacks, snap.btDevices);
+        snap.nowVbCableFound = app.engine.isVbCableFound();
+        snap.netAdapters = nomi::listLocalIpv4Adapters();
+        applyPopulatedDeviceSnapshot(app, snap, false);
+        return;
+    }
+    app.latestRequestedDeviceGen = app.engine.requestDeviceRefresh(false);
+}
+
+void applyDeviceRefreshSnapshot(AppState& app, uint64_t postedGen) {
+    if (!nomi::shouldAcceptDeviceRefreshGeneration(postedGen, app.latestRequestedDeviceGen, app.lastAppliedDeviceGen)) {
+        return;
+    }
+
+    nomi::DeviceRefreshSnapshot snap;
+    if (!app.engine.takeDeviceRefreshSnapshot(snap)) {
+        return;
+    }
+    if (!nomi::shouldAcceptDeviceRefreshGeneration(snap.generation, app.latestRequestedDeviceGen,
+                                                   app.lastAppliedDeviceGen)) {
+        return;
+    }
+
+    app.lastAppliedDeviceGen = snap.generation;
+    applyPopulatedDeviceSnapshot(app, snap, true);
 }
 
 void setModeFromUi(AppState& app, nomi::ModePref mode, bool updateRadios) {
@@ -1246,7 +1735,7 @@ bool handleModeRadioCommand(AppState& app, int id, int code) {
 void hideToTray(AppState& app) {
     disableLocalMonitor(app);
     // Zero-wakeup tray: kill the UI timer completely while hidden!
-    KillTimer(app.hwnd, TIMER_UI);
+    applyUiTimerAction(app, app.uiTimer.onHideToTray());
     app.uiVisible = false;
     ShowWindow(app.hwnd, SW_HIDE);
 }
@@ -1254,11 +1743,65 @@ void hideToTray(AppState& app) {
 void restoreFromTray(AppState& app) {
     // Sync status and layout BEFORE showing window so no 1-frame jump occurs (#63)
     syncUiFromStatus(app, false);
+    const nomi::UiTimerAction action = app.uiTimer.onRestoreFromTray();
+    app.uiVisible = true;
     ShowWindow(app.hwnd, SW_RESTORE);
     SetForegroundWindow(app.hwnd);
-    app.uiVisible = true;
-    SetTimer(app.hwnd, TIMER_UI, 60, nullptr);
+    applyUiTimerAction(app, action);
+    app.headerDirty.reset();
     InvalidateRect(app.hwnd, nullptr, FALSE);
+}
+
+void rebuildHeaderStaticLayer(HDC staticMem, int w, int h, bool showSpeakerMeter, AppState& app) {
+    RECT full{0, 0, w, h};
+    FillRect(staticMem, &full, app.hBrBg);
+
+    auto& cache = app.headerCache;
+    if (app.gdiplusOk) {
+        Gdiplus::Graphics gfx(staticMem);
+        gfx.SetSmoothingMode(Gdiplus::SmoothingModeHighQuality);
+        gfx.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
+
+        // Static card fill & border
+        cache.gpScratchPath->Reset();
+        addRoundedRectPath(*cache.gpScratchPath, cache.cardX, cache.cardY, cache.cardW, cache.cardH, cache.cardR);
+        gfx.FillPath(cache.gpCardBrush.get(), cache.gpScratchPath.get());
+        gfx.DrawPath(cache.gpCardPen.get(), cache.gpScratchPath.get());
+
+        // Static NOMI face circle
+        gfx.FillEllipse(cache.gpFaceBrush.get(), cache.cx - cache.r, cache.cy - cache.r, cache.r * 2.0f,
+                        cache.r * 2.0f);
+
+        // Static meter tracks
+        auto drawMeterTrack = [&](float by) {
+            cache.gpScratchPath->Reset();
+            addRoundedRectPath(*cache.gpScratchPath, cache.meterBx0, by, cache.meterBw, cache.meterBh, cache.meterBr);
+            gfx.FillPath(cache.gpTrackBrush.get(), cache.gpScratchPath.get());
+        };
+        drawMeterTrack(cache.micMeterBy);
+        if (showSpeakerMeter) {
+            drawMeterTrack(cache.spkMeterBy);
+        }
+    } else {
+        HGDIOBJ oldBr = SelectObject(staticMem, app.hBrCard);
+        HGDIOBJ oldPen = SelectObject(staticMem, cache.hPenBorder);
+        RoundRect(staticMem, cache.gdiCardX, cache.gdiCardY, cache.gdiCardRight, cache.gdiCardBottom, cache.gdiCardRad,
+                  cache.gdiCardRad);
+
+        SelectObject(staticMem, cache.hBrFace);
+        SelectObject(staticMem, GetStockObject(NULL_PEN));
+        Ellipse(staticMem, cache.icx - cache.ir, cache.icy - cache.ir, cache.icx + cache.ir, cache.icy + cache.ir);
+
+        RECT rMicTrack{cache.gdiMeterBx0, cache.gdiMicTop, cache.gdiMeterBx1, cache.gdiMicBottom};
+        FillRect(staticMem, &rMicTrack, cache.hBrTrack);
+        if (showSpeakerMeter) {
+            RECT rSpkTrack{cache.gdiMeterBx0, cache.gdiSpkTop, cache.gdiMeterBx1, cache.gdiSpkBottom};
+            FillRect(staticMem, &rSpkTrack, cache.hBrTrack);
+        }
+
+        SelectObject(staticMem, oldPen);
+        SelectObject(staticMem, oldBr);
+    }
 }
 
 void drawStatusHeader(HDC hdc, const RECT& rc, AppState& app) {
@@ -1270,28 +1813,25 @@ void drawStatusHeader(HDC hdc, const RECT& rc, AppState& app) {
     if (!hdc || w <= 0 || h <= 0) return;
 
     HDC mem = app.headerGdi.ensure(hdc, w, h);
-    if (!mem) return;
+    HDC staticMem = app.headerStaticGdi.ensure(hdc, w, h);
+    if (!mem || !staticMem) return;
 
-    RECT full{0, 0, w, h};
-    FillRect(mem, &full, app.hBrBg);
+    auto& cache = app.headerCache;
+    if (!cache.ensureDpiResources(dpi, app.gdiplusOk)) return;
+
+    if (cache.staticState.needsRebuild(w, h, dpi, showSpeakerMeter, app.gdiplusOk)) {
+        cache.computeGeometry(w, h, dpi, showSpeakerMeter);
+        rebuildHeaderStaticLayer(staticMem, w, h, showSpeakerMeter, app);
+        cache.staticState.markBuilt(w, h, dpi, showSpeakerMeter, app.gdiplusOk);
+    }
+
+    // Blit cached static background, card, NOMI face circle, and meter tracks
+    BitBlt(mem, 0, 0, w, h, staticMem, 0, 0, SRCCOPY);
 
     const auto& st = app.lastStatus;
     const bool effectiveMuted = st.connected && st.muted;
 
-    float cardX = scaleDpiF(14.0f, dpi);
-    float cardY = scaleDpiF(10.0f, dpi);
-    float cardW = static_cast<float>(w) - scaleDpiF(28.0f, dpi);
-    float cardH = static_cast<float>(h) - scaleDpiF(14.0f, dpi);
-    float cardR = scaleDpiF(10.0f, dpi);
-
-    float cx = scaleDpiF(74.0f, dpi);
-    float cy = cardY + cardH * 0.5f;
-    float r = scaleDpiF(showSpeakerMeter ? 40.0f : 36.0f, dpi);
-
-    float breath = 0.5f + 0.5f * std::sin(app.animPhase * 2.2f);
-    int ringBright = st.connected
-                         ? static_cast<int>(185 + 65 * std::min(1.0f, app.smoothMic + app.smoothSpk + breath * 0.25f))
-                         : static_cast<int>(70 + 35 * breath);
+    int ringBright = nomi::computeRingBright(st.connected, st.muted, app.smoothMic, app.smoothSpk, app.animPhase);
     COLORREF ringCol =
         effectiveMuted ? RGB(105, 112, 125) : RGB(ringBright, ringBright, std::min(255, ringBright + 10));
     COLORREF eyeCol = effectiveMuted ? RGB(120, 128, 140) : (st.connected ? RGB(248, 252, 255) : RGB(145, 155, 170));
@@ -1303,139 +1843,93 @@ void drawStatusHeader(HDC hdc, const RECT& rc, AppState& app) {
         gfx.SetSmoothingMode(Gdiplus::SmoothingModeHighQuality);
         gfx.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
 
-        // Card
-        Gdiplus::GraphicsPath cardPath;
-        addRoundedRectPath(cardPath, cardX, cardY, cardW, cardH, cardR);
-        Gdiplus::SolidBrush cardBrush(toGpColor(kColCard));
-        Gdiplus::Pen cardPen(toGpColor(kColBorder), std::max(1.0f, scaleDpiF(1.0f, dpi)));
-        gfx.FillPath(&cardBrush, &cardPath);
-        gfx.DrawPath(&cardPen, &cardPath);
+        // Dynamic halo ring
+        cache.gpRingPen->SetColor(toGpColor(ringCol));
+        cache.gpRingPen->SetWidth(st.connected ? cache.ringWConnected : cache.ringWIdle);
+        gfx.DrawEllipse(cache.gpRingPen.get(), cache.cx - cache.r, cache.cy - cache.r, cache.r * 2.0f, cache.r * 2.0f);
 
-        // NOMI face & halo ring
-        Gdiplus::SolidBrush faceBrush(Gdiplus::Color(255, 6, 7, 10));
-        gfx.FillEllipse(&faceBrush, cx - r, cy - r, r * 2.0f, r * 2.0f);
-
-        float ringW = scaleDpiF(st.connected ? 3.0f : 2.0f, dpi);
-        Gdiplus::Pen ringPen(toGpColor(ringCol), ringW);
-        gfx.DrawEllipse(&ringPen, cx - r, cy - r, r * 2.0f, r * 2.0f);
-
-        // NOMI eyes
-        float eyeY = cy - scaleDpiF(2.0f, dpi);
+        // Dynamic NOMI eyes
         if (effectiveMuted) {
-            Gdiplus::Pen eyePen(toGpColor(eyeCol), scaleDpiF(2.4f, dpi));
-            eyePen.SetStartCap(Gdiplus::LineCapRound);
-            eyePen.SetEndCap(Gdiplus::LineCapRound);
-            gfx.DrawLine(&eyePen, cx - scaleDpiF(18.0f, dpi), eyeY, cx - scaleDpiF(8.0f, dpi), eyeY);
-            gfx.DrawLine(&eyePen, cx + scaleDpiF(8.0f, dpi), eyeY, cx + scaleDpiF(18.0f, dpi), eyeY);
+            cache.gpEyePen->SetColor(toGpColor(eyeCol));
+            gfx.DrawLine(cache.gpEyePen.get(), cache.cx - cache.eyeMutedOuter, cache.eyeY,
+                         cache.cx - cache.eyeMutedInner, cache.eyeY);
+            gfx.DrawLine(cache.gpEyePen.get(), cache.cx + cache.eyeMutedInner, cache.eyeY,
+                         cache.cx + cache.eyeMutedOuter, cache.eyeY);
         } else {
             float eyeH = scaleDpiF(9.0f + app.smoothMic * 6.5f, dpi);
-            float eyeW = scaleDpiF(4.8f, dpi);
-            float eyeOffX = scaleDpiF(13.5f, dpi);
-            Gdiplus::SolidBrush eyeBrush(toGpColor(eyeCol));
+            cache.gpEyeBrush->SetColor(toGpColor(eyeCol));
 
-            Gdiplus::GraphicsPath leftEye;
-            addRoundedRectPath(leftEye, cx - eyeOffX - eyeW, eyeY - eyeH, eyeW * 2.0f, eyeH * 2.0f, eyeW);
-            gfx.FillPath(&eyeBrush, &leftEye);
+            cache.gpScratchPath->Reset();
+            addRoundedRectPath(*cache.gpScratchPath, cache.cx - cache.eyeOffX - cache.eyeW, cache.eyeY - eyeH,
+                               cache.eyeW * 2.0f, eyeH * 2.0f, cache.eyeW);
+            gfx.FillPath(cache.gpEyeBrush.get(), cache.gpScratchPath.get());
 
-            Gdiplus::GraphicsPath rightEye;
-            addRoundedRectPath(rightEye, cx + eyeOffX - eyeW, eyeY - eyeH, eyeW * 2.0f, eyeH * 2.0f, eyeW);
-            gfx.FillPath(&eyeBrush, &rightEye);
+            cache.gpScratchPath->Reset();
+            addRoundedRectPath(*cache.gpScratchPath, cache.cx + cache.eyeOffX - cache.eyeW, cache.eyeY - eyeH,
+                               cache.eyeW * 2.0f, eyeH * 2.0f, cache.eyeW);
+            gfx.FillPath(cache.gpEyeBrush.get(), cache.gpScratchPath.get());
         }
 
-        auto drawMeter = [&](float y96, float level, COLORREF fillCol) {
-            float bx0 = scaleDpiF(190.0f, dpi);
-            float bx1 = static_cast<float>(w) - scaleDpiF(28.0f, dpi);
-            float bw = std::max(0.0f, bx1 - bx0);
-            float by = scaleDpiF(y96 + 2.5f, dpi);
-            float bh = scaleDpiF(8.0f, dpi);
-            float br = bh * 0.5f;
-
-            Gdiplus::GraphicsPath trackPath;
-            addRoundedRectPath(trackPath, bx0, by, bw, bh, br);
-            Gdiplus::SolidBrush trackBrush(Gdiplus::Color(255, 30, 36, 46));
-            gfx.FillPath(&trackBrush, &trackPath);
-
+        // Dynamic meter fills
+        auto drawMeterFill = [&](float by, float level, COLORREF fillCol) {
             float clamped = std::clamp(level, 0.0f, 1.0f);
-            float fillW = clamped * bw;
+            float fillW = clamped * cache.meterBw;
             if (fillW > 0.5f) {
-                float drawW = std::min(bw, std::max(fillW, bh));
-                Gdiplus::GraphicsPath fillPath;
-                addRoundedRectPath(fillPath, bx0, by, drawW, bh, br);
-                Gdiplus::SolidBrush fillBrush(toGpColor(fillCol));
-                gfx.FillPath(&fillBrush, &fillPath);
+                float drawW = std::min(cache.meterBw, std::max(fillW, cache.meterBh));
+                cache.gpScratchPath->Reset();
+                addRoundedRectPath(*cache.gpScratchPath, cache.meterBx0, by, drawW, cache.meterBh, cache.meterBr);
+                cache.gpMeterFillBrush->SetColor(toGpColor(fillCol));
+                gfx.FillPath(cache.gpMeterFillBrush.get(), cache.gpScratchPath.get());
             }
         };
 
-        drawMeter(78.0f, app.smoothMic, micBarCol);
+        drawMeterFill(cache.micMeterBy, app.smoothMic, micBarCol);
         if (showSpeakerMeter) {
-            drawMeter(102.0f, app.smoothSpk, spkBarCol);
+            drawMeterFill(cache.spkMeterBy, app.smoothSpk, spkBarCol);
         }
     } else {
-        // Clean GDI fallback when GDI+ is unavailable
-        HPEN penBorder = CreatePen(PS_SOLID, std::max(1, scaleDpi(1, dpi)), kColBorder);
-        HBRUSH brFace = CreateSolidBrush(RGB(6, 7, 10));
-        HPEN penRing = CreatePen(PS_SOLID, std::max(1, scaleDpi(st.connected ? 3 : 2, dpi)), ringCol);
-        HBRUSH brEye = CreateSolidBrush(eyeCol);
-        HPEN penEye = CreatePen(PS_SOLID, std::max(1, scaleDpi(2, dpi)), eyeCol);
-        HBRUSH brTrack = CreateSolidBrush(RGB(30, 36, 46));
-        HBRUSH brMic = CreateSolidBrush(micBarCol);
-        HBRUSH brSpk = CreateSolidBrush(spkBarCol);
+        // Clean GDI fallback when GDI+ is unavailable (reusing cached handles)
+        HPEN penRing = cache.ensureGdiRingPen(ringCol, st.connected ? cache.gdiRingWConnected : cache.gdiRingWIdle);
+        HBRUSH brEye = effectiveMuted ? cache.hBrEyeMuted : (st.connected ? cache.hBrEyeConnected : cache.hBrEyeIdle);
+        HPEN penEye = effectiveMuted ? cache.hPenEyeMuted : (st.connected ? cache.hPenEyeConnected : cache.hPenEyeIdle);
+        HBRUSH brMic = effectiveMuted ? cache.hBrMicMuted : cache.hBrMicActive;
 
-        HGDIOBJ oldBr = SelectObject(mem, app.hBrCard);
-        HGDIOBJ oldPen = SelectObject(mem, penBorder);
-        int rad = scaleDpi(14, dpi);
-        RoundRect(mem, scaleDpi(14, dpi), scaleDpi(10, dpi), w - scaleDpi(14, dpi), h - scaleDpi(4, dpi), rad, rad);
-
-        SelectObject(mem, brFace);
-        SelectObject(mem, penRing);
-        int icx = static_cast<int>(cx), icy = static_cast<int>(cy), ir = static_cast<int>(r);
-        Ellipse(mem, icx - ir, icy - ir, icx + ir, icy + ir);
+        HGDIOBJ oldBr = SelectObject(mem, GetStockObject(NULL_BRUSH));
+        HGDIOBJ oldPen = SelectObject(mem, penRing);
+        Ellipse(mem, cache.icx - cache.ir, cache.icy - cache.ir, cache.icx + cache.ir, cache.icy + cache.ir);
 
         SelectObject(mem, brEye);
         SelectObject(mem, penEye);
-        int eyeY = icy - scaleDpi(2, dpi);
         if (effectiveMuted) {
-            MoveToEx(mem, icx - scaleDpi(18, dpi), eyeY, nullptr);
-            LineTo(mem, icx - scaleDpi(8, dpi), eyeY);
-            MoveToEx(mem, icx + scaleDpi(8, dpi), eyeY, nullptr);
-            LineTo(mem, icx + scaleDpi(18, dpi), eyeY);
+            MoveToEx(mem, cache.icx - cache.gdiEyeMutedOuter, cache.gdiEyeY, nullptr);
+            LineTo(mem, cache.icx - cache.gdiEyeMutedInner, cache.gdiEyeY);
+            MoveToEx(mem, cache.icx + cache.gdiEyeMutedInner, cache.gdiEyeY, nullptr);
+            LineTo(mem, cache.icx + cache.gdiEyeMutedOuter, cache.gdiEyeY);
         } else {
             int eh = scaleDpi(static_cast<int>(9 + app.smoothMic * 6.5f), dpi);
-            int ew = scaleDpi(5, dpi);
-            int ex = scaleDpi(14, dpi);
-            int er = scaleDpi(6, dpi);
-            RoundRect(mem, icx - ex - ew, eyeY - eh, icx - ex + ew, eyeY + eh, er, er);
-            RoundRect(mem, icx + ex - ew, eyeY - eh, icx + ex + ew, eyeY + eh, er, er);
+            RoundRect(mem, cache.icx - cache.gdiEyeOffX - cache.gdiEyeW, cache.gdiEyeY - eh,
+                      cache.icx - cache.gdiEyeOffX + cache.gdiEyeW, cache.gdiEyeY + eh, cache.gdiEyeRad,
+                      cache.gdiEyeRad);
+            RoundRect(mem, cache.icx + cache.gdiEyeOffX - cache.gdiEyeW, cache.gdiEyeY - eh,
+                      cache.icx + cache.gdiEyeOffX + cache.gdiEyeW, cache.gdiEyeY + eh, cache.gdiEyeRad,
+                      cache.gdiEyeRad);
         }
 
-        auto drawGdiMeter = [&](int y96, float level, HBRUSH fillBrush) {
-            int bx0 = scaleDpi(190, dpi);
-            int bx1 = w - scaleDpi(28, dpi);
-            int bw = std::max(0, bx1 - bx0);
-            RECT rTrack{bx0, scaleDpi(y96 + 2, dpi), bx1, scaleDpi(y96 + 11, dpi)};
-            FillRect(mem, &rTrack, brTrack);
-            int fillW = static_cast<int>(std::clamp(level, 0.0f, 1.0f) * bw);
+        auto drawGdiMeterFill = [&](int top, int bottom, float level, HBRUSH fillBrush) {
+            int fillW = static_cast<int>(std::clamp(level, 0.0f, 1.0f) * cache.gdiMeterBw);
             if (fillW > 0) {
-                RECT rFill{bx0, scaleDpi(y96 + 2, dpi), bx0 + fillW, scaleDpi(y96 + 11, dpi)};
+                RECT rFill{cache.gdiMeterBx0, top, cache.gdiMeterBx0 + fillW, bottom};
                 FillRect(mem, &rFill, fillBrush);
             }
         };
 
-        drawGdiMeter(78, app.smoothMic, brMic);
+        drawGdiMeterFill(cache.gdiMicTop, cache.gdiMicBottom, app.smoothMic, brMic);
         if (showSpeakerMeter) {
-            drawGdiMeter(102, app.smoothSpk, brSpk);
+            drawGdiMeterFill(cache.gdiSpkTop, cache.gdiSpkBottom, app.smoothSpk, cache.hBrSpk);
         }
 
         SelectObject(mem, oldPen);
         SelectObject(mem, oldBr);
-        DeleteObject(penBorder);
-        DeleteObject(brFace);
-        DeleteObject(penRing);
-        DeleteObject(brEye);
-        DeleteObject(penEye);
-        DeleteObject(brTrack);
-        DeleteObject(brMic);
-        DeleteObject(brSpk);
     }
 
     // Crisp ClearType text info on right side of NOMI face
@@ -2034,42 +2528,44 @@ LRESULT drawCustomTrackbar(const NMCUSTOMDRAW& cd, AppState& app) {
         float trackW = static_cast<float>(cd.rc.right - cd.rc.left);
 
         if (trackW > 0.0f) {
+            auto& cache = app.trackbarCache;
+            if (!cache.ensureResources(dpi, app.gdiplusOk)) {
+                return CDRF_DODEFAULT;
+            }
             if (app.gdiplusOk) {
                 Gdiplus::Graphics gfx(hdc);
                 gfx.SetSmoothingMode(Gdiplus::SmoothingModeHighQuality);
                 gfx.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
 
-                Gdiplus::GraphicsPath bgPath;
-                addRoundedRectPath(bgPath, trackX, trackY, trackW, trackH, trackH * 0.5f);
-                Gdiplus::SolidBrush bgBr(Gdiplus::Color(255, 36, 43, 54));
-                gfx.FillPath(&bgBr, &bgPath);
+                cache.gpPath->Reset();
+                addRoundedRectPath(*cache.gpPath, trackX, trackY, trackW, trackH, trackH * 0.5f);
+                gfx.FillPath(cache.gpTrackBgBrush.get(), cache.gpPath.get());
 
                 float activeW = std::clamp(thumbCenterX - trackX, 0.0f, trackW);
                 if (activeW > 0.5f) {
-                    Gdiplus::GraphicsPath fgPath;
-                    addRoundedRectPath(fgPath, trackX, trackY, activeW, trackH, trackH * 0.5f);
-                    Gdiplus::SolidBrush fgBr(toGpColor(kColAccent));
-                    gfx.FillPath(&fgBr, &fgPath);
+                    cache.gpPath->Reset();
+                    addRoundedRectPath(*cache.gpPath, trackX, trackY, activeW, trackH, trackH * 0.5f);
+                    gfx.FillPath(cache.gpTrackFgBrush.get(), cache.gpPath.get());
                 }
             } else {
-                HBRUSH brTrack = CreateSolidBrush(kColBorder);
-                HBRUSH brActive = CreateSolidBrush(kColAccent);
                 RECT rTrack{static_cast<LONG>(trackX), static_cast<LONG>(trackY), static_cast<LONG>(trackX + trackW),
                             static_cast<LONG>(trackY + trackH)};
-                FillRect(hdc, &rTrack, brTrack);
+                FillRect(hdc, &rTrack, cache.hBrTrack);
                 int activeW = static_cast<int>(std::clamp(thumbCenterX - trackX, 0.0f, trackW));
                 if (activeW > 0) {
                     RECT rActive{rTrack.left, rTrack.top, rTrack.left + activeW, rTrack.bottom};
-                    FillRect(hdc, &rActive, brActive);
+                    FillRect(hdc, &rActive, cache.hBrActive);
                 }
-                DeleteObject(brTrack);
-                DeleteObject(brActive);
             }
         }
         return CDRF_SKIPDEFAULT;
     }
 
     if (cd.dwItemSpec == TBCD_THUMB) {
+        auto& cache = app.trackbarCache;
+        if (!cache.ensureResources(dpi, app.gdiplusOk)) {
+            return CDRF_DODEFAULT;
+        }
         bool hot = (cd.uItemState & CDIS_HOT) != 0;
         bool pressed = (cd.uItemState & CDIS_SELECTED) != 0;
 
@@ -2083,37 +2579,26 @@ LRESULT drawCustomTrackbar(const NMCUSTOMDRAW& cd, AppState& app) {
             gfx.SetSmoothingMode(Gdiplus::SmoothingModeHighQuality);
             gfx.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
 
-            Gdiplus::SolidBrush outerBr(toGpColor(kColCard));
-            Gdiplus::Pen borderPen(toGpColor(hot || pressed ? kColText : kColAccent),
-                                   std::max(1.5f, scaleDpiF(1.8f, dpi)));
-            gfx.FillEllipse(&outerBr, cx - outerR, cy - outerR, outerR * 2.0f, outerR * 2.0f);
-            gfx.DrawEllipse(&borderPen, cx - outerR, cy - outerR, outerR * 2.0f, outerR * 2.0f);
-
-            Gdiplus::SolidBrush innerBr(toGpColor(kColText));
-            gfx.FillEllipse(&innerBr, cx - innerR, cy - innerR, innerR * 2.0f, innerR * 2.0f);
+            Gdiplus::Pen* borderPen =
+                (hot || pressed) ? cache.gpThumbBorderHotPen.get() : cache.gpThumbBorderNormalPen.get();
+            gfx.FillEllipse(cache.gpThumbOuterBrush.get(), cx - outerR, cy - outerR, outerR * 2.0f, outerR * 2.0f);
+            gfx.DrawEllipse(borderPen, cx - outerR, cy - outerR, outerR * 2.0f, outerR * 2.0f);
+            gfx.FillEllipse(cache.gpThumbInnerBrush.get(), cx - innerR, cy - innerR, innerR * 2.0f, innerR * 2.0f);
         } else {
-            HBRUSH brOuter = CreateSolidBrush(kColCard);
-            HPEN penBorder =
-                CreatePen(PS_SOLID, std::max(1, scaleDpi(2, dpi)), (hot || pressed) ? kColText : kColAccent);
-            HBRUSH brInner = CreateSolidBrush(kColText);
-            HPEN penInner = CreatePen(PS_SOLID, 1, kColText);
+            HPEN penBorder = (hot || pressed) ? cache.hPenThumbBorderHot : cache.hPenThumbBorderNormal;
 
-            HGDIOBJ oldBr = SelectObject(hdc, brOuter);
+            HGDIOBJ oldBr = SelectObject(hdc, cache.hBrThumbOuter);
             HGDIOBJ oldPen = SelectObject(hdc, penBorder);
             int icx = static_cast<int>(cx), icy = static_cast<int>(cy);
             int ior = static_cast<int>(outerR), iir = static_cast<int>(innerR);
             Ellipse(hdc, icx - ior, icy - ior, icx + ior, icy + ior);
 
-            SelectObject(hdc, brInner);
-            SelectObject(hdc, penInner);
+            SelectObject(hdc, cache.hBrThumbInner);
+            SelectObject(hdc, cache.hPenThumbInner);
             Ellipse(hdc, icx - iir, icy - iir, icx + iir, icy + iir);
 
             SelectObject(hdc, oldPen);
             SelectObject(hdc, oldBr);
-            DeleteObject(brOuter);
-            DeleteObject(penBorder);
-            DeleteObject(brInner);
-            DeleteObject(penInner);
         }
         return CDRF_SKIPDEFAULT;
     }
@@ -2158,6 +2643,8 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             UINT newDpi = HIWORD(wParam);
             if (newDpi >= 96) {
                 app->dpi = newDpi;
+                app->headerCache.invalidateForDpi();
+                app->trackbarCache.invalidateForDpi();
                 const RECT* suggested = reinterpret_cast<const RECT*>(lParam);
                 applyAdaptiveLayout(*app, true, suggested);
             }
@@ -2326,20 +2813,66 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         return 0;
     }
 
+    case WM_SIZE: {
+        if (app && !app->quitting) {
+            if (wParam == SIZE_MINIMIZED) {
+                applyUiTimerAction(*app, app->uiTimer.onSizeMinimized());
+            } else if (wParam == SIZE_RESTORED || wParam == SIZE_MAXIMIZED) {
+                const nomi::UiTimerAction action = app->uiTimer.onSizeRestoredOrMaximized();
+                if (action.syncFullUi) {
+                    syncUiFromStatus(*app, true);
+                }
+                applyUiTimerAction(*app, action);
+            }
+        }
+        return 0;
+    }
+
     case WM_TIMER: {
         if (!app) return 0;
-        if (wParam == TIMER_UI && app->uiVisible) {
-            app->lastStatus = app->engine.getStatus();
-            applyAdaptiveLayout(*app);
-            app->animPhase += 0.06f;
-            app->smoothMic += (app->lastStatus.micLevel - app->smoothMic) * 0.35f;
-            app->smoothSpk += (app->lastStatus.spkLevel - app->smoothSpk) * 0.35f;
-            invalidateHeaderArea(*app);
+        if (wParam == TIMER_UI) {
+            const bool iconic = (IsIconic(hwnd) != FALSE);
+            if (!app->uiTimer.shouldPollTimerTick(iconic)) {
+                if (iconic) {
+                    applyUiTimerAction(*app, app->uiTimer.onSizeMinimized());
+                }
+                return 0;
+            }
+
+            const ULONGLONG nowMs = GetTickCount64();
+            const nomi::LiveMeters meters = app->engine.getLiveMeters();
+            const bool stateMismatch =
+                (meters.connected != app->lastStatus.connected) || (meters.muted != app->lastStatus.muted);
+            if (stateMismatch || app->uiTimer.shouldPeriodicFullRefresh(meters.connected, nowMs)) {
+                syncUiFromStatus(*app, false);
+            }
+
+            app->lastStatus.micLevel = meters.micLevel;
+            app->lastStatus.spkLevel = meters.spkLevel;
+            app->lastStatus.bufferMs = meters.bufferMs;
+            app->lastStatus.battery = meters.battery;
+
+            const bool effectiveMuted = app->lastStatus.connected && app->lastStatus.muted;
+            if (!effectiveMuted) {
+                constexpr float kAnimWrap = 6.2831853f / 2.2f;
+                app->animPhase = std::fmod(app->animPhase + 0.06f, kAnimWrap);
+            }
+            app->smoothMic += (meters.micLevel - app->smoothMic) * 0.35f;
+            app->smoothSpk += (meters.spkLevel - app->smoothSpk) * 0.35f;
+
+            const nomi::HeaderVisualKey key = currentHeaderVisualKey(*app, nowMs);
+            if (app->headerDirty.shouldRepaint(key)) {
+                invalidateHeaderArea(*app);
+            }
         } else if (wParam == TIMER_AUDIO_DEBOUNCE) {
             KillTimer(hwnd, TIMER_AUDIO_DEBOUNCE);
             if (!app->quitting) {
                 populateDeviceCombos(*app, false);
-                syncUiFromStatus(*app, true);
+            }
+        } else if (wParam == TIMER_USB_DEBOUNCE) {
+            KillTimer(hwnd, TIMER_USB_DEBOUNCE);
+            if (!app->quitting) {
+                app->engine.onSystemUsbOrPowerEvent();
             }
         }
         return 0;
@@ -2355,6 +2888,13 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     case WM_APP_AUDIO_DEVICES_CHANGED: {
         if (app && !app->quitting) {
             SetTimer(hwnd, TIMER_AUDIO_DEBOUNCE, kAudioDeviceDebounceMs, nullptr);
+        }
+        return 0;
+    }
+
+    case WM_APP_DEVICES_REFRESHED: {
+        if (app && !app->quitting) {
+            applyDeviceRefreshSnapshot(*app, static_cast<uint64_t>(wParam));
         }
         return 0;
     }
@@ -2556,16 +3096,16 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     }
 
     case WM_DEVICECHANGE: {
-        if (app &&
+        if (app && !app->quitting &&
             (wParam == DBT_DEVICEARRIVAL || wParam == DBT_DEVNODES_CHANGED || wParam == DBT_DEVICEREMOVECOMPLETE)) {
-            app->engine.onSystemUsbOrPowerEvent();
+            SetTimer(hwnd, TIMER_USB_DEBOUNCE, kUsbDeviceDebounceMs, nullptr);
         }
         return TRUE;
     }
 
     case WM_POWERBROADCAST: {
-        if (app && (wParam == PBT_APMRESUMEAUTOMATIC || wParam == PBT_APMRESUMESUSPEND)) {
-            app->engine.onSystemUsbOrPowerEvent();
+        if (app && !app->quitting && (wParam == PBT_APMRESUMEAUTOMATIC || wParam == PBT_APMRESUMESUSPEND)) {
+            SetTimer(hwnd, TIMER_USB_DEBOUNCE, kUsbDeviceDebounceMs, nullptr);
         }
         return TRUE;
     }
@@ -2589,9 +3129,11 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             app->quitting = true;
             disableLocalMonitor(*app);
             flushDirtyConfig(*app);
+            app->uiTimer.onHideToTray();
             KillTimer(hwnd, TIMER_UI);
             KillTimer(hwnd, TIMER_AUDIO_DEBOUNCE);
-            app->engine.setNotificationWindow(nullptr, 0, 0);
+            KillTimer(hwnd, TIMER_USB_DEBOUNCE);
+            app->engine.setNotificationWindow(nullptr, 0, 0, 0);
             if (app->trayAdded) {
                 Shell_NotifyIconW(NIM_DELETE, &app->nid);
                 app->trayAdded = false;
@@ -2611,6 +3153,8 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow) {
     // Restrict default DLL search order to System32 to prevent DLL hijacking
     SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
+    // Exclude the current working directory from SearchPathW resolution permanently
+    SetSearchPathMode(BASE_SEARCH_PATH_ENABLE_SAFE_SEARCHMODE | BASE_SEARCH_PATH_PERMANENT);
 
     // Enable Per-Monitor V2 DPI awareness before any UI or metric calls
     enablePerMonitorV2Dpi();
@@ -2692,12 +3236,15 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow) 
     UINT actualDpi = getWindowDpi(app.hwnd);
     if (actualDpi != app.dpi) {
         app.dpi = actualDpi;
+        app.headerCache.invalidateForDpi();
+        app.trackbarCache.invalidateForDpi();
         updateControlFontsForDpi(app, app.dpi);
         app.layoutDpi = app.dpi;
     }
 
     createUiControls(app.hwnd, app);
-    app.engine.setNotificationWindow(app.hwnd, WM_APP_STATE_CHANGED, WM_APP_AUDIO_DEVICES_CHANGED);
+    app.engine.setNotificationWindow(app.hwnd, WM_APP_STATE_CHANGED, WM_APP_AUDIO_DEVICES_CHANGED,
+                                     WM_APP_DEVICES_REFRESHED);
     applyConfigToEngine(app);
     populateDeviceCombos(app, true);
 
@@ -2733,8 +3280,9 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow) 
     } else {
         ShowWindow(app.hwnd, nCmdShow);
         UpdateWindow(app.hwnd);
-        app.uiVisible = true;
-        SetTimer(app.hwnd, TIMER_UI, 60, nullptr);
+        const nomi::UiTimerAction action = app.uiTimer.onWindowShown(IsIconic(app.hwnd) != FALSE);
+        app.uiVisible = app.uiTimer.isUiVisible();
+        applyUiTimerAction(app, action);
     }
 
     MSG msg{};
@@ -2746,6 +3294,9 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow) 
     }
 
     g_app = nullptr;
+    app.headerCache.release();
+    app.trackbarCache.release();
+    app.headerStaticGdi.release();
     app.headerGdi.release();
     app.bannerGdi.release();
     DeleteObject(app.hFont);

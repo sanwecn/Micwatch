@@ -60,7 +60,8 @@ $UiTestNames = @(
     "WatchLayoutGeometryTest",
     "GestureHintLogicTest",
     "BloubCloudRendererTest",
-    "ModePickerViewTest"
+    "ModePickerViewTest",
+    "AdaptiveFrameRateTest"
 )
 $UiTestFiles = @($UiTestNames | ForEach-Object { Join-Path $Root "test\com\nomi\watchmic\$_.java" })
 $UiJavaFiles = @($UiStubFiles + $UiSrcFiles + $UiTestFiles)

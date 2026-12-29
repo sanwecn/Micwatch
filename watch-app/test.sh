@@ -64,6 +64,7 @@ UI_TESTS=(
     GestureHintLogicTest
     BloubCloudRendererTest
     ModePickerViewTest
+    AdaptiveFrameRateTest
 )
 
 for test_name in "${UI_TESTS[@]}"; do
