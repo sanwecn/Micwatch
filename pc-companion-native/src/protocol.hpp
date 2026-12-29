@@ -20,9 +20,23 @@ constexpr uint8_t TYPE_MIC_AUDIO = 0x01;
 constexpr uint8_t TYPE_SPK_AUDIO = 0x02;
 constexpr uint8_t TYPE_CTRL = 0x03;
 constexpr uint8_t TYPE_HEARTBEAT = 0x04;
+constexpr uint8_t TYPE_KEY_SYNC = 0x05;
 
 constexpr uint8_t FLAG_MUTED = 0x01;
 constexpr uint8_t FLAG_DUPLEX = 0x02;
+
+constexpr uint8_t WIFI_CRYPTO_VERSION = 0x01;
+constexpr size_t WIFI_CRYPTO_HEADER_LEN = 10;      // version(1) + type(1) + counter(8) [AAD]
+constexpr size_t WIFI_CRYPTO_INNER_HEADER_LEN = 5; // flags(1) + batt(1) + srKhz(1) + seq(2)
+constexpr size_t WIFI_CRYPTO_TAG_LEN = 16;         // 128-bit GCM authentication tag
+constexpr size_t WIFI_CRYPTO_NONCE_LEN = 12;       // 4-byte direction salt + 8-byte counter BE
+constexpr size_t WIFI_CRYPTO_KEY_LEN = 32;         // 256-bit AES / PSK
+constexpr size_t WIFI_CRYPTO_SALT_LEN = 4;         // 32-bit per-direction nonce prefix
+constexpr size_t WIFI_CRYPTO_HS_NONCE_LEN = 16;    // 128-bit random session handshake nonce
+constexpr size_t WIFI_CRYPTO_HS_AUTH_LEN = 16;     // 128-bit truncated HMAC-SHA256 authenticator
+constexpr size_t WIFI_CRYPTO_MIN_PACKET_LEN =
+    WIFI_CRYPTO_HEADER_LEN + WIFI_CRYPTO_INNER_HEADER_LEN + WIFI_CRYPTO_TAG_LEN; // 31 bytes
+constexpr uint64_t WIFI_CRYPTO_MAX_COUNTER = 0xFFFFFF00ULL;                      // Rekey well before wrap
 
 constexpr const char* DISCOVER_WATCH_PREFIX = "NOMI_WATCH_HELLO:";
 constexpr const char* DISCOVER_PC_PREFIX = "NOMI_PC_HERE:";

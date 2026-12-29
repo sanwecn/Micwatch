@@ -32,6 +32,7 @@
 #include "setup_logic.hpp"
 #include "ui_layout.hpp"
 #include "wasapi_audio.hpp"
+#include "wifi_crypto.hpp"
 
 namespace nomi {
 
@@ -572,12 +573,23 @@ public:
         WSADATA wsa{};
         WSAStartup(MAKEWORD(2, 2), &wsa);
         lastWatchIp_ = loadLastWatchIp();
+        {
+            std::lock_guard<std::mutex> lk(wifiCryptoMtx_);
+            wifiPskReady_ = loadOrCreateWifiPskDpapi(getConfigDir(), wifiPsk_);
+            crypto_detail::fillRandomBytes(wifiPcNonce_.data(), wifiPcNonce_.size());
+        }
         audio_.setDiagnostics(&diag_);
     }
 
     ~NomiEngine() {
         setNotificationWindow(nullptr, 0, 0);
         stop();
+        {
+            std::lock_guard<std::mutex> lk(wifiCryptoMtx_);
+            wifiCryptoSession_.reset();
+            crypto_detail::secureZero(wifiPsk_.data(), wifiPsk_.size());
+            wifiPskReady_ = false;
+        }
         WSACleanup();
     }
 
@@ -830,11 +842,51 @@ public:
     void setEchoInterlock(bool en) { echoInterlock_.store(en); }
     void setBufferPreset(BufferPreset preset) { audio_.setBufferPreset(preset); }
 
+    bool setWifiPsk(const std::array<uint8_t, WIFI_CRYPTO_KEY_LEN>& psk) {
+        {
+            std::lock_guard<std::mutex> lk(wifiCryptoMtx_);
+            wifiPsk_ = psk;
+            wifiPskReady_ = true;
+            saveWifiPskDpapi(getConfigDir(), wifiPsk_);
+            wifiCryptoSession_.reset();
+            crypto_detail::fillRandomBytes(wifiPcNonce_.data(), wifiPcNonce_.size());
+        }
+        disconnectWifi(true);
+        wifiProbeSeq_.fetch_add(1, std::memory_order_acq_rel);
+        return true;
+    }
+
+    bool setWifiPairingCode(const std::string& pairingCode) {
+        std::array<uint8_t, WIFI_CRYPTO_KEY_LEN> derived{};
+        if (!derivePskFromPairingCode(pairingCode, derived)) {
+            return false;
+        }
+        bool ok = setWifiPsk(derived);
+        crypto_detail::secureZero(derived.data(), derived.size());
+        return ok;
+    }
+
     bool sendStreamPacket(SOCKET s, uint8_t type, uint8_t flags, uint8_t byte4, uint8_t srKhz) {
+        return sendStreamPacketWithPayload(s, type, flags, byte4, srKhz, nullptr, 0);
+    }
+
+    bool sendStreamPacketWithPayload(SOCKET s, uint8_t type, uint8_t flags, uint8_t byte4, uint8_t srKhz,
+                                     const uint8_t* payload, uint16_t payloadLen) {
         if (s == INVALID_SOCKET) return false;
         std::lock_guard<std::mutex> lk(ctrlWriteMtx_);
-        uint8_t pkt[8] = {MAGIC_0, MAGIC_1, type, flags, byte4, srKhz, 0, 0};
-        return sendAll(s, pkt, sizeof(pkt));
+        uint8_t hdr[8] = {MAGIC_0,
+                          MAGIC_1,
+                          type,
+                          flags,
+                          byte4,
+                          srKhz,
+                          static_cast<uint8_t>((payloadLen >> 8) & 0xFFu),
+                          static_cast<uint8_t>(payloadLen & 0xFFu)};
+        if (!sendAll(s, hdr, sizeof(hdr))) return false;
+        if (payload && payloadLen > 0) {
+            return sendAll(s, payload, payloadLen);
+        }
+        return true;
     }
 
     bool toggleWatchMute() {
@@ -1489,7 +1541,23 @@ private:
                         std::lock_guard<std::mutex> lk(statusMtx_);
                         lastGoodWatchSerial_ = connectedSerial;
                     }
-                    // USB verified -> preempt Wi-Fi if active (expected disconnect)
+                    // USB verified -> sync 256-bit Wi-Fi PSK over loopback USB tunnel & preempt Wi-Fi if active
+                    {
+                        std::array<uint8_t, WIFI_CRYPTO_KEY_LEN> pskCopy{};
+                        bool havePsk = false;
+                        {
+                            std::lock_guard<std::mutex> lk(wifiCryptoMtx_);
+                            if (wifiPskReady_) {
+                                pskCopy = wifiPsk_;
+                                havePsk = true;
+                            }
+                        }
+                        if (havePsk) {
+                            sendStreamPacketWithPayload(s, TYPE_KEY_SYNC, 0, 0, 48, pskCopy.data(),
+                                                        static_cast<uint16_t>(pskCopy.size()));
+                            crypto_detail::secureZero(pskCopy.data(), pskCopy.size());
+                        }
+                    }
                     disconnectWifi(true);
                     lastDisconnectExpected_.store(false, std::memory_order_release);
                     battery_.store(static_cast<int>(pkt.battery), std::memory_order_release);
@@ -1683,10 +1751,25 @@ private:
                     manualIp = wifiManualIp_;
                     configuredPort = wifiConfiguredUplinkPort_;
                 }
+                std::array<uint8_t, WIFI_CRYPTO_KEY_LEN> psk{};
+                std::array<uint8_t, WIFI_CRYPTO_HS_NONCE_LEN> pcNonce{};
+                bool havePsk = false;
+                {
+                    std::lock_guard<std::mutex> lk(wifiCryptoMtx_);
+                    havePsk = wifiPskReady_;
+                    if (havePsk) {
+                        psk = wifiPsk_;
+                        pcNonce = wifiPcNonce_;
+                    }
+                }
+                if (!havePsk) {
+                    Sleep(250);
+                    continue;
+                }
+
                 uint16_t activePort = activeWifiUplinkPort_.load(std::memory_order_acquire);
                 uint16_t advertisedPort = (activePort >= 1024) ? activePort : configuredPort;
-                std::string pcHello = std::string(DISCOVER_PC_PREFIX) + std::to_string(advertisedPort) + ":" +
-                                      std::to_string(UDP_DOWNLINK_PORT);
+                std::string pcHello = buildWifiPcHello(psk, advertisedPort, UDP_DOWNLINK_PORT, pcNonce);
 
                 uint32_t curProbeSeq = wifiProbeSeq_.load(std::memory_order_acquire);
                 bool forceProbe = (curProbeSeq != lastProbeSeq);
@@ -1738,17 +1821,35 @@ private:
                 int n = recvfrom(s, rxBuf, sizeof(rxBuf) - 1, 0, reinterpret_cast<sockaddr*>(&from), &fromLen);
                 if (n > 0) {
                     rxBuf[n] = '\0';
-                    if (std::strncmp(rxBuf, DISCOVER_WATCH_PREFIX, std::strlen(DISCOVER_WATCH_PREFIX)) == 0) {
+                    std::array<uint8_t, WIFI_CRYPTO_HS_NONCE_LEN> watchNonce{};
+                    if (parseAndVerifyWifiWatchHello(std::string(rxBuf, static_cast<size_t>(n)), psk, watchNonce)) {
                         char ipBuf[64]{};
                         inet_ntop(AF_INET, &from.sin_addr, ipBuf, sizeof(ipBuf));
                         if (manualIp.empty() || manualIp == ipBuf) {
-                            from.sin_port = htons(UDP_DISCOVERY_PORT);
-                            sendto(s, pcHello.data(), static_cast<int>(pcHello.size()), 0,
-                                   reinterpret_cast<sockaddr*>(&from), sizeof(from));
-                            setWifiPeer(ipBuf);
+                            std::array<uint8_t, WIFI_CRYPTO_HS_NONCE_LEN> sessionPcNonce{};
+                            bool sessionReady = false;
+                            if (wifiCryptoSession_.matchesWatchNonce(watchNonce, sessionPcNonce)) {
+                                sessionReady = true;
+                            } else {
+                                if (crypto_detail::fillRandomBytes(sessionPcNonce.data(), sessionPcNonce.size()) &&
+                                    wifiCryptoSession_.init(psk, watchNonce, sessionPcNonce)) {
+                                    std::lock_guard<std::mutex> lk(wifiCryptoMtx_);
+                                    wifiPcNonce_ = sessionPcNonce;
+                                    sessionReady = true;
+                                }
+                            }
+                            if (sessionReady) {
+                                std::string pairedReply = buildWifiPcHello(psk, advertisedPort, UDP_DOWNLINK_PORT,
+                                                                           sessionPcNonce, &watchNonce);
+                                from.sin_port = htons(UDP_DISCOVERY_PORT);
+                                sendto(s, pairedReply.data(), static_cast<int>(pairedReply.size()), 0,
+                                       reinterpret_cast<sockaddr*>(&from), sizeof(from));
+                                setWifiPeer(ipBuf);
+                            }
                         }
                     }
                 }
+                crypto_detail::secureZero(psk.data(), psk.size());
             }
             closeSocketAtomic(wifiDiscSock_);
         }
@@ -1792,6 +1893,11 @@ private:
     }
 
     void disconnectWifi(bool expected = false) {
+        {
+            std::lock_guard<std::mutex> lk(wifiCryptoMtx_);
+            wifiCryptoSession_.reset();
+            crypto_detail::fillRandomBytes(wifiPcNonce_.data(), wifiPcNonce_.size());
+        }
         bool duplexWasActive = wifiDuplexActive_.exchange(false);
         if (wifiConnected_.exchange(false)) {
             lastDisconnectExpected_.store(expected, std::memory_order_release);
@@ -1831,22 +1937,23 @@ private:
 
     bool sendWifiDownlinkPacket(SOCKET s, const sockaddr_in& dst, uint8_t type, uint8_t flags,
                                 const uint8_t* payload = nullptr, size_t payloadLen = 0) {
-        uint16_t seq = wifiDownSeq_.fetch_add(1);
-        uint8_t pkt[6 + 640];
-        pkt[0] = type;
-        pkt[1] = flags;
-        pkt[2] = 0;
-        pkt[3] = 16;
-        pkt[4] = static_cast<uint8_t>((seq >> 8) & 0xFF);
-        pkt[5] = static_cast<uint8_t>(seq & 0xFF);
-        size_t copyLen = 0;
-        if (payload && payloadLen > 0) {
-            copyLen = std::min<size_t>(payloadLen, 640);
-            std::memcpy(pkt + 6, payload, copyLen);
+        if (!wifiCryptoSession_.isActive()) {
+            return false;
         }
-        int totalLen = static_cast<int>(6 + copyLen);
-        int sent = sendto(s, reinterpret_cast<const char*>(pkt), totalLen, 0, reinterpret_cast<const sockaddr*>(&dst),
-                          sizeof(dst));
+        uint16_t seq = wifiDownSeq_.fetch_add(1);
+        size_t copyLen = (payload && payloadLen > 0) ? std::min<size_t>(payloadLen, 640) : 0;
+        uint8_t wirePkt[WIFI_CRYPTO_HEADER_LEN + WIFI_CRYPTO_INNER_HEADER_LEN + 640 + WIFI_CRYPTO_TAG_LEN];
+        size_t wireLen =
+            wifiCryptoSession_.encryptDownlink(type, flags, 0, 16, seq, payload, copyLen, wirePkt, sizeof(wirePkt));
+        if (wireLen == 0) {
+            // Counter exhausted or session closed: never fall back to cleartext; trigger fresh handshake
+            disconnectWifi(false);
+            wifiProbeSeq_.fetch_add(1, std::memory_order_acq_rel);
+            return false;
+        }
+        int totalLen = static_cast<int>(wireLen);
+        int sent = sendto(s, reinterpret_cast<const char*>(wirePkt), totalLen, 0,
+                          reinterpret_cast<const sockaddr*>(&dst), sizeof(dst));
         return sent == totalLen;
     }
 
@@ -2020,7 +2127,7 @@ private:
                 bool allowWifi =
                     (m == ModePref::Wifi) || (m == ModePref::WifiMic) || (m == ModePref::Auto && !usbConnected_.load());
 
-                if (n < 6 || !allowWifi) {
+                if (n < static_cast<int>(WIFI_CRYPTO_MIN_PACKET_LEN) || !allowWifi) {
                     if (wifiConnected_.load() && (!allowWifi || (now - lastRxMs > 6500))) {
                         disconnectWifi(!allowWifi);
                     }
@@ -2043,13 +2150,22 @@ private:
                     continue;
                 }
 
+                // Decrypt, authenticate, and anti-replay check BEFORE updating peer state or audio pipeline
+                DecryptedWifiPacket dec;
+                if (!wifiCryptoSession_.decryptUplink(rxBuf, static_cast<size_t>(n), dec)) {
+                    if (wifiConnected_.load() && (now - lastRxMs > 6500)) {
+                        disconnectWifi(false);
+                    }
+                    continue;
+                }
+
                 setWifiPeer(ipBuf);
                 lastRxMs = now;
 
-                uint8_t type = rxBuf[0];
-                uint8_t flags = rxBuf[1];
-                uint8_t batt = rxBuf[2];
-                uint8_t srKhz = rxBuf[3];
+                uint8_t type = dec.type;
+                uint8_t flags = dec.flags;
+                uint8_t batt = dec.battery;
+                uint8_t srKhz = dec.srKhz;
                 bool wantDuplex = (m != ModePref::WifiMic) && ((flags & FLAG_DUPLEX) != 0);
 
                 bool stateChanged = false;
@@ -2099,14 +2215,14 @@ private:
 
                 bool recentDownlink = (now - lastDownlinkActiveMs_.load(std::memory_order_relaxed)) < 420;
                 bool echoBlocked =
-                    (type == TYPE_MIC_AUDIO && n > 6) &&
+                    (type == TYPE_MIC_AUDIO && dec.payloadLen > 0) &&
                     shouldBlockEchoInterlock(wantDuplex, localMon, echoInterlock_.load(std::memory_order_relaxed),
                                              recentDownlink);
                 if (echoBlocked) {
                     audio_.setTelemetrySuppressed(true);
                     micLevel_.store(0.0f, std::memory_order_relaxed);
                 } else {
-                    handleWatchMicPacket(type, rxBuf + 6, static_cast<size_t>(n - 6), srKhz, 16000u, true, isMuted);
+                    handleWatchMicPacket(type, dec.payload, dec.payloadLen, srKhz, 16000u, true, isMuted);
                 }
             }
 
@@ -2440,6 +2556,12 @@ private:
     std::mutex monitorOpMtx_;
     std::mutex wifiLoopbackMtx_;
     bool wifiLoopbackRunning_ = false;
+
+    std::mutex wifiCryptoMtx_;
+    std::array<uint8_t, WIFI_CRYPTO_KEY_LEN> wifiPsk_{};
+    bool wifiPskReady_ = false;
+    std::array<uint8_t, WIFI_CRYPTO_HS_NONCE_LEN> wifiPcNonce_{};
+    WifiCryptoSession wifiCryptoSession_;
 
     std::atomic<uint16_t> wifiDownSeq_{0};
     std::atomic<uint16_t> activeWifiUplinkPort_{UDP_UPLINK_PORT};

@@ -29,7 +29,7 @@ Windows PowerShell (LLVM-MinGW UCRT):
 ```powershell
 Get-ChildItem -Path "pc-companion-native/tests" -Filter "*_test.cpp" | ForEach-Object {
   $out = Join-Path $env:TEMP "$($_.BaseName).exe"
-  clang++ -std=c++20 -O2 -Wall -Wextra -Werror $_.FullName -o $out -lws2_32
+  clang++ -std=c++20 -O2 -Wall -Wextra -Werror $_.FullName -o $out -lws2_32 -lbcrypt -lcrypt32
   if ($LASTEXITCODE -ne 0) { throw "Failed to compile $($_.Name)" }
   & $out
   if ($LASTEXITCODE -ne 0) { throw "Test failed: $($_.Name)" }

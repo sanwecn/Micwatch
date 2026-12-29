@@ -25,6 +25,10 @@ public abstract class Context {
         return this;
     }
 
+    public java.io.File getFilesDir() {
+        return null;
+    }
+
     public Intent registerReceiver(BroadcastReceiver receiver, IntentFilter filter) {
         registerReceiverCalls.incrementAndGet();
         if (receiver != null) {
