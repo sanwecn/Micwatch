@@ -16,7 +16,9 @@
 #include <vector>
 
 #include "config.hpp"
+#include "diagnostics.hpp"
 #include "dsp.hpp"
+#include "monitor_logic.hpp"
 #include "protocol.hpp"
 
 #ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
@@ -50,19 +52,114 @@ inline std::wstring getDeviceIdString(IMMDevice* dev) {
     return out;
 }
 
+class AudioDeviceNotificationClient final : public IMMNotificationClient {
+public:
+    AudioDeviceNotificationClient(HWND hwnd, UINT msg)
+        : hwnd_(hwnd), msg_(msg) {}
+
+    void detachWindow() {
+        hwnd_.store(nullptr, std::memory_order_release);
+    }
+
+    ULONG STDMETHODCALLTYPE AddRef() override {
+        return static_cast<ULONG>(refCount_.fetch_add(1, std::memory_order_relaxed) + 1);
+    }
+
+    ULONG STDMETHODCALLTYPE Release() override {
+        LONG refs = refCount_.fetch_sub(1, std::memory_order_acq_rel) - 1;
+        if (refs == 0) {
+            delete this;
+        }
+        return static_cast<ULONG>(refs);
+    }
+
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppvObject) override {
+        if (!ppvObject) return E_POINTER;
+        if (IsEqualIID(riid, __uuidof(IUnknown)) || IsEqualIID(riid, __uuidof(IMMNotificationClient))) {
+            *ppvObject = static_cast<IMMNotificationClient*>(this);
+            AddRef();
+            return S_OK;
+        }
+        *ppvObject = nullptr;
+        return E_NOINTERFACE;
+    }
+
+    HRESULT STDMETHODCALLTYPE OnDeviceStateChanged(LPCWSTR /*pwstrDeviceId*/, DWORD /*dwNewState*/) override {
+        notify();
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE OnDeviceAdded(LPCWSTR /*pwstrDeviceId*/) override {
+        notify();
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE OnDeviceRemoved(LPCWSTR /*pwstrDeviceId*/) override {
+        notify();
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE OnDefaultDeviceChanged(EDataFlow flow, ERole /*role*/, LPCWSTR /*pwstrDefaultDeviceId*/) override {
+        if (flow == eRender) {
+            notify();
+        }
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE OnPropertyValueChanged(LPCWSTR /*pwstrDeviceId*/, const PROPERTYKEY /*key*/) override {
+        return S_OK;
+    }
+
+private:
+    void notify() {
+        HWND target = hwnd_.load(std::memory_order_acquire);
+        if (target && msg_ != 0) {
+            PostMessageW(target, msg_, 0, 0);
+        }
+    }
+
+    std::atomic<LONG> refCount_{1};
+    std::atomic<HWND> hwnd_{nullptr};
+    UINT msg_ = 0;
+};
+
 class WasapiAudioSystem {
 public:
     using LoopbackCallback = std::function<void(const int16_t* pcm16k, size_t samples, float rms)>;
 
     WasapiAudioSystem() {
+        renderWakeEvent_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
         loopbackWakeEvent_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        monitorWakeEvent_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     }
+
     ~WasapiAudioSystem() {
         stop();
+        if (renderWakeEvent_) {
+            CloseHandle(renderWakeEvent_);
+            renderWakeEvent_ = nullptr;
+        }
         if (loopbackWakeEvent_) {
             CloseHandle(loopbackWakeEvent_);
             loopbackWakeEvent_ = nullptr;
         }
+        if (monitorWakeEvent_) {
+            CloseHandle(monitorWakeEvent_);
+            monitorWakeEvent_ = nullptr;
+        }
+    }
+
+    void setNotificationWindow(HWND hwnd, UINT audioDevicesChangedMsg) {
+        std::lock_guard<std::mutex> lk(notifyMtx_);
+        notifyHwnd_ = hwnd;
+        audioDevicesChangedMsg_ = audioDevicesChangedMsg;
+        if (!hwnd && activeNotifyClient_) {
+            activeNotifyClient_->detachWindow();
+        }
+    }
+
+    void setDiagnostics(DiagRingBuffer* diag) {
+        diag_.store(diag, std::memory_order_release);
     }
 
     void enumerateDevices(std::vector<AudioDeviceInfo>& outOutputs,
@@ -128,11 +225,20 @@ public:
             std::lock_guard<std::mutex> lk(cfgMtx_);
             outputDeviceId_ = outputDeviceId;
         }
+        outputPaused_.store(outputDeviceId.empty(), std::memory_order_relaxed);
+        if (renderWakeEvent_) ResetEvent(renderWakeEvent_);
         running_.store(true);
         renderThread_ = std::thread(&WasapiAudioSystem::renderLoop, this);
     }
 
     void stop() {
+        {
+            std::lock_guard<std::mutex> lk(notifyMtx_);
+            if (activeNotifyClient_) {
+                activeNotifyClient_->detachWindow();
+            }
+        }
+        stopMonitor();
         stopLoopback();
         running_.store(false);
         if (renderWakeEvent_) SetEvent(renderWakeEvent_);
@@ -144,8 +250,51 @@ public:
             std::lock_guard<std::mutex> lk(cfgMtx_);
             outputDeviceId_ = deviceId;
         }
+        outputPaused_.store(deviceId.empty(), std::memory_order_relaxed);
         renderReopen_.store(true);
         if (renderWakeEvent_) SetEvent(renderWakeEvent_);
+        monitorReopen_.store(true, std::memory_order_release);
+        if (monitorWakeEvent_) SetEvent(monitorWakeEvent_);
+    }
+
+    void startMonitor(const std::wstring& monitorDeviceId) {
+        std::lock_guard<std::mutex> monLk(monitorMtx_);
+        stopMonitorLocked();
+        bool initialSuppressed = false;
+        {
+            std::lock_guard<std::mutex> lk(cfgMtx_);
+            monitorDeviceId_ = monitorDeviceId;
+            initialSuppressed = shouldSuppressMonitorEndpoint(outputDeviceId_, monitorDeviceId_);
+        }
+        monitorRing_.clear();
+        resetMonitorResampler_.store(true, std::memory_order_relaxed);
+        monitorSuppressed_.store(initialSuppressed, std::memory_order_release);
+        monitorReopen_.store(false, std::memory_order_relaxed);
+        if (monitorWakeEvent_) ResetEvent(monitorWakeEvent_);
+        monitorRunning_.store(true, std::memory_order_release);
+        monitorThread_ = std::thread(&WasapiAudioSystem::monitorLoop, this);
+    }
+
+    void stopMonitor() {
+        std::lock_guard<std::mutex> monLk(monitorMtx_);
+        stopMonitorLocked();
+    }
+
+    void setMonitorDevice(const std::wstring& deviceId) {
+        {
+            std::lock_guard<std::mutex> lk(cfgMtx_);
+            monitorDeviceId_ = deviceId;
+        }
+        monitorReopen_.store(true, std::memory_order_release);
+        if (monitorWakeEvent_) SetEvent(monitorWakeEvent_);
+    }
+
+    bool isMonitorRunning() const {
+        return monitorRunning_.load(std::memory_order_acquire);
+    }
+
+    bool isMonitorSuppressed() const {
+        return monitorSuppressed_.load(std::memory_order_acquire);
     }
 
     void startLoopback(const std::wstring& loopbackDeviceId, LoopbackCallback cb) {
@@ -175,47 +324,60 @@ public:
         if (loopbackWakeEvent_) SetEvent(loopbackWakeEvent_);
     }
 
-    // Feed incoming watch mic PCM16 mono into WASAPI output ring buffer (zero allocations)
+    void setBufferPreset(BufferPreset preset) {
+        bufferPreset_.store(preset, std::memory_order_relaxed);
+        bool wireless = lastWirelessMode_.load(std::memory_order_relaxed);
+        targetBufferMs_.store(getBufferPresetTuning(preset, wireless).targetMs, std::memory_order_relaxed);
+    }
+
+    BufferPreset getBufferPreset() const {
+        return bufferPreset_.load(std::memory_order_relaxed);
+    }
+
+    void setTelemetrySuppressed(bool suppressed) {
+        telemetrySuppressed_.store(suppressed, std::memory_order_relaxed);
+    }
+
+    void resetDropoutStats() {
+        std::lock_guard<std::mutex> lk(telemetryMtx_);
+        dropoutTracker_.reset(ring_.overflowDrops(), resampler_.underruns());
+    }
+
+    DropoutStats sampleDropoutStats(uint64_t nowMs) {
+        std::lock_guard<std::mutex> lk(telemetryMtx_);
+        return dropoutTracker_.update(nowMs, ring_.overflowDrops(), resampler_.underruns());
+    }
+
+    // Feed incoming watch mic PCM16 mono into WASAPI output & optional monitor ring buffers (zero allocations)
     void pushWatchMicPcm(const int16_t* pcm, size_t samples, uint32_t srcRate,
                          bool isWirelessMode, float boost, bool noiseGate,
                          float& outMicLevel) {
         if (samples == 0) return;
         if (samples > 2048) samples = 2048;
 
+        BufferPreset preset = bufferPreset_.load(std::memory_order_relaxed);
+        lastWirelessMode_.store(isWirelessMode, std::memory_order_relaxed);
         srcSampleRate_.store(srcRate, std::memory_order_relaxed);
-        targetBufferMs_.store(isWirelessMode ? 45.0f : 14.0f, std::memory_order_relaxed);
+        targetBufferMs_.store(getBufferPresetTuning(preset, isWirelessMode).targetMs, std::memory_order_relaxed);
 
-        float sumSq = 0.0f;
-        const float inv32768 = 1.0f / 32768.0f;
-        bool doBoost = std::fabs(boost - 1.0f) > 0.02f;
-
-        for (size_t i = 0; i < samples; ++i) {
-            float v = static_cast<float>(pcm[i]) * inv32768;
-            if (doBoost) {
-                v = fastTanh(v * boost);
-            }
-            pushScratch_[i] = v;
-            sumSq += v * v;
-        }
-        float rms = std::sqrt(sumSq / static_cast<float>(samples));
-        if (noiseGate) {
-            float targetG = (rms > 0.015f) ? 1.0f : 0.08f;
-            gateGain_ += (targetG - gateGain_) * (targetG > gateGain_ ? 0.55f : 0.10f);
-            for (size_t i = 0; i < samples; ++i) pushScratch_[i] *= gateGain_;
-            rms *= gateGain_;
-        }
-
-        outMicLevel = std::min(1.0f, rms * 3.5f);
-        size_t maxLat = isWirelessMode ? (srcRate / 5) : (srcRate / 12); // ~200ms wireless, ~83ms USB cap
-        ring_.push(pushScratch_, samples, std::max<size_t>(1024, maxLat));
+        bool pushToPrimary = !outputPaused_.load(std::memory_order_relaxed);
+        bool teeToMonitor = monitorRunning_.load(std::memory_order_acquire)
+                         && !monitorSuppressed_.load(std::memory_order_acquire);
+        processAndTeeWatchMicPcm(
+            pcm, samples, srcRate, isWirelessMode, boost, noiseGate,
+            gateGain_, pushScratch_, ring_, monitorRing_, teeToMonitor,
+            outMicLevel, preset, pushToPrimary);
     }
 
     void clearMicBuffer() {
         ring_.clear();
         resetResampler_.store(true);
+        monitorRing_.clear();
+        resetMonitorResampler_.store(true);
     }
 
     float getBufferMs() const { return lastBufferMs_.load(std::memory_order_relaxed); }
+    bool isOutputPaused() const { return outputPaused_.load(std::memory_order_relaxed); }
 
     std::atomic<float> speakerGain{1.0f};
 
@@ -232,6 +394,22 @@ private:
         return false;
     }
 
+    void recordDiag(DiagSeverity sev,
+                    const std::wstring& subsystem,
+                    const std::wstring& code,
+                    const std::wstring& message,
+                    uint64_t minIntervalMs = 0ULL) {
+        if (DiagRingBuffer* d = diag_.load(std::memory_order_acquire)) {
+            d->record(sev, subsystem, code, message, minIntervalMs);
+        }
+    }
+
+    void clearDiagError(const std::wstring& subsystem) {
+        if (DiagRingBuffer* d = diag_.load(std::memory_order_acquire)) {
+            d->clearActiveErrorForSubsystem(subsystem);
+        }
+    }
+
     struct WasapiEndpoint {
         IMMDeviceEnumerator* enumerator = nullptr;
         IMMDevice* device = nullptr;
@@ -239,23 +417,42 @@ private:
         WAVEFORMATEX* mixFormat = nullptr;
     };
 
-    static bool openRenderEndpoint(const std::wstring& devId, WasapiEndpoint& out) {
-        if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
-                                    __uuidof(IMMDeviceEnumerator),
-                                    reinterpret_cast<void**>(&out.enumerator))) || !out.enumerator) {
+    static bool openRenderEndpoint(const std::wstring& devId,
+                                   bool allowDefaultFallback,
+                                   WasapiEndpoint& out,
+                                   HRESULT& outHr,
+                                   const wchar_t*& outFailStep) {
+        outFailStep = L"CoCreateInstance";
+        outHr = CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
+                                 __uuidof(IMMDeviceEnumerator),
+                                 reinterpret_cast<void**>(&out.enumerator));
+        if (FAILED(outHr) || !out.enumerator) {
             return false;
         }
-        HRESULT hrDev = devId.empty()
-            ? out.enumerator->GetDefaultAudioEndpoint(eRender, eConsole, &out.device)
-            : out.enumerator->GetDevice(devId.c_str(), &out.device);
-        if (FAILED(hrDev) || !out.device) {
+        if (devId.empty()) {
+            if (!allowDefaultFallback) {
+                outFailStep = L"GetDevice";
+                outHr = E_INVALIDARG;
+                return false;
+            }
+            outFailStep = L"GetDefaultAudioEndpoint";
+            outHr = out.enumerator->GetDefaultAudioEndpoint(eRender, eConsole, &out.device);
+        } else {
+            outFailStep = L"GetDevice";
+            outHr = out.enumerator->GetDevice(devId.c_str(), &out.device);
+        }
+        if (FAILED(outHr) || !out.device) {
             return false;
         }
-        if (FAILED(out.device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr,
-                                        reinterpret_cast<void**>(&out.audioClient))) || !out.audioClient) {
+        outFailStep = L"Activate";
+        outHr = out.device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr,
+                                     reinterpret_cast<void**>(&out.audioClient));
+        if (FAILED(outHr) || !out.audioClient) {
             return false;
         }
-        if (FAILED(out.audioClient->GetMixFormat(&out.mixFormat)) || !out.mixFormat) {
+        outFailStep = L"GetMixFormat";
+        outHr = out.audioClient->GetMixFormat(&out.mixFormat);
+        if (FAILED(outHr) || !out.mixFormat) {
             return false;
         }
         return true;
@@ -290,11 +487,41 @@ private:
         DWORD taskIdx = 0;
         HANDLE mmcss = AvSetMmThreadCharacteristicsW(L"Pro Audio", &taskIdx);
 
-        HANDLE wakeEvt = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-        renderWakeEvent_ = wakeEvt;
+        // Register IMMNotificationClient on a dedicated MTA IMMDeviceEnumerator
+        IMMDeviceEnumerator* notifyEnum = nullptr;
+        AudioDeviceNotificationClient* notifyClient = nullptr;
+        {
+            HWND targetHwnd = nullptr;
+            UINT targetMsg = 0;
+            {
+                std::lock_guard<std::mutex> lk(notifyMtx_);
+                targetHwnd = notifyHwnd_;
+                targetMsg = audioDevicesChangedMsg_;
+            }
+            if (running_.load() && targetHwnd && targetMsg != 0) {
+                if (SUCCEEDED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
+                                               __uuidof(IMMDeviceEnumerator),
+                                               reinterpret_cast<void**>(&notifyEnum))) && notifyEnum) {
+                    notifyClient = new AudioDeviceNotificationClient(targetHwnd, targetMsg);
+                    if (SUCCEEDED(notifyEnum->RegisterEndpointNotificationCallback(notifyClient))) {
+                        std::lock_guard<std::mutex> lk(notifyMtx_);
+                        activeNotifyClient_ = notifyClient;
+                        if (!running_.load() || !notifyHwnd_) {
+                            notifyClient->detachWindow();
+                        }
+                    } else {
+                        notifyClient->Release();
+                        notifyClient = nullptr;
+                        notifyEnum->Release();
+                        notifyEnum = nullptr;
+                    }
+                }
+            }
+        }
 
-        DriftResampler resampler;
+        HANDLE wakeEvt = renderWakeEvent_;
         float monoBuf[4096];
+        bool hadRenderError = false;
 
         while (running_.load()) {
             renderReopen_.store(false);
@@ -304,38 +531,79 @@ private:
                 devId = outputDeviceId_;
             }
 
+            if (devId.empty()) {
+                outputPaused_.store(true, std::memory_order_relaxed);
+                lastBufferMs_.store(0.0f, std::memory_order_relaxed);
+                clearDiagError(L"WASAPI_RENDER");
+                ring_.clear();
+                while (running_.load() && !renderReopen_.load()) {
+                    if (wakeEvt) {
+                        WaitForSingleObject(wakeEvt, 250);
+                    } else {
+                        Sleep(250);
+                    }
+                }
+                // Clear again right on exit so no stale buffered audio plays on resume
+                ring_.clear();
+                resetResampler_.store(true, std::memory_order_relaxed);
+                continue;
+            }
+            outputPaused_.store(false, std::memory_order_relaxed);
+
             WasapiEndpoint ep;
             IAudioRenderClient* rc = nullptr;
 
             bool ok = false;
-            if (openRenderEndpoint(devId, ep)) {
+            HRESULT hr = E_FAIL;
+            const wchar_t* failStep = L"CoCreateInstance";
+            if (openRenderEndpoint(devId, false, ep, hr, failStep)) {
                 REFERENCE_TIME defPeriod = 0, minPeriod = 0;
                 ep.audioClient->GetDevicePeriod(&defPeriod, &minPeriod);
                 REFERENCE_TIME bufDur = (minPeriod > 0) ? minPeriod : 100000; // ~10ms low-latency shared
-                HRESULT hrInit = ep.audioClient->Initialize(
+                failStep = L"Initialize";
+                hr = ep.audioClient->Initialize(
                     AUDCLNT_SHAREMODE_SHARED,
                     AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
                     bufDur, 0, ep.mixFormat, nullptr);
-                if (FAILED(hrInit)) {
+                if (FAILED(hr)) {
                     // Fallback to default period if driver requires exact default
-                    hrInit = ep.audioClient->Initialize(
+                    hr = ep.audioClient->Initialize(
                         AUDCLNT_SHAREMODE_SHARED,
                         AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
                         defPeriod, 0, ep.mixFormat, nullptr);
                 }
-                if (SUCCEEDED(hrInit) && SUCCEEDED(ep.audioClient->SetEventHandle(wakeEvt))
-                    && SUCCEEDED(ep.audioClient->GetService(__uuidof(IAudioRenderClient), reinterpret_cast<void**>(&rc))) && rc) {
-                    ok = SUCCEEDED(ep.audioClient->Start());
+                if (SUCCEEDED(hr)) {
+                    failStep = L"SetEventHandle";
+                    hr = ep.audioClient->SetEventHandle(wakeEvt);
+                }
+                if (SUCCEEDED(hr)) {
+                    failStep = L"GetService";
+                    hr = ep.audioClient->GetService(__uuidof(IAudioRenderClient), reinterpret_cast<void**>(&rc));
+                }
+                if (SUCCEEDED(hr) && rc) {
+                    failStep = L"Start";
+                    hr = ep.audioClient->Start();
+                    ok = SUCCEEDED(hr);
                 }
             }
 
             if (ok) {
+                if (hadRenderError) {
+                    recordDiag(DiagSeverity::Info, L"WASAPI_RENDER", L"WASAPI_RENDER_RECOVERED",
+                               L"Render audio stream recovered");
+                    hadRenderError = false;
+                }
+                clearDiagError(L"WASAPI_RENDER");
+
                 UINT32 bufFrames = 0;
                 ep.audioClient->GetBufferSize(&bufFrames);
                 uint32_t dstRate = ep.mixFormat->nSamplesPerSec;
                 uint16_t dstCh = ep.mixFormat->nChannels;
                 bool useFloat = isFloatFormat(ep.mixFormat);
-                resampler.reset();
+                resampler_.reset();
+
+                HRESULT loopErr = S_OK;
+                const wchar_t* loopStep = nullptr;
 
                 while (running_.load() && !renderReopen_.load()) {
                     DWORD waitRes = WaitForSingleObject(wakeEvt, 60);
@@ -343,21 +611,32 @@ private:
                     if (waitRes != WAIT_OBJECT_0 && waitRes != WAIT_TIMEOUT) break;
 
                     if (resetResampler_.exchange(false)) {
-                        resampler.reset();
+                        resampler_.reset();
                     }
 
                     UINT32 padding = 0;
-                    if (FAILED(ep.audioClient->GetCurrentPadding(&padding))) break;
+                    HRESULT hrPad = ep.audioClient->GetCurrentPadding(&padding);
+                    if (FAILED(hrPad)) {
+                        loopErr = hrPad;
+                        loopStep = L"GetCurrentPadding";
+                        break;
+                    }
                     UINT32 avail = (bufFrames > padding) ? (bufFrames - padding) : 0;
                     if (avail == 0) continue;
                     if (avail > 4096) avail = 4096;
 
                     BYTE* pData = nullptr;
-                    if (FAILED(rc->GetBuffer(avail, &pData)) || !pData) break;
+                    HRESULT hrBuf = rc->GetBuffer(avail, &pData);
+                    if (FAILED(hrBuf) || !pData) {
+                        loopErr = FAILED(hrBuf) ? hrBuf : E_POINTER;
+                        loopStep = L"GetBuffer";
+                        break;
+                    }
 
                     uint32_t srcRate = srcSampleRate_.load(std::memory_order_relaxed);
                     float tgtMs = targetBufferMs_.load(std::memory_order_relaxed);
-                    float curMs = resampler.pull(ring_, monoBuf, avail, srcRate, dstRate, tgtMs);
+                    bool countUnderruns = !telemetrySuppressed_.load(std::memory_order_relaxed);
+                    float curMs = resampler_.pull(ring_, monoBuf, avail, srcRate, dstRate, tgtMs, countUnderruns);
                     lastBufferMs_.store(curMs, std::memory_order_relaxed);
 
                     if (useFloat) {
@@ -378,18 +657,59 @@ private:
                         }
                     }
 
-                    if (FAILED(rc->ReleaseBuffer(avail, 0))) break;
+                    HRESULT hrRel = rc->ReleaseBuffer(avail, 0);
+                    if (FAILED(hrRel)) {
+                        loopErr = hrRel;
+                        loopStep = L"ReleaseBuffer";
+                        break;
+                    }
                 }
                 ep.audioClient->Stop();
+                if (FAILED(loopErr) && running_.load() && !renderReopen_.load()) {
+                    hadRenderError = true;
+                    recordDiag(DiagSeverity::Error, L"WASAPI_RENDER", L"WASAPI_RENDER_ERR",
+                               std::wstring(loopStep ? loopStep : L"Render") + L" hr="
+                               + formatHresultHex(static_cast<uint32_t>(loopErr)),
+                               DiagRingBuffer::kDefaultRetryCooldownMs);
+                }
             } else {
-                Sleep(500);
+                if (running_.load() && !renderReopen_.load()) {
+                    hadRenderError = true;
+                    HRESULT hrFail = FAILED(hr) ? hr : E_FAIL;
+                    recordDiag(DiagSeverity::Error, L"WASAPI_RENDER", L"WASAPI_OPEN_FAIL",
+                               std::wstring(failStep) + L" hr="
+                               + formatHresultHex(static_cast<uint32_t>(hrFail)),
+                               DiagRingBuffer::kDefaultRetryCooldownMs);
+                }
+                if (wakeEvt) {
+                    WaitForSingleObject(wakeEvt, 500);
+                } else {
+                    Sleep(500);
+                }
             }
 
             releaseEndpoint(ep, rc);
         }
 
-        renderWakeEvent_ = nullptr;
-        CloseHandle(wakeEvt);
+        if (notifyClient) {
+            {
+                std::lock_guard<std::mutex> lk(notifyMtx_);
+                if (activeNotifyClient_ == notifyClient) {
+                    activeNotifyClient_ = nullptr;
+                }
+            }
+            notifyClient->detachWindow();
+            if (notifyEnum) {
+                notifyEnum->UnregisterEndpointNotificationCallback(notifyClient);
+            }
+            notifyClient->Release();
+            notifyClient = nullptr;
+        }
+        if (notifyEnum) {
+            notifyEnum->Release();
+            notifyEnum = nullptr;
+        }
+
         if (mmcss) AvRevertMmThreadCharacteristics(mmcss);
         CoUninitialize();
     }
@@ -404,6 +724,7 @@ private:
         AntiAliasDownsampler downsampler;
         float monoIn[4096];
         int16_t pcm16kBuf[1024];
+        bool hadLoopbackError = false;
 
         while (loopbackRunning_.load()) {
             loopbackReopen_.store(false);
@@ -420,8 +741,11 @@ private:
 
             bool ok = false;
             bool useEventDriven = false;
-            if (openRenderEndpoint(devId, ep)) {
+            HRESULT hr = E_FAIL;
+            const wchar_t* failStep = L"CoCreateInstance";
+            if (openRenderEndpoint(devId, true, ep, hr, failStep)) {
                 constexpr REFERENCE_TIME kLoopbackBufDur = 500000; // 50ms shared loopback buffer
+                failStep = L"Initialize";
                 HRESULT hrInit = E_FAIL;
                 if (captureEvt) {
                     ResetEvent(captureEvt);
@@ -430,10 +754,10 @@ private:
                         AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
                         kLoopbackBufDur, 0, ep.mixFormat, nullptr);
                     if (SUCCEEDED(hrInit)) {
-                        if (SUCCEEDED(ep.audioClient->SetEventHandle(captureEvt))) {
+                        failStep = L"SetEventHandle";
+                        hrInit = ep.audioClient->SetEventHandle(captureEvt);
+                        if (SUCCEEDED(hrInit)) {
                             useEventDriven = true;
-                        } else {
-                            hrInit = E_FAIL;
                         }
                     }
                 }
@@ -442,21 +766,37 @@ private:
                     // re-activate a fresh IAudioClient and use high-res waitable timer polling.
                     ep.audioClient->Release();
                     ep.audioClient = nullptr;
-                    if (SUCCEEDED(ep.device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr,
-                                                      reinterpret_cast<void**>(&ep.audioClient))) && ep.audioClient) {
+                    failStep = L"ActivateFallback";
+                    hrInit = ep.device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr,
+                                                 reinterpret_cast<void**>(&ep.audioClient));
+                    if (SUCCEEDED(hrInit) && ep.audioClient) {
+                        failStep = L"InitializeFallback";
                         hrInit = ep.audioClient->Initialize(
                             AUDCLNT_SHAREMODE_SHARED,
                             AUDCLNT_STREAMFLAGS_LOOPBACK,
                             kLoopbackBufDur, 0, ep.mixFormat, nullptr);
                     }
                 }
-                if (SUCCEEDED(hrInit) && ep.audioClient
-                    && SUCCEEDED(ep.audioClient->GetService(__uuidof(IAudioCaptureClient), reinterpret_cast<void**>(&cc))) && cc) {
-                    ok = SUCCEEDED(ep.audioClient->Start());
+                hr = hrInit;
+                if (SUCCEEDED(hr) && ep.audioClient) {
+                    failStep = L"GetService";
+                    hr = ep.audioClient->GetService(__uuidof(IAudioCaptureClient), reinterpret_cast<void**>(&cc));
+                }
+                if (SUCCEEDED(hr) && cc) {
+                    failStep = L"Start";
+                    hr = ep.audioClient->Start();
+                    ok = SUCCEEDED(hr);
                 }
             }
 
             if (ok) {
+                if (hadLoopbackError) {
+                    recordDiag(DiagSeverity::Info, L"WASAPI_LOOPBACK", L"WASAPI_LOOPBACK_RECOVERED",
+                               L"Loopback capture stream recovered");
+                    hadLoopbackError = false;
+                }
+                clearDiagError(L"WASAPI_LOOPBACK");
+
                 if (!useEventDriven && !pollTimer) {
                     pollTimer = CreateWaitableTimerExW(
                         nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
@@ -472,11 +812,18 @@ private:
                 size_t pcmAccum = 0;
                 ULONGLONG lastEmitTick = GetTickCount64();
 
+                HRESULT loopErr = S_OK;
+                const wchar_t* loopStep = nullptr;
+
                 while (loopbackRunning_.load() && !loopbackReopen_.load()) {
                     UINT32 pktLen = 0;
-                    if (FAILED(cc->GetNextPacketSize(&pktLen))) break;
+                    HRESULT hrNext = cc->GetNextPacketSize(&pktLen);
+                    if (FAILED(hrNext)) {
+                        loopErr = hrNext;
+                        loopStep = L"GetNextPacketSize";
+                        break;
+                    }
                     if (pktLen == 0) {
-                        // Emit silent callback promptly (~140ms) for timely speaking-end & Wi-Fi heartbeat
                         ULONGLONG now = GetTickCount64();
                         if (now - lastEmitTick >= 140 && cb) {
                             lastEmitTick = now;
@@ -498,7 +845,7 @@ private:
                             }
                         } else if (pollTimer) {
                             LARGE_INTEGER dueTime{};
-                            dueTime.QuadPart = -50000LL; // 5ms relative wait in 100-ns units
+                            dueTime.QuadPart = -50000LL; // 5ms relative wait
                             if (SetWaitableTimer(pollTimer, &dueTime, 0, nullptr, nullptr, FALSE)) {
                                 if (loopbackWakeEvent_) {
                                     HANDLE handles[2] = { loopbackWakeEvent_, pollTimer };
@@ -533,7 +880,12 @@ private:
                     BYTE* pData = nullptr;
                     UINT32 numFrames = 0;
                     DWORD flags = 0;
-                    if (FAILED(cc->GetBuffer(&pData, &numFrames, &flags, nullptr, nullptr))) break;
+                    HRESULT hrBuf = cc->GetBuffer(&pData, &numFrames, &flags, nullptr, nullptr);
+                    if (FAILED(hrBuf)) {
+                        loopErr = hrBuf;
+                        loopStep = L"GetBuffer";
+                        break;
+                    }
 
                     if ((flags & AUDCLNT_BUFFERFLAGS_SILENT) || !pData) {
                         cc->ReleaseBuffer(numFrames);
@@ -593,7 +945,22 @@ private:
                     cc->ReleaseBuffer(numFrames);
                 }
                 ep.audioClient->Stop();
+                if (FAILED(loopErr) && loopbackRunning_.load() && !loopbackReopen_.load()) {
+                    hadLoopbackError = true;
+                    recordDiag(DiagSeverity::Error, L"WASAPI_LOOPBACK", L"WASAPI_LOOPBACK_ERR",
+                               std::wstring(loopStep ? loopStep : L"Loopback") + L" hr="
+                               + formatHresultHex(static_cast<uint32_t>(loopErr)),
+                               DiagRingBuffer::kDefaultRetryCooldownMs);
+                }
             } else {
+                if (loopbackRunning_.load() && !loopbackReopen_.load()) {
+                    hadLoopbackError = true;
+                    HRESULT hrFail = FAILED(hr) ? hr : E_FAIL;
+                    recordDiag(DiagSeverity::Error, L"WASAPI_LOOPBACK", L"WASAPI_LOOPBACK_OPEN_FAIL",
+                               std::wstring(failStep) + L" hr="
+                               + formatHresultHex(static_cast<uint32_t>(hrFail)),
+                               DiagRingBuffer::kDefaultRetryCooldownMs);
+                }
                 if (loopbackWakeEvent_) {
                     WaitForSingleObject(loopbackWakeEvent_, 400);
                 } else {
@@ -610,35 +977,229 @@ private:
         CoUninitialize();
     }
 
+    void monitorLoop() {
+        CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        DWORD taskIdx = 0;
+        HANDLE mmcss = AvSetMmThreadCharacteristicsW(L"Pro Audio", &taskIdx);
+        HANDLE renderEvt = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+
+        DriftResampler resampler;
+        float monoBuf[4096];
+
+        while (monitorRunning_.load(std::memory_order_acquire)) {
+            monitorReopen_.store(false, std::memory_order_relaxed);
+            std::wstring outId;
+            std::wstring monId;
+            {
+                std::lock_guard<std::mutex> lk(cfgMtx_);
+                outId = outputDeviceId_;
+                monId = monitorDeviceId_;
+            }
+
+            WasapiEndpoint ep;
+            IAudioRenderClient* rc = nullptr;
+
+            bool suppressed = false;
+            bool ok = false;
+            if (SUCCEEDED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
+                                           __uuidof(IMMDeviceEnumerator),
+                                           reinterpret_cast<void**>(&ep.enumerator))) && ep.enumerator) {
+                std::wstring defaultRenderId;
+                IMMDevice* defDev = nullptr;
+                if (SUCCEEDED(ep.enumerator->GetDefaultAudioEndpoint(eRender, eConsole, &defDev)) && defDev) {
+                    defaultRenderId = getDeviceIdString(defDev);
+                    defDev->Release();
+                }
+
+                suppressed = shouldSuppressMonitorEndpoint(outId, monId, defaultRenderId);
+                if (suppressed) {
+                    monitorSuppressed_.store(true, std::memory_order_release);
+                    monitorRing_.clear();
+                    resetMonitorResampler_.store(true, std::memory_order_relaxed);
+                } else {
+                    if (monitorSuppressed_.exchange(false, std::memory_order_acq_rel)) {
+                        monitorRing_.clear();
+                        resetMonitorResampler_.store(true, std::memory_order_relaxed);
+                    }
+                    HRESULT hrDev = monId.empty()
+                        ? ep.enumerator->GetDefaultAudioEndpoint(eRender, eConsole, &ep.device)
+                        : ep.enumerator->GetDevice(monId.c_str(), &ep.device);
+                    if (SUCCEEDED(hrDev) && ep.device) {
+                        if (SUCCEEDED(ep.device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr,
+                                                          reinterpret_cast<void**>(&ep.audioClient))) && ep.audioClient) {
+                            if (SUCCEEDED(ep.audioClient->GetMixFormat(&ep.mixFormat)) && ep.mixFormat && renderEvt) {
+                                ResetEvent(renderEvt);
+                                REFERENCE_TIME defPeriod = 0, minPeriod = 0;
+                                ep.audioClient->GetDevicePeriod(&defPeriod, &minPeriod);
+                                REFERENCE_TIME bufDur = (minPeriod > 0) ? minPeriod : 100000;
+                                HRESULT hrInit = ep.audioClient->Initialize(
+                                    AUDCLNT_SHAREMODE_SHARED,
+                                    AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                                    bufDur, 0, ep.mixFormat, nullptr);
+                                if (FAILED(hrInit)) {
+                                    hrInit = ep.audioClient->Initialize(
+                                        AUDCLNT_SHAREMODE_SHARED,
+                                        AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                                        defPeriod, 0, ep.mixFormat, nullptr);
+                                }
+                                if (SUCCEEDED(hrInit) && SUCCEEDED(ep.audioClient->SetEventHandle(renderEvt))
+                                    && SUCCEEDED(ep.audioClient->GetService(__uuidof(IAudioRenderClient),
+                                                                            reinterpret_cast<void**>(&rc))) && rc) {
+                                    ok = SUCCEEDED(ep.audioClient->Start());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (suppressed) {
+                releaseEndpoint(ep, rc);
+                if (monitorWakeEvent_) {
+                    WaitForSingleObject(monitorWakeEvent_, 200);
+                } else {
+                    Sleep(200);
+                }
+                continue;
+            }
+
+            if (ok) {
+                UINT32 bufFrames = 0;
+                ep.audioClient->GetBufferSize(&bufFrames);
+                uint32_t dstRate = ep.mixFormat->nSamplesPerSec;
+                uint16_t dstCh = ep.mixFormat->nChannels;
+                bool useFloat = isFloatFormat(ep.mixFormat);
+                resampler.reset();
+
+                while (monitorRunning_.load(std::memory_order_acquire)
+                       && !monitorReopen_.load(std::memory_order_acquire)) {
+                    if (monitorWakeEvent_) {
+                        HANDLE handles[2] = { monitorWakeEvent_, renderEvt };
+                        DWORD waitRes = WaitForMultipleObjects(2, handles, FALSE, 60);
+                        if (!monitorRunning_.load(std::memory_order_acquire)
+                            || monitorReopen_.load(std::memory_order_acquire)) break;
+                        if (waitRes == WAIT_OBJECT_0) continue;
+                        if (waitRes != WAIT_OBJECT_0 + 1 && waitRes != WAIT_TIMEOUT) break;
+                    } else {
+                        DWORD waitRes = WaitForSingleObject(renderEvt, 60);
+                        if (!monitorRunning_.load(std::memory_order_acquire)
+                            || monitorReopen_.load(std::memory_order_acquire)) break;
+                        if (waitRes != WAIT_OBJECT_0 && waitRes != WAIT_TIMEOUT) break;
+                    }
+
+                    if (resetMonitorResampler_.exchange(false, std::memory_order_relaxed)) {
+                        resampler.reset();
+                    }
+
+                    UINT32 padding = 0;
+                    if (FAILED(ep.audioClient->GetCurrentPadding(&padding))) break;
+                    UINT32 avail = (bufFrames > padding) ? (bufFrames - padding) : 0;
+                    if (avail == 0) continue;
+                    if (avail > 4096) avail = 4096;
+
+                    BYTE* pData = nullptr;
+                    if (FAILED(rc->GetBuffer(avail, &pData)) || !pData) break;
+
+                    uint32_t srcRate = srcSampleRate_.load(std::memory_order_relaxed);
+                    float tgtMs = targetBufferMs_.load(std::memory_order_relaxed);
+                    resampler.pull(monitorRing_, monoBuf, avail, srcRate, dstRate, tgtMs, false);
+
+                    if (useFloat) {
+                        float* out = reinterpret_cast<float*>(pData);
+                        for (UINT32 f = 0; f < avail; ++f) {
+                            float s = monoBuf[f];
+                            for (uint16_t c = 0; c < dstCh; ++c) {
+                                *out++ = (c < 2) ? s : 0.0f;
+                            }
+                        }
+                    } else {
+                        int16_t* out = reinterpret_cast<int16_t*>(pData);
+                        for (UINT32 f = 0; f < avail; ++f) {
+                            int16_t s = static_cast<int16_t>(std::clamp(monoBuf[f], -1.0f, 1.0f) * 32767.0f);
+                            for (uint16_t c = 0; c < dstCh; ++c) {
+                                *out++ = (c < 2) ? s : 0;
+                            }
+                        }
+                    }
+
+                    if (FAILED(rc->ReleaseBuffer(avail, 0))) break;
+                }
+                ep.audioClient->Stop();
+            } else {
+                if (monitorWakeEvent_) {
+                    WaitForSingleObject(monitorWakeEvent_, 500);
+                } else {
+                    Sleep(500);
+                }
+            }
+
+            releaseEndpoint(ep, rc);
+        }
+
+        if (renderEvt) CloseHandle(renderEvt);
+        if (mmcss) AvRevertMmThreadCharacteristics(mmcss);
+        CoUninitialize();
+    }
+
+    void stopMonitorLocked() {
+        monitorRunning_.store(false, std::memory_order_release);
+        monitorSuppressed_.store(false, std::memory_order_release);
+        if (monitorWakeEvent_) SetEvent(monitorWakeEvent_);
+        if (monitorThread_.joinable()) monitorThread_.join();
+        monitorRing_.clear();
+    }
+
     void stopLoopbackLocked() {
         loopbackRunning_.store(false);
         if (loopbackWakeEvent_) SetEvent(loopbackWakeEvent_);
         if (loopbackThread_.joinable()) loopbackThread_.join();
+        clearDiagError(L"WASAPI_LOOPBACK");
     }
 
+    std::atomic<DiagRingBuffer*> diag_{nullptr};
     std::mutex cfgMtx_;
     std::mutex loopbackMtx_;
+    std::mutex monitorMtx_;
+    std::mutex telemetryMtx_;
+    std::mutex notifyMtx_;
+    HWND notifyHwnd_ = nullptr;
+    UINT audioDevicesChangedMsg_ = 0;
+    AudioDeviceNotificationClient* activeNotifyClient_ = nullptr;
     std::wstring outputDeviceId_;
     std::wstring loopbackDeviceId_;
+    std::wstring monitorDeviceId_;
     LoopbackCallback loopbackCb_;
 
     AudioRingBuffer ring_;
+    AudioRingBuffer monitorRing_;
+    DriftResampler resampler_;
+    RollingDropoutTracker dropoutTracker_;
     float pushScratch_[2048]{};
     float gateGain_ = 1.0f;
 
     std::atomic<bool> running_{false};
+    std::atomic<bool> outputPaused_{false};
     std::atomic<bool> renderReopen_{false};
     std::atomic<bool> resetResampler_{false};
+    std::atomic<bool> monitorRunning_{false};
+    std::atomic<bool> monitorReopen_{false};
+    std::atomic<bool> resetMonitorResampler_{false};
+    std::atomic<bool> monitorSuppressed_{false};
     std::atomic<bool> loopbackRunning_{false};
     std::atomic<bool> loopbackReopen_{false};
     std::atomic<uint32_t> srcSampleRate_{48000};
+    std::atomic<BufferPreset> bufferPreset_{BufferPreset::Balanced};
+    std::atomic<bool> lastWirelessMode_{false};
+    std::atomic<bool> telemetrySuppressed_{true};
     std::atomic<float> targetBufferMs_{14.0f};
     std::atomic<float> lastBufferMs_{0.0f};
 
     HANDLE renderWakeEvent_ = nullptr;
     HANDLE loopbackWakeEvent_ = nullptr;
+    HANDLE monitorWakeEvent_ = nullptr;
     std::thread renderThread_;
     std::thread loopbackThread_;
+    std::thread monitorThread_;
 };
 
 } // namespace nomi

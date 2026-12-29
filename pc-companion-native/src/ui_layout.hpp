@@ -1,0 +1,417 @@
+#pragma once
+
+#include "protocol.hpp"
+#include "setup_logic.hpp"
+
+#include <algorithm>
+#include <cwctype>
+#include <map>
+#include <string>
+#include <vector>
+
+namespace nomi {
+
+constexpr int kClientWidth = 488;
+constexpr int kHeaderHeightCompact = 134;
+constexpr int kHeaderHeightDuplex = 148;
+constexpr int kComboVisualHeight = 24;
+
+struct UiRect {
+    int x = 0;
+    int y = 0;
+    int w = 0;
+    int h = 0;
+};
+
+struct WindowLayout {
+    bool showBanner = false;
+    bool showBannerVbCable = false;
+    bool showBannerAdb = false;
+    bool showBt = false;
+    bool showWifi = false;
+    bool showSpeaker = false;
+    bool showSpeakerMeter = false;
+
+    int headerHeight = kHeaderHeightCompact;
+    int bannerTop = 0;
+    int bannerHeight = 0;
+    int clientWidth = kClientWidth;
+    int clientHeight = 460;
+
+    // Setup checklist banner buttons
+    UiRect btnSetupRecheck;
+    UiRect btnSetupVbCable;
+    UiRect btnSetupAdb;
+    UiRect btnSetupWifi;
+
+    // Mode section
+    UiRect lblModeTitle;
+    UiRect rbAuto;
+    UiRect rbUsb;
+    UiRect rbWifi;
+    UiRect rbWifiMic;
+    UiRect rbBt;
+
+    // Bluetooth section (Bluetooth mode only)
+    UiRect lblBt;
+    UiRect cbBt;
+
+    // Wi-Fi settings section (Wifi, WifiMic, Auto)
+    UiRect lblWifiIp;
+    UiRect edWifiIp;
+    UiRect lblWifiPort;
+    UiRect edWifiPort;
+    UiRect btnWifiApply;
+    UiRect lblWifiBind;
+    UiRect cbWifiBind;
+
+    // Audio settings section
+    UiRect lblAudioTitle;
+    UiRect lblOut;
+    UiRect cbOut;
+
+    UiRect lblLoop;
+    UiRect cbLoop;
+
+    UiRect lblBufferPreset;
+    UiRect cbBufferPreset;
+
+    UiRect lblMic;
+    UiRect slMic;
+    UiRect lblMicVal;
+
+    UiRect lblSpk;
+    UiRect slSpk;
+    UiRect lblSpkVal;
+
+    UiRect chkGate;
+    UiRect chkEcho;
+    UiRect chkAutostart;
+    UiRect chkMonitor;
+
+    UiRect btnMute;
+    UiRect btnRefresh;
+    UiRect btnExportDiag;
+    UiRect btnTray;
+};
+
+inline bool shouldShowBluetoothRow(ModePref mode) {
+    return mode == ModePref::Bluetooth;
+}
+
+inline bool shouldShowWifiControls(ModePref mode) {
+    return mode == ModePref::Wifi || mode == ModePref::WifiMic || mode == ModePref::Auto;
+}
+
+inline bool shouldShowSpeakerControls(ModePref mode, bool duplexActive) {
+    return mode == ModePref::Wifi || (mode == ModePref::Auto && duplexActive);
+}
+
+inline WindowLayout computeWindowLayout(ModePref mode,
+                                        bool duplexActive,
+                                        const SetupBannerState& banner = SetupBannerState{}) {
+    WindowLayout lo;
+    lo.showBanner = banner.visible;
+    lo.showBannerVbCable = banner.needVbCable;
+    lo.showBannerAdb = banner.needAdb;
+    lo.showBt = shouldShowBluetoothRow(mode);
+    lo.showWifi = shouldShowWifiControls(mode);
+    lo.showSpeaker = shouldShowSpeakerControls(mode, duplexActive);
+    lo.showSpeakerMeter = lo.showSpeaker;
+    lo.headerHeight = lo.showSpeakerMeter ? kHeaderHeightDuplex : kHeaderHeightCompact;
+    lo.clientWidth = kClientWidth;
+
+    int y = lo.headerHeight + 12;
+
+    // Inline setup banner directly under status header
+    if (lo.showBanner) {
+        lo.bannerTop = lo.headerHeight + 6;
+        lo.bannerHeight = banner.bannerHeight;
+        lo.btnSetupRecheck = {390, lo.bannerTop + 5, 74, 24};
+
+        int rowY = lo.bannerTop + kSetupBannerHeaderHeight;
+        if (lo.showBannerVbCable) {
+            lo.btnSetupVbCable = {364, rowY + 10, 100, 26};
+            rowY += kSetupBannerRowHeight;
+        }
+        if (lo.showBannerAdb) {
+            lo.btnSetupAdb  = {310, rowY + 10, 74, 26};
+            lo.btnSetupWifi = {390, rowY + 10, 74, 26};
+        }
+
+        y = lo.bannerTop + lo.bannerHeight + kSetupBannerGapBelow;
+    }
+
+    // Connection mode section
+    lo.lblModeTitle = {18, y, 440, 20};
+    y += 24;
+    lo.rbAuto    = {16,  y, 54,  22};
+    lo.rbUsb     = {74,  y, 82,  22};
+    lo.rbWifi    = {160, y, 92,  22};
+    lo.rbWifiMic = {256, y, 106, 22};
+    lo.rbBt      = {366, y, 86,  22};
+    y += 30;
+
+    // Bluetooth device row (Bluetooth mode only)
+    if (lo.showBt) {
+        lo.lblBt = {18,  y + 4, 96,  20};
+        lo.cbBt  = {118, y,     348, 200};
+        y += 38;
+    }
+
+    // Wi-Fi settings rows (Wi-Fi / Wi-Fi Mic / Auto)
+    if (lo.showWifi) {
+        lo.lblWifiIp    = {18,  y + 4, 96,  20};
+        lo.edWifiIp     = {118, y,     142, 24};
+        lo.lblWifiPort  = {268, y + 4, 36,  20};
+        lo.edWifiPort   = {306, y,     68,  24};
+        lo.btnWifiApply = {382, y,     84,  24};
+        y += 34;
+
+        lo.lblWifiBind  = {18,  y + 4, 96,  20};
+        lo.cbWifiBind   = {118, y,     348, 200};
+        y += 38;
+    }
+
+    // Audio settings section
+    lo.lblAudioTitle = {18, y, 440, 20};
+    y += 26;
+
+    lo.lblOut = {18,  y + 4, 96,  20};
+    lo.cbOut  = {118, y,     348, 240};
+    y += 34;
+
+    if (lo.showSpeaker) {
+        lo.lblLoop = {18,  y + 4, 96,  20};
+        lo.cbLoop  = {118, y,     348, 240};
+        y += 34;
+    }
+
+    lo.lblBufferPreset = {18,  y + 4, 96,  20};
+    lo.cbBufferPreset  = {118, y,     348, 160};
+    y += 38;
+
+    lo.lblMic    = {18,  y + 4, 96,  20};
+    lo.slMic     = {118, y,     285, 26};
+    lo.lblMicVal = {410, y + 4, 56,  20};
+    y += 32;
+
+    if (lo.showSpeaker) {
+        lo.lblSpk    = {18,  y + 4, 96,  20};
+        lo.slSpk     = {118, y,     285, 26};
+        lo.lblSpkVal = {410, y + 4, 56,  20};
+        y += 32;
+    }
+
+    y += 8;
+
+    lo.chkGate = {18, y, 110, 22};
+    if (lo.showSpeaker) {
+        lo.chkEcho      = {142, y, 165, 22};
+        lo.chkAutostart = {318, y, 152, 22};
+    } else {
+        lo.chkAutostart = {142, y, 152, 22};
+    }
+    y += 28;
+
+    lo.chkMonitor = {18, y, 210, 22};
+    y += 36;
+
+    lo.btnMute       = {18,  y, 104, 32};
+    lo.btnRefresh    = {132, y, 104, 32};
+    lo.btnExportDiag = {246, y, 104, 32};
+    lo.btnTray       = {360, y, 104, 32};
+    y += 32 + 20;
+
+    lo.clientHeight = y;
+    return lo;
+}
+
+namespace detail {
+
+inline std::wstring trimCopy(const std::wstring& s) {
+    size_t start = 0;
+    while (start < s.size() && std::iswspace(s[start])) ++start;
+    size_t end = s.size();
+    while (end > start && std::iswspace(s[end - 1])) --end;
+    return s.substr(start, end - start);
+}
+
+inline std::wstring toLowerCopy(const std::wstring& s) {
+    std::wstring out = s;
+    for (auto& ch : out) {
+        ch = static_cast<wchar_t>(std::towlower(ch));
+    }
+    return out;
+}
+
+inline std::wstring shortMacSuffix4(const std::wstring& macStr) {
+    std::wstring hex;
+    hex.reserve(12);
+    for (wchar_t ch : macStr) {
+        if (std::iswxdigit(ch)) {
+            hex.push_back(static_cast<wchar_t>(std::towupper(ch)));
+        }
+    }
+    if (hex.size() > 4) {
+        return hex.substr(hex.size() - 4);
+    }
+    return hex;
+}
+
+} // namespace detail
+
+inline std::vector<std::wstring> formatBluetoothDeviceLabels(const std::vector<BtDeviceInfo>& devices) {
+    std::vector<std::wstring> baseNames;
+    baseNames.reserve(devices.size());
+    std::map<std::wstring, int> counts;
+
+    for (const auto& dev : devices) {
+        std::wstring clean = detail::trimCopy(dev.name);
+        if (clean.empty()) {
+            clean = L"蓝牙设备";
+        }
+        baseNames.push_back(clean);
+        counts[detail::toLowerCopy(clean)] += 1;
+    }
+
+    std::vector<std::wstring> labels;
+    labels.reserve(devices.size());
+    for (size_t i = 0; i < devices.size(); ++i) {
+        const std::wstring& name = baseNames[i];
+        if (counts[detail::toLowerCopy(name)] > 1) {
+            std::wstring suffix = detail::shortMacSuffix4(devices[i].macStr);
+            if (!suffix.empty()) {
+                labels.push_back(name + L" (" + suffix + L")");
+            } else {
+                labels.push_back(name + L" (" + std::to_wstring(i + 1) + L")");
+            }
+        } else {
+            labels.push_back(name);
+        }
+    }
+    return labels;
+}
+
+struct StatusCopyInput {
+    bool usbConnected = false;
+    bool wifiConnected = false;
+    bool wifiDuplexActive = false;
+    bool btConnected = false;
+    ModePref mode = ModePref::Auto;
+    bool adbReachable = false;
+    bool adbMissing = false;
+    bool usbHardwarePresent = false;
+    bool hasUsbDevice = false;
+    std::wstring activeUsbSerial;
+    std::wstring firstUsbSerial;
+    std::wstring usbDiagState;
+    std::wstring wifiPeerIp;
+    std::wstring wifiManualIp;
+    std::wstring wifiError;
+    bool wifiPortFallbackActive = false;
+    uint16_t wifiUplinkPort = UDP_UPLINK_PORT;
+    std::wstring btMacStr;
+};
+
+inline void populatePlainStatusCopy(const StatusCopyInput& in, EngineStatus& st) {
+    if (in.usbConnected) {
+        st.connected = true;
+        st.activeTransport = ActiveTransport::Usb;
+        st.duplexActive = false;
+        st.transport = L"USB 有线";
+        st.detail = L"已连接手表";
+        st.diagnosticDetail = in.activeUsbSerial.empty()
+            ? L"usb"
+            : (L"usb:" + in.activeUsbSerial);
+        return;
+    }
+
+    if (in.wifiConnected) {
+        st.connected = true;
+        st.activeTransport = in.wifiDuplexActive ? ActiveTransport::WifiDuplex : ActiveTransport::WifiMic;
+        st.duplexActive = in.wifiDuplexActive;
+        st.transport = in.wifiDuplexActive ? L"Wi-Fi 项链" : L"Wi-Fi 无外放";
+        st.detail = in.wifiDuplexActive ? L"双向音频已连接" : L"仅麦克风已连接";
+        st.diagnosticDetail = in.wifiPeerIp;
+        if (in.wifiUplinkPort != 0 && in.wifiUplinkPort != UDP_UPLINK_PORT) {
+            if (!st.diagnosticDetail.empty()) {
+                st.diagnosticDetail += L":" + std::to_wstring(in.wifiUplinkPort);
+            } else {
+                st.diagnosticDetail = L"port:" + std::to_wstring(in.wifiUplinkPort);
+            }
+        }
+        return;
+    }
+
+    if (in.btConnected) {
+        st.connected = true;
+        st.activeTransport = ActiveTransport::Bluetooth;
+        st.duplexActive = false;
+        st.transport = L"蓝牙纯麦";
+        st.detail = L"已连接手表";
+        st.diagnosticDetail = in.btMacStr;
+        return;
+    }
+
+    st.connected = false;
+    st.activeTransport = ActiveTransport::None;
+    st.duplexActive = false;
+    st.transport = L"未连接";
+    st.diagnosticDetail.clear();
+
+    if (in.mode == ModePref::Usb) {
+        if (!in.adbReachable) {
+            if (in.adbMissing) {
+                st.detail = in.usbHardwarePresent
+                    ? L"检测到 USB 底座，但未找到 adb.exe"
+                    : L"未找到 adb.exe，USB 模式需要 Android Platform-Tools";
+                st.diagnosticDetail = L"adb-missing";
+            } else {
+                st.detail = L"正在准备 USB 连接服务...";
+                st.diagnosticDetail = L"usb-bridge-starting";
+            }
+        } else if (in.hasUsbDevice) {
+            st.detail = L"已检测到 USB 手表，等待进入 USB 模式...";
+            st.diagnosticDetail = in.firstUsbSerial;
+        } else if (!in.usbDiagState.empty()) {
+            st.detail = in.usbDiagState;
+        } else {
+            st.detail = L"等待 USB 底座连接...";
+        }
+    } else if (in.mode == ModePref::Wifi || in.mode == ModePref::WifiMic) {
+        if (!in.wifiError.empty()) {
+            st.detail = in.wifiError;
+        } else {
+            if (!in.wifiManualIp.empty()) {
+                st.detail = (in.mode == ModePref::Wifi ? L"直连手表 " : L"直连手表(无外放) ")
+                          + in.wifiManualIp + L"...";
+            } else {
+                st.detail = (in.mode == ModePref::Wifi)
+                          ? L"局域网搜索手表 Wi-Fi..."
+                          : L"局域网搜索手表 Wi-Fi (无外放)...";
+            }
+            if (in.wifiPortFallbackActive && in.wifiUplinkPort >= 1024) {
+                st.detail += L" (动态端口 " + std::to_wstring(in.wifiUplinkPort) + L")";
+            }
+        }
+    } else if (in.mode == ModePref::Bluetooth) {
+        st.detail = L"等待蓝牙手表连接...";
+    } else {
+        if (in.hasUsbDevice) {
+            st.detail = L"已检测到 USB 手表 · 监听 USB / Wi-Fi...";
+            st.diagnosticDetail = in.firstUsbSerial;
+        } else if (!in.adbReachable && in.adbMissing && in.usbHardwarePresent) {
+            st.detail = L"检测到 USB 底座，但未找到 adb.exe (可改用 Wi-Fi)";
+            st.diagnosticDetail = L"adb-missing";
+        } else if (!in.usbDiagState.empty()) {
+            st.detail = in.usbDiagState;
+        } else if (!in.wifiError.empty()) {
+            st.detail = in.wifiError;
+        } else {
+            st.detail = L"自动监听 USB 底座 / Wi-Fi...";
+        }
+    }
+}
+
+} // namespace nomi
