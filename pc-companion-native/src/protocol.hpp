@@ -28,18 +28,14 @@ constexpr const char* DISCOVER_WATCH_PREFIX = "NOMI_WATCH_HELLO:";
 constexpr const char* DISCOVER_PC_PREFIX = "NOMI_PC_HERE:";
 
 enum class ModePref : int {
-    Auto = 0,     // USB priority + Wi-Fi auto (follows watch duplex flag)
+    Auto = 0, // USB priority + Wi-Fi auto (follows watch duplex flag)
     Usb = 1,
-    Wifi = 2,     // Wi-Fi duplex necklace
-    WifiMic = 3,  // Wi-Fi mic-only (no speaker playback / zero loopback)
+    Wifi = 2,    // Wi-Fi duplex necklace
+    WifiMic = 3, // Wi-Fi mic-only (no speaker playback / zero loopback)
     Bluetooth = 4
 };
 
-enum class BufferPreset : int {
-    Low = 0,
-    Balanced = 1,
-    Stable = 2
-};
+enum class BufferPreset : int { Low = 0, Balanced = 1, Stable = 2 };
 
 struct BufferPresetTuning {
     float targetMs = 14.0f;
@@ -49,24 +45,29 @@ struct BufferPresetTuning {
 inline BufferPresetTuning getBufferPresetTuning(BufferPreset preset, bool isWirelessMode) {
     if (isWirelessMode) {
         switch (preset) {
-        case BufferPreset::Low:      return {25.0f, 120u};
-        case BufferPreset::Balanced: return {45.0f, 200u};
-        case BufferPreset::Stable:   return {100.0f, 320u};
+        case BufferPreset::Low:
+            return {25.0f, 120u};
+        case BufferPreset::Balanced:
+            return {45.0f, 200u};
+        case BufferPreset::Stable:
+            return {100.0f, 320u};
         }
         return {45.0f, 200u};
     }
     switch (preset) {
-    case BufferPreset::Low:      return {10.0f, 60u};
-    case BufferPreset::Balanced: return {14.0f, 83u};
-    case BufferPreset::Stable:   return {24.0f, 120u};
+    case BufferPreset::Low:
+        return {10.0f, 60u};
+    case BufferPreset::Balanced:
+        return {14.0f, 83u};
+    case BufferPreset::Stable:
+        return {24.0f, 120u};
     }
     return {14.0f, 83u};
 }
 
 inline size_t computeMaxLatencySamples(BufferPreset preset, uint32_t srcRate, bool isWirelessMode) {
     if (preset == BufferPreset::Balanced) {
-        size_t maxLat = isWirelessMode ? (static_cast<size_t>(srcRate) / 5u)
-                                       : (static_cast<size_t>(srcRate) / 12u);
+        size_t maxLat = isWirelessMode ? (static_cast<size_t>(srcRate) / 5u) : (static_cast<size_t>(srcRate) / 12u);
         return std::max<size_t>(1024u, maxLat);
     }
     BufferPresetTuning t = getBufferPresetTuning(preset, isWirelessMode);
@@ -91,13 +92,7 @@ struct NetAdapterInfo {
     std::wstring ip;
 };
 
-enum class ActiveTransport : int {
-    None = 0,
-    Usb = 1,
-    WifiDuplex = 2,
-    WifiMic = 3,
-    Bluetooth = 4
-};
+enum class ActiveTransport : int { None = 0, Usb = 1, WifiDuplex = 2, WifiMic = 3, Bluetooth = 4 };
 
 struct EngineStatus {
     bool connected = false;

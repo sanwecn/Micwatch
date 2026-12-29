@@ -19,8 +19,7 @@ namespace nomi {
  * primary render is NOT active on the default speaker, so local monitoring must NOT
  * be suppressed.
  */
-inline bool shouldSuppressMonitorEndpoint(const std::wstring& outputDeviceId,
-                                          const std::wstring& monitorDeviceId,
+inline bool shouldSuppressMonitorEndpoint(const std::wstring& outputDeviceId, const std::wstring& monitorDeviceId,
                                           const std::wstring& defaultRenderId = L"") {
     if (outputDeviceId.empty()) {
         return false;
@@ -39,19 +38,10 @@ inline bool shouldSuppressMonitorEndpoint(const std::wstring& outputDeviceId,
  * boost and noise gate), pushes into primaryRing when pushToPrimary is true, and
  * tees the exact same processed samples into monitorRing when teeToMonitor is true.
  */
-inline void processAndTeeWatchMicPcm(const int16_t* pcm,
-                                     size_t samples,
-                                     uint32_t srcRate,
-                                     bool isWirelessMode,
-                                     float boost,
-                                     bool noiseGate,
-                                     float& gateGain,
-                                     float* pushScratch,
-                                     AudioRingBuffer& primaryRing,
-                                     AudioRingBuffer& monitorRing,
-                                     bool teeToMonitor,
-                                     float& outMicLevel,
-                                     BufferPreset preset = BufferPreset::Balanced,
+inline void processAndTeeWatchMicPcm(const int16_t* pcm, size_t samples, uint32_t srcRate, bool isWirelessMode,
+                                     float boost, bool noiseGate, float& gateGain, float* pushScratch,
+                                     AudioRingBuffer& primaryRing, AudioRingBuffer& monitorRing, bool teeToMonitor,
+                                     float& outMicLevel, BufferPreset preset = BufferPreset::Balanced,
                                      bool pushToPrimary = true) {
     if (!pcm || !pushScratch || samples == 0) return;
     if (samples > 2048) samples = 2048;
@@ -79,9 +69,8 @@ inline void processAndTeeWatchMicPcm(const int16_t* pcm,
     }
 
     outMicLevel = std::min(1.0f, rms * 3.5f);
-    size_t cap = std::min<size_t>(
-        AudioRingBuffer::kCap - 1024u,
-        computeMaxLatencySamples(preset, srcRate, isWirelessMode));
+    size_t cap =
+        std::min<size_t>(AudioRingBuffer::kCap - 1024u, computeMaxLatencySamples(preset, srcRate, isWirelessMode));
     if (pushToPrimary) {
         primaryRing.push(pushScratch, samples, cap);
     }
@@ -94,21 +83,15 @@ inline void processAndTeeWatchMicPcm(const int16_t* pcm,
  * Policy helpers governing Wi-Fi duplex WASAPI loopback pause/resume, keepalive
  * heartbeats, and echo interlock while local speaker monitoring is active.
  */
-inline bool shouldRunWifiLoopback(bool wifiConnected,
-                                  bool wifiDuplexActive,
-                                  bool localMonitorEnabled) {
+inline bool shouldRunWifiLoopback(bool wifiConnected, bool wifiDuplexActive, bool localMonitorEnabled) {
     return wifiConnected && wifiDuplexActive && !localMonitorEnabled;
 }
 
-inline bool shouldSendWifiKeepalive(bool wifiConnected,
-                                    bool wifiDuplexActive,
-                                    bool localMonitorEnabled) {
+inline bool shouldSendWifiKeepalive(bool wifiConnected, bool wifiDuplexActive, bool localMonitorEnabled) {
     return wifiConnected && (!wifiDuplexActive || localMonitorEnabled);
 }
 
-inline bool shouldBlockEchoInterlock(bool wantDuplex,
-                                     bool localMonitorEnabled,
-                                     bool echoInterlockEnabled,
+inline bool shouldBlockEchoInterlock(bool wantDuplex, bool localMonitorEnabled, bool echoInterlockEnabled,
                                      bool recentDownlinkActive) {
     return wantDuplex && !localMonitorEnabled && echoInterlockEnabled && recentDownlinkActive;
 }

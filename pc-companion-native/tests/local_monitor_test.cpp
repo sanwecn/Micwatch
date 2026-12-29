@@ -34,9 +34,8 @@ void testProcessedPcmTeeingAndIndependentResamplers() {
 
     // 1. Monitoring inactive: only primaryRing receives samples
     float lvlInactive = 0.0f;
-    nomi::processAndTeeWatchMicPcm(
-        pcm, 480, 48000, false, 1.5f, false,
-        gateGain, scratch, primaryRing, monitorRing, false, lvlInactive);
+    nomi::processAndTeeWatchMicPcm(pcm, 480, 48000, false, 1.5f, false, gateGain, scratch, primaryRing, monitorRing,
+                                   false, lvlInactive);
 
     assert(primaryRing.available() == 480);
     assert(monitorRing.available() == 0);
@@ -48,9 +47,8 @@ void testProcessedPcmTeeingAndIndependentResamplers() {
     // 2. Monitoring active with boost + noise gate: both rings receive identical processed samples
     float lvlActive = 0.0f;
     gateGain = 0.5f;
-    nomi::processAndTeeWatchMicPcm(
-        pcm, 480, 48000, false, 1.8f, true,
-        gateGain, scratch, primaryRing, monitorRing, true, lvlActive);
+    nomi::processAndTeeWatchMicPcm(pcm, 480, 48000, false, 1.8f, true, gateGain, scratch, primaryRing, monitorRing,
+                                   true, lvlActive);
 
     assert(primaryRing.available() == 480);
     assert(monitorRing.available() == 480);
@@ -67,10 +65,8 @@ void testProcessedPcmTeeingAndIndependentResamplers() {
     primaryRing.clear();
     monitorRing.clear();
     float lvlPaused = 0.0f;
-    nomi::processAndTeeWatchMicPcm(
-        pcm, 480, 48000, false, 1.0f, false,
-        gateGain, scratch, primaryRing, monitorRing, true, lvlPaused,
-        nomi::BufferPreset::Balanced, /*pushToPrimary=*/false);
+    nomi::processAndTeeWatchMicPcm(pcm, 480, 48000, false, 1.0f, false, gateGain, scratch, primaryRing, monitorRing,
+                                   true, lvlPaused, nomi::BufferPreset::Balanced, /*pushToPrimary=*/false);
     assert(primaryRing.available() == 0);
     assert(monitorRing.available() == 480);
 
@@ -83,9 +79,8 @@ void testProcessedPcmTeeingAndIndependentResamplers() {
     monitorRing.clear();
     float gateBefore = gateGain;
     float lvlQuiet = 0.0f;
-    nomi::processAndTeeWatchMicPcm(
-        quietPcm, 480, 48000, true, 1.0f, true,
-        gateGain, scratch, primaryRing, monitorRing, true, lvlQuiet);
+    nomi::processAndTeeWatchMicPcm(quietPcm, 480, 48000, true, 1.0f, true, gateGain, scratch, primaryRing, monitorRing,
+                                   true, lvlQuiet);
 
     assert(gateGain < gateBefore);
     assert(primaryRing.available() == 480);
@@ -100,9 +95,8 @@ void testProcessedPcmTeeingAndIndependentResamplers() {
     gateGain = 1.0f;
     for (int f = 0; f < 4; ++f) {
         float lvl = 0.0f;
-        nomi::processAndTeeWatchMicPcm(
-            pcm, 480, 48000, false, 1.0f, false,
-            gateGain, scratch, primaryRing, monitorRing, true, lvl);
+        nomi::processAndTeeWatchMicPcm(pcm, 480, 48000, false, 1.0f, false, gateGain, scratch, primaryRing, monitorRing,
+                                       true, lvl);
     }
     assert(primaryRing.available() == 1920);
     assert(monitorRing.available() == 1920);
@@ -174,10 +168,8 @@ public:
     std::wstring monitorDeviceId;
 
     void syncWifiLoopback() {
-        bool shouldRun = nomi::shouldRunWifiLoopback(
-            wifiConnected.load(),
-            wifiDuplexActive.load(),
-            localMonitorEnabled.load());
+        bool shouldRun =
+            nomi::shouldRunWifiLoopback(wifiConnected.load(), wifiDuplexActive.load(), localMonitorEnabled.load());
         if (shouldRun && !wifiLoopbackRunning) {
             wifiLoopbackRunning = true;
             ++startLoopbackCount;
@@ -212,21 +204,15 @@ public:
     }
 
     void onWifiTickKeepalive() {
-        if (nomi::shouldSendWifiKeepalive(
-                wifiConnected.load(),
-                wifiDuplexActive.load(),
-                localMonitorEnabled.load())) {
+        if (nomi::shouldSendWifiKeepalive(wifiConnected.load(), wifiDuplexActive.load(), localMonitorEnabled.load())) {
             ++keepaliveCount;
             events.push_back("keepalive");
         }
     }
 
     bool isEchoBlocked(bool recentDownlink) const {
-        return nomi::shouldBlockEchoInterlock(
-            wifiDuplexActive.load(),
-            localMonitorEnabled.load(),
-            echoInterlock.load(),
-            recentDownlink);
+        return nomi::shouldBlockEchoInterlock(wifiDuplexActive.load(), localMonitorEnabled.load(), echoInterlock.load(),
+                                              recentDownlink);
     }
 
     void setLocalMonitor(bool enabled, const std::wstring& devId = L"") {

@@ -17,8 +17,7 @@ struct NamedRect {
 };
 
 bool rectsOverlap(const nomi::UiRect& a, const nomi::UiRect& b) {
-    return a.x < (b.x + b.w) && (a.x + a.w) > b.x &&
-           a.y < (b.y + b.h) && (a.y + a.h) > b.y;
+    return a.x < (b.x + b.w) && (a.x + a.w) > b.x && a.y < (b.y + b.h) && (a.y + a.h) > b.y;
 }
 
 bool containsSubstring(const std::wstring& hay, const std::wstring& needle) {
@@ -27,24 +26,20 @@ bool containsSubstring(const std::wstring& hay, const std::wstring& needle) {
 
 void assertNoForbiddenJargon(const std::wstring& text) {
     const std::vector<std::wstring> forbidden = {
-        L"WASAPI", L"Native C++20", L"5037", L"SPP", L"WinUSB",
-        L"0 adb.exe", L"ADB", L"127.0.0.1", L"AA:BB:CC:DD:EE:FF", L"WATCH123456"
-    };
+        L"WASAPI",    L"Native C++20",      L"5037",       L"SPP", L"WinUSB", L"0 adb.exe", L"ADB",
+        L"127.0.0.1", L"AA:BB:CC:DD:EE:FF", L"WATCH123456"};
     for (const auto& token : forbidden) {
         assert(!containsSubstring(text, token));
     }
 }
 
-void verifyLayoutGeometry(nomi::ModePref mode,
-                          bool duplexActive,
+void verifyLayoutGeometry(nomi::ModePref mode, bool duplexActive,
                           const nomi::SetupBannerState& banner = nomi::SetupBannerState{}) {
     const nomi::WindowLayout lo = nomi::computeWindowLayout(mode, duplexActive, banner);
     assert(lo.clientWidth == nomi::kClientWidth);
     assert(lo.clientHeight > lo.headerHeight);
 
-    auto visualCombo = [](const nomi::UiRect& r) {
-        return nomi::UiRect{r.x, r.y, r.w, nomi::kComboVisualHeight};
-    };
+    auto visualCombo = [](const nomi::UiRect& r) { return nomi::UiRect{r.x, r.y, r.w, nomi::kComboVisualHeight}; };
 
     std::vector<NamedRect> visible = {
         {"lblModeTitle", lo.lblModeTitle},
@@ -112,8 +107,8 @@ void verifyLayoutGeometry(nomi::ModePref mode,
         for (size_t j = i + 1; j < visible.size(); ++j) {
             if (rectsOverlap(visible[i].rect, visible[j].rect)) {
                 std::fprintf(stderr, "OVERLAP in mode=%d duplex=%d banner=%d between %s and %s\n",
-                             static_cast<int>(mode), duplexActive ? 1 : 0, banner.missingCount,
-                             visible[i].name, visible[j].name);
+                             static_cast<int>(mode), duplexActive ? 1 : 0, banner.missingCount, visible[i].name,
+                             visible[j].name);
                 assert(false);
             }
         }
@@ -181,8 +176,8 @@ void testModeVisibilityAndLayout() {
     }
 
     // 6. Verify non-overlapping layout WITH 1-row and 2-row setup banners across all modes
-    for (nomi::ModePref m : {nomi::ModePref::Auto, nomi::ModePref::Usb, nomi::ModePref::Wifi,
-                             nomi::ModePref::WifiMic, nomi::ModePref::Bluetooth}) {
+    for (nomi::ModePref m : {nomi::ModePref::Auto, nomi::ModePref::Usb, nomi::ModePref::Wifi, nomi::ModePref::WifiMic,
+                             nomi::ModePref::Bluetooth}) {
         auto bVb = nomi::computeSetupBannerState(m, false, false);
         auto bBoth = nomi::computeSetupBannerState(m, false, true);
         verifyLayoutGeometry(m, false, bVb);
@@ -192,7 +187,8 @@ void testModeVisibilityAndLayout() {
         }
     }
 
-    std::printf("[PASS] Mode visibility and non-overlapping layout across all 5 modes, Auto duplex, and setup banners\n");
+    std::printf(
+        "[PASS] Mode visibility and non-overlapping layout across all 5 modes, Auto duplex, and setup banners\n");
 }
 
 void testBluetoothDeviceLabels() {
@@ -284,8 +280,8 @@ void testPlainStatusCopyAndStructuredFields() {
         assertNoForbiddenJargon(st.detail);
     }
 
-    for (nomi::ModePref m : {nomi::ModePref::Auto, nomi::ModePref::Usb, nomi::ModePref::Wifi,
-                             nomi::ModePref::WifiMic, nomi::ModePref::Bluetooth}) {
+    for (nomi::ModePref m : {nomi::ModePref::Auto, nomi::ModePref::Usb, nomi::ModePref::Wifi, nomi::ModePref::WifiMic,
+                             nomi::ModePref::Bluetooth}) {
         for (bool adbReachable : {false, true}) {
             for (bool hasUsb : {false, true}) {
                 nomi::StatusCopyInput in;

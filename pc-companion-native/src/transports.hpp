@@ -35,19 +35,16 @@
 namespace nomi {
 
 // {00001101-0000-1000-8000-00805F9B34FB} - Standard Bluetooth Serial Port Profile UUID
-static const GUID kSppServiceUuid = {
-    0x00001101, 0x0000, 0x1000, {0x80, 0x00, 0x00, 0x80, 0x5F, 0x9B, 0x34, 0xFB}
-};
+static const GUID kSppServiceUuid = {0x00001101, 0x0000, 0x1000, {0x80, 0x00, 0x00, 0x80, 0x5F, 0x9B, 0x34, 0xFB}};
 
 // {F72FE0D4-CBCB-407D-8814-9ED673D0DD6B} - Standard Android WinUSB ADB Device Interface GUID
 static const GUID kAdbWinUsbInterfaceGuid = {
-    0xF72FE0D4, 0xCBCB, 0x407D, {0x88, 0x14, 0x9E, 0xD6, 0x73, 0xD0, 0xDD, 0x6B}
-};
+    0xF72FE0D4, 0xCBCB, 0x407D, {0x88, 0x14, 0x9E, 0xD6, 0x73, 0xD0, 0xDD, 0x6B}};
 
 inline std::vector<std::wstring> listPresentAdbUsbDevicePaths() {
     std::vector<std::wstring> paths;
-    HDEVINFO hDevInfo = SetupDiGetClassDevsW(
-        &kAdbWinUsbInterfaceGuid, nullptr, nullptr, DIGCF_PRESENT | DIGCF_DEVICEINTERFACE);
+    HDEVINFO hDevInfo =
+        SetupDiGetClassDevsW(&kAdbWinUsbInterfaceGuid, nullptr, nullptr, DIGCF_PRESENT | DIGCF_DEVICEINTERFACE);
     if (hDevInfo == INVALID_HANDLE_VALUE) return paths;
 
     SP_DEVICE_INTERFACE_DATA ifData{};
@@ -130,14 +127,8 @@ inline int resetAllAdbWinUsbPipes() {
     int resetCount = 0;
     if (pInit && pFree && pResetPipe) {
         for (const auto& path : paths) {
-            HANDLE hDev = CreateFileW(
-                path.c_str(),
-                GENERIC_READ | GENERIC_WRITE,
-                FILE_SHARE_READ | FILE_SHARE_WRITE,
-                nullptr,
-                OPEN_EXISTING,
-                FILE_FLAG_OVERLAPPED,
-                nullptr);
+            HANDLE hDev = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                      nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr);
             if (hDev == INVALID_HANDLE_VALUE) continue;
 
             void* hUsb = nullptr;
@@ -150,8 +141,10 @@ inline int resetAllAdbWinUsbPipes() {
                         for (uint8_t i = 0; i < ifDesc.bNumEndpoints; ++i) {
                             WinUsbPipeInfo pi{};
                             if (pQueryPipe(hUsb, 0, i, &pi) && pi.PipeType == 2) {
-                                if (pi.PipeId & 0x80) bulkIn.push_back(pi.PipeId);
-                                else bulkOut.push_back(pi.PipeId);
+                                if (pi.PipeId & 0x80)
+                                    bulkIn.push_back(pi.PipeId);
+                                else
+                                    bulkOut.push_back(pi.PipeId);
                             }
                         }
                     }
@@ -176,7 +169,8 @@ inline int resetAllAdbWinUsbPipes() {
                                     OVERLAPPED ov{};
                                     ov.hEvent = hEv;
                                     ULONG rd = 0;
-                                    BOOL ok = pReadPipe(hUsb, ep, trash.data(), static_cast<ULONG>(trash.size()), &rd, &ov);
+                                    BOOL ok =
+                                        pReadPipe(hUsb, ep, trash.data(), static_cast<ULONG>(trash.size()), &rd, &ov);
                                     if (!ok) {
                                         DWORD err = GetLastError();
                                         if (err == ERROR_IO_PENDING) {
@@ -229,14 +223,9 @@ inline int resetAllAdbWinUsbPipes() {
                             uint8_t payload[7] = {'h', 'o', 's', 't', ':', ':', '\0'};
                             uint32_t sum = 0;
                             for (uint8_t b : payload) sum += b;
-                            uint32_t hdrWords[6] = {
-                                0x4E584E43u,
-                                0x01000000u,
-                                0x00040000u,
-                                static_cast<uint32_t>(sizeof(payload)),
-                                sum,
-                                0x4E584E43u ^ 0xFFFFFFFFu
-                            };
+                            uint32_t hdrWords[6] = {0x4E584E43u, 0x01000000u,
+                                                    0x00040000u, static_cast<uint32_t>(sizeof(payload)),
+                                                    sum,         0x4E584E43u ^ 0xFFFFFFFFu};
                             uint8_t hdrBytes[24];
                             std::memcpy(hdrBytes, hdrWords, 24);
                             if (writeOut(bulkOut[0], hdrBytes, 24)) {
@@ -316,7 +305,8 @@ inline std::wstring getConfigDir() {
 
 inline std::string loadLastWatchIp() {
     std::wstring path = getConfigDir() + L"\\last_ip.txt";
-    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL,
+                           nullptr);
     if (h == INVALID_HANDLE_VALUE) return "";
     char buf[128]{};
     DWORD rd = 0;
@@ -346,7 +336,10 @@ class FramedStreamParser {
 public:
     static constexpr size_t kBufSize = 8192;
 
-    void reset() { head_ = 0; tail_ = 0; }
+    void reset() {
+        head_ = 0;
+        tail_ = 0;
+    }
 
     struct Packet {
         uint8_t type = 0;
@@ -421,9 +414,8 @@ private:
 inline std::vector<BtDeviceInfo> listPairedBluetoothDevices() {
     std::vector<BtDeviceInfo> out;
     HKEY hRoot = nullptr;
-    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE,
-                      L"SYSTEM\\CurrentControlSet\\Services\\BTHPORT\\Parameters\\Devices",
-                      0, KEY_READ, &hRoot) != ERROR_SUCCESS) {
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Services\\BTHPORT\\Parameters\\Devices", 0,
+                      KEY_READ, &hRoot) != ERROR_SUCCESS) {
         return out;
     }
 
@@ -441,21 +433,24 @@ inline std::vector<BtDeviceInfo> listPairedBluetoothDevices() {
         for (DWORD i = 0; i < 12; ++i) {
             wchar_t c = subName[i];
             uint64_t nib = 0;
-            if (c >= L'0' && c <= L'9') nib = c - L'0';
-            else if (c >= L'a' && c <= L'f') nib = 10 + (c - L'a');
-            else if (c >= L'A' && c <= L'F') nib = 10 + (c - L'A');
-            else { validHex = false; break; }
+            if (c >= L'0' && c <= L'9')
+                nib = c - L'0';
+            else if (c >= L'a' && c <= L'f')
+                nib = 10 + (c - L'a');
+            else if (c >= L'A' && c <= L'F')
+                nib = 10 + (c - L'A');
+            else {
+                validHex = false;
+                break;
+            }
             addr = (addr << 4) | nib;
         }
         if (!validHex) continue;
 
         wchar_t macBuf[32];
-        swprintf_s(macBuf, L"%02X:%02X:%02X:%02X:%02X:%02X",
-                   static_cast<unsigned>((addr >> 40) & 0xFF),
-                   static_cast<unsigned>((addr >> 32) & 0xFF),
-                   static_cast<unsigned>((addr >> 24) & 0xFF),
-                   static_cast<unsigned>((addr >> 16) & 0xFF),
-                   static_cast<unsigned>((addr >> 8) & 0xFF),
+        swprintf_s(macBuf, L"%02X:%02X:%02X:%02X:%02X:%02X", static_cast<unsigned>((addr >> 40) & 0xFF),
+                   static_cast<unsigned>((addr >> 32) & 0xFF), static_cast<unsigned>((addr >> 24) & 0xFF),
+                   static_cast<unsigned>((addr >> 16) & 0xFF), static_cast<unsigned>((addr >> 8) & 0xFF),
                    static_cast<unsigned>(addr & 0xFF));
 
         std::wstring devName = macBuf;
@@ -495,20 +490,13 @@ inline std::vector<NetAdapterInfo> listLocalIpv4Adapters() {
     std::vector<NetAdapterInfo> out;
     ULONG bufLen = 16384;
     std::vector<uint8_t> buf(bufLen);
-    DWORD ret = GetAdaptersAddresses(
-        AF_INET,
-        GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER,
-        nullptr,
-        reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buf.data()),
-        &bufLen);
+    DWORD ret =
+        GetAdaptersAddresses(AF_INET, GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER,
+                             nullptr, reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buf.data()), &bufLen);
     if (ret == ERROR_BUFFER_OVERFLOW && bufLen > 0) {
         buf.resize(bufLen);
-        ret = GetAdaptersAddresses(
-            AF_INET,
-            GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER,
-            nullptr,
-            reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buf.data()),
-            &bufLen);
+        ret = GetAdaptersAddresses(AF_INET, GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER,
+                                   nullptr, reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buf.data()), &bufLen);
     }
     if (ret != NO_ERROR) {
         return out;
@@ -518,9 +506,8 @@ inline std::vector<NetAdapterInfo> listLocalIpv4Adapters() {
     for (auto* aa = addrs; aa != nullptr; aa = aa->Next) {
         if (aa->OperStatus != IfOperStatusUp) continue;
         if (aa->IfType == IF_TYPE_SOFTWARE_LOOPBACK) continue;
-        std::wstring name = (aa->FriendlyName && aa->FriendlyName[0] != L'\0')
-                          ? std::wstring(aa->FriendlyName)
-                          : L"Network Adapter";
+        std::wstring name =
+            (aa->FriendlyName && aa->FriendlyName[0] != L'\0') ? std::wstring(aa->FriendlyName) : L"Network Adapter";
         for (auto* ua = aa->FirstUnicastAddress; ua != nullptr; ua = ua->Next) {
             if (!ua->Address.lpSockaddr || ua->Address.lpSockaddr->sa_family != AF_INET) continue;
             auto* sin = reinterpret_cast<sockaddr_in*>(ua->Address.lpSockaddr);
@@ -605,8 +592,7 @@ public:
         audio_.setNotificationWindow(hwnd, audioDevicesChangedMsg);
     }
 
-    void refreshDevices(std::vector<AudioDeviceInfo>& outputs,
-                        std::vector<AudioDeviceInfo>& loopbacks,
+    void refreshDevices(std::vector<AudioDeviceInfo>& outputs, std::vector<AudioDeviceInfo>& loopbacks,
                         std::vector<BtDeviceInfo>& btDevices) {
         bool vbCableFound = false;
         audio_.enumerateDevices(outputs, loopbacks, vbCableFound);
@@ -741,9 +727,7 @@ public:
         }
     }
 
-    void setOutputDevice(const std::wstring& devId) {
-        audio_.setOutputDevice(devId);
-    }
+    void setOutputDevice(const std::wstring& devId) { audio_.setOutputDevice(devId); }
 
     void setLoopbackDevice(const std::wstring& devId) {
         {
@@ -796,9 +780,7 @@ public:
         notifyStateChanged();
     }
 
-    bool isLocalMonitorEnabled() const {
-        return localMonitorEnabled_.load(std::memory_order_acquire);
-    }
+    bool isLocalMonitorEnabled() const { return localMonitorEnabled_.load(std::memory_order_acquire); }
 
     void setBluetoothTarget(uint64_t btAddr, const std::wstring& macStr) {
         {
@@ -952,9 +934,7 @@ public:
         return st;
     }
 
-    std::vector<DiagEvent> getDiagnosticEvents() const {
-        return diag_.snapshot();
-    }
+    std::vector<DiagEvent> getDiagnosticEvents() const { return diag_.snapshot(); }
 
 private:
     void notifyStateChanged() const {
@@ -1021,7 +1001,8 @@ private:
                 if (sel > 0 && FD_ISSET(s, &wfds) && !FD_ISSET(s, &efds)) {
                     int soErr = 0;
                     int soLen = sizeof(soErr);
-                    if (getsockopt(s, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&soErr), &soLen) == 0 && soErr == 0) {
+                    if (getsockopt(s, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&soErr), &soLen) == 0 &&
+                        soErr == 0) {
                         connected = true;
                     }
                 }
@@ -1121,7 +1102,8 @@ private:
             if (hFind != INVALID_HANDLE_VALUE) {
                 do {
                     if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
-                        candidates.push_back(lad + L"\\Microsoft\\WinGet\\Packages\\" + fd.cFileName + L"\\platform-tools\\adb.exe");
+                        candidates.push_back(lad + L"\\Microsoft\\WinGet\\Packages\\" + fd.cFileName +
+                                             L"\\platform-tools\\adb.exe");
                     }
                 } while (FindNextFileW(hFind, &fd));
                 FindClose(hFind);
@@ -1163,8 +1145,8 @@ private:
         STARTUPINFOW si{};
         si.cb = sizeof(si);
         PROCESS_INFORMATION pi{};
-        if (CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE,
-                           CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+        if (CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si,
+                           &pi)) {
             if (adbMissing_.exchange(false)) {
                 notifyStateChanged();
             }
@@ -1231,8 +1213,8 @@ private:
                     size_t start = 0;
                     while (start < payload.size()) {
                         size_t nl = payload.find('\n', start);
-                        std::string line = (nl == std::string::npos)
-                            ? payload.substr(start) : payload.substr(start, nl - start);
+                        std::string line =
+                            (nl == std::string::npos) ? payload.substr(start) : payload.substr(start, nl - start);
                         start = (nl == std::string::npos) ? payload.size() : nl + 1;
                         if (line.empty()) continue;
                         size_t tab = line.find('\t');
@@ -1281,8 +1263,8 @@ private:
                                 usbDiagState_ = diag;
                             }
                         }
-                        if (!activeUsbSerial_.empty()
-                            && std::find(foundUsb.begin(), foundUsb.end(), activeUsbSerial_) == foundUsb.end()) {
+                        if (!activeUsbSerial_.empty() &&
+                            std::find(foundUsb.begin(), foundUsb.end(), activeUsbSerial_) == foundUsb.end()) {
                             activeGone = true;
                         }
                     }
@@ -1338,7 +1320,8 @@ private:
 
             if (forceAdbRestartRequested_.exchange(false)) {
                 if (!usbConnected_.load()) {
-                    if ((hasOfflineUsb_.load() || usbPresent) && (adbReachable_.load() || !findAdbExecutable().empty())) {
+                    if ((hasOfflineUsb_.load() || usbPresent) &&
+                        (adbReachable_.load() || !findAdbExecutable().empty())) {
                         {
                             std::lock_guard<std::mutex> lk(statusMtx_);
                             usbDiagState_ = L"正在重置 USB 连接通道...";
@@ -1466,8 +1449,8 @@ private:
                 if (trySock == INVALID_SOCKET) {
                     break;
                 }
-                bool ready = adbSendRequest(trySock, "host:transport:" + serial)
-                          && adbSendRequest(trySock, "tcp:" + std::to_string(TCP_USB_PORT));
+                bool ready = adbSendRequest(trySock, "host:transport:" + serial) &&
+                             adbSendRequest(trySock, "tcp:" + std::to_string(TCP_USB_PORT));
                 if (ready) {
                     s = trySock;
                     connectedSerial = serial;
@@ -1556,9 +1539,9 @@ private:
             }
             if (verified) {
                 ModePref curMode = mode_.load(std::memory_order_acquire);
-                bool expected = usbExpectedDisconnect_.exchange(false, std::memory_order_acq_rel)
-                             || !running_.load(std::memory_order_acquire)
-                             || (curMode != ModePref::Auto && curMode != ModePref::Usb);
+                bool expected = usbExpectedDisconnect_.exchange(false, std::memory_order_acq_rel) ||
+                                !running_.load(std::memory_order_acquire) ||
+                                (curMode != ModePref::Auto && curMode != ModePref::Usb);
                 lastDisconnectExpected_.store(expected, std::memory_order_release);
                 bool prevUsb = usbConnected_.exchange(false, std::memory_order_acq_rel);
                 micLevel_.store(0.0f);
@@ -1584,20 +1567,14 @@ private:
 
         ULONG bufLen = 16384;
         std::vector<uint8_t> buf(bufLen);
-        DWORD ret = GetAdaptersAddresses(
-            AF_INET,
-            GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER,
-            nullptr,
-            reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buf.data()),
-            &bufLen);
+        DWORD ret =
+            GetAdaptersAddresses(AF_INET, GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER,
+                                 nullptr, reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buf.data()), &bufLen);
         if (ret == ERROR_BUFFER_OVERFLOW && bufLen > 0) {
             buf.resize(bufLen);
-            ret = GetAdaptersAddresses(
-                AF_INET,
-                GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER,
-                nullptr,
-                reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buf.data()),
-                &bufLen);
+            ret = GetAdaptersAddresses(AF_INET,
+                                       GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER,
+                                       nullptr, reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buf.data()), &bufLen);
         }
         if (ret == NO_ERROR) {
             auto* addrs = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buf.data());
@@ -1629,8 +1606,8 @@ private:
     void sleepWifiCancellable(int totalMs, uint32_t expectedBindSeq) const {
         constexpr int kSliceMs = 50;
         int remaining = totalMs;
-        while (remaining > 0 && running_.load(std::memory_order_acquire)
-               && wifiBindSeq_.load(std::memory_order_acquire) == expectedBindSeq) {
+        while (remaining > 0 && running_.load(std::memory_order_acquire) &&
+               wifiBindSeq_.load(std::memory_order_acquire) == expectedBindSeq) {
             int step = (remaining < kSliceMs) ? remaining : kSliceMs;
             Sleep(static_cast<DWORD>(step));
             remaining -= step;
@@ -1679,8 +1656,8 @@ private:
             if (bind(s, reinterpret_cast<sockaddr*>(&bindAddr), sizeof(bindAddr)) != 0) {
                 int wsaErr = WSAGetLastError();
                 diag_.record(DiagSeverity::Warn, L"WIFI", L"UDP_DISC_BIND_FAIL",
-                             L"port " + std::to_wstring(UDP_DISCOVERY_PORT)
-                             + L" WSA=" + std::to_wstring(wsaErr) + L" (using ephemeral port)",
+                             L"port " + std::to_wstring(UDP_DISCOVERY_PORT) + L" WSA=" + std::to_wstring(wsaErr) +
+                                 L" (using ephemeral port)",
                              DiagRingBuffer::kDefaultRetryCooldownMs);
                 if (!bindIp.empty()) {
                     bindAddr.sin_port = htons(0);
@@ -1692,11 +1669,11 @@ private:
             ULONGLONG lastProbeMs = 0;
             uint32_t lastProbeSeq = wifiProbeSeq_.load(std::memory_order_acquire);
 
-            while (running_.load(std::memory_order_acquire)
-                   && wifiBindSeq_.load(std::memory_order_acquire) == bindSeq) {
+            while (running_.load(std::memory_order_acquire) &&
+                   wifiBindSeq_.load(std::memory_order_acquire) == bindSeq) {
                 ModePref m = mode_.load();
-                bool allowWifi = (m == ModePref::Wifi) || (m == ModePref::WifiMic)
-                              || (m == ModePref::Auto && !usbConnected_.load());
+                bool allowWifi =
+                    (m == ModePref::Wifi) || (m == ModePref::WifiMic) || (m == ModePref::Auto && !usbConnected_.load());
                 bool needDiscovery = allowWifi && !wifiConnected_.load();
 
                 if (!needDiscovery) {
@@ -1713,9 +1690,8 @@ private:
                 }
                 uint16_t activePort = activeWifiUplinkPort_.load(std::memory_order_acquire);
                 uint16_t advertisedPort = (activePort >= 1024) ? activePort : configuredPort;
-                std::string pcHello = std::string(DISCOVER_PC_PREFIX)
-                                    + std::to_string(advertisedPort) + ":"
-                                    + std::to_string(UDP_DOWNLINK_PORT);
+                std::string pcHello = std::string(DISCOVER_PC_PREFIX) + std::to_string(advertisedPort) + ":" +
+                                      std::to_string(UDP_DOWNLINK_PORT);
 
                 uint32_t curProbeSeq = wifiProbeSeq_.load(std::memory_order_acquire);
                 bool forceProbe = (curProbeSeq != lastProbeSeq);
@@ -1800,19 +1776,17 @@ private:
     }
 
     void syncWifiLoopbackLocked() {
-        bool shouldRun = shouldRunWifiLoopback(
-            wifiConnected_.load(std::memory_order_acquire),
-            wifiDuplexActive_.load(std::memory_order_acquire),
-            localMonitorEnabled_.load(std::memory_order_acquire));
+        bool shouldRun = shouldRunWifiLoopback(wifiConnected_.load(std::memory_order_acquire),
+                                               wifiDuplexActive_.load(std::memory_order_acquire),
+                                               localMonitorEnabled_.load(std::memory_order_acquire));
         if (shouldRun && !wifiLoopbackRunning_) {
             std::wstring lbId;
             {
                 std::lock_guard<std::mutex> lk(cfgMtx_);
                 lbId = loopbackDeviceId_;
             }
-            audio_.startLoopback(lbId, [this](const int16_t* pcm, size_t cnt, float rms) {
-                onLoopbackFrame(pcm, cnt, rms);
-            });
+            audio_.startLoopback(lbId,
+                                 [this](const int16_t* pcm, size_t cnt, float rms) { onLoopbackFrame(pcm, cnt, rms); });
             wifiLoopbackRunning_ = true;
         } else if (!shouldRun && wifiLoopbackRunning_) {
             audio_.stopLoopback();
@@ -1876,26 +1850,20 @@ private:
             std::memcpy(pkt + 6, payload, copyLen);
         }
         int totalLen = static_cast<int>(6 + copyLen);
-        int sent = sendto(s, reinterpret_cast<const char*>(pkt), totalLen, 0,
-                          reinterpret_cast<const sockaddr*>(&dst), sizeof(dst));
+        int sent = sendto(s, reinterpret_cast<const char*>(pkt), totalLen, 0, reinterpret_cast<const sockaddr*>(&dst),
+                          sizeof(dst));
         return sent == totalLen;
     }
 
-    void handleWatchMicPacket(uint8_t type, const uint8_t* payload, size_t payloadBytes,
-                              uint8_t srKhz, uint32_t defaultSampleRate, bool wirelessBuffer,
-                              bool isMuted) {
+    void handleWatchMicPacket(uint8_t type, const uint8_t* payload, size_t payloadBytes, uint8_t srKhz,
+                              uint32_t defaultSampleRate, bool wirelessBuffer, bool isMuted) {
         if (type == TYPE_MIC_AUDIO && payload && payloadBytes >= 2) {
             audio_.setTelemetrySuppressed(isMuted);
             uint32_t sr = (srKhz > 0) ? (static_cast<uint32_t>(srKhz) * 1000u) : defaultSampleRate;
             float lvl = 0.0f;
-            audio_.pushWatchMicPcm(
-                reinterpret_cast<const int16_t*>(payload),
-                payloadBytes / 2,
-                sr,
-                wirelessBuffer,
-                micGain_.load(std::memory_order_relaxed),
-                noiseGate_.load(std::memory_order_relaxed),
-                lvl);
+            audio_.pushWatchMicPcm(reinterpret_cast<const int16_t*>(payload), payloadBytes / 2, sr, wirelessBuffer,
+                                   micGain_.load(std::memory_order_relaxed), noiseGate_.load(std::memory_order_relaxed),
+                                   lvl);
             micLevel_.store(lvl, std::memory_order_relaxed);
         } else if (type == TYPE_HEARTBEAT) {
             audio_.setTelemetrySuppressed(true);
@@ -1918,16 +1886,15 @@ private:
     }
 
     void onLoopbackFrame(const int16_t* pcm16k, size_t samples, float rms) {
-        if (!wifiConnected_.load() || !wifiDuplexActive_.load()
-            || localMonitorEnabled_.load(std::memory_order_acquire)) return;
+        if (!wifiConnected_.load() || !wifiDuplexActive_.load() || localMonitorEnabled_.load(std::memory_order_acquire))
+            return;
         SOCKET s = INVALID_SOCKET;
         sockaddr_in dst{};
         if (!resolveWifiDownlinkTarget(s, dst)) return;
 
         ULONGLONG now = GetTickCount64();
         if (pcm16k && samples == 320 && rms > 0.0045f) {
-            sendWifiDownlinkPacket(s, dst, TYPE_SPK_AUDIO, 0,
-                                   reinterpret_cast<const uint8_t*>(pcm16k), 640);
+            sendWifiDownlinkPacket(s, dst, TYPE_SPK_AUDIO, 0, reinterpret_cast<const uint8_t*>(pcm16k), 640);
             lastDownlinkActiveMs_.store(now, std::memory_order_relaxed);
             lastDownlinkSentMs_.store(now, std::memory_order_relaxed);
             spkLevel_.store(std::min(1.0f, rms * 4.2f), std::memory_order_relaxed);
@@ -1969,8 +1936,7 @@ private:
                 wifiPortFallbackActive_.store(false, std::memory_order_release);
                 setWifiError(L"Wi-Fi 上行 Socket 创建失败 (WSA " + std::to_wstring(err) + L")");
                 diag_.record(DiagSeverity::Error, L"WIFI", L"UDP_SOCKET_FAIL",
-                             L"uplink socket WSA=" + std::to_wstring(err),
-                             DiagRingBuffer::kDefaultRetryCooldownMs);
+                             L"uplink socket WSA=" + std::to_wstring(err), DiagRingBuffer::kDefaultRetryCooldownMs);
                 sleepWifiCancellable(1000, bindSeq);
                 continue;
             }
@@ -1986,8 +1952,7 @@ private:
                 activeWifiUplinkPort_.store(0, std::memory_order_release);
                 wifiPortFallbackActive_.store(false, std::memory_order_release);
                 setWifiError(L"Wi-Fi 绑定网卡 IP 无效: " + utf8ToWide(bindIp));
-                diag_.record(DiagSeverity::Error, L"WIFI", L"UDP_BIND_IP_INVALID",
-                             L"bindIp=" + utf8ToWide(bindIp),
+                diag_.record(DiagSeverity::Error, L"WIFI", L"UDP_BIND_IP_INVALID", L"bindIp=" + utf8ToWide(bindIp),
                              DiagRingBuffer::kDefaultRetryCooldownMs);
                 sleepWifiCancellable(1000, bindSeq);
                 continue;
@@ -1998,8 +1963,8 @@ private:
             if (bind(s, reinterpret_cast<sockaddr*>(&bindAddr), sizeof(bindAddr)) != 0) {
                 int firstErr = WSAGetLastError();
                 diag_.record(DiagSeverity::Warn, L"WIFI", L"UDP_PORT_FALLBACK",
-                             L"port " + std::to_wstring(desiredPort)
-                             + L" WSA=" + std::to_wstring(firstErr) + L" (trying ephemeral port)",
+                             L"port " + std::to_wstring(desiredPort) + L" WSA=" + std::to_wstring(firstErr) +
+                                 L" (trying ephemeral port)",
                              DiagRingBuffer::kDefaultRetryCooldownMs);
                 bindAddr.sin_port = htons(0);
                 if (bind(s, reinterpret_cast<sockaddr*>(&bindAddr), sizeof(bindAddr)) != 0) {
@@ -2010,8 +1975,7 @@ private:
                     wifiPortFallbackActive_.store(false, std::memory_order_release);
                     setWifiError(L"Wi-Fi 端口绑定失败 (WSA " + std::to_wstring(err) + L")，请检查网卡或防火墙");
                     diag_.record(DiagSeverity::Error, L"WIFI", L"UDP_BIND_FAIL",
-                                 L"port " + std::to_wstring(desiredPort)
-                                 + L" WSA=" + std::to_wstring(err),
+                                 L"port " + std::to_wstring(desiredPort) + L" WSA=" + std::to_wstring(err),
                                  DiagRingBuffer::kDefaultRetryCooldownMs);
                     sleepWifiCancellable(1000, bindSeq);
                     continue;
@@ -2049,8 +2013,8 @@ private:
 
             ULONGLONG lastRxMs = 0;
 
-            while (running_.load(std::memory_order_acquire)
-                   && wifiBindSeq_.load(std::memory_order_acquire) == bindSeq) {
+            while (running_.load(std::memory_order_acquire) &&
+                   wifiBindSeq_.load(std::memory_order_acquire) == bindSeq) {
                 sockaddr_in from{};
                 int fromLen = sizeof(from);
                 int n = recvfrom(s, reinterpret_cast<char*>(rxBuf), sizeof(rxBuf), 0,
@@ -2058,8 +2022,8 @@ private:
 
                 ULONGLONG now = GetTickCount64();
                 ModePref m = mode_.load();
-                bool allowWifi = (m == ModePref::Wifi) || (m == ModePref::WifiMic)
-                              || (m == ModePref::Auto && !usbConnected_.load());
+                bool allowWifi =
+                    (m == ModePref::Wifi) || (m == ModePref::WifiMic) || (m == ModePref::Auto && !usbConnected_.load());
 
                 if (n < 6 || !allowWifi) {
                     if (wifiConnected_.load() && (!allowWifi || (now - lastRxMs > 6500))) {
@@ -2100,8 +2064,7 @@ private:
                     battery_.store(static_cast<int>(batt), std::memory_order_release);
                     muted_.store((flags & FLAG_MUTED) != 0, std::memory_order_release);
                     diag_.clearActiveErrorForSubsystem(L"WIFI");
-                    diag_.record(DiagSeverity::Info, L"WIFI", L"WIFI_CONNECTED",
-                                 L"peer=" + utf8ToWide(ipBuf));
+                    diag_.record(DiagSeverity::Info, L"WIFI", L"WIFI_CONNECTED", L"peer=" + utf8ToWide(ipBuf));
                     audio_.clearMicBuffer();
                     audio_.resetDropoutStats();
                     audio_.setTelemetrySuppressed(false);
@@ -2125,8 +2088,8 @@ private:
                 }
 
                 bool localMon = localMonitorEnabled_.load(std::memory_order_acquire);
-                if (shouldSendWifiKeepalive(true, wantDuplex, localMon)
-                    && (now - lastDownlinkSentMs_.load(std::memory_order_relaxed)) >= 1200) {
+                if (shouldSendWifiKeepalive(true, wantDuplex, localMon) &&
+                    (now - lastDownlinkSentMs_.load(std::memory_order_relaxed)) >= 1200) {
                     lastDownlinkSentMs_.store(now, std::memory_order_relaxed);
                     sendWifiHeartbeat();
                 }
@@ -2140,12 +2103,10 @@ private:
                 }
 
                 bool recentDownlink = (now - lastDownlinkActiveMs_.load(std::memory_order_relaxed)) < 420;
-                bool echoBlocked = (type == TYPE_MIC_AUDIO && n > 6)
-                                && shouldBlockEchoInterlock(
-                                       wantDuplex,
-                                       localMon,
-                                       echoInterlock_.load(std::memory_order_relaxed),
-                                       recentDownlink);
+                bool echoBlocked =
+                    (type == TYPE_MIC_AUDIO && n > 6) &&
+                    shouldBlockEchoInterlock(wantDuplex, localMon, echoInterlock_.load(std::memory_order_relaxed),
+                                             recentDownlink);
                 if (echoBlocked) {
                     audio_.setTelemetrySuppressed(true);
                     micLevel_.store(0.0f, std::memory_order_relaxed);
@@ -2169,7 +2130,8 @@ private:
         return false;
     }
 
-    void sleepBtCancellable(int totalMs, bool requireBtMode, uint64_t expectedAddr = 0, uint32_t expectedSeq = 0) const {
+    void sleepBtCancellable(int totalMs, bool requireBtMode, uint64_t expectedAddr = 0,
+                            uint32_t expectedSeq = 0) const {
         constexpr int kSliceMs = 50;
         int remaining = totalMs;
         while (remaining > 0) {
@@ -2249,9 +2211,7 @@ private:
                     int soErr = 0;
                     int soLen = sizeof(soErr);
                     if (getsockopt(s, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&soErr), &soLen) == 0 &&
-                        soErr == 0 &&
-                        FD_ISSET(s, &wfds) &&
-                        !FD_ISSET(s, &efds)) {
+                        soErr == 0 && FD_ISSET(s, &wfds) && !FD_ISSET(s, &efds)) {
                         connected = true;
                     }
                     break;
@@ -2369,9 +2329,12 @@ private:
             if (connectedSock == INVALID_SOCKET) {
                 int backoffMs = 1500;
                 if (ch == 0) {
-                    if (consecutiveSdpMisses <= 1) backoffMs = 2000;
-                    else if (consecutiveSdpMisses == 2) backoffMs = 3500;
-                    else backoffMs = 5000;
+                    if (consecutiveSdpMisses <= 1)
+                        backoffMs = 2000;
+                    else if (consecutiveSdpMisses == 2)
+                        backoffMs = 3500;
+                    else
+                        backoffMs = 5000;
                 }
                 sleepBtCancellable(backoffMs, true, addr, targetSeq);
                 continue;
@@ -2421,10 +2384,10 @@ private:
             }
 
             closeSocketAtomic(btSock_);
-            bool expected = btExpectedDisconnect_.exchange(false, std::memory_order_acq_rel)
-                         || !running_.load(std::memory_order_acquire)
-                         || (mode_.load(std::memory_order_acquire) != ModePref::Bluetooth)
-                         || (btTargetSeq_.load(std::memory_order_acquire) != targetSeq);
+            bool expected = btExpectedDisconnect_.exchange(false, std::memory_order_acq_rel) ||
+                            !running_.load(std::memory_order_acquire) ||
+                            (mode_.load(std::memory_order_acquire) != ModePref::Bluetooth) ||
+                            (btTargetSeq_.load(std::memory_order_acquire) != targetSeq);
             lastDisconnectExpected_.store(expected, std::memory_order_release);
             bool wasBtConnected = btConnected_.exchange(false, std::memory_order_acq_rel);
             micLevel_.store(0.0f);

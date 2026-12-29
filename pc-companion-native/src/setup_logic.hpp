@@ -41,9 +41,7 @@ inline SetupBannerState computeSetupBannerState(ModePref mode, bool vbCableFound
     st.missingCount = (st.needVbCable ? 1 : 0) + (st.needAdb ? 1 : 0);
     st.visible = (st.missingCount > 0);
     if (st.visible) {
-        st.bannerHeight = kSetupBannerHeaderHeight
-                        + st.missingCount * kSetupBannerRowHeight
-                        + kSetupBannerBottomPad;
+        st.bannerHeight = kSetupBannerHeaderHeight + st.missingCount * kSetupBannerRowHeight + kSetupBannerBottomPad;
         st.layoutOffsetY = st.bannerHeight + kSetupBannerGapBelow;
     }
     return st;
@@ -82,12 +80,10 @@ inline int findVbCableOutputIndex(const std::vector<AudioDeviceInfo>& outputs) {
  *   output device that is still present.
  * - Otherwise preserves currentOutputId if still present (never interrupts active audio).
  */
-inline int resolveAutoRefreshOutputSelection(
-    const std::vector<AudioDeviceInfo>& outputs,
-    const std::wstring& currentOutputId,
-    const std::wstring& savedConfigOutputId,
-    bool wasVbCableFound,
-    bool nowVbCableFound) {
+inline int resolveAutoRefreshOutputSelection(const std::vector<AudioDeviceInfo>& outputs,
+                                             const std::wstring& currentOutputId,
+                                             const std::wstring& savedConfigOutputId, bool wasVbCableFound,
+                                             bool nowVbCableFound) {
     if (outputs.empty()) return -1;
 
     if (!wasVbCableFound && nowVbCableFound) {
@@ -113,12 +109,8 @@ inline int resolveAutoRefreshOutputSelection(
     return resolveOutputSelection(outputs, currentOutputId);
 }
 
-inline std::wstring formatDisconnectedDetail(ModePref mode,
-                                             bool adbReachable,
-                                             bool adbMissing,
-                                             bool usbHardwarePresent,
-                                             const std::wstring& firstOnlineSerial,
-                                             const std::wstring& usbDiagState) {
+inline std::wstring formatDisconnectedDetail(ModePref mode, bool adbReachable, bool adbMissing, bool usbHardwarePresent,
+                                             const std::wstring& firstOnlineSerial, const std::wstring& usbDiagState) {
     if (mode == ModePref::Usb) {
         if (!adbReachable) {
             if (adbMissing) {
