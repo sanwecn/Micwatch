@@ -26,6 +26,7 @@
 #include <thread>
 #include <vector>
 
+#include "config.hpp"
 #include "diagnostics.hpp"
 #include "monitor_logic.hpp"
 #include "protocol.hpp"
@@ -641,6 +642,8 @@ public:
         if (wifiUplinkThread_.joinable()) wifiUplinkThread_.join();
         if (btThread_.joinable()) btThread_.join();
 
+        flushPendingSaveWatchIp();
+
         localMonitorEnabled_.store(false, std::memory_order_release);
         audio_.stop();
         {
@@ -792,6 +795,7 @@ public:
 
     void setWifiConfig(const std::string& manualIp, uint16_t uplinkPort, const std::string& bindIp) {
         uint16_t normalizedPort = (uplinkPort >= 1024 && uplinkPort <= 65535) ? uplinkPort : UDP_UPLINK_PORT;
+        uint32_t parsedManualAddr = parseManualIpv4Addr(manualIp);
         bool bindChanged = false;
         bool manualChanged = false;
         {
@@ -799,6 +803,7 @@ public:
             bindChanged = (wifiConfiguredUplinkPort_ != normalizedPort) || (wifiBindIp_ != bindIp);
             manualChanged = (wifiManualIp_ != manualIp);
             wifiManualIp_ = manualIp;
+            wifiManualAddr_.store(parsedManualAddr, std::memory_order_release);
             wifiConfiguredUplinkPort_ = normalizedPort;
             wifiBindIp_ = bindIp;
         }
@@ -811,13 +816,9 @@ public:
             closeSocketAtomic(wifiDownlinkSock_);
         } else if (manualChanged) {
             wifiProbeSeq_.fetch_add(1, std::memory_order_acq_rel);
-            if (!manualIp.empty() && wifiConnected_.load()) {
-                std::string curPeer;
-                {
-                    std::lock_guard<std::mutex> lk(statusMtx_);
-                    curPeer = wifiPeerIp_;
-                }
-                if (!curPeer.empty() && curPeer != manualIp) {
+            if (parsedManualAddr != 0u && wifiConnected_.load(std::memory_order_acquire)) {
+                uint32_t curPeerAddr = wifiPeerAddr_.load(std::memory_order_acquire);
+                if (curPeerAddr != 0u && !matchesManualIpv4Addr(parsedManualAddr, curPeerAddr)) {
                     disconnectWifi(true);
                 }
             }
@@ -1666,6 +1667,8 @@ private:
 
             while (running_.load(std::memory_order_acquire) &&
                    wifiBindSeq_.load(std::memory_order_acquire) == bindSeq) {
+                flushPendingSaveWatchIp();
+
                 ModePref m = mode_.load();
                 bool allowWifi =
                     (m == ModePref::Wifi) || (m == ModePref::WifiMic) || (m == ModePref::Auto && !usbConnected_.load());
@@ -1739,13 +1742,13 @@ private:
                 if (n > 0) {
                     rxBuf[n] = '\0';
                     if (std::strncmp(rxBuf, DISCOVER_WATCH_PREFIX, std::strlen(DISCOVER_WATCH_PREFIX)) == 0) {
-                        char ipBuf[64]{};
-                        inet_ntop(AF_INET, &from.sin_addr, ipBuf, sizeof(ipBuf));
-                        if (manualIp.empty() || manualIp == ipBuf) {
+                        uint32_t peerAddr = static_cast<uint32_t>(from.sin_addr.s_addr);
+                        uint32_t manualAddr = wifiManualAddr_.load(std::memory_order_acquire);
+                        if (matchesManualIpv4Addr(manualAddr, peerAddr)) {
                             from.sin_port = htons(UDP_DISCOVERY_PORT);
                             sendto(s, pcHello.data(), static_cast<int>(pcHello.size()), 0,
                                    reinterpret_cast<sockaddr*>(&from), sizeof(from));
-                            setWifiPeer(ipBuf);
+                            setWifiPeer(peerAddr);
                         }
                     }
                 }
@@ -1754,19 +1757,34 @@ private:
         }
     }
 
-    void setWifiPeer(const std::string& ip) {
-        if (ip.empty()) return;
+    void setWifiPeer(uint32_t peerAddr) {
+        if (peerAddr == 0u || peerAddr == static_cast<uint32_t>(INADDR_NONE)) return;
+        if (wifiPeerAddr_.load(std::memory_order_acquire) == peerAddr) return;
+
+        char ipBuf[INET_ADDRSTRLEN]{};
+        if (!formatIpv4Addr(peerAddr, ipBuf, sizeof(ipBuf))) return;
+
         bool isNew = false;
         {
             std::lock_guard<std::mutex> lk(statusMtx_);
-            if (wifiPeerIp_ != ip) {
-                wifiPeerIp_ = ip;
-                lastWatchIp_ = ip;
+            if (wifiPeerAddr_.load(std::memory_order_relaxed) != peerAddr) {
+                wifiPeerAddr_.store(peerAddr, std::memory_order_release);
+                wifiPeerIp_ = ipBuf;
+                lastWatchIp_ = ipBuf;
                 isNew = true;
             }
         }
         if (isNew) {
-            saveLastWatchIp(ip);
+            pendingSavePeerAddr_.store(peerAddr, std::memory_order_release);
+        }
+    }
+
+    void flushPendingSaveWatchIp() {
+        uint32_t addrToSave = pendingSavePeerAddr_.exchange(0u, std::memory_order_acq_rel);
+        if (addrToSave == 0u || addrToSave == static_cast<uint32_t>(INADDR_NONE)) return;
+        char ipBuf[INET_ADDRSTRLEN]{};
+        if (formatIpv4Addr(addrToSave, ipBuf, sizeof(ipBuf))) {
+            saveLastWatchIp(ipBuf);
         }
     }
 
@@ -2027,23 +2045,20 @@ private:
                     continue;
                 }
 
-                char ipBuf[64]{};
-                inet_ntop(AF_INET, &from.sin_addr, ipBuf, sizeof(ipBuf));
+                uint32_t peerAddr = static_cast<uint32_t>(from.sin_addr.s_addr);
 
                 // Enforce manual target IP filter on uplink packets so another LAN device cannot hijack the session
-                std::string manualIp;
-                {
-                    std::lock_guard<std::mutex> lk(cfgMtx_);
-                    manualIp = wifiManualIp_;
-                }
-                if (!manualIp.empty() && manualIp != ipBuf) {
+                uint32_t manualAddr = wifiManualAddr_.load(std::memory_order_acquire);
+                if (!matchesManualIpv4Addr(manualAddr, peerAddr)) {
                     if (wifiConnected_.load() && (now - lastRxMs > 6500)) {
                         disconnectWifi(false);
                     }
                     continue;
                 }
 
-                setWifiPeer(ipBuf);
+                if (wifiPeerAddr_.load(std::memory_order_acquire) != peerAddr) {
+                    setWifiPeer(peerAddr);
+                }
                 lastRxMs = now;
 
                 uint8_t type = rxBuf[0];
@@ -2059,6 +2074,8 @@ private:
                     battery_.store(static_cast<int>(batt), std::memory_order_release);
                     muted_.store((flags & FLAG_MUTED) != 0, std::memory_order_release);
                     diag_.clearActiveErrorForSubsystem(L"WIFI");
+                    char ipBuf[INET_ADDRSTRLEN]{};
+                    formatIpv4Addr(peerAddr, ipBuf, sizeof(ipBuf));
                     diag_.record(DiagSeverity::Info, L"WIFI", L"WIFI_CONNECTED", L"peer=" + utf8ToWide(ipBuf));
                     audio_.clearMicBuffer();
                     audio_.resetDropoutStats();
@@ -2465,6 +2482,7 @@ private:
     std::wstring btMacStr_;
     int btCachedChannel_ = 0;
     std::string wifiManualIp_;
+    std::atomic<uint32_t> wifiManualAddr_{0};
     uint16_t wifiConfiguredUplinkPort_ = UDP_UPLINK_PORT;
     std::string wifiBindIp_;
 
@@ -2475,6 +2493,8 @@ private:
     std::wstring usbDiagState_;
     std::wstring wifiError_;
     std::string wifiPeerIp_;
+    std::atomic<uint32_t> wifiPeerAddr_{0};
+    std::atomic<uint32_t> pendingSavePeerAddr_{0};
     std::string lastWatchIp_;
 
     std::thread adbTrackerThread_;
