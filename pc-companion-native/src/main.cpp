@@ -7,6 +7,7 @@
 
 #include "transports.hpp"
 #include "config.hpp"
+#include "alert_policy.hpp"
 
 #include <commctrl.h>
 #include <dbt.h>
@@ -88,7 +89,10 @@ struct HeaderGdiCache {
 struct AppState {
     HWND hwnd = nullptr;
     HINSTANCE hInst = nullptr;
-    HICON hIcon = nullptr;
+    HICON hIconIdle = nullptr;
+    HICON hIconConnected = nullptr;
+    HICON hIconMuted = nullptr;
+    HICON hIconLowBattery = nullptr;
     HFONT hFont = nullptr;
     HFONT hFontBold = nullptr;
     HFONT hFontSmall = nullptr;
@@ -114,6 +118,10 @@ struct AppState {
     std::vector<nomi::BtDeviceInfo> btDevices;
 
     nomi::EngineStatus lastStatus;
+    nomi::TrayAlertPolicy alertPolicy;
+    nomi::TrayIconState trayIconState = nomi::TrayIconState::Idle;
+    std::wstring trayTooltip;
+    std::wstring lastConnectedTransport;
     float animPhase = 0.0f;
     float smoothMic = 0.0f;
     float smoothSpk = 0.0f;
@@ -129,8 +137,8 @@ struct AppState {
 
 AppState* g_app = nullptr;
 
-// Programmatic monochrome NOMI 32x32 ARGB icon (zero Pillow / zero .ico file!)
-HICON createNomiIcon() {
+// Programmatic monochrome/status NOMI 32x32 ARGB icon (zero Pillow / zero .ico file!)
+HICON createNomiIcon(nomi::TrayIconState state = nomi::TrayIconState::Idle) {
     constexpr int W = 32, H = 32;
     BITMAPV5HEADER bi{};
     bi.bV5Size = sizeof(bi);
@@ -152,6 +160,29 @@ HICON createNomiIcon() {
     ReleaseDC(nullptr, hdc);
     if (!hColor || !px) return LoadIconW(nullptr, IDI_APPLICATION);
 
+    uint32_t ringCol = 0xFFEAF4FF;
+    uint32_t eyeCol = 0xFFFFFFFF;
+    bool closedEyes = false;
+    switch (state) {
+    case nomi::TrayIconState::Idle:
+        ringCol = 0xFFEAF4FF; // Monochrome NOMI halo
+        eyeCol = 0xFFFFFFFF;
+        break;
+    case nomi::TrayIconState::Connected:
+        ringCol = 0xFF60E098; // Active green halo (matches kColOk)
+        eyeCol = 0xFFFFFFFF;
+        break;
+    case nomi::TrayIconState::Muted:
+        ringCol = 0xFF69707D; // Muted gray halo
+        eyeCol = 0xFF9AA4B4;
+        closedEyes = true;
+        break;
+    case nomi::TrayIconState::LowBattery:
+        ringCol = 0xFFF0B050; // Low-battery amber halo (matches kColWarn)
+        eyeCol = 0xFFFFE4B5;
+        break;
+    }
+
     for (int y = 0; y < H; ++y) {
         for (int x = 0; x < W; ++x) {
             float dx = (x + 0.5f) - 16.0f;
@@ -161,13 +192,17 @@ HICON createNomiIcon() {
             if (r <= 15.0f) {
                 col = 0xFF0B0D10; // Deep OLED black background circle
                 if (r >= 12.2f && r <= 14.3f) {
-                    col = 0xFFEAF4FF; // Glowing monochrome halo ring
+                    col = ringCol;
                 }
-                // Left & right NOMI capsule eyes
-                bool leftEye = (std::fabs(dx + 4.5f) <= 1.8f && std::fabs(dy + 0.5f) <= 3.6f);
-                bool rightEye = (std::fabs(dx - 4.5f) <= 1.8f && std::fabs(dy + 0.5f) <= 3.6f);
+                // Left & right NOMI eyes (closed horizontal bars when muted, capsules otherwise)
+                bool leftEye = closedEyes
+                    ? (std::fabs(dx + 4.5f) <= 2.6f && std::fabs(dy + 0.5f) <= 1.1f)
+                    : (std::fabs(dx + 4.5f) <= 1.8f && std::fabs(dy + 0.5f) <= 3.6f);
+                bool rightEye = closedEyes
+                    ? (std::fabs(dx - 4.5f) <= 2.6f && std::fabs(dy + 0.5f) <= 1.1f)
+                    : (std::fabs(dx - 4.5f) <= 1.8f && std::fabs(dy + 0.5f) <= 3.6f);
                 if (leftEye || rightEye) {
-                    col = 0xFFFFFFFF;
+                    col = eyeCol;
                 }
             }
             px[y * W + x] = col;
@@ -182,6 +217,16 @@ HICON createNomiIcon() {
     DeleteObject(hColor);
     DeleteObject(hMask);
     return hIcon ? hIcon : LoadIconW(nullptr, IDI_APPLICATION);
+}
+
+HICON trayIconHandleForState(const AppState& app, nomi::TrayIconState state) {
+    switch (state) {
+    case nomi::TrayIconState::Connected:  return app.hIconConnected ? app.hIconConnected : app.hIconIdle;
+    case nomi::TrayIconState::Muted:      return app.hIconMuted ? app.hIconMuted : app.hIconIdle;
+    case nomi::TrayIconState::LowBattery: return app.hIconLowBattery ? app.hIconLowBattery : app.hIconIdle;
+    case nomi::TrayIconState::Idle:
+    default:                              return app.hIconIdle;
+    }
 }
 
 bool isAutostartEnabled() {
@@ -245,6 +290,88 @@ void showFirstTrayNotice(AppState& app) {
     Shell_NotifyIconW(NIM_MODIFY, &info);
     app.config.trayNoticeShown = true;
     saveConfig(app);
+}
+
+template <size_t N>
+void copyWideTrunc(wchar_t (&dst)[N], const wchar_t* src) {
+    if (!src) {
+        dst[0] = L'\0';
+        return;
+    }
+    std::wcsncpy(dst, src, N - 1);
+    dst[N - 1] = L'\0';
+}
+
+void showTrayWarningBalloon(AppState& app, const wchar_t* title, const wchar_t* body) {
+    if (!app.trayAdded) return;
+    NOTIFYICONDATAW info = app.nid;
+    info.uFlags = NIF_INFO;
+    info.dwInfoFlags = NIIF_WARNING;
+    copyWideTrunc(info.szInfoTitle, title);
+    copyWideTrunc(info.szInfo, body);
+    Shell_NotifyIconW(NIM_MODIFY, &info);
+}
+
+void syncTrayVisuals(AppState& app, const nomi::EngineStatus& st, nomi::TrayIconState iconState) {
+    if (!app.trayAdded) return;
+    std::wstring nextTip = nomi::formatTrayTooltip(st);
+    bool iconChanged = (iconState != app.trayIconState);
+    bool tipChanged = (nextTip != app.trayTooltip);
+    if (!iconChanged && !tipChanged) return;
+
+    app.trayIconState = iconState;
+    app.trayTooltip = nextTip;
+    app.nid.hIcon = trayIconHandleForState(app, iconState);
+    copyWideTrunc(app.nid.szTip, app.trayTooltip.c_str());
+
+    NOTIFYICONDATAW upd = app.nid;
+    upd.uFlags = 0;
+    if (iconChanged) upd.uFlags |= NIF_ICON;
+    if (tipChanged) upd.uFlags |= NIF_TIP;
+    Shell_NotifyIconW(NIM_MODIFY, &upd);
+}
+
+void flashWindowOnDisconnect(AppState& app) {
+    if (!app.config.flashOnDisconnect || !app.hwnd) return;
+    FLASHWINFO fwi{};
+    fwi.cbSize = sizeof(fwi);
+    fwi.hwnd = app.hwnd;
+    fwi.dwFlags = FLASHW_ALL | FLASHW_TIMERNOFG;
+    fwi.uCount = 5;
+    fwi.dwTimeout = 0;
+    FlashWindowEx(&fwi);
+}
+
+void handleEngineEvent(AppState& app) {
+    nomi::EngineStatus st = app.engine.getStatus();
+    if (st.connected && !st.transport.empty()) {
+        app.lastConnectedTransport = st.transport;
+    }
+    app.lastStatus = st;
+
+    nomi::TrayAlertDecision decision = app.alertPolicy.update(st);
+    syncTrayVisuals(app, st, decision.iconState);
+
+    if (decision.triggerLowBattery) {
+        wchar_t body[160]{};
+        swprintf_s(body, L"手表电量仅剩 %d%%，请及时充电以免麦克风中断。", decision.lowBatteryPercent);
+        showTrayWarningBalloon(app, L"Micwatch · 手表电量低", body);
+    }
+
+    if (decision.triggerUnexpectedDisconnect) {
+        std::wstring body = app.lastConnectedTransport.empty()
+            ? L"手表麦克风连接意外中断，正在等待重新连接。"
+            : (app.lastConnectedTransport + L" 连接意外中断，正在等待重新连接。");
+        showTrayWarningBalloon(app, L"Micwatch · 连接已断开", body.c_str());
+        flashWindowOnDisconnect(app);
+    }
+
+    if (app.uiVisible && app.hwnd) {
+        RECT rc{};
+        GetClientRect(app.hwnd, &rc);
+        rc.bottom = 152;
+        InvalidateRect(app.hwnd, &rc, FALSE);
+    }
 }
 
 void populateDeviceCombos(AppState& app, bool startEngine) {
@@ -961,6 +1088,11 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         return 0;
     }
 
+    case nomi::WM_ENGINE_EVENT: {
+        if (app) handleEngineEvent(*app);
+        return 0;
+    }
+
     case WM_DEVICECHANGE: {
         if (app && (wParam == DBT_DEVICEARRIVAL || wParam == DBT_DEVNODES_CHANGED || wParam == DBT_DEVICEREMOVECOMPLETE)) {
             app->engine.onSystemUsbOrPowerEvent();
@@ -990,6 +1122,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         if (app) {
             flushDirtyConfig(*app);
             KillTimer(hwnd, TIMER_UI);
+            app->engine.setNotifyHwnd(nullptr);
             if (app->trayAdded) {
                 Shell_NotifyIconW(NIM_DELETE, &app->nid);
                 app->trayAdded = false;
@@ -1029,7 +1162,10 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow) 
     AppState app;
     g_app = &app;
     app.hInst = hInst;
-    app.hIcon = createNomiIcon();
+    app.hIconIdle = createNomiIcon(nomi::TrayIconState::Idle);
+    app.hIconConnected = createNomiIcon(nomi::TrayIconState::Connected);
+    app.hIconMuted = createNomiIcon(nomi::TrayIconState::Muted);
+    app.hIconLowBattery = createNomiIcon(nomi::TrayIconState::LowBattery);
     app.hBrBg = CreateSolidBrush(kColBg);
     app.hBrCard = CreateSolidBrush(kColCard);
     initHeaderGdi(app);
@@ -1048,8 +1184,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow) 
     wc.style = CS_HREDRAW | CS_VREDRAW;
     wc.lpfnWndProc = wndProc;
     wc.hInstance = hInst;
-    wc.hIcon = app.hIcon;
-    wc.hIconSm = app.hIcon;
+    wc.hIcon = app.hIconIdle;
+    wc.hIconSm = app.hIconIdle;
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     wc.hbrBackground = app.hBrBg;
     wc.lpszClassName = kWindowClass;
@@ -1074,16 +1210,19 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow) 
 
     createUiControls(app.hwnd, app);
     applyConfigToEngine(app);
+    app.engine.setNotifyHwnd(app.hwnd);
     populateDeviceCombos(app, true);
 
     // Add system tray icon
+    app.trayIconState = nomi::TrayIconState::Idle;
+    app.trayTooltip = nomi::formatTrayTooltip(app.lastStatus);
     app.nid.cbSize = sizeof(app.nid);
     app.nid.hWnd = app.hwnd;
     app.nid.uID = 1;
     app.nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     app.nid.uCallbackMessage = WM_TRAY_ICON;
-    app.nid.hIcon = app.hIcon;
-    wcscpy_s(app.nid.szTip, L"Micwatch · Nomi Watch Mic");
+    app.nid.hIcon = app.hIconIdle;
+    copyWideTrunc(app.nid.szTip, app.trayTooltip.c_str());
     app.trayAdded = (Shell_NotifyIconW(NIM_ADD, &app.nid) == TRUE);
 
     if (startMinimized) {
@@ -1107,7 +1246,10 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow) 
     DeleteObject(app.hFontSmall);
     DeleteObject(app.hBrBg);
     DeleteObject(app.hBrCard);
-    DestroyIcon(app.hIcon);
+    if (app.hIconIdle) DestroyIcon(app.hIconIdle);
+    if (app.hIconConnected) DestroyIcon(app.hIconConnected);
+    if (app.hIconMuted) DestroyIcon(app.hIconMuted);
+    if (app.hIconLowBattery) DestroyIcon(app.hIconLowBattery);
     if (hMutex) CloseHandle(hMutex);
     return 0;
 }

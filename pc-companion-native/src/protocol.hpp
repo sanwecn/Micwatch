@@ -55,6 +55,7 @@ struct EngineStatus {
     float spkLevel = 0.0f;
     float bufferMs = 0.0f;
     bool vbcableFound = false;
+    bool lastDisconnectExpected = false;
 };
 
 } // namespace nomi

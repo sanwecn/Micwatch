@@ -42,6 +42,7 @@ struct AppConfig {
     bool noiseGate = false;
     bool echoInterlock = true;
     bool trayNoticeShown = false;
+    bool flashOnDisconnect = true;
 };
 
 namespace detail {
@@ -224,6 +225,7 @@ inline AppConfig loadAppConfig(const std::wstring& iniPath) {
     cfg.noiseGate = parseBoolOrDefault(readKey(L"noise_gate", L"0"), false);
     cfg.echoInterlock = parseBoolOrDefault(readKey(L"echo_interlock", L"1"), true);
     cfg.trayNoticeShown = parseBoolOrDefault(readKey(L"tray_notice_shown", L"0"), false);
+    cfg.flashOnDisconnect = parseBoolOrDefault(readKey(L"flash_on_disconnect", L"1"), true);
     return cfg;
 }
 
@@ -250,6 +252,7 @@ inline void saveAppConfig(const std::wstring& iniPath, const AppConfig& cfg) {
     writeKey(L"noise_gate", cfg.noiseGate ? L"1" : L"0");
     writeKey(L"echo_interlock", cfg.echoInterlock ? L"1" : L"0");
     writeKey(L"tray_notice_shown", cfg.trayNoticeShown ? L"1" : L"0");
+    writeKey(L"flash_on_disconnect", cfg.flashOnDisconnect ? L"1" : L"0");
 }
 
 #endif // _WIN32
