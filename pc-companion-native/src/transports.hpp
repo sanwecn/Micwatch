@@ -552,6 +552,12 @@ public:
             std::lock_guard<std::mutex> lk(cfgMtx_);
             loopbackDeviceId_ = loopbackDeviceId;
         }
+        localMonitorEnabled_.store(false, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> lbLk(wifiLoopbackMtx_);
+            wifiLoopbackRunning_ = false;
+        }
+        audio_.setMonitorDevice(loopbackDeviceId);
         audio_.start(outputDeviceId);
         // Zero overhead in USB/BT: WASAPI Loopback is only started while Wi-Fi necklace mode is connected!
         running_.store(true);
@@ -580,7 +586,12 @@ public:
         if (wifiUplinkThread_.joinable()) wifiUplinkThread_.join();
         if (btThread_.joinable()) btThread_.join();
 
+        localMonitorEnabled_.store(false, std::memory_order_release);
         audio_.stop();
+        {
+            std::lock_guard<std::mutex> lbLk(wifiLoopbackMtx_);
+            wifiLoopbackRunning_ = false;
+        }
     }
 
     void setMode(ModePref mode) {
@@ -597,7 +608,10 @@ public:
         } else if (mode == ModePref::WifiMic && wifiConnected_.load()) {
             // Immediately stop PC speaker loopback when switching to Wi-Fi no-speaker mode
             if (wifiDuplexActive_.exchange(false)) {
-                audio_.stopLoopback();
+                {
+                    std::lock_guard<std::mutex> lbLk(wifiLoopbackMtx_);
+                    syncWifiLoopbackLocked();
+                }
                 spkLevel_.store(0.0f);
             }
         }
@@ -646,6 +660,49 @@ public:
             loopbackDeviceId_ = devId;
         }
         audio_.setLoopbackDevice(devId);
+        audio_.setMonitorDevice(devId);
+    }
+
+    void setLocalMonitor(bool enabled) {
+        std::wstring lbId;
+        {
+            std::lock_guard<std::mutex> lk(cfgMtx_);
+            lbId = loopbackDeviceId_;
+        }
+        setLocalMonitor(enabled, lbId);
+    }
+
+    void setLocalMonitor(bool enabled, const std::wstring& monitorDeviceId) {
+        std::lock_guard<std::mutex> opLk(monitorOpMtx_);
+        if (!enabled) {
+            if (!localMonitorEnabled_.load(std::memory_order_acquire) && !audio_.isMonitorRunning()) {
+                return;
+            }
+            // Stop local speaker playback first before resuming Wi-Fi duplex loopback
+            audio_.stopMonitor();
+            localMonitorEnabled_.store(false, std::memory_order_release);
+            std::lock_guard<std::mutex> lbLk(wifiLoopbackMtx_);
+            syncWifiLoopbackLocked();
+            return;
+        }
+
+        // Pause Wi-Fi duplex loopback first to prevent acoustic feedback loops
+        localMonitorEnabled_.store(true, std::memory_order_release);
+        bool sendKeepaliveNow = false;
+        {
+            std::lock_guard<std::mutex> lbLk(wifiLoopbackMtx_);
+            syncWifiLoopbackLocked();
+            sendKeepaliveNow = wifiConnected_.load(std::memory_order_acquire);
+        }
+        if (sendKeepaliveNow) {
+            sendWifiHeartbeat();
+            lastDownlinkSentMs_.store(GetTickCount64(), std::memory_order_relaxed);
+        }
+        audio_.startMonitor(monitorDeviceId);
+    }
+
+    bool isLocalMonitorEnabled() const {
+        return localMonitorEnabled_.load(std::memory_order_acquire);
     }
 
     void setBluetoothTarget(uint64_t btAddr, const std::wstring& macStr) {
@@ -1408,10 +1465,36 @@ private:
         }
     }
 
+    void syncWifiLoopbackLocked() {
+        bool shouldRun = shouldRunWifiLoopback(
+            wifiConnected_.load(std::memory_order_acquire),
+            wifiDuplexActive_.load(std::memory_order_acquire),
+            localMonitorEnabled_.load(std::memory_order_acquire));
+        if (shouldRun && !wifiLoopbackRunning_) {
+            std::wstring lbId;
+            {
+                std::lock_guard<std::mutex> lk(cfgMtx_);
+                lbId = loopbackDeviceId_;
+            }
+            audio_.startLoopback(lbId, [this](const int16_t* pcm, size_t cnt, float rms) {
+                onLoopbackFrame(pcm, cnt, rms);
+            });
+            wifiLoopbackRunning_ = true;
+        } else if (!shouldRun && wifiLoopbackRunning_) {
+            audio_.stopLoopback();
+            wifiLoopbackRunning_ = false;
+            spkLevel_.store(0.0f, std::memory_order_relaxed);
+            lastDownlinkActiveMs_.store(0, std::memory_order_relaxed);
+        }
+    }
+
     void disconnectWifi() {
         wifiDuplexActive_.store(false);
         if (wifiConnected_.exchange(false)) {
-            audio_.stopLoopback();
+            {
+                std::lock_guard<std::mutex> lbLk(wifiLoopbackMtx_);
+                syncWifiLoopbackLocked();
+            }
             micLevel_.store(0.0f);
             spkLevel_.store(0.0f);
         }
@@ -1466,7 +1549,7 @@ private:
     }
 
     void onLoopbackFrame(const int16_t* pcm16k, size_t samples, float rms) {
-        if (!wifiConnected_.load() || !wifiDuplexActive_.load()) return;
+        if (!wifiConnected_.load() || !wifiDuplexActive_.load() || localMonitorEnabled_.load(std::memory_order_acquire)) return;
         SOCKET s = wifiDownlinkSock_.load();
         if (s == INVALID_SOCKET) return;
 
@@ -1569,43 +1652,29 @@ private:
 
             if (!wifiConnected_.exchange(true)) {
                 audio_.clearMicBuffer();
-                if (wantDuplex) {
-                    wifiDuplexActive_.store(true);
-                    std::wstring lbId;
-                    {
-                        std::lock_guard<std::mutex> lk(cfgMtx_);
-                        lbId = loopbackDeviceId_;
-                    }
-                    audio_.startLoopback(lbId, [this](const int16_t* pcm, size_t cnt, float rms) {
-                        onLoopbackFrame(pcm, cnt, rms);
-                    });
-                } else {
-                    wifiDuplexActive_.store(false);
+                wifiDuplexActive_.store(wantDuplex, std::memory_order_release);
+                bool loopbackActive = false;
+                {
+                    std::lock_guard<std::mutex> lbLk(wifiLoopbackMtx_);
+                    syncWifiLoopbackLocked();
+                    loopbackActive = wifiLoopbackRunning_;
+                }
+                if (!loopbackActive) {
                     spkLevel_.store(0.0f);
                     sendWifiHeartbeat();
                     lastDownlinkSentMs_.store(now, std::memory_order_relaxed);
                 }
             } else if (wantDuplex != wifiDuplexActive_.load()) {
-                if (wantDuplex) {
-                    wifiDuplexActive_.store(true);
-                    std::wstring lbId;
-                    {
-                        std::lock_guard<std::mutex> lk(cfgMtx_);
-                        lbId = loopbackDeviceId_;
-                    }
-                    audio_.startLoopback(lbId, [this](const int16_t* pcm, size_t cnt, float rms) {
-                        onLoopbackFrame(pcm, cnt, rms);
-                    });
-                } else {
-                    wifiDuplexActive_.store(false);
-                    audio_.stopLoopback();
-                    spkLevel_.store(0.0f);
-                }
+                wifiDuplexActive_.store(wantDuplex, std::memory_order_release);
+                std::lock_guard<std::mutex> lbLk(wifiLoopbackMtx_);
+                syncWifiLoopbackLocked();
             }
 
-            // In Wi-Fi no-speaker mode (loopback stopped), send lightweight 6-byte keepalive every 1.2s
-            // so the watch's 6.5s peer watchdog stays alive with zero PC audio capture overhead.
-            if (!wantDuplex && (now - lastDownlinkSentMs_.load(std::memory_order_relaxed)) >= 1200) {
+            // While loopback is stopped (Wi-Fi no-speaker mode or paused during local monitor),
+            // send lightweight 6-byte keepalive every 1.2s so the watch's 6.5s peer watchdog stays alive.
+            bool localMon = localMonitorEnabled_.load(std::memory_order_acquire);
+            if (shouldSendWifiKeepalive(true, wantDuplex, localMon)
+                && (now - lastDownlinkSentMs_.load(std::memory_order_relaxed)) >= 1200) {
                 lastDownlinkSentMs_.store(now, std::memory_order_relaxed);
                 sendWifiHeartbeat();
             }
@@ -1614,9 +1683,12 @@ private:
             muted_.store((flags & FLAG_MUTED) != 0);
 
             if (type == TYPE_MIC_AUDIO && n > 6) {
-                bool echoBlocked = wantDuplex
-                                && echoInterlock_.load(std::memory_order_relaxed)
-                                && ((now - lastDownlinkActiveMs_.load(std::memory_order_relaxed)) < 420);
+                bool recentDownlink = (now - lastDownlinkActiveMs_.load(std::memory_order_relaxed)) < 420;
+                bool echoBlocked = shouldBlockEchoInterlock(
+                    wantDuplex,
+                    localMon,
+                    echoInterlock_.load(std::memory_order_relaxed),
+                    recentDownlink);
                 if (echoBlocked) {
                     micLevel_.store(0.0f, std::memory_order_relaxed);
                 } else {
@@ -1942,6 +2014,11 @@ private:
     std::atomic<float> micGain_{1.0f};
     std::atomic<bool> noiseGate_{false};
     std::atomic<bool> echoInterlock_{true};
+    std::atomic<bool> localMonitorEnabled_{false};
+
+    std::mutex monitorOpMtx_;
+    std::mutex wifiLoopbackMtx_;
+    bool wifiLoopbackRunning_ = false;
 
     std::atomic<uint16_t> wifiDownSeq_{0};
     std::atomic<ULONGLONG> lastDownlinkActiveMs_{0};

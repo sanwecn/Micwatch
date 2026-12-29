@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "dsp.hpp"
+#include "monitor_logic.hpp"
 #include "protocol.hpp"
 
 #ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
@@ -63,12 +64,17 @@ public:
 
     WasapiAudioSystem() {
         loopbackWakeEvent_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        monitorWakeEvent_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     }
     ~WasapiAudioSystem() {
         stop();
         if (loopbackWakeEvent_) {
             CloseHandle(loopbackWakeEvent_);
             loopbackWakeEvent_ = nullptr;
+        }
+        if (monitorWakeEvent_) {
+            CloseHandle(monitorWakeEvent_);
+            monitorWakeEvent_ = nullptr;
         }
     }
 
@@ -140,6 +146,7 @@ public:
     }
 
     void stop() {
+        stopMonitor();
         stopLoopback();
         running_.store(false);
         if (renderWakeEvent_) SetEvent(renderWakeEvent_);
@@ -153,6 +160,44 @@ public:
         }
         renderReopen_.store(true);
         if (renderWakeEvent_) SetEvent(renderWakeEvent_);
+        monitorReopen_.store(true);
+        if (monitorWakeEvent_) SetEvent(monitorWakeEvent_);
+    }
+
+    void startMonitor(const std::wstring& monitorDeviceId) {
+        std::lock_guard<std::mutex> monLk(monitorMtx_);
+        stopMonitorLocked();
+        bool initialSuppressed = false;
+        {
+            std::lock_guard<std::mutex> lk(cfgMtx_);
+            monitorDeviceId_ = monitorDeviceId;
+            initialSuppressed = shouldSuppressMonitorEndpoint(outputDeviceId_, monitorDeviceId_);
+        }
+        monitorRing_.clear();
+        resetMonitorResampler_.store(true, std::memory_order_relaxed);
+        monitorSuppressed_.store(initialSuppressed, std::memory_order_release);
+        monitorReopen_.store(false, std::memory_order_relaxed);
+        if (monitorWakeEvent_) ResetEvent(monitorWakeEvent_);
+        monitorRunning_.store(true, std::memory_order_release);
+        monitorThread_ = std::thread(&WasapiAudioSystem::monitorLoop, this);
+    }
+
+    void stopMonitor() {
+        std::lock_guard<std::mutex> monLk(monitorMtx_);
+        stopMonitorLocked();
+    }
+
+    void setMonitorDevice(const std::wstring& deviceId) {
+        {
+            std::lock_guard<std::mutex> lk(cfgMtx_);
+            monitorDeviceId_ = deviceId;
+        }
+        monitorReopen_.store(true, std::memory_order_release);
+        if (monitorWakeEvent_) SetEvent(monitorWakeEvent_);
+    }
+
+    bool isMonitorRunning() const {
+        return monitorRunning_.load(std::memory_order_acquire);
     }
 
     void startLoopback(const std::wstring& loopbackDeviceId, LoopbackCallback cb) {
@@ -192,34 +237,18 @@ public:
         srcSampleRate_.store(srcRate, std::memory_order_relaxed);
         targetBufferMs_.store(isWirelessMode ? 45.0f : 14.0f, std::memory_order_relaxed);
 
-        float sumSq = 0.0f;
-        const float inv32768 = 1.0f / 32768.0f;
-        bool doBoost = std::fabs(boost - 1.0f) > 0.02f;
-
-        for (size_t i = 0; i < samples; ++i) {
-            float v = static_cast<float>(pcm[i]) * inv32768;
-            if (doBoost) {
-                v = fastTanh(v * boost);
-            }
-            pushScratch_[i] = v;
-            sumSq += v * v;
-        }
-        float rms = std::sqrt(sumSq / static_cast<float>(samples));
-        if (noiseGate) {
-            float targetG = (rms > 0.015f) ? 1.0f : 0.08f;
-            gateGain_ += (targetG - gateGain_) * (targetG > gateGain_ ? 0.55f : 0.10f);
-            for (size_t i = 0; i < samples; ++i) pushScratch_[i] *= gateGain_;
-            rms *= gateGain_;
-        }
-
-        outMicLevel = std::min(1.0f, rms * 3.5f);
-        size_t maxLat = isWirelessMode ? (srcRate / 5) : (srcRate / 12); // ~200ms wireless, ~83ms USB cap
-        ring_.push(pushScratch_, samples, std::max<size_t>(1024, maxLat));
+        bool teeToMonitor = monitorRunning_.load(std::memory_order_acquire)
+                         && !monitorSuppressed_.load(std::memory_order_acquire);
+        processAndTeeWatchMicPcm(
+            pcm, samples, srcRate, isWirelessMode, boost, noiseGate,
+            gateGain_, pushScratch_, ring_, monitorRing_, teeToMonitor, outMicLevel);
     }
 
     void clearMicBuffer() {
         ring_.clear();
         resetResampler_.store(true);
+        monitorRing_.clear();
+        resetMonitorResampler_.store(true);
     }
 
     float getBufferMs() const { return lastBufferMs_.load(std::memory_order_relaxed); }
@@ -598,6 +627,179 @@ private:
         CoUninitialize();
     }
 
+    void monitorLoop() {
+        CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        DWORD taskIdx = 0;
+        HANDLE mmcss = AvSetMmThreadCharacteristicsW(L"Pro Audio", &taskIdx);
+        HANDLE renderEvt = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+
+        DriftResampler resampler;
+        float monoBuf[4096];
+
+        while (monitorRunning_.load(std::memory_order_acquire)) {
+            monitorReopen_.store(false, std::memory_order_relaxed);
+            std::wstring outId;
+            std::wstring monId;
+            {
+                std::lock_guard<std::mutex> lk(cfgMtx_);
+                outId = outputDeviceId_;
+                monId = monitorDeviceId_;
+            }
+
+            IMMDeviceEnumerator* en = nullptr;
+            IMMDevice* dev = nullptr;
+            IAudioClient* ac = nullptr;
+            IAudioRenderClient* rc = nullptr;
+            WAVEFORMATEX* wf = nullptr;
+
+            bool suppressed = false;
+            bool ok = false;
+            if (SUCCEEDED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
+                                           __uuidof(IMMDeviceEnumerator), reinterpret_cast<void**>(&en))) && en) {
+                std::wstring defaultRenderId;
+                IMMDevice* defDev = nullptr;
+                if (SUCCEEDED(en->GetDefaultAudioEndpoint(eRender, eConsole, &defDev)) && defDev) {
+                    defaultRenderId = getDeviceIdString(defDev);
+                    defDev->Release();
+                }
+
+                suppressed = shouldSuppressMonitorEndpoint(outId, monId, defaultRenderId);
+                if (suppressed) {
+                    monitorSuppressed_.store(true, std::memory_order_release);
+                    monitorRing_.clear();
+                    resetMonitorResampler_.store(true, std::memory_order_relaxed);
+                } else {
+                    if (monitorSuppressed_.exchange(false, std::memory_order_acq_rel)) {
+                        monitorRing_.clear();
+                        resetMonitorResampler_.store(true, std::memory_order_relaxed);
+                    }
+                    HRESULT hrDev = monId.empty()
+                        ? en->GetDefaultAudioEndpoint(eRender, eConsole, &dev)
+                        : en->GetDevice(monId.c_str(), &dev);
+                    if (SUCCEEDED(hrDev) && dev) {
+                        if (SUCCEEDED(dev->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(&ac))) && ac) {
+                            if (SUCCEEDED(ac->GetMixFormat(&wf)) && wf && renderEvt) {
+                                ResetEvent(renderEvt);
+                                REFERENCE_TIME defPeriod = 0, minPeriod = 0;
+                                ac->GetDevicePeriod(&defPeriod, &minPeriod);
+                                REFERENCE_TIME bufDur = (minPeriod > 0) ? minPeriod : 100000;
+                                HRESULT hrInit = ac->Initialize(
+                                    AUDCLNT_SHAREMODE_SHARED,
+                                    AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                                    bufDur, 0, wf, nullptr);
+                                if (FAILED(hrInit)) {
+                                    hrInit = ac->Initialize(
+                                        AUDCLNT_SHAREMODE_SHARED,
+                                        AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                                        defPeriod, 0, wf, nullptr);
+                                }
+                                if (SUCCEEDED(hrInit) && SUCCEEDED(ac->SetEventHandle(renderEvt))
+                                    && SUCCEEDED(ac->GetService(__uuidof(IAudioRenderClient), reinterpret_cast<void**>(&rc))) && rc) {
+                                    ok = SUCCEEDED(ac->Start());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (suppressed) {
+                if (en) en->Release();
+                if (monitorWakeEvent_) {
+                    WaitForSingleObject(monitorWakeEvent_, 200);
+                } else {
+                    Sleep(200);
+                }
+                continue;
+            }
+
+            if (ok) {
+                UINT32 bufFrames = 0;
+                ac->GetBufferSize(&bufFrames);
+                uint32_t dstRate = wf->nSamplesPerSec;
+                uint16_t dstCh = wf->nChannels;
+                bool useFloat = isFloatFormat(wf);
+                resampler.reset();
+
+                while (monitorRunning_.load(std::memory_order_acquire) && !monitorReopen_.load(std::memory_order_acquire)) {
+                    if (monitorWakeEvent_) {
+                        HANDLE handles[2] = { monitorWakeEvent_, renderEvt };
+                        DWORD waitRes = WaitForMultipleObjects(2, handles, FALSE, 60);
+                        if (!monitorRunning_.load(std::memory_order_acquire) || monitorReopen_.load(std::memory_order_acquire)) break;
+                        if (waitRes == WAIT_OBJECT_0) continue;
+                        if (waitRes != WAIT_OBJECT_0 + 1 && waitRes != WAIT_TIMEOUT) break;
+                    } else {
+                        DWORD waitRes = WaitForSingleObject(renderEvt, 60);
+                        if (!monitorRunning_.load(std::memory_order_acquire) || monitorReopen_.load(std::memory_order_acquire)) break;
+                        if (waitRes != WAIT_OBJECT_0 && waitRes != WAIT_TIMEOUT) break;
+                    }
+
+                    if (resetMonitorResampler_.exchange(false, std::memory_order_relaxed)) {
+                        resampler.reset();
+                    }
+
+                    UINT32 padding = 0;
+                    if (FAILED(ac->GetCurrentPadding(&padding))) break;
+                    UINT32 avail = (bufFrames > padding) ? (bufFrames - padding) : 0;
+                    if (avail == 0) continue;
+                    if (avail > 4096) avail = 4096;
+
+                    BYTE* pData = nullptr;
+                    if (FAILED(rc->GetBuffer(avail, &pData)) || !pData) break;
+
+                    uint32_t srcRate = srcSampleRate_.load(std::memory_order_relaxed);
+                    float tgtMs = targetBufferMs_.load(std::memory_order_relaxed);
+                    resampler.pull(monitorRing_, monoBuf, avail, srcRate, dstRate, tgtMs);
+
+                    if (useFloat) {
+                        float* out = reinterpret_cast<float*>(pData);
+                        for (UINT32 f = 0; f < avail; ++f) {
+                            float s = monoBuf[f];
+                            for (uint16_t c = 0; c < dstCh; ++c) {
+                                *out++ = (c < 2) ? s : 0.0f;
+                            }
+                        }
+                    } else {
+                        int16_t* out = reinterpret_cast<int16_t*>(pData);
+                        for (UINT32 f = 0; f < avail; ++f) {
+                            int16_t s = static_cast<int16_t>(std::clamp(monoBuf[f], -1.0f, 1.0f) * 32767.0f);
+                            for (uint16_t c = 0; c < dstCh; ++c) {
+                                *out++ = (c < 2) ? s : 0;
+                            }
+                        }
+                    }
+
+                    if (FAILED(rc->ReleaseBuffer(avail, 0))) break;
+                }
+                ac->Stop();
+            } else {
+                if (monitorWakeEvent_) {
+                    WaitForSingleObject(monitorWakeEvent_, 500);
+                } else {
+                    Sleep(500);
+                }
+            }
+
+            if (wf) CoTaskMemFree(wf);
+            if (rc) rc->Release();
+            if (ac) ac->Release();
+            if (dev) dev->Release();
+            if (en) en->Release();
+        }
+
+        if (renderEvt) CloseHandle(renderEvt);
+        if (mmcss) AvRevertMmThreadCharacteristics(mmcss);
+        CoUninitialize();
+    }
+
+    void stopMonitorLocked() {
+        monitorRunning_.store(false, std::memory_order_release);
+        monitorSuppressed_.store(false, std::memory_order_release);
+        if (monitorWakeEvent_) SetEvent(monitorWakeEvent_);
+        if (monitorThread_.joinable()) monitorThread_.join();
+        monitorRing_.clear();
+    }
+
     void stopLoopbackLocked() {
         loopbackRunning_.store(false);
         if (loopbackWakeEvent_) SetEvent(loopbackWakeEvent_);
@@ -606,17 +808,24 @@ private:
 
     std::mutex cfgMtx_;
     std::mutex loopbackMtx_;
+    std::mutex monitorMtx_;
     std::wstring outputDeviceId_;
     std::wstring loopbackDeviceId_;
+    std::wstring monitorDeviceId_;
     LoopbackCallback loopbackCb_;
 
     AudioRingBuffer ring_;
+    AudioRingBuffer monitorRing_;
     float pushScratch_[2048]{};
     float gateGain_ = 1.0f;
 
     std::atomic<bool> running_{false};
     std::atomic<bool> renderReopen_{false};
     std::atomic<bool> resetResampler_{false};
+    std::atomic<bool> monitorRunning_{false};
+    std::atomic<bool> monitorReopen_{false};
+    std::atomic<bool> resetMonitorResampler_{false};
+    std::atomic<bool> monitorSuppressed_{false};
     std::atomic<bool> loopbackRunning_{false};
     std::atomic<bool> loopbackReopen_{false};
     std::atomic<uint32_t> srcSampleRate_{48000};
@@ -625,8 +834,10 @@ private:
 
     HANDLE renderWakeEvent_ = nullptr;
     HANDLE loopbackWakeEvent_ = nullptr;
+    HANDLE monitorWakeEvent_ = nullptr;
     std::thread renderThread_;
     std::thread loopbackThread_;
+    std::thread monitorThread_;
 };
 
 } // namespace nomi

@@ -42,6 +42,7 @@ enum ControlIds : int {
     ID_CHK_GATE = 112,
     ID_CHK_ECHO = 113,
     ID_CHK_AUTOSTART = 114,
+    ID_CHK_MONITOR = 119,
     ID_BTN_MUTE = 115,
     ID_BTN_REFRESH = 116,
     ID_BTN_TRAY = 117,
@@ -123,7 +124,7 @@ struct AppState {
     HWND cbBt = nullptr, cbOut = nullptr, cbLoop = nullptr;
     HWND slMic = nullptr, slSpk = nullptr;
     HWND lblMicVal = nullptr, lblSpkVal = nullptr;
-    HWND chkGate = nullptr, chkEcho = nullptr, chkAutostart = nullptr;
+    HWND chkGate = nullptr, chkEcho = nullptr, chkAutostart = nullptr, chkMonitor = nullptr;
     HWND btnMute = nullptr, btnRefresh = nullptr, btnTray = nullptr;
 };
 
@@ -346,7 +347,15 @@ void populateDeviceCombos(AppState& app, bool startEngine) {
     }
 }
 
+void disableLocalMonitor(AppState& app) {
+    if (app.chkMonitor) {
+        SendMessageW(app.chkMonitor, BM_SETCHECK, BST_UNCHECKED, 0);
+    }
+    app.engine.setLocalMonitor(false);
+}
+
 void hideToTray(AppState& app) {
+    disableLocalMonitor(app);
     // Zero-wakeup tray: kill the UI timer completely while hidden!
     KillTimer(app.hwnd, TIMER_UI);
     app.uiVisible = false;
@@ -673,8 +682,11 @@ void createUiControls(HWND hwnd, AppState& app) {
     app.chkAutostart = CreateWindowExW(0, L"BUTTON", L"开机自启(静默托盘)",
         WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
         318, 422, 152, 22, hwnd, reinterpret_cast<HMENU>(ID_CHK_AUTOSTART), app.hInst, nullptr);
+    app.chkMonitor = CreateWindowExW(0, L"BUTTON", L"扬声器监听 (本机试音)",
+        WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
+        18, 450, 210, 22, hwnd, reinterpret_cast<HMENU>(ID_CHK_MONITOR), app.hInst, nullptr);
 
-    for (HWND c : {app.chkGate, app.chkEcho, app.chkAutostart}) {
+    for (HWND c : {app.chkGate, app.chkEcho, app.chkAutostart, app.chkMonitor}) {
         SendMessageW(c, WM_SETFONT, reinterpret_cast<WPARAM>(app.hFont), TRUE);
         SetWindowTheme(c, L"", L"");
     }
@@ -688,16 +700,16 @@ void createUiControls(HWND hwnd, AppState& app) {
         SendMessageW(app.chkAutostart, BM_SETCHECK, BST_CHECKED, 0);
     }
 
-    // Bottom buttons (y = 462)
+    // Bottom buttons (y = 486)
     app.btnMute = CreateWindowExW(0, L"BUTTON", L"静音切换",
         WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-        18, 460, 140, 32, hwnd, reinterpret_cast<HMENU>(ID_BTN_MUTE), app.hInst, nullptr);
+        18, 486, 140, 32, hwnd, reinterpret_cast<HMENU>(ID_BTN_MUTE), app.hInst, nullptr);
     app.btnRefresh = CreateWindowExW(0, L"BUTTON", L"刷新设备",
         WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-        172, 460, 140, 32, hwnd, reinterpret_cast<HMENU>(ID_BTN_REFRESH), app.hInst, nullptr);
+        172, 486, 140, 32, hwnd, reinterpret_cast<HMENU>(ID_BTN_REFRESH), app.hInst, nullptr);
     app.btnTray = CreateWindowExW(0, L"BUTTON", L"隐藏到托盘",
         WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-        326, 460, 140, 32, hwnd, reinterpret_cast<HMENU>(ID_BTN_TRAY), app.hInst, nullptr);
+        326, 486, 140, 32, hwnd, reinterpret_cast<HMENU>(ID_BTN_TRAY), app.hInst, nullptr);
 
     for (HWND b : {app.btnMute, app.btnRefresh, app.btnTray}) {
         SendMessageW(b, WM_SETFONT, reinterpret_cast<WPARAM>(app.hFont), TRUE);
@@ -922,6 +934,12 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 setAutostartEnabled(SendMessageW(app->chkAutostart, BM_GETCHECK, 0, 0) == BST_CHECKED);
             }
             break;
+        case ID_CHK_MONITOR:
+            if (code == BN_CLICKED) {
+                bool en = (SendMessageW(app->chkMonitor, BM_GETCHECK, 0, 0) == BST_CHECKED);
+                app->engine.setLocalMonitor(en, app->activeLoopbackId);
+            }
+            break;
 
         case ID_BTN_MUTE:
         case ID_TRAY_MUTE:
@@ -982,12 +1000,16 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             flushDirtyConfig(*app);
             return 0;
         }
+        if (app) {
+            disableLocalMonitor(*app);
+        }
         DestroyWindow(hwnd);
         return 0;
     }
 
     case WM_DESTROY: {
         if (app) {
+            disableLocalMonitor(*app);
             flushDirtyConfig(*app);
             KillTimer(hwnd, TIMER_UI);
             if (app->trayAdded) {
@@ -1056,7 +1078,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow) 
     RegisterClassExW(&wc);
 
     DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
-    RECT wr{0, 0, 488, 512};
+    RECT wr{0, 0, 488, 538};
     AdjustWindowRect(&wr, style, FALSE);
 
     int winW = wr.right - wr.left;
