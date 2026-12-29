@@ -16,6 +16,7 @@ $ServiceStubFiles = @(Get-ChildItem -Path (Join-Path $Root "test\stubs") -Filter
 $ServiceSrcFiles = @(
     (Join-Path $Root "src\com\nomi\watchmic\Mode.java"),
     (Join-Path $Root "src\com\nomi\watchmic\Protocol.java"),
+    (Join-Path $Root "src\com\nomi\watchmic\WifiCrypto.java"),
     (Join-Path $Root "src\com\nomi\watchmic\BridgeError.java"),
     (Join-Path $Root "src\com\nomi\watchmic\WatchPolicy.java"),
     (Join-Path $Root "src\com\nomi\watchmic\AudioBridgeService.java")
@@ -25,12 +26,13 @@ $ServiceTestNames = @(
     "AudioBridgeServiceTeardownTest",
     "PowerAndUsbGuardTest",
     "AudioBridgeServiceErrorTest",
-    "WifiPairingTest"
+    "WifiPairingTest",
+    "WifiCryptoTest"
 )
 $ServiceTestFiles = @($ServiceTestNames | ForEach-Object { Join-Path $Root "test\com\nomi\watchmic\$_.java" })
 $ServiceJavaFiles = @($ServiceStubFiles + $ServiceSrcFiles + $ServiceTestFiles)
 
-Write-Host "[1/11] Compiling watch-app service & policy JVM tests (JDK --release 8)..."
+Write-Host "[1/12] Compiling watch-app service & policy JVM tests (JDK --release 8)..."
 & javac --release 8 -encoding UTF-8 -d $ServiceOutDir @ServiceJavaFiles
 if ($LASTEXITCODE -ne 0) {
     throw "Service test javac failed with exit code $LASTEXITCODE"
@@ -38,7 +40,7 @@ if ($LASTEXITCODE -ne 0) {
 
 $Step = 2
 foreach ($TestName in $ServiceTestNames) {
-    Write-Host "[$Step/11] Running $TestName..."
+    Write-Host "[$Step/12] Running $TestName..."
     & java -cp $ServiceOutDir "com.nomi.watchmic.$TestName"
     if ($LASTEXITCODE -ne 0) {
         throw "$TestName failed with exit code $LASTEXITCODE"
@@ -64,7 +66,7 @@ $UiTestNames = @(
 $UiTestFiles = @($UiTestNames | ForEach-Object { Join-Path $Root "test\com\nomi\watchmic\$_.java" })
 $UiJavaFiles = @($UiStubFiles + $UiSrcFiles + $UiTestFiles)
 
-Write-Host "[$Step/11] Compiling watch-app UI & geometry JVM tests (JDK --release 8)..."
+Write-Host "[$Step/12] Compiling watch-app UI & geometry JVM tests (JDK --release 8)..."
 & javac --release 8 -encoding UTF-8 -d $UiOutDir @UiJavaFiles
 if ($LASTEXITCODE -ne 0) {
     throw "UI test javac failed with exit code $LASTEXITCODE"
@@ -72,7 +74,7 @@ if ($LASTEXITCODE -ne 0) {
 $Step++
 
 foreach ($TestName in $UiTestNames) {
-    Write-Host "[$Step/11] Running $TestName..."
+    Write-Host "[$Step/12] Running $TestName..."
     & java -cp $UiOutDir "com.nomi.watchmic.$TestName"
     if ($LASTEXITCODE -ne 0) {
         throw "$TestName failed with exit code $LASTEXITCODE"
@@ -80,4 +82,4 @@ foreach ($TestName in $UiTestNames) {
     $Step++
 }
 
-Write-Host "ALL 9 WATCH-APP JVM TEST SUITES PASSED!"
+Write-Host "ALL 10 WATCH-APP JVM TEST SUITES PASSED!"

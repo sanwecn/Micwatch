@@ -20,9 +20,35 @@ constexpr uint8_t TYPE_MIC_AUDIO = 0x01;
 constexpr uint8_t TYPE_SPK_AUDIO = 0x02;
 constexpr uint8_t TYPE_CTRL = 0x03;
 constexpr uint8_t TYPE_HEARTBEAT = 0x04;
+constexpr uint8_t TYPE_PAIR_KEY = 0x05; // USB-only provisioning: keyId[8] || key[32]
 
 constexpr uint8_t FLAG_MUTED = 0x01;
 constexpr uint8_t FLAG_DUPLEX = 0x02;
+
+// Authenticated Wi-Fi UDP wire protocol v1 (AES-256-GCM)
+// Header (20 bytes, used as AAD):
+//   [0..1]   Magic ('N', 'M')
+//   [2]      Version (WIFI_AUTH_VERSION = 0x01)
+//   [3]      Direction/Channel domain (WIFI_DIR_*)
+//   [4..11]  Key ID (8 bytes)
+//   [12..19] Strictly increasing 64-bit big-endian counter (>= 1)
+// Body:
+//   [20..20+N-1]   Ciphertext (N bytes)
+//   [20+N..36+N-1] AES-256-GCM authentication tag (16 bytes)
+constexpr uint8_t WIFI_AUTH_VERSION = 0x01;
+constexpr uint8_t WIFI_DIR_WATCH_TO_PC = 0x01;
+constexpr uint8_t WIFI_DIR_PC_TO_WATCH = 0x02;
+constexpr uint8_t WIFI_DIR_DISCOVERY_WATCH = 0x03;
+constexpr uint8_t WIFI_DIR_DISCOVERY_PC = 0x04;
+
+constexpr size_t WIFI_KEY_BYTES = 32;
+constexpr size_t WIFI_KEY_ID_BYTES = 8;
+constexpr size_t WIFI_PAIR_PAYLOAD_BYTES = WIFI_KEY_ID_BYTES + WIFI_KEY_BYTES;
+constexpr size_t WIFI_AUTH_NONCE_BYTES = 12;
+constexpr size_t WIFI_AUTH_HEADER_BYTES = 20;
+constexpr size_t WIFI_AUTH_TAG_BYTES = 16;
+constexpr size_t WIFI_AUTH_OVERHEAD_BYTES = WIFI_AUTH_HEADER_BYTES + WIFI_AUTH_TAG_BYTES;
+constexpr size_t WIFI_MAX_UDP_PACKET_BYTES = 1200;
 
 constexpr const char* DISCOVER_WATCH_PREFIX = "NOMI_WATCH_HELLO:";
 constexpr const char* DISCOVER_PC_PREFIX = "NOMI_PC_HERE:";
@@ -103,6 +129,8 @@ struct EngineStatus {
     std::wstring diagnosticDetail;
     std::wstring wifiError;
     uint16_t wifiUplinkPort = UDP_UPLINK_PORT;
+    bool wifiPaired = false;
+    std::wstring wifiKeyIdHex;
     std::wstring errorCode;
     std::wstring errorSummary;
     int battery = -1;

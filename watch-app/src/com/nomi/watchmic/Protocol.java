@@ -18,9 +18,26 @@ public final class Protocol {
     public static final byte TYPE_SPK_AUDIO = 0x02;
     public static final byte TYPE_CTRL = 0x03;
     public static final byte TYPE_HEARTBEAT = 0x04; // Also used for DTX silence/mute keepalive
+    public static final byte TYPE_PAIR_KEY = 0x05; // USB-only provisioning: keyId[8] || key[32]
 
     public static final byte FLAG_MUTED = 0x01;
     public static final byte FLAG_DUPLEX = 0x02;
+
+    // Authenticated Wi-Fi UDP wire protocol v1 (AES-256-GCM)
+    public static final byte WIFI_AUTH_VERSION = 0x01;
+    public static final byte WIFI_DIR_WATCH_TO_PC = 0x01;
+    public static final byte WIFI_DIR_PC_TO_WATCH = 0x02;
+    public static final byte WIFI_DIR_DISCOVERY_WATCH = 0x03;
+    public static final byte WIFI_DIR_DISCOVERY_PC = 0x04;
+
+    public static final int WIFI_KEY_BYTES = 32;
+    public static final int WIFI_KEY_ID_BYTES = 8;
+    public static final int WIFI_PAIR_PAYLOAD_BYTES = WIFI_KEY_ID_BYTES + WIFI_KEY_BYTES;
+    public static final int WIFI_AUTH_NONCE_BYTES = 12;
+    public static final int WIFI_AUTH_HEADER_BYTES = 20;
+    public static final int WIFI_AUTH_TAG_BYTES = 16;
+    public static final int WIFI_AUTH_OVERHEAD_BYTES = WIFI_AUTH_HEADER_BYTES + WIFI_AUTH_TAG_BYTES;
+    public static final int WIFI_MAX_UDP_PACKET_BYTES = 1200;
 
     public static final int SR_USB = 48000;
     public static final int SR_WIFI = 16000;

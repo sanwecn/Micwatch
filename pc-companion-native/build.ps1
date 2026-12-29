@@ -90,7 +90,9 @@ try {
         "-lgdiplus",
         "-lgdi32",
         "-luser32",
-        "-ladvapi32"
+        "-ladvapi32",
+        "-lbcrypt",
+        "-lcrypt32"
     )
 
     & $Clang @Flags
