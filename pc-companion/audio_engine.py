@@ -11,8 +11,8 @@ import subprocess
 import threading
 import time
 import winreg
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Callable, List, Optional, Tuple
 
 import numpy as np
 import pyaudiowpatch as pyaudio
@@ -42,7 +42,7 @@ class EngineStatus:
     vbcable_found: bool = False
 
 
-def find_adb() -> Optional[str]:
+def find_adb() -> str | None:
     adb = shutil.which("adb")
     if adb:
         return adb
@@ -56,9 +56,9 @@ def find_adb() -> Optional[str]:
     return None
 
 
-def list_paired_bt_devices() -> List[Tuple[str, str]]:
+def list_paired_bt_devices() -> list[tuple[str, str]]:
     """Return list of (name, AA:BB:CC:DD:EE:FF) from Windows Bluetooth registry."""
-    devices: List[Tuple[str, str]] = []
+    devices: list[tuple[str, str]] = []
     key_path = r"SYSTEM\CurrentControlSet\Services\BTHPORT\Parameters\Devices"
     try:
         with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, key_path) as root:
@@ -103,7 +103,7 @@ def resample_int16_mono(samples: np.ndarray, src_rate: int, dst_rate: int) -> np
 class NomiAudioEngine:
     """Bridges Watch audio (USB / Wi-Fi / BT) with Windows virtual mic & WASAPI loopback."""
 
-    def __init__(self, on_status: Optional[Callable[[EngineStatus], None]] = None):
+    def __init__(self, on_status: Callable[[EngineStatus], None] | None = None):
         self.on_status = on_status
         self.status = EngineStatus()
         self._lock = threading.Lock()
@@ -111,33 +111,33 @@ class NomiAudioEngine:
 
         # User settings
         self.mode_preference = "AUTO"  # AUTO (USB+Wi-Fi), USB, WIFI, BT
-        self.output_device_index: Optional[int] = None  # Virtual mic sink (e.g. CABLE Input)
-        self.loopback_device_index: Optional[int] = None  # PC audio source -> Watch speaker
+        self.output_device_index: int | None = None  # Virtual mic sink (e.g. CABLE Input)
+        self.loopback_device_index: int | None = None  # PC audio source -> Watch speaker
         self.noise_gate_enabled = False
         self.echo_interlock_enabled = True  # Prevent Wi-Fi watch speaker -> watch mic feedback loop
         self.mic_boost = 1.0
         self.spk_volume = 1.0
-        self.bt_target_mac: Optional[str] = None
+        self.bt_target_mac: str | None = None
         self._last_downlink_ts = 0.0
 
         # PyAudio
-        self._pa: Optional[pyaudio.PyAudio] = None
+        self._pa: pyaudio.PyAudio | None = None
         self._out_stream = None
         self._out_rate = 48000
         self._out_channels = 1
-        self._out_queue: "queue.Queue[bytes]" = queue.Queue(maxsize=20)
-        self._play_thread: Optional[threading.Thread] = None
+        self._out_queue: queue.Queue[bytes] = queue.Queue(maxsize=20)
+        self._play_thread: threading.Thread | None = None
 
         # Transport workers
-        self._threads: List[threading.Thread] = []
-        self._usb_sock: Optional[socket.socket] = None
-        self._bt_sock: Optional[socket.socket] = None
-        self._udp_disc_sock: Optional[socket.socket] = None
-        self._udp_up_sock: Optional[socket.socket] = None
-        self._udp_down_sock: Optional[socket.socket] = None
-        self._wifi_peer_ip: Optional[str] = None
+        self._threads: list[threading.Thread] = []
+        self._usb_sock: socket.socket | None = None
+        self._bt_sock: socket.socket | None = None
+        self._udp_disc_sock: socket.socket | None = None
+        self._udp_up_sock: socket.socket | None = None
+        self._udp_down_sock: socket.socket | None = None
+        self._wifi_peer_ip: str | None = None
         self._wifi_duplex_active = True
-        self._last_known_ip: Optional[str] = self._load_last_ip()
+        self._last_known_ip: str | None = self._load_last_ip()
         self._wifi_last_seen = 0.0
         self._usb_active = False
         self._bt_active = False
@@ -148,12 +148,12 @@ class NomiAudioEngine:
 
     # ==================== DEVICE ENUMERATION ====================
 
-    def refresh_devices(self) -> Tuple[List[AudioDevice], List[AudioDevice]]:
+    def refresh_devices(self) -> tuple[list[AudioDevice], list[AudioDevice]]:
         pa = self._ensure_pa()
-        outputs: List[AudioDevice] = []
-        loopbacks: List[AudioDevice] = []
-        vbcable_idx: Optional[int] = None
-        default_lb_idx: Optional[int] = None
+        outputs: list[AudioDevice] = []
+        loopbacks: list[AudioDevice] = []
+        vbcable_idx: int | None = None
+        default_lb_idx: int | None = None
 
         # Default WASAPI speaker for default loopback selection
         default_spk_name = ""
@@ -649,7 +649,7 @@ class NomiAudioEngine:
                 last_ui = now
                 self._emit_status()
 
-    def _recv_exact(self, sock: socket.socket, n: int, timeout_s: float = 3.0) -> Optional[bytes]:
+    def _recv_exact(self, sock: socket.socket, n: int, timeout_s: float = 3.0) -> bytes | None:
         buf = bytearray()
         deadline = time.monotonic() + timeout_s
         while len(buf) < n and self._running:
@@ -659,7 +659,7 @@ class NomiAudioEngine:
             try:
                 sock.settimeout(min(1.0, remaining))
                 chunk = sock.recv(n - len(buf))
-            except socket.timeout:
+            except TimeoutError:
                 continue
             except OSError:
                 return None
@@ -682,7 +682,7 @@ class NomiAudioEngine:
             self._update_detail(f"Wi-Fi 发现端口占用: {e}")
             return
 
-        beacon = f"{P.DISCOVER_PC_PREFIX}{P.UDP_UPLINK_PORT}:{P.UDP_DOWNLINK_PORT}".encode("utf-8")
+        beacon = f"{P.DISCOVER_PC_PREFIX}{P.UDP_UPLINK_PORT}:{P.UDP_DOWNLINK_PORT}".encode()
         last_bcast = 0.0
 
         while self._running:
@@ -713,7 +713,7 @@ class NomiAudioEngine:
                             self._set_connected(True, "Wi-Fi 无外放", f"Wi-Fi 仅收音已连接 ({addr[0]})")
                         else:
                             self._set_connected(True, "Wi-Fi 项链", f"Wi-Fi 双向已连接 ({addr[0]})")
-            except socket.timeout:
+            except TimeoutError:
                 if self._wifi_peer_ip and (time.monotonic() - self._wifi_last_seen > 6.5):
                     self._wifi_peer_ip = None
                     if self.status.active_transport in ("Wi-Fi 项链", "Wi-Fi 无外放"):
@@ -736,7 +736,7 @@ class NomiAudioEngine:
         while self._running:
             try:
                 data, addr = sock.recvfrom(4096)
-            except socket.timeout:
+            except TimeoutError:
                 continue
             except OSError:
                 if not self._running:
@@ -900,7 +900,7 @@ class NomiAudioEngine:
         for s in (self._usb_sock, self._bt_sock, self._udp_disc_sock, self._udp_up_sock, self._udp_down_sock):
             self._safe_close(s)
 
-    def _get_broadcast_targets(self) -> List[str]:
+    def _get_broadcast_targets(self) -> list[str]:
         targets = ["255.255.255.255"]
         if self._last_known_ip and self._last_known_ip not in targets:
             targets.append(self._last_known_ip)
@@ -925,9 +925,9 @@ class NomiAudioEngine:
         os.makedirs(d, exist_ok=True)
         return os.path.join(d, "last_ip.txt")
 
-    def _load_last_ip(self) -> Optional[str]:
+    def _load_last_ip(self) -> str | None:
         try:
-            with open(self._last_ip_path(), "r", encoding="utf-8") as f:
+            with open(self._last_ip_path(), encoding="utf-8") as f:
                 ip = f.read().strip()
                 return ip if ip.count(".") == 3 else None
         except Exception:
@@ -944,7 +944,7 @@ class NomiAudioEngine:
             pass
 
     @staticmethod
-    def _safe_close(s: Optional[socket.socket]):
+    def _safe_close(s: socket.socket | None):
         if s is not None:
             try:
                 s.close()

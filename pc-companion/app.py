@@ -10,7 +10,6 @@ import tkinter as tk
 from tkinter import ttk
 import webbrowser
 import winreg
-from typing import Dict, List
 
 from PIL import Image, ImageDraw
 import pystray
@@ -88,12 +87,12 @@ class NomiCompanionApp:
         self.root.protocol("WM_DELETE_WINDOW", self.hide_to_tray)
 
         self.engine = NomiAudioEngine(on_status=self._on_engine_status)
-        self.outputs: List[AudioDevice] = []
-        self.loopbacks: List[AudioDevice] = []
+        self.outputs: list[AudioDevice] = []
+        self.loopbacks: list[AudioDevice] = []
         self.bt_devices = []
-        self.out_map: Dict[str, int] = {}
-        self.lb_map: Dict[str, int] = {}
-        self.bt_map: Dict[str, str] = {}
+        self.out_map: dict[str, int] = {}
+        self.lb_map: dict[str, int] = {}
+        self.bt_map: dict[str, str] = {}
 
         self._latest_status = EngineStatus()
         self._tray: pystray.Icon | None = None
@@ -484,7 +483,7 @@ class NomiCompanionApp:
                         conn, _ = s.accept()
                         conn.close()
                         self.root.after(0, self.show_window)
-                    except socket.timeout:
+                    except TimeoutError:
                         continue
                     except OSError:
                         break
