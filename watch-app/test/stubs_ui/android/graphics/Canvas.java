@@ -13,8 +13,13 @@ public class Canvas {
         public final float strokeWidth;
         public final float quadCtrlY;
         public final float moveY;
+        public final String text;
 
         DrawOp(String kind, Bitmap bitmap, Paint paint, Path path) {
+            this(kind, bitmap, paint, path, null);
+        }
+
+        DrawOp(String kind, Bitmap bitmap, Paint paint, Path path, String text) {
             this.kind = kind;
             this.bitmap = bitmap;
             this.alpha = paint != null ? paint.getAlpha() : 255;
@@ -23,6 +28,7 @@ public class Canvas {
             this.strokeWidth = paint != null ? paint.getStrokeWidth() : 0f;
             this.quadCtrlY = path != null ? path.lastQuadCtrlY : 0f;
             this.moveY = path != null ? path.lastMoveY : 0f;
+            this.text = text;
         }
     }
 
@@ -90,6 +96,6 @@ public class Canvas {
     }
 
     public void drawText(String text, float x, float y, Paint paint) {
-        ops.add(new DrawOp("text", null, paint, null));
+        ops.add(new DrawOp("text", null, paint, null, text));
     }
 }

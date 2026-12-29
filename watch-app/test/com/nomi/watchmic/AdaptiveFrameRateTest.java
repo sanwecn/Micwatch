@@ -1,0 +1,323 @@
+package com.nomi.watchmic;
+
+import android.content.Context;
+import android.graphics.Canvas;
+import android.view.Surface;
+import android.view.SurfaceHolder;
+
+import java.lang.reflect.Field;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+
+/**
+ * Unit and regression tests for:
+ * 1. Adaptive frame-rate tiers in NomiFaceView.computeTargetFrameIntervalMs(...)
+ *    (45 FPS active/transition, 15-20 FPS steady disconnected, 24/30 FPS calm awake idle, 2-4 FPS deep rest).
+ * 2. Before-and-after FPS reduction guarantees (>=55% disconnected, >=66% deep rest).
+ * 3. Pre-cached Mode.waitingLabel zero-allocation rendering in NomiFaceView.renderFrame(...).
+ * 4. NomiFaceView startAnimation() / stopAnimation() / restart lifecycle on NomiSurfaceRender.
+ */
+public class AdaptiveFrameRateTest {
+    private static int passed = 0;
+
+    private static void assertEquals(String name, long expected, long actual) {
+        if (expected != actual) {
+            throw new AssertionError(name + ": expected " + expected + ", got " + actual);
+        }
+        passed++;
+    }
+
+    private static void assertEquals(String name, String expected, String actual) {
+        if (!expected.equals(actual)) {
+            throw new AssertionError(name + ": expected '" + expected + "', got '" + actual + "'");
+        }
+        passed++;
+    }
+
+    private static void assertTrue(String name, boolean condition) {
+        if (!condition) {
+            throw new AssertionError(name + ": expected true, got false");
+        }
+        passed++;
+    }
+
+    private static void assertSame(String name, Object expected, Object actual) {
+        if (expected != actual) {
+            throw new AssertionError(name + ": expected exact same object reference");
+        }
+        passed++;
+    }
+
+    public static void main(String[] args) throws Exception {
+        testActiveMotionAndTransitionsReturn22Ms();
+        testSteadyDisconnectedTierAndRegressionGuard();
+        testCalmAwakeIdleTiers();
+        testDeepRestTierAndRegressionGuard();
+        testFpsReductionPercentages();
+        testCachedWaitingLabelsZeroAllocation();
+        testRenderThreadPauseAndResumeLifecycle();
+        System.out.println("AdaptiveFrameRateTest: all " + passed + " assertions passed.");
+    }
+
+    private static void testActiveMotionAndTransitionsReturn22Ms() {
+        long now = 10_000L;
+
+        // Connect and disconnect blend transitions must stay at 45 FPS (22ms)
+        assertEquals("connectBlend rising transition (0.02f)", 22L,
+                NomiFaceView.computeTargetFrameIntervalMs(
+                        Skin.NOMI, 0f, 0f, 0.02f, 0f, 0f, 0f,
+                        false, false, false, false, now, 0L, 0L));
+        assertEquals("connectBlend mid transition (0.50f)", 22L,
+                NomiFaceView.computeTargetFrameIntervalMs(
+                        Skin.NOMI, 0f, 0f, 0.50f, 0f, 0f, 0f,
+                        false, false, false, false, now, 0L, 0L));
+        assertEquals("connectBlend finishing transition (0.98f)", 22L,
+                NomiFaceView.computeTargetFrameIntervalMs(
+                        Skin.NOMI, 0f, 0f, 0.98f, 0f, 0f, 0f,
+                        false, false, false, false, now, 0L, 0L));
+
+        // Other blend transitions
+        assertEquals("muteBlend transition", 22L,
+                NomiFaceView.computeTargetFrameIntervalMs(
+                        Skin.NOMI, 0f, 0f, 1.0f, 0f, 0.5f, 0f,
+                        false, false, false, false, now, 0L, 0L));
+        assertEquals("sleepBlend transition", 22L,
+                NomiFaceView.computeTargetFrameIntervalMs(
+                        Skin.NOMI, 0f, 0f, 1.0f, 0f, 0f, 0.5f,
+                        false, false, false, false, now, 0L, 0L));
+        assertEquals("waveBlend transition", 22L,
+                NomiFaceView.computeTargetFrameIntervalMs(
+                        Skin.NOMI, 0f, 0.5f, 1.0f, 0f, 0f, 0f,
+                        false, false, false, false, now, 0L, 0L));
+        assertEquals("exprBlend transition", 22L,
+                NomiFaceView.computeTargetFrameIntervalMs(
+                        Skin.NOMI, 0f, 0f, 1.0f, 0.5f, 0f, 0f,
+                        false, false, false, false, now, 0L, 0L));
+        assertEquals("audioBlend transition", 22L,
+                NomiFaceView.computeTargetFrameIntervalMs(
+                        Skin.NOMI, 0.5f, 0f, 1.0f, 0f, 0f, 0f,
+                        false, false, false, false, now, 0L, 0L));
+
+        // Active motion triggers
+        assertEquals("audio active", 22L,
+                NomiFaceView.computeTargetFrameIntervalMs(
+                        Skin.NOMI, 1.0f, 0f, 1.0f, 0f, 0f, 0f,
+                        false, false, false, false, now, 0L, 0L));
+        assertEquals("wave-hello active", 22L,
+                NomiFaceView.computeTargetFrameIntervalMs(
+                        Skin.NOMI, 0f, 1.0f, 1.0f, 0f, 0f, 0f,
+                        false, false, false, false, now, 0L, 0L));
+        assertEquals("micro-expression active", 22L,
+                NomiFaceView.computeTargetFrameIntervalMs(
+                        Skin.NOMI, 0f, 0f, 1.0f, 1.0f, 0f, 0f,
+                        false, false, false, false, now, 0L, 0L));
+        assertEquals("blinking while disconnected ramps to 45 FPS", 22L,
+                NomiFaceView.computeTargetFrameIntervalMs(
+                        Skin.NOMI, 0f, 0f, 0.0f, 0f, 0f, 0f,
+                        true, false, false, false, now, 0L, 0L));
+        assertEquals("gaze spring moving", 22L,
+                NomiFaceView.computeTargetFrameIntervalMs(
+                        Skin.NOMI, 0f, 0f, 0.0f, 0f, 0f, 0f,
+                        false, true, false, false, now, 0L, 0L));
+        assertEquals("pointer down wakes deep rest to 45 FPS", 22L,
+                NomiFaceView.computeTargetFrameIntervalMs(
+                        Skin.NOMI, 0f, 0f, 1.0f, 0f, 0f, 1.0f,
+                        false, false, true, false, now, 0L, 0L));
+        assertEquals("singleTapPending", 22L,
+                NomiFaceView.computeTargetFrameIntervalMs(
+                        Skin.NOMI, 0f, 0f, 1.0f, 0f, 0f, 1.0f,
+                        false, false, false, true, now, 0L, 0L));
+        assertEquals("crown HUD visible", 22L,
+                NomiFaceView.computeTargetFrameIntervalMs(
+                        Skin.NOMI, 0f, 0f, 1.0f, 0f, 0f, 1.0f,
+                        false, false, false, false, now, now + 500L, 0L));
+        assertEquals("gesture hint visible", 22L,
+                NomiFaceView.computeTargetFrameIntervalMs(
+                        Skin.NOMI, 0f, 0f, 1.0f, 0f, 0f, 1.0f,
+                        false, false, false, false, now, 0L, now + 500L));
+    }
+
+    private static void testSteadyDisconnectedTierAndRegressionGuard() {
+        long now = 10_000L;
+        long nomiDisconnected = NomiFaceView.computeTargetFrameIntervalMs(
+                Skin.NOMI, 0f, 0f, 0.0f, 0f, 0f, 0f,
+                false, false, false, false, now, 0L, 0L);
+        long bloubDisconnected = NomiFaceView.computeTargetFrameIntervalMs(
+                Skin.BLOUB_CLOUD, 0f, 0f, 0.01f, 0f, 0f, 0f,
+                false, false, false, false, now, 0L, 0L);
+
+        assertTrue("steady disconnected NOMI must be in 50-66ms (15-20 FPS), got " + nomiDisconnected,
+                nomiDisconnected >= 50L && nomiDisconnected <= 66L);
+        assertTrue("steady disconnected Bloub Cloud must be in 50-66ms (15-20 FPS), got " + bloubDisconnected,
+                bloubDisconnected >= 50L && bloubDisconnected <= 66L);
+        assertTrue("regression guard: connectBlend <= 0.01f must NOT revert to 45 FPS (22ms)",
+                nomiDisconnected != 22L && bloubDisconnected != 22L);
+        assertEquals("exact steady disconnected interval", NomiFaceView.FRAME_INTERVAL_DISCONNECTED_MS, nomiDisconnected);
+        assertEquals("exact steady disconnected interval at boundary 0.01f",
+                NomiFaceView.FRAME_INTERVAL_DISCONNECTED_MS, bloubDisconnected);
+    }
+
+    private static void testCalmAwakeIdleTiers() {
+        long now = 10_000L;
+        assertEquals("calm awake idle NOMI -> 42ms (24 FPS)", 42L,
+                NomiFaceView.computeTargetFrameIntervalMs(
+                        Skin.NOMI, 0f, 0f, 1.0f, 0f, 0f, 0f,
+                        false, false, false, false, now, 0L, 0L));
+        assertEquals("calm awake idle Bloub Cloud -> 33ms (30 FPS)", 33L,
+                NomiFaceView.computeTargetFrameIntervalMs(
+                        Skin.BLOUB_CLOUD, 0f, 0f, 0.99f, 0f, 0f, 0f,
+                        false, false, false, false, now, 0L, 0L));
+    }
+
+    private static void testDeepRestTierAndRegressionGuard() {
+        long now = 10_000L;
+        long sleepRest = NomiFaceView.computeTargetFrameIntervalMs(
+                Skin.NOMI, 0f, 0f, 1.0f, 0f, 0f, 1.0f,
+                false, false, false, false, now, 0L, 0L);
+        long muteRest = NomiFaceView.computeTargetFrameIntervalMs(
+                Skin.BLOUB_CLOUD, 0f, 0f, 1.0f, 0f, 0.99f, 0f,
+                false, false, false, false, now, 0L, 0L);
+        long mutedWhileDisconnected = NomiFaceView.computeTargetFrameIntervalMs(
+                Skin.NOMI, 0f, 0f, 0.0f, 0f, 1.0f, 0f,
+                false, false, false, false, now, 0L, 0L);
+
+        assertTrue("sleep deep rest must be in 250-500ms (2-4 FPS), got " + sleepRest,
+                sleepRest >= 250L && sleepRest <= 500L);
+        assertTrue("mute deep rest must be in 250-500ms (2-4 FPS), got " + muteRest,
+                muteRest >= 250L && muteRest <= 500L);
+        assertTrue("regression guard: isDeepRest must NOT revert to 12 FPS (83ms)",
+                sleepRest != 83L && muteRest != 83L);
+        assertEquals("exact sleep deep rest interval", NomiFaceView.FRAME_INTERVAL_DEEP_REST_MS, sleepRest);
+        assertEquals("exact mute deep rest interval", NomiFaceView.FRAME_INTERVAL_DEEP_REST_MS, muteRest);
+        assertEquals("muted while disconnected uses deep rest interval",
+                NomiFaceView.FRAME_INTERVAL_DEEP_REST_MS, mutedWhileDisconnected);
+    }
+
+    private static void testFpsReductionPercentages() {
+        double beforeDisconnectedFps = 1000.0 / 22.0;
+        double afterDisconnectedFps = 1000.0 / NomiFaceView.FRAME_INTERVAL_DISCONNECTED_MS;
+        double disconnectedReduction = (beforeDisconnectedFps - afterDisconnectedFps) / beforeDisconnectedFps;
+        assertTrue("disconnected FPS reduction must be >= 55% (got " + (disconnectedReduction * 100.0) + "%)",
+                disconnectedReduction >= 0.55);
+
+        double beforeDeepRestFps = 1000.0 / 83.0;
+        double afterDeepRestFps = 1000.0 / NomiFaceView.FRAME_INTERVAL_DEEP_REST_MS;
+        double deepRestReduction = (beforeDeepRestFps - afterDeepRestFps) / beforeDeepRestFps;
+        assertTrue("deep-rest FPS reduction must be >= 66% (got " + (deepRestReduction * 100.0) + "%)",
+                deepRestReduction >= 0.66);
+    }
+
+    private static void testCachedWaitingLabelsZeroAllocation() {
+        for (Mode m : Mode.values()) {
+            assertEquals("Mode." + m.name() + ".waitingLabel", m.label + " · 等待连接", m.waitingLabel);
+        }
+
+        NomiFaceView view = new NomiFaceView(new Context());
+        view.setConnected(false);
+
+        // Case 1: USB disconnected (single-line waiting status text)
+        view.setMode(Mode.USB);
+        view.setLocalIp("");
+        Canvas canvas1 = new Canvas();
+        view.renderFrame(canvas1, 368, 448);
+        List<String> usbTexts = collectDrawnTexts(canvas1);
+        assertEquals("USB disconnected draws 1 waiting text", 1L, usbTexts.size());
+        assertSame("USB disconnected uses exact cached Mode.USB.waitingLabel reference (zero alloc)",
+                Mode.USB.waitingLabel, usbTexts.get(0));
+
+        // Case 2: Wi-Fi disconnected with local IP (two-line waiting status + IP)
+        view.setMode(Mode.WIFI);
+        String ip = "192.168.1.42";
+        view.setLocalIp(ip);
+        Canvas canvas2 = new Canvas();
+        view.renderFrame(canvas2, 368, 448);
+        List<String> wifiTexts = collectDrawnTexts(canvas2);
+        assertEquals("Wi-Fi disconnected with IP draws 2 texts", 2L, wifiTexts.size());
+        assertSame("Wi-Fi disconnected uses exact cached Mode.WIFI.waitingLabel reference (zero alloc)",
+                Mode.WIFI.waitingLabel, wifiTexts.get(0));
+        assertSame("Wi-Fi disconnected draws localIp reference", ip, wifiTexts.get(1));
+
+        // Case 3: Second consecutive frame reuses identical reference
+        Canvas canvas3 = new Canvas();
+        view.renderFrame(canvas3, 368, 448);
+        List<String> wifiTexts2 = collectDrawnTexts(canvas3);
+        assertSame("Consecutive disconnected frame reuses identical cached String reference",
+                wifiTexts.get(0), wifiTexts2.get(0));
+    }
+
+    private static List<String> collectDrawnTexts(Canvas canvas) {
+        List<String> out = new ArrayList<>();
+        for (Canvas.DrawOp op : canvas.ops) {
+            if ("text".equals(op.kind)) {
+                out.add(op.text);
+            }
+        }
+        return out;
+    }
+
+    private static void testRenderThreadPauseAndResumeLifecycle() throws Exception {
+        NomiFaceView view = new NomiFaceView(new Context());
+        final Surface validSurface = new Surface(true);
+        final AtomicInteger frameCount = new AtomicInteger(0);
+        final CountDownLatch firstFrames = new CountDownLatch(2);
+        final CountDownLatch resumedFrames = new CountDownLatch(2);
+        final boolean[] resumePhase = new boolean[]{false};
+
+        SurfaceHolder fakeHolder = new SurfaceHolder() {
+            @Override public void addCallback(Callback callback) {}
+            @Override public void setFormat(int format) {}
+            @Override public Surface getSurface() { return validSurface; }
+            @Override public Canvas lockCanvas() { return new Canvas(); }
+            @Override public void unlockCanvasAndPost(Canvas canvas) {
+                frameCount.incrementAndGet();
+                firstFrames.countDown();
+                if (resumePhase[0]) {
+                    resumedFrames.countDown();
+                }
+            }
+        };
+        view.setHolderForTest(fakeHolder);
+        view.setMode(Mode.USB);
+        view.setConnected(false);
+
+        // Settle gaze/tilt so disconnected waiting runs at steady disconnected tier
+        setFloatField(view, "gazeX", 0.25f);
+        setFloatField(view, "targetGazeX", 0.25f);
+        setFloatField(view, "gazeY", -0.18f);
+        setFloatField(view, "targetGazeY", -0.18f);
+        setFloatField(view, "headTilt", -3.8f);
+        setFloatField(view, "targetHeadTilt", -3.8f);
+
+        view.surfaceCreated(fakeHolder);
+        view.startAnimation();
+        assertTrue("render thread draws frames after startAnimation()",
+                firstFrames.await(1500, TimeUnit.MILLISECONDS));
+
+        // Simulate MainActivity.onPause() followed by MainActivity.onStop()
+        view.stopAnimation();
+        int countAfterPause = frameCount.get();
+        view.stopAnimation(); // idempotent onStop()
+        Thread.sleep(150);
+        assertEquals("zero frames drawn while paused/stopped", countAfterPause, frameCount.get());
+
+        // Simulate MainActivity.onResume() restarting rendering
+        resumePhase[0] = true;
+        view.wakeUp();
+        view.startAnimation();
+        assertTrue("render thread resumes drawing cleanly after onResume()",
+                resumedFrames.await(1500, TimeUnit.MILLISECONDS));
+
+        // Clean teardown
+        view.stopAnimation();
+        view.surfaceDestroyed(fakeHolder);
+    }
+
+    private static void setFloatField(Object target, String fieldName, float value) throws Exception {
+        Field f = target.getClass().getDeclaredField(fieldName);
+        f.setAccessible(true);
+        f.setFloat(target, value);
+    }
+}
