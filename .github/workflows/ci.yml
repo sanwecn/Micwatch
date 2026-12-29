@@ -16,6 +16,7 @@ concurrency:
 
 env:
   LLVM_MINGW_VERSION: "20241217"
+  LLVM_MINGW_SHA256: "f4f3ad8616c4183ce7b0d72df634400945b41ea9816145fc2430df6003455db7"
   ANDROID_API_LEVEL: "28"
   ANDROID_BUILD_TOOLS_VERSION: "34.0.0"
 
@@ -64,7 +65,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: C:\tools\llvm-mingw
-          key: llvm-mingw-ucrt-${{ env.LLVM_MINGW_VERSION }}-x86_64
+          key: llvm-mingw-ucrt-${{ env.LLVM_MINGW_VERSION }}-x86_64-${{ env.LLVM_MINGW_SHA256 }}
 
       - name: Provision LLVM-MinGW UCRT toolchain
         shell: pwsh
@@ -79,29 +80,55 @@ jobs:
           $ClangExe = Get-ChildItem -Path $InstallDir -Recurse -Filter "clang++.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
           if (-not $ClangExe) {
             $Version = $env:LLVM_MINGW_VERSION
+            $ExpectedSha256 = $env:LLVM_MINGW_SHA256
+            if ([string]::IsNullOrWhiteSpace($ExpectedSha256)) {
+              throw "LLVM_MINGW_SHA256 environment variable is required."
+            }
+            $ExpectedSha256 = $ExpectedSha256.Trim().ToLowerInvariant()
+
             $ArchiveName = "llvm-mingw-$Version-ucrt-x86_64.zip"
             $DownloadUrl = "https://github.com/mstorsjo/llvm-mingw/releases/download/$Version/$ArchiveName"
             $ZipPath = Join-Path $env:RUNNER_TEMP $ArchiveName
 
+            $MaxAttempts = 3
+            $Downloaded = $false
+            for ($Attempt = 1; $Attempt -le $MaxAttempts; $Attempt++) {
+              try {
+                if (Test-Path -LiteralPath $ZipPath) {
+                  Remove-Item -LiteralPath $ZipPath -Force -ErrorAction SilentlyContinue
+                }
+                Write-Host "Downloading LLVM-MinGW UCRT $Version from $DownloadUrl (attempt $Attempt/$MaxAttempts)..."
+                Invoke-WebRequest -Uri $DownloadUrl -OutFile $ZipPath -UseBasicParsing
+                $Downloaded = $true
+                break
+              } catch {
+                Remove-Item -LiteralPath $ZipPath -Force -ErrorAction SilentlyContinue
+                if ($Attempt -eq $MaxAttempts) {
+                  throw "Failed to download $DownloadUrl after $MaxAttempts attempts: $($_.Exception.Message)"
+                }
+                $DelaySeconds = $Attempt * 5
+                Write-Warning "Download attempt $Attempt/$MaxAttempts failed ($($_.Exception.Message)); retrying in ${DelaySeconds}s..."
+                Start-Sleep -Seconds $DelaySeconds
+              }
+            }
+            if (-not $Downloaded) {
+              throw "Failed to download $DownloadUrl"
+            }
+
+            $ActualSha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath $ZipPath).Hash.ToLowerInvariant()
+            if ($ActualSha256 -ne $ExpectedSha256) {
+              Remove-Item -LiteralPath $ZipPath -Force -ErrorAction SilentlyContinue
+              throw "SHA-256 mismatch for $ArchiveName. Expected: $ExpectedSha256, Actual: $ActualSha256"
+            }
+            Write-Host "Verified SHA-256 for ${ArchiveName}: $ActualSha256"
+
             try {
-              Write-Host "Downloading LLVM-MinGW UCRT $Version from $DownloadUrl..."
-              Invoke-WebRequest -Uri $DownloadUrl -OutFile $ZipPath -UseBasicParsing
               tar -xf $ZipPath -C $InstallDir
               if ($LASTEXITCODE -ne 0) {
                 throw "tar extraction failed with exit code $LASTEXITCODE"
               }
-            } catch {
-              Write-Warning "Direct download failed ($($_.Exception.Message)); falling back to winget MartinStorsjo.LLVM-MinGW.UCRT..."
-              winget install --id MartinStorsjo.LLVM-MinGW.UCRT --exact --silent --accept-package-agreements --accept-source-agreements
-              if ($LASTEXITCODE -ne 0) {
-                throw "winget install MartinStorsjo.LLVM-MinGW.UCRT failed with exit code $LASTEXITCODE"
-              }
-              $WinGetClang = Get-ChildItem "$env:LOCALAPPDATA\Microsoft\WinGet\Packages\MartinStorsjo.LLVM-MinGW*" -Recurse -Filter "clang++.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
-              if (-not $WinGetClang) {
-                throw "clang++.exe not found after winget installation"
-              }
-              $WinGetRoot = Split-Path -Parent (Split-Path -Parent $WinGetClang.FullName)
-              Copy-Item -Path $WinGetRoot -Destination $InstallDir -Recurse -Force
+            } finally {
+              Remove-Item -LiteralPath $ZipPath -Force -ErrorAction SilentlyContinue
             }
 
             $ClangExe = Get-ChildItem -Path $InstallDir -Recurse -Filter "clang++.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
