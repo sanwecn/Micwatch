@@ -1,0 +1,83 @@
+package android.view;
+
+import android.content.Context;
+import android.content.res.Configuration;
+import android.content.res.Resources;
+import android.graphics.drawable.Drawable;
+
+public class View {
+    public static final int VISIBLE = 0;
+    public static final int GONE = 8;
+
+    public interface OnClickListener {
+        void onClick(View v);
+    }
+
+    private final Context context;
+    private int padL, padT, padR, padB;
+    private int backgroundColor;
+    private Drawable background;
+    private boolean clickable;
+    private boolean focusable;
+    private int minimumHeight;
+    private int visibility = VISIBLE;
+    private int width, height, top, bottom;
+    private OnClickListener clickListener;
+
+    public View(Context context) {
+        this.context = context;
+    }
+
+    public Resources getResources() { return context.getResources(); }
+    public void setPadding(int left, int top, int right, int bottom) {
+        this.padL = left; this.padT = top; this.padR = right; this.padB = bottom;
+    }
+    public int getPaddingLeft() { return padL; }
+    public int getPaddingTop() { return padT; }
+    public int getPaddingRight() { return padR; }
+    public int getPaddingBottom() { return padB; }
+
+    public void setBackgroundColor(int color) { this.backgroundColor = color; }
+    public int getBackgroundColor() { return backgroundColor; }
+
+    public void setBackground(Drawable bg) { this.background = bg; }
+    public Drawable getBackground() { return background; }
+
+    public void setClickable(boolean clickable) { this.clickable = clickable; }
+    public boolean isClickable() { return clickable; }
+
+    public void setFocusable(boolean focusable) { this.focusable = focusable; }
+    public boolean isFocusable() { return focusable; }
+
+    public void setMinimumHeight(int minHeight) { this.minimumHeight = minHeight; }
+    public int getMinimumHeight() { return minimumHeight; }
+
+    public void setVisibility(int visibility) { this.visibility = visibility; }
+    public int getVisibility() { return visibility; }
+
+    public int getWidth() { return width; }
+    public int getHeight() { return height; }
+    public int getTop() { return top; }
+    public int getBottom() { return bottom; }
+
+    public boolean post(Runnable action) {
+        if (action != null) action.run();
+        return true;
+    }
+
+    public void requestApplyInsets() {}
+    protected void onAttachedToWindow() {}
+    public WindowInsets onApplyWindowInsets(WindowInsets insets) { return insets; }
+    protected void onSizeChanged(int w, int h, int oldw, int oldh) {}
+    protected void onConfigurationChanged(Configuration newConfig) {}
+    public boolean onTouchEvent(MotionEvent event) { return false; }
+
+    public void setOnClickListener(OnClickListener l) { this.clickListener = l; }
+    public boolean performClick() {
+        if (clickListener != null) {
+            clickListener.onClick(this);
+            return true;
+        }
+        return false;
+    }
+}

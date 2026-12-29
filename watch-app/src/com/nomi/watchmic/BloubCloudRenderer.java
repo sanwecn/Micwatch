@@ -6,10 +6,12 @@ import android.graphics.Color;
 import android.graphics.Matrix;
 import android.graphics.Paint;
 import android.graphics.Path;
+import android.graphics.PorterDuff;
+import android.graphics.PorterDuffXfermode;
 import android.graphics.RectF;
 
 /**
- * Bloub "cloud" animated avatar skin for 368x448 AMOLED Wear OS display.
+ * Bloub "cloud" animated avatar skin for square and round AMOLED Wear OS displays.
  *
  * Cloud silhouette contour, palette (#1F87FC), eye proportions, 3D tangent-plane
  * gaze projection, and squash-and-stretch motion inspired by meowsora/bloub (MIT License).
@@ -106,28 +108,105 @@ final class BloubCloudRenderer {
         100.534f, -14.173f, 102.33f, -10.971f, 103.788f, -7.624f
     };
 
-    // Cached normalized cloud path (radius = 1.0f) built once
-    private static final Path UNIT_CLOUD_PATH = new Path();
+    // Bounded aura geometry constants (mutually exclusive states: speaking aura vs sleep squash)
+    static final float DEFAULT_BASE_RADIUS_FRACTION = 0.340f;
+    static final float CLOUD_MAX_EXTENT = 1.095f;
+    static final float SPEAK_PEAK_BODY_SCALE = 1.076f; // 1.0 + 0.012 breathe + 0.064 peak voice
+    static final float SPEAK_PEAK_WIDTH_FACTOR = 1.085f; // active speech squash (sleepBlend == 0)
+    static final float PEAK_RING_EXPAND = 1.107f; // 1.042 + 0.055 + 0.010
+    static final float SPEAK_MAX_BODY_OFFSET_FRAC = 0.065f; // gazeX == 0 during active speech
+    static final float SLEEP_BODY_SCALE = 0.987f; // 1.0 + 0.012 breathe - 0.025 sleep
+    static final float SLEEP_WIDTH_FACTOR = 1.149f; // 1.0 + 0.012 + 0.105 + 0.032 (no speaking aura)
+    static final float SLEEP_MAX_BODY_OFFSET_FRAC = 0.035f;
+    static final float MAX_OLED_DRIFT_X_PX = 9.0f;
+    static final float MAX_OLED_DRIFT_Y_PX = 11.0f;
+    static final float CENTER_Y_SHIFT_FRAC = 0.015f; // cy = 0.485 * h => 0.015 * h above center
+    static final float AURA_STROKE_PAD_PX = 5.0f;
+    static final float ROUND_BEZEL_MARGIN_PX = 4.0f;
 
-    static {
-        final float inv = 0.01f;
-        UNIT_CLOUD_PATH.moveTo(CLOUD_START_X * inv, CLOUD_START_Y * inv);
-        for (int i = 0; i < CLOUD_CUBICS.length; i += 6) {
-            UNIT_CLOUD_PATH.cubicTo(
-                    CLOUD_CUBICS[i] * inv, CLOUD_CUBICS[i + 1] * inv,
-                    CLOUD_CUBICS[i + 2] * inv, CLOUD_CUBICS[i + 3] * inv,
-                    CLOUD_CUBICS[i + 4] * inv, CLOUD_CUBICS[i + 5] * inv);
+    // Threshold matching NomiFaceView.drawMuteShushHand
+    static final float MUTE_GLYPH_THRESHOLD = 0.15f;
+    static final float MUTE_EYE_BEND = 0f;
+    static final float SLEEP_EYE_BEND = -0.095f;
+
+    // Synchronized lazily cached normalized cloud path (radius = 1.0f) so static geometry helpers run on JVM
+    private static final Object UNIT_CLOUD_PATH_LOCK = new Object();
+    private static volatile Path unitCloudPath;
+
+    private static Path getUnitCloudPath() {
+        Path local = unitCloudPath;
+        if (local == null) {
+            synchronized (UNIT_CLOUD_PATH_LOCK) {
+                local = unitCloudPath;
+                if (local == null) {
+                    Path p = new Path();
+                    final float inv = 0.01f;
+                    p.moveTo(CLOUD_START_X * inv, CLOUD_START_Y * inv);
+                    for (int i = 0; i < CLOUD_CUBICS.length; i += 6) {
+                        p.cubicTo(
+                                CLOUD_CUBICS[i] * inv, CLOUD_CUBICS[i + 1] * inv,
+                                CLOUD_CUBICS[i + 2] * inv, CLOUD_CUBICS[i + 3] * inv,
+                                CLOUD_CUBICS[i + 4] * inv, CLOUD_CUBICS[i + 5] * inv);
+                    }
+                    p.close();
+                    unitCloudPath = p;
+                    local = p;
+                }
+            }
         }
-        UNIT_CLOUD_PATH.close();
+        return local;
+    }
+
+    private static float peakPerBaseRadius() {
+        float speakPeak = CLOUD_MAX_EXTENT * SPEAK_PEAK_BODY_SCALE * SPEAK_PEAK_WIDTH_FACTOR * PEAK_RING_EXPAND
+                + SPEAK_MAX_BODY_OFFSET_FRAC;
+        float sleepPeak = CLOUD_MAX_EXTENT * SLEEP_BODY_SCALE * SLEEP_WIDTH_FACTOR
+                + SLEEP_MAX_BODY_OFFSET_FRAC;
+        return Math.max(speakPeak, sleepPeak);
+    }
+
+    static float computeBaseRadius(int w, int h, boolean isRound) {
+        if (w <= 0 || h <= 0) return 0f;
+        float peakPerBaseR = peakPerBaseRadius();
+        float avail;
+        if (isRound) {
+            float maxShiftY = MAX_OLED_DRIFT_Y_PX + h * CENTER_Y_SHIFT_FRAC;
+            float radialDrift = (float) Math.hypot(MAX_OLED_DRIFT_X_PX, maxShiftY);
+            avail = Math.min(w, h) * 0.5f - radialDrift - AURA_STROKE_PAD_PX - ROUND_BEZEL_MARGIN_PX;
+        } else {
+            float availX = w * 0.5f - MAX_OLED_DRIFT_X_PX - AURA_STROKE_PAD_PX;
+            float availY = h * 0.5f - (MAX_OLED_DRIFT_Y_PX + h * CENTER_Y_SHIFT_FRAC) - AURA_STROKE_PAD_PX;
+            avail = Math.min(availX, availY);
+        }
+        if (avail <= 0f) return 0f;
+        float desired = Math.min(w, h) * DEFAULT_BASE_RADIUS_FRACTION;
+        float bounded = avail / peakPerBaseR;
+        return Math.min(desired, bounded);
+    }
+
+    static float computePeakAuraExtentPx(float baseR, int h, boolean isRound) {
+        if (baseR <= 0f || h <= 0) return 0f;
+        float peakPerBaseR = peakPerBaseRadius();
+        if (isRound) {
+            float maxShiftY = MAX_OLED_DRIFT_Y_PX + h * CENTER_Y_SHIFT_FRAC;
+            float radialDrift = (float) Math.hypot(MAX_OLED_DRIFT_X_PX, maxShiftY);
+            return baseR * peakPerBaseR + radialDrift + AURA_STROKE_PAD_PX;
+        }
+        return baseR * peakPerBaseR + MAX_OLED_DRIFT_X_PX + AURA_STROKE_PAD_PX;
     }
 
     // Reusable paints & scratch geometry (0 allocations in render loop)
     private final Paint bodySpritePaint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
+    private final Paint bodySpriteAddPaint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
     private final Paint auraSpritePaint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
     private final Paint eyeFillPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint eyeStrokePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint muteGlyphFillPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint muteGlyphStrokePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint muteGlyphCutoutPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Path eyeArcPath = new Path();
     private final RectF eyeRect = new RectF();
+    private final RectF muteGlyphRect = new RectF();
     private final Matrix eyeMatrix = new Matrix();
     private final float[] eyeMatrixVals = new float[9];
 
@@ -141,11 +220,23 @@ final class BloubCloudRenderer {
     private float cachedRadius = -1f;
 
     BloubCloudRenderer() {
+        bodySpriteAddPaint.setXfermode(new PorterDuffXfermode(PorterDuff.Mode.ADD));
+
         eyeFillPaint.setStyle(Paint.Style.FILL);
 
         eyeStrokePaint.setStyle(Paint.Style.STROKE);
         eyeStrokePaint.setStrokeCap(Paint.Cap.ROUND);
         eyeStrokePaint.setStrokeJoin(Paint.Join.ROUND);
+
+        muteGlyphFillPaint.setStyle(Paint.Style.FILL);
+
+        muteGlyphStrokePaint.setStyle(Paint.Style.STROKE);
+        muteGlyphStrokePaint.setStrokeCap(Paint.Cap.ROUND);
+        muteGlyphStrokePaint.setStrokeJoin(Paint.Join.ROUND);
+
+        muteGlyphCutoutPaint.setStyle(Paint.Style.STROKE);
+        muteGlyphCutoutPaint.setStrokeCap(Paint.Cap.ROUND);
+        muteGlyphCutoutPaint.setStrokeJoin(Paint.Join.ROUND);
     }
 
     private void ensureCloudSprites(float radius) {
@@ -168,7 +259,7 @@ final class BloubCloudRenderer {
         Matrix m = new Matrix();
         m.setScale(radius, radius);
         m.postTranslate(halfW, halfH);
-        UNIT_CLOUD_PATH.transform(m, scaled);
+        getUnitCloudPath().transform(m, scaled);
 
         int blueColor = Color.rgb(BODY_R, BODY_G, BODY_B);
         int muteColor = Color.rgb(MUTE_R, MUTE_G, MUTE_B);
@@ -206,6 +297,7 @@ final class BloubCloudRenderer {
             Canvas canvas,
             int w,
             int h,
+            boolean isRound,
             double tSec,
             float driftX,
             float driftY,
@@ -226,7 +318,8 @@ final class BloubCloudRenderer {
             float blinkClose,
             float haloPhase) {
 
-        float baseR = Math.min(w, h) * 0.340f;
+        float baseR = computeBaseRadius(w, h, isRound);
+        if (baseR <= 0f) return;
         ensureCloudSprites(baseR);
 
         float cx = w * 0.5f + driftX;
@@ -326,6 +419,7 @@ final class BloubCloudRenderer {
         }
 
         // C. Crisp pre-baked Bloub Cloud body sprite (fast NEON blit, 0 ColorFilter overhead)
+        // Additive second pass over pure black gives exact linear RGB blend with zero midpoint dip.
         int bodyAlpha = clamp255(255f * lum);
         if (muteBlend < 0.02f) {
             bodySpritePaint.setAlpha(bodyAlpha);
@@ -336,8 +430,8 @@ final class BloubCloudRenderer {
         } else {
             bodySpritePaint.setAlpha(clamp255(bodyAlpha * (1f - muteBlend)));
             canvas.drawBitmap(bodySprite, -spriteHalfW, -spriteHalfH, bodySpritePaint);
-            bodySpritePaint.setAlpha(clamp255(bodyAlpha * muteBlend));
-            canvas.drawBitmap(mutedBodySprite, -spriteHalfW, -spriteHalfH, bodySpritePaint);
+            bodySpriteAddPaint.setAlpha(clamp255(bodyAlpha * muteBlend));
+            canvas.drawBitmap(mutedBodySprite, -spriteHalfW, -spriteHalfH, bodySpriteAddPaint);
         }
 
         // ===== 3. Bloub 3D Tangent-Plane Gaze & Eyes =====
@@ -440,11 +534,12 @@ final class BloubCloudRenderer {
             rdy = lerp(rdy, 0.09f, exprBlend);
         }
 
-        // Mute / Sleep closed eyelids
+        // Mute / Sleep closed eyelids: flat horizontal mute eyes vs downward sleep eyelids
         float restClosed = Math.max(muteBlend, sleepBlend);
         if (restClosed > 0.01f) {
-            float targetBend = muteBlend > sleepBlend ? -0.015f : -0.075f;
-            float targetH = muteBlend > sleepBlend ? 0.105f : 0.110f;
+            boolean muteDominant = muteBlend >= sleepBlend;
+            float targetBend = muteDominant ? MUTE_EYE_BEND : SLEEP_EYE_BEND;
+            float targetH = muteDominant ? 0.105f : 0.110f;
             gap = lerp(gap, 0.62f, restClosed);
             lw = lerp(lw, 0.41f, restClosed);
             lh = lerp(lh, targetH, restClosed);
@@ -495,6 +590,78 @@ final class BloubCloudRenderer {
                 faceDx + halfGap, faceDy + rdy + gap * rightY * 0.5f,
                 rw, rh, rbend, open,
                 1f, rightX, rightY, downX, downY, sy, sp, cp);
+
+        // ===== 4. High-contrast crossed-out microphone glyph when muted =====
+        if (muteBlend > MUTE_GLYPH_THRESHOLD) {
+            float unitPx = baseR * fitScale;
+            drawMuteMicGlyph(
+                    canvas,
+                    faceDx * unitPx,
+                    (faceDy + 0.45f) * unitPx,
+                    baseR,
+                    muteBlend,
+                    lum,
+                    eyeColor);
+        }
+
+        canvas.restore();
+    }
+
+    private void drawMuteMicGlyph(
+            Canvas canvas,
+            float gx,
+            float gy,
+            float baseR,
+            float muteBlend,
+            float lum,
+            int eyeColor) {
+
+        float glyphFade = Math.min(1f, (muteBlend - MUTE_GLYPH_THRESHOLD) / (1f - MUTE_GLYPH_THRESHOLD));
+        int glyphAlpha = clamp255(255f * glyphFade);
+        if (glyphAlpha <= 0) return;
+
+        float s = baseR * 0.22f;
+        float slideY = (1f - glyphFade) * baseR * 0.06f;
+        float strokeW = Math.max(2.6f, s * 0.15f);
+
+        muteGlyphFillPaint.setColor(eyeColor);
+        muteGlyphFillPaint.setAlpha(glyphAlpha);
+
+        muteGlyphStrokePaint.setColor(eyeColor);
+        muteGlyphStrokePaint.setAlpha(glyphAlpha);
+        muteGlyphStrokePaint.setStrokeWidth(strokeW);
+
+        int cutR = clamp255(lerp(BODY_R, MUTE_R, muteBlend) * lum);
+        int cutG = clamp255(lerp(BODY_G, MUTE_G, muteBlend) * lum);
+        int cutB = clamp255(lerp(BODY_B, MUTE_B, muteBlend) * lum);
+        muteGlyphCutoutPaint.setColor(Color.rgb(cutR, cutG, cutB));
+        muteGlyphCutoutPaint.setAlpha(glyphAlpha);
+        muteGlyphCutoutPaint.setStrokeWidth(strokeW * 2.05f);
+
+        canvas.save();
+        canvas.translate(gx, gy + slideY);
+
+        // 1. Microphone capsule head
+        float capHalfW = 0.31f * s;
+        muteGlyphRect.set(-capHalfW, -0.88f * s, capHalfW, 0.24f * s);
+        canvas.drawRoundRect(muteGlyphRect, capHalfW, capHalfW, muteGlyphFillPaint);
+
+        // 2. U-shaped cradle arc embracing the lower half of the capsule
+        float cradleR = 0.56f * s;
+        muteGlyphRect.set(-cradleR, -0.32f * s, cradleR, 0.56f * s);
+        canvas.drawArc(muteGlyphRect, 0f, 180f, false, muteGlyphStrokePaint);
+
+        // 3. Vertical stand stem below cradle
+        canvas.drawLine(0f, 0.56f * s, 0f, 0.92f * s, muteGlyphStrokePaint);
+
+        // 4. Cutout gap behind diagonal slash for crisp legibility over the white mic head
+        float slashX = 0.76f * s;
+        float slashY1 = -0.74f * s;
+        float slashY2 = 0.78f * s;
+        canvas.drawLine(-slashX, slashY1, slashX, slashY2, muteGlyphCutoutPaint);
+
+        // 5. Crisp diagonal mute slash
+        canvas.drawLine(-slashX, slashY1, slashX, slashY2, muteGlyphStrokePaint);
 
         canvas.restore();
     }
@@ -553,7 +720,7 @@ final class BloubCloudRenderer {
             eyeStrokePaint.setStrokeWidth(strokeW);
             canvas.drawPath(eyeArcPath, eyeStrokePaint);
         } else {
-            // Crisp Bloub capsule / stadium eye (natural, curious, focus, blink)
+            // Crisp Bloub capsule / stadium eye (natural, curious, focus, blink, mute)
             float hw = wPx * 0.5f;
             float hh = Math.max(3.0f, hPx * 0.5f);
             float corner = Math.min(hw, hh);

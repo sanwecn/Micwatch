@@ -35,6 +35,7 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.DatagramPacket;
 import java.net.DatagramSocket;
+import java.net.Inet4Address;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.InterfaceAddress;
@@ -44,6 +45,7 @@ import java.net.Socket;
 import java.net.SocketTimeoutException;
 import java.nio.charset.StandardCharsets;
 import java.util.Enumeration;
+import java.util.Locale;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
@@ -64,13 +66,28 @@ public class AudioBridgeService extends Service {
     private static final String CHANNEL_ID = "nomi_mic_channel";
     private static final int NOTIF_ID = 1001;
     private static final long DTX_HEARTBEAT_MS = 350L;
+
+    static final float DEFAULT_MIC_GAIN = 24.0f;
     static final float MIC_GAIN_MIN = 6.0f;
     static final float MIC_GAIN_MAX = 50.0f;
+
+    static final long WAKE_LOCK_TIMEOUT_MS = 5L * 60L * 1000L;
+    static final long WAKE_LOCK_RENEW_INTERVAL_MS = 2L * 60L * 1000L;
+    static final long WIFI_PEER_TIMEOUT_MS = 6500L;
+    static final long WIFI_DISCOVERY_INITIAL_INTERVAL_MS = 1000L;
+    static final long WIFI_DISCOVERY_MAX_INTERVAL_MS = 15_000L;
+    static final long WIFI_IDLE_TIMEOUT_MS = 10L * 60L * 1000L;
+    static final long BT_IDLE_TIMEOUT_MS = 10L * 60L * 1000L;
+    static final int BT_ACCEPT_TIMEOUT_MS = 1000;
 
     public interface BridgeCallback {
         void onConnectionChanged(boolean connected);
         void onAudioLevel(float level);
         void onMuteChanged(boolean muted);
+        default void onLocalIpChanged(String ip) {}
+        default void onBridgeError(BridgeError error, boolean recoverable) {}
+        default void onBridgeErrorCleared() {}
+        default void onSessionStopped(Mode stoppedMode) {}
     }
 
     public class LocalBinder extends Binder {
@@ -84,8 +101,11 @@ public class AudioBridgeService extends Service {
 
     private volatile Mode currentMode = Mode.NONE;
     private volatile boolean muted = false;
-    private volatile float micGain = 24.0f; // 6.0 .. 50.0 calibrated for Mi Watch -45dBFS MEMS mic
+    private volatile float micGain = DEFAULT_MIC_GAIN; // 6.0 .. 50.0 calibrated for Mi Watch -45dBFS MEMS mic
     private volatile boolean connected = false;
+    private volatile BridgeError activeError = null;
+    private volatile boolean activeErrorRecoverable = false;
+    private volatile Mode lastFailedMode = Mode.NONE;
     private volatile float lastSpkVis = 0f;
     private volatile long lastSpkActiveMs = 0L;
     private float echoReleaseGain = 1.0f;
@@ -122,13 +142,38 @@ public class AudioBridgeService extends Service {
     private volatile DatagramSocket udpDownlinkSocket;
     private volatile DatagramSocket udpDiscoverySocket;
     private volatile InetAddress wifiPeerAddress;
+    private volatile int wifiPeerUplinkPort = Protocol.UDP_UPLINK_PORT;
+    private volatile String localWifiIp = "";
     private volatile long lastWifiPeerSeenMs = 0L;
+
+    private final Object wifiPeerMonitor = new Object();
+    private final Object wifiPlayerLock = new Object();
+    private volatile AudioTrack wifiPlayer;
+
+    // Package-private tunable timings for deterministic JVM unit tests
+    long wifiIdleTimeoutMs = WIFI_IDLE_TIMEOUT_MS;
+    long btIdleTimeoutMs = BT_IDLE_TIMEOUT_MS;
+    long wifiPeerTimeoutMs = WIFI_PEER_TIMEOUT_MS;
+    long wifiIdlePollMs = 250L;
+    int wifiDiscoverySocketTimeoutMs = 800;
 
     private AudioManager audioManager;
     private int savedAudioMode = AudioManager.MODE_NORMAL;
     private boolean savedSpeakerphone = false;
+    private final Object lockStateMonitor = new Object();
+    private volatile long lastWakeLockRenewMs = 0L;
     private PowerManager.WakeLock wakeLock;
     private WifiManager.WifiLock wifiLock;
+
+    private final Object btReceiverLock = new Object();
+    private final AtomicBoolean waitingForBluetooth = new AtomicBoolean(false);
+    private boolean btStateReceiverRegistered = false;
+    private final BroadcastReceiver btStateReceiver = new BroadcastReceiver() {
+        @Override
+        public void onReceive(Context context, Intent intent) {
+            handleBluetoothStateIntent(intent);
+        }
+    };
 
     private volatile int cachedBatteryPct = 100;
     private boolean batteryReceiverRegistered = false;
@@ -146,10 +191,12 @@ public class AudioBridgeService extends Service {
         PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
         if (pm != null) {
             wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "NomiWatchMic::AudioBridge");
+            wakeLock.setReferenceCounted(false);
         }
         WifiManager wm = (WifiManager) getApplicationContext().getSystemService(Context.WIFI_SERVICE);
         if (wm != null) {
             wifiLock = wm.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "NomiWatchMic::Wifi");
+            wifiLock.setReferenceCounted(false);
         }
         try {
             Intent stickyBattery = registerReceiver(
@@ -175,6 +222,8 @@ public class AudioBridgeService extends Service {
     @Override
     public void onDestroy() {
         destroying.set(true);
+        waitingForBluetooth.set(false);
+        unregisterBluetoothReceiver();
         if (batteryReceiverRegistered) {
             batteryReceiverRegistered = false;
             try {
@@ -204,6 +253,38 @@ public class AudioBridgeService extends Service {
         return connected;
     }
 
+    public String getLocalWifiIp() {
+        return localWifiIp;
+    }
+
+    public BridgeError getActiveError() {
+        return activeError;
+    }
+
+    public boolean isActiveErrorRecoverable() {
+        return activeErrorRecoverable;
+    }
+
+    public Mode getLastFailedMode() {
+        return lastFailedMode;
+    }
+
+    static float clampMicGain(float gain) {
+        if (Float.isNaN(gain) || Float.isInfinite(gain)) {
+            return DEFAULT_MIC_GAIN;
+        }
+        return Math.max(MIC_GAIN_MIN, Math.min(MIC_GAIN_MAX, gain));
+    }
+
+    public float getMicGain() {
+        return micGain;
+    }
+
+    public float setMicGain(float gain) {
+        micGain = clampMicGain(gain);
+        return micGain;
+    }
+
     public void setMuted(boolean m) {
         this.muted = m;
         BridgeCallback cb = callback;
@@ -216,8 +297,7 @@ public class AudioBridgeService extends Service {
     }
 
     public float adjustMicGain(float delta) {
-        micGain = Math.max(MIC_GAIN_MIN, Math.min(MIC_GAIN_MAX, micGain + delta));
-        return micGain;
+        return setMicGain(micGain + delta);
     }
 
     public float adjustSpeakerVolume(int direction) {
@@ -278,21 +358,25 @@ public class AudioBridgeService extends Service {
 
     private synchronized void startModeInternal(Mode mode) {
         if (destroying.get()) return;
+        Mode previousMode = currentMode;
         stopBridgeInternal();
         if (destroying.get() || mode == Mode.NONE) return;
 
         final int gen = sessionGen.incrementAndGet();
         currentMode = mode;
-        muted = false;
+        lastFailedMode = Mode.NONE;
+        if (previousMode == Mode.NONE) {
+            muted = false;
+        }
         running.set(true);
 
+        BridgeCallback cb = callback;
+        if (cb != null) {
+            cb.onMuteChanged(muted);
+        }
+
         startForeground(NOTIF_ID, buildNotification("正在运行: " + mode.label));
-        if (wakeLock != null && !wakeLock.isHeld()) {
-            wakeLock.acquire();
-        }
-        if ((mode == Mode.WIFI || mode == Mode.WIFI_MIC) && wifiLock != null && !wifiLock.isHeld()) {
-            wifiLock.acquire();
-        }
+        acquireWakeLockIfActive(gen);
 
         if (mode == Mode.USB) {
             workerThread = new Thread(() -> runUsbLoop(gen), "NomiUSB");
@@ -309,18 +393,52 @@ public class AudioBridgeService extends Service {
         }
     }
 
-    /**
-     * Non-blocking stop signal safe for the Android main thread: invalidates the current session,
-     * closes active sockets to unblock I/O, and interrupts worker threads without acquiring the
-     * service monitor lock or calling Thread.join().
-     */
-    private void signalStopNonBlocking() {
-        sessionGen.incrementAndGet();
-        running.set(false);
-        currentMode = Mode.NONE;
-        notifyConnected(false);
-        notifyLevel(0f);
+    private void acquireWakeLockIfActive(int gen) {
+        synchronized (lockStateMonitor) {
+            if (!isSessionActive(gen) || wakeLock == null) return;
+            wakeLock.acquire(WAKE_LOCK_TIMEOUT_MS);
+            lastWakeLockRenewMs = clockElapsedMs();
+        }
+    }
 
+    private void maybeRenewWakeLock(int gen) {
+        if (!isSessionActive(gen) || wakeLock == null) return;
+        long now = clockElapsedMs();
+        if (now - lastWakeLockRenewMs >= WAKE_LOCK_RENEW_INTERVAL_MS) {
+            acquireWakeLockIfActive(gen);
+        }
+    }
+
+    private void acquireWifiLockIfActive(int gen) {
+        synchronized (lockStateMonitor) {
+            if (!isSessionActive(gen) || wifiPeerAddress == null || wifiLock == null) return;
+            if (!wifiLock.isHeld()) {
+                wifiLock.acquire();
+            }
+        }
+    }
+
+    private void releaseWifiLock() {
+        synchronized (lockStateMonitor) {
+            if (wifiLock != null && wifiLock.isHeld()) {
+                wifiLock.release();
+            }
+        }
+    }
+
+    private void releaseLocks() {
+        synchronized (lockStateMonitor) {
+            if (wifiLock != null && wifiLock.isHeld()) {
+                wifiLock.release();
+            }
+            if (wakeLock != null && wakeLock.isHeld()) {
+                wakeLock.release();
+            }
+            lastWakeLockRenewMs = 0L;
+        }
+    }
+
+    private void closeActiveSockets() {
         closeQuietly(usbClientSocket);
         usbClientSocket = null;
         synchronized (usbServerLock) {
@@ -337,15 +455,109 @@ public class AudioBridgeService extends Service {
         udpDownlinkSocket = null;
         closeQuietly(udpDiscoverySocket);
         udpDiscoverySocket = null;
+    }
 
+    private void interruptAllWorkers() {
         interruptQuietly(usbSessionThread);
         interruptQuietly(workerThread);
         interruptQuietly(downlinkThread);
         interruptQuietly(discoveryThread);
     }
 
+    /**
+     * Centralized fatal session failure path: guards against stale session generations,
+     * preserves lastFailedMode for UI rebind retry, closes active sockets, releases locks,
+     * stops foreground mode, and notifies UI.
+     */
+    void failSession(final int gen, final BridgeError error) {
+        failSession(gen, error, error != null && error.defaultRecoverable);
+    }
+
+    void failSession(final int gen, final BridgeError error, final boolean recoverable) {
+        if (destroying.get() || error == null) return;
+        if (!sessionGen.compareAndSet(gen, gen + 1)) {
+            return;
+        }
+        Mode failedMode = currentMode;
+        running.set(false);
+        currentMode = Mode.NONE;
+        lastFailedMode = (failedMode != null) ? failedMode : Mode.NONE;
+        waitingForBluetooth.set(false);
+        unregisterBluetoothReceiver();
+
+        closeActiveSockets();
+        interruptAllWorkers();
+        wifiPeerAddress = null;
+        wifiPeerUplinkPort = Protocol.UDP_UPLINK_PORT;
+        notifyLocalIp("");
+        restoreAudioRouting();
+        releaseLocks();
+        if (!destroying.get()) {
+            stopForeground(STOP_FOREGROUND_REMOVE);
+        }
+        notifyConnected(false);
+        notifyLevel(0f);
+        notifyBridgeError(error, recoverable);
+    }
+
+    /**
+     * Guarantees lock, socket, and foreground cleanup whenever a worker loop exits while still
+     * owning the active session generation (e.g. idle timeout or unexpected exit without failSession).
+     */
+    private void cleanupOnWorkerExit(final int gen) {
+        if (waitingForBluetooth.get()) {
+            return;
+        }
+        if (!sessionGen.compareAndSet(gen, gen + 1)) {
+            return;
+        }
+        Mode stoppedMode = currentMode;
+        running.set(false);
+        currentMode = Mode.NONE;
+        notifyConnected(false);
+        notifyLevel(0f);
+        notifyLocalIp("");
+
+        closeActiveSockets();
+        interruptQuietly(usbSessionThread);
+        interruptQuietly(downlinkThread);
+        interruptQuietly(discoveryThread);
+        wifiPeerAddress = null;
+        wifiPeerUplinkPort = Protocol.UDP_UPLINK_PORT;
+
+        restoreAudioRouting();
+        releaseLocks();
+        if (!destroying.get()) {
+            stopForeground(STOP_FOREGROUND_REMOVE);
+        }
+        BridgeCallback cb = callback;
+        if (cb != null) {
+            cb.onSessionStopped(stoppedMode);
+        }
+    }
+
+    /**
+     * Non-blocking stop signal safe for the Android main thread: invalidates the current session,
+     * closes active sockets to unblock I/O, and interrupts worker threads without acquiring the
+     * service monitor lock or calling Thread.join().
+     */
+    private void signalStopNonBlocking() {
+        sessionGen.incrementAndGet();
+        running.set(false);
+        currentMode = Mode.NONE;
+        waitingForBluetooth.set(false);
+        notifyConnected(false);
+        notifyLevel(0f);
+        notifyLocalIp("");
+
+        closeActiveSockets();
+        interruptAllWorkers();
+    }
+
     private synchronized void stopBridgeInternal() {
+        unregisterBluetoothReceiver();
         signalStopNonBlocking();
+        clearBridgeError();
 
         interruptAndJoinQuietly(usbSessionThread, 1500);
         interruptAndJoinQuietly(workerThread, 1500);
@@ -356,15 +568,11 @@ public class AudioBridgeService extends Service {
         downlinkThread = null;
         discoveryThread = null;
         wifiPeerAddress = null;
+        wifiPeerUplinkPort = Protocol.UDP_UPLINK_PORT;
+        notifyLocalIp("");
 
         restoreAudioRouting();
-
-        if (wifiLock != null && wifiLock.isHeld()) {
-            wifiLock.release();
-        }
-        if (wakeLock != null && wakeLock.isHeld()) {
-            wakeLock.release();
-        }
+        releaseLocks();
         if (!destroying.get()) {
             stopForeground(STOP_FOREGROUND_REMOVE);
         }
@@ -373,163 +581,297 @@ public class AudioBridgeService extends Service {
     // ==================== MODE 1: USB (ADB DIRECT TCP TUNNEL, 10ms FRAMES) ====================
 
     private void runUsbLoop(final int gen) {
-        while (isSessionActive(gen)) {
-            ServerSocket ss = null;
-            try {
-                // MUST set SO_REUSEADDR BEFORE bind() and register usbServerSocket under lock
-                // so rapid mode switches/stopBridgeInternal() can NEVER leak a bound ServerSocket (EADDRINUSE)!
-                ss = new ServerSocket();
-                ss.setReuseAddress(true);
-                ss.setSoTimeout(1000);
-                synchronized (usbServerLock) {
+        try {
+            while (isSessionActive(gen)) {
+                maybeRenewWakeLock(gen);
+                ServerSocket ss = null;
+                try {
+                    // MUST set SO_REUSEADDR BEFORE bind() and register usbServerSocket under lock
+                    // so rapid mode switches/stopBridgeInternal() can NEVER leak a bound ServerSocket (EADDRINUSE)!
+                    ss = new ServerSocket();
+                    ss.setReuseAddress(true);
+                    ss.setSoTimeout(1000);
+                    synchronized (usbServerLock) {
+                        if (!isSessionActive(gen)) {
+                            closeQuietly(ss);
+                            break;
+                        }
+                        usbServerSocket = ss;
+                    }
+                    InetAddress loopbackV4 = InetAddress.getByAddress(new byte[]{127, 0, 0, 1});
+                    ss.bind(new InetSocketAddress(loopbackV4, Protocol.TCP_USB_PORT));
                     if (!isSessionActive(gen)) {
-                        closeQuietly(ss);
                         break;
                     }
-                    usbServerSocket = ss;
-                }
-                InetAddress loopbackV4 = InetAddress.getByAddress(new byte[]{127, 0, 0, 1});
-                ss.bind(new InetSocketAddress(loopbackV4, Protocol.TCP_USB_PORT));
-                if (!isSessionActive(gen)) {
-                    break;
-                }
-                notifyConnected(false);
+                    notifyConnected(false);
 
-                while (isSessionActive(gen)) {
-                    final Socket sock;
-                    try {
-                        sock = ss.accept();
-                    } catch (SocketTimeoutException ignored) {
-                        continue;
-                    }
-                    if (!isSessionActive(gen)) {
-                        closeQuietly(sock);
-                        break;
-                    }
-                    InetAddress remoteAddr = sock.getInetAddress();
-                    if (remoteAddr == null || !remoteAddr.isLoopbackAddress()) {
-                        Log.w(TAG, "Rejected non-loopback USB peer: " + remoteAddr);
-                        closeQuietly(sock);
-                        continue;
-                    }
-
-                    // Preempt any stale/half-open prior USB client immediately so new PC connections NEVER deadlock!
-                    Socket prevSock = usbClientSocket;
-                    Thread prevSession = usbSessionThread;
-                    if (prevSock != null) {
-                        closeQuietly(prevSock);
-                    }
-                    if (prevSession != null) {
-                        interruptAndJoinQuietly(prevSession, 1500);
-                    }
-                    if (!isSessionActive(gen)) {
-                        closeQuietly(sock);
-                        break;
-                    }
-
-                    usbClientSocket = sock;
-                    try {
-                        sock.setTcpNoDelay(true);
-                        sock.setKeepAlive(true);
-                    } catch (IOException ignored) {}
-
-                    Thread session = new Thread(() -> {
-                        notifyConnected(true);
+                    while (isSessionActive(gen)) {
+                        maybeRenewWakeLock(gen);
+                        final Socket sock;
                         try {
-                            streamMicOverStreamSocket(
-                                    sock,
-                                    sock.getInputStream(),
-                                    sock.getOutputStream(),
-                                    Protocol.SR_USB,
-                                    Protocol.USB_FRAME_MS,
-                                    gen);
-                        } catch (Exception e) {
-                            Log.w(TAG, "USB session err: " + e.getMessage());
-                        } finally {
+                            sock = ss.accept();
+                        } catch (SocketTimeoutException ignored) {
+                            continue;
+                        }
+                        if (!isSessionActive(gen)) {
                             closeQuietly(sock);
-                            if (usbClientSocket == sock) {
-                                usbClientSocket = null;
-                                if (isSessionActive(gen)) {
-                                    notifyConnected(false);
+                            break;
+                        }
+                        InetAddress remoteAddr = sock.getInetAddress();
+                        if (remoteAddr == null || !remoteAddr.isLoopbackAddress()) {
+                            Log.w(TAG, "Rejected non-loopback USB peer: " + remoteAddr);
+                            closeQuietly(sock);
+                            continue;
+                        }
+
+                        // Preempt any stale/half-open prior USB client immediately so new PC connections NEVER deadlock!
+                        Socket prevSock = usbClientSocket;
+                        Thread prevSession = usbSessionThread;
+                        if (prevSock != null) {
+                            closeQuietly(prevSock);
+                        }
+                        if (prevSession != null) {
+                            interruptAndJoinQuietly(prevSession, 1500);
+                        }
+                        if (!isSessionActive(gen)) {
+                            closeQuietly(sock);
+                            break;
+                        }
+
+                        usbClientSocket = sock;
+                        try {
+                            sock.setTcpNoDelay(true);
+                            sock.setKeepAlive(true);
+                        } catch (IOException ignored) {}
+
+                        Thread session = new Thread(() -> {
+                            notifyConnected(true);
+                            try {
+                                streamMicOverStreamSocket(
+                                        sock,
+                                        sock.getInputStream(),
+                                        sock.getOutputStream(),
+                                        Protocol.SR_USB,
+                                        Protocol.USB_FRAME_MS,
+                                        gen);
+                            } catch (Exception e) {
+                                Log.w(TAG, "USB session err: " + e.getMessage());
+                            } finally {
+                                closeQuietly(sock);
+                                if (usbClientSocket == sock) {
+                                    usbClientSocket = null;
+                                    if (isSessionActive(gen)) {
+                                        notifyConnected(false);
+                                    }
                                 }
                             }
+                        }, "NomiUSBSession");
+                        usbSessionThread = session;
+                        session.start();
+                    }
+                } catch (Exception e) {
+                    if (isSessionActive(gen)) {
+                        Log.w(TAG, "USB loop err: " + e.getMessage());
+                    }
+                } finally {
+                    synchronized (usbServerLock) {
+                        closeQuietly(ss);
+                        if (usbServerSocket == ss) {
+                            usbServerSocket = null;
                         }
-                    }, "NomiUSBSession");
-                    usbSessionThread = session;
-                    session.start();
-                }
-            } catch (Exception e) {
-                if (isSessionActive(gen)) {
-                    Log.w(TAG, "USB loop err: " + e.getMessage());
-                }
-            } finally {
-                synchronized (usbServerLock) {
-                    closeQuietly(ss);
-                    if (usbServerSocket == ss) {
-                        usbServerSocket = null;
                     }
                 }
+                if (isSessionActive(gen)) {
+                    sleepQuietly(400);
+                }
             }
-            if (isSessionActive(gen)) {
-                sleepQuietly(400);
-            }
+        } finally {
+            cleanupOnWorkerExit(gen);
         }
     }
 
     // ==================== MODE 3: BLUETOOTH PURE MIC (SPP, 20ms FRAMES) ====================
 
-    private void runBluetoothLoop(final int gen) {
+    BluetoothAdapter getBluetoothAdapter() {
         BluetoothManager btManager = getSystemService(BluetoothManager.class);
-        BluetoothAdapter adapter = btManager != null ? btManager.getAdapter() : null;
-        if (adapter == null || !adapter.isEnabled()) {
-            notifyConnected(false);
-            return;
+        return btManager != null ? btManager.getAdapter() : null;
+    }
+
+    private void registerBluetoothReceiverLocked() {
+        if (btStateReceiverRegistered || destroying.get()) return;
+        try {
+            registerReceiver(btStateReceiver, new IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED));
+            btStateReceiverRegistered = true;
+        } catch (Exception e) {
+            Log.w(TAG, "BT state receiver register error: " + e.getMessage());
         }
-        while (isSessionActive(gen)) {
-            BluetoothServerSocket server = null;
+    }
+
+    private void unregisterBluetoothReceiver() {
+        synchronized (btReceiverLock) {
+            if (!btStateReceiverRegistered) return;
+            btStateReceiverRegistered = false;
             try {
-                server = adapter.listenUsingRfcommWithServiceRecord(
-                        "NomiWatchMic", Protocol.BT_SPP_UUID);
-                btServerSocket = server;
-                notifyConnected(false);
+                unregisterReceiver(btStateReceiver);
+            } catch (IllegalArgumentException ignored) {}
+        }
+    }
 
-                BluetoothSocket sock = server.accept();
-                closeQuietly(server);
-                btServerSocket = null;
-                server = null;
+    /**
+     * Releases power locks, stops foreground, and notifies BLUETOOTH_DISABLED BEFORE registering
+     * btStateReceiver under btReceiverLock so an immediate STATE_ON can never have its newly
+     * acquired WakeLock or foreground state clobbered by the exiting BT thread.
+     */
+    private void enterBluetoothWaitingState(final int gen, final BluetoothAdapter adapter) {
+        synchronized (btReceiverLock) {
+            if (!isSessionActive(gen) || destroying.get()) return;
+            releaseLocks();
+            if (!destroying.get()) {
+                stopForeground(STOP_FOREGROUND_REMOVE);
+            }
+            notifyConnected(false);
+            notifyLevel(0f);
+            notifyBridgeError(BridgeError.BLUETOOTH_DISABLED, true);
+            waitingForBluetooth.set(true);
+            registerBluetoothReceiverLocked();
+        }
 
-                if (!isSessionActive(gen)) {
-                    closeQuietly(sock);
+        // Guard against Bluetooth turning on between initial check and receiver registration
+        if (adapter != null && adapter.isEnabled()) {
+            onBluetoothTurnedOn();
+        }
+    }
+
+    void handleBluetoothStateIntent(Intent intent) {
+        if (intent == null) return;
+        int state = intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR);
+        if (state == BluetoothAdapter.STATE_ON) {
+            onBluetoothTurnedOn();
+        }
+    }
+
+    private void onBluetoothTurnedOn() {
+        unregisterBluetoothReceiver();
+        if (!destroying.get()
+                && waitingForBluetooth.compareAndSet(true, false)
+                && currentMode == Mode.BLUETOOTH) {
+            clearBridgeError();
+            startMode(Mode.BLUETOOTH);
+        }
+    }
+
+    void runBluetoothLoop(final int gen) {
+        boolean handedOffToBtWait = false;
+        try {
+            BluetoothAdapter adapter = getBluetoothAdapter();
+            if (adapter == null) {
+                failSession(gen, BridgeError.BLUETOOTH_UNAVAILABLE, false);
+                return;
+            }
+            if (!adapter.isEnabled()) {
+                handedOffToBtWait = true;
+                enterBluetoothWaitingState(gen, adapter);
+                return;
+            }
+
+            long disconnectedSinceMs = clockElapsedMs();
+            while (isSessionActive(gen)) {
+                maybeRenewWakeLock(gen);
+                if (clockElapsedMs() - disconnectedSinceMs >= btIdleTimeoutMs) {
+                    Log.i(TAG, "Bluetooth disconnected idle timeout reached");
                     break;
                 }
-                btClientSocket = sock;
-
-                notifyConnected(true);
-                streamMicOverStreamSocket(
-                        sock,
-                        sock.getInputStream(),
-                        sock.getOutputStream(),
-                        Protocol.SR_BT,
-                        Protocol.WIRELESS_FRAME_MS,
-                        gen);
-
-                closeQuietly(sock);
-                btClientSocket = null;
-                if (isSessionActive(gen)) {
+                BluetoothServerSocket server = null;
+                try {
+                    server = adapter.listenUsingRfcommWithServiceRecord(
+                            "NomiWatchMic", Protocol.BT_SPP_UUID);
+                    btServerSocket = server;
                     notifyConnected(false);
-                }
-            } catch (Exception e) {
-                if (isSessionActive(gen)) {
-                    Log.w(TAG, "BT loop err: " + e.getMessage());
-                }
-            } finally {
-                closeQuietly(server);
-                if (btServerSocket == server) {
+
+                    BluetoothSocket sock = null;
+                    while (isSessionActive(gen) && sock == null) {
+                        maybeRenewWakeLock(gen);
+                        if (clockElapsedMs() - disconnectedSinceMs >= btIdleTimeoutMs) {
+                            Log.i(TAG, "Bluetooth disconnected idle timeout reached during accept");
+                            break;
+                        }
+                        long acceptStart = clockElapsedMs();
+                        try {
+                            sock = server.accept(BT_ACCEPT_TIMEOUT_MS);
+                        } catch (IOException e) {
+                            if (!isSessionActive(gen)) {
+                                break;
+                            }
+                            if (!adapter.isEnabled()) {
+                                closeQuietly(server);
+                                btServerSocket = null;
+                                server = null;
+                                handedOffToBtWait = true;
+                                enterBluetoothWaitingState(gen, adapter);
+                                return;
+                            }
+                            if (clockElapsedMs() - disconnectedSinceMs >= btIdleTimeoutMs) {
+                                break;
+                            }
+                            long elapsed = clockElapsedMs() - acceptStart;
+                            if (elapsed < 50L) {
+                                throw e;
+                            }
+                        }
+                    }
+                    closeQuietly(server);
                     btServerSocket = null;
+                    server = null;
+
+                    if (!isSessionActive(gen) || sock == null) {
+                        closeQuietly(sock);
+                        if (clockElapsedMs() - disconnectedSinceMs >= btIdleTimeoutMs) {
+                            break;
+                        }
+                        continue;
+                    }
+                    btClientSocket = sock;
+
+                    notifyConnected(true);
+                    streamMicOverStreamSocket(
+                            sock,
+                            sock.getInputStream(),
+                            sock.getOutputStream(),
+                            Protocol.SR_BT,
+                            Protocol.WIRELESS_FRAME_MS,
+                            gen);
+
+                    closeQuietly(sock);
+                    btClientSocket = null;
+                    if (isSessionActive(gen)) {
+                        disconnectedSinceMs = clockElapsedMs();
+                        notifyConnected(false);
+                    }
+                } catch (Exception e) {
+                    if (isSessionActive(gen)) {
+                        Log.w(TAG, "BT loop err: " + e.getMessage());
+                        if (!adapter.isEnabled()) {
+                            handedOffToBtWait = true;
+                            enterBluetoothWaitingState(gen, adapter);
+                            return;
+                        }
+                    }
+                } finally {
+                    closeQuietly(server);
+                    if (btServerSocket == server) {
+                        btServerSocket = null;
+                    }
+                }
+                if (isSessionActive(gen)) {
+                    if (clockElapsedMs() - disconnectedSinceMs >= btIdleTimeoutMs) {
+                        break;
+                    }
+                    sleepQuietly(1000);
                 }
             }
-            if (isSessionActive(gen)) {
-                sleepQuietly(1000);
+        } finally {
+            if (!handedOffToBtWait) {
+                cleanupOnWorkerExit(gen);
             }
         }
     }
@@ -562,7 +904,7 @@ public class AudioBridgeService extends Service {
                     int len = dis.readUnsignedShort();
                     if (len > 4096) break;
                     if (len > 0) dis.skipBytes(len);
-                    lastPeerRxMs[0] = SystemClock.elapsedRealtime();
+                    lastPeerRxMs[0] = clockElapsedMs();
                     if (type == Protocol.TYPE_CTRL) {
                         handleControlFlags(flags);
                     }
@@ -578,43 +920,29 @@ public class AudioBridgeService extends Service {
 
         int samples = Protocol.frameSamples(sampleRate, frameMs);
         int frameBytes = samples * 2;
-        int minBuf = AudioRecord.getMinBufferSize(
-                sampleRate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT);
-        int bufSize = Math.max(minBuf * 2, frameBytes * 4);
 
         AudioRecord recorder = null;
         try {
             setThreadPriorityQuietly(Process.THREAD_PRIORITY_URGENT_AUDIO);
-            // Retry briefly if audio HAL is still releasing previous mode's AudioRecord
-            for (int attempt = 0; attempt < 3 && isSessionActive(gen) && sessionAlive.get(); attempt++) {
-                AudioRecord candidate = new AudioRecord(
-                        MediaRecorder.AudioSource.MIC,
-                        sampleRate,
-                        AudioFormat.CHANNEL_IN_MONO,
-                        AudioFormat.ENCODING_PCM_16BIT,
-                        bufSize);
-                if (candidate.getState() != AudioRecord.STATE_INITIALIZED) {
-                    candidate.release();
-                    candidate = new AudioRecord(
-                            MediaRecorder.AudioSource.DEFAULT,
-                            sampleRate,
-                            AudioFormat.CHANNEL_IN_MONO,
-                            AudioFormat.ENCODING_PCM_16BIT,
-                            bufSize);
-                }
-                if (candidate.getState() == AudioRecord.STATE_INITIALIZED) {
-                    recorder = candidate;
-                    break;
-                }
-                candidate.release();
-                sleepQuietly(120);
-            }
+            recorder = createAudioRecordWithRetry(sampleRate, frameBytes, gen, sessionAlive);
             if (recorder == null) {
                 Log.e(TAG, "AudioRecord init failed for " + sampleRate + "Hz");
+                if (isSessionActive(gen) && sessionAlive.get()) {
+                    failSession(gen, BridgeError.AUDIO_INIT_FAILED, true);
+                }
                 return;
             }
 
-            recorder.startRecording();
+            try {
+                recorder.startRecording();
+            } catch (RuntimeException e) {
+                Log.e(TAG, "AudioRecord startRecording failed: " + e.getMessage());
+                if (isSessionActive(gen) && sessionAlive.get()) {
+                    failSession(gen, BridgeError.AUDIO_INIT_FAILED, true);
+                }
+                return;
+            }
+
             short[] pcmShorts = new short[samples];
             byte[] audioPacket = new byte[8 + frameBytes];
             audioPacket[0] = Protocol.MAGIC_0;
@@ -639,7 +967,8 @@ public class AudioBridgeService extends Service {
                 int read = readExactShorts(recorder, pcmShorts, samples, gen, sessionAlive);
                 if (read <= 0) break;
 
-                long now = SystemClock.elapsedRealtime();
+                long now = clockElapsedMs();
+                maybeRenewWakeLock(gen);
                 // If PC companion sends keepalive heartbeats, detect silent half-open drops within 6.5s
                 long lastRx = lastPeerRxMs[0];
                 if (lastRx > 0L && (now - lastRx) > 6500L) {
@@ -691,72 +1020,105 @@ public class AudioBridgeService extends Service {
 
     // ==================== MODE 2 & 2B: WI-FI (FULL-DUPLEX NECKLACE / MIC-ONLY NO-SPEAKER, 16kHz / 20ms) ====================
 
-    private void runWifiLoop(final int gen, final boolean duplex) {
-        if (duplex) {
-            setupDuplexAudioRouting();
-        }
+    DatagramSocket createUdpUplinkSocket() throws IOException {
+        DatagramSocket sock = new DatagramSocket();
+        sock.setBroadcast(true);
+        return sock;
+    }
 
+    DatagramSocket createUdpBoundSocket(int port, boolean broadcast, int timeoutMs, int gen) throws IOException {
+        return bindDatagramSocketWithRetry(port, timeoutMs, broadcast, gen);
+    }
+
+    AudioRecord createWifiAudioRecord(int sampleRate, int frameBytes, int gen) {
+        return createAudioRecordWithRetry(sampleRate, frameBytes, gen, null);
+    }
+
+    private void releaseWifiRecorder(AudioRecord recorder) {
+        if (recorder != null) {
+            try { recorder.stop(); } catch (Exception ignored) {}
+            try { recorder.release(); } catch (Exception ignored) {}
+        }
+    }
+
+    private void releaseWifiPlayer() {
+        AudioTrack player;
+        synchronized (wifiPlayerLock) {
+            player = wifiPlayer;
+            wifiPlayer = null;
+        }
+        if (player != null) {
+            try {
+                Log.i(TAG, "Wi-Fi AudioTrack stopping: perfMode=" + player.getPerformanceMode()
+                        + " underruns=" + player.getUnderrunCount());
+            } catch (Exception ignored) {}
+            try { player.stop(); } catch (Exception ignored) {}
+            try { player.release(); } catch (Exception ignored) {}
+        }
+    }
+
+    private void onWifiPeerSeen(InetAddress addr, int advertisedUplinkPort, int gen) {
+        if (addr == null || !isSessionActive(gen)) return;
+        boolean wasDisconnected;
+        synchronized (wifiPeerMonitor) {
+            wasDisconnected = (wifiPeerAddress == null);
+            if (advertisedUplinkPort >= 1024 && advertisedUplinkPort <= 65535) {
+                // Write port BEFORE volatile wifiPeerAddress so uplink thread observes updated port
+                wifiPeerUplinkPort = advertisedUplinkPort;
+            }
+            wifiPeerAddress = addr;
+            lastWifiPeerSeenMs = clockElapsedMs();
+            if (wasDisconnected) {
+                wifiPeerMonitor.notifyAll();
+            }
+        }
+        acquireWifiLockIfActive(gen);
+        if (!connected) {
+            notifyConnected(true);
+        }
+    }
+
+    static long nextDiscoveryBackoffMs(long currentIntervalMs) {
+        if (currentIntervalMs <= 0L) {
+            return WIFI_DISCOVERY_INITIAL_INTERVAL_MS;
+        }
+        if (currentIntervalMs >= WIFI_DISCOVERY_MAX_INTERVAL_MS) {
+            return WIFI_DISCOVERY_MAX_INTERVAL_MS;
+        }
+        long doubled = currentIntervalMs * 2L;
+        return Math.min(WIFI_DISCOVERY_MAX_INTERVAL_MS, doubled);
+    }
+
+    private void runWifiLoop(final int gen, final boolean duplex) {
         final int sampleRate = Protocol.SR_WIFI;
         final int samples = Protocol.frameSamples(sampleRate, Protocol.WIRELESS_FRAME_MS);
         final int frameBytes = samples * 2;
         resetDspForRate(sampleRate, Protocol.WIRELESS_FRAME_MS);
+        wifiPeerUplinkPort = Protocol.UDP_UPLINK_PORT;
+        notifyLocalIp(resolveLocalIpv4Address());
 
         AudioRecord recorder = null;
-        AudioTrack player = null;
+        boolean duplexAudioRoutingActive = false;
 
         try {
-            udpUplinkSocket = new DatagramSocket();
-            udpUplinkSocket.setBroadcast(true);
-
-            udpDownlinkSocket = new DatagramSocket(null);
-            udpDownlinkSocket.setReuseAddress(true);
-            udpDownlinkSocket.bind(new InetSocketAddress(Protocol.UDP_DOWNLINK_PORT));
-            udpDownlinkSocket.setSoTimeout(500);
-
-            udpDiscoverySocket = new DatagramSocket(null);
-            udpDiscoverySocket.setReuseAddress(true);
-            udpDiscoverySocket.bind(new InetSocketAddress(Protocol.UDP_DISCOVERY_PORT));
-            udpDiscoverySocket.setBroadcast(true);
-            udpDiscoverySocket.setSoTimeout(800);
-
-            int minRec = AudioRecord.getMinBufferSize(
-                    sampleRate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT);
-            recorder = new AudioRecord(
-                    MediaRecorder.AudioSource.MIC,
-                    sampleRate,
-                    AudioFormat.CHANNEL_IN_MONO,
-                    AudioFormat.ENCODING_PCM_16BIT,
-                    Math.max(minRec * 2, frameBytes * 4));
-
-            if (duplex) {
-                int minPlay = AudioTrack.getMinBufferSize(
-                        sampleRate, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT);
-                int playBufBytes = Math.max(minPlay, frameBytes * 2);
-                AudioAttributes attrs = new AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_MEDIA)
-                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                        .build();
-                AudioFormat playFmt = new AudioFormat.Builder()
-                        .setSampleRate(sampleRate)
-                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                        .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
-                        .build();
-                player = createWifiAudioTrack(attrs, playFmt, playBufBytes);
-                Log.i(TAG, "Wi-Fi AudioTrack ready: perfMode=" + player.getPerformanceMode()
-                        + " bufBytes=" + playBufBytes
-                        + " bufFrames=" + player.getBufferSizeInFrames());
-                player.play();
+            try {
+                udpUplinkSocket = createUdpUplinkSocket();
+                udpDownlinkSocket = createUdpBoundSocket(Protocol.UDP_DOWNLINK_PORT, false, 500, gen);
+                udpDiscoverySocket = createUdpBoundSocket(
+                        Protocol.UDP_DISCOVERY_PORT, true, wifiDiscoverySocketTimeoutMs, gen);
+            } catch (IOException e) {
+                Log.e(TAG, "Wi-Fi UDP bind failed: " + e.getMessage());
+                if (isSessionActive(gen)) {
+                    failSession(gen, BridgeError.NETWORK_BIND_FAILED, true);
+                }
+                return;
             }
-            recorder.startRecording();
 
             discoveryThread = new Thread(() -> runWifiDiscoveryLoop(gen), "NomiWiFiDisc");
             discoveryThread.start();
 
-            final AudioTrack trackRef = player;
-            downlinkThread = new Thread(() -> runWifiDownlinkLoop(trackRef, gen, duplex), "NomiWiFiDown");
+            downlinkThread = new Thread(() -> runWifiDownlinkLoop(gen, duplex), "NomiWiFiDown");
             downlinkThread.start();
-
-            setThreadPriorityQuietly(Process.THREAD_PRIORITY_URGENT_AUDIO);
 
             // Pre-allocated zero-GC uplink buffers & reusable DatagramPacket
             short[] pcmShorts = new short[samples];
@@ -774,8 +1136,97 @@ public class AudioBridgeService extends Service {
             int battCounter = 0;
             byte battPct = (byte) getBatteryPercent();
             long lastDtxHbMs = 0L;
+            long disconnectedSinceMs = clockElapsedMs();
 
             while (isSessionActive(gen)) {
+                maybeRenewWakeLock(gen);
+                InetAddress peer = wifiPeerAddress;
+
+                if (peer == null) {
+                    if (recorder != null || wifiPlayer != null) {
+                        releaseWifiRecorder(recorder);
+                        recorder = null;
+                        releaseWifiPlayer();
+                        setThreadPriorityQuietly(Process.THREAD_PRIORITY_DEFAULT);
+                    }
+                    if (duplexAudioRoutingActive) {
+                        restoreAudioRouting();
+                        duplexAudioRoutingActive = false;
+                    }
+                    releaseWifiLock();
+
+                    long idleElapsed = clockElapsedMs() - disconnectedSinceMs;
+                    if (idleElapsed >= wifiIdleTimeoutMs) {
+                        Log.i(TAG, "Wi-Fi disconnected idle timeout reached (" + idleElapsed + "ms)");
+                        break;
+                    }
+                    synchronized (wifiPeerMonitor) {
+                        if (isSessionActive(gen) && wifiPeerAddress == null) {
+                            long remaining = wifiIdleTimeoutMs - (clockElapsedMs() - disconnectedSinceMs);
+                            if (remaining <= 0L) {
+                                break;
+                            }
+                            try {
+                                wifiPeerMonitor.wait(Math.max(1L, Math.min(wifiIdlePollMs, remaining)));
+                            } catch (InterruptedException ignored) {}
+                        }
+                    }
+                    continue;
+                }
+
+                // Peer is active: lazily acquire Wi-Fi lock and initialize audio hardware with retry
+                acquireWifiLockIfActive(gen);
+                if (recorder == null) {
+                    if (duplex && !duplexAudioRoutingActive) {
+                        setupDuplexAudioRouting();
+                        duplexAudioRoutingActive = true;
+                    }
+                    resetDspForRate(sampleRate, Protocol.WIRELESS_FRAME_MS);
+                    recorder = createWifiAudioRecord(sampleRate, frameBytes, gen);
+                    if (recorder == null) {
+                        Log.e(TAG, "Wi-Fi AudioRecord init failed for " + sampleRate + "Hz");
+                        if (isSessionActive(gen)) {
+                            failSession(gen, BridgeError.AUDIO_INIT_FAILED, true);
+                        }
+                        return;
+                    }
+                    try {
+                        if (duplex) {
+                            int minPlay = AudioTrack.getMinBufferSize(
+                                    sampleRate, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT);
+                            int playBufBytes = Math.max(minPlay > 0 ? minPlay : frameBytes * 2, frameBytes * 2);
+                            AudioAttributes attrs = new AudioAttributes.Builder()
+                                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                                    .build();
+                            AudioFormat playFmt = new AudioFormat.Builder()
+                                    .setSampleRate(sampleRate)
+                                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                                    .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                                    .build();
+                            AudioTrack player = createWifiAudioTrack(attrs, playFmt, playBufBytes);
+                            if (player == null || player.getState() != AudioTrack.STATE_INITIALIZED) {
+                                throw new IllegalStateException("Wi-Fi AudioTrack not initialized");
+                            }
+                            Log.i(TAG, "Wi-Fi AudioTrack ready: perfMode=" + player.getPerformanceMode()
+                                    + " bufBytes=" + playBufBytes
+                                    + " bufFrames=" + player.getBufferSizeInFrames());
+                            player.play();
+                            synchronized (wifiPlayerLock) {
+                                wifiPlayer = player;
+                            }
+                        }
+                        recorder.startRecording();
+                        setThreadPriorityQuietly(Process.THREAD_PRIORITY_URGENT_AUDIO);
+                    } catch (RuntimeException e) {
+                        Log.e(TAG, "Wi-Fi audio init/start failed: " + e.getMessage());
+                        if (isSessionActive(gen)) {
+                            failSession(gen, BridgeError.AUDIO_INIT_FAILED, true);
+                        }
+                        return;
+                    }
+                }
+
                 int read = readExactShorts(recorder, pcmShorts, samples, gen, null);
                 if (read <= 0) break;
 
@@ -784,13 +1235,36 @@ public class AudioBridgeService extends Service {
                     battPct = (byte) getBatteryPercent();
                 }
 
-                InetAddress peer = wifiPeerAddress;
-                long now = System.currentTimeMillis();
-                if (peer != null && (now - lastWifiPeerSeenMs) > 6500L) {
-                    wifiPeerAddress = null;
-                    peer = null;
-                    lastSpkVis = 0f;
-                    notifyConnected(false);
+                peer = wifiPeerAddress;
+                long now = clockElapsedMs();
+                if (peer != null && (now - lastWifiPeerSeenMs) > wifiPeerTimeoutMs) {
+                    synchronized (wifiPeerMonitor) {
+                        if (wifiPeerAddress == peer && (now - lastWifiPeerSeenMs) > wifiPeerTimeoutMs) {
+                            wifiPeerAddress = null;
+                            wifiPeerUplinkPort = Protocol.UDP_UPLINK_PORT;
+                            peer = null;
+                        }
+                    }
+                    if (peer == null) {
+                        lastSpkVis = 0f;
+                        notifyConnected(false);
+                        notifyLevel(0f);
+                    }
+                }
+
+                if (peer == null) {
+                    // Peer timed out after 6.5s: immediately release audio hardware & Wi-Fi lock and pause DSP
+                    releaseWifiRecorder(recorder);
+                    recorder = null;
+                    releaseWifiPlayer();
+                    if (duplexAudioRoutingActive) {
+                        restoreAudioRouting();
+                        duplexAudioRoutingActive = false;
+                    }
+                    releaseWifiLock();
+                    setThreadPriorityQuietly(Process.THREAD_PRIORITY_DEFAULT);
+                    disconnectedSinceMs = clockElapsedMs();
+                    continue;
                 }
 
                 long sinceSpk = now - lastSpkActiveMs;
@@ -805,7 +1279,7 @@ public class AudioBridgeService extends Service {
                     } else {
                         notifyLevel(0f);
                     }
-                    if (peer != null && (now - lastDtxHbMs) >= DTX_HEARTBEAT_MS) {
+                    if ((now - lastDtxHbMs) >= DTX_HEARTBEAT_MS) {
                         lastDtxHbMs = now;
                         seq = (seq + 1) & 0xFFFF;
                         hbPkt[1] = flags;
@@ -813,9 +1287,10 @@ public class AudioBridgeService extends Service {
                         hbPkt[4] = (byte) ((seq >> 8) & 0xFF);
                         hbPkt[5] = (byte) (seq & 0xFF);
                         hbDp.setAddress(peer);
-                        hbDp.setPort(Protocol.UDP_UPLINK_PORT);
+                        hbDp.setPort(wifiPeerUplinkPort);
                         try {
-                            udpUplinkSocket.send(hbDp);
+                            DatagramSocket uplink = udpUplinkSocket;
+                            if (uplink != null) uplink.send(hbDp);
                         } catch (IOException ignored) {}
                     }
                     continue;
@@ -827,38 +1302,32 @@ public class AudioBridgeService extends Service {
                 float micVis = processShortsToLeBytes(pcmShorts, samples, audioPkt, 6, micGain, echoReleaseGain);
                 notifyLevel(micVis);
 
-                if (peer != null) {
-                    seq = (seq + 1) & 0xFFFF;
-                    audioPkt[1] = flags;
-                    audioPkt[2] = battPct;
-                    audioPkt[4] = (byte) ((seq >> 8) & 0xFF);
-                    audioPkt[5] = (byte) (seq & 0xFF);
-                    audioDp.setAddress(peer);
-                    audioDp.setPort(Protocol.UDP_UPLINK_PORT);
-                    try {
-                        udpUplinkSocket.send(audioDp);
-                    } catch (IOException ignored) {}
-                }
+                seq = (seq + 1) & 0xFFFF;
+                audioPkt[1] = flags;
+                audioPkt[2] = battPct;
+                audioPkt[4] = (byte) ((seq >> 8) & 0xFF);
+                audioPkt[5] = (byte) (seq & 0xFF);
+                audioDp.setAddress(peer);
+                audioDp.setPort(wifiPeerUplinkPort);
+                try {
+                    DatagramSocket uplink = udpUplinkSocket;
+                    if (uplink != null) uplink.send(audioDp);
+                } catch (IOException ignored) {}
             }
         } catch (Exception e) {
             Log.e(TAG, "Wi-Fi loop error: " + e.getMessage());
+            if (isSessionActive(gen)) {
+                failSession(gen, BridgeError.AUDIO_INIT_FAILED, true);
+            }
         } finally {
             setThreadPriorityQuietly(Process.THREAD_PRIORITY_DEFAULT);
-            if (recorder != null) {
-                try { recorder.stop(); } catch (Exception ignored) {}
-                try { recorder.release(); } catch (Exception ignored) {}
-            }
-            if (player != null) {
-                try {
-                    Log.i(TAG, "Wi-Fi AudioTrack stopping: perfMode=" + player.getPerformanceMode()
-                            + " underruns=" + player.getUnderrunCount());
-                } catch (Exception ignored) {}
-                try { player.stop(); } catch (Exception ignored) {}
-                try { player.release(); } catch (Exception ignored) {}
-            }
-            if (duplex) {
+            releaseWifiRecorder(recorder);
+            releaseWifiPlayer();
+            if (duplexAudioRoutingActive) {
                 restoreAudioRouting();
             }
+            releaseWifiLock();
+            cleanupOnWorkerExit(gen);
         }
     }
 
@@ -866,26 +1335,39 @@ public class AudioBridgeService extends Service {
         byte[] rxBuf = new byte[256];
         DatagramPacket rx = new DatagramPacket(rxBuf, rxBuf.length);
         long lastHelloMs = 0L;
+        long helloIntervalMs = WIFI_DISCOVERY_INITIAL_INTERVAL_MS;
+        boolean hasBroadcastSinceDisconnect = false;
         while (isSessionActive(gen)) {
             // Stop ALL discovery broadcasts once connected! Only broadcast while disconnected.
             if (wifiPeerAddress == null) {
-                long now = System.currentTimeMillis();
-                if (now - lastHelloMs >= 1000L) {
+                long now = clockElapsedMs();
+                if (!hasBroadcastSinceDisconnect || (now - lastHelloMs) >= helloIntervalMs) {
                     lastHelloMs = now;
+                    String ip = resolveLocalIpv4Address();
+                    if (!ip.equals(localWifiIp)) {
+                        notifyLocalIp(ip);
+                    }
                     sendDiscoveryBroadcast();
+                    if (hasBroadcastSinceDisconnect) {
+                        helloIntervalMs = nextDiscoveryBackoffMs(helloIntervalMs);
+                    } else {
+                        hasBroadcastSinceDisconnect = true;
+                        helloIntervalMs = WIFI_DISCOVERY_INITIAL_INTERVAL_MS;
+                    }
                 }
+            } else {
+                hasBroadcastSinceDisconnect = false;
+                helloIntervalMs = WIFI_DISCOVERY_INITIAL_INTERVAL_MS;
             }
+            DatagramSocket discSock = udpDiscoverySocket;
+            if (discSock == null) break;
             try {
                 rx.setLength(rxBuf.length);
-                udpDiscoverySocket.receive(rx);
+                discSock.receive(rx);
                 String msg = new String(rx.getData(), 0, rx.getLength(), StandardCharsets.UTF_8);
                 if (msg.startsWith(Protocol.DISCOVER_PC_PREFIX)) {
-                    InetAddress addr = rx.getAddress();
-                    wifiPeerAddress = addr;
-                    lastWifiPeerSeenMs = System.currentTimeMillis();
-                    if (!connected) {
-                        notifyConnected(true);
-                    }
+                    int advertisedPort = parseAdvertisedUplinkPort(msg, Protocol.UDP_UPLINK_PORT);
+                    onWifiPeerSeen(rx.getAddress(), advertisedPort, gen);
                 }
             } catch (SocketTimeoutException ignored) {
             } catch (IOException e) {
@@ -894,7 +1376,7 @@ public class AudioBridgeService extends Service {
         }
     }
 
-    private void sendDiscoveryBroadcast() {
+    void sendDiscoveryBroadcast() {
         if (udpDiscoverySocket == null) return;
         String payload = Protocol.DISCOVER_WATCH_PREFIX + getBatteryPercent() + ":16";
         byte[] data = payload.getBytes(StandardCharsets.UTF_8);
@@ -920,8 +1402,8 @@ public class AudioBridgeService extends Service {
         } catch (Exception ignored) {}
     }
 
-    private void runWifiDownlinkLoop(AudioTrack player, final int gen, final boolean duplex) {
-        if (duplex && player != null) {
+    private void runWifiDownlinkLoop(final int gen, final boolean duplex) {
+        if (duplex) {
             setThreadPriorityQuietly(Process.THREAD_PRIORITY_URGENT_AUDIO);
         }
         byte[] rxBuf = new byte[2048];
@@ -930,26 +1412,25 @@ public class AudioBridgeService extends Service {
         int lastSeq = -1;
 
         while (isSessionActive(gen)) {
+            DatagramSocket downSock = udpDownlinkSocket;
+            if (downSock == null) break;
             try {
                 rx.setLength(rxBuf.length);
-                udpDownlinkSocket.receive(rx);
+                downSock.receive(rx);
                 int len = rx.getLength();
                 if (len < 6) continue;
 
-                wifiPeerAddress = rx.getAddress();
-                long nowMs = System.currentTimeMillis();
-                lastWifiPeerSeenMs = nowMs;
-                if (!connected) {
-                    notifyConnected(true);
-                }
+                onWifiPeerSeen(rx.getAddress(), -1, gen);
+                long nowMs = clockElapsedMs();
 
                 byte type = rxBuf[0];
                 byte flags = rxBuf[1];
                 int seq = ((rxBuf[4] & 0xFF) << 8) | (rxBuf[5] & 0xFF);
 
                 if (type == Protocol.TYPE_SPK_AUDIO && len > 6) {
-                    if (!duplex || player == null) {
-                        // Wi-Fi mic-only mode: never play speaker audio or trigger echo interlock
+                    AudioTrack activePlayer = wifiPlayer;
+                    if (!duplex || activePlayer == null) {
+                        // Wi-Fi mic-only mode or player not ready: never play speaker audio or trigger echo interlock
                         continue;
                     }
                     // Drop duplicate or out-of-order stale UDP audio packets
@@ -970,9 +1451,12 @@ public class AudioBridgeService extends Service {
                     if (spkRms > 0.012f) {
                         lastSpkActiveMs = nowMs;
                     }
-                    player.write(rxBuf, 6, pcmLen);
+                    // Never hold wifiPlayerLock across AudioTrack.write so releaseWifiPlayer() can stop() immediately
+                    try {
+                        activePlayer.write(rxBuf, 6, pcmLen, AudioTrack.WRITE_NON_BLOCKING);
+                    } catch (IllegalStateException ignored) {}
                     if (spkRms > 0.012f) {
-                        lastSpkActiveMs = System.currentTimeMillis();
+                        lastSpkActiveMs = clockElapsedMs();
                     }
                 } else if (type == Protocol.TYPE_CTRL) {
                     handleControlFlags(flags);
@@ -982,7 +1466,7 @@ public class AudioBridgeService extends Service {
                     }
                 }
             } catch (SocketTimeoutException e) {
-                if (System.currentTimeMillis() - lastAudioMs > 380L) {
+                if (clockElapsedMs() - lastAudioMs > 380L) {
                     lastSpkVis = 0f;
                 }
             } catch (IOException e) {
@@ -1024,6 +1508,86 @@ public class AudioBridgeService extends Service {
             audioManager.setSpeakerphoneOn(savedSpeakerphone);
             audioManager.setMode(savedAudioMode);
         } catch (Exception ignored) {}
+    }
+
+    AudioRecord instantiateAudioRecord(int audioSource, int sampleRate, int bufSize) {
+        return new AudioRecord(
+                audioSource,
+                sampleRate,
+                AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT,
+                bufSize);
+    }
+
+    int getMinAudioRecordBufferSize(int sampleRate) {
+        return AudioRecord.getMinBufferSize(
+                sampleRate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT);
+    }
+
+    /**
+     * Shared AudioRecord initialization helper with STATE_INITIALIZED validation,
+     * up to 3 retry attempts, and MediaRecorder.AudioSource.DEFAULT fallback.
+     */
+    AudioRecord createAudioRecordWithRetry(
+            int sampleRate, int frameBytes, int gen, AtomicBoolean sessionAlive) {
+        int minBuf = getMinAudioRecordBufferSize(sampleRate);
+        int bufSize = Math.max(minBuf > 0 ? minBuf * 2 : frameBytes * 4, frameBytes * 4);
+        for (int attempt = 0; attempt < 3 && isSessionActive(gen)
+                && (sessionAlive == null || sessionAlive.get()); attempt++) {
+            AudioRecord candidate = null;
+            try {
+                candidate = instantiateAudioRecord(MediaRecorder.AudioSource.MIC, sampleRate, bufSize);
+            } catch (RuntimeException e) {
+                Log.w(TAG, "AudioRecord(MIC) attempt " + (attempt + 1) + " threw: " + e.getMessage());
+            }
+            if (candidate == null || candidate.getState() != AudioRecord.STATE_INITIALIZED) {
+                if (candidate != null) {
+                    try { candidate.release(); } catch (Exception ignored) {}
+                }
+                candidate = null;
+                try {
+                    candidate = instantiateAudioRecord(MediaRecorder.AudioSource.DEFAULT, sampleRate, bufSize);
+                } catch (RuntimeException e) {
+                    Log.w(TAG, "AudioRecord(DEFAULT) attempt " + (attempt + 1) + " threw: " + e.getMessage());
+                }
+            }
+            if (candidate != null && candidate.getState() == AudioRecord.STATE_INITIALIZED) {
+                return candidate;
+            }
+            if (candidate != null) {
+                try { candidate.release(); } catch (Exception ignored) {}
+            }
+            if (attempt < 2) {
+                sleepQuietly(120);
+            }
+        }
+        return null;
+    }
+
+    private DatagramSocket bindDatagramSocketWithRetry(
+            int port, int soTimeoutMs, boolean broadcast, int gen) throws IOException {
+        IOException lastErr = null;
+        for (int attempt = 0; attempt < 3 && isSessionActive(gen); attempt++) {
+            DatagramSocket sock = null;
+            try {
+                sock = new DatagramSocket(null);
+                sock.setReuseAddress(true);
+                sock.bind(new InetSocketAddress(port));
+                if (broadcast) {
+                    sock.setBroadcast(true);
+                }
+                sock.setSoTimeout(soTimeoutMs);
+                return sock;
+            } catch (IOException e) {
+                closeQuietly(sock);
+                lastErr = e;
+                Log.w(TAG, "UDP bind port " + port + " attempt " + (attempt + 1) + " failed: " + e.getMessage());
+                if (attempt < 2 && isSessionActive(gen)) {
+                    sleepQuietly(120);
+                }
+            }
+        }
+        throw (lastErr != null) ? lastErr : new IOException("UDP bind cancelled on port " + port);
     }
 
     private AudioTrack createWifiAudioTrack(AudioAttributes attrs, AudioFormat format, int bufferSizeInBytes) {
@@ -1085,7 +1649,7 @@ public class AudioBridgeService extends Service {
      * Sample-rate-calibrated 80Hz HPF + smooth AGC + fast Pade rational tanh soft-limiter.
      * Writes little-endian PCM16 directly into dst[dstOffset..], zero per-frame allocations.
      */
-    private float processShortsToLeBytes(short[] src, int samples, byte[] dst, int dstOffset, float baseGain, float postScale) {
+    float processShortsToLeBytes(short[] src, int samples, byte[] dst, int dstOffset, float baseGain, float postScale) {
         if (samples <= 0) return 0f;
         if (hpScratchBuf.length < samples) {
             hpScratchBuf = new float[samples];
@@ -1194,6 +1758,66 @@ public class AudioBridgeService extends Service {
         return cachedBatteryPct;
     }
 
+    static int parseAdvertisedUplinkPort(String msg, int defaultPort) {
+        if (msg == null || !msg.startsWith(Protocol.DISCOVER_PC_PREFIX)) {
+            return defaultPort;
+        }
+        String rest = msg.substring(Protocol.DISCOVER_PC_PREFIX.length()).trim();
+        int colon = rest.indexOf(':');
+        String portToken = (colon >= 0) ? rest.substring(0, colon).trim() : rest;
+        if (portToken.isEmpty()) {
+            return defaultPort;
+        }
+        try {
+            int port = Integer.parseInt(portToken);
+            if (port >= 1024 && port <= 65535) {
+                return port;
+            }
+        } catch (NumberFormatException ignored) {}
+        return defaultPort;
+    }
+
+    public static String resolveLocalIpv4Address() {
+        String wlanSiteLocal = "";
+        String anySiteLocal = "";
+        String anyGlobal = "";
+        String fallback = "";
+        try {
+            Enumeration<NetworkInterface> ifaces = NetworkInterface.getNetworkInterfaces();
+            while (ifaces != null && ifaces.hasMoreElements()) {
+                NetworkInterface ni = ifaces.nextElement();
+                if (ni.isLoopback() || !ni.isUp()) continue;
+                String name = ni.getName() != null ? ni.getName().toLowerCase(Locale.US) : "";
+                boolean isWlan = name.startsWith("wlan") || name.startsWith("wifi");
+                Enumeration<InetAddress> addrs = ni.getInetAddresses();
+                while (addrs != null && addrs.hasMoreElements()) {
+                    InetAddress addr = addrs.nextElement();
+                    if (!(addr instanceof Inet4Address) || addr.isLoopbackAddress()) continue;
+                    String host = addr.getHostAddress();
+                    if (host == null || host.isEmpty()) continue;
+                    if (addr.isLinkLocalAddress()) {
+                        if (fallback.isEmpty()) fallback = host;
+                        continue;
+                    }
+                    if (isWlan && addr.isSiteLocalAddress()) {
+                        return host;
+                    }
+                    if (isWlan && wlanSiteLocal.isEmpty()) {
+                        wlanSiteLocal = host;
+                    } else if (addr.isSiteLocalAddress() && anySiteLocal.isEmpty()) {
+                        anySiteLocal = host;
+                    } else if (anyGlobal.isEmpty()) {
+                        anyGlobal = host;
+                    }
+                }
+            }
+        } catch (Exception ignored) {}
+        if (!wlanSiteLocal.isEmpty()) return wlanSiteLocal;
+        if (!anySiteLocal.isEmpty()) return anySiteLocal;
+        if (!anyGlobal.isEmpty()) return anyGlobal;
+        return fallback;
+    }
+
     private void notifyConnected(boolean conn) {
         this.connected = conn;
         BridgeCallback cb = callback;
@@ -1205,6 +1829,31 @@ public class AudioBridgeService extends Service {
         if (cb != null) cb.onAudioLevel(level);
     }
 
+    private void notifyLocalIp(String ip) {
+        String normalized = (ip != null) ? ip : "";
+        this.localWifiIp = normalized;
+        BridgeCallback cb = callback;
+        if (cb != null) cb.onLocalIpChanged(normalized);
+    }
+
+    private void notifyBridgeError(BridgeError error, boolean recoverable) {
+        this.activeError = error;
+        this.activeErrorRecoverable = recoverable;
+        BridgeCallback cb = callback;
+        if (cb != null) cb.onBridgeError(error, recoverable);
+    }
+
+    private void clearBridgeError() {
+        boolean hadError = (this.activeError != null);
+        this.activeError = null;
+        this.activeErrorRecoverable = false;
+        this.lastFailedMode = Mode.NONE;
+        if (hadError) {
+            BridgeCallback cb = callback;
+            if (cb != null) cb.onBridgeErrorCleared();
+        }
+    }
+
     private void createNotificationChannel() {
         NotificationChannel ch = new NotificationChannel(
                 CHANNEL_ID, "NOMI 音频通道", NotificationManager.IMPORTANCE_LOW);
@@ -1212,7 +1861,7 @@ public class AudioBridgeService extends Service {
         if (nm != null) nm.createNotificationChannel(ch);
     }
 
-    private Notification buildNotification(String text) {
+    Notification buildNotification(String text) {
         Intent intent = new Intent(this, MainActivity.class);
         PendingIntent pi = PendingIntent.getActivity(this, 0, intent, PendingIntent.FLAG_UPDATE_CURRENT);
         return new Notification.Builder(this, CHANNEL_ID)
@@ -1247,6 +1896,10 @@ public class AudioBridgeService extends Service {
         } catch (RuntimeException e) {
             Log.w(TAG, "Failed to set thread priority " + priority + ": " + e.getMessage());
         }
+    }
+
+    long clockElapsedMs() {
+        return SystemClock.elapsedRealtime();
     }
 
     private static void sleepQuietly(long ms) {

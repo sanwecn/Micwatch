@@ -2,6 +2,8 @@ package com.nomi.watchmic;
 
 import android.Manifest;
 import android.app.Activity;
+import android.bluetooth.BluetoothAdapter;
+import android.content.ActivityNotFoundException;
 import android.content.BroadcastReceiver;
 import android.content.ComponentName;
 import android.content.Context;
@@ -10,6 +12,7 @@ import android.content.IntentFilter;
 import android.content.ServiceConnection;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
+import android.net.Uri;
 import android.os.BatteryManager;
 import android.os.Bundle;
 import android.os.Handler;
@@ -17,6 +20,7 @@ import android.os.IBinder;
 import android.os.Looper;
 import android.os.VibrationEffect;
 import android.os.Vibrator;
+import android.provider.Settings;
 import android.view.InputDevice;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
@@ -27,26 +31,55 @@ import android.widget.FrameLayout;
 public class MainActivity extends Activity implements AudioBridgeService.BridgeCallback {
 
     private static final int REQ_RECORD_AUDIO = 101;
+    private static final int REQ_ENABLE_BLUETOOTH = 102;
     private static final String ACTION_USB_STATE = "android.hardware.usb.action.USB_STATE";
     private static final String PREFS_NAME = "nomi_watch_prefs";
     private static final String PREF_SKIN = "skin_id";
+    private static final String PREF_LAST_MODE = "last_mode";
+    private static final String PREF_MIC_GAIN = "mic_gain";
+    private static final String PREF_KEEP_SCREEN_ON = "keep_screen_on";
+    private static final String PREF_MIC_PERM_REQUESTED = "mic_perm_requested";
+    private static final String PREF_GESTURE_HINT_SHOWN = "gesture_hint_shown";
 
     private FrameLayout root;
     private ModePickerView modePickerView;
     private NomiFaceView nomiFaceView;
+    private RecoveryOverlayView recoveryOverlayView;
 
     private AudioBridgeService bridgeService;
     private boolean serviceBound = false;
     private Skin activeSkin = Skin.NOMI;
     private Mode activeMode = Mode.NONE;
     private Mode pendingModeAfterPermission = Mode.NONE;
+    private boolean keepScreenOnPref = false;
+    private boolean gestureHintShown = false;
+    private boolean recreatingForWindowFlag = false;
 
     private Vibrator vibrator;
     private float crownAccum = 0f;
     private final Handler uiHandler = new Handler(Looper.getMainLooper());
     private boolean lastUsbDataConnected = false;
+
+    static boolean shouldAutoEnterUsb(Mode mode) {
+        return WatchPolicy.shouldAutoEnterUsb(mode);
+    }
+
+    static boolean shouldKeepScreenOnOnCreate(boolean usbPlugged, boolean keepScreenOnPref) {
+        return WatchPolicy.shouldKeepScreenOnOnCreate(usbPlugged, keepScreenOnPref);
+    }
+
+    static Mode parseSavedMode(String modeName, Mode fallback) {
+        return WatchPolicy.parseSavedMode(modeName, fallback);
+    }
+
+    static float parseSavedMicGain(float savedGain) {
+        return WatchPolicy.parseSavedMicGain(savedGain);
+    }
+
     private final Runnable delayedUsbCheck = () -> {
-        if (!isFinishing() && !isDestroyed() && activeMode != Mode.USB && isUsbPlugged()) {
+        if (!isFinishing() && !isDestroyed()
+                && WatchPolicy.shouldAutoEnterUsb(activeMode, isRecoveryOverlayVisible())
+                && isUsbPlugged()) {
             enterMode(Mode.USB);
         }
     };
@@ -58,9 +91,30 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
             serviceBound = true;
             bridgeService.setCallback(MainActivity.this);
 
-            if (activeMode != Mode.NONE) {
+            SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+            float savedGain = WatchPolicy.parseSavedMicGain(
+                    prefs.getFloat(PREF_MIC_GAIN, AudioBridgeService.DEFAULT_MIC_GAIN));
+            bridgeService.setMicGain(savedGain);
+
+            BridgeError existingError = bridgeService.getActiveError();
+            if (existingError != null) {
+                if (activeMode == Mode.NONE) {
+                    Mode svcMode = bridgeService.getCurrentMode();
+                    if (svcMode == Mode.NONE) {
+                        svcMode = bridgeService.getLastFailedMode();
+                    }
+                    if (svcMode != null && svcMode != Mode.NONE) {
+                        activeMode = svcMode;
+                    }
+                }
+                showRecoveryOverlay(existingError, bridgeService.isActiveErrorRecoverable());
+            } else if (activeMode != Mode.NONE) {
+                if (nomiFaceView != null) {
+                    nomiFaceView.setLocalIp(bridgeService.getLocalWifiIp());
+                    nomiFaceView.setMuted(bridgeService.isMuted());
+                }
                 bridgeService.startMode(activeMode);
-            } else if (isUsbPlugged()) {
+            } else if (WatchPolicy.shouldAutoEnterUsb(activeMode, isRecoveryOverlayVisible()) && isUsbPlugged()) {
                 enterMode(Mode.USB);
             }
         }
@@ -78,7 +132,7 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
             String action = intent.getAction();
             if (Intent.ACTION_POWER_CONNECTED.equals(action)) {
                 uiHandler.removeCallbacks(delayedUsbCheck);
-                if (activeMode != Mode.USB) {
+                if (WatchPolicy.shouldAutoEnterUsb(activeMode, isRecoveryOverlayVisible())) {
                     if (isUsbPlugged()) {
                         enterMode(Mode.USB);
                     } else {
@@ -101,7 +155,7 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
                 boolean risingEdge = dataActive && !lastUsbDataConnected;
                 boolean fallingEdge = !dataActive && lastUsbDataConnected;
                 lastUsbDataConnected = dataActive;
-                if (risingEdge && activeMode != Mode.USB) {
+                if (risingEdge && WatchPolicy.shouldAutoEnterUsb(activeMode, isRecoveryOverlayVisible())) {
                     uiHandler.removeCallbacks(delayedUsbCheck);
                     enterMode(Mode.USB);
                 } else if (fallingEdge && activeMode == Mode.USB && bridgeService != null) {
@@ -114,19 +168,27 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
-        // Set KEEP_SCREEN_ON once at creation — never mutate WindowManager.LayoutParams at runtime
-        // to avoid Android 9 Wear OS SurfaceFlinger BufferQueue buffer leaks.
-        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         vibrator = getSystemService(Vibrator.class);
 
         SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
         activeSkin = Skin.fromId(prefs.getString(PREF_SKIN, Skin.NOMI.id));
+        Mode savedMode = WatchPolicy.parseSavedMode(prefs.getString(PREF_LAST_MODE, null), Mode.WIFI);
+        keepScreenOnPref = prefs.getBoolean(PREF_KEEP_SCREEN_ON, false);
+        gestureHintShown = prefs.getBoolean(PREF_GESTURE_HINT_SHOWN, false);
+
+        // Set FLAG_KEEP_SCREEN_ON ONCE at creation before view construction — NEVER mutate
+        // WindowManager.LayoutParams at runtime (Android 9 Wear OS SurfaceFlinger BufferQueue leak).
+        if (WatchPolicy.shouldKeepScreenOnOnCreate(isUsbPlugged(), keepScreenOnPref)) {
+            getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        }
 
         root = new FrameLayout(this);
         root.setBackgroundColor(android.graphics.Color.BLACK);
 
         modePickerView = new ModePickerView(this);
         modePickerView.setSkin(activeSkin);
+        modePickerView.setKeepScreenOn(keepScreenOnPref);
+        modePickerView.setFocusedMode(savedMode);
         modePickerView.setOnModeSelectedListener(this::enterMode);
         modePickerView.setOnSkinChangedListener(skin -> {
             activeSkin = skin;
@@ -139,11 +201,38 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
                 nomiFaceView.setSkin(skin);
             }
         });
+        modePickerView.setOnKeepScreenOnChangedListener(enabled -> {
+            keepScreenOnPref = enabled;
+            getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+                    .edit()
+                    .putBoolean(PREF_KEEP_SCREEN_ON, enabled)
+                    .apply();
+            vibrateOneShot(14, 130);
+            // Recreate Activity so FLAG_KEEP_SCREEN_ON is only ever applied cleanly in onCreate()
+            recreatingForWindowFlag = true;
+            recreate();
+        });
 
         nomiFaceView = createNomiFaceView();
+        recoveryOverlayView = new RecoveryOverlayView(this);
+        recoveryOverlayView.setVisibility(View.GONE);
+        recoveryOverlayView.setListener(new RecoveryOverlayView.Listener() {
+            @Override
+            public void onPrimaryAction(BridgeError error) {
+                handleRecoveryPrimaryAction(error);
+            }
+
+            @Override
+            public void onBackToModes() {
+                vibrateOneShot(28, 160);
+                pendingModeAfterPermission = Mode.NONE;
+                returnToModePicker();
+            }
+        });
 
         root.addView(modePickerView);
         root.addView(nomiFaceView);
+        root.addView(recoveryOverlayView);
         setContentView(root);
 
         showModePickerUi();
@@ -164,12 +253,18 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
         }
         registerReceiver(powerReceiver, pf);
 
-        // Request mic permission upfront if needed
+        // Request mic permission upfront if needed (never pre-mark PREF_MIC_PERM_REQUESTED)
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             if (isUsbPlugged()) {
                 pendingModeAfterPermission = Mode.USB;
             }
-            requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, REQ_RECORD_AUDIO);
+            if (isMicPermissionPermanentlyDenied()) {
+                if (pendingModeAfterPermission != Mode.NONE) {
+                    showRecoveryOverlay(BridgeError.MIC_PERMISSION_DENIED, true);
+                }
+            } else {
+                requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, REQ_RECORD_AUDIO);
+            }
         }
     }
 
@@ -203,7 +298,7 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
      * without interrupting the active audio bridge.
      */
     private void hotSwapNomiSurface() {
-        if (activeMode == Mode.NONE || isFinishing() || isDestroyed()) return;
+        if (activeMode == Mode.NONE || isRecoveryOverlayVisible() || isFinishing() || isDestroyed()) return;
         NomiFaceView oldView = nomiFaceView;
         if (oldView != null) {
             oldView.setGestureListener(null);
@@ -215,9 +310,15 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
         if (bridgeService != null) {
             fresh.setConnected(bridgeService.isConnected());
             fresh.setMuted(bridgeService.isMuted());
+            fresh.setLocalIp(bridgeService.getLocalWifiIp());
         }
         nomiFaceView = fresh;
-        root.addView(fresh);
+        int overlayIdx = root.indexOfChild(recoveryOverlayView);
+        if (overlayIdx >= 0) {
+            root.addView(fresh, overlayIdx);
+        } else {
+            root.addView(fresh);
+        }
         fresh.setVisibility(View.VISIBLE);
         fresh.startAnimation();
     }
@@ -225,6 +326,21 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
     @Override
     protected void onResume() {
         super.onResume();
+        if (pendingModeAfterPermission != Mode.NONE
+                && checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+            Mode m = pendingModeAfterPermission;
+            pendingModeAfterPermission = Mode.NONE;
+            hideRecoveryOverlay();
+            enterMode(m);
+            return;
+        }
+        if (isRecoveryOverlayVisible()) {
+            if (nomiFaceView != null) {
+                nomiFaceView.stopAnimation();
+                nomiFaceView.setVisibility(View.GONE);
+            }
+            return;
+        }
         if (activeMode != Mode.NONE && nomiFaceView != null) {
             nomiFaceView.setVisibility(View.VISIBLE);
             nomiFaceView.wakeUp();
@@ -242,36 +358,88 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
             unbindService(serviceConn);
             serviceBound = false;
         }
-        stopService(new Intent(this, AudioBridgeService.class));
+        if (!isChangingConfigurations() && !recreatingForWindowFlag) {
+            stopService(new Intent(this, AudioBridgeService.class));
+        }
         super.onDestroy();
     }
 
     @Override
     public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
-        if (requestCode == REQ_RECORD_AUDIO && grantResults.length > 0
-                && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
+        if (requestCode != REQ_RECORD_AUDIO) return;
+        if (grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
+            hideRecoveryOverlay();
             if (pendingModeAfterPermission != Mode.NONE) {
                 Mode m = pendingModeAfterPermission;
                 pendingModeAfterPermission = Mode.NONE;
                 enterMode(m);
             }
+            return;
+        }
+        if (grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_DENIED) {
+            markMicPermissionRequested();
+            if (!shouldShowRequestPermissionRationale(Manifest.permission.RECORD_AUDIO)) {
+                if (pendingModeAfterPermission != Mode.NONE) {
+                    showRecoveryOverlay(BridgeError.MIC_PERMISSION_DENIED, true);
+                }
+            } else {
+                pendingModeAfterPermission = Mode.NONE;
+            }
+        } else {
+            pendingModeAfterPermission = Mode.NONE;
         }
     }
 
+    private boolean hasRequestedMicPermission() {
+        return getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+                .getBoolean(PREF_MIC_PERM_REQUESTED, false);
+    }
+
+    private void markMicPermissionRequested() {
+        getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+                .edit()
+                .putBoolean(PREF_MIC_PERM_REQUESTED, true)
+                .apply();
+    }
+
+    private boolean isMicPermissionPermanentlyDenied() {
+        return hasRequestedMicPermission()
+                && !shouldShowRequestPermissionRationale(Manifest.permission.RECORD_AUDIO);
+    }
+
     private void enterMode(Mode mode) {
+        if (mode == null || mode == Mode.NONE) return;
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             pendingModeAfterPermission = mode;
-            requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, REQ_RECORD_AUDIO);
+            if (isMicPermissionPermanentlyDenied()) {
+                showRecoveryOverlay(BridgeError.MIC_PERMISSION_DENIED, true);
+            } else {
+                requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, REQ_RECORD_AUDIO);
+            }
             return;
         }
+        pendingModeAfterPermission = Mode.NONE;
+        boolean startingFresh = (activeMode == Mode.NONE);
         activeMode = mode;
+
+        getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+                .edit()
+                .putString(PREF_LAST_MODE, mode.name())
+                .apply();
+        if (modePickerView != null) {
+            modePickerView.setFocusedMode(mode);
+        }
+
         vibrateOneShot(22, 150);
 
+        hideRecoveryOverlay();
         modePickerView.setVisibility(View.GONE);
         nomiFaceView.setSkin(activeSkin);
         nomiFaceView.setMode(mode);
         nomiFaceView.setConnected(false);
-        nomiFaceView.setMuted(false);
+        boolean initialMuted = !startingFresh && bridgeService != null && bridgeService.isMuted();
+        nomiFaceView.setMuted(initialMuted);
+        nomiFaceView.setLocalIp("");
         nomiFaceView.setVisibility(View.VISIBLE);
         nomiFaceView.startAnimation();
 
@@ -289,15 +457,70 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
     }
 
     private void showModePickerUi() {
+        hideRecoveryOverlay();
         nomiFaceView.stopAnimation();
         nomiFaceView.setVisibility(View.GONE);
         modePickerView.setVisibility(View.VISIBLE);
     }
 
+    private boolean isRecoveryOverlayVisible() {
+        return recoveryOverlayView != null && recoveryOverlayView.getVisibility() == View.VISIBLE;
+    }
+
+    private void showRecoveryOverlay(BridgeError error, boolean recoverable) {
+        if (error == null) return;
+        if (nomiFaceView != null) {
+            nomiFaceView.stopAnimation();
+            nomiFaceView.setVisibility(View.GONE);
+        }
+        if (modePickerView != null) {
+            modePickerView.setVisibility(View.GONE);
+        }
+        if (recoveryOverlayView != null) {
+            recoveryOverlayView.showError(error, recoverable);
+            recoveryOverlayView.setVisibility(View.VISIBLE);
+        }
+    }
+
+    private void hideRecoveryOverlay() {
+        if (recoveryOverlayView != null) {
+            recoveryOverlayView.setVisibility(View.GONE);
+        }
+    }
+
+    private void handleRecoveryPrimaryAction(BridgeError error) {
+        vibrateOneShot(20, 140);
+        if (error == BridgeError.MIC_PERMISSION_DENIED) {
+            openAppSettings();
+        } else if (error == BridgeError.BLUETOOTH_DISABLED) {
+            requestEnableBluetooth();
+        } else if (activeMode != Mode.NONE) {
+            enterMode(activeMode);
+        } else {
+            returnToModePicker();
+        }
+    }
+
+    private void openAppSettings() {
+        Intent intent = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS);
+        intent.setData(Uri.fromParts("package", getPackageName(), null));
+        try {
+            startActivity(intent);
+        } catch (ActivityNotFoundException ignored) {}
+    }
+
+    private void requestEnableBluetooth() {
+        Intent intent = new Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE);
+        try {
+            startActivityForResult(intent, REQ_ENABLE_BLUETOOTH);
+        } catch (ActivityNotFoundException ignored) {}
+    }
+
     private void toggleMuteWithHaptic() {
         if (bridgeService == null || activeMode == Mode.NONE) return;
+        // onMuteChanged() is invoked synchronously by toggleMute() and serves as the single
+        // trigger for nomiFaceView.setMuted(...) + nomiFaceView.showStatusBanner(...)
         boolean nowMuted = bridgeService.toggleMute();
-        nomiFaceView.setMuted(nowMuted);
         if (nowMuted) {
             vibratePattern(new long[]{0, 24, 55, 24}, new int[]{0, 200, 0, 200});
         } else {
@@ -325,6 +548,10 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
 
     private void onCrownTick(int step) {
         vibrateOneShot(10, 85); // Crisp mechanical ratchet tick
+        if (isRecoveryOverlayVisible()) {
+            recoveryOverlayView.moveFocus(step);
+            return;
+        }
         if (activeMode == Mode.NONE) {
             modePickerView.moveFocus(step);
             return;
@@ -336,6 +563,10 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
             nomiFaceView.showCrownHud("音量 " + Math.round(vol * 100) + "%", vol);
         } else {
             float gain = bridgeService.adjustMicGain(step * 3.0f);
+            getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+                    .edit()
+                    .putFloat(PREF_MIC_GAIN, gain)
+                    .apply();
             float norm = (gain - AudioBridgeService.MIC_GAIN_MIN)
                     / (AudioBridgeService.MIC_GAIN_MAX - AudioBridgeService.MIC_GAIN_MIN);
             nomiFaceView.showCrownHud("增益 " + Math.round(gain) + "x", norm);
@@ -346,16 +577,25 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
     public boolean onKeyDown(int keyCode, KeyEvent event) {
         if (keyCode == KeyEvent.KEYCODE_STEM_1 || keyCode == KeyEvent.KEYCODE_STEM_2
                 || keyCode == KeyEvent.KEYCODE_STEM_3) {
-            if (activeMode == Mode.NONE) {
-                enterMode(modePickerView.getFocusedMode());
+            if (isRecoveryOverlayVisible()) {
+                recoveryOverlayView.triggerFocusedAction();
+            } else if (activeMode == Mode.NONE) {
+                modePickerView.activateFocusedItem();
             } else {
                 toggleMuteWithHaptic();
             }
             return true;
         }
-        if (keyCode == KeyEvent.KEYCODE_BACK && activeMode != Mode.NONE) {
-            returnToModePicker();
-            return true;
+        if (keyCode == KeyEvent.KEYCODE_BACK) {
+            if (isRecoveryOverlayVisible()) {
+                pendingModeAfterPermission = Mode.NONE;
+                returnToModePicker();
+                return true;
+            }
+            if (activeMode != Mode.NONE) {
+                returnToModePicker();
+                return true;
+            }
         }
         return super.onKeyDown(keyCode, event);
     }
@@ -364,17 +604,90 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
 
     @Override
     public void onConnectionChanged(boolean connected) {
-        runOnUiThread(() -> nomiFaceView.setConnected(connected));
+        runOnUiThread(() -> {
+            if (nomiFaceView == null) return;
+            nomiFaceView.setConnected(connected);
+            if (connected && activeMode != Mode.NONE && !gestureHintShown) {
+                gestureHintShown = true;
+                getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+                        .edit()
+                        .putBoolean(PREF_GESTURE_HINT_SHOWN, true)
+                        .apply();
+                nomiFaceView.scheduleOnboardingGestureHint(NomiFaceView.ONBOARDING_HINT_DURATION_MS);
+            }
+        });
     }
 
     @Override
     public void onAudioLevel(float level) {
-        nomiFaceView.updateAudioLevel(level);
+        if (nomiFaceView != null) {
+            nomiFaceView.updateAudioLevel(level);
+        }
     }
 
     @Override
     public void onMuteChanged(boolean muted) {
-        runOnUiThread(() -> nomiFaceView.setMuted(muted));
+        runOnUiThread(() -> {
+            if (activeMode == Mode.NONE || nomiFaceView == null) return;
+            boolean changed = (nomiFaceView.isMuted() != muted);
+            nomiFaceView.setMuted(muted);
+            if (changed) {
+                nomiFaceView.showStatusBanner(NomiFaceView.getMuteBannerText(muted));
+            }
+        });
+    }
+
+    @Override
+    public void onLocalIpChanged(String ip) {
+        runOnUiThread(() -> {
+            if (nomiFaceView != null) {
+                nomiFaceView.setLocalIp(ip);
+            }
+        });
+    }
+
+    @Override
+    public void onBridgeError(BridgeError error, boolean recoverable) {
+        runOnUiThread(() -> {
+            if (isFinishing() || isDestroyed()) return;
+            vibratePattern(new long[]{0, 26, 45, 26}, new int[]{0, 180, 0, 180});
+            showRecoveryOverlay(error, recoverable);
+        });
+    }
+
+    @Override
+    public void onBridgeErrorCleared() {
+        runOnUiThread(() -> {
+            if (isFinishing() || isDestroyed() || !isRecoveryOverlayVisible()) return;
+            if (recoveryOverlayView.getCurrentError() == BridgeError.MIC_PERMISSION_DENIED) {
+                return;
+            }
+            hideRecoveryOverlay();
+            if (activeMode != Mode.NONE) {
+                modePickerView.setVisibility(View.GONE);
+                nomiFaceView.setSkin(activeSkin);
+                nomiFaceView.setMode(activeMode);
+                nomiFaceView.setConnected(bridgeService != null && bridgeService.isConnected());
+                nomiFaceView.setMuted(bridgeService != null && bridgeService.isMuted());
+                nomiFaceView.setLocalIp(bridgeService != null ? bridgeService.getLocalWifiIp() : "");
+                nomiFaceView.setVisibility(View.VISIBLE);
+                nomiFaceView.startAnimation();
+            } else {
+                showModePickerUi();
+            }
+        });
+    }
+
+    @Override
+    public void onSessionStopped(Mode stoppedMode) {
+        runOnUiThread(() -> {
+            if (isFinishing() || isDestroyed() || isRecoveryOverlayVisible()) return;
+            if (activeMode == Mode.NONE) return;
+            if (stoppedMode != null && activeMode != stoppedMode) return;
+            if (bridgeService != null && bridgeService.getCurrentMode() != Mode.NONE) return;
+            activeMode = Mode.NONE;
+            showModePickerUi();
+        });
     }
 
     // ==================== HARDWARE HELPERS ====================

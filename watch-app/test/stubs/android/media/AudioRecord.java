@@ -1,10 +1,18 @@
 package android.media;
 
+import java.util.concurrent.atomic.AtomicBoolean;
+
 public class AudioRecord {
+    public static final int STATE_UNINITIALIZED = 0;
     public static final int STATE_INITIALIZED = 1;
 
-    public static int getMinBufferSize(int sampleRateInHz, int channelConfig, int audioFormat) {
-        return 4096;
+    private final int state;
+    public final int audioSource;
+    public final AtomicBoolean released = new AtomicBoolean(false);
+
+    public AudioRecord(int audioSource, int state) {
+        this.audioSource = audioSource;
+        this.state = state;
     }
 
     public AudioRecord(
@@ -12,17 +20,26 @@ public class AudioRecord {
             int sampleRateInHz,
             int channelConfig,
             int audioFormat,
-            int bufferSizeInBytes) {}
+            int bufferSizeInBytes) {
+        this.audioSource = audioSource;
+        this.state = STATE_INITIALIZED;
+    }
+
+    public static int getMinBufferSize(int sampleRateInHz, int channelConfig, int audioFormat) {
+        return 4096;
+    }
 
     public int getState() {
-        return STATE_INITIALIZED;
+        return state;
     }
 
     public void startRecording() {}
 
     public void stop() {}
 
-    public void release() {}
+    public void release() {
+        released.set(true);
+    }
 
     public int read(short[] audioData, int offsetInShorts, int sizeInShorts) {
         return 0;
