@@ -2,21 +2,20 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
 import socket
 import sys
 import threading
 import tkinter as tk
-from tkinter import ttk
 import webbrowser
 import winreg
-from typing import Dict, List
+from tkinter import ttk
 
-from PIL import Image, ImageDraw
 import pystray
+from PIL import Image, ImageDraw
 
 from audio_engine import AudioDevice, EngineStatus, NomiAudioEngine, list_paired_bt_devices
-
 
 BG = "#0B0D10"
 CARD = "#14181F"
@@ -65,10 +64,8 @@ def set_autostart(enabled: bool):
                     cmd = f'"{sys.executable}" "{os.path.abspath(__file__)}"'
                 winreg.SetValueEx(k, APP_REG_NAME, 0, winreg.REG_SZ, cmd)
             else:
-                try:
+                with contextlib.suppress(OSError):
                     winreg.DeleteValue(k, APP_REG_NAME)
-                except OSError:
-                    pass
     except OSError:
         pass
 
@@ -88,12 +85,12 @@ class NomiCompanionApp:
         self.root.protocol("WM_DELETE_WINDOW", self.hide_to_tray)
 
         self.engine = NomiAudioEngine(on_status=self._on_engine_status)
-        self.outputs: List[AudioDevice] = []
-        self.loopbacks: List[AudioDevice] = []
+        self.outputs: list[AudioDevice] = []
+        self.loopbacks: list[AudioDevice] = []
         self.bt_devices = []
-        self.out_map: Dict[str, int] = {}
-        self.lb_map: Dict[str, int] = {}
-        self.bt_map: Dict[str, str] = {}
+        self.out_map: dict[str, int] = {}
+        self.lb_map: dict[str, int] = {}
+        self.bt_map: dict[str, str] = {}
 
         self._latest_status = EngineStatus()
         self._tray: pystray.Icon | None = None
@@ -131,18 +128,31 @@ class NomiCompanionApp:
         top = tk.Frame(self.root, bg=BG)
         top.pack(fill="x", padx=20, pady=(16, 8))
 
-        self.face_canvas = tk.Canvas(top, width=64, height=64, bg="#000000", highlightthickness=1, highlightbackground="#252C36")
+        self.face_canvas = tk.Canvas(
+            top, width=64, height=64, bg="#000000", highlightthickness=1, highlightbackground="#252C36"
+        )
         self.face_canvas.pack(side="left", padx=(0, 14))
         self._draw_mini_nomi(False, False, 0.0, 0.0)
 
         info_col = tk.Frame(top, bg=BG)
         info_col.pack(side="left", fill="x", expand=True)
 
-        self.lbl_mode = tk.Label(info_col, text="等待手表连接", font=("Microsoft YaHei UI", 13, "bold"), fg=FG, bg=BG, anchor="w")
+        self.lbl_mode = tk.Label(
+            info_col, text="等待手表连接", font=("Microsoft YaHei UI", 13, "bold"), fg=FG, bg=BG, anchor="w"
+        )
         self.lbl_mode.pack(fill="x")
-        self.lbl_detail = tk.Label(info_col, text="插上 USB 或在手表选择 Wi-Fi / 蓝牙模式", font=("Microsoft YaHei UI", 9), fg=SUB, bg=BG, anchor="w")
+        self.lbl_detail = tk.Label(
+            info_col,
+            text="插上 USB 或在手表选择 Wi-Fi / 蓝牙模式",
+            font=("Microsoft YaHei UI", 9),
+            fg=SUB,
+            bg=BG,
+            anchor="w",
+        )
         self.lbl_detail.pack(fill="x", pady=(2, 0))
-        self.lbl_batt = tk.Label(info_col, text="电量: --   采样率: --", font=("Microsoft YaHei UI", 9), fg=SUB, bg=BG, anchor="w")
+        self.lbl_batt = tk.Label(
+            info_col, text="电量: --   采样率: --", font=("Microsoft YaHei UI", 9), fg=SUB, bg=BG, anchor="w"
+        )
         self.lbl_batt.pack(fill="x", pady=(2, 0))
 
         # VB-Cable alert banner (hidden if VB-Cable detected)
@@ -210,12 +220,26 @@ class NomiCompanionApp:
 
         # Audio routing card
         route_card = self._card("音频路由配置")
-        tk.Label(route_card, text="虚拟麦克风输出（选 CABLE Input 供微信/AI/游戏使用）:", font=("Microsoft YaHei UI", 9), fg=SUB, bg=CARD, anchor="w").pack(fill="x")
+        tk.Label(
+            route_card,
+            text="虚拟麦克风输出（选 CABLE Input 供微信/AI/游戏使用）:",
+            font=("Microsoft YaHei UI", 9),
+            fg=SUB,
+            bg=CARD,
+            anchor="w",
+        ).pack(fill="x")
         self.out_combo = ttk.Combobox(route_card, state="readonly")
         self.out_combo.pack(fill="x", pady=(3, 8))
         self.out_combo.bind("<<ComboboxSelected>>", self._on_out_selected)
 
-        tk.Label(route_card, text="Wi-Fi 项链扬声器捕获源（抓取哪路电脑声音传给手表）:", font=("Microsoft YaHei UI", 9), fg=SUB, bg=CARD, anchor="w").pack(fill="x")
+        tk.Label(
+            route_card,
+            text="Wi-Fi 项链扬声器捕获源（抓取哪路电脑声音传给手表）:",
+            font=("Microsoft YaHei UI", 9),
+            fg=SUB,
+            bg=CARD,
+            anchor="w",
+        ).pack(fill="x")
         self.lb_combo = ttk.Combobox(route_card, state="readonly")
         self.lb_combo.pack(fill="x", pady=(3, 4))
         self.lb_combo.bind("<<ComboboxSelected>>", self._on_lb_selected)
@@ -224,7 +248,9 @@ class NomiCompanionApp:
         ctrl_card = self._card("控制与选项")
         gain_row = tk.Frame(ctrl_card, bg=CARD)
         gain_row.pack(fill="x", pady=(0, 6))
-        self.lbl_gain = tk.Label(gain_row, text="电脑端附加增益: 1.0x", font=("Microsoft YaHei UI", 9), fg=FG, bg=CARD, width=18, anchor="w")
+        self.lbl_gain = tk.Label(
+            gain_row, text="电脑端附加增益: 1.0x", font=("Microsoft YaHei UI", 9), fg=FG, bg=CARD, width=18, anchor="w"
+        )
         self.lbl_gain.pack(side="left")
         self.gain_scale = tk.Scale(
             gain_row,
@@ -331,7 +357,9 @@ class NomiCompanionApp:
     def _card(self, title: str) -> tk.Frame:
         outer = tk.Frame(self.root, bg=CARD, highlightbackground="#222933", highlightthickness=1)
         outer.pack(fill="x", padx=20, pady=6)
-        tk.Label(outer, text=title, font=("Microsoft YaHei UI", 9, "bold"), fg=SUB, bg=CARD, anchor="w").pack(fill="x", padx=12, pady=(8, 4))
+        tk.Label(outer, text=title, font=("Microsoft YaHei UI", 9, "bold"), fg=SUB, bg=CARD, anchor="w").pack(
+            fill="x", padx=12, pady=(8, 4)
+        )
         inner = tk.Frame(outer, bg=CARD)
         inner.pack(fill="x", padx=12, pady=(0, 10))
         return inner
@@ -339,7 +367,9 @@ class NomiCompanionApp:
     def _meter_row(self, parent: tk.Frame, label: str) -> tk.Canvas:
         row = tk.Frame(parent, bg=CARD)
         row.pack(fill="x", pady=3)
-        tk.Label(row, text=label, width=13, font=("Microsoft YaHei UI", 9), fg=FG, bg=CARD, anchor="w").pack(side="left")
+        tk.Label(row, text=label, width=13, font=("Microsoft YaHei UI", 9), fg=FG, bg=CARD, anchor="w").pack(
+            side="left"
+        )
         c = tk.Canvas(row, height=10, bg="#090B0E", highlightthickness=0)
         c.pack(side="left", fill="x", expand=True)
         return c
@@ -484,7 +514,7 @@ class NomiCompanionApp:
                         conn, _ = s.accept()
                         conn.close()
                         self.root.after(0, self.show_window)
-                    except socket.timeout:
+                    except TimeoutError:
                         continue
                     except OSError:
                         break
@@ -495,16 +525,12 @@ class NomiCompanionApp:
 
     def quit_app(self):
         if self._wakeup_sock:
-            try:
+            with contextlib.suppress(OSError):
                 self._wakeup_sock.close()
-            except Exception:
-                pass
             self._wakeup_sock = None
         if self._tray:
-            try:
+            with contextlib.suppress(OSError, RuntimeError):
                 self._tray.stop()
-            except Exception:
-                pass
         self.engine.stop()
         self.root.destroy()
 

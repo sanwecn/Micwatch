@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import logging
 import os
 import queue
 import shutil
@@ -11,13 +13,15 @@ import subprocess
 import threading
 import time
 import winreg
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Callable, List, Optional, Tuple
 
 import numpy as np
 import pyaudiowpatch as pyaudio
 
 import protocol as P
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -42,7 +46,7 @@ class EngineStatus:
     vbcable_found: bool = False
 
 
-def find_adb() -> Optional[str]:
+def find_adb() -> str | None:
     adb = shutil.which("adb")
     if adb:
         return adb
@@ -56,9 +60,9 @@ def find_adb() -> Optional[str]:
     return None
 
 
-def list_paired_bt_devices() -> List[Tuple[str, str]]:
+def list_paired_bt_devices() -> list[tuple[str, str]]:
     """Return list of (name, AA:BB:CC:DD:EE:FF) from Windows Bluetooth registry."""
-    devices: List[Tuple[str, str]] = []
+    devices: list[tuple[str, str]] = []
     key_path = r"SYSTEM\CurrentControlSet\Services\BTHPORT\Parameters\Devices"
     try:
         with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, key_path) as root:
@@ -93,7 +97,7 @@ def list_paired_bt_devices() -> List[Tuple[str, str]]:
 def resample_int16_mono(samples: np.ndarray, src_rate: int, dst_rate: int) -> np.ndarray:
     if src_rate == dst_rate or len(samples) == 0:
         return samples
-    dst_len = max(1, int(round(len(samples) * dst_rate / float(src_rate))))
+    dst_len = max(1, round(len(samples) * dst_rate / float(src_rate)))
     x_old = np.linspace(0.0, 1.0, len(samples), endpoint=False)
     x_new = np.linspace(0.0, 1.0, dst_len, endpoint=False)
     out = np.interp(x_new, x_old, samples.astype(np.float32))
@@ -103,7 +107,7 @@ def resample_int16_mono(samples: np.ndarray, src_rate: int, dst_rate: int) -> np
 class NomiAudioEngine:
     """Bridges Watch audio (USB / Wi-Fi / BT) with Windows virtual mic & WASAPI loopback."""
 
-    def __init__(self, on_status: Optional[Callable[[EngineStatus], None]] = None):
+    def __init__(self, on_status: Callable[[EngineStatus], None] | None = None):
         self.on_status = on_status
         self.status = EngineStatus()
         self._lock = threading.Lock()
@@ -111,33 +115,33 @@ class NomiAudioEngine:
 
         # User settings
         self.mode_preference = "AUTO"  # AUTO (USB+Wi-Fi), USB, WIFI, BT
-        self.output_device_index: Optional[int] = None  # Virtual mic sink (e.g. CABLE Input)
-        self.loopback_device_index: Optional[int] = None  # PC audio source -> Watch speaker
+        self.output_device_index: int | None = None  # Virtual mic sink (e.g. CABLE Input)
+        self.loopback_device_index: int | None = None  # PC audio source -> Watch speaker
         self.noise_gate_enabled = False
         self.echo_interlock_enabled = True  # Prevent Wi-Fi watch speaker -> watch mic feedback loop
         self.mic_boost = 1.0
         self.spk_volume = 1.0
-        self.bt_target_mac: Optional[str] = None
+        self.bt_target_mac: str | None = None
         self._last_downlink_ts = 0.0
 
         # PyAudio
-        self._pa: Optional[pyaudio.PyAudio] = None
+        self._pa: pyaudio.PyAudio | None = None
         self._out_stream = None
         self._out_rate = 48000
         self._out_channels = 1
-        self._out_queue: "queue.Queue[bytes]" = queue.Queue(maxsize=20)
-        self._play_thread: Optional[threading.Thread] = None
+        self._out_queue: queue.Queue[bytes] = queue.Queue(maxsize=20)
+        self._play_thread: threading.Thread | None = None
 
         # Transport workers
-        self._threads: List[threading.Thread] = []
-        self._usb_sock: Optional[socket.socket] = None
-        self._bt_sock: Optional[socket.socket] = None
-        self._udp_disc_sock: Optional[socket.socket] = None
-        self._udp_up_sock: Optional[socket.socket] = None
-        self._udp_down_sock: Optional[socket.socket] = None
-        self._wifi_peer_ip: Optional[str] = None
+        self._threads: list[threading.Thread] = []
+        self._usb_sock: socket.socket | None = None
+        self._bt_sock: socket.socket | None = None
+        self._udp_disc_sock: socket.socket | None = None
+        self._udp_up_sock: socket.socket | None = None
+        self._udp_down_sock: socket.socket | None = None
+        self._wifi_peer_ip: str | None = None
         self._wifi_duplex_active = True
-        self._last_known_ip: Optional[str] = self._load_last_ip()
+        self._last_known_ip: str | None = self._load_last_ip()
         self._wifi_last_seen = 0.0
         self._usb_active = False
         self._bt_active = False
@@ -148,26 +152,25 @@ class NomiAudioEngine:
 
     # ==================== DEVICE ENUMERATION ====================
 
-    def refresh_devices(self) -> Tuple[List[AudioDevice], List[AudioDevice]]:
+    def refresh_devices(self) -> tuple[list[AudioDevice], list[AudioDevice]]:
         pa = self._ensure_pa()
-        outputs: List[AudioDevice] = []
-        loopbacks: List[AudioDevice] = []
-        vbcable_idx: Optional[int] = None
-        default_lb_idx: Optional[int] = None
+        outputs: list[AudioDevice] = []
+        loopbacks: list[AudioDevice] = []
+        vbcable_idx: int | None = None
+        default_lb_idx: int | None = None
 
         # Default WASAPI speaker for default loopback selection
         default_spk_name = ""
-        try:
+        with contextlib.suppress(OSError, KeyError, ValueError, RuntimeError):
             wasapi_info = pa.get_host_api_info_by_type(pyaudio.paWASAPI)
             default_spk = pa.get_device_info_by_index(wasapi_info["defaultOutputDevice"])
             default_spk_name = default_spk.get("name", "")
-        except Exception:
-            pass
 
         for i in range(pa.get_device_count()):
             try:
                 info = pa.get_device_info_by_index(i)
-            except Exception:
+            except (OSError, ValueError) as exc:
+                logger.debug("Skipping audio device %d: %s", i, exc)
                 continue
             name = info.get("name", f"Device {i}")
             rate = int(info.get("defaultSampleRate", 48000))
@@ -185,9 +188,8 @@ class NomiAudioEngine:
                     # Prefer WASAPI / MME clean entries
                     if "MME" in host_api or "WASAPI" in host_api:
                         outputs.append(AudioDevice(i, f"{name} [{host_api}]", rate, ch))
-                        if "cable input" in name.lower():
-                            if vbcable_idx is None or "WASAPI" in host_api:
-                                vbcable_idx = i
+                        if "cable input" in name.lower() and (vbcable_idx is None or "WASAPI" in host_api):
+                            vbcable_idx = i
 
         self.status.vbcable_found = vbcable_idx is not None
         if self.output_device_index is None:
@@ -234,20 +236,16 @@ class NomiAudioEngine:
     def stop(self):
         self._running = False
         self._close_sockets()
-        try:
+        with contextlib.suppress(queue.Full):
             self._out_queue.put_nowait(b"")
-        except Exception:
-            pass
         for t in self._threads:
             t.join(timeout=1.0)
         if self._play_thread:
             self._play_thread.join(timeout=1.0)
         self._close_output_stream()
         if self._pa is not None:
-            try:
+            with contextlib.suppress(OSError, RuntimeError):
                 self._pa.terminate()
-            except Exception:
-                pass
             self._pa = None
 
     def set_mode_preference(self, mode: str):
@@ -278,23 +276,17 @@ class NomiAudioEngine:
         self._emit_status()
         # Send over whichever transport is active
         if self._usb_sock:
-            try:
+            with contextlib.suppress(OSError):
                 pkt = P.MAGIC + struct.pack("!BBBBH", P.TYPE_CTRL, flags, 0, 0, 0)
                 self._usb_sock.sendall(pkt)
-            except Exception:
-                pass
         if self._bt_sock:
-            try:
+            with contextlib.suppress(OSError):
                 pkt = P.MAGIC + struct.pack("!BBBBH", P.TYPE_CTRL, flags, 0, 0, 0)
                 self._bt_sock.sendall(pkt)
-            except Exception:
-                pass
         if self._wifi_peer_ip and self._udp_down_sock:
-            try:
+            with contextlib.suppress(OSError):
                 pkt = struct.pack("!BBBBH", P.TYPE_CTRL, flags, 0, 0, 0)
                 self._udp_down_sock.sendto(pkt, (self._wifi_peer_ip, P.UDP_DOWNLINK_PORT))
-            except Exception:
-                pass
 
     # ==================== VIRTUAL MIC OUTPUT STREAM ====================
 
@@ -315,7 +307,7 @@ class NomiAudioEngine:
                     output_device_index=self.output_device_index,
                     frames_per_buffer=int(self._out_rate / 25),  # 40ms HAL buffer to prevent WASAPI underruns
                 )
-            except Exception as e:
+            except (OSError, ValueError, RuntimeError) as e:
                 self.status.detail = f"音频输出打开失败: {e}"
                 self._emit_status()
 
@@ -325,11 +317,9 @@ class NomiAudioEngine:
 
     def _close_output_stream_unlocked(self):
         if self._out_stream is not None:
-            try:
+            with contextlib.suppress(OSError, RuntimeError):
                 self._out_stream.stop_stream()
                 self._out_stream.close()
-            except Exception:
-                pass
             self._out_stream = None
 
     def _push_mic_pcm(self, pcm_bytes: bytes, src_rate: int, muted: bool):
@@ -364,18 +354,13 @@ class NomiAudioEngine:
         mono = samples.astype(np.int16)
         if src_rate != self._out_rate:
             mono = resample_int16_mono(mono, src_rate, self._out_rate)
-        if self._out_channels == 2:
-            out_data = np.column_stack((mono, mono)).reshape(-1).tobytes()
-        else:
-            out_data = mono.tobytes()
+        out_data = np.column_stack((mono, mono)).reshape(-1).tobytes() if self._out_channels == 2 else mono.tobytes()
 
-        try:
+        with contextlib.suppress(queue.Empty, queue.Full):
             # Keep bounded low-latency jitter buffer (max ~160ms = 8 frames)
             while self._out_queue.qsize() >= 8:
                 self._out_queue.get_nowait()
             self._out_queue.put_nowait(out_data)
-        except Exception:
-            pass
 
     def _output_writer_loop(self):
         primed = False
@@ -396,10 +381,8 @@ class NomiAudioEngine:
             with self._lock:
                 stream = self._out_stream
                 if stream is not None:
-                    try:
+                    with contextlib.suppress(OSError, RuntimeError):
                         stream.write(chunk)
-                    except Exception:
-                        pass
 
     # ==================== MODE 1: USB ADB TUNNEL ====================
 
@@ -432,6 +415,7 @@ class NomiAudioEngine:
                     text=True,
                     timeout=10,
                     creationflags=creationflags,
+                    check=False,
                 )
                 # Only treat physical USB devices (ignore IP:port and mDNS ._tcp wireless ADB)
                 device_lines = []
@@ -464,13 +448,37 @@ class NomiAudioEngine:
                             last_offline_recover_ts = now_m
                             if offline_attempts == 0:
                                 offline_attempts = 1
-                                subprocess.run([adb_path, "reconnect", "offline"], capture_output=True, timeout=8, creationflags=creationflags)
+                                subprocess.run(
+                                    [adb_path, "reconnect", "offline"],
+                                    capture_output=True,
+                                    timeout=8,
+                                    creationflags=creationflags,
+                                    check=False,
+                                )
                             elif offline_attempts == 1:
                                 offline_attempts = 2
-                                subprocess.run([adb_path, "kill-server"], capture_output=True, timeout=8, creationflags=creationflags)
-                                subprocess.run([adb_path, "start-server"], capture_output=True, timeout=10, creationflags=creationflags)
+                                subprocess.run(
+                                    [adb_path, "kill-server"],
+                                    capture_output=True,
+                                    timeout=8,
+                                    creationflags=creationflags,
+                                    check=False,
+                                )
+                                subprocess.run(
+                                    [adb_path, "start-server"],
+                                    capture_output=True,
+                                    timeout=10,
+                                    creationflags=creationflags,
+                                    check=False,
+                                )
                             else:
-                                subprocess.run([adb_path, "reconnect", "offline"], capture_output=True, timeout=8, creationflags=creationflags)
+                                subprocess.run(
+                                    [adb_path, "reconnect", "offline"],
+                                    capture_output=True,
+                                    timeout=8,
+                                    creationflags=creationflags,
+                                    check=False,
+                                )
                     elif unauth_lines:
                         offline_attempts = 0
                         if not self.status.connected:
@@ -494,6 +502,7 @@ class NomiAudioEngine:
                             capture_output=True,
                             timeout=8,
                             creationflags=creationflags,
+                            check=False,
                         )
                         forwarded_serial = serial
 
@@ -503,17 +512,15 @@ class NomiAudioEngine:
                         sock.connect(("127.0.0.1", P.TCP_USB_PORT))
                         sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
                         # Send lightweight keepalive so watch confirms fresh PC connection immediately
-                        try:
+                        with contextlib.suppress(OSError):
                             hb = P.MAGIC + struct.pack("!BBBBH", P.TYPE_HEARTBEAT, 0, 0, 48, 0)
                             sock.sendall(hb)
-                        except Exception:
-                            pass
                         # Verify watch actually streams NOMI magic bytes before claiming USB active!
                         probe = self._recv_exact(sock, 2, timeout_s=1.8)
                         if probe == P.MAGIC:
                             connected_sock = sock
                             break
-                    except Exception:
+                    except OSError:
                         forwarded_serial = None
                     self._safe_close(sock)
 
@@ -528,7 +535,7 @@ class NomiAudioEngine:
                 self._usb_active = True
                 self._set_connected(True, "USB 有线", "USB 48kHz 超低延迟已连接")
                 self._read_framed_stream(connected_sock, "USB 有线", preconsumed_magic=True, send_keepalive=True)
-            except Exception:
+            except (OSError, subprocess.SubprocessError):
                 forwarded_serial = None
             finally:
                 forwarded_serial = None
@@ -575,7 +582,7 @@ class NomiAudioEngine:
                         connected_sock = s
                         break
                     s.close()
-                except Exception:
+                except OSError:
                     if s:
                         self._safe_close(s)
 
@@ -586,8 +593,8 @@ class NomiAudioEngine:
                     self._set_connected(True, "蓝牙纯麦", f"蓝牙 SPP 已连接 ({mac})")
                     # First 2 magic bytes already consumed on first packet
                     self._read_framed_stream(connected_sock, "蓝牙纯麦", preconsumed_magic=True)
-                except Exception:
-                    pass
+                except OSError as exc:
+                    logger.debug("Bluetooth SPP stream ended: %s", exc)
                 finally:
                     self._safe_close(self._bt_sock)
                     self._bt_sock = None
@@ -649,7 +656,7 @@ class NomiAudioEngine:
                 last_ui = now
                 self._emit_status()
 
-    def _recv_exact(self, sock: socket.socket, n: int, timeout_s: float = 3.0) -> Optional[bytes]:
+    def _recv_exact(self, sock: socket.socket, n: int, timeout_s: float = 3.0) -> bytes | None:
         buf = bytearray()
         deadline = time.monotonic() + timeout_s
         while len(buf) < n and self._running:
@@ -659,7 +666,7 @@ class NomiAudioEngine:
             try:
                 sock.settimeout(min(1.0, remaining))
                 chunk = sock.recv(n - len(buf))
-            except socket.timeout:
+            except TimeoutError:
                 continue
             except OSError:
                 return None
@@ -678,11 +685,11 @@ class NomiAudioEngine:
             sock.bind(("", P.UDP_DISCOVERY_PORT))
             sock.settimeout(0.8)
             self._udp_disc_sock = sock
-        except Exception as e:
+        except OSError as e:
             self._update_detail(f"Wi-Fi 发现端口占用: {e}")
             return
 
-        beacon = f"{P.DISCOVER_PC_PREFIX}{P.UDP_UPLINK_PORT}:{P.UDP_DOWNLINK_PORT}".encode("utf-8")
+        beacon = f"{P.DISCOVER_PC_PREFIX}{P.UDP_UPLINK_PORT}:{P.UDP_DOWNLINK_PORT}".encode()
         last_bcast = 0.0
 
         while self._running:
@@ -694,10 +701,8 @@ class NomiAudioEngine:
             if now - last_bcast >= 1.5:
                 last_bcast = now
                 for target_ip in self._get_broadcast_targets():
-                    try:
+                    with contextlib.suppress(OSError):
                         sock.sendto(beacon, (target_ip, P.UDP_DISCOVERY_PORT))
-                    except Exception:
-                        pass
 
             try:
                 data, addr = sock.recvfrom(256)
@@ -713,7 +718,7 @@ class NomiAudioEngine:
                             self._set_connected(True, "Wi-Fi 无外放", f"Wi-Fi 仅收音已连接 ({addr[0]})")
                         else:
                             self._set_connected(True, "Wi-Fi 项链", f"Wi-Fi 双向已连接 ({addr[0]})")
-            except socket.timeout:
+            except TimeoutError:
                 if self._wifi_peer_ip and (time.monotonic() - self._wifi_last_seen > 6.5):
                     self._wifi_peer_ip = None
                     if self.status.active_transport in ("Wi-Fi 项链", "Wi-Fi 无外放"):
@@ -729,14 +734,14 @@ class NomiAudioEngine:
             sock.bind(("", P.UDP_UPLINK_PORT))
             sock.settimeout(0.5)
             self._udp_up_sock = sock
-        except Exception:
+        except OSError:
             return
 
         last_ui = 0.0
         while self._running:
             try:
                 data, addr = sock.recvfrom(4096)
-            except socket.timeout:
+            except TimeoutError:
                 continue
             except OSError:
                 if not self._running:
@@ -790,12 +795,10 @@ class NomiAudioEngine:
             # In Wi-Fi no-speaker mode, skip WASAPI loopback capture completely and send only 1.2s keepalive heartbeats
             if not self._wifi_duplex_active or self.mode_preference == "WIFI_MIC" or self.loopback_device_index is None:
                 self.status.spk_level = 0.0
-                try:
+                with contextlib.suppress(OSError):
                     seq = (seq + 1) & 0xFFFF
                     hb = struct.pack("!BBBBH", P.TYPE_HEARTBEAT, 0, 0, 16, seq)
                     sock.sendto(hb, (peer, P.UDP_DOWNLINK_PORT))
-                except Exception:
-                    pass
                 time.sleep(1.2)
                 continue
 
@@ -864,15 +867,13 @@ class NomiAudioEngine:
                             last_hb = now
                             hb = struct.pack("!BBBBH", P.TYPE_HEARTBEAT, 0, 0, 16, seq & 0xFFFF)
                             sock.sendto(hb, (peer, P.UDP_DOWNLINK_PORT))
-            except Exception:
+            except (OSError, ValueError, RuntimeError):
                 time.sleep(0.5)
             finally:
                 if stream is not None:
-                    try:
+                    with contextlib.suppress(OSError, RuntimeError):
                         stream.stop_stream()
                         stream.close()
-                    except Exception:
-                        pass
 
     # ==================== HELPERS ====================
 
@@ -891,20 +892,18 @@ class NomiAudioEngine:
 
     def _emit_status(self):
         if self.on_status:
-            try:
+            with contextlib.suppress(OSError, RuntimeError, ValueError):
                 self.on_status(EngineStatus(**self.status.__dict__))
-            except Exception:
-                pass
 
     def _close_sockets(self):
         for s in (self._usb_sock, self._bt_sock, self._udp_disc_sock, self._udp_up_sock, self._udp_down_sock):
             self._safe_close(s)
 
-    def _get_broadcast_targets(self) -> List[str]:
+    def _get_broadcast_targets(self) -> list[str]:
         targets = ["255.255.255.255"]
         if self._last_known_ip and self._last_known_ip not in targets:
             targets.append(self._last_known_ip)
-        try:
+        with contextlib.suppress(OSError):
             s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             s.connect(("8.8.8.8", 80))
             local_ip = s.getsockname()[0]
@@ -914,8 +913,6 @@ class NomiAudioEngine:
                 bcast = f"{parts[0]}.{parts[1]}.{parts[2]}.255"
                 if bcast not in targets:
                     targets.append(bcast)
-        except Exception:
-            pass
         return targets
 
     @staticmethod
@@ -925,28 +922,23 @@ class NomiAudioEngine:
         os.makedirs(d, exist_ok=True)
         return os.path.join(d, "last_ip.txt")
 
-    def _load_last_ip(self) -> Optional[str]:
+    def _load_last_ip(self) -> str | None:
         try:
-            with open(self._last_ip_path(), "r", encoding="utf-8") as f:
+            with open(self._last_ip_path(), encoding="utf-8") as f:
                 ip = f.read().strip()
                 return ip if ip.count(".") == 3 else None
-        except Exception:
+        except OSError:
             return None
 
     def _save_last_ip(self, ip: str):
         if ip == self._last_known_ip:
             return
         self._last_known_ip = ip
-        try:
-            with open(self._last_ip_path(), "w", encoding="utf-8") as f:
-                f.write(ip)
-        except Exception:
-            pass
+        with contextlib.suppress(OSError), open(self._last_ip_path(), "w", encoding="utf-8") as f:
+            f.write(ip)
 
     @staticmethod
-    def _safe_close(s: Optional[socket.socket]):
+    def _safe_close(s: socket.socket | None):
         if s is not None:
-            try:
+            with contextlib.suppress(OSError):
                 s.close()
-            except Exception:
-                pass
