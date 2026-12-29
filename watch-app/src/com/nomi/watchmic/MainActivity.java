@@ -346,7 +346,7 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
         if (keyCode == KeyEvent.KEYCODE_STEM_1 || keyCode == KeyEvent.KEYCODE_STEM_2
                 || keyCode == KeyEvent.KEYCODE_STEM_3) {
             if (activeMode == Mode.NONE) {
-                enterMode(modePickerView.getFocusedMode());
+                modePickerView.activateFocusedItem();
             } else {
                 toggleMuteWithHaptic();
             }

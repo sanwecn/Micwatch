@@ -6,6 +6,8 @@ import android.graphics.Color;
 import android.graphics.Matrix;
 import android.graphics.Paint;
 import android.graphics.Path;
+import android.graphics.PorterDuff;
+import android.graphics.PorterDuffXfermode;
 import android.graphics.RectF;
 
 /**
@@ -128,13 +130,23 @@ final class BloubCloudRenderer {
         UNIT_CLOUD_PATH.close();
     }
 
+    // Threshold matching NomiFaceView.drawMuteShushHand
+    static final float MUTE_GLYPH_THRESHOLD = 0.15f;
+    static final float MUTE_EYE_BEND = 0f;
+    static final float SLEEP_EYE_BEND = -0.095f;
+
     // Reusable paints & scratch geometry (0 allocations in render loop)
     private final Paint bodySpritePaint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
+    private final Paint bodySpriteAddPaint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
     private final Paint auraSpritePaint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
     private final Paint eyeFillPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint eyeStrokePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint muteGlyphFillPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint muteGlyphStrokePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint muteGlyphCutoutPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Path eyeArcPath = new Path();
     private final RectF eyeRect = new RectF();
+    private final RectF muteGlyphRect = new RectF();
     private final Matrix eyeMatrix = new Matrix();
     private final float[] eyeMatrixVals = new float[9];
 
@@ -148,11 +160,23 @@ final class BloubCloudRenderer {
     private float cachedRadius = -1f;
 
     BloubCloudRenderer() {
+        bodySpriteAddPaint.setXfermode(new PorterDuffXfermode(PorterDuff.Mode.ADD));
+
         eyeFillPaint.setStyle(Paint.Style.FILL);
 
         eyeStrokePaint.setStyle(Paint.Style.STROKE);
         eyeStrokePaint.setStrokeCap(Paint.Cap.ROUND);
         eyeStrokePaint.setStrokeJoin(Paint.Join.ROUND);
+
+        muteGlyphFillPaint.setStyle(Paint.Style.FILL);
+
+        muteGlyphStrokePaint.setStyle(Paint.Style.STROKE);
+        muteGlyphStrokePaint.setStrokeCap(Paint.Cap.ROUND);
+        muteGlyphStrokePaint.setStrokeJoin(Paint.Join.ROUND);
+
+        muteGlyphCutoutPaint.setStyle(Paint.Style.STROKE);
+        muteGlyphCutoutPaint.setStrokeCap(Paint.Cap.ROUND);
+        muteGlyphCutoutPaint.setStrokeJoin(Paint.Join.ROUND);
     }
 
     private void ensureCloudSprites(float radius) {
@@ -333,6 +357,7 @@ final class BloubCloudRenderer {
         }
 
         // C. Crisp pre-baked Bloub Cloud body sprite (fast NEON blit, 0 ColorFilter overhead)
+        // Additive second pass over pure black gives exact linear RGB blend with zero midpoint dip.
         int bodyAlpha = clamp255(255f * lum);
         if (muteBlend < 0.02f) {
             bodySpritePaint.setAlpha(bodyAlpha);
@@ -343,8 +368,8 @@ final class BloubCloudRenderer {
         } else {
             bodySpritePaint.setAlpha(clamp255(bodyAlpha * (1f - muteBlend)));
             canvas.drawBitmap(bodySprite, -spriteHalfW, -spriteHalfH, bodySpritePaint);
-            bodySpritePaint.setAlpha(clamp255(bodyAlpha * muteBlend));
-            canvas.drawBitmap(mutedBodySprite, -spriteHalfW, -spriteHalfH, bodySpritePaint);
+            bodySpriteAddPaint.setAlpha(clamp255(bodyAlpha * muteBlend));
+            canvas.drawBitmap(mutedBodySprite, -spriteHalfW, -spriteHalfH, bodySpriteAddPaint);
         }
 
         // ===== 3. Bloub 3D Tangent-Plane Gaze & Eyes =====
@@ -450,8 +475,9 @@ final class BloubCloudRenderer {
         // Mute / Sleep closed eyelids
         float restClosed = Math.max(muteBlend, sleepBlend);
         if (restClosed > 0.01f) {
-            float targetBend = muteBlend > sleepBlend ? -0.015f : -0.075f;
-            float targetH = muteBlend > sleepBlend ? 0.105f : 0.110f;
+            boolean muteDominant = muteBlend >= sleepBlend;
+            float targetBend = muteDominant ? MUTE_EYE_BEND : SLEEP_EYE_BEND;
+            float targetH = muteDominant ? 0.105f : 0.110f;
             gap = lerp(gap, 0.62f, restClosed);
             lw = lerp(lw, 0.41f, restClosed);
             lh = lerp(lh, targetH, restClosed);
@@ -502,6 +528,78 @@ final class BloubCloudRenderer {
                 faceDx + halfGap, faceDy + rdy + gap * rightY * 0.5f,
                 rw, rh, rtilt, rbend, open,
                 1f, rightX, rightY, downX, downY, sy, sp, cp);
+
+        // ===== 4. High-contrast crossed-out microphone glyph when muted =====
+        if (muteBlend > MUTE_GLYPH_THRESHOLD) {
+            float unitPx = baseR * fitScale;
+            drawMuteMicGlyph(
+                    canvas,
+                    faceDx * unitPx,
+                    (faceDy + 0.45f) * unitPx,
+                    baseR,
+                    muteBlend,
+                    lum,
+                    eyeColor);
+        }
+
+        canvas.restore();
+    }
+
+    private void drawMuteMicGlyph(
+            Canvas canvas,
+            float gx,
+            float gy,
+            float baseR,
+            float muteBlend,
+            float lum,
+            int eyeColor) {
+
+        float glyphFade = Math.min(1f, (muteBlend - MUTE_GLYPH_THRESHOLD) / (1f - MUTE_GLYPH_THRESHOLD));
+        int glyphAlpha = clamp255(255f * glyphFade);
+        if (glyphAlpha <= 0) return;
+
+        float s = baseR * 0.22f;
+        float slideY = (1f - glyphFade) * baseR * 0.06f;
+        float strokeW = Math.max(2.6f, s * 0.15f);
+
+        muteGlyphFillPaint.setColor(eyeColor);
+        muteGlyphFillPaint.setAlpha(glyphAlpha);
+
+        muteGlyphStrokePaint.setColor(eyeColor);
+        muteGlyphStrokePaint.setAlpha(glyphAlpha);
+        muteGlyphStrokePaint.setStrokeWidth(strokeW);
+
+        int cutR = clamp255(lerp(BODY_R, MUTE_R, muteBlend) * lum);
+        int cutG = clamp255(lerp(BODY_G, MUTE_G, muteBlend) * lum);
+        int cutB = clamp255(lerp(BODY_B, MUTE_B, muteBlend) * lum);
+        muteGlyphCutoutPaint.setColor(Color.rgb(cutR, cutG, cutB));
+        muteGlyphCutoutPaint.setAlpha(glyphAlpha);
+        muteGlyphCutoutPaint.setStrokeWidth(strokeW * 2.05f);
+
+        canvas.save();
+        canvas.translate(gx, gy + slideY);
+
+        // 1. Microphone capsule head
+        float capHalfW = 0.31f * s;
+        muteGlyphRect.set(-capHalfW, -0.88f * s, capHalfW, 0.24f * s);
+        canvas.drawRoundRect(muteGlyphRect, capHalfW, capHalfW, muteGlyphFillPaint);
+
+        // 2. U-shaped cradle arc embracing the lower half of the capsule
+        float cradleR = 0.56f * s;
+        muteGlyphRect.set(-cradleR, -0.32f * s, cradleR, 0.56f * s);
+        canvas.drawArc(muteGlyphRect, 0f, 180f, false, muteGlyphStrokePaint);
+
+        // 3. Vertical stand stem below cradle
+        canvas.drawLine(0f, 0.56f * s, 0f, 0.92f * s, muteGlyphStrokePaint);
+
+        // 4. Cutout gap behind diagonal slash for crisp legibility over the white mic head
+        float slashX = 0.76f * s;
+        float slashY1 = -0.74f * s;
+        float slashY2 = 0.78f * s;
+        canvas.drawLine(-slashX, slashY1, slashX, slashY2, muteGlyphCutoutPaint);
+
+        // 5. Crisp diagonal mute slash
+        canvas.drawLine(-slashX, slashY1, slashX, slashY2, muteGlyphStrokePaint);
 
         canvas.restore();
     }

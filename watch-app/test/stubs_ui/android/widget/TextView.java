@@ -1,0 +1,31 @@
+package android.widget;
+
+import android.content.Context;
+import android.graphics.Typeface;
+import android.view.View;
+
+public class TextView extends View {
+    private CharSequence text = "";
+    private int textColor;
+    private int minHeight;
+    private int minWidth;
+    private boolean singleLine;
+
+    public TextView(Context context) {
+        super(context);
+    }
+
+    public void setText(CharSequence text) { this.text = text; }
+    public CharSequence getText() { return text; }
+    public void setTextColor(int color) { this.textColor = color; }
+    public int getTextColor() { return textColor; }
+    public void setTextSize(int unit, float size) {}
+    public void setTypeface(Typeface tf) {}
+    public void setGravity(int gravity) {}
+    public void setSingleLine(boolean singleLine) { this.singleLine = singleLine; }
+    public boolean isSingleLine() { return singleLine; }
+    public void setMinHeight(int minPixels) { this.minHeight = minPixels; }
+    public int getMinHeight() { return minHeight; }
+    public void setMinWidth(int minPixels) { this.minWidth = minPixels; }
+    public int getMinWidth() { return minWidth; }
+}
