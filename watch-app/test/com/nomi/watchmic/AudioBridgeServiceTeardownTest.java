@@ -110,7 +110,7 @@ public class AudioBridgeServiceTeardownTest {
         assertTrue(wallMs < 50, "onDestroy() must return in < 50 ms on main thread, was " + wallMs + " ms");
         assertTrue(service.stopForegroundCalls.get() >= 1, "onDestroy() must call stopForeground(true) immediately");
         assertTrue(service.onDestroyCalls.get() == 1, "super.onDestroy() must be called once");
-        assertTrue(service.getCurrentMode() == Mode.NONE, "currentMode must be reset to NONE immediately");
+        assertTrue(getField(service, "currentMode") == Mode.NONE, "currentMode must be reset to NONE immediately");
         assertTrue(!((AtomicBoolean) getField(service, "running")).get(), "running must be false immediately");
         assertTrue(usbServer.isClosed(), "usbServerSocket must be closed immediately");
         assertTrue(udpUplink.isClosed(), "udpUplinkSocket must be closed immediately");
@@ -253,7 +253,7 @@ public class AudioBridgeServiceTeardownTest {
 
         releaseBlocker.countDown();
         assertTrue(exec.awaitTermination(3, TimeUnit.SECONDS), "controlExecutor must terminate cleanly");
-        assertTrue(service.getCurrentMode() == Mode.NONE, "startModeInternal must not start after destroying=true");
+        assertTrue(getField(service, "currentMode") == Mode.NONE, "startModeInternal must not start after destroying=true");
         assertTrue(!wakeLock.isHeld() && !wifiLock.isHeld(), "No locks may remain held after teardown");
         assertTrue(getField(service, "workerThread") == null, "No workerThread may be left running");
 
