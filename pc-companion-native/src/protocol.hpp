@@ -55,6 +55,9 @@ struct EngineStatus {
     float spkLevel = 0.0f;
     float bufferMs = 0.0f;
     bool vbcableFound = false;
+    bool adbReachable = false;
+    bool adbChecked = false;
+    bool adbBinaryFound = false;
 };
 
 } // namespace nomi
