@@ -45,10 +45,21 @@ struct BtDeviceInfo {
     uint64_t btAddr = 0;
 };
 
+enum class ActiveTransport : int {
+    None = 0,
+    Usb = 1,
+    WifiDuplex = 2,
+    WifiMic = 3,
+    Bluetooth = 4
+};
+
 struct EngineStatus {
     bool connected = false;
+    ActiveTransport activeTransport = ActiveTransport::None;
+    bool duplexActive = false;
     std::wstring transport = L"未连接";
     std::wstring detail = L"等待手表连接...";
+    std::wstring diagnosticDetail;
     int battery = -1;
     bool muted = false;
     float micLevel = 0.0f;
