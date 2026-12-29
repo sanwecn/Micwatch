@@ -26,6 +26,7 @@
 #include <thread>
 #include <vector>
 
+#include "adb_path.hpp"
 #include "diagnostics.hpp"
 #include "monitor_logic.hpp"
 #include "protocol.hpp"
@@ -1087,6 +1088,24 @@ private:
         }
     }
 
+    static std::wstring resolveCanonicalExistingFile(const std::wstring& path) {
+        DWORD attrs = GetFileAttributesW(path.c_str());
+        if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY)) {
+            return L"";
+        }
+        DWORD reqLen = GetFullPathNameW(path.c_str(), 0, nullptr, nullptr);
+        if (reqLen == 0) {
+            return L"";
+        }
+        std::wstring full(reqLen, L'\0');
+        DWORD written = GetFullPathNameW(path.c_str(), reqLen, full.data(), nullptr);
+        if (written == 0 || written >= reqLen) {
+            return L"";
+        }
+        full.resize(written);
+        return full;
+    }
+
     static std::wstring findAdbExecutable() {
         std::vector<std::wstring> candidates;
         wchar_t exePath[MAX_PATH]{};
@@ -1116,19 +1135,27 @@ private:
                 FindClose(hFind);
             }
         }
-        candidates.push_back(L"C:\\platform-tools\\adb.exe");
 
         for (const auto& path : candidates) {
-            DWORD attrs = GetFileAttributesW(path.c_str());
-            if (attrs != INVALID_FILE_ATTRIBUTES && !(attrs & FILE_ATTRIBUTE_DIRECTORY)) {
-                return path;
+            std::wstring resolved = resolveCanonicalExistingFile(path);
+            if (!resolved.empty()) {
+                return resolved;
             }
         }
 
-        wchar_t pathBuf[MAX_PATH]{};
-        DWORD foundLen = SearchPathW(nullptr, L"adb.exe", nullptr, MAX_PATH, pathBuf, nullptr);
-        if (foundLen > 0 && foundLen < MAX_PATH) {
-            return std::wstring(pathBuf, foundLen);
+        DWORD envLen = GetEnvironmentVariableW(L"PATH", nullptr, 0);
+        if (envLen > 1) {
+            std::wstring pathEnv(envLen, L'\0');
+            DWORD written = GetEnvironmentVariableW(L"PATH", pathEnv.data(), envLen);
+            if (written > 0 && written < envLen) {
+                pathEnv.resize(written);
+                for (const auto& dir : extractTrustedPathDirectories(pathEnv)) {
+                    std::wstring resolved = resolveCanonicalExistingFile(dir + L"\\adb.exe");
+                    if (!resolved.empty()) {
+                        return resolved;
+                    }
+                }
+            }
         }
         return L"";
     }
@@ -1152,8 +1179,8 @@ private:
         STARTUPINFOW si{};
         si.cb = sizeof(si);
         PROCESS_INFORMATION pi{};
-        if (CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si,
-                           &pi)) {
+        if (CreateProcessW(adbPath.c_str(), cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr,
+                           &si, &pi)) {
             if (adbMissing_.exchange(false)) {
                 notifyStateChanged();
             }

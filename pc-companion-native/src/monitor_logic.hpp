@@ -50,22 +50,30 @@ inline void processAndTeeWatchMicPcm(const int16_t* pcm, size_t samples, uint32_
     const float inv32768 = 1.0f / 32768.0f;
     bool doBoost = std::fabs(boost - 1.0f) > 0.02f;
 
-    for (size_t i = 0; i < samples; ++i) {
-        float v = static_cast<float>(pcm[i]) * inv32768;
-        if (doBoost) {
-            v = fastTanh(v * boost);
+    if (doBoost) {
+        const float scale = inv32768 * boost;
+        for (size_t i = 0; i < samples; ++i) {
+            float v = fastTanh(static_cast<float>(pcm[i]) * scale);
+            pushScratch[i] = v;
+            sumSq += v * v;
         }
-        pushScratch[i] = v;
-        sumSq += v * v;
+    } else {
+        for (size_t i = 0; i < samples; ++i) {
+            float v = static_cast<float>(pcm[i]) * inv32768;
+            pushScratch[i] = v;
+            sumSq += v * v;
+        }
     }
     float rms = std::sqrt(sumSq / static_cast<float>(samples));
     if (noiseGate) {
         float targetG = (rms > 0.015f) ? 1.0f : 0.08f;
         gateGain += (targetG - gateGain) * (targetG > gateGain ? 0.55f : 0.10f);
-        for (size_t i = 0; i < samples; ++i) {
-            pushScratch[i] *= gateGain;
+        if (std::fabs(gateGain - 1.0f) > 1e-4f) {
+            for (size_t i = 0; i < samples; ++i) {
+                pushScratch[i] *= gateGain;
+            }
+            rms *= gateGain;
         }
-        rms *= gateGain;
     }
 
     outMicLevel = std::min(1.0f, rms * 3.5f);

@@ -16,6 +16,10 @@ final class WatchPolicy {
         return activeMode == Mode.NONE && !recoveryOverlayVisible;
     }
 
+    static boolean shouldResumeFaceAnimation(Mode activeMode, boolean recoveryOverlayVisible) {
+        return activeMode != null && activeMode != Mode.NONE && !recoveryOverlayVisible;
+    }
+
     /**
      * Keep-screen-on policy evaluated ONCE inside MainActivity.onCreate() before view creation:
      * enabled when docked on USB or explicitly opted-in by the user preference.

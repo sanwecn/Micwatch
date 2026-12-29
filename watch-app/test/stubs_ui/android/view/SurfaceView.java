@@ -4,7 +4,7 @@ import android.content.Context;
 import android.graphics.Canvas;
 
 public class SurfaceView extends View {
-    private final SurfaceHolder holder = new SurfaceHolder() {
+    private SurfaceHolder holder = new SurfaceHolder() {
         @Override public void addCallback(Callback callback) {}
         @Override public void setFormat(int format) {}
         @Override public Surface getSurface() { return new Surface(); }
@@ -18,5 +18,9 @@ public class SurfaceView extends View {
 
     public SurfaceHolder getHolder() {
         return holder;
+    }
+
+    public void setHolderForTest(SurfaceHolder customHolder) {
+        this.holder = customHolder;
     }
 }
