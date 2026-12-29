@@ -204,6 +204,139 @@ void testRollingDropoutTracker() {
     std::printf("[PASS] dsp.hpp RollingDropoutTracker sliding window decay, long-hide reset, and reset\n");
 }
 
+void testRingBufferWrapAroundAndZeroCountPush() {
+    AudioRingBuffer rb;
+
+    // count == 0 is a safe no-op even with nullptr
+    rb.push(nullptr, 0u, 4096u);
+    assert(rb.available() == 0u);
+    assert(rb.overflowDrops() == 0u);
+
+    // Advance write/read indices close to the end of kCap (32768) so the next push wraps around
+    constexpr size_t kChunk = 1024;
+    std::vector<float> dummy(kChunk, 0.0f);
+    for (size_t pushed = 0; pushed + kChunk < AudioRingBuffer::kCap - 300; pushed += kChunk) {
+        rb.push(dummy.data(), kChunk, AudioRingBuffer::kCap - 1);
+        rb.advance(kChunk);
+    }
+    assert(rb.available() == 0u);
+    assert(rb.readIndex() > AudioRingBuffer::kCap - 1400);
+
+    // Push a ramp of 2000 samples that straddles the kCap boundary
+    constexpr size_t kWrapCount = 2000;
+    std::vector<float> ramp(kWrapCount);
+    for (size_t i = 0; i < kWrapCount; ++i) {
+        ramp[i] = static_cast<float>(i) * 0.0005f - 0.5f;
+    }
+    rb.push(ramp.data(), kWrapCount, AudioRingBuffer::kCap - 1);
+    assert(rb.available() == kWrapCount);
+
+    const size_t base = rb.readIndex();
+    const float* raw = rb.data();
+    for (size_t i = 0; i < kWrapCount; ++i) {
+        float peeked = rb.peekAt(i);
+        float direct = raw[(base + i) & AudioRingBuffer::kMask];
+        assert(std::fabs(peeked - ramp[i]) < 1e-6f);
+        assert(std::fabs(direct - ramp[i]) < 1e-6f);
+    }
+
+    // Pull across the ring wrap-around boundary using DriftResampler fast path
+    DriftResampler resampler;
+    std::vector<float> out(480, 0.0f);
+    resampler.pull(rb, out.data(), out.size(), 48000u, 48000u, 14.0f, true);
+    assert(resampler.underruns() == 0u);
+    for (size_t i = 0; i < out.size(); ++i) {
+        assert(out[i] >= -0.51f && out[i] <= 0.51f);
+    }
+
+    // Pushing >= kCap samples must clamp to kCap - 1 (not wrap available() to 0)
+    AudioRingBuffer fullRb;
+    std::vector<float> oversized(AudioRingBuffer::kCap + 16, 0.25f);
+    oversized.back() = 0.75f;
+    fullRb.push(oversized.data(), oversized.size(), AudioRingBuffer::kCap - 1);
+    assert(fullRb.available() == AudioRingBuffer::kCap - 1);
+    assert(std::fabs(fullRb.peekAt(AudioRingBuffer::kCap - 2) - 0.75f) < 1e-6f);
+
+    std::printf("[PASS] dsp.hpp AudioRingBuffer wrap-around push and zero-count no-op\n");
+}
+
+void testDriftResamplerUnderrunFadeOut() {
+    AudioRingBuffer rb;
+    DriftResampler resampler;
+
+    // Prime with constant 0.8f samples so the first pull primes and leaves < 480 samples
+    std::vector<float> in(700, 0.8f);
+    rb.push(in.data(), in.size(), 4000u);
+
+    std::vector<float> out1(480, 0.0f);
+    resampler.pull(rb, out1.data(), out1.size(), 48000u, 48000u, 14.0f, true);
+    assert(resampler.underruns() == 0u);
+    assert(std::fabs(out1[479] - 0.8f) < 1e-4f);
+
+    // Next pull depletes the remaining ~220 samples mid-frame and must smoothly fade out at 0.90x per sample
+    std::vector<float> out2(480, 0.0f);
+    resampler.pull(rb, out2.data(), out2.size(), 48000u, 48000u, 14.0f, true);
+    assert(resampler.underruns() == 1u);
+    assert(std::fabs(out2[0] - 0.8f) < 1e-4f);
+    // Tail of out2 must have decayed smoothly toward zero
+    assert(out2[479] > 0.0f && out2[479] < 1e-4f);
+    for (size_t i = 250; i + 1 < out2.size(); ++i) {
+        assert(out2[i + 1] <= out2[i] + 1e-6f);
+    }
+
+    std::printf("[PASS] dsp.hpp DriftResampler mid-frame underrun fade-out\n");
+}
+
+void testAntiAliasDownsamplerChunkedEquivalence() {
+    constexpr size_t kTotalIn = 1440;
+    std::vector<float> signal(kTotalIn);
+    for (size_t i = 0; i < kTotalIn; ++i) {
+        signal[i] = 0.6f * std::sin(2.0f * 3.14159265f * 700.0f * static_cast<float>(i) / 48000.0f) +
+                    0.25f * std::cos(2.0f * 3.14159265f * 3100.0f * static_cast<float>(i) / 48000.0f);
+    }
+
+    auto verifyChunked = [&](uint32_t srcRate, uint32_t dstRate, float gain) {
+        nomi::AntiAliasDownsampler single;
+        std::vector<int16_t> expected(kTotalIn, 0);
+        size_t expectedN =
+            single.process(signal.data(), kTotalIn, srcRate, expected.data(), expected.size(), dstRate, gain);
+        assert(expectedN > 0);
+
+        // Process the exact same signal in irregular chunks including sizes < 6 (1, 2, 3, 5, 6, 7, 13, 64, ...)
+        const size_t chunkPattern[] = {1, 2, 3, 5, 6, 7, 1, 4, 13, 2, 64, 5, 128, 3, 256};
+        nomi::AntiAliasDownsampler chunked;
+        std::vector<int16_t> actual;
+        actual.reserve(expectedN);
+        std::vector<int16_t> tmp(kTotalIn, 0);
+
+        size_t offset = 0;
+        size_t patIdx = 0;
+        while (offset < kTotalIn) {
+            size_t len =
+                std::min(chunkPattern[patIdx % (sizeof(chunkPattern) / sizeof(chunkPattern[0]))], kTotalIn - offset);
+            ++patIdx;
+            size_t produced =
+                chunked.process(signal.data() + offset, len, srcRate, tmp.data(), tmp.size(), dstRate, gain);
+            actual.insert(actual.end(), tmp.begin(), tmp.begin() + static_cast<ptrdiff_t>(produced));
+            offset += len;
+        }
+
+        assert(actual.size() == expectedN);
+        for (size_t i = 0; i < expectedN; ++i) {
+            assert(actual[i] == expected[i]);
+        }
+    };
+
+    // Integer decimation ratio (48 kHz -> 16 kHz, ratio = 3)
+    verifyChunked(48000u, 16000u, 1.0f);
+    verifyChunked(48000u, 16000u, 1.5f);
+    // Non-integer decimation ratio (44.1 kHz -> 16 kHz, ratio = 2.75625)
+    verifyChunked(44100u, 16000u, 1.0f);
+    verifyChunked(44100u, 16000u, 0.8f);
+
+    std::printf("[PASS] dsp.hpp AntiAliasDownsampler chunked output equivalence (integer & non-integer ratios)\n");
+}
+
 } // namespace
 
 int main() {
@@ -212,6 +345,9 @@ int main() {
     testRingBufferOverflowDropCounting();
     testDriftResamplerUnderrunAndSuppression();
     testRollingDropoutTracker();
+    testRingBufferWrapAroundAndZeroCountPush();
+    testDriftResamplerUnderrunFadeOut();
+    testAntiAliasDownsamplerChunkedEquivalence();
 
     std::printf("ALL BUFFER PRESET & DROPOUT TELEMETRY TESTS PASSED\n");
     return 0;

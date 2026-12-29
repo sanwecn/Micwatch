@@ -3015,6 +3015,8 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow) {
     // Restrict default DLL search order to System32 to prevent DLL hijacking
     SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
+    // Exclude the current working directory from SearchPathW resolution permanently
+    SetSearchPathMode(BASE_SEARCH_PATH_ENABLE_SAFE_SEARCHMODE | BASE_SEARCH_PATH_PERMANENT);
 
     // Enable Per-Monitor V2 DPI awareness before any UI or metric calls
     enablePerMonitorV2Dpi();

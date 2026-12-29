@@ -585,7 +585,19 @@ inline void saveAppConfig(const std::wstring& iniPath, const AppConfig& cfg) {
         return;
     }
 
-    if (!MoveFileExW(tmpPath.c_str(), iniPath.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+    bool moved = false;
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        if (MoveFileExW(tmpPath.c_str(), iniPath.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+            moved = true;
+            break;
+        }
+        DWORD err = GetLastError();
+        if (err != ERROR_SHARING_VIOLATION && err != ERROR_ACCESS_DENIED) {
+            break;
+        }
+        Sleep(10);
+    }
+    if (!moved) {
         DeleteFileW(tmpPath.c_str());
     }
 }
