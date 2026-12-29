@@ -220,6 +220,10 @@ public class AudioBridgeService extends Service {
         return currentMode;
     }
 
+    static boolean shouldAutoEnterUsb(Mode mode) {
+        return mode == Mode.NONE;
+    }
+
     public boolean isMuted() {
         return muted;
     }

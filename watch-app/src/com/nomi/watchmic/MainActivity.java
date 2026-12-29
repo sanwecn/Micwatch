@@ -45,7 +45,7 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
     private final Handler uiHandler = new Handler(Looper.getMainLooper());
     private boolean lastUsbDataConnected = false;
     static boolean shouldAutoEnterUsb(Mode mode) {
-        return mode == Mode.NONE;
+        return AudioBridgeService.shouldAutoEnterUsb(mode);
     }
 
     private final Runnable delayedUsbCheck = () -> {

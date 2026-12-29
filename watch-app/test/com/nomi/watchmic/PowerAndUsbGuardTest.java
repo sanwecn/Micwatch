@@ -40,15 +40,15 @@ public class PowerAndUsbGuardTest {
     }
 
     private static void testUsbAutoSwitchOnlyWhenIdle() {
-        assertTrue(MainActivity.shouldAutoEnterUsb(Mode.NONE),
+        assertTrue(AudioBridgeService.shouldAutoEnterUsb(Mode.NONE),
                 "USB auto-switch must be allowed when idle (Mode.NONE)");
-        assertTrue(!MainActivity.shouldAutoEnterUsb(Mode.WIFI),
+        assertTrue(!AudioBridgeService.shouldAutoEnterUsb(Mode.WIFI),
                 "USB auto-switch must be blocked during Mode.WIFI");
-        assertTrue(!MainActivity.shouldAutoEnterUsb(Mode.WIFI_MIC),
+        assertTrue(!AudioBridgeService.shouldAutoEnterUsb(Mode.WIFI_MIC),
                 "USB auto-switch must be blocked during Mode.WIFI_MIC");
-        assertTrue(!MainActivity.shouldAutoEnterUsb(Mode.BLUETOOTH),
+        assertTrue(!AudioBridgeService.shouldAutoEnterUsb(Mode.BLUETOOTH),
                 "USB auto-switch must be blocked during Mode.BLUETOOTH");
-        assertTrue(!MainActivity.shouldAutoEnterUsb(Mode.USB),
+        assertTrue(!AudioBridgeService.shouldAutoEnterUsb(Mode.USB),
                 "USB auto-switch must not re-enter when already in Mode.USB");
         System.out.println("PASS testUsbAutoSwitchOnlyWhenIdle");
     }

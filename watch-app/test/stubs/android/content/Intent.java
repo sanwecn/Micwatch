@@ -15,6 +15,8 @@ public class Intent {
 
     public Intent(String action) {}
 
+    public Intent(Context packageContext, Class<?> cls) {}
+
     public Intent putExtra(String name, int value) {
         intExtras.put(name, value);
         return this;
