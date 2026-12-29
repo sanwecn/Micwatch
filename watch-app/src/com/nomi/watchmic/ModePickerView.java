@@ -4,6 +4,7 @@ import android.content.Context;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
+import android.text.TextUtils;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
@@ -44,7 +45,7 @@ public class ModePickerView extends LinearLayout {
         setOrientation(VERTICAL);
         setBackgroundColor(Color.BLACK);
         setGravity(Gravity.CENTER_HORIZONTAL);
-        setPadding(22, 16, 22, 12);
+        setPadding(22, 14, 22, 8);
 
         LinearLayout headerRow = new LinearLayout(context);
         headerRow.setOrientation(HORIZONTAL);
@@ -88,9 +89,21 @@ public class ModePickerView extends LinearLayout {
 
         for (View c : cards) {
             LayoutParams lp = new LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f);
-            lp.bottomMargin = 8;
+            lp.bottomMargin = 6;
             addView(c, lp);
         }
+
+        TextView gestureFooter = new TextView(context);
+        gestureFooter.setText("双击/侧键静音 · 长按退出 · 表冠调节");
+        gestureFooter.setTextColor(FG_SUB);
+        gestureFooter.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f);
+        gestureFooter.setSingleLine(true);
+        gestureFooter.setEllipsize(TextUtils.TruncateAt.END);
+        gestureFooter.setGravity(Gravity.CENTER);
+        LayoutParams footerLp = new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT);
+        footerLp.topMargin = 2;
+        addView(gestureFooter, footerLp);
+
         updateFocusStyles();
     }
 

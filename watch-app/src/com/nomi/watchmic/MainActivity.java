@@ -30,6 +30,7 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
     private static final String ACTION_USB_STATE = "android.hardware.usb.action.USB_STATE";
     private static final String PREFS_NAME = "nomi_watch_prefs";
     private static final String PREF_SKIN = "skin_id";
+    private static final String PREF_GESTURE_HINT_SHOWN = "gesture_hint_shown";
 
     private FrameLayout root;
     private ModePickerView modePickerView;
@@ -40,6 +41,7 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
     private Skin activeSkin = Skin.NOMI;
     private Mode activeMode = Mode.NONE;
     private Mode pendingModeAfterPermission = Mode.NONE;
+    private boolean gestureHintShown = false;
 
     private Vibrator vibrator;
     private float crownAccum = 0f;
@@ -121,6 +123,7 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
 
         SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
         activeSkin = Skin.fromId(prefs.getString(PREF_SKIN, Skin.NOMI.id));
+        gestureHintShown = prefs.getBoolean(PREF_GESTURE_HINT_SHOWN, false);
 
         root = new FrameLayout(this);
         root.setBackgroundColor(android.graphics.Color.BLACK);
@@ -298,6 +301,7 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
         if (bridgeService == null || activeMode == Mode.NONE) return;
         boolean nowMuted = bridgeService.toggleMute();
         nomiFaceView.setMuted(nowMuted);
+        nomiFaceView.showStatusBanner(NomiFaceView.getMuteBannerText(nowMuted));
         if (nowMuted) {
             vibratePattern(new long[]{0, 24, 55, 24}, new int[]{0, 200, 0, 200});
         } else {
@@ -363,7 +367,18 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
 
     @Override
     public void onConnectionChanged(boolean connected) {
-        runOnUiThread(() -> nomiFaceView.setConnected(connected));
+        runOnUiThread(() -> {
+            if (nomiFaceView == null) return;
+            nomiFaceView.setConnected(connected);
+            if (connected && activeMode != Mode.NONE && !gestureHintShown) {
+                gestureHintShown = true;
+                getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+                        .edit()
+                        .putBoolean(PREF_GESTURE_HINT_SHOWN, true)
+                        .apply();
+                nomiFaceView.scheduleOnboardingGestureHint(NomiFaceView.ONBOARDING_HINT_DURATION_MS);
+            }
+        });
     }
 
     @Override
@@ -373,7 +388,11 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
 
     @Override
     public void onMuteChanged(boolean muted) {
-        runOnUiThread(() -> nomiFaceView.setMuted(muted));
+        runOnUiThread(() -> {
+            if (activeMode == Mode.NONE || nomiFaceView == null) return;
+            nomiFaceView.setMuted(muted);
+            nomiFaceView.showStatusBanner(NomiFaceView.getMuteBannerText(muted));
+        });
     }
 
     // ==================== HARDWARE HELPERS ====================

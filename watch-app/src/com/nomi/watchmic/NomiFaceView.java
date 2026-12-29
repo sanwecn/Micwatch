@@ -41,12 +41,14 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
     private static final int FG_R = 234;
     private static final int FG_G = 244;
     private static final int FG_B = 255;
-    private static final int COLOR_FG = Color.rgb(FG_R, FG_G, FG_B);
+    private static final int COLOR_FG = 0xFF000000 | (FG_R << 16) | (FG_G << 8) | FG_B;
 
-    private static final long DOUBLE_TAP_WINDOW_MS = 340L;
+    static final long DOUBLE_TAP_WINDOW_MS = 340L;
     private static final long LONG_PRESS_DURATION_MS = 720L;
     private static final long IDLE_SLEEP_DELAY_MS = 45000L;
-    private static final long HUD_DURATION_MS = 1600L;
+    static final long HUD_DURATION_MS = 1600L;
+    static final long SINGLE_TAP_HINT_DURATION_MS = 2600L;
+    static final long ONBOARDING_HINT_DURATION_MS = 4000L;
     private static final long WAVE_HELLO_DURATION_MS = 2300L;
 
     // Precomputed LUTs (0 calls to Math.pow / per-vertex sin/cos in hot render loop!)
@@ -85,6 +87,8 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
     private final Paint handFillPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint handStrokePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint textPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint bannerFillPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint bannerStrokePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
 
     private final Path tempPath = new Path();
     private final Path wavePath = new Path();
@@ -110,10 +114,17 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
     private volatile boolean muted = false;
     private volatile float targetLevel = 0f;
 
-    // Transient HUD (crown volume / gain)
+    // Transient HUD (crown volume/gain with right bar, or text-only status banner)
     private volatile String hudLabel = "";
     private volatile float hudProgress = 0f;
+    private volatile boolean hudShowBar = false;
+    private volatile long hudStartTime = 0L;
     private volatile long hudExpireTime = 0L;
+
+    // Contextual bottom gesture hint (single-tap or one-time onboarding after wave-hello)
+    private volatile long gestureHintStartTime = 0L;
+    private volatile long gestureHintExpireTime = 0L;
+    private volatile long pendingOnboardingHintMs = 0L;
 
     // Timing
     private long startTimeMs = SystemClock.uptimeMillis();
@@ -162,7 +173,8 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
     private float haloPhase = 0f;
 
     // Touch anti-accidental-touch state (volatile for safe UI->RenderThread reads)
-    private long lastTapUpMs = 0L;
+    private volatile long lastTapUpMs = 0L;
+    private volatile boolean singleTapPending = false;
     private float lastTapX = 0f;
     private float lastTapY = 0f;
     private volatile boolean pointerDown = false;
@@ -206,6 +218,13 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
         textPaint.setColor(COLOR_FG);
         textPaint.setTextAlign(Paint.Align.CENTER);
         textPaint.setTextSize(20f);
+
+        bannerFillPaint.setStyle(Paint.Style.FILL);
+        bannerFillPaint.setColor(Color.rgb(24, 28, 34));
+
+        bannerStrokePaint.setStyle(Paint.Style.STROKE);
+        bannerStrokePaint.setColor(COLOR_FG);
+        bannerStrokePaint.setStrokeWidth(2.2f);
     }
 
     public void setGestureListener(GestureListener listener) {
@@ -214,6 +233,11 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
 
     public void setMode(Mode mode) {
         this.mode = mode;
+        this.hudExpireTime = 0L;
+        this.gestureHintExpireTime = 0L;
+        this.pendingOnboardingHintMs = 0L;
+        this.singleTapPending = false;
+        this.lastTapUpMs = 0L;
         wakeUp();
     }
 
@@ -231,6 +255,8 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
                 activeExpr = EXPR_NONE;
                 nextExprMs = SystemClock.uptimeMillis() + 7500L;
                 eyeSquashVel = 2.8f;
+            } else {
+                pendingOnboardingHintMs = 0L;
             }
             wakeUp();
         }
@@ -252,10 +278,73 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
     }
 
     public void showCrownHud(String label, float progress01) {
-        this.hudLabel = label;
+        long now = SystemClock.uptimeMillis();
+        this.hudLabel = (label != null) ? label : "";
         this.hudProgress = Math.max(0f, Math.min(1f, progress01));
-        this.hudExpireTime = SystemClock.uptimeMillis() + HUD_DURATION_MS;
+        this.hudShowBar = true;
+        this.hudStartTime = now;
+        this.hudExpireTime = now + HUD_DURATION_MS;
         wakeUp();
+    }
+
+    public void showStatusBanner(String label) {
+        long now = SystemClock.uptimeMillis();
+        this.hudLabel = (label != null) ? label : "";
+        this.hudShowBar = false;
+        this.hudStartTime = now;
+        this.hudExpireTime = now + HUD_DURATION_MS;
+        wakeUp();
+    }
+
+    public void showGestureHint(long durationMs) {
+        if (durationMs <= 0L) return;
+        long now = SystemClock.uptimeMillis();
+        this.gestureHintStartTime = now;
+        this.gestureHintExpireTime = now + durationMs;
+        wakeUp();
+    }
+
+    public void scheduleOnboardingGestureHint(long durationMs) {
+        if (durationMs <= 0L) return;
+        this.pendingOnboardingHintMs = durationMs;
+        wakeUp();
+    }
+
+    static String getGestureHintText(Mode mode) {
+        if (mode == Mode.WIFI) {
+            return "双击静音 · 长按退出 · 表冠调音量";
+        }
+        return "双击静音 · 长按退出 · 表冠调增益";
+    }
+
+    static String getMuteBannerText(boolean muted) {
+        return muted ? "已静音" : "已取消静音";
+    }
+
+    static boolean shouldTriggerSingleTapHint(
+            boolean singleTapPending, boolean pointerDown, long lastTapUpMs, long nowMs) {
+        return singleTapPending && !pointerDown && (nowMs - lastTapUpMs) > DOUBLE_TAP_WINDOW_MS;
+    }
+
+    static boolean shouldTriggerOnboardingHint(
+            long pendingOnboardingHintMs, boolean connected, long nowMs, long waveHelloEndMs, float waveBlend) {
+        return pendingOnboardingHintMs > 0L && connected && nowMs >= waveHelloEndMs && waveBlend < 0.08f;
+    }
+
+    static float computeLongPressProgress(
+            boolean pointerDown, boolean longPressTriggered, long pointerDownMs, long nowMs) {
+        if (!pointerDown || longPressTriggered) return -1f;
+        long held = nowMs - pointerDownMs;
+        if (held <= 180L) return -1f;
+        return Math.min(1f, (held - 180f) / (LONG_PRESS_DURATION_MS - 180f));
+    }
+
+    static float computeFadeVisibility(
+            long nowMs, long startMs, long expireMs, float fadeInMs, float fadeOutMs) {
+        if (nowMs >= expireMs || expireMs <= startMs) return 0f;
+        float fadeIn = (fadeInMs > 0f) ? Math.min(1f, Math.max(0f, (nowMs - startMs) / fadeInMs)) : 1f;
+        float fadeOut = (fadeOutMs > 0f) ? Math.min(1f, Math.max(0f, (expireMs - nowMs) / fadeOutMs)) : 1f;
+        return Math.min(fadeIn, fadeOut);
     }
 
     public void wakeUp() {
@@ -386,9 +475,12 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
                     || (waveBlend > 0.01f && waveBlend < 0.99f)
                     || (exprBlend > 0.01f && exprBlend < 0.99f)
                     || (audioBlend > 0.01f && audioBlend < 0.99f);
+            long nowLoop = SystemClock.uptimeMillis();
             boolean isActiveMotion = audioBlend > 0.02f || waveBlend > 0.02f || connectBlend < 0.98f
                     || exprBlend > 0.02f || blinking || isGazeMoving || isTransitioning || pointerDown
-                    || SystemClock.uptimeMillis() < hudExpireTime;
+                    || singleTapPending
+                    || nowLoop < hudExpireTime
+                    || nowLoop < gestureHintExpireTime;
             boolean isDeepRest = (sleepBlend > 0.98f || muteBlend > 0.98f) && !isActiveMotion;
             long idleTargetMs = (skin == Skin.BLOUB_CLOUD) ? 33L : 42L;
             long targetMs = isActiveMotion ? 22L : (isDeepRest ? 83L : idleTargetMs);
@@ -422,6 +514,8 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
                     float dy = event.getY() - pointerDownY;
                     if (dx * dx + dy * dy > 42f * 42f) {
                         pointerDown = false;
+                        singleTapPending = false;
+                        lastTapUpMs = 0L;
                     }
                 }
                 return true;
@@ -434,6 +528,8 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
                         float dy = event.getY() - lastTapY;
                         if (now - lastTapUpMs <= DOUBLE_TAP_WINDOW_MS && (dx * dx + dy * dy) < 90f * 90f) {
                             lastTapUpMs = 0L;
+                            singleTapPending = false;
+                            gestureHintExpireTime = 0L;
                             wakeUp();
                             if (gestureListener != null) {
                                 gestureListener.onDoubleTapMute();
@@ -442,7 +538,11 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
                             lastTapUpMs = now;
                             lastTapX = event.getX();
                             lastTapY = event.getY();
+                            singleTapPending = true;
                         }
+                    } else {
+                        singleTapPending = false;
+                        lastTapUpMs = 0L;
                     }
                 }
                 pointerDown = false;
@@ -450,6 +550,8 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
 
             case MotionEvent.ACTION_CANCEL:
                 pointerDown = false;
+                singleTapPending = false;
+                lastTapUpMs = 0L;
                 return true;
         }
         return super.onTouchEvent(event);
@@ -464,10 +566,21 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
         if (pointerDown && !longPressTriggered && (now - pointerDownMs) >= LONG_PRESS_DURATION_MS) {
             longPressTriggered = true;
             pointerDown = false;
+            singleTapPending = false;
+            lastTapUpMs = 0L;
             wakeUp();
             if (gestureListener != null) {
                 gestureListener.onLongPressBackToModes();
             }
+        }
+
+        // Single-tap contextual hint (fires only after double-tap window closes with no second tap)
+        if (shouldTriggerSingleTapHint(singleTapPending, pointerDown, lastTapUpMs, now)) {
+            singleTapPending = false;
+            lastTapUpMs = 0L;
+            gestureHintStartTime = now;
+            gestureHintExpireTime = now + SINGLE_TAP_HINT_DURATION_MS;
+            wakeUp();
         }
 
         // Pre-AGC SNR-gated acoustic energy -> restrained halo fade & gentle eye life
@@ -488,12 +601,21 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
         connectBlend = approach(connectBlend, connected ? 1f : 0f, dt, 4.5f);
         waveBlend = approach(waveBlend, isWaving ? 1f : 0f, dt, isWaving ? 8.0f : 5.0f);
 
+        // One-time onboarding gesture hint after wave-hello animation ends
+        long pendingHint = pendingOnboardingHintMs;
+        if (shouldTriggerOnboardingHint(pendingHint, connected, now, waveHelloEndMs, waveBlend)) {
+            pendingOnboardingHintMs = 0L;
+            gestureHintStartTime = now;
+            gestureHintExpireTime = now + pendingHint;
+            wakeUp();
+        }
+
         // Advance gentle halo ripple phase
         haloPhase += dt * (1.8f + smoothLevel * 2.4f);
 
         boolean shouldSleep = connected && !muted && !isAudioActive && !isWaving
                 && (now - lastActivityMs > IDLE_SLEEP_DELAY_MS)
-                && (now > hudExpireTime) && !pointerDown;
+                && (now > hudExpireTime) && (now >= gestureHintExpireTime) && !pointerDown;
         sleepBlend = approach(sleepBlend, shouldSleep ? 1f : 0f, dt, shouldSleep ? 1.1f : 6.5f);
 
         // Idle micro-expression scheduler (only in calm connected idle)
@@ -527,7 +649,7 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
             targetGazeX = 0.25f;
             targetGazeY = -0.18f;
             targetHeadTilt = -3.8f;
-        } else if (hudActive) {
+        } else if (hudActive && hudShowBar) {
             // Subtle glance toward the right crown HUD bar while user turns crown!
             targetGazeX = 0.34f;
             targetGazeY = (0.5f - hudProgress) * 0.35f;
@@ -769,46 +891,83 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
             canvas.restore();
         }
 
-        // 4. Minimal Bottom Mode Hint (fades cleanly to 0 once connected)
-        if (connectBlend < 0.98f) {
-            float hintAlpha = (1f - connectBlend) * (0.55f + 0.25f * breatheWave);
-            textPaint.setAlpha(Math.round(baseAlpha * hintAlpha));
-            textPaint.setTextSize(19f);
-            canvas.drawText(mode.label + " · 等待连接", w * 0.5f + driftX * 0.3f, h - 32f, textPaint);
+        // 4. Long-press Return Progress Ring + Label (rounded-square frame matching 368x448 screen)
+        float longPressProgress = computeLongPressProgress(pointerDown, longPressTriggered, pointerDownMs, now);
+        boolean longPressActive = longPressProgress >= 0f;
+        if (longPressActive) {
+            arcPaint.setStrokeWidth(4.5f);
+            arcPaint.setAlpha(215);
+            float pad = 12f;
+            tempRect.set(pad, pad, w - pad, h - pad);
+            canvas.drawArc(tempRect, -90f, 360f * longPressProgress, false, arcPaint);
+
+            int labelAlpha = Math.round(Math.min(1f, longPressProgress * 3.0f) * 225f);
+            textPaint.setAlpha(labelAlpha);
+            textPaint.setTextSize(20f);
+            canvas.drawText("长按退出", w * 0.5f, h - 30f, textPaint);
         }
 
-        // 5. Long-press Return Progress Ring (rounded-square frame matching 368x448 screen)
-        if (pointerDown && !longPressTriggered) {
-            long held = now - pointerDownMs;
-            if (held > 180L) {
-                float p = Math.min(1f, (held - 180f) / (LONG_PRESS_DURATION_MS - 180f));
+        // 5. Transient HUD (Crown Volume/Gain with right bar, OR text-only centered status banner)
+        boolean crownHudActive = false;
+        if (now < hudExpireTime) {
+            float hudVis = computeFadeVisibility(now, hudStartTime, hudExpireTime, 140f, 360f);
+            int hudAlpha = Math.round(hudVis * 235f);
+
+            if (hudShowBar) {
+                crownHudActive = true;
+                float barX = w - 16f;
+                float barTop = h * 0.26f;
+                float barBottom = h * 0.74f;
                 arcPaint.setStrokeWidth(4.5f);
-                arcPaint.setAlpha(215);
-                float pad = 12f;
-                tempRect.set(pad, pad, w - pad, h - pad);
-                canvas.drawArc(tempRect, -90f, 360f * p, false, arcPaint);
+                arcPaint.setAlpha(Math.round(hudAlpha * 0.20f));
+                canvas.drawLine(barX, barTop, barX, barBottom, arcPaint);
+
+                float fillTop = barBottom - (barBottom - barTop) * hudProgress;
+                arcPaint.setAlpha(hudAlpha);
+                canvas.drawLine(barX, barBottom, barX, fillTop, arcPaint);
+
+                if (!longPressActive) {
+                    textPaint.setAlpha(hudAlpha);
+                    textPaint.setTextSize(21f);
+                    canvas.drawText(hudLabel, w * 0.5f, h - 30f, textPaint);
+                }
+            } else if (!hudLabel.isEmpty()) {
+                // Centered monochrome transient status banner pill below the eyes (no right-edge bar)
+                textPaint.setTextSize(20f);
+                float textW = textPaint.measureText(hudLabel);
+                float pillW = Math.max(116f, textW + 44f);
+                float pillH = 44f;
+                float pillCx = w * 0.5f;
+                float pillCy = h * 0.80f;
+                tempRect.set(pillCx - pillW * 0.5f, pillCy - pillH * 0.5f,
+                        pillCx + pillW * 0.5f, pillCy + pillH * 0.5f);
+
+                bannerFillPaint.setAlpha(Math.round(hudVis * 228f));
+                canvas.drawRoundRect(tempRect, pillH * 0.5f, pillH * 0.5f, bannerFillPaint);
+
+                bannerStrokePaint.setAlpha(Math.round(hudVis * 185f));
+                canvas.drawRoundRect(tempRect, pillH * 0.5f, pillH * 0.5f, bannerStrokePaint);
+
+                Paint.FontMetrics fm = textPaint.getFontMetrics();
+                float textBaseline = pillCy - (fm.ascent + fm.descent) * 0.5f;
+                textPaint.setAlpha(hudAlpha);
+                canvas.drawText(hudLabel, pillCx, textBaseline, textPaint);
             }
         }
 
-        // 6. Transient Crown Volume / Gain HUD
-        if (now < hudExpireTime) {
-            float remain = Math.min(1f, (hudExpireTime - now) / 360f);
-            int hudAlpha = Math.round(remain * 225f);
-
-            float barX = w - 16f;
-            float barTop = h * 0.26f;
-            float barBottom = h * 0.74f;
-            arcPaint.setStrokeWidth(4.5f);
-            arcPaint.setAlpha(Math.round(hudAlpha * 0.20f));
-            canvas.drawLine(barX, barTop, barX, barBottom, arcPaint);
-
-            float fillTop = barBottom - (barBottom - barTop) * hudProgress;
-            arcPaint.setAlpha(hudAlpha);
-            canvas.drawLine(barX, barBottom, barX, fillTop, arcPaint);
-
-            textPaint.setAlpha(hudAlpha);
-            textPaint.setTextSize(21f);
-            canvas.drawText(hudLabel, w * 0.5f, h - 32f, textPaint);
+        // 6. Contextual Bottom Gesture Hint or Disconnected Mode Hint (mutually exclusive bottom slot)
+        if (!longPressActive && !crownHudActive) {
+            if (now < gestureHintExpireTime) {
+                float hintVis = computeFadeVisibility(now, gestureHintStartTime, gestureHintExpireTime, 220f, 450f);
+                textPaint.setAlpha(Math.round(hintVis * 170f));
+                textPaint.setTextSize(17.5f);
+                canvas.drawText(getGestureHintText(mode), w * 0.5f, h - 28f, textPaint);
+            } else if (connectBlend < 0.98f) {
+                float hintAlpha = (1f - connectBlend) * (0.55f + 0.25f * breatheWave);
+                textPaint.setAlpha(Math.round(baseAlpha * hintAlpha));
+                textPaint.setTextSize(19f);
+                canvas.drawText(mode.label + " · 等待连接", w * 0.5f + driftX * 0.3f, h - 32f, textPaint);
+            }
         }
     }
 
