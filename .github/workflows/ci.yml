@@ -181,7 +181,7 @@ jobs:
           foreach ($t in $Tests) {
             $TestExe = Join-Path $env:RUNNER_TEMP "$($t.BaseName).exe"
             Write-Host "=== Compiling & running $($t.Name) ==="
-            & clang++ -std=c++20 -O2 -Wall -Wextra -Werror $t.FullName -o $TestExe -lws2_32
+            & clang++ -std=c++20 -O2 -Wall -Wextra -Werror $t.FullName -o $TestExe -lws2_32 -lbcrypt -lcrypt32
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             & $TestExe
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

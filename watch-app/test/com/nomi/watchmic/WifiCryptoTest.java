@@ -1,0 +1,485 @@
+package com.nomi.watchmic;
+
+import android.app.Notification;
+import android.media.AudioManager;
+import android.media.AudioRecord;
+import android.net.wifi.WifiManager;
+import android.os.PowerManager;
+
+import java.io.IOException;
+import java.lang.reflect.Field;
+import java.net.DatagramPacket;
+import java.net.DatagramSocket;
+import java.net.InetAddress;
+import java.net.SocketTimeoutException;
+import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+
+/**
+ * JVM unit & loopback integration tests for Wi-Fi per-packet AES-256-GCM encryption:
+ * 1. RFC 5869 HKDF-SHA256 test vector
+ * 2. Pairing code PBKDF2-HMAC-SHA256 determinism & normalization + PSK fingerprint parity with C++
+ * 3. Handshake v2 authentication & rejection of unpaired/legacy discovery messages
+ * 4. Per-packet AES-256-GCM encrypt/decrypt, AAD/ciphertext/tag tamper rejection,
+ *    64-packet sliding-window anti-replay, direction isolation, and counter-wrap guard
+ * 5. Service pairing persistence, fallback storage, callback dispatch, and unpair cleanup
+ * 6. End-to-end loopback AudioBridgeService test with 1000 Hz tone AudioRecord
+ */
+public class WifiCryptoTest {
+    private static int passed = 0;
+
+    public static void main(String[] args) throws Exception {
+        testHkdfRfc5869Vector1();
+        testPairingCodeDerivationAndFingerprintParity();
+        testHandshakeAuthentication();
+        testPacketEncryptionTamperAndReplay();
+        testCounterExhaustionGuard();
+        testServicePairingPersistenceAndUnpair();
+        testLoopbackAudioBridgeEncryptionAndControlAuth();
+        System.out.println("WifiCryptoTest: all " + passed + " assertions passed.");
+    }
+
+    private static void testHkdfRfc5869Vector1() {
+        byte[] ikm = hex("0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b");
+        byte[] salt = hex("000102030405060708090a0b0c");
+        byte[] info = hex("f0f1f2f3f4f5f6f7f8f9");
+        byte[] expectedPrk = hex("077709362c2e32df0ddc3f0dc47bba6390b6c73bb50f9c3122ec844ad7c2b3e5");
+        byte[] expectedOkm = hex("3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865");
+
+        byte[] prk = WifiCrypto.hkdfExtract(salt, ikm);
+        byte[] okm = WifiCrypto.hkdfExpand(prk, info, 42);
+        assertBytesEquals("RFC 5869 PRK", expectedPrk, prk);
+        assertBytesEquals("RFC 5869 OKM", expectedOkm, okm);
+    }
+
+    private static void testPairingCodeDerivationAndFingerprintParity() {
+        byte[] k1 = WifiCrypto.derivePskFromPairingCode("AB12-CD34");
+        byte[] k2 = WifiCrypto.derivePskFromPairingCode("  ab12 cd34 ");
+        assertTrue("PSK length 32", k1.length == Protocol.WIFI_CRYPTO_KEY_LEN);
+        assertBytesEquals("normalized pairing codes match", k1, k2);
+        assertBytesEquals("cross-language PBKDF2 golden vector",
+                hex("3996a8e26a0fda531a5072bd75bac0b8a8d95693fd76ac61c50662296e3f513c"), k1);
+
+        byte[] seqPsk = hex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f");
+        assertTrue("PSK fingerprint matches C++ golden vector",
+                "630DCD29".equals(WifiCrypto.keyFingerprint(seqPsk)));
+
+        boolean threw = false;
+        try {
+            WifiCrypto.derivePskFromPairingCode("12345");
+        } catch (IllegalArgumentException e) {
+            threw = true;
+        }
+        assertTrue("short pairing code rejected", threw);
+    }
+
+    private static void testHandshakeAuthentication() {
+        byte[] psk = hex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f");
+        byte[] wrongPsk = hex("ff0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f");
+        byte[] watchNonce = hex("112233445566778899aabbccddeeff00");
+        byte[] pcNonce = hex("a0b1c2d3e4f5061728394a5b6c7d8e9f");
+
+        String watchHello = WifiCrypto.buildWatchHello(psk, 88, watchNonce);
+        byte[] parsedWatchNonce = WifiCrypto.parseAndVerifyWatchHello(watchHello, psk);
+        assertBytesEquals("watch hello verified", watchNonce, parsedWatchNonce);
+        assertTrue("watch hello rejected with wrong PSK",
+                WifiCrypto.parseAndVerifyWatchHello(watchHello, wrongPsk) == null);
+        assertTrue("legacy cleartext watch hello rejected",
+                WifiCrypto.parseAndVerifyWatchHello("NOMI_WATCH_HELLO:88:16", psk) == null);
+
+        // Unsolicited PC hello (no pairAuth yet)
+        String pcBroadcast = WifiCrypto.buildPcHello(psk, 19679, 19680, pcNonce, null);
+        WifiCrypto.PcHelloResult resBroadcast = WifiCrypto.parseAndVerifyPcHello(pcBroadcast, psk, watchNonce);
+        assertTrue("unsolicited PC hello verified", resBroadcast != null);
+        assertTrue("unsolicited PC hello hasPairAuth=false", !resBroadcast.hasPairAuth);
+        assertTrue("unsolicited PC hello port", resBroadcast.uplinkPort == 19679);
+
+        // Full paired PC hello
+        String pcReply = WifiCrypto.buildPcHello(psk, 24500, 19680, pcNonce, watchNonce);
+        WifiCrypto.PcHelloResult resReply = WifiCrypto.parseAndVerifyPcHello(pcReply, psk, watchNonce);
+        assertTrue("paired PC hello verified", resReply != null);
+        assertTrue("paired PC hello hasPairAuth=true", resReply.hasPairAuth);
+        assertTrue("paired PC hello port", resReply.uplinkPort == 24500);
+        assertBytesEquals("paired PC nonce", pcNonce, resReply.pcNonce);
+
+        // Legacy cleartext PC hello must be rejected
+        assertTrue("legacy cleartext PC hello rejected",
+                WifiCrypto.parseAndVerifyPcHello("NOMI_PC_HERE:19679:19680", psk, watchNonce) == null);
+        // Wrong PSK must be rejected
+        assertTrue("paired PC hello rejected with wrong PSK",
+                WifiCrypto.parseAndVerifyPcHello(pcReply, wrongPsk, watchNonce) == null);
+        // Wrong expected watchNonce must be rejected
+        byte[] otherWatchNonce = hex("00000000000000000000000000000001");
+        assertTrue("paired PC hello rejected with wrong watchNonce",
+                WifiCrypto.parseAndVerifyPcHello(pcReply, psk, otherWatchNonce) == null);
+    }
+
+    private static void testPacketEncryptionTamperAndReplay() {
+        byte[] psk = hex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f");
+        byte[] watchNonce = hex("112233445566778899aabbccddeeff00");
+        byte[] pcNonce = hex("a0b1c2d3e4f5061728394a5b6c7d8e9f");
+
+        WifiCrypto.Session watchSession = new WifiCrypto.Session(psk, watchNonce, pcNonce);
+        WifiCrypto.Session pcSession = new WifiCrypto.Session(psk, watchNonce, pcNonce);
+        WifiCrypto.DecryptedPacket dec = new WifiCrypto.DecryptedPacket(2048);
+
+        byte[] pcm = new byte[640];
+        for (int i = 0; i < pcm.length; i++) {
+            pcm[i] = (byte) (i * 37 + 13);
+        }
+        byte[] wire = new byte[1024];
+
+        // 1. Uplink audio roundtrip
+        int wireLen = watchSession.encryptUplink(
+                Protocol.TYPE_MIC_AUDIO, Protocol.FLAG_DUPLEX, (byte) 91, (byte) 16, 42, pcm, 0, pcm.length, wire);
+        assertTrue("wireLen matches header+inner+payload+tag",
+                wireLen == Protocol.WIFI_CRYPTO_MIN_PACKET_LEN + pcm.length);
+        // Direction isolation: downlink decryptor must reject uplink packet
+        assertTrue("downlink decrypt rejects uplink key", !watchSession.decryptDownlink(wire, wireLen, dec));
+        // Uplink decrypt succeeds
+        assertTrue("uplink decrypt succeeds", pcSession.decryptUplinkForTest(wire, wireLen, dec));
+        assertTrue("type matches", dec.type == Protocol.TYPE_MIC_AUDIO);
+        assertTrue("flags match", dec.flags == Protocol.FLAG_DUPLEX);
+        assertTrue("battery matches", dec.battery == 91);
+        assertTrue("srKhz matches", dec.srKhz == 16);
+        assertTrue("seq matches", dec.seq == 42);
+        assertTrue("payloadLen matches", dec.payloadLen == pcm.length);
+        assertBytesEquals("decrypted PCM matches", pcm, Arrays.copyOf(dec.payload, dec.payloadLen));
+
+        // 2. Replay rejection (exact same packet replayed)
+        assertTrue("replayed packet rejected", !pcSession.decryptUplinkForTest(wire, wireLen, dec));
+
+        // 3. Tamper AAD (header byte 1 = type)
+        byte[] wire2 = new byte[1024];
+        int wire2Len = watchSession.encryptUplink(
+                Protocol.TYPE_HEARTBEAT, (byte) 0, (byte) 90, (byte) 16, 43, null, 0, 0, wire2);
+        byte[] tamperedAad = Arrays.copyOf(wire2, wire2Len);
+        tamperedAad[1] = Protocol.TYPE_CTRL;
+        assertTrue("tampered AAD rejected", !pcSession.decryptUplinkForTest(tamperedAad, wire2Len, dec));
+
+        // 4. Tamper ciphertext / tag
+        byte[] tamperedCt = Arrays.copyOf(wire2, wire2Len);
+        tamperedCt[wire2Len - 1] ^= 0x01;
+        assertTrue("tampered tag rejected", !pcSession.decryptUplinkForTest(tamperedCt, wire2Len, dec));
+
+        // Original untampered packet #2 MUST still succeed (forgeries must not advance replay window!)
+        assertTrue("untampered packet #2 still accepted after failed forgeries",
+                pcSession.decryptUplinkForTest(wire2, wire2Len, dec));
+        assertTrue("packet #2 type", dec.type == Protocol.TYPE_HEARTBEAT);
+
+        // 5. Out-of-order within 64-packet window accepted once, then rejected on replay
+        byte[] pkt3 = new byte[128];
+        byte[] pkt4 = new byte[128];
+        int len3 = watchSession.encryptUplink(Protocol.TYPE_CTRL, Protocol.FLAG_MUTED, (byte) 0, (byte) 16, 44, null, 0, 0, pkt3);
+        int len4 = watchSession.encryptUplink(Protocol.TYPE_CTRL, (byte) 0, (byte) 0, (byte) 16, 45, null, 0, 0, pkt4);
+        assertTrue("pkt4 arrives first and accepted", pcSession.decryptUplinkForTest(pkt4, len4, dec));
+        assertTrue("pkt3 arrives out-of-order and accepted", pcSession.decryptUplinkForTest(pkt3, len3, dec));
+        assertTrue("pkt3 replay rejected", !pcSession.decryptUplinkForTest(pkt3, len3, dec));
+
+        // 6. Legacy 6-byte cleartext packet rejected
+        byte[] cleartextCtrl = new byte[]{Protocol.TYPE_CTRL, Protocol.FLAG_MUTED, 0, 16, 0, 1};
+        assertTrue("cleartext 6-byte packet rejected", !pcSession.decryptUplinkForTest(cleartextCtrl, cleartextCtrl.length, dec));
+
+        watchSession.close();
+        pcSession.close();
+    }
+
+    private static void testCounterExhaustionGuard() {
+        byte[] psk = WifiCrypto.generatePsk();
+        byte[] wn = WifiCrypto.generateHandshakeNonce();
+        byte[] pn = WifiCrypto.generateHandshakeNonce();
+        WifiCrypto.Session s = new WifiCrypto.Session(psk, wn, pn);
+        s.setTxCounterForTest(Protocol.WIFI_CRYPTO_MAX_COUNTER);
+        byte[] out = new byte[128];
+        int len = s.encryptUplink(Protocol.TYPE_HEARTBEAT, (byte) 0, (byte) 50, (byte) 16, 1, null, 0, 0, out);
+        assertTrue("encryptUplink refuses to wrap nonce past MAX_COUNTER", len == -1);
+        s.close();
+    }
+
+    private static void testServicePairingPersistenceAndUnpair() {
+        AudioBridgeService svc = new AudioBridgeService();
+        assertTrue("initially unpaired", !svc.isWifiPaired());
+        assertTrue("initial keyId hex empty", svc.getWifiKeyIdHex().isEmpty());
+
+        final int[] callbackCount = new int[]{0};
+        final boolean[] lastPaired = new boolean[]{false};
+        final String[] lastKeyId = new String[]{""};
+        svc.setCallback(new AudioBridgeService.BridgeCallback() {
+            @Override public void onConnectionChanged(boolean connected) {}
+            @Override public void onAudioLevel(float level) {}
+            @Override public void onMuteChanged(boolean muted) {}
+            @Override
+            public void onWifiPairingChanged(boolean paired, String keyIdHex) {
+                callbackCount[0]++;
+                lastPaired[0] = paired;
+                lastKeyId[0] = keyIdHex;
+            }
+        });
+
+        byte[] psk = hex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f");
+        assertTrue("setWifiPsk returns true", svc.setWifiPsk(psk));
+        assertTrue("paired after setWifiPsk", svc.isWifiPaired());
+        assertTrue("keyId matches SHA-256 fingerprint", "630DCD29".equals(svc.getWifiKeyIdHex()));
+        assertTrue("pairing callback fired once", callbackCount[0] == 1);
+        assertTrue("callback reported paired", lastPaired[0]);
+        assertTrue("callback reported fingerprint", "630DCD29".equals(lastKeyId[0]));
+
+        // Reload via WifiKeyStore verifies fallback MODE_PRIVATE persistence in JVM stub
+        WifiKeyStore store = new WifiKeyStore(svc);
+        assertBytesEquals("reloaded PSK matches persisted PSK", psk, store.loadPsk());
+
+        // Unpair clears memory & storage and notifies callback
+        svc.unpairWifi();
+        assertTrue("unpaired after unpairWifi", !svc.isWifiPaired());
+        assertTrue("keyId empty after unpair", svc.getWifiKeyIdHex().isEmpty());
+        assertTrue("pairing callback fired on unpair", callbackCount[0] == 2);
+        assertTrue("callback reported unpaired", !lastPaired[0]);
+        assertTrue("store returns null after clear", store.loadPsk() == null);
+    }
+
+    private static void testLoopbackAudioBridgeEncryptionAndControlAuth() throws Exception {
+        final byte[] psk = WifiCrypto.generatePsk();
+        final DatagramSocket pcUplinkRx = new DatagramSocket(0, InetAddress.getByName("127.0.0.1"));
+        pcUplinkRx.setSoTimeout(300);
+        final int pcUplinkPort = pcUplinkRx.getLocalPort();
+
+        final DatagramSocket watchDownSock = new DatagramSocket(0, InetAddress.getByName("127.0.0.1"));
+        watchDownSock.setSoTimeout(100);
+        final int watchDownPort = watchDownSock.getLocalPort();
+
+        final DatagramSocket watchDiscSock = new DatagramSocket(0, InetAddress.getByName("127.0.0.1"));
+        watchDiscSock.setSoTimeout(50);
+        final int watchDiscPort = watchDiscSock.getLocalPort();
+
+        final DatagramSocket pcDiscSock = new DatagramSocket(0, InetAddress.getByName("127.0.0.1"));
+        pcDiscSock.setSoTimeout(500);
+
+        LoopbackToneAudioBridgeService service = new LoopbackToneAudioBridgeService(watchDownSock, watchDiscSock);
+        service.wifiIdleTimeoutMs = 30_000L;
+        service.wifiIdlePollMs = 20L;
+        service.wifiDiscoverySocketTimeoutMs = 50;
+        service.setWifiPsk(psk);
+
+        try {
+            service.startMode(Mode.WIFI);
+            waitUntil(() -> service.getCurrentMode() == Mode.WIFI, 2000, "Mode.WIFI should start");
+
+            InetAddress loopback = InetAddress.getByName("127.0.0.1");
+
+            // Step A: Unpaired/legacy cleartext discovery packet MUST NOT establish a session
+            byte[] legacyDisc = ("NOMI_PC_HERE:" + pcUplinkPort + ":" + watchDownPort).getBytes(StandardCharsets.UTF_8);
+            pcDiscSock.send(new DatagramPacket(legacyDisc, legacyDisc.length, loopback, watchDiscPort));
+
+            // Also send unencrypted TYPE_CTRL mute packet -> MUST be dropped!
+            byte[] cleartextMute = new byte[]{Protocol.TYPE_CTRL, Protocol.FLAG_MUTED, 0, 16, 0, 1};
+            pcDiscSock.send(new DatagramPacket(cleartextMute, cleartextMute.length, loopback, watchDownPort));
+            Thread.sleep(150);
+            assertTrue("unpaired peer must not connect", !service.isConnected());
+            assertTrue("unencrypted TYPE_CTRL must be dropped (isMuted stays false)", !service.isMuted());
+
+            // Step B: Complete authenticated v2 handshake
+            byte[] pcNonce = WifiCrypto.generateHandshakeNonce();
+            String unsolicitedPcHello = WifiCrypto.buildPcHello(psk, pcUplinkPort, watchDownPort, pcNonce, null);
+            byte[] pcHelloBytes = unsolicitedPcHello.getBytes(StandardCharsets.UTF_8);
+            pcDiscSock.send(new DatagramPacket(pcHelloBytes, pcHelloBytes.length, loopback, watchDiscPort));
+
+            // Watch unicasts its authenticated NOMI_WATCH_HELLO back to pcDiscSock
+            byte[] discRxBuf = new byte[512];
+            DatagramPacket discRx = new DatagramPacket(discRxBuf, discRxBuf.length);
+            pcDiscSock.receive(discRx);
+            String watchHello = new String(discRx.getData(), 0, discRx.getLength(), StandardCharsets.UTF_8);
+            byte[] watchNonce = WifiCrypto.parseAndVerifyWatchHello(watchHello, psk);
+            assertTrue("watch replied with authenticated NOMI_WATCH_HELLO", watchNonce != null);
+
+            // PC sends paired reply with pairAuth
+            String pairedPcReply = WifiCrypto.buildPcHello(psk, pcUplinkPort, watchDownPort, pcNonce, watchNonce);
+            byte[] pairedReplyBytes = pairedPcReply.getBytes(StandardCharsets.UTF_8);
+            pcDiscSock.send(new DatagramPacket(pairedReplyBytes, pairedReplyBytes.length, loopback, watchDiscPort));
+
+            waitUntil(service::isConnected, 2000, "paired watch should connect");
+
+            // Step C: Capture encrypted uplink UDP datagrams and verify confidentiality + recoverability
+            WifiCrypto.Session pcSession = new WifiCrypto.Session(psk, watchNonce, pcNonce);
+            WifiCrypto.DecryptedPacket dec = new WifiCrypto.DecryptedPacket(2048);
+            byte[] rxBuf = new byte[2048];
+            DatagramPacket rxDp = new DatagramPacket(rxBuf, rxBuf.length);
+
+            int audioPacketsVerified = 0;
+            double maxRawRatio = 0.0;
+            double maxDecryptedRatio = 0.0;
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
+            while (audioPacketsVerified < 5 && System.nanoTime() < deadline) {
+                try {
+                    rxDp.setLength(rxBuf.length);
+                    pcUplinkRx.receive(rxDp);
+                } catch (SocketTimeoutException e) {
+                    continue;
+                }
+                int len = rxDp.getLength();
+                assertTrue("encrypted packet length >= min", len >= Protocol.WIFI_CRYPTO_MIN_PACKET_LEN);
+                assertTrue("paired PC decrypts uplink packet", pcSession.decryptUplinkForTest(rxBuf, len, dec));
+                if (dec.type == Protocol.TYPE_MIC_AUDIO && dec.payloadLen == 640) {
+                    double rawRatio = toneEnergyRatio(rxBuf, 6, len - 6, Protocol.SR_WIFI, 1000.0);
+                    double decRatio = toneEnergyRatio(dec.payload, 0, dec.payloadLen, Protocol.SR_WIFI, 1000.0);
+                    if (rawRatio > maxRawRatio) maxRawRatio = rawRatio;
+                    if (decRatio > maxDecryptedRatio) maxDecryptedRatio = decRatio;
+                    audioPacketsVerified++;
+                }
+            }
+            assertTrue("captured at least 5 encrypted audio packets", audioPacketsVerified >= 5);
+            assertTrue("encrypted wire bytes must not leak 1000 Hz tone (maxRawRatio=" + maxRawRatio + ")",
+                    maxRawRatio < 0.25);
+            assertTrue("decrypted PCM must recover 1000 Hz tone (maxDecryptedRatio=" + maxDecryptedRatio + ")",
+                    maxDecryptedRatio >= 0.85);
+
+            // Step D: Even while connected, unencrypted or tampered TYPE_CTRL MUST be dropped
+            pcDiscSock.send(new DatagramPacket(cleartextMute, cleartextMute.length, loopback, watchDownPort));
+            byte[] validCtrlWire = new byte[128];
+            int validCtrlLen = pcSession.encryptDownlinkForTest(
+                    Protocol.TYPE_CTRL, Protocol.FLAG_MUTED, (byte) 0, (byte) 16, 1, null, 0, 0, validCtrlWire);
+            byte[] tamperedCtrlWire = Arrays.copyOf(validCtrlWire, validCtrlLen);
+            tamperedCtrlWire[validCtrlLen - 1] ^= 0x40;
+            pcDiscSock.send(new DatagramPacket(tamperedCtrlWire, validCtrlLen, loopback, watchDownPort));
+            Thread.sleep(150);
+            assertTrue("unencrypted & tampered TYPE_CTRL must be dropped (isMuted stays false)", !service.isMuted());
+
+            // Step E: Valid encrypted TYPE_CTRL mute flips isMuted() false -> true
+            pcDiscSock.send(new DatagramPacket(validCtrlWire, validCtrlLen, loopback, watchDownPort));
+            waitUntil(service::isMuted, 2000, "valid encrypted TYPE_CTRL should mute service");
+
+            // Step F: Replaying the exact same encrypted TYPE_CTRL after unmuting MUST be dropped
+            service.setMuted(false);
+            pcDiscSock.send(new DatagramPacket(validCtrlWire, validCtrlLen, loopback, watchDownPort));
+            Thread.sleep(150);
+            assertTrue("replayed encrypted TYPE_CTRL must be dropped (isMuted stays false)", !service.isMuted());
+
+            pcSession.close();
+        } finally {
+            service.onDestroy();
+            pcUplinkRx.close();
+            pcDiscSock.close();
+            watchDownSock.close();
+            watchDiscSock.close();
+        }
+    }
+
+    private static double toneEnergyRatio(byte[] pcmLe, int offset, int lenBytes, int sampleRate, double targetHz) {
+        int n = lenBytes / 2;
+        if (n <= 0) return 0.0;
+        double sumSq = 0.0;
+        double re = 0.0;
+        double im = 0.0;
+        double omega = 2.0 * Math.PI * targetHz / sampleRate;
+        for (int i = 0; i < n; i++) {
+            int lo = pcmLe[offset + i * 2] & 0xFF;
+            int hi = pcmLe[offset + i * 2 + 1];
+            double s = ((hi << 8) | lo) / 32768.0;
+            sumSq += s * s;
+            re += s * Math.cos(omega * i);
+            im += s * Math.sin(omega * i);
+        }
+        if (sumSq < 1e-12) return 0.0;
+        double tonePower = (2.0 * (re * re + im * im)) / n;
+        return Math.min(1.0, tonePower / sumSq);
+    }
+
+    private static final class ToneAudioRecord extends AudioRecord {
+        private long sampleIndex = 0;
+
+        ToneAudioRecord() {
+            super(0, Protocol.SR_WIFI, 0, 0, 1280);
+        }
+
+        @Override
+        public int read(short[] audioData, int offsetInShorts, int sizeInShorts) {
+            double omega = 2.0 * Math.PI * 1000.0 / Protocol.SR_WIFI;
+            for (int i = 0; i < sizeInShorts; i++) {
+                audioData[offsetInShorts + i] = (short) Math.round(12000.0 * Math.sin(omega * (sampleIndex++)));
+            }
+            try {
+                Thread.sleep(5);
+            } catch (InterruptedException ignored) {}
+            return sizeInShorts;
+        }
+    }
+
+    private static final class LoopbackToneAudioBridgeService extends AudioBridgeService {
+        private final DatagramSocket fixedDownSock;
+        private final DatagramSocket fixedDiscSock;
+        private final AtomicInteger bindCall = new AtomicInteger(0);
+
+        LoopbackToneAudioBridgeService(DatagramSocket downSock, DatagramSocket discSock) throws Exception {
+            this.fixedDownSock = downSock;
+            this.fixedDiscSock = discSock;
+            setField(this, "wakeLock", new PowerManager().createTestWakeLock());
+            setField(this, "wifiLock", new WifiManager().createTestWifiLock());
+            setField(this, "audioManager", new AudioManager());
+        }
+
+        @Override
+        Notification buildNotification(String text) {
+            return new Notification();
+        }
+
+        @Override
+        DatagramSocket createUdpBoundSocket(int port, boolean broadcast, int timeoutMs, int gen) throws IOException {
+            return (bindCall.getAndIncrement() == 0) ? fixedDownSock : fixedDiscSock;
+        }
+
+        @Override
+        AudioRecord createWifiAudioRecord(int sampleRate, int frameBytes, int gen) {
+            return new ToneAudioRecord();
+        }
+    }
+
+    private interface Condition {
+        boolean check();
+    }
+
+    private static void waitUntil(Condition cond, long timeoutMs, String msg) throws InterruptedException {
+        long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs);
+        while (!cond.check()) {
+            if (System.nanoTime() >= deadline) {
+                throw new AssertionError("Timed out: " + msg);
+            }
+            Thread.sleep(10);
+        }
+    }
+
+    private static void setField(Object target, String name, Object value) throws Exception {
+        Class<?> cls = target.getClass();
+        while (cls != null) {
+            try {
+                Field f = cls.getDeclaredField(name);
+                f.setAccessible(true);
+                f.set(target, value);
+                return;
+            } catch (NoSuchFieldException ignored) {
+                cls = cls.getSuperclass();
+            }
+        }
+        throw new NoSuchFieldException(name);
+    }
+
+    private static byte[] hex(String s) {
+        byte[] out = WifiCrypto.fromHex(s, s.length() / 2);
+        if (out == null) throw new IllegalArgumentException("Bad hex: " + s);
+        return out;
+    }
+
+    private static void assertTrue(String name, boolean cond) {
+        if (!cond) throw new AssertionError("Assertion failed: " + name);
+        passed++;
+    }
+
+    private static void assertBytesEquals(String name, byte[] expected, byte[] actual) {
+        if (!Arrays.equals(expected, actual)) {
+            throw new AssertionError(name + ": expected "
+                    + (expected == null ? "null" : WifiCrypto.toHex(expected))
+                    + ", got " + (actual == null ? "null" : WifiCrypto.toHex(actual)));
+        }
+        passed++;
+    }
+}
