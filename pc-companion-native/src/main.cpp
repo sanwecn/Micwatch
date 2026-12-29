@@ -40,9 +40,12 @@ constexpr UINT WM_TRAY_ICON = WM_APP + 1;
 constexpr UINT WM_WAKE_EXISTING = WM_APP + 2;
 constexpr UINT WM_APP_STATE_CHANGED = WM_APP + 3;
 constexpr UINT WM_APP_AUDIO_DEVICES_CHANGED = WM_APP + 4;
+constexpr UINT WM_APP_DEVICES_REFRESHED = WM_APP + 5;
 constexpr UINT_PTR TIMER_UI = 1;
 constexpr UINT_PTR TIMER_AUDIO_DEBOUNCE = 2;
+constexpr UINT_PTR TIMER_USB_DEBOUNCE = 3;
 constexpr UINT kAudioDeviceDebounceMs = 300;
+constexpr UINT kUsbDeviceDebounceMs = 200;
 constexpr wchar_t kVbCableDownloadUrl[] = L"https://vb-audio.com/Cable/";
 constexpr wchar_t kAdbDownloadUrl[] = L"https://developer.android.com/tools/releases/platform-tools";
 
@@ -348,6 +351,10 @@ struct AppState {
     std::vector<nomi::NetAdapterInfo> netAdapters;
     std::vector<std::wstring> bindComboIps;
     bool outputHasPlaceholder = false;
+    uint64_t latestRequestedDeviceGen = 0;
+    uint64_t lastAppliedDeviceGen = 0;
+    bool lastAppliedVbCableFound = false;
+    bool engineStarted = false;
 
     nomi::EngineStatus lastStatus;
     nomi::TrayAlertPolicy alertPolicy;
@@ -1064,7 +1071,29 @@ void syncUiFromStatus(AppState& app, bool invalidateIfVisible) {
 }
 
 void populateDeviceCombos(AppState& app, bool startEngine) {
-    const bool wasVbCableFound = app.engine.isVbCableFound();
+    app.latestRequestedDeviceGen = app.engine.requestDeviceRefresh(startEngine);
+}
+
+void applyDeviceRefreshSnapshot(AppState& app, uint64_t postedGen) {
+    if (!nomi::shouldAcceptDeviceRefreshGeneration(postedGen, app.latestRequestedDeviceGen, app.lastAppliedDeviceGen)) {
+        return;
+    }
+
+    nomi::DeviceRefreshSnapshot snap;
+    if (!app.engine.takeDeviceRefreshSnapshot(snap)) {
+        return;
+    }
+    if (!nomi::shouldAcceptDeviceRefreshGeneration(snap.generation, app.latestRequestedDeviceGen,
+                                                   app.lastAppliedDeviceGen)) {
+        return;
+    }
+
+    app.lastAppliedDeviceGen = snap.generation;
+    const bool startEngine = snap.startEngine || !app.engineStarted;
+    const bool wasVbCableFound = app.lastAppliedVbCableFound;
+    const bool nowVbCableFound = snap.nowVbCableFound;
+    app.lastAppliedVbCableFound = nowVbCableFound;
+
     std::wstring preferredOutId;
     std::wstring preferredLoopId;
     std::wstring preferredBtMac;
@@ -1099,11 +1128,12 @@ void populateDeviceCombos(AppState& app, bool startEngine) {
         }
     }
 
-    app.engine.refreshDevices(app.outputs, app.loopbacks, app.btDevices);
-    const bool nowVbCableFound = app.engine.isVbCableFound();
+    app.outputs = std::move(snap.outputs);
+    app.loopbacks = std::move(snap.loopbacks);
+    app.btDevices = std::move(snap.btDevices);
+    app.netAdapters = std::move(snap.netAdapters);
 
     // Wi-Fi Bind Adapter combo (#66)
-    app.netAdapters = nomi::listLocalIpv4Adapters();
     std::wstring preferredBindIp = app.config.wifiBindIp;
     SendMessageW(app.cbWifiBind, CB_RESETCONTENT, 0, 0);
     app.bindComboIps.clear();
@@ -1181,6 +1211,7 @@ void populateDeviceCombos(AppState& app, bool startEngine) {
         app.activeBtAddr = btAddr;
         app.activeBtMac = btMac;
         app.engine.start(outId, loopId);
+        app.engineStarted = true;
     } else {
         if (!nomi::detail::equalsInsensitive(btMac, app.activeBtMac) || btAddr != app.activeBtAddr) {
             app.activeBtAddr = btAddr;
@@ -1196,6 +1227,8 @@ void populateDeviceCombos(AppState& app, bool startEngine) {
             app.engine.setLoopbackDevice(loopId);
         }
     }
+
+    syncUiFromStatus(app, true);
 }
 
 void setModeFromUi(AppState& app, nomi::ModePref mode, bool updateRadios) {
@@ -2339,7 +2372,11 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             KillTimer(hwnd, TIMER_AUDIO_DEBOUNCE);
             if (!app->quitting) {
                 populateDeviceCombos(*app, false);
-                syncUiFromStatus(*app, true);
+            }
+        } else if (wParam == TIMER_USB_DEBOUNCE) {
+            KillTimer(hwnd, TIMER_USB_DEBOUNCE);
+            if (!app->quitting) {
+                app->engine.onSystemUsbOrPowerEvent();
             }
         }
         return 0;
@@ -2355,6 +2392,13 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     case WM_APP_AUDIO_DEVICES_CHANGED: {
         if (app && !app->quitting) {
             SetTimer(hwnd, TIMER_AUDIO_DEBOUNCE, kAudioDeviceDebounceMs, nullptr);
+        }
+        return 0;
+    }
+
+    case WM_APP_DEVICES_REFRESHED: {
+        if (app && !app->quitting) {
+            applyDeviceRefreshSnapshot(*app, static_cast<uint64_t>(wParam));
         }
         return 0;
     }
@@ -2556,16 +2600,16 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     }
 
     case WM_DEVICECHANGE: {
-        if (app &&
+        if (app && !app->quitting &&
             (wParam == DBT_DEVICEARRIVAL || wParam == DBT_DEVNODES_CHANGED || wParam == DBT_DEVICEREMOVECOMPLETE)) {
-            app->engine.onSystemUsbOrPowerEvent();
+            SetTimer(hwnd, TIMER_USB_DEBOUNCE, kUsbDeviceDebounceMs, nullptr);
         }
         return TRUE;
     }
 
     case WM_POWERBROADCAST: {
-        if (app && (wParam == PBT_APMRESUMEAUTOMATIC || wParam == PBT_APMRESUMESUSPEND)) {
-            app->engine.onSystemUsbOrPowerEvent();
+        if (app && !app->quitting && (wParam == PBT_APMRESUMEAUTOMATIC || wParam == PBT_APMRESUMESUSPEND)) {
+            SetTimer(hwnd, TIMER_USB_DEBOUNCE, kUsbDeviceDebounceMs, nullptr);
         }
         return TRUE;
     }
@@ -2591,7 +2635,8 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             flushDirtyConfig(*app);
             KillTimer(hwnd, TIMER_UI);
             KillTimer(hwnd, TIMER_AUDIO_DEBOUNCE);
-            app->engine.setNotificationWindow(nullptr, 0, 0);
+            KillTimer(hwnd, TIMER_USB_DEBOUNCE);
+            app->engine.setNotificationWindow(nullptr, 0, 0, 0);
             if (app->trayAdded) {
                 Shell_NotifyIconW(NIM_DELETE, &app->nid);
                 app->trayAdded = false;
@@ -2697,7 +2742,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow) 
     }
 
     createUiControls(app.hwnd, app);
-    app.engine.setNotificationWindow(app.hwnd, WM_APP_STATE_CHANGED, WM_APP_AUDIO_DEVICES_CHANGED);
+    app.engine.setNotificationWindow(app.hwnd, WM_APP_STATE_CHANGED, WM_APP_AUDIO_DEVICES_CHANGED,
+                                     WM_APP_DEVICES_REFRESHED);
     applyConfigToEngine(app);
     populateDeviceCombos(app, true);
 
