@@ -11,6 +11,7 @@
 #include <ws2tcpip.h>
 #include <ws2bth.h>
 #include <iphlpapi.h>
+#include <netioapi.h>
 #include <setupapi.h>
 #include <shlobj.h>
 #include <knownfolders.h>
@@ -30,6 +31,7 @@
 #include "monitor_logic.hpp"
 #include "protocol.hpp"
 #include "setup_logic.hpp"
+#include "transport_helpers.hpp"
 #include "ui_layout.hpp"
 #include "wasapi_audio.hpp"
 
@@ -613,6 +615,13 @@ public:
         audio_.setMonitorDevice(loopbackDeviceId);
         audio_.start(outputDeviceId);
         // Zero overhead in USB/BT: WASAPI Loopback is only started while Wi-Fi necklace mode is connected!
+        subnetCache_.clear();
+        subnetCacheGen_.fetch_add(1, std::memory_order_acq_rel);
+        HANDLE notifyHandle = nullptr;
+        if (NotifyIpInterfaceChange(AF_INET, &NomiEngine::onIpInterfaceChange, this, FALSE, &notifyHandle) ==
+            NO_ERROR) {
+            ipIfNotifyHandle_.store(notifyHandle, std::memory_order_release);
+        }
         running_.store(true);
 
         adbTrackerThread_ = std::thread(&NomiEngine::adbTrackerLoop, this);
@@ -627,6 +636,10 @@ public:
         usbExpectedDisconnect_.store(true, std::memory_order_release);
         btExpectedDisconnect_.store(true, std::memory_order_release);
         running_.store(false);
+        HANDLE notifyHandle = ipIfNotifyHandle_.exchange(nullptr, std::memory_order_acq_rel);
+        if (notifyHandle != nullptr) {
+            CancelMibChangeNotify2(notifyHandle);
+        }
         closeSocketAtomic(adbTrackSock_);
         closeSocketAtomic(usbStreamSock_);
         closeSocketAtomic(wifiDiscSock_);
@@ -707,6 +720,7 @@ public:
 
     void onSystemUsbOrPowerEvent() {
         // Called from WM_DEVICECHANGE / WM_POWERBROADCAST (non-blocking!)
+        invalidateSubnetBroadcastCache();
         usbKick_.fetch_add(1);
         bool usbPresent = hasPresentAdbUsbDevice();
         usbHardwarePresent_.store(usbPresent);
@@ -804,7 +818,7 @@ public:
         }
         if (bindChanged) {
             wifiBindSeq_.fetch_add(1, std::memory_order_acq_rel);
-            wifiProbeSeq_.fetch_add(1, std::memory_order_acq_rel);
+            invalidateSubnetBroadcastCache();
             disconnectWifi(true);
             closeSocketAtomic(wifiDiscSock_);
             closeSocketAtomic(wifiUplinkSock_);
@@ -1433,26 +1447,16 @@ private:
                 }
             }
 
-            SOCKET s = INVALID_SOCKET;
-            std::string connectedSerial;
-            for (const auto& serial : candidates) {
-                if (!running_.load()) break;
-                ModePref curM = mode_.load();
-                if (curM != ModePref::Auto && curM != ModePref::Usb) break;
-
-                SOCKET trySock = connectLoopbackPort(ADB_SERVER_PORT, 2500);
-                if (trySock == INVALID_SOCKET) {
-                    break;
-                }
-                bool ready = adbSendRequest(trySock, "host:transport:" + serial) &&
-                             adbSendRequest(trySock, "tcp:" + std::to_string(TCP_USB_PORT));
-                if (ready) {
-                    s = trySock;
-                    connectedSerial = serial;
-                    break;
-                }
-                closesocket(trySock);
-            }
+            constexpr uint64_t kAdbProbeTimeoutMs = 500ULL;
+            constexpr size_t kMaxParallelAdbProbes = 4u;
+            auto isUsbProbeCancelled = [&]() {
+                if (!running_.load(std::memory_order_acquire)) return true;
+                ModePref curM = mode_.load(std::memory_order_acquire);
+                return curM != ModePref::Auto && curM != ModePref::Usb;
+            };
+            auto [s, connectedSerial] =
+                probeAdbCandidatesParallel(candidates, ADB_SERVER_PORT, TCP_USB_PORT, isUsbProbeCancelled,
+                                           kAdbProbeTimeoutMs, kMaxParallelAdbProbes);
 
             if (s == INVALID_SOCKET) {
                 sleepUsbBackoff(800, kick);
@@ -1598,6 +1602,25 @@ private:
         return targets;
     }
 
+    static VOID WINAPI onIpInterfaceChange(PVOID callerContext, PMIB_IPINTERFACE_ROW /*row*/,
+                                           MIB_NOTIFICATION_TYPE /*notificationType*/) {
+        // Must remain lock-free and non-blocking: only bump atomic invalidation counters.
+        if (callerContext != nullptr) {
+            static_cast<NomiEngine*>(callerContext)->invalidateSubnetBroadcastCache();
+        }
+    }
+
+    void invalidateSubnetBroadcastCache() {
+        subnetCacheGen_.fetch_add(1, std::memory_order_acq_rel);
+        wifiProbeSeq_.fetch_add(1, std::memory_order_acq_rel);
+    }
+
+    std::vector<uint32_t> getCachedSubnetBroadcasts(const std::string& bindIp) {
+        const uint32_t gen = subnetCacheGen_.load(std::memory_order_acquire);
+        const uint64_t now = GetTickCount64();
+        return subnetCache_.getOrFetch(bindIp, now, gen, &NomiEngine::getSubnetBroadcasts);
+    }
+
     void sleepWifiCancellable(int totalMs, uint32_t expectedBindSeq) const {
         constexpr int kSliceMs = 50;
         int remaining = totalMs;
@@ -1663,6 +1686,8 @@ private:
 
             ULONGLONG lastProbeMs = 0;
             uint32_t lastProbeSeq = wifiProbeSeq_.load(std::memory_order_acquire);
+            WifiDiscoveryBackoff probeBackoff;
+            bool wasDiscovering = false;
 
             while (running_.load(std::memory_order_acquire) &&
                    wifiBindSeq_.load(std::memory_order_acquire) == bindSeq) {
@@ -1672,8 +1697,14 @@ private:
                 bool needDiscovery = allowWifi && !wifiConnected_.load();
 
                 if (!needDiscovery) {
+                    wasDiscovering = false;
                     Sleep(200);
                     continue;
+                }
+                if (!wasDiscovering) {
+                    wasDiscovering = true;
+                    probeBackoff.reset();
+                    lastProbeMs = 0;
                 }
 
                 std::string manualIp;
@@ -1692,10 +1723,11 @@ private:
                 bool forceProbe = (curProbeSeq != lastProbeSeq);
                 if (forceProbe) {
                     lastProbeSeq = curProbeSeq;
+                    probeBackoff.reset();
                 }
 
                 ULONGLONG now = GetTickCount64();
-                ULONGLONG probeIntervalMs = manualIp.empty() ? 1200ULL : 800ULL;
+                ULONGLONG probeIntervalMs = probeBackoff.currentIntervalMs(!manualIp.empty());
                 if (forceProbe || lastProbeMs == 0 || (now - lastProbeMs) >= probeIntervalMs) {
                     lastProbeMs = now;
                     if (!manualIp.empty()) {
@@ -1707,7 +1739,7 @@ private:
                                    reinterpret_cast<sockaddr*>(&dst), sizeof(dst));
                         }
                     } else {
-                        auto bcasts = getSubnetBroadcasts(bindIp);
+                        auto bcasts = getCachedSubnetBroadcasts(bindIp);
                         for (uint32_t ipNet : bcasts) {
                             sockaddr_in dst{};
                             dst.sin_family = AF_INET;
@@ -1731,6 +1763,7 @@ private:
                             }
                         }
                     }
+                    probeBackoff.onProbeSent();
                 }
 
                 sockaddr_in from{};
@@ -1742,6 +1775,7 @@ private:
                         char ipBuf[64]{};
                         inet_ntop(AF_INET, &from.sin_addr, ipBuf, sizeof(ipBuf));
                         if (manualIp.empty() || manualIp == ipBuf) {
+                            probeBackoff.reset();
                             from.sin_port = htons(UDP_DISCOVERY_PORT);
                             sendto(s, pcHello.data(), static_cast<int>(pcHello.size()), 0,
                                    reinterpret_cast<sockaddr*>(&from), sizeof(from));
@@ -2236,6 +2270,67 @@ private:
         return s;
     }
 
+    std::pair<SOCKET, int> probeBtRfcommParallelCancellable(uint64_t addr, uint32_t targetSeq,
+                                                            const std::vector<int>& channels,
+                                                            ULONGLONG fallbackBudgetMs, ULONGLONG perChannelTimeoutMs) {
+        constexpr size_t kMaxParallelBtProbes = 4u;
+        closeSocketAtomic(btSock_);
+
+        auto openNonBlockingBt = [&](int port, bool& immediateConnect) -> SOCKET {
+            immediateConnect = false;
+            SOCKET s = socket(AF_BTH, SOCK_STREAM, BTHPROTO_RFCOMM);
+            if (s == INVALID_SOCKET) return INVALID_SOCKET;
+
+            u_long nonBlocking = 1;
+            if (ioctlsocket(s, FIONBIO, &nonBlocking) != 0) {
+                closesocket(s);
+                return INVALID_SOCKET;
+            }
+
+            SOCKADDR_BTH sa{};
+            sa.addressFamily = AF_BTH;
+            sa.btAddr = addr;
+            sa.port = static_cast<ULONG>(port);
+
+            int rc = connect(s, reinterpret_cast<sockaddr*>(&sa), sizeof(sa));
+            if (rc == 0) {
+                immediateConnect = true;
+                return s;
+            }
+            int err = WSAGetLastError();
+            if (err == WSAEWOULDBLOCK || err == WSAEINPROGRESS) {
+                return s;
+            }
+            closesocket(s);
+            return INVALID_SOCKET;
+        };
+
+        auto isCancelled = [&]() { return isBtConnectCancelled(addr, targetSeq, INVALID_SOCKET); };
+        auto closeProbeSock = [](SOCKET s) { transportCloseSocket(s); };
+
+        auto [winner, winPort] =
+            probeChannelsParallel(channels, fallbackBudgetMs, perChannelTimeoutMs, kMaxParallelBtProbes,
+                                  openNonBlockingBt, isCancelled, closeProbeSock);
+        if (winner == INVALID_SOCKET) {
+            return {INVALID_SOCKET, 0};
+        }
+
+        u_long blocking = 0;
+        if (ioctlsocket(winner, FIONBIO, &blocking) != 0) {
+            transportCloseSocket(winner);
+            return {INVALID_SOCKET, 0};
+        }
+        DWORD to = 2500;
+        setsockopt(winner, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&to), sizeof(to));
+
+        btSock_.store(winner, std::memory_order_release);
+        if (isBtConnectCancelled(addr, targetSeq, winner)) {
+            closeSocketAtomic(btSock_);
+            return {INVALID_SOCKET, 0};
+        }
+        return {winner, winPort};
+    }
+
     void btStreamLoop() {
         constexpr ULONGLONG kPerChannelTimeoutMs = 1500ULL;
         constexpr ULONGLONG kFallbackBudgetMs = 4000ULL;
@@ -2274,56 +2369,32 @@ private:
                 consecutiveSdpMisses = 0;
             }
 
-            int ch = resolveBluetoothSppChannel(mac);
-            if (isBtConnectCancelled(addr, targetSeq, INVALID_SOCKET)) {
+            auto connectSingle = [&](int port, uint64_t timeoutMs) {
+                return connectBtRfcommCancellable(addr, targetSeq, port, timeoutMs);
+            };
+            auto resolveSdp = [&]() { return resolveBluetoothSppChannel(mac); };
+            auto probeParallel = [&](const std::vector<int>& channels, uint64_t budgetMs, uint64_t perChMs) {
+                return probeBtRfcommParallelCancellable(addr, targetSeq, channels, budgetMs, perChMs);
+            };
+            auto isCancelled = [&]() { return isBtConnectCancelled(addr, targetSeq, INVALID_SOCKET); };
+
+            BtConnectPlanResult planRes =
+                runBtConnectPlan(cachedCh, consecutiveSdpMisses, kFallbackMaxChannel, kPerChannelTimeoutMs,
+                                 kFallbackBudgetMs, connectSingle, resolveSdp, probeParallel, isCancelled);
+            if (isBtConnectCancelled(addr, targetSeq, planRes.sock)) {
+                if (planRes.sock != INVALID_SOCKET) {
+                    closeSocketAtomic(btSock_);
+                }
                 continue;
             }
 
-            SOCKET connectedSock = INVALID_SOCKET;
-            int connectedPort = 0;
-
-            if (ch > 0) {
-                consecutiveSdpMisses = 0;
-                connectedSock = connectBtRfcommCancellable(addr, targetSeq, ch, kPerChannelTimeoutMs);
-                if (connectedSock != INVALID_SOCKET) {
-                    connectedPort = ch;
-                }
-            } else {
-                ++consecutiveSdpMisses;
-                const ULONGLONG fallbackDeadline = GetTickCount64() + kFallbackBudgetMs;
-
-                if (cachedCh > 0 && !isBtConnectCancelled(addr, targetSeq, INVALID_SOCKET)) {
-                    const ULONGLONG now = GetTickCount64();
-                    if (now < fallbackDeadline) {
-                        const ULONGLONG remMs = fallbackDeadline - now;
-                        const ULONGLONG chTimeout = (remMs < kPerChannelTimeoutMs) ? remMs : kPerChannelTimeoutMs;
-                        connectedSock = connectBtRfcommCancellable(addr, targetSeq, cachedCh, chTimeout);
-                        if (connectedSock != INVALID_SOCKET) {
-                            connectedPort = cachedCh;
-                        }
-                    }
-                }
-
-                if (connectedSock == INVALID_SOCKET && consecutiveSdpMisses == 1) {
-                    for (int port = 1; port <= kFallbackMaxChannel; ++port) {
-                        if (port == cachedCh) continue;
-                        if (isBtConnectCancelled(addr, targetSeq, INVALID_SOCKET)) break;
-                        const ULONGLONG now = GetTickCount64();
-                        if (now >= fallbackDeadline) break;
-                        const ULONGLONG remMs = fallbackDeadline - now;
-                        const ULONGLONG chTimeout = (remMs < kPerChannelTimeoutMs) ? remMs : kPerChannelTimeoutMs;
-                        connectedSock = connectBtRfcommCancellable(addr, targetSeq, port, chTimeout);
-                        if (connectedSock != INVALID_SOCKET) {
-                            connectedPort = port;
-                            break;
-                        }
-                    }
-                }
-            }
+            SOCKET connectedSock = planRes.sock;
+            int connectedPort = planRes.connectedPort;
+            int ch = planRes.sdpChannel;
 
             if (connectedSock == INVALID_SOCKET) {
                 int backoffMs = 1500;
-                if (ch == 0) {
+                if (planRes.attemptedSdp && ch == 0) {
                     if (consecutiveSdpMisses <= 1)
                         backoffMs = 2000;
                     else if (consecutiveSdpMisses == 2)
@@ -2446,6 +2517,9 @@ private:
     std::atomic<bool> wifiPortFallbackActive_{false};
     std::atomic<uint32_t> wifiBindSeq_{0};
     std::atomic<uint32_t> wifiProbeSeq_{0};
+    std::atomic<HANDLE> ipIfNotifyHandle_{nullptr};
+    std::atomic<uint32_t> subnetCacheGen_{0};
+    SubnetBroadcastCache subnetCache_;
     std::atomic<ULONGLONG> lastDownlinkActiveMs_{0};
     std::atomic<ULONGLONG> lastDownlinkSentMs_{0};
     std::mutex ctrlWriteMtx_;
