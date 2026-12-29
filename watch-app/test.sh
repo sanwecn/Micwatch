@@ -37,12 +37,12 @@ for test_name in "${SERVICE_TESTS[@]}"; do
     SERVICE_FILES+=("$SCRIPT_DIR/test/com/nomi/watchmic/${test_name}.java")
 done
 
-echo "[1/12] Compiling watch-app service & policy JVM tests (JDK --release 8)..."
+echo "[1/13] Compiling watch-app service & policy JVM tests (JDK --release 8)..."
 javac --release 8 -encoding UTF-8 -d "$SERVICE_OUT_DIR" "${SERVICE_FILES[@]}"
 
 STEP=2
 for test_name in "${SERVICE_TESTS[@]}"; do
-    echo "[$STEP/12] Running ${test_name}..."
+    echo "[$STEP/13] Running ${test_name}..."
     java -cp "$SERVICE_OUT_DIR" "com.nomi.watchmic.${test_name}"
     STEP=$((STEP + 1))
 done
@@ -66,20 +66,21 @@ UI_TESTS=(
     GestureHintLogicTest
     BloubCloudRendererTest
     ModePickerViewTest
+    AdaptiveFrameRateTest
 )
 
 for test_name in "${UI_TESTS[@]}"; do
     UI_FILES+=("$SCRIPT_DIR/test/com/nomi/watchmic/${test_name}.java")
 done
 
-echo "[$STEP/12] Compiling watch-app UI & geometry JVM tests (JDK --release 8)..."
+echo "[$STEP/13] Compiling watch-app UI & geometry JVM tests (JDK --release 8)..."
 javac --release 8 -encoding UTF-8 -d "$UI_OUT_DIR" "${UI_FILES[@]}"
 STEP=$((STEP + 1))
 
 for test_name in "${UI_TESTS[@]}"; do
-    echo "[$STEP/12] Running ${test_name}..."
+    echo "[$STEP/13] Running ${test_name}..."
     java -cp "$UI_OUT_DIR" "com.nomi.watchmic.${test_name}"
     STEP=$((STEP + 1))
 done
 
-echo "ALL 10 WATCH-APP JVM TEST SUITES PASSED!"
+echo "ALL 11 WATCH-APP JVM TEST SUITES PASSED!"

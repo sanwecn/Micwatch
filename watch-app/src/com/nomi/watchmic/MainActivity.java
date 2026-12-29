@@ -341,10 +341,28 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
             }
             return;
         }
-        if (activeMode != Mode.NONE && nomiFaceView != null) {
+        if (WatchPolicy.shouldResumeFaceAnimation(activeMode, isRecoveryOverlayVisible())
+                && nomiFaceView != null) {
             nomiFaceView.setVisibility(View.VISIBLE);
             nomiFaceView.wakeUp();
+            nomiFaceView.startAnimation();
         }
+    }
+
+    @Override
+    protected void onPause() {
+        if (nomiFaceView != null) {
+            nomiFaceView.stopAnimation();
+        }
+        super.onPause();
+    }
+
+    @Override
+    protected void onStop() {
+        if (nomiFaceView != null) {
+            nomiFaceView.stopAnimation();
+        }
+        super.onStop();
     }
 
     @Override
