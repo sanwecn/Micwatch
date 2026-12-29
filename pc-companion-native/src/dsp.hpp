@@ -43,8 +43,11 @@ public:
             size_t target = maxLatencySamples / 2;
             size_t drop = (avail + count > target) ? (avail + count - target) : 0;
             if (drop > avail) drop = avail;
-            r = (r + drop) & kMask;
-            readIdx_.store(r, std::memory_order_release);
+            if (drop > 0) {
+                r = (r + drop) & kMask;
+                readIdx_.store(r, std::memory_order_release);
+                overflowDrops_.fetch_add(1, std::memory_order_relaxed);
+            }
         }
 
         for (size_t i = 0; i < count; ++i) {
@@ -64,10 +67,15 @@ public:
         readIdx_.store((r + n) & kMask, std::memory_order_release);
     }
 
+    uint32_t overflowDrops() const {
+        return overflowDrops_.load(std::memory_order_relaxed);
+    }
+
 private:
     float buf_[kCap]{};
     std::atomic<size_t> writeIdx_{0};
     std::atomic<size_t> readIdx_{0};
+    std::atomic<uint32_t> overflowDrops_{0};
 };
 
 /**
@@ -85,7 +93,8 @@ public:
     }
 
     float pull(AudioRingBuffer& rb, float* dstMono, size_t outCount,
-               uint32_t srcRate, uint32_t dstRate, float targetMs) {
+               uint32_t srcRate, uint32_t dstRate, float targetMs,
+               bool countUnderruns = true) {
         if (srcRate == 0 || dstRate == 0) {
             std::memset(dstMono, 0, outCount * sizeof(float));
             return 0.0f;
@@ -121,6 +130,9 @@ public:
             if (idx0 + 1 >= avail) {
                 // Buffer depleted (watch entered DTX mute or brief gap): smooth fade-out
                 primed_ = false;
+                if (countUnderruns) {
+                    underruns_.fetch_add(1, std::memory_order_relaxed);
+                }
                 for (size_t j = i; j < outCount; ++j) {
                     lastSample_ *= 0.90f;
                     dstMono[j] = lastSample_;
@@ -154,11 +166,93 @@ public:
         return static_cast<float>(rem * 1000.0 / srcRate);
     }
 
+    uint32_t underruns() const {
+        return underruns_.load(std::memory_order_relaxed);
+    }
+
 private:
     double fracPos_ = 0.0;
     double integral_ = 0.0;
     bool primed_ = false;
     float lastSample_ = 0.0f;
+    std::atomic<uint32_t> underruns_{0};
+};
+
+struct DropoutStats {
+    uint32_t overflowDrops = 0;
+    uint32_t underruns = 0;
+    uint32_t total() const { return overflowDrops + underruns; }
+};
+
+/**
+ * Allocation-free rolling window tracker for audio dropout telemetry.
+ * Aggregates monotonic overflow and underrun counters into 1-second buckets
+ * over a 30-second sliding window so counts return to zero once playback stabilizes.
+ */
+class RollingDropoutTracker {
+public:
+    static constexpr size_t kWindowSec = 30;
+
+    void reset(uint32_t currentOverflows = 0, uint32_t currentUnderruns = 0) {
+        std::memset(overflowBuckets_, 0, sizeof(overflowBuckets_));
+        std::memset(underrunBuckets_, 0, sizeof(underrunBuckets_));
+        lastOverflows_ = currentOverflows;
+        lastUnderruns_ = currentUnderruns;
+        lastSec_ = 0;
+        initialized_ = false;
+    }
+
+    DropoutStats update(uint64_t nowMs, uint32_t totalOverflows, uint32_t totalUnderruns) {
+        uint64_t nowSec = nowMs / 1000ULL;
+        uint32_t deltaOvf = (totalOverflows >= lastOverflows_) ? (totalOverflows - lastOverflows_) : totalOverflows;
+        uint32_t deltaUnd = (totalUnderruns >= lastUnderruns_) ? (totalUnderruns - lastUnderruns_) : totalUnderruns;
+        lastOverflows_ = totalOverflows;
+        lastUnderruns_ = totalUnderruns;
+
+        if (!initialized_) {
+            initialized_ = true;
+            lastSec_ = nowSec;
+        } else {
+            if (nowSec < lastSec_) {
+                nowSec = lastSec_;
+            }
+            uint64_t elapsed = nowSec - lastSec_;
+            if (elapsed >= kWindowSec) {
+                // Clear all expired buckets and drop stale gap deltas (e.g., after long tray hide)
+                // so dropouts from >30s ago do not linger into the freshly observed window.
+                std::memset(overflowBuckets_, 0, sizeof(overflowBuckets_));
+                std::memset(underrunBuckets_, 0, sizeof(underrunBuckets_));
+                deltaOvf = 0;
+                deltaUnd = 0;
+            } else {
+                for (uint64_t s = lastSec_ + 1; s <= nowSec; ++s) {
+                    size_t idx = static_cast<size_t>(s % kWindowSec);
+                    overflowBuckets_[idx] = 0;
+                    underrunBuckets_[idx] = 0;
+                }
+            }
+            lastSec_ = nowSec;
+        }
+
+        size_t curIdx = static_cast<size_t>(nowSec % kWindowSec);
+        overflowBuckets_[curIdx] += deltaOvf;
+        underrunBuckets_[curIdx] += deltaUnd;
+
+        DropoutStats stats;
+        for (size_t i = 0; i < kWindowSec; ++i) {
+            stats.overflowDrops += overflowBuckets_[i];
+            stats.underruns += underrunBuckets_[i];
+        }
+        return stats;
+    }
+
+private:
+    uint32_t overflowBuckets_[kWindowSec]{};
+    uint32_t underrunBuckets_[kWindowSec]{};
+    uint32_t lastOverflows_ = 0;
+    uint32_t lastUnderruns_ = 0;
+    uint64_t lastSec_ = 0;
+    bool initialized_ = false;
 };
 
 /**
