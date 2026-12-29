@@ -609,8 +609,9 @@ public:
         lastWatchIp_ = loadLastWatchIp();
         {
             std::lock_guard<std::mutex> lk(wifiCryptoMtx_);
-            wifiPskReady_ = loadWifiPskDpapi(getConfigDir(), wifiPsk_);
-            if (wifiPskReady_) {
+            bool pskLoaded = loadWifiPskDpapi(getConfigDir(), wifiPsk_);
+            wifiPskReady_.store(pskLoaded, std::memory_order_release);
+            if (pskLoaded) {
                 wifiPskFingerprint_ = wifiPskFingerprintWide(wifiPsk_);
             }
             crypto_detail::fillRandomBytes(wifiPcNonce_.data(), wifiPcNonce_.size());
@@ -630,7 +631,7 @@ public:
             activeWifiPeerAddr_ = 0;
             pendingWifiHandshakes_.clear();
             crypto_detail::secureZero(wifiPsk_.data(), wifiPsk_.size());
-            wifiPskReady_ = false;
+            wifiPskReady_.store(false, std::memory_order_release);
             wifiPskFingerprint_.clear();
         }
         if (wifiDiscWakeEvent_) {
@@ -910,21 +911,18 @@ public:
     void setEchoInterlock(bool en) { echoInterlock_.store(en); }
     void setBufferPreset(BufferPreset preset) { audio_.setBufferPreset(preset); }
 
-    bool isWifiPaired() const {
-        std::lock_guard<std::mutex> lk(wifiCryptoMtx_);
-        return wifiPskReady_;
-    }
+    bool isWifiPaired() const { return wifiPskReady_.load(std::memory_order_acquire); }
 
     std::wstring getWifiKeyIdHex() const {
         std::lock_guard<std::mutex> lk(wifiCryptoMtx_);
-        return wifiPskReady_ ? wifiPskFingerprint_ : L"";
+        return wifiPskReady_.load(std::memory_order_acquire) ? wifiPskFingerprint_ : L"";
     }
 
     bool setWifiPsk(const std::array<uint8_t, WIFI_CRYPTO_KEY_LEN>& psk) {
         {
             std::lock_guard<std::mutex> lk(wifiCryptoMtx_);
             wifiPsk_ = psk;
-            wifiPskReady_ = true;
+            wifiPskReady_.store(true, std::memory_order_release);
             wifiPskFingerprint_ = wifiPskFingerprintWide(wifiPsk_);
             saveWifiPskDpapi(getConfigDir(), wifiPsk_);
             if (activeWifiSession_) {
@@ -966,7 +964,7 @@ public:
         {
             std::lock_guard<std::mutex> lk(wifiCryptoMtx_);
             wifiPsk_ = nextPsk;
-            wifiPskReady_ = true;
+            wifiPskReady_.store(true, std::memory_order_release);
             wifiPskFingerprint_ = fp;
             if (activeWifiSession_) {
                 activeWifiSession_->reset();
@@ -1009,7 +1007,7 @@ public:
             activeWifiPeerAddr_ = 0;
             pendingWifiHandshakes_.clear();
             crypto_detail::secureZero(wifiPsk_.data(), wifiPsk_.size());
-            wifiPskReady_ = false;
+            wifiPskReady_.store(false, std::memory_order_release);
             wifiPskFingerprint_.clear();
         }
         {
@@ -1090,8 +1088,9 @@ public:
         st.lastDisconnectExpected = lastDisconnectExpected_.load(std::memory_order_acquire);
         {
             std::lock_guard<std::mutex> lk(wifiCryptoMtx_);
-            st.wifiPaired = wifiPskReady_;
-            st.wifiKeyIdHex = wifiPskReady_ ? wifiPskFingerprint_ : L"";
+            bool paired = wifiPskReady_.load(std::memory_order_acquire);
+            st.wifiPaired = paired;
+            st.wifiKeyIdHex = paired ? wifiPskFingerprint_ : L"";
         }
 
         StatusCopyInput in;
@@ -2205,11 +2204,11 @@ private:
         std::wstring fp;
         {
             std::lock_guard<std::mutex> lk(wifiCryptoMtx_);
-            if (!wifiPskReady_) {
+            if (!wifiPskReady_.load(std::memory_order_acquire)) {
                 if (!crypto_detail::fillRandomBytes(wifiPsk_.data(), wifiPsk_.size())) {
                     return false;
                 }
-                wifiPskReady_ = true;
+                wifiPskReady_.store(true, std::memory_order_release);
                 wifiPskFingerprint_ = wifiPskFingerprintWide(wifiPsk_);
                 saveWifiPskDpapi(getConfigDir(), wifiPsk_);
                 crypto_detail::fillRandomBytes(wifiPcNonce_.data(), wifiPcNonce_.size());
@@ -2259,7 +2258,7 @@ private:
 
         {
             std::lock_guard<std::mutex> lk(wifiCryptoMtx_);
-            if (!wifiPskReady_) return false;
+            if (!wifiPskReady_.load(std::memory_order_acquire)) return false;
             if (pendingWifiHandshakes_.size() >= kMaxPendingHandshakes) {
                 pendingWifiHandshakes_.erase(pendingWifiHandshakes_.begin());
             }
@@ -2280,7 +2279,7 @@ private:
         std::vector<std::shared_ptr<WifiCryptoSession>> candidates;
         {
             std::lock_guard<std::mutex> lk(wifiCryptoMtx_);
-            if (!wifiPskReady_) return false;
+            if (!wifiPskReady_.load(std::memory_order_acquire)) return false;
             if (activeWifiSession_) {
                 if (activeWifiPeerAddr_ != peerAddr) {
                     return false;
@@ -2302,7 +2301,7 @@ private:
         for (const auto& cand : candidates) {
             if (cand->decryptUplink(rxBuf, n, outDec)) {
                 std::lock_guard<std::mutex> lk(wifiCryptoMtx_);
-                if (!wifiPskReady_) return false;
+                if (!wifiPskReady_.load(std::memory_order_acquire)) return false;
                 if (!activeWifiSession_) {
                     activeWifiSession_ = cand;
                     activeWifiPeerAddr_ = peerAddr;
@@ -2391,7 +2390,7 @@ private:
                 bool havePsk = false;
                 {
                     std::lock_guard<std::mutex> lk(wifiCryptoMtx_);
-                    havePsk = wifiPskReady_;
+                    havePsk = wifiPskReady_.load(std::memory_order_acquire);
                     if (havePsk) {
                         psk = wifiPsk_;
                         pcNonce = wifiPcNonce_;
@@ -3527,7 +3526,7 @@ private:
 
     mutable std::mutex wifiCryptoMtx_;
     std::array<uint8_t, WIFI_CRYPTO_KEY_LEN> wifiPsk_{};
-    bool wifiPskReady_ = false;
+    std::atomic<bool> wifiPskReady_{false};
     std::wstring wifiPskFingerprint_;
     std::array<uint8_t, WIFI_CRYPTO_HS_NONCE_LEN> wifiPcNonce_{};
     std::shared_ptr<WifiCryptoSession> activeWifiSession_;
