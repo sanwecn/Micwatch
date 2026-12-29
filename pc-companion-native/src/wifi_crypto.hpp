@@ -20,6 +20,7 @@
 #endif
 #include <windows.h>
 #include <bcrypt.h>
+#include <cwchar>
 #include <wincrypt.h>
 #else
 #include <fstream>
@@ -167,6 +168,14 @@ inline bool constantTimeEqual(const uint8_t* a, const uint8_t* b, size_t len) {
 
 namespace detail {
 
+template <typename Fn> inline Fn loadWin32Proc(HMODULE mod, const char* name) {
+    FARPROC raw = GetProcAddress(mod, name);
+    Fn fn = nullptr;
+    static_assert(sizeof(fn) == sizeof(raw), "Function pointer size mismatch");
+    std::memcpy(&fn, &raw, sizeof(fn));
+    return fn;
+}
+
 class CngAesGcmProvider {
 public:
     using FnOpenAlg = NTSTATUS(WINAPI*)(BCRYPT_ALG_HANDLE*, LPCWSTR, LPCWSTR, ULONG);
@@ -251,14 +260,14 @@ public:
 private:
     CngAesGcmProvider() : hBcrypt_(LoadLibraryExW(L"bcrypt.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32)) {
         if (!hBcrypt_) return;
-        pOpenAlg_ = reinterpret_cast<FnOpenAlg>(GetProcAddress(hBcrypt_, "BCryptOpenAlgorithmProvider"));
-        pCloseAlg_ = reinterpret_cast<FnCloseAlg>(GetProcAddress(hBcrypt_, "BCryptCloseAlgorithmProvider"));
-        pSetProp_ = reinterpret_cast<FnSetProp>(GetProcAddress(hBcrypt_, "BCryptSetProperty"));
-        pGenSymKey_ = reinterpret_cast<FnGenSymKey>(GetProcAddress(hBcrypt_, "BCryptGenerateSymmetricKey"));
-        pDestroyKey_ = reinterpret_cast<FnDestroyKey>(GetProcAddress(hBcrypt_, "BCryptDestroyKey"));
-        pEncrypt_ = reinterpret_cast<FnEncrypt>(GetProcAddress(hBcrypt_, "BCryptEncrypt"));
-        pDecrypt_ = reinterpret_cast<FnDecrypt>(GetProcAddress(hBcrypt_, "BCryptDecrypt"));
-        pGenRandom_ = reinterpret_cast<FnGenRandom>(GetProcAddress(hBcrypt_, "BCryptGenRandom"));
+        pOpenAlg_ = loadWin32Proc<FnOpenAlg>(hBcrypt_, "BCryptOpenAlgorithmProvider");
+        pCloseAlg_ = loadWin32Proc<FnCloseAlg>(hBcrypt_, "BCryptCloseAlgorithmProvider");
+        pSetProp_ = loadWin32Proc<FnSetProp>(hBcrypt_, "BCryptSetProperty");
+        pGenSymKey_ = loadWin32Proc<FnGenSymKey>(hBcrypt_, "BCryptGenerateSymmetricKey");
+        pDestroyKey_ = loadWin32Proc<FnDestroyKey>(hBcrypt_, "BCryptDestroyKey");
+        pEncrypt_ = loadWin32Proc<FnEncrypt>(hBcrypt_, "BCryptEncrypt");
+        pDecrypt_ = loadWin32Proc<FnDecrypt>(hBcrypt_, "BCryptDecrypt");
+        pGenRandom_ = loadWin32Proc<FnGenRandom>(hBcrypt_, "BCryptGenRandom");
         if (!pOpenAlg_ || !pCloseAlg_ || !pSetProp_) return;
         if (pOpenAlg_(&hAlg_, BCRYPT_AES_ALGORITHM, nullptr, 0) != 0) {
             hAlg_ = nullptr;
@@ -653,7 +662,7 @@ inline bool saveWifiKeyDpapi(const std::wstring& filePath, const WifiKeyMaterial
     }
     using FnProtect =
         BOOL(WINAPI*)(DATA_BLOB*, LPCWSTR, DATA_BLOB*, PVOID, CRYPTPROTECT_PROMPTSTRUCT*, DWORD, DATA_BLOB*);
-    auto pProtect = reinterpret_cast<FnProtect>(GetProcAddress(hCrypt, "CryptProtectData"));
+    auto pProtect = detail::loadWin32Proc<FnProtect>(hCrypt, "CryptProtectData");
     bool ok = false;
     if (pProtect &&
         pProtect(&inBlob, L"NomiWatchMicWifiKey", nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &outBlob)) {
@@ -694,7 +703,7 @@ inline bool loadWifiKeyDpapi(const std::wstring& filePath, WifiKeyMaterial& out)
     if (!hCrypt) return false;
     using FnUnprotect =
         BOOL(WINAPI*)(DATA_BLOB*, LPWSTR*, DATA_BLOB*, PVOID, CRYPTPROTECT_PROMPTSTRUCT*, DWORD, DATA_BLOB*);
-    auto pUnprotect = reinterpret_cast<FnUnprotect>(GetProcAddress(hCrypt, "CryptUnprotectData"));
+    auto pUnprotect = detail::loadWin32Proc<FnUnprotect>(hCrypt, "CryptUnprotectData");
 
     DATA_BLOB inBlob{};
     inBlob.pbData = enc.data();
