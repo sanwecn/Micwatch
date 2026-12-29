@@ -1,0 +1,12 @@
+# Normalize all text files to LF in the repository and working tree.
+* text=auto eol=lf
+
+# Explicitly mark binary assets.
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.ico binary
+*.apk binary
+*.exe binary
+*.keystore binary
+*.jks binary
