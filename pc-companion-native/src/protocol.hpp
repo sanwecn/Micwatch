@@ -1,5 +1,7 @@
 #pragma once
 
+#include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <string>
 
@@ -33,6 +35,45 @@ enum class ModePref : int {
     Bluetooth = 4
 };
 
+enum class BufferPreset : int {
+    Low = 0,
+    Balanced = 1,
+    Stable = 2
+};
+
+struct BufferPresetTuning {
+    float targetMs = 14.0f;
+    uint32_t maxLatencyMs = 83u;
+};
+
+inline BufferPresetTuning getBufferPresetTuning(BufferPreset preset, bool isWirelessMode) {
+    if (isWirelessMode) {
+        switch (preset) {
+        case BufferPreset::Low:      return {25.0f, 120u};
+        case BufferPreset::Balanced: return {45.0f, 200u};
+        case BufferPreset::Stable:   return {100.0f, 320u};
+        }
+        return {45.0f, 200u};
+    }
+    switch (preset) {
+    case BufferPreset::Low:      return {10.0f, 60u};
+    case BufferPreset::Balanced: return {14.0f, 83u};
+    case BufferPreset::Stable:   return {24.0f, 120u};
+    }
+    return {14.0f, 83u};
+}
+
+inline size_t computeMaxLatencySamples(BufferPreset preset, uint32_t srcRate, bool isWirelessMode) {
+    if (preset == BufferPreset::Balanced) {
+        size_t maxLat = isWirelessMode ? (static_cast<size_t>(srcRate) / 5u)
+                                       : (static_cast<size_t>(srcRate) / 12u);
+        return std::max<size_t>(1024u, maxLat);
+    }
+    BufferPresetTuning t = getBufferPresetTuning(preset, isWirelessMode);
+    size_t maxLat = (static_cast<size_t>(srcRate) * t.maxLatencyMs) / 1000u;
+    return std::max<size_t>(1024u, maxLat);
+}
+
 struct AudioDeviceInfo {
     std::wstring id;
     std::wstring name;
@@ -54,6 +95,10 @@ struct EngineStatus {
     float micLevel = 0.0f;
     float spkLevel = 0.0f;
     float bufferMs = 0.0f;
+    BufferPreset bufferPreset = BufferPreset::Balanced;
+    uint32_t overflowDrops = 0;
+    uint32_t underruns = 0;
+    uint32_t dropouts = 0;
     bool vbcableFound = false;
 };
 

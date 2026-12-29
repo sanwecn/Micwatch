@@ -182,6 +182,30 @@ public:
         if (loopbackWakeEvent_) SetEvent(loopbackWakeEvent_);
     }
 
+    void setBufferPreset(BufferPreset preset) {
+        bufferPreset_.store(preset, std::memory_order_relaxed);
+        bool wireless = lastWirelessMode_.load(std::memory_order_relaxed);
+        targetBufferMs_.store(getBufferPresetTuning(preset, wireless).targetMs, std::memory_order_relaxed);
+    }
+
+    BufferPreset getBufferPreset() const {
+        return bufferPreset_.load(std::memory_order_relaxed);
+    }
+
+    void setTelemetrySuppressed(bool suppressed) {
+        telemetrySuppressed_.store(suppressed, std::memory_order_relaxed);
+    }
+
+    void resetDropoutStats() {
+        std::lock_guard<std::mutex> lk(telemetryMtx_);
+        dropoutTracker_.reset(ring_.overflowDrops(), resampler_.underruns());
+    }
+
+    DropoutStats sampleDropoutStats(uint64_t nowMs) {
+        std::lock_guard<std::mutex> lk(telemetryMtx_);
+        return dropoutTracker_.update(nowMs, ring_.overflowDrops(), resampler_.underruns());
+    }
+
     // Feed incoming watch mic PCM16 mono into WASAPI output ring buffer (zero allocations)
     void pushWatchMicPcm(const int16_t* pcm, size_t samples, uint32_t srcRate,
                          bool isWirelessMode, float boost, bool noiseGate,
@@ -189,8 +213,10 @@ public:
         if (samples == 0) return;
         if (samples > 2048) samples = 2048;
 
+        BufferPreset preset = bufferPreset_.load(std::memory_order_relaxed);
+        lastWirelessMode_.store(isWirelessMode, std::memory_order_relaxed);
         srcSampleRate_.store(srcRate, std::memory_order_relaxed);
-        targetBufferMs_.store(isWirelessMode ? 45.0f : 14.0f, std::memory_order_relaxed);
+        targetBufferMs_.store(getBufferPresetTuning(preset, isWirelessMode).targetMs, std::memory_order_relaxed);
 
         float sumSq = 0.0f;
         const float inv32768 = 1.0f / 32768.0f;
@@ -213,8 +239,10 @@ public:
         }
 
         outMicLevel = std::min(1.0f, rms * 3.5f);
-        size_t maxLat = isWirelessMode ? (srcRate / 5) : (srcRate / 12); // ~200ms wireless, ~83ms USB cap
-        ring_.push(pushScratch_, samples, std::max<size_t>(1024, maxLat));
+        size_t maxLat = std::min<size_t>(
+            AudioRingBuffer::kCap - 1024u,
+            computeMaxLatencySamples(preset, srcRate, isWirelessMode));
+        ring_.push(pushScratch_, samples, maxLat);
     }
 
     void clearMicBuffer() {
@@ -247,7 +275,6 @@ private:
         HANDLE wakeEvt = CreateEventW(nullptr, FALSE, FALSE, nullptr);
         renderWakeEvent_ = wakeEvt;
 
-        DriftResampler resampler;
         float monoBuf[4096];
 
         while (running_.load()) {
@@ -302,7 +329,7 @@ private:
                 uint32_t dstRate = wf->nSamplesPerSec;
                 uint16_t dstCh = wf->nChannels;
                 bool useFloat = isFloatFormat(wf);
-                resampler.reset();
+                resampler_.reset();
 
                 while (running_.load() && !renderReopen_.load()) {
                     DWORD waitRes = WaitForSingleObject(wakeEvt, 60);
@@ -310,7 +337,7 @@ private:
                     if (waitRes != WAIT_OBJECT_0 && waitRes != WAIT_TIMEOUT) break;
 
                     if (resetResampler_.exchange(false)) {
-                        resampler.reset();
+                        resampler_.reset();
                     }
 
                     UINT32 padding = 0;
@@ -324,7 +351,8 @@ private:
 
                     uint32_t srcRate = srcSampleRate_.load(std::memory_order_relaxed);
                     float tgtMs = targetBufferMs_.load(std::memory_order_relaxed);
-                    float curMs = resampler.pull(ring_, monoBuf, avail, srcRate, dstRate, tgtMs);
+                    bool countUnderruns = !telemetrySuppressed_.load(std::memory_order_relaxed);
+                    float curMs = resampler_.pull(ring_, monoBuf, avail, srcRate, dstRate, tgtMs, countUnderruns);
                     lastBufferMs_.store(curMs, std::memory_order_relaxed);
 
                     if (useFloat) {
@@ -606,11 +634,14 @@ private:
 
     std::mutex cfgMtx_;
     std::mutex loopbackMtx_;
+    std::mutex telemetryMtx_;
     std::wstring outputDeviceId_;
     std::wstring loopbackDeviceId_;
     LoopbackCallback loopbackCb_;
 
     AudioRingBuffer ring_;
+    DriftResampler resampler_;
+    RollingDropoutTracker dropoutTracker_;
     float pushScratch_[2048]{};
     float gateGain_ = 1.0f;
 
@@ -620,6 +651,9 @@ private:
     std::atomic<bool> loopbackRunning_{false};
     std::atomic<bool> loopbackReopen_{false};
     std::atomic<uint32_t> srcSampleRate_{48000};
+    std::atomic<BufferPreset> bufferPreset_{BufferPreset::Balanced};
+    std::atomic<bool> lastWirelessMode_{false};
+    std::atomic<bool> telemetrySuppressed_{true};
     std::atomic<float> targetBufferMs_{14.0f};
     std::atomic<float> lastBufferMs_{0.0f};
 

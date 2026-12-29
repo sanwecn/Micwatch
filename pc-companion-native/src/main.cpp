@@ -45,6 +45,7 @@ enum ControlIds : int {
     ID_BTN_MUTE = 115,
     ID_BTN_REFRESH = 116,
     ID_BTN_TRAY = 117,
+    ID_COMBO_BUFFER_PRESET = 119,
     ID_TRAY_SHOW = 201,
     ID_TRAY_MUTE = 202,
     ID_TRAY_EXIT = 203
@@ -120,7 +121,7 @@ struct AppState {
 
     // Controls
     HWND rbAuto = nullptr, rbUsb = nullptr, rbWifi = nullptr, rbWifiMic = nullptr, rbBt = nullptr;
-    HWND cbBt = nullptr, cbOut = nullptr, cbLoop = nullptr;
+    HWND cbBt = nullptr, cbOut = nullptr, cbLoop = nullptr, cbBufferPreset = nullptr;
     HWND slMic = nullptr, slSpk = nullptr;
     HWND lblMicVal = nullptr, lblSpkVal = nullptr;
     HWND chkGate = nullptr, chkEcho = nullptr, chkAutostart = nullptr;
@@ -229,6 +230,7 @@ void flushDirtyConfig(AppState& app) {
 
 void applyConfigToEngine(AppState& app) {
     app.engine.setMode(app.config.mode);
+    app.engine.setBufferPreset(app.config.bufferPreset);
     app.engine.setMicGain(app.config.micGain);
     app.engine.setSpeakerGain(app.config.speakerGain);
     app.engine.setNoiseGate(app.config.noiseGate);
@@ -522,11 +524,12 @@ void drawStatusHeader(HDC hdc, const RECT& rc, AppState& app) {
     DrawTextW(mem, title.c_str(), -1, &rTitle, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
     SelectObject(mem, app.hFontSmall);
-    SetTextColor(mem, kColSub);
+    SetTextColor(mem, (st.connected && st.dropouts > 0) ? kColWarn : kColSub);
     wchar_t subBuf[256];
     if (st.connected) {
-        swprintf_s(subBuf, L"%s   |   电量 %d%%   |   缓冲 %.1f ms",
-                   st.detail.c_str(), st.battery >= 0 ? st.battery : 0, st.bufferMs);
+        swprintf_s(subBuf, L"缓冲 %.1f ms · 丢帧 %u | 电量 %d%% | %s",
+                   st.bufferMs, static_cast<unsigned>(st.dropouts),
+                   st.battery >= 0 ? st.battery : 0, st.detail.c_str());
     } else {
         swprintf_s(subBuf, L"%s   |   VB-Cable: %s",
                    st.detail.c_str(), st.vbcableFound ? L"已就绪" : L"未检测到");
@@ -636,43 +639,55 @@ void createUiControls(HWND hwnd, AppState& app) {
         118, 310, 348, 240, hwnd, reinterpret_cast<HMENU>(ID_COMBO_LOOP), app.hInst, nullptr);
     SendMessageW(app.cbLoop, WM_SETFONT, reinterpret_cast<WPARAM>(app.hFont), TRUE);
 
-    // Gain sliders (y = 352)
+    mkLabel(18, 348, 96, 20, L"缓冲预设:");
+    app.cbBufferPreset = CreateWindowExW(0, L"COMBOBOX", nullptr,
+        WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_VSCROLL,
+        118, 344, 348, 160, hwnd, reinterpret_cast<HMENU>(ID_COMBO_BUFFER_PRESET), app.hInst, nullptr);
+    SendMessageW(app.cbBufferPreset, WM_SETFONT, reinterpret_cast<WPARAM>(app.hFont), TRUE);
+    SendMessageW(app.cbBufferPreset, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"低延迟 Low (USB 10ms / 无线 25ms)"));
+    SendMessageW(app.cbBufferPreset, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"均衡 Balanced (USB 14ms / 无线 45ms · 默认)"));
+    SendMessageW(app.cbBufferPreset, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"稳定 Stable (USB 24ms / 无线 100ms)"));
+    int presetIdx = static_cast<int>(app.config.bufferPreset);
+    if (presetIdx < 0 || presetIdx > 2) presetIdx = static_cast<int>(nomi::BufferPreset::Balanced);
+    SendMessageW(app.cbBufferPreset, CB_SETCURSEL, presetIdx, 0);
+
+    // Gain sliders (y = 384)
     int micPos = nomi::micGainToSliderPos(app.config.micGain);
     app.config.micGain = micPos / 10.0f;
     wchar_t micBuf[16]{};
     swprintf_s(micBuf, L"%.1fx", app.config.micGain);
 
-    mkLabel(18, 354, 96, 20, L"软件麦增益:");
+    mkLabel(18, 388, 96, 20, L"软件麦增益:");
     app.slMic = CreateWindowExW(0, TRACKBAR_CLASSW, nullptr,
         WS_CHILD | WS_VISIBLE | TBS_HORZ | TBS_NOTICKS,
-        118, 350, 285, 26, hwnd, reinterpret_cast<HMENU>(ID_SLIDER_MIC), app.hInst, nullptr);
+        118, 384, 285, 26, hwnd, reinterpret_cast<HMENU>(ID_SLIDER_MIC), app.hInst, nullptr);
     SendMessageW(app.slMic, TBM_SETRANGE, TRUE, MAKELPARAM(nomi::kMicSliderMin, nomi::kMicSliderMax));
     SendMessageW(app.slMic, TBM_SETPOS, TRUE, micPos);
-    app.lblMicVal = mkLabel(410, 354, 56, 20, micBuf);
+    app.lblMicVal = mkLabel(410, 388, 56, 20, micBuf);
 
     int spkPos = nomi::speakerGainToSliderPos(app.config.speakerGain);
     app.config.speakerGain = spkPos / 10.0f;
     wchar_t spkBuf[16]{};
     swprintf_s(spkBuf, L"%.1fx", app.config.speakerGain);
 
-    mkLabel(18, 386, 96, 20, L"手表外放音量:");
+    mkLabel(18, 420, 96, 20, L"手表外放音量:");
     app.slSpk = CreateWindowExW(0, TRACKBAR_CLASSW, nullptr,
         WS_CHILD | WS_VISIBLE | TBS_HORZ | TBS_NOTICKS,
-        118, 382, 285, 26, hwnd, reinterpret_cast<HMENU>(ID_SLIDER_SPK), app.hInst, nullptr);
+        118, 416, 285, 26, hwnd, reinterpret_cast<HMENU>(ID_SLIDER_SPK), app.hInst, nullptr);
     SendMessageW(app.slSpk, TBM_SETRANGE, TRUE, MAKELPARAM(nomi::kSpkSliderMin, nomi::kSpkSliderMax));
     SendMessageW(app.slSpk, TBM_SETPOS, TRUE, spkPos);
-    app.lblSpkVal = mkLabel(410, 386, 56, 20, spkBuf);
+    app.lblSpkVal = mkLabel(410, 420, 56, 20, spkBuf);
 
-    // Checkboxes (y = 422)
+    // Checkboxes (y = 456)
     app.chkGate = CreateWindowExW(0, L"BUTTON", L"底噪门限",
         WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
-        18, 422, 110, 22, hwnd, reinterpret_cast<HMENU>(ID_CHK_GATE), app.hInst, nullptr);
+        18, 456, 110, 22, hwnd, reinterpret_cast<HMENU>(ID_CHK_GATE), app.hInst, nullptr);
     app.chkEcho = CreateWindowExW(0, L"BUTTON", L"防回声互锁 (Wi-Fi)",
         WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
-        142, 422, 165, 22, hwnd, reinterpret_cast<HMENU>(ID_CHK_ECHO), app.hInst, nullptr);
+        142, 456, 165, 22, hwnd, reinterpret_cast<HMENU>(ID_CHK_ECHO), app.hInst, nullptr);
     app.chkAutostart = CreateWindowExW(0, L"BUTTON", L"开机自启(静默托盘)",
         WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
-        318, 422, 152, 22, hwnd, reinterpret_cast<HMENU>(ID_CHK_AUTOSTART), app.hInst, nullptr);
+        318, 456, 152, 22, hwnd, reinterpret_cast<HMENU>(ID_CHK_AUTOSTART), app.hInst, nullptr);
 
     for (HWND c : {app.chkGate, app.chkEcho, app.chkAutostart}) {
         SendMessageW(c, WM_SETFONT, reinterpret_cast<WPARAM>(app.hFont), TRUE);
@@ -688,16 +703,16 @@ void createUiControls(HWND hwnd, AppState& app) {
         SendMessageW(app.chkAutostart, BM_SETCHECK, BST_CHECKED, 0);
     }
 
-    // Bottom buttons (y = 462)
+    // Bottom buttons (y = 494)
     app.btnMute = CreateWindowExW(0, L"BUTTON", L"静音切换",
         WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-        18, 460, 140, 32, hwnd, reinterpret_cast<HMENU>(ID_BTN_MUTE), app.hInst, nullptr);
+        18, 494, 140, 32, hwnd, reinterpret_cast<HMENU>(ID_BTN_MUTE), app.hInst, nullptr);
     app.btnRefresh = CreateWindowExW(0, L"BUTTON", L"刷新设备",
         WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-        172, 460, 140, 32, hwnd, reinterpret_cast<HMENU>(ID_BTN_REFRESH), app.hInst, nullptr);
+        172, 494, 140, 32, hwnd, reinterpret_cast<HMENU>(ID_BTN_REFRESH), app.hInst, nullptr);
     app.btnTray = CreateWindowExW(0, L"BUTTON", L"隐藏到托盘",
         WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-        326, 460, 140, 32, hwnd, reinterpret_cast<HMENU>(ID_BTN_TRAY), app.hInst, nullptr);
+        326, 494, 140, 32, hwnd, reinterpret_cast<HMENU>(ID_BTN_TRAY), app.hInst, nullptr);
 
     for (HWND b : {app.btnMute, app.btnRefresh, app.btnTray}) {
         SendMessageW(b, WM_SETFONT, reinterpret_cast<WPARAM>(app.hFont), TRUE);
@@ -888,6 +903,19 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             }
             break;
 
+        case ID_COMBO_BUFFER_PRESET:
+            if (code == CBN_SELCHANGE) {
+                int sel = static_cast<int>(SendMessageW(app->cbBufferPreset, CB_GETCURSEL, 0, 0));
+                nomi::BufferPreset preset = nomi::BufferPreset::Balanced;
+                if (sel == 0) preset = nomi::BufferPreset::Low;
+                else if (sel == 1) preset = nomi::BufferPreset::Balanced;
+                else if (sel == 2) preset = nomi::BufferPreset::Stable;
+                app->config.bufferPreset = preset;
+                app->engine.setBufferPreset(preset);
+                saveConfig(*app);
+            }
+            break;
+
         case ID_COMBO_BT:
             if (code == CBN_SELCHANGE) {
                 int sel = static_cast<int>(SendMessageW(app->cbBt, CB_GETCURSEL, 0, 0));
@@ -1056,7 +1084,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow) 
     RegisterClassExW(&wc);
 
     DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
-    RECT wr{0, 0, 488, 512};
+    RECT wr{0, 0, 488, 546};
     AdjustWindowRect(&wr, style, FALSE);
 
     int winW = wr.right - wr.left;

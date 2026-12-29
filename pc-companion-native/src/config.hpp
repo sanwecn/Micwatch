@@ -34,6 +34,7 @@ constexpr float kSpkGainMax = 2.0f;
 
 struct AppConfig {
     ModePref mode = ModePref::Auto;
+    BufferPreset bufferPreset = BufferPreset::Balanced;
     std::wstring outputDeviceId;
     std::wstring loopbackDeviceId;
     std::wstring btMac;
@@ -95,6 +96,23 @@ inline ModePref parseModePref(const std::wstring& raw) {
         return ModePref::Bluetooth;
     }
     return ModePref::Auto;
+}
+
+inline const wchar_t* bufferPresetToString(BufferPreset preset) {
+    switch (preset) {
+    case BufferPreset::Low:      return L"low";
+    case BufferPreset::Balanced: return L"balanced";
+    case BufferPreset::Stable:   return L"stable";
+    }
+    return L"balanced";
+}
+
+inline BufferPreset parseBufferPreset(const std::wstring& raw) {
+    std::wstring s = detail::trimWhitespace(raw);
+    if (detail::equalsInsensitive(s, L"low") || s == L"0") return BufferPreset::Low;
+    if (detail::equalsInsensitive(s, L"balanced") || s == L"1") return BufferPreset::Balanced;
+    if (detail::equalsInsensitive(s, L"stable") || s == L"2") return BufferPreset::Stable;
+    return BufferPreset::Balanced;
 }
 
 inline bool parseBoolOrDefault(const std::wstring& raw, bool defaultVal) {
@@ -216,6 +234,7 @@ inline AppConfig loadAppConfig(const std::wstring& iniPath) {
     };
 
     cfg.mode = parseModePref(readKey(L"mode", L"auto"));
+    cfg.bufferPreset = parseBufferPreset(readKey(L"buffer_preset", L"balanced"));
     cfg.outputDeviceId = detail::trimWhitespace(readKey(L"output_device_id", L""));
     cfg.loopbackDeviceId = detail::trimWhitespace(readKey(L"loopback_device_id", L""));
     cfg.btMac = detail::trimWhitespace(readKey(L"bt_mac", L""));
@@ -242,6 +261,7 @@ inline void saveAppConfig(const std::wstring& iniPath, const AppConfig& cfg) {
     };
 
     writeKey(L"mode", modePrefToString(cfg.mode));
+    writeKey(L"buffer_preset", bufferPresetToString(cfg.bufferPreset));
     writeKey(L"output_device_id", cfg.outputDeviceId);
     writeKey(L"loopback_device_id", cfg.loopbackDeviceId);
     writeKey(L"bt_mac", cfg.btMac);

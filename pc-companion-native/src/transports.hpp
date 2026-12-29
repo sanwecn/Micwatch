@@ -664,6 +664,7 @@ public:
     void setSpeakerGain(float g) { audio_.speakerGain.store(std::clamp(g, 0.1f, 2.5f)); }
     void setNoiseGate(bool en) { noiseGate_.store(en); }
     void setEchoInterlock(bool en) { echoInterlock_.store(en); }
+    void setBufferPreset(BufferPreset preset) { audio_.setBufferPreset(preset); }
 
     bool sendStreamPacket(SOCKET s, uint8_t type, uint8_t flags, uint8_t byte4, uint8_t srKhz) {
         if (s == INVALID_SOCKET) return false;
@@ -675,6 +676,9 @@ public:
     void toggleWatchMute() {
         bool nextMuted = !muted_.load();
         muted_.store(nextMuted);
+        if (nextMuted) {
+            audio_.setTelemetrySuppressed(true);
+        }
         uint8_t flags = nextMuted ? FLAG_MUTED : 0;
 
         // Send over USB or BT stream if connected
@@ -702,6 +706,11 @@ public:
         st.micLevel = micLevel_.load();
         st.spkLevel = spkLevel_.load();
         st.bufferMs = audio_.getBufferMs();
+        st.bufferPreset = audio_.getBufferPreset();
+        DropoutStats dropStats = audio_.sampleDropoutStats(GetTickCount64());
+        st.overflowDrops = dropStats.overflowDrops;
+        st.underruns = dropStats.underruns;
+        st.dropouts = dropStats.total();
 
         if (usbConnected_.load()) {
             st.connected = true;
@@ -1229,6 +1238,8 @@ private:
                     disconnectWifi();
                     usbConnected_.store(true);
                     audio_.clearMicBuffer();
+                    audio_.resetDropoutStats();
+                    audio_.setTelemetrySuppressed(false);
                 }
 
                 // Periodic 1s keepalive heartbeat to watch (allows fast dead-socket detection on watch)
@@ -1241,21 +1252,24 @@ private:
                 }
 
                 battery_.store(pkt.battery);
-                muted_.store((pkt.flags & FLAG_MUTED) != 0);
+                bool isMuted = (pkt.flags & FLAG_MUTED) != 0;
+                muted_.store(isMuted);
 
                 if (pkt.type == TYPE_MIC_AUDIO && pkt.payloadLen >= 2) {
+                    audio_.setTelemetrySuppressed(isMuted);
                     uint32_t sr = (pkt.srKhz > 0) ? (static_cast<uint32_t>(pkt.srKhz) * 1000u) : 48000u;
                     float lvl = 0.0f;
                     audio_.pushWatchMicPcm(
                         reinterpret_cast<const int16_t*>(pkt.payload),
                         pkt.payloadLen / 2,
                         sr,
-                        false, // USB ultra-low-latency path (~14ms target buffer)
+                        false, // USB ultra-low-latency path
                         micGain_.load(std::memory_order_relaxed),
                         noiseGate_.load(std::memory_order_relaxed),
                         lvl);
                     micLevel_.store(lvl, std::memory_order_relaxed);
                 } else if (pkt.type == TYPE_HEARTBEAT) {
+                    audio_.setTelemetrySuppressed(true);
                     micLevel_.store(0.0f, std::memory_order_relaxed);
                 }
             }
@@ -1268,7 +1282,9 @@ private:
             if (verified) {
                 usbConnected_.store(false);
                 micLevel_.store(0.0f);
+                audio_.setTelemetrySuppressed(true);
                 audio_.clearMicBuffer();
+                audio_.resetDropoutStats();
             }
             sleepUsbBackoff(350, usbKick_.load());
         }
@@ -1412,6 +1428,9 @@ private:
         wifiDuplexActive_.store(false);
         if (wifiConnected_.exchange(false)) {
             audio_.stopLoopback();
+            audio_.setTelemetrySuppressed(true);
+            audio_.clearMicBuffer();
+            audio_.resetDropoutStats();
             micLevel_.store(0.0f);
             spkLevel_.store(0.0f);
         }
@@ -1569,6 +1588,8 @@ private:
 
             if (!wifiConnected_.exchange(true)) {
                 audio_.clearMicBuffer();
+                audio_.resetDropoutStats();
+                audio_.setTelemetrySuppressed(false);
                 if (wantDuplex) {
                     wifiDuplexActive_.store(true);
                     std::wstring lbId;
@@ -1611,15 +1632,18 @@ private:
             }
 
             battery_.store(batt);
-            muted_.store((flags & FLAG_MUTED) != 0);
+            bool isMuted = (flags & FLAG_MUTED) != 0;
+            muted_.store(isMuted);
 
             if (type == TYPE_MIC_AUDIO && n > 6) {
                 bool echoBlocked = wantDuplex
                                 && echoInterlock_.load(std::memory_order_relaxed)
                                 && ((now - lastDownlinkActiveMs_.load(std::memory_order_relaxed)) < 420);
                 if (echoBlocked) {
+                    audio_.setTelemetrySuppressed(true);
                     micLevel_.store(0.0f, std::memory_order_relaxed);
                 } else {
+                    audio_.setTelemetrySuppressed(isMuted);
                     uint32_t sr = (srKhz > 0) ? (static_cast<uint32_t>(srKhz) * 1000u) : 16000u;
                     float lvl = 0.0f;
                     audio_.pushWatchMicPcm(
@@ -1633,6 +1657,7 @@ private:
                     micLevel_.store(lvl, std::memory_order_relaxed);
                 }
             } else if (type == TYPE_HEARTBEAT) {
+                audio_.setTelemetrySuppressed(true);
                 micLevel_.store(0.0f, std::memory_order_relaxed);
             }
         }
@@ -1879,6 +1904,8 @@ private:
             parser.reset();
             btConnected_.store(true);
             audio_.clearMicBuffer();
+            audio_.resetDropoutStats();
+            audio_.setTelemetrySuppressed(false);
 
             FramedStreamParser::Packet pkt;
             while (running_.load(std::memory_order_acquire) &&
@@ -1886,9 +1913,11 @@ private:
                    btSock_.load(std::memory_order_acquire) == connectedSock) {
                 if (!parser.nextPacket(connectedSock, pkt)) break;
                 battery_.store(pkt.battery);
-                muted_.store((pkt.flags & FLAG_MUTED) != 0);
+                bool isMuted = (pkt.flags & FLAG_MUTED) != 0;
+                muted_.store(isMuted);
 
                 if (pkt.type == TYPE_MIC_AUDIO && pkt.payloadLen >= 2) {
+                    audio_.setTelemetrySuppressed(isMuted);
                     uint32_t sr = (pkt.srKhz > 0) ? (static_cast<uint32_t>(pkt.srKhz) * 1000u) : 16000u;
                     float lvl = 0.0f;
                     audio_.pushWatchMicPcm(
@@ -1901,6 +1930,7 @@ private:
                         lvl);
                     micLevel_.store(lvl, std::memory_order_relaxed);
                 } else if (pkt.type == TYPE_HEARTBEAT) {
+                    audio_.setTelemetrySuppressed(true);
                     micLevel_.store(0.0f, std::memory_order_relaxed);
                 }
             }
@@ -1908,7 +1938,9 @@ private:
             closeSocketAtomic(btSock_);
             btConnected_.store(false);
             micLevel_.store(0.0f);
+            audio_.setTelemetrySuppressed(true);
             audio_.clearMicBuffer();
+            audio_.resetDropoutStats();
             sleepBtCancellable(500, true, addr, targetSeq);
         }
     }
