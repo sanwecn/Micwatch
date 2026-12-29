@@ -26,7 +26,11 @@ constexpr wchar_t kWindowClass[] = L"NomiWatchMicNativeWindowClass";
 constexpr wchar_t kMutexName[] = L"Local\\NomiWatchMic_Native_SingleInstance_v2";
 constexpr UINT WM_TRAY_ICON = WM_APP + 1;
 constexpr UINT WM_WAKE_EXISTING = WM_APP + 2;
+constexpr UINT WM_APP_STATE_CHANGED = WM_APP + 3;
+constexpr UINT WM_APP_AUDIO_DEVICES_CHANGED = WM_APP + 4;
 constexpr UINT_PTR TIMER_UI = 1;
+constexpr UINT_PTR TIMER_AUDIO_DEBOUNCE = 2;
+constexpr UINT kAudioDeviceDebounceMs = 300;
 
 enum ControlIds : int {
     ID_RADIO_AUTO = 101,
@@ -114,6 +118,9 @@ struct AppState {
     std::vector<nomi::BtDeviceInfo> btDevices;
 
     nomi::EngineStatus lastStatus;
+    std::wstring lastTrayTip;
+    std::wstring lastBtnMuteText;
+    int lastBtnMuteEnabled = -1;
     float animPhase = 0.0f;
     float smoothMic = 0.0f;
     float smoothSpk = 0.0f;
@@ -346,6 +353,60 @@ void populateDeviceCombos(AppState& app, bool startEngine) {
     }
 }
 
+std::wstring formatTrayTooltip(const nomi::EngineStatus& st) {
+    if (!st.connected) {
+        return L"Micwatch · 未连接";
+    }
+    std::wstring tip = L"Micwatch · " + st.transport;
+    if (st.muted) {
+        tip += L" [已静音]";
+    }
+    if (st.battery >= 0) {
+        wchar_t battBuf[32]{};
+        swprintf_s(battBuf, L" · 电量 %d%%", st.battery);
+        tip += battBuf;
+    } else {
+        tip += L" · 电量 --";
+    }
+    return tip;
+}
+
+void syncUiFromStatus(AppState& app, bool invalidateHeaderIfVisible) {
+    app.lastStatus = app.engine.getStatus();
+    const auto& st = app.lastStatus;
+
+    if (app.trayAdded) {
+        std::wstring tip = formatTrayTooltip(st);
+        if (tip != app.lastTrayTip) {
+            app.lastTrayTip = tip;
+            wcsncpy_s(app.nid.szTip, tip.c_str(), _TRUNCATE);
+            NOTIFYICONDATAW tipNid = app.nid;
+            tipNid.uFlags = NIF_TIP;
+            Shell_NotifyIconW(NIM_MODIFY, &tipNid);
+        }
+    }
+
+    if (app.btnMute) {
+        const int wantEnabled = st.connected ? 1 : 0;
+        if (app.lastBtnMuteEnabled != wantEnabled) {
+            app.lastBtnMuteEnabled = wantEnabled;
+            EnableWindow(app.btnMute, st.connected ? TRUE : FALSE);
+        }
+        const std::wstring wantText = (st.connected && st.muted) ? L"取消静音" : L"静音麦克风";
+        if (app.lastBtnMuteText != wantText) {
+            app.lastBtnMuteText = wantText;
+            SetWindowTextW(app.btnMute, wantText.c_str());
+        }
+    }
+
+    if (invalidateHeaderIfVisible && app.uiVisible && app.hwnd) {
+        RECT rc{};
+        GetClientRect(app.hwnd, &rc);
+        rc.bottom = 152;
+        InvalidateRect(app.hwnd, &rc, FALSE);
+    }
+}
+
 void hideToTray(AppState& app) {
     // Zero-wakeup tray: kill the UI timer completely while hidden!
     KillTimer(app.hwnd, TIMER_UI);
@@ -357,6 +418,7 @@ void restoreFromTray(AppState& app) {
     ShowWindow(app.hwnd, SW_RESTORE);
     SetForegroundWindow(app.hwnd);
     app.uiVisible = true;
+    syncUiFromStatus(app, false);
     SetTimer(app.hwnd, TIMER_UI, 60, nullptr);
     InvalidateRect(app.hwnd, nullptr, FALSE);
 }
@@ -471,6 +533,7 @@ void drawStatusHeader(HDC hdc, const RECT& rc, AppState& app) {
     RoundRect(mem, 14, 10, w - 14, h - 4, 14, 14);
 
     const auto& st = app.lastStatus;
+    const bool effectiveMuted = st.connected && st.muted;
 
     // Mini monochrome NOMI face on the left (center 74, 76, radius 42)
     int cx = 74, cy = 76;
@@ -479,7 +542,7 @@ void drawStatusHeader(HDC hdc, const RECT& rc, AppState& app) {
     int ringBright = st.connected
         ? static_cast<int>(185 + 65 * std::min(1.0f, app.smoothMic + app.smoothSpk + breath * 0.25f))
         : static_cast<int>(70 + 35 * breath);
-    COLORREF ringCol = st.muted ? RGB(105, 112, 125) : RGB(ringBright, ringBright, std::min(255, ringBright + 10));
+    COLORREF ringCol = effectiveMuted ? RGB(105, 112, 125) : RGB(ringBright, ringBright, std::min(255, ringBright + 10));
     int ringWidth = st.connected ? 3 : 2;
     if (!g.hPenRing || g.ringPenWidth != ringWidth || g.ringPenCol != ringCol) {
         HPEN newPen = CreatePen(PS_SOLID, ringWidth, ringCol);
@@ -496,15 +559,15 @@ void drawStatusHeader(HDC hdc, const RECT& rc, AppState& app) {
     Ellipse(mem, cx - r, cy - r, cx + r, cy + r);
 
     // NOMI eyes
-    HBRUSH brEye = st.muted ? g.hBrEyeMuted : (st.connected ? g.hBrEyeConnected : g.hBrEyeIdle);
-    HPEN penEye = st.muted ? g.hPenEyeMuted : (st.connected ? g.hPenEyeConnected : g.hPenEyeIdle);
+    HBRUSH brEye = effectiveMuted ? g.hBrEyeMuted : (st.connected ? g.hBrEyeConnected : g.hBrEyeIdle);
+    HPEN penEye = effectiveMuted ? g.hPenEyeMuted : (st.connected ? g.hPenEyeConnected : g.hPenEyeIdle);
     SelectObject(mem, brEye);
     SelectObject(mem, penEye);
 
-    int eyeH = st.muted ? 2 : static_cast<int>(10 + app.smoothMic * 7);
+    int eyeH = effectiveMuted ? 2 : static_cast<int>(10 + app.smoothMic * 7);
     int eyeW = 5;
     int eyeY = cy - 2;
-    if (st.muted) {
+    if (effectiveMuted) {
         MoveToEx(mem, cx - 18, eyeY, nullptr); LineTo(mem, cx - 8, eyeY);
         MoveToEx(mem, cx + 8, eyeY, nullptr); LineTo(mem, cx + 18, eyeY);
     } else {
@@ -518,15 +581,20 @@ void drawStatusHeader(HDC hdc, const RECT& rc, AppState& app) {
     SetTextColor(mem, st.connected ? kColOk : kColText);
     RECT rTitle{132, 22, w - 26, 46};
     std::wstring title = st.transport;
-    if (st.muted) title += L"  [已静音]";
+    if (effectiveMuted) title += L"  [已静音]";
     DrawTextW(mem, title.c_str(), -1, &rTitle, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
     SelectObject(mem, app.hFontSmall);
     SetTextColor(mem, kColSub);
     wchar_t subBuf[256];
     if (st.connected) {
-        swprintf_s(subBuf, L"%s   |   电量 %d%%   |   缓冲 %.1f ms",
-                   st.detail.c_str(), st.battery >= 0 ? st.battery : 0, st.bufferMs);
+        if (st.battery >= 0) {
+            swprintf_s(subBuf, L"%s   |   电量 %d%%   |   缓冲 %.1f ms",
+                       st.detail.c_str(), st.battery, st.bufferMs);
+        } else {
+            swprintf_s(subBuf, L"%s   |   电量 --   |   缓冲 %.1f ms",
+                       st.detail.c_str(), st.bufferMs);
+        }
     } else {
         swprintf_s(subBuf, L"%s   |   VB-Cable: %s",
                    st.detail.c_str(), st.vbcableFound ? L"已就绪" : L"未检测到");
@@ -552,7 +620,7 @@ void drawStatusHeader(HDC hdc, const RECT& rc, AppState& app) {
         }
     };
 
-    drawBar(78, L"手表麦", app.smoothMic, st.muted ? g.hBrBarMicMuted : g.hBrBarMicActive);
+    drawBar(78, L"手表麦", app.smoothMic, effectiveMuted ? g.hBrBarMicMuted : g.hBrBarMicActive);
     drawBar(102, L"外放流", app.smoothSpk, g.hBrBarSpk);
 
     // Tiny footer line inside card: VB-Cable warning if missing
@@ -689,8 +757,8 @@ void createUiControls(HWND hwnd, AppState& app) {
     }
 
     // Bottom buttons (y = 462)
-    app.btnMute = CreateWindowExW(0, L"BUTTON", L"静音切换",
-        WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+    app.btnMute = CreateWindowExW(0, L"BUTTON", L"静音麦克风",
+        WS_CHILD | WS_VISIBLE | WS_DISABLED | BS_PUSHBUTTON,
         18, 460, 140, 32, hwnd, reinterpret_cast<HMENU>(ID_BTN_MUTE), app.hInst, nullptr);
     app.btnRefresh = CreateWindowExW(0, L"BUTTON", L"刷新设备",
         WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
@@ -705,9 +773,14 @@ void createUiControls(HWND hwnd, AppState& app) {
 }
 
 void showTrayMenu(AppState& app) {
+    app.lastStatus = app.engine.getStatus();
+    const bool connected = app.lastStatus.connected;
+    const bool muted = connected && app.lastStatus.muted;
+    const UINT muteFlags = MF_STRING | (connected ? MF_ENABLED : MF_GRAYED);
+
     HMENU menu = CreatePopupMenu();
     AppendMenuW(menu, MF_STRING, ID_TRAY_SHOW, L"打开 Nomi Watch Mic");
-    AppendMenuW(menu, MF_STRING, ID_TRAY_MUTE, app.lastStatus.muted ? L"取消静音" : L"静音麦克风");
+    AppendMenuW(menu, muteFlags, ID_TRAY_MUTE, muted ? L"取消静音" : L"静音麦克风");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, ID_TRAY_EXIT, L"退出");
 
@@ -786,6 +859,26 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             GetClientRect(hwnd, &rc);
             rc.bottom = 152;
             InvalidateRect(hwnd, &rc, FALSE);
+        } else if (app && wParam == TIMER_AUDIO_DEBOUNCE) {
+            KillTimer(hwnd, TIMER_AUDIO_DEBOUNCE);
+            if (!app->quitting) {
+                populateDeviceCombos(*app, false);
+                syncUiFromStatus(*app, true);
+            }
+        }
+        return 0;
+    }
+
+    case WM_APP_STATE_CHANGED: {
+        if (app && !app->quitting) {
+            syncUiFromStatus(*app, true);
+        }
+        return 0;
+    }
+
+    case WM_APP_AUDIO_DEVICES_CHANGED: {
+        if (app && !app->quitting) {
+            SetTimer(hwnd, TIMER_AUDIO_DEBOUNCE, kAudioDeviceDebounceMs, nullptr);
         }
         return 0;
     }
@@ -925,11 +1018,14 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
         case ID_BTN_MUTE:
         case ID_TRAY_MUTE:
-            app->engine.toggleWatchMute();
+            if (!app->engine.toggleWatchMute()) {
+                syncUiFromStatus(*app, true);
+            }
             break;
         case ID_BTN_REFRESH:
             populateDeviceCombos(*app, false);
-            app->engine.reconnectUsb();
+            app->engine.refreshUsbIfDisconnected();
+            syncUiFromStatus(*app, true);
             break;
         case ID_BTN_TRAY:
             flushDirtyConfig(*app);
@@ -988,8 +1084,11 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
     case WM_DESTROY: {
         if (app) {
+            app->quitting = true;
             flushDirtyConfig(*app);
             KillTimer(hwnd, TIMER_UI);
+            KillTimer(hwnd, TIMER_AUDIO_DEBOUNCE);
+            app->engine.setNotificationWindow(nullptr, 0, 0);
             if (app->trayAdded) {
                 Shell_NotifyIconW(NIM_DELETE, &app->nid);
                 app->trayAdded = false;
@@ -1073,18 +1172,23 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow) 
     app.config = nomi::loadAppConfig(app.configPath);
 
     createUiControls(app.hwnd, app);
+    app.engine.setNotificationWindow(app.hwnd, WM_APP_STATE_CHANGED, WM_APP_AUDIO_DEVICES_CHANGED);
     applyConfigToEngine(app);
     populateDeviceCombos(app, true);
 
     // Add system tray icon
+    app.lastStatus = app.engine.getStatus();
+    std::wstring initialTip = formatTrayTooltip(app.lastStatus);
+    app.lastTrayTip = initialTip;
     app.nid.cbSize = sizeof(app.nid);
     app.nid.hWnd = app.hwnd;
     app.nid.uID = 1;
     app.nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     app.nid.uCallbackMessage = WM_TRAY_ICON;
     app.nid.hIcon = app.hIcon;
-    wcscpy_s(app.nid.szTip, L"Micwatch · Nomi Watch Mic");
+    wcsncpy_s(app.nid.szTip, initialTip.c_str(), _TRUNCATE);
     app.trayAdded = (Shell_NotifyIconW(NIM_ADD, &app.nid) == TRUE);
+    syncUiFromStatus(app, false);
 
     if (startMinimized) {
         hideToTray(app);

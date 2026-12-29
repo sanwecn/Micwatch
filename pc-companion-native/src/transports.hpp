@@ -533,8 +533,15 @@ public:
     }
 
     ~NomiEngine() {
+        setNotificationWindow(nullptr, 0, 0);
         stop();
         WSACleanup();
+    }
+
+    void setNotificationWindow(HWND hwnd, UINT stateChangedMsg, UINT audioDevicesChangedMsg) {
+        stateChangedMsg_.store(stateChangedMsg, std::memory_order_release);
+        notifyHwnd_.store(hwnd, std::memory_order_release);
+        audio_.setNotificationWindow(hwnd, audioDevicesChangedMsg);
     }
 
     void refreshDevices(std::vector<AudioDeviceInfo>& outputs,
@@ -543,7 +550,9 @@ public:
         bool vbCableFound = false;
         audio_.enumerateDevices(outputs, loopbacks, vbCableFound);
         btDevices = listPairedBluetoothDevices();
-        vbCableFound_.store(vbCableFound);
+        if (vbCableFound_.exchange(vbCableFound) != vbCableFound) {
+            notifyStateChanged();
+        }
     }
 
     void start(const std::wstring& outputDeviceId, const std::wstring& loopbackDeviceId) {
@@ -599,6 +608,7 @@ public:
             if (wifiDuplexActive_.exchange(false)) {
                 audio_.stopLoopback();
                 spkLevel_.store(0.0f);
+                notifyStateChanged();
             }
         }
         if (mode == ModePref::Usb || mode == ModePref::Auto) {
@@ -622,6 +632,13 @@ public:
         usbKick_.fetch_add(1);
         closeSocketAtomic(usbStreamSock_);
         closeSocketAtomic(adbTrackSock_);
+    }
+
+    void refreshUsbIfDisconnected() {
+        if (usbConnected_.load()) {
+            return;
+        }
+        reconnectUsb();
     }
 
     void onSystemUsbOrPowerEvent() {
@@ -672,26 +689,32 @@ public:
         return sendAll(s, pkt, sizeof(pkt));
     }
 
-    void toggleWatchMute() {
+    bool toggleWatchMute() {
         bool nextMuted = !muted_.load();
-        muted_.store(nextMuted);
         uint8_t flags = nextMuted ? FLAG_MUTED : 0;
+        bool sent = false;
 
         // Send over USB or BT stream if connected
         SOCKET sUsb = usbStreamSock_.load();
         if (usbConnected_.load() && sUsb != INVALID_SOCKET) {
-            sendStreamPacket(sUsb, TYPE_CTRL, flags, 0, 48);
-            return;
+            sent = sendStreamPacket(sUsb, TYPE_CTRL, flags, 0, 48);
+        } else {
+            SOCKET sBt = btSock_.load();
+            if (btConnected_.load() && sBt != INVALID_SOCKET) {
+                sent = sendStreamPacket(sBt, TYPE_CTRL, flags, 0, 16);
+            } else if (wifiConnected_.load()) {
+                // Send over Wi-Fi UDP downlink
+                sent = sendWifiControl(flags);
+            }
         }
-        SOCKET sBt = btSock_.load();
-        if (btConnected_.load() && sBt != INVALID_SOCKET) {
-            sendStreamPacket(sBt, TYPE_CTRL, flags, 0, 16);
-            return;
+
+        if (!sent) {
+            return false;
         }
-        // Send over Wi-Fi UDP downlink
-        if (wifiConnected_.load()) {
-            sendWifiControl(flags);
+        if (muted_.exchange(nextMuted) != nextMuted) {
+            notifyStateChanged();
         }
+        return true;
     }
 
     EngineStatus getStatus() {
@@ -753,6 +776,25 @@ public:
     }
 
 private:
+    void notifyStateChanged() const {
+        HWND hwnd = notifyHwnd_.load(std::memory_order_acquire);
+        UINT msg = stateChangedMsg_.load(std::memory_order_acquire);
+        if (hwnd && msg != 0) {
+            PostMessageW(hwnd, msg, 0, 0);
+        }
+    }
+
+    bool isAnyTransportConnected() const {
+        return usbConnected_.load() || wifiConnected_.load() || btConnected_.load();
+    }
+
+    void resetTelemetryIfDisconnected() {
+        if (!isAnyTransportConnected()) {
+            muted_.store(false);
+            battery_.store(-1);
+        }
+    }
+
     static void closeSocketAtomic(std::atomic<SOCKET>& s) {
         SOCKET cur = s.exchange(INVALID_SOCKET);
         if (cur != INVALID_SOCKET) {
@@ -1227,8 +1269,11 @@ private:
                     }
                     // USB verified -> preempt Wi-Fi if active
                     disconnectWifi();
-                    usbConnected_.store(true);
+                    bool prevUsb = usbConnected_.exchange(true);
                     audio_.clearMicBuffer();
+                    if (!prevUsb) {
+                        notifyStateChanged();
+                    }
                 }
 
                 // Periodic 1s keepalive heartbeat to watch (allows fast dead-socket detection on watch)
@@ -1240,8 +1285,14 @@ private:
                     }
                 }
 
-                battery_.store(pkt.battery);
-                muted_.store((pkt.flags & FLAG_MUTED) != 0);
+                bool telemetryChanged = false;
+                int nextBatt = static_cast<int>(pkt.battery);
+                if (battery_.exchange(nextBatt) != nextBatt) telemetryChanged = true;
+                bool nextMuted = (pkt.flags & FLAG_MUTED) != 0;
+                if (muted_.exchange(nextMuted) != nextMuted) telemetryChanged = true;
+                if (telemetryChanged) {
+                    notifyStateChanged();
+                }
 
                 if (pkt.type == TYPE_MIC_AUDIO && pkt.payloadLen >= 2) {
                     uint32_t sr = (pkt.srKhz > 0) ? (static_cast<uint32_t>(pkt.srKhz) * 1000u) : 48000u;
@@ -1266,9 +1317,13 @@ private:
                 activeUsbSerial_.clear();
             }
             if (verified) {
-                usbConnected_.store(false);
+                bool prevUsb = usbConnected_.exchange(false);
                 micLevel_.store(0.0f);
                 audio_.clearMicBuffer();
+                resetTelemetryIfDisconnected();
+                if (prevUsb) {
+                    notifyStateChanged();
+                }
             }
             sleepUsbBackoff(350, usbKick_.load());
         }
@@ -1409,11 +1464,15 @@ private:
     }
 
     void disconnectWifi() {
-        wifiDuplexActive_.store(false);
+        bool duplexWasActive = wifiDuplexActive_.exchange(false);
         if (wifiConnected_.exchange(false)) {
             audio_.stopLoopback();
             micLevel_.store(0.0f);
             spkLevel_.store(0.0f);
+            resetTelemetryIfDisconnected();
+            notifyStateChanged();
+        } else if (duplexWasActive) {
+            notifyStateChanged();
         }
     }
 
@@ -1441,19 +1500,19 @@ private:
                reinterpret_cast<sockaddr*>(&dst), sizeof(dst));
     }
 
-    void sendWifiControl(uint8_t flags) {
+    bool sendWifiControl(uint8_t flags) {
         SOCKET s = wifiDownlinkSock_.load();
-        if (s == INVALID_SOCKET) return;
+        if (s == INVALID_SOCKET) return false;
         std::string ip;
         {
             std::lock_guard<std::mutex> lk(statusMtx_);
             ip = wifiPeerIp_;
         }
-        if (ip.empty()) return;
+        if (ip.empty()) return false;
         sockaddr_in dst{};
         dst.sin_family = AF_INET;
         dst.sin_port = htons(UDP_DOWNLINK_PORT);
-        if (inet_pton(AF_INET, ip.c_str(), &dst.sin_addr) != 1) return;
+        if (inet_pton(AF_INET, ip.c_str(), &dst.sin_addr) != 1) return false;
 
         uint16_t seq = wifiDownSeq_.fetch_add(1);
         uint8_t pkt[6] = {
@@ -1461,8 +1520,9 @@ private:
             static_cast<uint8_t>((seq >> 8) & 0xFF),
             static_cast<uint8_t>(seq & 0xFF)
         };
-        sendto(s, reinterpret_cast<const char*>(pkt), sizeof(pkt), 0,
-               reinterpret_cast<sockaddr*>(&dst), sizeof(dst));
+        int sent = sendto(s, reinterpret_cast<const char*>(pkt), sizeof(pkt), 0,
+                          reinterpret_cast<sockaddr*>(&dst), sizeof(dst));
+        return sent == static_cast<int>(sizeof(pkt));
     }
 
     void onLoopbackFrame(const int16_t* pcm16k, size_t samples, float rms) {
@@ -1567,7 +1627,9 @@ private:
             uint8_t srKhz = rxBuf[3];
             bool wantDuplex = (m != ModePref::WifiMic) && ((flags & FLAG_DUPLEX) != 0);
 
+            bool stateChanged = false;
             if (!wifiConnected_.exchange(true)) {
+                stateChanged = true;
                 audio_.clearMicBuffer();
                 if (wantDuplex) {
                     wifiDuplexActive_.store(true);
@@ -1586,6 +1648,7 @@ private:
                     lastDownlinkSentMs_.store(now, std::memory_order_relaxed);
                 }
             } else if (wantDuplex != wifiDuplexActive_.load()) {
+                stateChanged = true;
                 if (wantDuplex) {
                     wifiDuplexActive_.store(true);
                     std::wstring lbId;
@@ -1610,8 +1673,13 @@ private:
                 sendWifiHeartbeat();
             }
 
-            battery_.store(batt);
-            muted_.store((flags & FLAG_MUTED) != 0);
+            int nextBatt = static_cast<int>(batt);
+            if (battery_.exchange(nextBatt) != nextBatt) stateChanged = true;
+            bool nextMuted = (flags & FLAG_MUTED) != 0;
+            if (muted_.exchange(nextMuted) != nextMuted) stateChanged = true;
+            if (stateChanged) {
+                notifyStateChanged();
+            }
 
             if (type == TYPE_MIC_AUDIO && n > 6) {
                 bool echoBlocked = wantDuplex
@@ -1877,16 +1945,25 @@ private:
             }
 
             parser.reset();
-            btConnected_.store(true);
+            bool prevBt = btConnected_.exchange(true);
             audio_.clearMicBuffer();
+            if (!prevBt) {
+                notifyStateChanged();
+            }
 
             FramedStreamParser::Packet pkt;
             while (running_.load(std::memory_order_acquire) &&
                    mode_.load(std::memory_order_acquire) == ModePref::Bluetooth &&
                    btSock_.load(std::memory_order_acquire) == connectedSock) {
                 if (!parser.nextPacket(connectedSock, pkt)) break;
-                battery_.store(pkt.battery);
-                muted_.store((pkt.flags & FLAG_MUTED) != 0);
+                bool telemetryChanged = false;
+                int nextBatt = static_cast<int>(pkt.battery);
+                if (battery_.exchange(nextBatt) != nextBatt) telemetryChanged = true;
+                bool nextMuted = (pkt.flags & FLAG_MUTED) != 0;
+                if (muted_.exchange(nextMuted) != nextMuted) telemetryChanged = true;
+                if (telemetryChanged) {
+                    notifyStateChanged();
+                }
 
                 if (pkt.type == TYPE_MIC_AUDIO && pkt.payloadLen >= 2) {
                     uint32_t sr = (pkt.srKhz > 0) ? (static_cast<uint32_t>(pkt.srKhz) * 1000u) : 16000u;
@@ -1906,15 +1983,21 @@ private:
             }
 
             closeSocketAtomic(btSock_);
-            btConnected_.store(false);
+            bool wasBtConnected = btConnected_.exchange(false);
             micLevel_.store(0.0f);
             audio_.clearMicBuffer();
+            if (wasBtConnected) {
+                resetTelemetryIfDisconnected();
+                notifyStateChanged();
+            }
             sleepBtCancellable(500, true, addr, targetSeq);
         }
     }
 
     WasapiAudioSystem audio_;
 
+    std::atomic<HWND> notifyHwnd_{nullptr};
+    std::atomic<UINT> stateChangedMsg_{0};
     std::atomic<bool> running_{false};
     std::atomic<ModePref> mode_{ModePref::Auto};
     std::atomic<ULONGLONG> lastAdbStartAttemptMs_{0};

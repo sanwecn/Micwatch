@@ -57,18 +57,103 @@ inline std::wstring getDeviceIdString(IMMDevice* dev) {
     return out;
 }
 
+class AudioDeviceNotificationClient final : public IMMNotificationClient {
+public:
+    AudioDeviceNotificationClient(HWND hwnd, UINT msg)
+        : hwnd_(hwnd), msg_(msg) {}
+
+    void detachWindow() {
+        hwnd_.store(nullptr, std::memory_order_release);
+    }
+
+    ULONG STDMETHODCALLTYPE AddRef() override {
+        return static_cast<ULONG>(refCount_.fetch_add(1, std::memory_order_relaxed) + 1);
+    }
+
+    ULONG STDMETHODCALLTYPE Release() override {
+        LONG refs = refCount_.fetch_sub(1, std::memory_order_acq_rel) - 1;
+        if (refs == 0) {
+            delete this;
+        }
+        return static_cast<ULONG>(refs);
+    }
+
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppvObject) override {
+        if (!ppvObject) return E_POINTER;
+        if (IsEqualIID(riid, __uuidof(IUnknown)) || IsEqualIID(riid, __uuidof(IMMNotificationClient))) {
+            *ppvObject = static_cast<IMMNotificationClient*>(this);
+            AddRef();
+            return S_OK;
+        }
+        *ppvObject = nullptr;
+        return E_NOINTERFACE;
+    }
+
+    HRESULT STDMETHODCALLTYPE OnDeviceStateChanged(LPCWSTR /*pwstrDeviceId*/, DWORD /*dwNewState*/) override {
+        notify();
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE OnDeviceAdded(LPCWSTR /*pwstrDeviceId*/) override {
+        notify();
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE OnDeviceRemoved(LPCWSTR /*pwstrDeviceId*/) override {
+        notify();
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE OnDefaultDeviceChanged(EDataFlow flow, ERole /*role*/, LPCWSTR /*pwstrDefaultDeviceId*/) override {
+        if (flow == eRender) {
+            notify();
+        }
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE OnPropertyValueChanged(LPCWSTR /*pwstrDeviceId*/, const PROPERTYKEY /*key*/) override {
+        return S_OK;
+    }
+
+private:
+    void notify() {
+        HWND target = hwnd_.load(std::memory_order_acquire);
+        if (target && msg_ != 0) {
+            PostMessageW(target, msg_, 0, 0);
+        }
+    }
+
+    std::atomic<LONG> refCount_{1};
+    std::atomic<HWND> hwnd_{nullptr};
+    UINT msg_ = 0;
+};
+
 class WasapiAudioSystem {
 public:
     using LoopbackCallback = std::function<void(const int16_t* pcm16k, size_t samples, float rms)>;
 
     WasapiAudioSystem() {
+        renderWakeEvent_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
         loopbackWakeEvent_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     }
     ~WasapiAudioSystem() {
         stop();
+        if (renderWakeEvent_) {
+            CloseHandle(renderWakeEvent_);
+            renderWakeEvent_ = nullptr;
+        }
         if (loopbackWakeEvent_) {
             CloseHandle(loopbackWakeEvent_);
             loopbackWakeEvent_ = nullptr;
+        }
+    }
+
+    void setNotificationWindow(HWND hwnd, UINT audioDevicesChangedMsg) {
+        std::lock_guard<std::mutex> lk(notifyMtx_);
+        notifyHwnd_ = hwnd;
+        audioDevicesChangedMsg_ = audioDevicesChangedMsg;
+        if (!hwnd && activeNotifyClient_) {
+            activeNotifyClient_->detachWindow();
         }
     }
 
@@ -135,11 +220,18 @@ public:
             std::lock_guard<std::mutex> lk(cfgMtx_);
             outputDeviceId_ = outputDeviceId;
         }
+        if (renderWakeEvent_) ResetEvent(renderWakeEvent_);
         running_.store(true);
         renderThread_ = std::thread(&WasapiAudioSystem::renderLoop, this);
     }
 
     void stop() {
+        {
+            std::lock_guard<std::mutex> lk(notifyMtx_);
+            if (activeNotifyClient_) {
+                activeNotifyClient_->detachWindow();
+            }
+        }
         stopLoopback();
         running_.store(false);
         if (renderWakeEvent_) SetEvent(renderWakeEvent_);
@@ -244,8 +336,39 @@ private:
         DWORD taskIdx = 0;
         HANDLE mmcss = AvSetMmThreadCharacteristicsW(L"Pro Audio", &taskIdx);
 
-        HANDLE wakeEvt = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-        renderWakeEvent_ = wakeEvt;
+        // Register IMMNotificationClient on a dedicated MTA IMMDeviceEnumerator
+        IMMDeviceEnumerator* notifyEnum = nullptr;
+        AudioDeviceNotificationClient* notifyClient = nullptr;
+        {
+            HWND targetHwnd = nullptr;
+            UINT targetMsg = 0;
+            {
+                std::lock_guard<std::mutex> lk(notifyMtx_);
+                targetHwnd = notifyHwnd_;
+                targetMsg = audioDevicesChangedMsg_;
+            }
+            if (running_.load() && targetHwnd && targetMsg != 0) {
+                if (SUCCEEDED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
+                                               __uuidof(IMMDeviceEnumerator),
+                                               reinterpret_cast<void**>(&notifyEnum))) && notifyEnum) {
+                    notifyClient = new AudioDeviceNotificationClient(targetHwnd, targetMsg);
+                    if (SUCCEEDED(notifyEnum->RegisterEndpointNotificationCallback(notifyClient))) {
+                        std::lock_guard<std::mutex> lk(notifyMtx_);
+                        activeNotifyClient_ = notifyClient;
+                        if (!running_.load() || !notifyHwnd_) {
+                            notifyClient->detachWindow();
+                        }
+                    } else {
+                        notifyClient->Release();
+                        notifyClient = nullptr;
+                        notifyEnum->Release();
+                        notifyEnum = nullptr;
+                    }
+                }
+            }
+        }
+
+        HANDLE wakeEvt = renderWakeEvent_;
 
         DriftResampler resampler;
         float monoBuf[4096];
@@ -349,7 +472,11 @@ private:
                 }
                 ac->Stop();
             } else {
-                Sleep(500);
+                if (wakeEvt) {
+                    WaitForSingleObject(wakeEvt, 500);
+                } else {
+                    Sleep(500);
+                }
             }
 
             if (wf) CoTaskMemFree(wf);
@@ -359,8 +486,25 @@ private:
             if (en) en->Release();
         }
 
-        renderWakeEvent_ = nullptr;
-        CloseHandle(wakeEvt);
+        if (notifyClient) {
+            {
+                std::lock_guard<std::mutex> lk(notifyMtx_);
+                if (activeNotifyClient_ == notifyClient) {
+                    activeNotifyClient_ = nullptr;
+                }
+            }
+            notifyClient->detachWindow();
+            if (notifyEnum) {
+                notifyEnum->UnregisterEndpointNotificationCallback(notifyClient);
+            }
+            notifyClient->Release();
+            notifyClient = nullptr;
+        }
+        if (notifyEnum) {
+            notifyEnum->Release();
+            notifyEnum = nullptr;
+        }
+
         if (mmcss) AvRevertMmThreadCharacteristics(mmcss);
         CoUninitialize();
     }
@@ -606,6 +750,10 @@ private:
 
     std::mutex cfgMtx_;
     std::mutex loopbackMtx_;
+    std::mutex notifyMtx_;
+    HWND notifyHwnd_ = nullptr;
+    UINT audioDevicesChangedMsg_ = 0;
+    AudioDeviceNotificationClient* activeNotifyClient_ = nullptr;
     std::wstring outputDeviceId_;
     std::wstring loopbackDeviceId_;
     LoopbackCallback loopbackCb_;
