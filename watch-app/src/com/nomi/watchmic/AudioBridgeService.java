@@ -63,6 +63,8 @@ public class AudioBridgeService extends Service {
     private static final String CHANNEL_ID = "nomi_mic_channel";
     private static final int NOTIF_ID = 1001;
     private static final long DTX_HEARTBEAT_MS = 350L;
+    static final float MIC_GAIN_MIN = 6.0f;
+    static final float MIC_GAIN_MAX = 50.0f;
 
     public interface BridgeCallback {
         void onConnectionChanged(boolean connected);
@@ -180,16 +182,7 @@ public class AudioBridgeService extends Service {
         }
         stopForeground(true);
         signalStopNonBlocking();
-        if (!controlExecutor.isShutdown() && stopPending.compareAndSet(false, true)) {
-            try {
-                controlExecutor.execute(() -> {
-                    stopPending.set(false);
-                    stopBridgeInternal();
-                });
-            } catch (RejectedExecutionException ignored) {
-                stopPending.set(false);
-            }
-        }
+        enqueueStopBridge();
         controlExecutor.shutdown();
         super.onDestroy();
     }
@@ -218,7 +211,7 @@ public class AudioBridgeService extends Service {
     }
 
     public float adjustMicGain(float delta) {
-        micGain = Math.max(6.0f, Math.min(50.0f, micGain + delta));
+        micGain = Math.max(MIC_GAIN_MIN, Math.min(MIC_GAIN_MAX, micGain + delta));
         return micGain;
     }
 
@@ -241,8 +234,12 @@ public class AudioBridgeService extends Service {
     }
 
     public void stopBridge() {
-        if (destroying.get() || controlExecutor.isShutdown()) return;
-        if (!stopPending.compareAndSet(false, true)) return;
+        if (destroying.get()) return;
+        enqueueStopBridge();
+    }
+
+    private void enqueueStopBridge() {
+        if (controlExecutor.isShutdown() || !stopPending.compareAndSet(false, true)) return;
         try {
             controlExecutor.execute(() -> {
                 stopPending.set(false);

@@ -32,6 +32,7 @@ public class AudioBridgeServiceTeardownTest {
         testPostDestroyGuardsAndStopDeduplication();
         testConcurrentStartModeAndOnDestroy();
         testOnDestroyDoesNotContendWithInFlightStopBridgeInternal();
+        testAdjustMicGainClampsToBounds();
         System.out.println("ALL TESTS PASSED");
     }
 
@@ -110,7 +111,7 @@ public class AudioBridgeServiceTeardownTest {
         assertTrue(wallMs < 50, "onDestroy() must return in < 50 ms on main thread, was " + wallMs + " ms");
         assertTrue(service.stopForegroundCalls.get() >= 1, "onDestroy() must call stopForeground(true) immediately");
         assertTrue(service.onDestroyCalls.get() == 1, "super.onDestroy() must be called once");
-        assertTrue(service.getCurrentMode() == Mode.NONE, "currentMode must be reset to NONE immediately");
+        assertTrue(getField(service, "currentMode") == Mode.NONE, "currentMode must be reset to NONE immediately");
         assertTrue(!((AtomicBoolean) getField(service, "running")).get(), "running must be false immediately");
         assertTrue(usbServer.isClosed(), "usbServerSocket must be closed immediately");
         assertTrue(udpUplink.isClosed(), "udpUplinkSocket must be closed immediately");
@@ -253,7 +254,7 @@ public class AudioBridgeServiceTeardownTest {
 
         releaseBlocker.countDown();
         assertTrue(exec.awaitTermination(3, TimeUnit.SECONDS), "controlExecutor must terminate cleanly");
-        assertTrue(service.getCurrentMode() == Mode.NONE, "startModeInternal must not start after destroying=true");
+        assertTrue(getField(service, "currentMode") == Mode.NONE, "startModeInternal must not start after destroying=true");
         assertTrue(!wakeLock.isHeld() && !wifiLock.isHeld(), "No locks may remain held after teardown");
         assertTrue(getField(service, "workerThread") == null, "No workerThread may be left running");
 
@@ -301,6 +302,24 @@ public class AudioBridgeServiceTeardownTest {
         assertTrue(audioManager.mode == 1 && audioManager.speakerphoneOn, "Audio routing must be restored");
 
         System.out.println("PASS testOnDestroyDoesNotContendWithInFlightStopBridgeInternal (onDestroy=" + wallMs + " ms)");
+    }
+
+    private static void testAdjustMicGainClampsToBounds() {
+        AudioBridgeService service = new AudioBridgeService();
+
+        float low = service.adjustMicGain(-1000.0f);
+        assertTrue(low == AudioBridgeService.MIC_GAIN_MIN,
+                "adjustMicGain must clamp to MIC_GAIN_MIN (" + AudioBridgeService.MIC_GAIN_MIN + "), got " + low);
+
+        float high = service.adjustMicGain(1000.0f);
+        assertTrue(high == AudioBridgeService.MIC_GAIN_MAX,
+                "adjustMicGain must clamp to MIC_GAIN_MAX (" + AudioBridgeService.MIC_GAIN_MAX + "), got " + high);
+
+        float mid = service.adjustMicGain(-10.0f);
+        assertTrue(mid == AudioBridgeService.MIC_GAIN_MAX - 10.0f,
+                "adjustMicGain within bounds should step accurately, got " + mid);
+
+        System.out.println("PASS testAdjustMicGainClampsToBounds (min=" + low + ", max=" + high + ")");
     }
 
     private static Thread spawnUninterruptibleBlockedThread(

@@ -17,13 +17,6 @@ import android.graphics.RectF;
  */
 final class BloubCloudRenderer {
 
-    // Expression IDs matching NomiFaceView's scheduler
-    static final int EXPR_NONE = 0;
-    static final int EXPR_HAPPY = 1;
-    static final int EXPR_WINK = 2;
-    static final int EXPR_CURIOUS = 3;
-    static final int EXPR_YAWN = 4;
-
     // Bloub official dark-theme blue (#1F87FC) and calm muted slate-blue
     private static final int BODY_R = 31;
     private static final int BODY_G = 135;
@@ -391,7 +384,7 @@ final class BloubCloudRenderer {
         rw *= (1.0f + audioLift * 0.35f);
 
         // Idle micro-expressions (Bloub catalog: smile, curious, wink, drowsy)
-        float happyAmt = Math.max(waveBlend, (activeExpr == EXPR_HAPPY ? exprBlend : 0f));
+        float happyAmt = Math.max(waveBlend, (activeExpr == NomiFaceView.EXPR_HAPPY ? exprBlend : 0f));
         if (happyAmt > 0.01f) {
             gap = lerp(gap, 0.66f, happyAmt);
             lw = lerp(lw, 0.46f, happyAmt);
@@ -405,7 +398,7 @@ final class BloubCloudRenderer {
             rdy = lerp(rdy, -0.050f, happyAmt);
         }
 
-        if (activeExpr == EXPR_WINK && exprBlend > 0.01f) {
+        if (activeExpr == NomiFaceView.EXPR_WINK && exprBlend > 0.01f) {
             gap = lerp(gap, 0.59f, exprBlend);
             // Right eye winks into a cheerful arc; left eye stays bright & slightly lifted
             lh = lerp(lh, 0.48f, exprBlend);
@@ -415,7 +408,7 @@ final class BloubCloudRenderer {
             rdy = lerp(rdy, -0.04f, exprBlend);
         }
 
-        if (activeExpr == EXPR_CURIOUS && exprBlend > 0.01f) {
+        if (activeExpr == NomiFaceView.EXPR_CURIOUS && exprBlend > 0.01f) {
             // Bloub "curious": iconic asymmetric wide + tiny eye!
             gap = lerp(gap, 0.605f, exprBlend);
             if (curiousSign >= 0f) {
@@ -433,7 +426,7 @@ final class BloubCloudRenderer {
             }
         }
 
-        if (activeExpr == EXPR_YAWN && exprBlend > 0.01f) {
+        if (activeExpr == NomiFaceView.EXPR_YAWN && exprBlend > 0.01f) {
             // Bloub "drowsy": soft downward relaxed lids
             gap = lerp(gap, 0.62f, exprBlend);
             lw = lerp(lw, 0.40f, exprBlend);
