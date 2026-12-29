@@ -69,8 +69,10 @@ void testResolveOutputSelection() {
         {L"id-spk", L"Speakers (Realtek)", true},
         {L"id-hdmi", L"HDMI Audio", false},
     };
-    assert(nomi::resolveOutputSelection(noCable, L"") == 0);
-    assert(nomi::resolveOutputSelection(noCable, L"id-missing") == 0);
+    // Without VB-Cable and without an explicitly saved matching device, output safely pauses (-1).
+    assert(nomi::resolveOutputSelection(noCable, L"") == -1);
+    assert(nomi::resolveOutputSelection(noCable, L"id-missing") == -1);
+    assert(nomi::resolveOutputSelection(noCable, L"id-spk") == 0);
     std::printf("[PASS] resolveOutputSelection\n");
 }
 

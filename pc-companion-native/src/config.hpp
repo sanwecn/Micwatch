@@ -16,7 +16,11 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
 #include <windows.h>
+#else
+#include <arpa/inet.h>
 #endif
 
 namespace nomi {
@@ -31,16 +35,24 @@ constexpr int kSpkSliderMax = 20;
 constexpr float kSpkGainMin = 0.2f;
 constexpr float kSpkGainMax = 2.0f;
 
+constexpr uint16_t kWifiPortMin = 1024;
+constexpr uint16_t kWifiPortMax = 65535;
+
 struct AppConfig {
     ModePref mode = ModePref::Auto;
+    BufferPreset bufferPreset = BufferPreset::Balanced;
     std::wstring outputDeviceId;
     std::wstring loopbackDeviceId;
     std::wstring btMac;
+    std::wstring wifiManualIp;
+    uint16_t wifiUplinkPort = UDP_UPLINK_PORT;
+    std::wstring wifiBindIp;
     float micGain = 1.0f;
     float speakerGain = 1.0f;
     bool noiseGate = false;
     bool echoInterlock = true;
     bool trayNoticeShown = false;
+    bool flashOnDisconnect = true;
 };
 
 namespace detail {
@@ -101,6 +113,23 @@ inline ModePref parseModePref(const std::wstring& raw) {
     return ModePref::Auto;
 }
 
+inline const wchar_t* bufferPresetToString(BufferPreset preset) {
+    switch (preset) {
+    case BufferPreset::Low:      return L"low";
+    case BufferPreset::Balanced: return L"balanced";
+    case BufferPreset::Stable:   return L"stable";
+    }
+    return L"balanced";
+}
+
+inline BufferPreset parseBufferPreset(const std::wstring& raw) {
+    std::wstring s = detail::trimWhitespace(raw);
+    if (detail::equalsInsensitive(s, L"low") || s == L"0") return BufferPreset::Low;
+    if (detail::equalsInsensitive(s, L"balanced") || s == L"1") return BufferPreset::Balanced;
+    if (detail::equalsInsensitive(s, L"stable") || s == L"2") return BufferPreset::Stable;
+    return BufferPreset::Balanced;
+}
+
 inline bool parseBoolOrDefault(const std::wstring& raw, bool defaultVal) {
     std::wstring s = detail::trimWhitespace(raw);
     if (s == L"1" || detail::equalsInsensitive(s, L"true") || detail::equalsInsensitive(s, L"yes") ||
@@ -146,6 +175,98 @@ inline std::wstring formatGainValue(float gain) {
     return std::wstring(buf);
 }
 
+inline bool isValidIpv4String(const std::string& ip) {
+    if (ip.empty()) return false;
+    in_addr addr{};
+    return inet_pton(AF_INET, ip.c_str(), &addr) == 1;
+}
+
+inline bool parseOptionalIpv4(const std::wstring& raw, std::wstring& outNormalized) {
+    std::wstring s = detail::trimWhitespace(raw);
+    if (s.empty()) {
+        outNormalized.clear();
+        return true;
+    }
+    std::string ascii;
+    ascii.reserve(s.size());
+    for (wchar_t c : s) {
+        if (c < 0x20 || c > 0x7E) {
+            return false;
+        }
+        ascii.push_back(static_cast<char>(c));
+    }
+    in_addr addr{};
+    if (inet_pton(AF_INET, ascii.c_str(), &addr) != 1) {
+        return false;
+    }
+    char normBuf[INET_ADDRSTRLEN]{};
+    if (!inet_ntop(AF_INET, &addr, normBuf, sizeof(normBuf))) {
+        return false;
+    }
+    outNormalized.assign(normBuf, normBuf + std::char_traits<char>::length(normBuf));
+    return true;
+}
+
+inline std::wstring parseOptionalIpv4OrDefault(const std::wstring& raw) {
+    std::wstring normalized;
+    if (parseOptionalIpv4(raw, normalized)) {
+        return normalized;
+    }
+    return L"";
+}
+
+inline bool parseWifiPort(const std::wstring& raw, uint16_t defaultPort, uint16_t& outPort) {
+    std::wstring s = detail::trimWhitespace(raw);
+    if (s.empty()) {
+        outPort = defaultPort;
+        return true;
+    }
+    uint32_t value = 0;
+    for (wchar_t c : s) {
+        if (c < L'0' || c > L'9') {
+            return false;
+        }
+        value = value * 10u + static_cast<uint32_t>(c - L'0');
+        if (value > static_cast<uint32_t>(kWifiPortMax)) {
+            return false;
+        }
+    }
+    if (value < static_cast<uint32_t>(kWifiPortMin)) {
+        return false;
+    }
+    outPort = static_cast<uint16_t>(value);
+    return true;
+}
+
+inline uint16_t parseWifiPortOrDefault(const std::wstring& raw, uint16_t defaultPort = UDP_UPLINK_PORT) {
+    uint16_t port = defaultPort;
+    if (parseWifiPort(raw, defaultPort, port)) {
+        return port;
+    }
+    return defaultPort;
+}
+
+inline std::string wideAsciiToString(const std::wstring& s) {
+    std::string out;
+    out.reserve(s.size());
+    for (wchar_t c : s) {
+        if (c >= 0x20 && c <= 0x7E) {
+            out.push_back(static_cast<char>(c));
+        }
+    }
+    return out;
+}
+
+inline int resolveBindAdapterSelection(const std::vector<NetAdapterInfo>& adapters, const std::wstring& preferredIp) {
+    if (preferredIp.empty()) return 0; // Index 0 represents "Auto (0.0.0.0)"
+    for (size_t i = 0; i < adapters.size(); ++i) {
+        if (adapters[i].ip == preferredIp) {
+            return static_cast<int>(i) + 1;
+        }
+    }
+    return -1;
+}
+
 inline int resolveOutputSelection(const std::vector<AudioDeviceInfo>& outputs, const std::wstring& preferredId) {
     if (outputs.empty()) return -1;
     if (!preferredId.empty()) {
@@ -155,7 +276,8 @@ inline int resolveOutputSelection(const std::vector<AudioDeviceInfo>& outputs, c
             }
         }
     }
-    int fallback = 0;
+    // Never default to physical speakers when VB-Cable is absent (prevents acoustic feedback).
+    int fallback = -1;
     for (size_t i = 0; i < outputs.size(); ++i) {
         if (containsInsensitive(outputs[i].name, L"cable input")) {
             fallback = static_cast<int>(i);
@@ -218,14 +340,19 @@ inline AppConfig loadAppConfig(const std::wstring& iniPath) {
     };
 
     cfg.mode = parseModePref(readKey(L"mode", L"auto"));
+    cfg.bufferPreset = parseBufferPreset(readKey(L"buffer_preset", L"balanced"));
     cfg.outputDeviceId = detail::trimWhitespace(readKey(L"output_device_id", L""));
     cfg.loopbackDeviceId = detail::trimWhitespace(readKey(L"loopback_device_id", L""));
     cfg.btMac = detail::trimWhitespace(readKey(L"bt_mac", L""));
+    cfg.wifiManualIp = parseOptionalIpv4OrDefault(readKey(L"wifi_manual_ip", L""));
+    cfg.wifiUplinkPort = parseWifiPortOrDefault(readKey(L"wifi_uplink_port", L"19679"), UDP_UPLINK_PORT);
+    cfg.wifiBindIp = parseOptionalIpv4OrDefault(readKey(L"wifi_bind_ip", L""));
     cfg.micGain = parseFloatClamped(readKey(L"mic_gain", L"1.0"), 1.0f, kMicGainMin, kMicGainMax);
     cfg.speakerGain = parseFloatClamped(readKey(L"speaker_gain", L"1.0"), 1.0f, kSpkGainMin, kSpkGainMax);
     cfg.noiseGate = parseBoolOrDefault(readKey(L"noise_gate", L"0"), false);
     cfg.echoInterlock = parseBoolOrDefault(readKey(L"echo_interlock", L"1"), true);
     cfg.trayNoticeShown = parseBoolOrDefault(readKey(L"tray_notice_shown", L"0"), false);
+    cfg.flashOnDisconnect = parseBoolOrDefault(readKey(L"flash_on_disconnect", L"1"), true);
     return cfg;
 }
 
@@ -244,14 +371,19 @@ inline void saveAppConfig(const std::wstring& iniPath, const AppConfig& cfg) {
     };
 
     writeKey(L"mode", modePrefToString(cfg.mode));
+    writeKey(L"buffer_preset", bufferPresetToString(cfg.bufferPreset));
     writeKey(L"output_device_id", cfg.outputDeviceId);
     writeKey(L"loopback_device_id", cfg.loopbackDeviceId);
     writeKey(L"bt_mac", cfg.btMac);
+    writeKey(L"wifi_manual_ip", cfg.wifiManualIp);
+    writeKey(L"wifi_uplink_port", std::to_wstring(cfg.wifiUplinkPort));
+    writeKey(L"wifi_bind_ip", cfg.wifiBindIp);
     writeKey(L"mic_gain", formatGainValue(std::clamp(cfg.micGain, kMicGainMin, kMicGainMax)));
     writeKey(L"speaker_gain", formatGainValue(std::clamp(cfg.speakerGain, kSpkGainMin, kSpkGainMax)));
     writeKey(L"noise_gate", cfg.noiseGate ? L"1" : L"0");
     writeKey(L"echo_interlock", cfg.echoInterlock ? L"1" : L"0");
     writeKey(L"tray_notice_shown", cfg.trayNoticeShown ? L"1" : L"0");
+    writeKey(L"flash_on_disconnect", cfg.flashOnDisconnect ? L"1" : L"0");
 }
 
 #endif // _WIN32

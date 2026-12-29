@@ -7,18 +7,30 @@
 
 #include "transports.hpp"
 #include "config.hpp"
+#include "alert_policy.hpp"
+#include "diagnostics.hpp"
+#include "setup_logic.hpp"
+#include "ui_layout.hpp"
 
 #include <commctrl.h>
 #include <dbt.h>
 #include <dwmapi.h>
+#include <objidl.h>
 #include <shellapi.h>
 #include <uxtheme.h>
 
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <string>
 #include <vector>
+
+namespace Gdiplus {
+using std::max;
+using std::min;
+} // namespace Gdiplus
+#include <gdiplus.h>
 
 namespace {
 
@@ -26,13 +38,18 @@ constexpr wchar_t kWindowClass[] = L"NomiWatchMicNativeWindowClass";
 constexpr wchar_t kMutexName[] = L"Local\\NomiWatchMic_Native_SingleInstance_v2";
 constexpr UINT WM_TRAY_ICON = WM_APP + 1;
 constexpr UINT WM_WAKE_EXISTING = WM_APP + 2;
+constexpr UINT WM_APP_STATE_CHANGED = WM_APP + 3;
+constexpr UINT WM_APP_AUDIO_DEVICES_CHANGED = WM_APP + 4;
 constexpr UINT_PTR TIMER_UI = 1;
+constexpr UINT_PTR TIMER_AUDIO_DEBOUNCE = 2;
+constexpr UINT kAudioDeviceDebounceMs = 300;
+constexpr wchar_t kVbCableDownloadUrl[] = L"https://vb-audio.com/Cable/";
+constexpr wchar_t kAdbDownloadUrl[] = L"https://developer.android.com/tools/releases/platform-tools";
 
 enum ControlIds : int {
     ID_RADIO_AUTO = 101,
     ID_RADIO_USB = 102,
     ID_RADIO_WIFI = 103,
-    ID_RADIO_WIFI_MIC = 118,
     ID_RADIO_BT = 104,
     ID_COMBO_BT = 105,
     ID_COMBO_OUT = 106,
@@ -45,56 +62,275 @@ enum ControlIds : int {
     ID_BTN_MUTE = 115,
     ID_BTN_REFRESH = 116,
     ID_BTN_TRAY = 117,
+    ID_RADIO_WIFI_MIC = 118,
+    ID_COMBO_BUFFER_PRESET = 119,
+    ID_CHK_MONITOR = 120,
+    ID_BTN_EXPORT_DIAG = 121,
+    ID_EDIT_WIFI_IP = 122,
+    ID_EDIT_WIFI_PORT = 123,
+    ID_COMBO_WIFI_BIND = 124,
+    ID_BTN_WIFI_APPLY = 125,
+    ID_BTN_SETUP_RECHECK = 126,
+    ID_BTN_SETUP_VBCABLE = 127,
+    ID_BTN_SETUP_ADB = 128,
+    ID_BTN_SETUP_WIFI = 129,
     ID_TRAY_SHOW = 201,
     ID_TRAY_MUTE = 202,
-    ID_TRAY_EXIT = 203
+    ID_TRAY_EXIT = 203,
+    ID_TRAY_EXPORT_DIAG = 204
 };
 
 // Dark monochrome NOMI palette
-constexpr COLORREF kColBg = RGB(11, 13, 16);       // #0B0D10
-constexpr COLORREF kColCard = RGB(20, 24, 31);     // #14181F
-constexpr COLORREF kColBorder = RGB(36, 43, 54);   // #242B36
-constexpr COLORREF kColText = RGB(234, 244, 255);  // #EAF4FF
-constexpr COLORREF kColSub = RGB(138, 148, 166);   // #8A94A6
+constexpr COLORREF kColBg = RGB(11, 13, 16);             // #0B0D10
+constexpr COLORREF kColCard = RGB(20, 24, 31);           // #14181F
+constexpr COLORREF kColControl = RGB(22, 27, 34);        // #161B22
+constexpr COLORREF kColControlHover = RGB(31, 38, 48);   // #1F2630
+constexpr COLORREF kColControlPressed = RGB(16, 20, 26); // #10141A
+constexpr COLORREF kColDisabledBg = RGB(15, 18, 23);     // #0F1217
+constexpr COLORREF kColDisabledBorder = RGB(28, 33, 42); // #1C212A
+constexpr COLORREF kColDisabledText = RGB(92, 102, 118); // #5C6676
+constexpr COLORREF kColBorder = RGB(36, 43, 54);         // #242B36
+constexpr COLORREF kColBorderControl = RGB(58, 69, 86);  // #3A4556
+constexpr COLORREF kColAccent = RGB(96, 165, 250);       // #60A5FA
+constexpr COLORREF kColAccentMuted = RGB(66, 94, 132);
+constexpr COLORREF kColText = RGB(234, 244, 255);        // #EAF4FF
+constexpr COLORREF kColSub = RGB(138, 148, 166);         // #8A94A6
 constexpr COLORREF kColOk = RGB(96, 224, 152);
 constexpr COLORREF kColWarn = RGB(240, 176, 80);
+constexpr COLORREF kColErr = RGB(255, 118, 118);
+constexpr COLORREF kColBannerBg = RGB(24, 24, 27);
+constexpr COLORREF kColBannerHeader = RGB(36, 31, 23);
+constexpr COLORREF kColBannerBorder = RGB(164, 122, 56);
+constexpr COLORREF kColBannerSep = RGB(56, 48, 36);
 
-struct HeaderGdiCache {
+template <typename Fn>
+Fn getProcAddressTyped(HMODULE mod, const char* name) {
+    if (!mod) return nullptr;
+    FARPROC raw = GetProcAddress(mod, name);
+    if (!raw) return nullptr;
+    return reinterpret_cast<Fn>(reinterpret_cast<void*>(raw));
+}
+
+template <size_t N>
+void copyWideTrunc(wchar_t (&dst)[N], const wchar_t* src) {
+    if (!src) {
+        dst[0] = L'\0';
+        return;
+    }
+    std::wcsncpy(dst, src, N - 1);
+    dst[N - 1] = L'\0';
+}
+
+int scaleDpi(int px96, UINT dpi) {
+    return MulDiv(px96, static_cast<int>(dpi), 96);
+}
+
+float scaleDpiF(float px96, UINT dpi) {
+    return px96 * (static_cast<float>(dpi) / 96.0f);
+}
+
+void enablePerMonitorV2Dpi() {
+    HMODULE hUser32 = GetModuleHandleW(L"user32.dll");
+    using FnSetProcessDpiAwarenessContext = BOOL(WINAPI*)(DPI_AWARENESS_CONTEXT);
+    auto pSetCtx = getProcAddressTyped<FnSetProcessDpiAwarenessContext>(hUser32, "SetProcessDpiAwarenessContext");
+    if (pSetCtx) {
+        if (pSetCtx(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)) {
+            return;
+        }
+        if (pSetCtx(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE)) {
+            return;
+        }
+    }
+    using FnSetProcessDPIAware = BOOL(WINAPI*)();
+    auto pSetAware = getProcAddressTyped<FnSetProcessDPIAware>(hUser32, "SetProcessDPIAware");
+    if (pSetAware) {
+        pSetAware();
+    }
+}
+
+UINT getInitialDpi() {
+    HDC hdc = GetDC(nullptr);
+    UINT dpi = 96;
+    if (hdc) {
+        int px = GetDeviceCaps(hdc, LOGPIXELSX);
+        if (px >= 96) dpi = static_cast<UINT>(px);
+        ReleaseDC(nullptr, hdc);
+    }
+    return dpi;
+}
+
+UINT getWindowDpi(HWND hwnd) {
+    if (hwnd) {
+        HMODULE hUser32 = GetModuleHandleW(L"user32.dll");
+        using FnGetDpiForWindow = UINT(WINAPI*)(HWND);
+        auto pGetDpi = getProcAddressTyped<FnGetDpiForWindow>(hUser32, "GetDpiForWindow");
+        if (pGetDpi) {
+            UINT d = pGetDpi(hwnd);
+            if (d >= 96) return d;
+        }
+    }
+    return getInitialDpi();
+}
+
+void adjustWindowRectForDpi(RECT& rc, DWORD style, DWORD exStyle, UINT dpi) {
+    HMODULE hUser32 = GetModuleHandleW(L"user32.dll");
+    using FnAdjustForDpi = BOOL(WINAPI*)(LPRECT, DWORD, BOOL, DWORD, UINT);
+    auto pAdjust = getProcAddressTyped<FnAdjustForDpi>(hUser32, "AdjustWindowRectExForDpi");
+    if (pAdjust && pAdjust(&rc, style, FALSE, exStyle, dpi)) {
+        return;
+    }
+    AdjustWindowRectEx(&rc, style, FALSE, exStyle);
+}
+
+bool isWindows10Build1903OrLater() {
+    HMODULE hNtdll = GetModuleHandleW(L"ntdll.dll");
+    if (!hNtdll) return false;
+    using FnRtlGetVersion = LONG(WINAPI*)(OSVERSIONINFOW*);
+    auto pRtlGetVersion = getProcAddressTyped<FnRtlGetVersion>(hNtdll, "RtlGetVersion");
+    if (!pRtlGetVersion) return false;
+    OSVERSIONINFOW osvi{};
+    osvi.dwOSVersionInfoSize = sizeof(osvi);
+    if (pRtlGetVersion(&osvi) != 0) return false;
+    return (osvi.dwMajorVersion > 10) ||
+           (osvi.dwMajorVersion == 10 && osvi.dwBuildNumber >= 18362);
+}
+
+void enableDarkModeForApp() {
+    if (!isWindows10Build1903OrLater()) return;
+    HMODULE hUxTheme = GetModuleHandleW(L"uxtheme.dll");
+    if (!hUxTheme) {
+        hUxTheme = LoadLibraryExW(L"uxtheme.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    }
+    if (!hUxTheme) return;
+
+    using FnSetPreferredAppMode = int(WINAPI*)(int);
+    using FnFlushMenuThemes = void(WINAPI*)();
+    auto pSetPreferredAppMode = getProcAddressTyped<FnSetPreferredAppMode>(hUxTheme, MAKEINTRESOURCEA(135));
+    auto pFlushMenuThemes = getProcAddressTyped<FnFlushMenuThemes>(hUxTheme, MAKEINTRESOURCEA(136));
+    if (pSetPreferredAppMode) {
+        pSetPreferredAppMode(2); // ForceDark
+    }
+    if (pFlushMenuThemes) {
+        pFlushMenuThemes();
+    }
+}
+
+void enableDarkModeForWindow(HWND hwnd) {
+    if (!hwnd || !isWindows10Build1903OrLater()) return;
+    HMODULE hUxTheme = GetModuleHandleW(L"uxtheme.dll");
+    if (!hUxTheme) return;
+    using FnAllowDarkModeForWindow = BOOL(WINAPI*)(HWND, BOOL);
+    auto pAllow = getProcAddressTyped<FnAllowDarkModeForWindow>(hUxTheme, MAKEINTRESOURCEA(133));
+    if (pAllow) {
+        pAllow(hwnd, TRUE);
+    }
+}
+
+Gdiplus::Color toGpColor(COLORREF c, BYTE alpha = 255) {
+    return Gdiplus::Color(alpha, GetRValue(c), GetGValue(c), GetBValue(c));
+}
+
+void addRoundedRectPath(Gdiplus::GraphicsPath& path, float x, float y, float w, float h, float radius) {
+    if (w <= 0.0f || h <= 0.0f) return;
+    float r = std::min(radius, std::min(w, h) * 0.5f);
+    if (r <= 0.25f) {
+        path.AddRectangle(Gdiplus::RectF(x, y, w, h));
+        return;
+    }
+    float d = r * 2.0f;
+    path.AddArc(x, y, d, d, 180.0f, 90.0f);
+    path.AddArc(x + w - d, y, d, d, 270.0f, 90.0f);
+    path.AddArc(x + w - d, y + h - d, d, d, 0.0f, 90.0f);
+    path.AddArc(x, y + h - d, d, d, 90.0f, 90.0f);
+    path.CloseFigure();
+}
+
+struct OffscreenBuffer {
     HDC memDc = nullptr;
     HBITMAP bmp = nullptr;
     HGDIOBJ oldBmp = nullptr;
     int width = 0;
     int height = 0;
 
-    HPEN hPenBorder = nullptr;
-    HBRUSH hBrFace = nullptr;
-    HPEN hPenRing = nullptr;
-    int ringPenWidth = 0;
-    COLORREF ringPenCol = 0;
+    HDC ensure(HDC refDc, int w, int h) {
+        if (!refDc || w <= 0 || h <= 0) return nullptr;
+        if (!memDc) {
+            memDc = CreateCompatibleDC(refDc);
+            if (!memDc) return nullptr;
+        }
+        if (!bmp || width != w || height != h) {
+            if (bmp) {
+                if (oldBmp) {
+                    SelectObject(memDc, oldBmp);
+                    oldBmp = nullptr;
+                }
+                DeleteObject(bmp);
+                bmp = nullptr;
+                width = 0;
+                height = 0;
+            }
+            HBITMAP newBmp = CreateCompatibleBitmap(refDc, w, h);
+            if (!newBmp) return nullptr;
+            HGDIOBJ prevBmp = SelectObject(memDc, newBmp);
+            if (!prevBmp || prevBmp == HGDI_ERROR) {
+                DeleteObject(newBmp);
+                return nullptr;
+            }
+            bmp = newBmp;
+            oldBmp = prevBmp;
+            width = w;
+            height = h;
+        }
+        return memDc;
+    }
 
-    HBRUSH hBrEyeMuted = nullptr;
-    HPEN hPenEyeMuted = nullptr;
-    HBRUSH hBrEyeConnected = nullptr;
-    HPEN hPenEyeConnected = nullptr;
-    HBRUSH hBrEyeIdle = nullptr;
-    HPEN hPenEyeIdle = nullptr;
+    void release() {
+        if (memDc) {
+            if (oldBmp) {
+                SelectObject(memDc, oldBmp);
+                oldBmp = nullptr;
+            }
+            if (bmp) {
+                DeleteObject(bmp);
+                bmp = nullptr;
+            }
+            DeleteDC(memDc);
+            memDc = nullptr;
+        }
+        width = 0;
+        height = 0;
+    }
+};
 
-    HBRUSH hBrBarTrack = nullptr;
-    HBRUSH hBrBarMicMuted = nullptr;
-    HBRUSH hBrBarMicActive = nullptr;
-    HBRUSH hBrBarSpk = nullptr;
+enum class FontKind { Normal, Bold, Small };
+
+struct ControlMeta {
+    HWND hwnd = nullptr;
+    FontKind font = FontKind::Normal;
+    bool isCombo = false;
 };
 
 struct AppState {
     HWND hwnd = nullptr;
     HINSTANCE hInst = nullptr;
-    HICON hIcon = nullptr;
+    UINT dpi = 96;
+    bool gdiplusOk = false;
+
+    HICON hIconIdle = nullptr;
+    HICON hIconConnected = nullptr;
+    HICON hIconMuted = nullptr;
+    HICON hIconLowBattery = nullptr;
+
     HFONT hFont = nullptr;
     HFONT hFontBold = nullptr;
     HFONT hFontSmall = nullptr;
     HBRUSH hBrBg = nullptr;
     HBRUSH hBrCard = nullptr;
-    HeaderGdiCache headerGdi;
+    HBRUSH hBrControl = nullptr;
+    HBRUSH hBrControlHover = nullptr;
+    OffscreenBuffer headerGdi;
+    OffscreenBuffer bannerGdi;
+
     NOTIFYICONDATAW nid{};
     bool trayAdded = false;
     bool uiVisible = true;
@@ -112,23 +348,68 @@ struct AppState {
     std::vector<nomi::AudioDeviceInfo> outputs;
     std::vector<nomi::AudioDeviceInfo> loopbacks;
     std::vector<nomi::BtDeviceInfo> btDevices;
+    std::vector<nomi::NetAdapterInfo> netAdapters;
+    std::vector<std::wstring> bindComboIps;
+    bool outputHasPlaceholder = false;
 
     nomi::EngineStatus lastStatus;
+    nomi::TrayAlertPolicy alertPolicy;
+    nomi::TrayIconState trayIconState = nomi::TrayIconState::Idle;
+    std::wstring trayTooltip;
+    std::wstring lastConnectedTransport;
+    std::wstring lastBtnMuteText;
+    int lastBtnMuteEnabled = -1;
+
+    std::wstring validationHint;
+    ULONGLONG validationHintUntilMs = 0;
+
     float animPhase = 0.0f;
     float smoothMic = 0.0f;
     float smoothSpk = 0.0f;
 
-    // Controls
-    HWND cbBt = nullptr, cbOut = nullptr, cbLoop = nullptr;
-    HWND slMic = nullptr, slSpk = nullptr;
-    HWND lblMicVal = nullptr, lblSpkVal = nullptr;
-    HWND chkGate = nullptr, chkEcho = nullptr, chkAutostart = nullptr;
+    // Adaptive layout state (96-DPI logical coordinates, scaled to app.dpi)
+    bool layoutInitialized = false;
+    UINT layoutDpi = 96;
+    nomi::ModePref layoutMode = nomi::ModePref::Auto;
+    bool layoutDuplexActive = false;
+    nomi::SetupBannerState bannerState;
+    bool lastBannerUsbPresent = false;
+    nomi::WindowLayout currentLayout;
+
+    // Controls metadata (for font & DPI updates)
+    std::vector<ControlMeta> controls;
+
+    // Setup banner buttons
+    HWND btnSetupRecheck = nullptr, btnSetupVbCable = nullptr, btnSetupAdb = nullptr, btnSetupWifi = nullptr;
+
+    // Mode controls
+    HWND lblModeTitle = nullptr;
+    HWND rbAuto = nullptr, rbUsb = nullptr, rbWifi = nullptr, rbWifiMic = nullptr, rbBt = nullptr;
+
+    // Bluetooth controls
+    HWND lblBt = nullptr, cbBt = nullptr;
+
+    // Wi-Fi settings controls
+    HWND lblWifiIp = nullptr, edWifiIp = nullptr;
+    HWND lblWifiPort = nullptr, edWifiPort = nullptr;
+    HWND btnWifiApply = nullptr;
+    HWND lblWifiBind = nullptr, cbWifiBind = nullptr;
+
+    // Audio controls
+    HWND lblAudioTitle = nullptr;
+    HWND lblOut = nullptr, cbOut = nullptr;
+    HWND lblLoop = nullptr, cbLoop = nullptr;
+    HWND lblBufferPreset = nullptr, cbBufferPreset = nullptr;
+    HWND lblMic = nullptr, slMic = nullptr, lblMicVal = nullptr;
+    HWND lblSpk = nullptr, slSpk = nullptr, lblSpkVal = nullptr;
+    HWND chkGate = nullptr, chkEcho = nullptr, chkAutostart = nullptr, chkMonitor = nullptr;
+    HWND btnMute = nullptr, btnRefresh = nullptr, btnExportDiag = nullptr, btnTray = nullptr;
 };
 
 AppState* g_app = nullptr;
 
-// Programmatic monochrome NOMI 32x32 ARGB icon (zero Pillow / zero .ico file!)
-HICON createNomiIcon() {
+// Programmatic 4-state NOMI 32x32 ARGB icon (zero Pillow / zero .ico file!)
+HICON createNomiIcon(nomi::TrayIconState state = nomi::TrayIconState::Idle) {
     constexpr int W = 32, H = 32;
     BITMAPV5HEADER bi{};
     bi.bV5Size = sizeof(bi);
@@ -148,7 +429,34 @@ HICON createNomiIcon() {
                                       reinterpret_cast<void**>(&px), nullptr, 0);
     HBITMAP hMask = CreateBitmap(W, H, 1, 1, nullptr);
     ReleaseDC(nullptr, hdc);
-    if (!hColor || !px) return LoadIconW(nullptr, IDI_APPLICATION);
+    if (!hColor || !px) {
+        if (hColor) DeleteObject(hColor);
+        if (hMask) DeleteObject(hMask);
+        return LoadIconW(nullptr, IDI_APPLICATION);
+    }
+
+    uint32_t ringCol = 0xFFEAF4FF;
+    uint32_t eyeCol = 0xFFFFFFFF;
+    bool closedEyes = false;
+    switch (state) {
+    case nomi::TrayIconState::Idle:
+        ringCol = 0xFFEAF4FF; // Monochrome NOMI halo
+        eyeCol = 0xFFFFFFFF;
+        break;
+    case nomi::TrayIconState::Connected:
+        ringCol = 0xFF60E098; // Active green halo
+        eyeCol = 0xFFFFFFFF;
+        break;
+    case nomi::TrayIconState::Muted:
+        ringCol = 0xFF69707D; // Muted gray halo
+        eyeCol = 0xFF9AA4B4;
+        closedEyes = true;
+        break;
+    case nomi::TrayIconState::LowBattery:
+        ringCol = 0xFFF0B050; // Low-battery amber halo
+        eyeCol = 0xFFFFE4B5;
+        break;
+    }
 
     for (int y = 0; y < H; ++y) {
         for (int x = 0; x < W; ++x) {
@@ -157,15 +465,18 @@ HICON createNomiIcon() {
             float r = std::sqrt(dx * dx + dy * dy);
             uint32_t col = 0x00000000;
             if (r <= 15.0f) {
-                col = 0xFF0B0D10; // Deep OLED black background circle
+                col = 0xFF0B0D10; // Deep OLED black circle
                 if (r >= 12.2f && r <= 14.3f) {
-                    col = 0xFFEAF4FF; // Glowing monochrome halo ring
+                    col = ringCol;
                 }
-                // Left & right NOMI capsule eyes
-                bool leftEye = (std::fabs(dx + 4.5f) <= 1.8f && std::fabs(dy + 0.5f) <= 3.6f);
-                bool rightEye = (std::fabs(dx - 4.5f) <= 1.8f && std::fabs(dy + 0.5f) <= 3.6f);
+                bool leftEye = closedEyes
+                    ? (std::fabs(dx + 4.5f) <= 2.6f && std::fabs(dy + 0.5f) <= 1.1f)
+                    : (std::fabs(dx + 4.5f) <= 1.8f && std::fabs(dy + 0.5f) <= 3.6f);
+                bool rightEye = closedEyes
+                    ? (std::fabs(dx - 4.5f) <= 2.6f && std::fabs(dy + 0.5f) <= 1.1f)
+                    : (std::fabs(dx - 4.5f) <= 1.8f && std::fabs(dy + 0.5f) <= 3.6f);
                 if (leftEye || rightEye) {
-                    col = 0xFFFFFFFF;
+                    col = eyeCol;
                 }
             }
             px[y * W + x] = col;
@@ -180,6 +491,16 @@ HICON createNomiIcon() {
     DeleteObject(hColor);
     DeleteObject(hMask);
     return hIcon ? hIcon : LoadIconW(nullptr, IDI_APPLICATION);
+}
+
+HICON trayIconHandleForState(const AppState& app, nomi::TrayIconState state) {
+    switch (state) {
+    case nomi::TrayIconState::Connected:  return app.hIconConnected ? app.hIconConnected : app.hIconIdle;
+    case nomi::TrayIconState::Muted:      return app.hIconMuted ? app.hIconMuted : app.hIconIdle;
+    case nomi::TrayIconState::LowBattery: return app.hIconLowBattery ? app.hIconLowBattery : app.hIconIdle;
+    case nomi::TrayIconState::Idle:
+    default:                              return app.hIconIdle;
+    }
 }
 
 bool isAutostartEnabled() {
@@ -225,12 +546,70 @@ void flushDirtyConfig(AppState& app) {
     }
 }
 
+void applyWifiConfigToEngine(AppState& app) {
+    app.engine.setWifiConfig(
+        nomi::wideAsciiToString(app.config.wifiManualIp),
+        app.config.wifiUplinkPort,
+        nomi::wideAsciiToString(app.config.wifiBindIp));
+}
+
 void applyConfigToEngine(AppState& app) {
     app.engine.setMode(app.config.mode);
+    app.engine.setBufferPreset(app.config.bufferPreset);
     app.engine.setMicGain(app.config.micGain);
     app.engine.setSpeakerGain(app.config.speakerGain);
     app.engine.setNoiseGate(app.config.noiseGate);
     app.engine.setEchoInterlock(app.config.echoInterlock);
+    applyWifiConfigToEngine(app);
+}
+
+void invalidateHeaderArea(AppState& app) {
+    if (!app.hwnd || !app.uiVisible) return;
+    RECT rc{};
+    GetClientRect(app.hwnd, &rc);
+    rc.bottom = scaleDpi(app.currentLayout.headerHeight + 4, app.dpi);
+    InvalidateRect(app.hwnd, &rc, FALSE);
+}
+
+void setValidationHint(AppState& app, const std::wstring& hint) {
+    app.validationHint = hint;
+    app.validationHintUntilMs = hint.empty() ? 0 : (GetTickCount64() + 6000ULL);
+    invalidateHeaderArea(app);
+}
+
+void applyManualWifiSettingsFromUi(AppState& app) {
+    wchar_t ipBuf[128]{};
+    wchar_t portBuf[32]{};
+    GetWindowTextW(app.edWifiIp, ipBuf, static_cast<int>(sizeof(ipBuf) / sizeof(ipBuf[0])));
+    GetWindowTextW(app.edWifiPort, portBuf, static_cast<int>(sizeof(portBuf) / sizeof(portBuf[0])));
+
+    std::wstring parsedIp;
+    if (!nomi::parseOptionalIpv4(ipBuf, parsedIp)) {
+        setValidationHint(app, L"提示: 无效 IPv4 地址，请输入如 192.168.1.50 或留空自动搜索");
+        return;
+    }
+
+    uint16_t parsedPort = nomi::UDP_UPLINK_PORT;
+    if (!nomi::parseWifiPort(portBuf, nomi::UDP_UPLINK_PORT, parsedPort)) {
+        setValidationHint(app, L"提示: 端口无效，请输入 1024-65535（默认 19679）");
+        return;
+    }
+
+    int selBind = static_cast<int>(SendMessageW(app.cbWifiBind, CB_GETCURSEL, 0, 0));
+    std::wstring selectedBindIp = (selBind >= 0 && static_cast<size_t>(selBind) < app.bindComboIps.size())
+                                ? app.bindComboIps[selBind]
+                                : app.config.wifiBindIp;
+
+    app.config.wifiManualIp = parsedIp;
+    app.config.wifiUplinkPort = parsedPort;
+    app.config.wifiBindIp = selectedBindIp;
+
+    SetWindowTextW(app.edWifiIp, parsedIp.c_str());
+    SetWindowTextW(app.edWifiPort, std::to_wstring(parsedPort).c_str());
+    setValidationHint(app, L"");
+
+    applyWifiConfigToEngine(app);
+    saveConfig(app);
 }
 
 void handleGainSliderScroll(AppState& app, HWND slider, HWND valueLabel,
@@ -249,41 +628,457 @@ void handleGainSliderScroll(AppState& app, HWND slider, HWND valueLabel,
     }
 }
 
-bool modePrefForRadioControl(int id, nomi::ModePref& outMode) {
-    switch (id) {
-    case ID_RADIO_AUTO:     outMode = nomi::ModePref::Auto;      return true;
-    case ID_RADIO_USB:      outMode = nomi::ModePref::Usb;       return true;
-    case ID_RADIO_WIFI:     outMode = nomi::ModePref::Wifi;      return true;
-    case ID_RADIO_WIFI_MIC: outMode = nomi::ModePref::WifiMic;   return true;
-    case ID_RADIO_BT:       outMode = nomi::ModePref::Bluetooth; return true;
-    default:                return false;
-    }
-}
-
-bool handleModeRadioCommand(AppState& app, int id, int code) {
-    nomi::ModePref mode = nomi::ModePref::Auto;
-    if (!modePrefForRadioControl(id, mode)) return false;
-    if (code == BN_CLICKED) {
-        app.config.mode = mode;
-        app.engine.setMode(mode);
-        saveConfig(app);
-    }
-    return true;
-}
-
 void showFirstTrayNotice(AppState& app) {
     if (!app.trayAdded || app.config.trayNoticeShown) return;
     NOTIFYICONDATAW info = app.nid;
     info.uFlags = NIF_INFO;
     info.dwInfoFlags = NIIF_INFO;
-    wcscpy_s(info.szInfoTitle, L"Micwatch 已最小化到托盘");
-    wcscpy_s(info.szInfo, L"应用仍在后台运行。单击托盘图标可重新打开窗口，右键托盘图标可选择退出。");
+    copyWideTrunc(info.szInfoTitle, L"Micwatch 已最小化到托盘");
+    copyWideTrunc(info.szInfo, L"应用仍在后台运行。单击托盘图标可重新打开窗口，右键托盘图标可选择退出。");
     Shell_NotifyIconW(NIM_MODIFY, &info);
     app.config.trayNoticeShown = true;
     saveConfig(app);
 }
 
+void showTrayWarningBalloon(AppState& app, const wchar_t* title, const wchar_t* body) {
+    if (!app.trayAdded) return;
+    NOTIFYICONDATAW info = app.nid;
+    info.uFlags = NIF_INFO;
+    info.dwInfoFlags = NIIF_WARNING;
+    copyWideTrunc(info.szInfoTitle, title);
+    copyWideTrunc(info.szInfo, body);
+    Shell_NotifyIconW(NIM_MODIFY, &info);
+}
+
+void syncTrayVisuals(AppState& app, const nomi::EngineStatus& st, nomi::TrayIconState iconState) {
+    if (!app.trayAdded) return;
+    std::wstring nextTip = nomi::formatTrayTooltip(st);
+    bool iconChanged = (iconState != app.trayIconState);
+    bool tipChanged = (nextTip != app.trayTooltip);
+    if (!iconChanged && !tipChanged) return;
+
+    app.trayIconState = iconState;
+    app.trayTooltip = nextTip;
+    app.nid.hIcon = trayIconHandleForState(app, iconState);
+    copyWideTrunc(app.nid.szTip, app.trayTooltip.c_str());
+
+    NOTIFYICONDATAW upd = app.nid;
+    upd.uFlags = 0;
+    if (iconChanged) upd.uFlags |= NIF_ICON;
+    if (tipChanged) upd.uFlags |= NIF_TIP;
+    Shell_NotifyIconW(NIM_MODIFY, &upd);
+}
+
+void flashWindowOnDisconnect(AppState& app) {
+    if (!app.config.flashOnDisconnect || !app.hwnd) return;
+    // Only flash when the main window is visible and not already active in foreground
+    if (!IsWindowVisible(app.hwnd) || GetForegroundWindow() == app.hwnd) return;
+    FLASHWINFO fwi{};
+    fwi.cbSize = sizeof(fwi);
+    fwi.hwnd = app.hwnd;
+    fwi.dwFlags = FLASHW_ALL;
+    fwi.uCount = 5;
+    fwi.dwTimeout = 0;
+    FlashWindowEx(&fwi);
+}
+
+std::string wideToUtf8(const std::wstring& s) {
+    if (s.empty()) return "";
+    int len = WideCharToMultiByte(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), nullptr, 0, nullptr, nullptr);
+    if (len <= 0) return "";
+    std::string out(static_cast<size_t>(len), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), out.data(), len, nullptr, nullptr);
+    return out;
+}
+
+bool copyTextToClipboard(HWND hwnd, const std::wstring& text) {
+    if (!OpenClipboard(hwnd)) return false;
+    EmptyClipboard();
+    size_t bytes = (text.size() + 1) * sizeof(wchar_t);
+    HGLOBAL hMem = GlobalAlloc(GMEM_MOVEABLE, bytes);
+    if (!hMem) {
+        CloseClipboard();
+        return false;
+    }
+    void* dst = GlobalLock(hMem);
+    if (!dst) {
+        GlobalFree(hMem);
+        CloseClipboard();
+        return false;
+    }
+    std::memcpy(dst, text.c_str(), bytes);
+    GlobalUnlock(hMem);
+    if (!SetClipboardData(CF_UNICODETEXT, hMem)) {
+        GlobalFree(hMem);
+        CloseClipboard();
+        return false;
+    }
+    CloseClipboard();
+    return true;
+}
+
+std::wstring findDeviceNameById(const std::vector<nomi::AudioDeviceInfo>& devices, const std::wstring& id) {
+    if (id.empty()) return L"(Paused / None)";
+    for (const auto& d : devices) {
+        if (d.id == id) return d.name;
+    }
+    return L"(Unknown Device)";
+}
+
+void exportDiagnosticsReport(AppState& app) {
+    nomi::EngineStatus st = app.engine.getStatus();
+    nomi::DiagReportContext ctx;
+    ctx.mode = app.config.mode;
+    ctx.vbcableFound = st.vbcableFound;
+    ctx.outputDeviceName = findDeviceNameById(app.outputs, app.activeOutputId);
+    ctx.loopbackDeviceName = app.activeLoopbackId.empty()
+        ? L"(System Default)"
+        : findDeviceNameById(app.loopbacks, app.activeLoopbackId);
+    ctx.connected = st.connected;
+    ctx.transport = st.transport;
+    ctx.detail = st.detail;
+    ctx.diagnosticDetail = st.diagnosticDetail;
+    ctx.lastErrorCode = st.errorCode;
+    ctx.lastErrorSummary = st.errorSummary;
+
+    std::wstring report = nomi::formatDiagnosticReport(ctx, app.engine.getDiagnosticEvents());
+    bool copied = copyTextToClipboard(app.hwnd, report);
+
+    std::wstring outPath = nomi::getConfigDir() + L"\\micwatch_diagnostics.txt";
+    bool saved = false;
+    std::string utf8 = wideToUtf8(report);
+    HANDLE hFile = CreateFileW(outPath.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr,
+                               CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hFile != INVALID_HANDLE_VALUE) {
+        DWORD written = 0;
+        saved = WriteFile(hFile, utf8.data(), static_cast<DWORD>(utf8.size()), &written, nullptr) != 0
+             && written == static_cast<DWORD>(utf8.size());
+        CloseHandle(hFile);
+    }
+
+    std::wstring msg;
+    if (copied && saved) {
+        msg = L"诊断报告已复制到剪贴板，并已保存至:\n" + outPath;
+    } else if (copied) {
+        msg = L"诊断报告已复制到剪贴板。";
+    } else if (saved) {
+        msg = L"诊断报告已保存至:\n" + outPath;
+    } else {
+        msg = L"导出诊断报告失败，请检查权限或重试。";
+    }
+
+    if (app.uiVisible) {
+        MessageBoxW(app.hwnd, msg.c_str(), L"Micwatch 诊断报告",
+                    MB_OK | ((copied || saved) ? MB_ICONINFORMATION : MB_ICONWARNING));
+    } else if (app.trayAdded) {
+        NOTIFYICONDATAW info = app.nid;
+        info.uFlags = NIF_INFO;
+        info.dwInfoFlags = (copied || saved) ? NIIF_INFO : NIIF_WARNING;
+        copyWideTrunc(info.szInfoTitle, L"Micwatch 诊断报告");
+        copyWideTrunc(info.szInfo, msg.c_str());
+        Shell_NotifyIconW(NIM_MODIFY, &info);
+    }
+}
+
+void disableLocalMonitor(AppState& app) {
+    if (app.chkMonitor) {
+        SendMessageW(app.chkMonitor, BM_SETCHECK, BST_UNCHECKED, 0);
+    }
+    app.engine.setLocalMonitor(false);
+}
+
+void createFontsForDpi(UINT dpi, HFONT& outNormal, HFONT& outBold, HFONT& outSmall) {
+    outNormal = CreateFontW(-scaleDpi(14, dpi), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                            OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+                            DEFAULT_PITCH | FF_SWISS, L"Microsoft YaHei UI");
+    outBold = CreateFontW(-scaleDpi(15, dpi), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                          OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+                          DEFAULT_PITCH | FF_SWISS, L"Microsoft YaHei UI");
+    outSmall = CreateFontW(-scaleDpi(12, dpi), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                           OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+                           DEFAULT_PITCH | FF_SWISS, L"Microsoft YaHei UI");
+}
+
+void updateControlFontsForDpi(AppState& app, UINT dpi) {
+    HFONT newFont = nullptr;
+    HFONT newFontBold = nullptr;
+    HFONT newFontSmall = nullptr;
+    createFontsForDpi(dpi, newFont, newFontBold, newFontSmall);
+
+    HFONT oldFont = app.hFont;
+    HFONT oldFontBold = app.hFontBold;
+    HFONT oldFontSmall = app.hFontSmall;
+
+    if (newFont) app.hFont = newFont;
+    if (newFontBold) app.hFontBold = newFontBold;
+    if (newFontSmall) app.hFontSmall = newFontSmall;
+
+    for (const auto& meta : app.controls) {
+        if (!meta.hwnd) continue;
+        HFONT f = app.hFont;
+        if (meta.font == FontKind::Bold) f = app.hFontBold;
+        else if (meta.font == FontKind::Small) f = app.hFontSmall;
+        SendMessageW(meta.hwnd, WM_SETFONT, reinterpret_cast<WPARAM>(f), FALSE);
+        if (meta.isCombo) {
+            SendMessageW(meta.hwnd, CB_SETITEMHEIGHT, static_cast<WPARAM>(-1), scaleDpi(20, dpi));
+            SendMessageW(meta.hwnd, CB_SETITEMHEIGHT, 0, scaleDpi(24, dpi));
+        }
+    }
+
+    if (oldFont && oldFont != app.hFont) DeleteObject(oldFont);
+    if (oldFontBold && oldFontBold != app.hFontBold) DeleteObject(oldFontBold);
+    if (oldFontSmall && oldFontSmall != app.hFontSmall) DeleteObject(oldFontSmall);
+}
+
+HWND getActiveModeRadio(const AppState& app) {
+    switch (app.config.mode) {
+    case nomi::ModePref::Auto:      return app.rbAuto;
+    case nomi::ModePref::Usb:       return app.rbUsb;
+    case nomi::ModePref::Wifi:      return app.rbWifi;
+    case nomi::ModePref::WifiMic:   return app.rbWifiMic;
+    case nomi::ModePref::Bluetooth: return app.rbBt;
+    }
+    return app.rbAuto;
+}
+
+bool isWindowOrChildFocused(HWND target, HWND focused) {
+    return target != nullptr && focused != nullptr && (focused == target || IsChild(target, focused));
+}
+
+void applyAdaptiveLayout(AppState& app, bool force = false, const RECT* dpiSuggested = nullptr) {
+    if (!app.hwnd) return;
+    const bool duplex = app.lastStatus.duplexActive;
+    const nomi::SetupBannerState nextBanner = nomi::computeSetupBannerState(
+        app.config.mode, app.lastStatus.vbcableFound, app.lastStatus.adbMissing);
+
+    bool usbPresentChanged = nextBanner.needAdb && (app.lastStatus.usbHardwarePresent != app.lastBannerUsbPresent);
+    bool dpiChanged = (app.layoutDpi != app.dpi);
+
+    if (!force && app.layoutInitialized &&
+        !dpiChanged &&
+        app.layoutMode == app.config.mode &&
+        app.layoutDuplexActive == duplex &&
+        app.bannerState == nextBanner) {
+        if (usbPresentChanged && app.uiVisible) {
+            app.lastBannerUsbPresent = app.lastStatus.usbHardwarePresent;
+            RECT rBanner{
+                scaleDpi(14, app.dpi),
+                scaleDpi(app.currentLayout.bannerTop, app.dpi),
+                scaleDpi(nomi::kClientWidth - 14, app.dpi),
+                scaleDpi(app.currentLayout.bannerTop + app.currentLayout.bannerHeight, app.dpi)
+            };
+            InvalidateRect(app.hwnd, &rBanner, FALSE);
+        }
+        return;
+    }
+
+    const nomi::WindowLayout layout = nomi::computeWindowLayout(app.config.mode, duplex, nextBanner);
+    app.layoutInitialized = true;
+    app.layoutDpi = app.dpi;
+    app.layoutMode = app.config.mode;
+    app.layoutDuplexActive = duplex;
+    app.bannerState = nextBanner;
+    app.lastBannerUsbPresent = app.lastStatus.usbHardwarePresent;
+    app.currentLayout = layout;
+
+    if (dpiChanged) {
+        updateControlFontsForDpi(app, app.dpi);
+    }
+
+    // Move keyboard focus to active mode radio before hiding any focused control
+    HWND focused = GetFocus();
+    if (focused && IsWindowVisible(app.hwnd)) {
+        bool hidingFocused = false;
+        if (!layout.showBanner) {
+            hidingFocused = hidingFocused || isWindowOrChildFocused(app.btnSetupRecheck, focused);
+        }
+        if (!layout.showBannerVbCable) {
+            hidingFocused = hidingFocused || isWindowOrChildFocused(app.btnSetupVbCable, focused);
+        }
+        if (!layout.showBannerAdb) {
+            hidingFocused = hidingFocused ||
+                isWindowOrChildFocused(app.btnSetupAdb, focused) ||
+                isWindowOrChildFocused(app.btnSetupWifi, focused);
+        }
+        if (!layout.showBt) {
+            hidingFocused = hidingFocused ||
+                isWindowOrChildFocused(app.cbBt, focused) ||
+                isWindowOrChildFocused(app.lblBt, focused);
+        }
+        if (!layout.showWifi) {
+            hidingFocused = hidingFocused ||
+                isWindowOrChildFocused(app.edWifiIp, focused) ||
+                isWindowOrChildFocused(app.edWifiPort, focused) ||
+                isWindowOrChildFocused(app.btnWifiApply, focused) ||
+                isWindowOrChildFocused(app.cbWifiBind, focused);
+        }
+        if (!layout.showSpeaker) {
+            hidingFocused = hidingFocused ||
+                isWindowOrChildFocused(app.cbLoop, focused) ||
+                isWindowOrChildFocused(app.lblLoop, focused) ||
+                isWindowOrChildFocused(app.slSpk, focused) ||
+                isWindowOrChildFocused(app.lblSpk, focused) ||
+                isWindowOrChildFocused(app.lblSpkVal, focused) ||
+                isWindowOrChildFocused(app.chkEcho, focused);
+        }
+        if (hidingFocused) {
+            HWND targetRadio = getActiveModeRadio(app);
+            if (targetRadio) {
+                SetFocus(targetRadio);
+            }
+        }
+    }
+
+    const UINT dpi = app.dpi;
+    const bool visible = (IsWindowVisible(app.hwnd) != FALSE);
+    if (visible) {
+        SendMessageW(app.hwnd, WM_SETREDRAW, FALSE, 0);
+    }
+
+    HDWP hdwp = BeginDeferWindowPos(40);
+    auto place = [&](HWND ctl, const nomi::UiRect& r, bool show) {
+        if (!ctl) return;
+        UINT flags = SWP_NOZORDER | SWP_NOACTIVATE
+                   | (show ? SWP_SHOWWINDOW : (SWP_NOMOVE | SWP_NOSIZE | SWP_HIDEWINDOW));
+        int sx = scaleDpi(r.x, dpi);
+        int sy = scaleDpi(r.y, dpi);
+        int sw = scaleDpi(r.w, dpi);
+        int sh = scaleDpi(r.h, dpi);
+        if (hdwp) {
+            HDWP next = DeferWindowPos(hdwp, ctl, nullptr, sx, sy, sw, sh, flags);
+            if (next) {
+                hdwp = next;
+                return;
+            }
+            hdwp = nullptr;
+        }
+        SetWindowPos(ctl, nullptr, sx, sy, sw, sh, flags);
+    };
+
+    place(app.btnSetupRecheck, layout.btnSetupRecheck, layout.showBanner);
+    place(app.btnSetupVbCable, layout.btnSetupVbCable, layout.showBannerVbCable);
+    place(app.btnSetupAdb, layout.btnSetupAdb, layout.showBannerAdb);
+    place(app.btnSetupWifi, layout.btnSetupWifi, layout.showBannerAdb);
+
+    place(app.lblModeTitle, layout.lblModeTitle, true);
+    place(app.rbAuto, layout.rbAuto, true);
+    place(app.rbUsb, layout.rbUsb, true);
+    place(app.rbWifi, layout.rbWifi, true);
+    place(app.rbWifiMic, layout.rbWifiMic, true);
+    place(app.rbBt, layout.rbBt, true);
+
+    place(app.lblBt, layout.lblBt, layout.showBt);
+    place(app.cbBt, layout.cbBt, layout.showBt);
+
+    place(app.lblWifiIp, layout.lblWifiIp, layout.showWifi);
+    place(app.edWifiIp, layout.edWifiIp, layout.showWifi);
+    place(app.lblWifiPort, layout.lblWifiPort, layout.showWifi);
+    place(app.edWifiPort, layout.edWifiPort, layout.showWifi);
+    place(app.btnWifiApply, layout.btnWifiApply, layout.showWifi);
+    place(app.lblWifiBind, layout.lblWifiBind, layout.showWifi);
+    place(app.cbWifiBind, layout.cbWifiBind, layout.showWifi);
+
+    place(app.lblAudioTitle, layout.lblAudioTitle, true);
+    place(app.lblOut, layout.lblOut, true);
+    place(app.cbOut, layout.cbOut, true);
+
+    place(app.lblLoop, layout.lblLoop, layout.showSpeaker);
+    place(app.cbLoop, layout.cbLoop, layout.showSpeaker);
+
+    place(app.lblBufferPreset, layout.lblBufferPreset, true);
+    place(app.cbBufferPreset, layout.cbBufferPreset, true);
+
+    place(app.lblMic, layout.lblMic, true);
+    place(app.slMic, layout.slMic, true);
+    place(app.lblMicVal, layout.lblMicVal, true);
+
+    place(app.lblSpk, layout.lblSpk, layout.showSpeaker);
+    place(app.slSpk, layout.slSpk, layout.showSpeaker);
+    place(app.lblSpkVal, layout.lblSpkVal, layout.showSpeaker);
+
+    place(app.chkGate, layout.chkGate, true);
+    place(app.chkEcho, layout.chkEcho, layout.showSpeaker);
+    place(app.chkAutostart, layout.chkAutostart, true);
+    place(app.chkMonitor, layout.chkMonitor, true);
+
+    place(app.btnMute, layout.btnMute, true);
+    place(app.btnRefresh, layout.btnRefresh, true);
+    place(app.btnExportDiag, layout.btnExportDiag, true);
+    place(app.btnTray, layout.btnTray, true);
+
+    if (hdwp) {
+        EndDeferWindowPos(hdwp);
+    }
+
+    RECT wr{0, 0, scaleDpi(layout.clientWidth, dpi), scaleDpi(layout.clientHeight, dpi)};
+    DWORD style = static_cast<DWORD>(GetWindowLongPtrW(app.hwnd, GWL_STYLE));
+    DWORD exStyle = static_cast<DWORD>(GetWindowLongPtrW(app.hwnd, GWL_EXSTYLE));
+    adjustWindowRectForDpi(wr, style, exStyle, dpi);
+    int winW = wr.right - wr.left;
+    int winH = wr.bottom - wr.top;
+    if (dpiSuggested) {
+        SetWindowPos(app.hwnd, nullptr, dpiSuggested->left, dpiSuggested->top, winW, winH,
+                     SWP_NOZORDER | SWP_NOACTIVATE);
+    } else {
+        SetWindowPos(app.hwnd, nullptr, 0, 0, winW, winH,
+                     SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+
+    if (visible) {
+        SendMessageW(app.hwnd, WM_SETREDRAW, TRUE, 0);
+        RedrawWindow(app.hwnd, nullptr, nullptr,
+                     RDW_ERASE | RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW);
+    }
+}
+
+void syncUiFromStatus(AppState& app, bool invalidateIfVisible) {
+    nomi::EngineStatus st = app.engine.getStatus();
+    if (st.connected && !st.transport.empty()) {
+        app.lastConnectedTransport = st.transport;
+    }
+    app.lastStatus = st;
+
+    // Tray alerts & 4-state icon sync (#52 + #60)
+    nomi::TrayAlertDecision decision = app.alertPolicy.update(st);
+    syncTrayVisuals(app, st, decision.iconState);
+
+    if (decision.triggerLowBattery) {
+        wchar_t body[160]{};
+        swprintf_s(body, L"手表电量仅剩 %d%%，请及时充电以免麦克风中断。", decision.lowBatteryPercent);
+        showTrayWarningBalloon(app, L"Micwatch · 手表电量低", body);
+    }
+
+    if (decision.triggerUnexpectedDisconnect) {
+        std::wstring body = app.lastConnectedTransport.empty()
+            ? L"手表麦克风连接意外中断，正在等待重新连接。"
+            : (app.lastConnectedTransport + L" 连接意外中断，正在等待重新连接。");
+        showTrayWarningBalloon(app, L"Micwatch · 连接已断开", body.c_str());
+        flashWindowOnDisconnect(app);
+    }
+
+    // Mute button enabled state & label (#60)
+    if (app.btnMute) {
+        const int wantEnabled = st.connected ? 1 : 0;
+        if (app.lastBtnMuteEnabled != wantEnabled) {
+            app.lastBtnMuteEnabled = wantEnabled;
+            EnableWindow(app.btnMute, st.connected ? TRUE : FALSE);
+        }
+        const std::wstring wantText = (st.connected && st.muted) ? L"取消静音" : L"静音麦克风";
+        if (app.lastBtnMuteText != wantText) {
+            app.lastBtnMuteText = wantText;
+            SetWindowTextW(app.btnMute, wantText.c_str());
+        }
+    }
+
+    applyAdaptiveLayout(app);
+
+    if (invalidateIfVisible && app.uiVisible && app.hwnd) {
+        invalidateHeaderArea(app);
+    }
+}
+
 void populateDeviceCombos(AppState& app, bool startEngine) {
+    const bool wasVbCableFound = app.engine.isVbCableFound();
     std::wstring preferredOutId;
     std::wstring preferredLoopId;
     std::wstring preferredBtMac;
@@ -294,8 +1089,11 @@ void populateDeviceCombos(AppState& app, bool startEngine) {
         preferredBtMac = app.config.btMac;
     } else {
         int curOut = static_cast<int>(SendMessageW(app.cbOut, CB_GETCURSEL, 0, 0));
-        if (curOut >= 0 && static_cast<size_t>(curOut) < app.outputs.size()) {
-            preferredOutId = app.outputs[curOut].id;
+        int devIdx = nomi::outputComboIndexToDeviceIndex(curOut, app.outputHasPlaceholder, app.outputs.size());
+        if (devIdx >= 0) {
+            preferredOutId = app.outputs[devIdx].id;
+        } else if (app.outputHasPlaceholder && curOut == 0) {
+            preferredOutId.clear();
         } else {
             preferredOutId = app.activeOutputId;
         }
@@ -316,15 +1114,47 @@ void populateDeviceCombos(AppState& app, bool startEngine) {
     }
 
     app.engine.refreshDevices(app.outputs, app.loopbacks, app.btDevices);
+    const bool nowVbCableFound = app.engine.isVbCableFound();
 
-    // Output (Virtual Mic) combo
+    // Wi-Fi Bind Adapter combo (#66)
+    app.netAdapters = nomi::listLocalIpv4Adapters();
+    std::wstring preferredBindIp = app.config.wifiBindIp;
+    SendMessageW(app.cbWifiBind, CB_RESETCONTENT, 0, 0);
+    app.bindComboIps.clear();
+    SendMessageW(app.cbWifiBind, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"自动 (全部网卡 · 0.0.0.0)"));
+    app.bindComboIps.push_back(L"");
+    for (const auto& adapter : app.netAdapters) {
+        std::wstring label = adapter.name + L"  [" + adapter.ip + L"]";
+        SendMessageW(app.cbWifiBind, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(label.c_str()));
+        app.bindComboIps.push_back(adapter.ip);
+    }
+    int selBind = nomi::resolveBindAdapterSelection(app.netAdapters, preferredBindIp);
+    if (selBind < 0 && !preferredBindIp.empty()) {
+        std::wstring offlineLabel = L"已保存网卡  [" + preferredBindIp + L"]";
+        SendMessageW(app.cbWifiBind, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(offlineLabel.c_str()));
+        app.bindComboIps.push_back(preferredBindIp);
+        selBind = static_cast<int>(app.bindComboIps.size()) - 1;
+    }
+    if (selBind < 0) selBind = 0;
+    SendMessageW(app.cbWifiBind, CB_SETCURSEL, selBind, 0);
+
+    // Output (Virtual Mic) combo: safe paused placeholder when VB-Cable is absent (#67)
+    // Auto-selects CABLE Input on hotplug transition from absent -> present (#70 cherry-pick)
+    app.outputHasPlaceholder = !nowVbCableFound;
     SendMessageW(app.cbOut, CB_RESETCONTENT, 0, 0);
+    if (app.outputHasPlaceholder) {
+        SendMessageW(app.cbOut, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(nomi::kOutputPausedPlaceholder));
+    }
     for (size_t i = 0; i < app.outputs.size(); ++i) {
         SendMessageW(app.cbOut, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(app.outputs[i].name.c_str()));
     }
-    int selOut = nomi::resolveOutputSelection(app.outputs, preferredOutId);
-    if (selOut >= 0) {
-        SendMessageW(app.cbOut, CB_SETCURSEL, selOut, 0);
+    int selOut = startEngine
+        ? nomi::resolveOutputSelection(app.outputs, preferredOutId)
+        : nomi::resolveAutoRefreshOutputSelection(
+              app.outputs, preferredOutId, app.config.outputDeviceId, wasVbCableFound, nowVbCableFound);
+    int comboSelOut = nomi::deviceIndexToOutputComboIndex(selOut, app.outputHasPlaceholder);
+    if (comboSelOut >= 0) {
+        SendMessageW(app.cbOut, CB_SETCURSEL, comboSelOut, 0);
     }
 
     // Loopback (PC Speaker -> Watch) combo
@@ -337,11 +1167,11 @@ void populateDeviceCombos(AppState& app, bool startEngine) {
         SendMessageW(app.cbLoop, CB_SETCURSEL, selLoop, 0);
     }
 
-    // Bluetooth devices combo
+    // Bluetooth devices combo with friendly disambiguated names (#63)
     SendMessageW(app.cbBt, CB_RESETCONTENT, 0, 0);
-    for (size_t i = 0; i < app.btDevices.size(); ++i) {
-        std::wstring label = app.btDevices[i].name + L"  [" + app.btDevices[i].macStr + L"]";
-        SendMessageW(app.cbBt, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(label.c_str()));
+    auto btLabels = nomi::formatBluetoothDeviceLabels(app.btDevices);
+    for (size_t i = 0; i < btLabels.size(); ++i) {
+        SendMessageW(app.cbBt, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(btLabels[i].c_str()));
     }
     int selBt = nomi::resolveBluetoothSelection(app.btDevices, preferredBtMac);
     if (selBt >= 0) {
@@ -382,7 +1212,42 @@ void populateDeviceCombos(AppState& app, bool startEngine) {
     }
 }
 
+void setModeFromUi(AppState& app, nomi::ModePref mode, bool updateRadios) {
+    if (updateRadios) {
+        SendMessageW(app.rbAuto, BM_SETCHECK, (mode == nomi::ModePref::Auto) ? BST_CHECKED : BST_UNCHECKED, 0);
+        SendMessageW(app.rbUsb, BM_SETCHECK, (mode == nomi::ModePref::Usb) ? BST_CHECKED : BST_UNCHECKED, 0);
+        SendMessageW(app.rbWifi, BM_SETCHECK, (mode == nomi::ModePref::Wifi) ? BST_CHECKED : BST_UNCHECKED, 0);
+        SendMessageW(app.rbWifiMic, BM_SETCHECK, (mode == nomi::ModePref::WifiMic) ? BST_CHECKED : BST_UNCHECKED, 0);
+        SendMessageW(app.rbBt, BM_SETCHECK, (mode == nomi::ModePref::Bluetooth) ? BST_CHECKED : BST_UNCHECKED, 0);
+    }
+    app.config.mode = mode;
+    app.engine.setMode(mode);
+    saveConfig(app);
+    syncUiFromStatus(app, true);
+}
+
+bool modePrefForRadioControl(int id, nomi::ModePref& outMode) {
+    switch (id) {
+    case ID_RADIO_AUTO:     outMode = nomi::ModePref::Auto;      return true;
+    case ID_RADIO_USB:      outMode = nomi::ModePref::Usb;       return true;
+    case ID_RADIO_WIFI:     outMode = nomi::ModePref::Wifi;      return true;
+    case ID_RADIO_WIFI_MIC: outMode = nomi::ModePref::WifiMic;   return true;
+    case ID_RADIO_BT:       outMode = nomi::ModePref::Bluetooth; return true;
+    default:                return false;
+    }
+}
+
+bool handleModeRadioCommand(AppState& app, int id, int code) {
+    nomi::ModePref mode = nomi::ModePref::Auto;
+    if (!modePrefForRadioControl(id, mode)) return false;
+    if (code == BN_CLICKED) {
+        setModeFromUi(app, mode, false);
+    }
+    return true;
+}
+
 void hideToTray(AppState& app) {
+    disableLocalMonitor(app);
     // Zero-wakeup tray: kill the UI timer completely while hidden!
     KillTimer(app.hwnd, TIMER_UI);
     app.uiVisible = false;
@@ -390,6 +1255,8 @@ void hideToTray(AppState& app) {
 }
 
 void restoreFromTray(AppState& app) {
+    // Sync status and layout BEFORE showing window so no 1-frame jump occurs (#63)
+    syncUiFromStatus(app, false);
     ShowWindow(app.hwnd, SW_RESTORE);
     SetForegroundWindow(app.hwnd);
     app.uiVisible = true;
@@ -397,320 +1264,560 @@ void restoreFromTray(AppState& app) {
     InvalidateRect(app.hwnd, nullptr, FALSE);
 }
 
-void initHeaderGdi(AppState& app) {
-    auto& g = app.headerGdi;
-    g.hPenBorder = CreatePen(PS_SOLID, 1, kColBorder);
-    g.hBrFace = CreateSolidBrush(RGB(6, 7, 10));
-
-    g.hBrEyeMuted = CreateSolidBrush(RGB(120, 128, 140));
-    g.hPenEyeMuted = CreatePen(PS_SOLID, 2, RGB(120, 128, 140));
-    g.hBrEyeConnected = CreateSolidBrush(RGB(248, 252, 255));
-    g.hPenEyeConnected = CreatePen(PS_SOLID, 2, RGB(248, 252, 255));
-    g.hBrEyeIdle = CreateSolidBrush(RGB(145, 155, 170));
-    g.hPenEyeIdle = CreatePen(PS_SOLID, 2, RGB(145, 155, 170));
-
-    g.hBrBarTrack = CreateSolidBrush(RGB(30, 36, 46));
-    g.hBrBarMicMuted = CreateSolidBrush(RGB(100, 108, 120));
-    g.hBrBarMicActive = CreateSolidBrush(RGB(230, 245, 255));
-    g.hBrBarSpk = CreateSolidBrush(RGB(140, 200, 255));
-}
-
-void releaseHeaderGdi(AppState& app) {
-    auto& g = app.headerGdi;
-    if (g.memDc) {
-        if (g.oldBmp) {
-            SelectObject(g.memDc, g.oldBmp);
-            g.oldBmp = nullptr;
-        }
-        if (g.bmp) {
-            DeleteObject(g.bmp);
-            g.bmp = nullptr;
-        }
-        DeleteDC(g.memDc);
-        g.memDc = nullptr;
-    }
-    g.width = 0;
-    g.height = 0;
-
-    auto deleteObj = [](auto& handle) {
-        if (handle) {
-            DeleteObject(handle);
-            handle = nullptr;
-        }
-    };
-
-    deleteObj(g.hPenBorder);
-    deleteObj(g.hBrFace);
-    deleteObj(g.hPenRing);
-    g.ringPenWidth = 0;
-    g.ringPenCol = 0;
-
-    deleteObj(g.hBrEyeMuted);
-    deleteObj(g.hPenEyeMuted);
-    deleteObj(g.hBrEyeConnected);
-    deleteObj(g.hPenEyeConnected);
-    deleteObj(g.hBrEyeIdle);
-    deleteObj(g.hPenEyeIdle);
-
-    deleteObj(g.hBrBarTrack);
-    deleteObj(g.hBrBarMicMuted);
-    deleteObj(g.hBrBarMicActive);
-    deleteObj(g.hBrBarSpk);
-}
-
 void drawStatusHeader(HDC hdc, const RECT& rc, AppState& app) {
-    // Double-buffered top NOMI card (y: 12..148)
+    const UINT dpi = app.dpi;
+    const bool showSpeakerMeter = app.currentLayout.showSpeakerMeter;
+    const int baseH = showSpeakerMeter ? nomi::kHeaderHeightDuplex : nomi::kHeaderHeightCompact;
     int w = rc.right - rc.left;
-    int h = 148;
+    int h = scaleDpi(baseH, dpi);
     if (!hdc || w <= 0 || h <= 0) return;
 
-    auto& g = app.headerGdi;
-    if (!g.memDc) {
-        g.memDc = CreateCompatibleDC(hdc);
-        if (!g.memDc) return;
-    }
-    if (!g.bmp || g.width != w || g.height != h) {
-        if (g.bmp) {
-            if (g.oldBmp) {
-                SelectObject(g.memDc, g.oldBmp);
-                g.oldBmp = nullptr;
-            }
-            DeleteObject(g.bmp);
-            g.bmp = nullptr;
-            g.width = 0;
-            g.height = 0;
-        }
-        HBITMAP newBmp = CreateCompatibleBitmap(hdc, w, h);
-        if (!newBmp) return;
-        HGDIOBJ prevBmp = SelectObject(g.memDc, newBmp);
-        if (!prevBmp || prevBmp == HGDI_ERROR) {
-            DeleteObject(newBmp);
-            return;
-        }
-        g.bmp = newBmp;
-        g.oldBmp = prevBmp;
-        g.width = w;
-        g.height = h;
-    }
-
-    HDC mem = g.memDc;
+    HDC mem = app.headerGdi.ensure(hdc, w, h);
+    if (!mem) return;
 
     RECT full{0, 0, w, h};
     FillRect(mem, &full, app.hBrBg);
 
-    // Card rounded rectangle
-    HGDIOBJ oldBr = SelectObject(mem, app.hBrCard);
-    HGDIOBJ oldPen = SelectObject(mem, g.hPenBorder);
-    RoundRect(mem, 14, 10, w - 14, h - 4, 14, 14);
-
     const auto& st = app.lastStatus;
+    const bool effectiveMuted = st.connected && st.muted;
 
-    // Mini monochrome NOMI face on the left (center 74, 76, radius 42)
-    int cx = 74, cy = 76;
-    int r = 40;
+    float cardX = scaleDpiF(14.0f, dpi);
+    float cardY = scaleDpiF(10.0f, dpi);
+    float cardW = static_cast<float>(w) - scaleDpiF(28.0f, dpi);
+    float cardH = static_cast<float>(h) - scaleDpiF(14.0f, dpi);
+    float cardR = scaleDpiF(10.0f, dpi);
+
+    float cx = scaleDpiF(74.0f, dpi);
+    float cy = cardY + cardH * 0.5f;
+    float r = scaleDpiF(showSpeakerMeter ? 40.0f : 36.0f, dpi);
+
     float breath = 0.5f + 0.5f * std::sin(app.animPhase * 2.2f);
     int ringBright = st.connected
         ? static_cast<int>(185 + 65 * std::min(1.0f, app.smoothMic + app.smoothSpk + breath * 0.25f))
         : static_cast<int>(70 + 35 * breath);
-    COLORREF ringCol = st.muted ? RGB(105, 112, 125) : RGB(ringBright, ringBright, std::min(255, ringBright + 10));
-    int ringWidth = st.connected ? 3 : 2;
-    if (!g.hPenRing || g.ringPenWidth != ringWidth || g.ringPenCol != ringCol) {
-        HPEN newPen = CreatePen(PS_SOLID, ringWidth, ringCol);
-        if (newPen) {
-            if (g.hPenRing) DeleteObject(g.hPenRing);
-            g.hPenRing = newPen;
-            g.ringPenWidth = ringWidth;
-            g.ringPenCol = ringCol;
+    COLORREF ringCol = effectiveMuted ? RGB(105, 112, 125) : RGB(ringBright, ringBright, std::min(255, ringBright + 10));
+    COLORREF eyeCol = effectiveMuted ? RGB(120, 128, 140) : (st.connected ? RGB(248, 252, 255) : RGB(145, 155, 170));
+    COLORREF micBarCol = effectiveMuted ? RGB(100, 108, 120) : RGB(230, 245, 255);
+    COLORREF spkBarCol = RGB(140, 200, 255);
+
+    if (app.gdiplusOk) {
+        Gdiplus::Graphics gfx(mem);
+        gfx.SetSmoothingMode(Gdiplus::SmoothingModeHighQuality);
+        gfx.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
+
+        // Card
+        Gdiplus::GraphicsPath cardPath;
+        addRoundedRectPath(cardPath, cardX, cardY, cardW, cardH, cardR);
+        Gdiplus::SolidBrush cardBrush(toGpColor(kColCard));
+        Gdiplus::Pen cardPen(toGpColor(kColBorder), std::max(1.0f, scaleDpiF(1.0f, dpi)));
+        gfx.FillPath(&cardBrush, &cardPath);
+        gfx.DrawPath(&cardPen, &cardPath);
+
+        // NOMI face & halo ring
+        Gdiplus::SolidBrush faceBrush(Gdiplus::Color(255, 6, 7, 10));
+        gfx.FillEllipse(&faceBrush, cx - r, cy - r, r * 2.0f, r * 2.0f);
+
+        float ringW = scaleDpiF(st.connected ? 3.0f : 2.0f, dpi);
+        Gdiplus::Pen ringPen(toGpColor(ringCol), ringW);
+        gfx.DrawEllipse(&ringPen, cx - r, cy - r, r * 2.0f, r * 2.0f);
+
+        // NOMI eyes
+        float eyeY = cy - scaleDpiF(2.0f, dpi);
+        if (effectiveMuted) {
+            Gdiplus::Pen eyePen(toGpColor(eyeCol), scaleDpiF(2.4f, dpi));
+            eyePen.SetStartCap(Gdiplus::LineCapRound);
+            eyePen.SetEndCap(Gdiplus::LineCapRound);
+            gfx.DrawLine(&eyePen, cx - scaleDpiF(18.0f, dpi), eyeY, cx - scaleDpiF(8.0f, dpi), eyeY);
+            gfx.DrawLine(&eyePen, cx + scaleDpiF(8.0f, dpi), eyeY, cx + scaleDpiF(18.0f, dpi), eyeY);
+        } else {
+            float eyeH = scaleDpiF(9.0f + app.smoothMic * 6.5f, dpi);
+            float eyeW = scaleDpiF(4.8f, dpi);
+            float eyeOffX = scaleDpiF(13.5f, dpi);
+            Gdiplus::SolidBrush eyeBrush(toGpColor(eyeCol));
+
+            Gdiplus::GraphicsPath leftEye;
+            addRoundedRectPath(leftEye, cx - eyeOffX - eyeW, eyeY - eyeH, eyeW * 2.0f, eyeH * 2.0f, eyeW);
+            gfx.FillPath(&eyeBrush, &leftEye);
+
+            Gdiplus::GraphicsPath rightEye;
+            addRoundedRectPath(rightEye, cx + eyeOffX - eyeW, eyeY - eyeH, eyeW * 2.0f, eyeH * 2.0f, eyeW);
+            gfx.FillPath(&eyeBrush, &rightEye);
         }
-    }
 
-    SelectObject(mem, g.hBrFace);
-    if (g.hPenRing) SelectObject(mem, g.hPenRing);
-    Ellipse(mem, cx - r, cy - r, cx + r, cy + r);
+        auto drawMeter = [&](float y96, float level, COLORREF fillCol) {
+            float bx0 = scaleDpiF(190.0f, dpi);
+            float bx1 = static_cast<float>(w) - scaleDpiF(28.0f, dpi);
+            float bw = std::max(0.0f, bx1 - bx0);
+            float by = scaleDpiF(y96 + 2.5f, dpi);
+            float bh = scaleDpiF(8.0f, dpi);
+            float br = bh * 0.5f;
 
-    // NOMI eyes
-    HBRUSH brEye = st.muted ? g.hBrEyeMuted : (st.connected ? g.hBrEyeConnected : g.hBrEyeIdle);
-    HPEN penEye = st.muted ? g.hPenEyeMuted : (st.connected ? g.hPenEyeConnected : g.hPenEyeIdle);
-    SelectObject(mem, brEye);
-    SelectObject(mem, penEye);
+            Gdiplus::GraphicsPath trackPath;
+            addRoundedRectPath(trackPath, bx0, by, bw, bh, br);
+            Gdiplus::SolidBrush trackBrush(Gdiplus::Color(255, 30, 36, 46));
+            gfx.FillPath(&trackBrush, &trackPath);
 
-    int eyeH = st.muted ? 2 : static_cast<int>(10 + app.smoothMic * 7);
-    int eyeW = 5;
-    int eyeY = cy - 2;
-    if (st.muted) {
-        MoveToEx(mem, cx - 18, eyeY, nullptr); LineTo(mem, cx - 8, eyeY);
-        MoveToEx(mem, cx + 8, eyeY, nullptr); LineTo(mem, cx + 18, eyeY);
+            float clamped = std::clamp(level, 0.0f, 1.0f);
+            float fillW = clamped * bw;
+            if (fillW > 0.5f) {
+                float drawW = std::min(bw, std::max(fillW, bh));
+                Gdiplus::GraphicsPath fillPath;
+                addRoundedRectPath(fillPath, bx0, by, drawW, bh, br);
+                Gdiplus::SolidBrush fillBrush(toGpColor(fillCol));
+                gfx.FillPath(&fillBrush, &fillPath);
+            }
+        };
+
+        drawMeter(78.0f, app.smoothMic, micBarCol);
+        if (showSpeakerMeter) {
+            drawMeter(102.0f, app.smoothSpk, spkBarCol);
+        }
     } else {
-        RoundRect(mem, cx - 14 - eyeW, eyeY - eyeH, cx - 14 + eyeW, eyeY + eyeH, 8, 8);
-        RoundRect(mem, cx + 14 - eyeW, eyeY - eyeH, cx + 14 + eyeW, eyeY + eyeH, 8, 8);
+        // Clean GDI fallback when GDI+ is unavailable
+        HPEN penBorder = CreatePen(PS_SOLID, std::max(1, scaleDpi(1, dpi)), kColBorder);
+        HBRUSH brFace = CreateSolidBrush(RGB(6, 7, 10));
+        HPEN penRing = CreatePen(PS_SOLID, std::max(1, scaleDpi(st.connected ? 3 : 2, dpi)), ringCol);
+        HBRUSH brEye = CreateSolidBrush(eyeCol);
+        HPEN penEye = CreatePen(PS_SOLID, std::max(1, scaleDpi(2, dpi)), eyeCol);
+        HBRUSH brTrack = CreateSolidBrush(RGB(30, 36, 46));
+        HBRUSH brMic = CreateSolidBrush(micBarCol);
+        HBRUSH brSpk = CreateSolidBrush(spkBarCol);
+
+        HGDIOBJ oldBr = SelectObject(mem, app.hBrCard);
+        HGDIOBJ oldPen = SelectObject(mem, penBorder);
+        int rad = scaleDpi(14, dpi);
+        RoundRect(mem, scaleDpi(14, dpi), scaleDpi(10, dpi), w - scaleDpi(14, dpi), h - scaleDpi(4, dpi), rad, rad);
+
+        SelectObject(mem, brFace);
+        SelectObject(mem, penRing);
+        int icx = static_cast<int>(cx), icy = static_cast<int>(cy), ir = static_cast<int>(r);
+        Ellipse(mem, icx - ir, icy - ir, icx + ir, icy + ir);
+
+        SelectObject(mem, brEye);
+        SelectObject(mem, penEye);
+        int eyeY = icy - scaleDpi(2, dpi);
+        if (effectiveMuted) {
+            MoveToEx(mem, icx - scaleDpi(18, dpi), eyeY, nullptr);
+            LineTo(mem, icx - scaleDpi(8, dpi), eyeY);
+            MoveToEx(mem, icx + scaleDpi(8, dpi), eyeY, nullptr);
+            LineTo(mem, icx + scaleDpi(18, dpi), eyeY);
+        } else {
+            int eh = scaleDpi(static_cast<int>(9 + app.smoothMic * 6.5f), dpi);
+            int ew = scaleDpi(5, dpi);
+            int ex = scaleDpi(14, dpi);
+            int er = scaleDpi(6, dpi);
+            RoundRect(mem, icx - ex - ew, eyeY - eh, icx - ex + ew, eyeY + eh, er, er);
+            RoundRect(mem, icx + ex - ew, eyeY - eh, icx + ex + ew, eyeY + eh, er, er);
+        }
+
+        auto drawGdiMeter = [&](int y96, float level, HBRUSH fillBrush) {
+            int bx0 = scaleDpi(190, dpi);
+            int bx1 = w - scaleDpi(28, dpi);
+            int bw = std::max(0, bx1 - bx0);
+            RECT rTrack{bx0, scaleDpi(y96 + 2, dpi), bx1, scaleDpi(y96 + 11, dpi)};
+            FillRect(mem, &rTrack, brTrack);
+            int fillW = static_cast<int>(std::clamp(level, 0.0f, 1.0f) * bw);
+            if (fillW > 0) {
+                RECT rFill{bx0, scaleDpi(y96 + 2, dpi), bx0 + fillW, scaleDpi(y96 + 11, dpi)};
+                FillRect(mem, &rFill, fillBrush);
+            }
+        };
+
+        drawGdiMeter(78, app.smoothMic, brMic);
+        if (showSpeakerMeter) {
+            drawGdiMeter(102, app.smoothSpk, brSpk);
+        }
+
+        SelectObject(mem, oldPen);
+        SelectObject(mem, oldBr);
+        DeleteObject(penBorder);
+        DeleteObject(brFace);
+        DeleteObject(penRing);
+        DeleteObject(brEye);
+        DeleteObject(penEye);
+        DeleteObject(brTrack);
+        DeleteObject(brMic);
+        DeleteObject(brSpk);
     }
 
-    // Text info on right side of NOMI face
+    // Crisp ClearType text info on right side of NOMI face
     SetBkMode(mem, TRANSPARENT);
     HGDIOBJ oldFont = SelectObject(mem, app.hFontBold);
     SetTextColor(mem, st.connected ? kColOk : kColText);
-    RECT rTitle{132, 22, w - 26, 46};
+    RECT rTitle{scaleDpi(132, dpi), scaleDpi(22, dpi), w - scaleDpi(26, dpi), scaleDpi(46, dpi)};
     std::wstring title = st.transport;
-    if (st.muted) title += L"  [已静音]";
+    if (effectiveMuted) title += L"  [已静音]";
     DrawTextW(mem, title.c_str(), -1, &rTitle, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
     SelectObject(mem, app.hFontSmall);
-    SetTextColor(mem, kColSub);
-    wchar_t subBuf[256];
+    SetTextColor(mem, (st.connected && st.dropouts > 0) ? kColWarn : kColSub);
+    wchar_t subBuf[256]{};
     if (st.connected) {
-        swprintf_s(subBuf, L"%s   |   电量 %d%%   |   缓冲 %.1f ms",
-                   st.detail.c_str(), st.battery >= 0 ? st.battery : 0, st.bufferMs);
+        if (nomi::isValidBatteryPercent(st.battery)) {
+            swprintf_s(subBuf, L"缓冲 %.1f ms · 丢帧 %u | 电量 %d%% | %s",
+                       st.bufferMs, static_cast<unsigned>(st.dropouts), st.battery, st.detail.c_str());
+        } else {
+            swprintf_s(subBuf, L"缓冲 %.1f ms · 丢帧 %u | 电量 -- | %s",
+                       st.bufferMs, static_cast<unsigned>(st.dropouts), st.detail.c_str());
+        }
     } else {
-        swprintf_s(subBuf, L"%s   |   VB-Cable: %s",
-                   st.detail.c_str(), st.vbcableFound ? L"已就绪" : L"未检测到");
+        swprintf_s(subBuf, L"%s", st.detail.c_str());
     }
-    RECT rSub{132, 48, w - 26, 68};
+    RECT rSub{scaleDpi(132, dpi), scaleDpi(48, dpi), w - scaleDpi(26, dpi), scaleDpi(68, dpi)};
     DrawTextW(mem, subBuf, -1, &rSub, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
-    // Mic & Speaker Level Bars
-    auto drawBar = [&](int y, const wchar_t* label, float level, HBRUSH fillBrush) {
-        RECT rLbl{132, y - 2, 186, y + 14};
-        SetTextColor(mem, kColSub);
-        DrawTextW(mem, label, -1, &rLbl, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    // Meter labels
+    SetTextColor(mem, kColSub);
+    RECT rMicLbl{scaleDpi(132, dpi), scaleDpi(76, dpi), scaleDpi(186, dpi), scaleDpi(92, dpi)};
+    DrawTextW(mem, L"手表麦", -1, &rMicLbl, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    if (showSpeakerMeter) {
+        RECT rSpkLbl{scaleDpi(132, dpi), scaleDpi(100, dpi), scaleDpi(186, dpi), scaleDpi(116, dpi)};
+        DrawTextW(mem, L"外放流", -1, &rSpkLbl, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    }
 
-        int bx0 = 190, bx1 = w - 28;
-        int bw = bx1 - bx0;
-        RECT rTrack{bx0, y + 2, bx1, y + 11};
-        FillRect(mem, &rTrack, g.hBrBarTrack);
+    // Footer line inside card (priority: error > validation hint > Wi-Fi error > monitor suppressed > output paused > no VB-Cable > plain ready)
+    int footY = showSpeakerMeter ? 123 : 104;
+    RECT rFoot{scaleDpi(132, dpi), scaleDpi(footY, dpi), w - scaleDpi(26, dpi), scaleDpi(footY + 17, dpi)};
+    bool showValidationHint = !app.validationHint.empty() && GetTickCount64() < app.validationHintUntilMs;
 
-        int fillW = static_cast<int>(std::clamp(level, 0.0f, 1.0f) * bw);
-        if (fillW > 0) {
-            RECT rFill{bx0, y + 2, bx0 + fillW, y + 11};
-            FillRect(mem, &rFill, fillBrush);
+    if (!st.errorCode.empty()) {
+        SetTextColor(mem, kColErr);
+        std::wstring errLine = L"错误: " + st.errorCode;
+        if (!st.errorSummary.empty()) {
+            errLine += L" (" + st.errorSummary + L")";
         }
-    };
-
-    drawBar(78, L"手表麦", app.smoothMic, st.muted ? g.hBrBarMicMuted : g.hBrBarMicActive);
-    drawBar(102, L"外放流", app.smoothSpk, g.hBrBarSpk);
-
-    // Tiny footer line inside card: VB-Cable warning if missing
-    if (!st.vbcableFound) {
+        DrawTextW(mem, errLine.c_str(), -1, &rFoot, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    } else if (showValidationHint) {
         SetTextColor(mem, kColWarn);
-        RECT rWarn{132, 123, w - 26, 140};
-        DrawTextW(mem, L"提示: 未找到 VB-Cable Input，请确认虚拟声卡已安装", -1, &rWarn,
-                  DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        DrawTextW(mem, app.validationHint.c_str(), -1, &rFoot, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    } else if (!st.wifiError.empty()) {
+        SetTextColor(mem, kColWarn);
+        DrawTextW(mem, st.wifiError.c_str(), -1, &rFoot, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    } else if (st.localMonitorActive && st.localMonitorSuppressed) {
+        SetTextColor(mem, kColWarn);
+        DrawTextW(mem, L"提示: 监听设备与虚拟麦输出相同，已暂停本机监听", -1, &rFoot,
+                  DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    } else if (st.outputPaused) {
+        SetTextColor(mem, kColWarn);
+        DrawTextW(mem, L"已暂停扬声器输出以防止啸叫，请先完成下方环境准备", -1, &rFoot,
+                  DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    } else if (!st.vbcableFound) {
+        SetTextColor(mem, kColWarn);
+        DrawTextW(mem, L"提示: 未安装 VB-Cable，当前已手动输出到物理设备", -1, &rFoot,
+                  DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
     } else {
-        SetTextColor(mem, RGB(96, 114, 132));
-        RECT rFoot{132, 123, w - 26, 140};
-        DrawTextW(mem, L"Native C++20 · Event WASAPI · 0 adb.exe 轮询 · 零拷贝", -1, &rFoot,
-                  DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        SetTextColor(mem, kColSub);
+        DrawTextW(mem, L"虚拟麦克风已就绪", -1, &rFoot,
+                  DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
     }
 
     BitBlt(hdc, 0, 0, w, h, mem, 0, 0, SRCCOPY);
     if (oldFont && oldFont != HGDI_ERROR) SelectObject(mem, oldFont);
-    if (oldPen && oldPen != HGDI_ERROR) SelectObject(mem, oldPen);
-    if (oldBr && oldBr != HGDI_ERROR) SelectObject(mem, oldBr);
+}
+
+void drawSetupBanner(HDC hdc, const RECT& rc, AppState& app) {
+    if (!hdc || !app.bannerState.visible) return;
+    const UINT dpi = app.dpi;
+    int w = rc.right - rc.left;
+    int top = scaleDpi(app.currentLayout.bannerTop, dpi);
+    int h = scaleDpi(app.currentLayout.bannerHeight, dpi);
+    if (w <= scaleDpi(32, dpi) || h <= 0) return;
+
+    HDC mem = app.bannerGdi.ensure(hdc, w, h);
+    if (!mem) return;
+
+    RECT full{0, 0, w, h};
+    FillRect(mem, &full, app.hBrBg);
+
+    int left = scaleDpi(14, dpi);
+    int right = w - scaleDpi(14, dpi);
+    int hdrH = scaleDpi(nomi::kSetupBannerHeaderHeight, dpi);
+    int rowH = scaleDpi(nomi::kSetupBannerRowHeight, dpi);
+
+    if (app.gdiplusOk) {
+        Gdiplus::Graphics gfx(mem);
+        gfx.SetSmoothingMode(Gdiplus::SmoothingModeHighQuality);
+        gfx.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
+
+        float bx = static_cast<float>(left);
+        float bw = static_cast<float>(right - left);
+        float bh = static_cast<float>(h) - std::max(1.0f, scaleDpiF(1.0f, dpi));
+        float br = scaleDpiF(8.0f, dpi);
+
+        Gdiplus::GraphicsPath cardPath;
+        addRoundedRectPath(cardPath, bx, 0.5f, bw, bh, br);
+        Gdiplus::SolidBrush bgBr(toGpColor(kColBannerBg));
+        gfx.FillPath(&bgBr, &cardPath);
+
+        // Clip to card path and paint warm header strip
+        gfx.SetClip(&cardPath);
+        Gdiplus::SolidBrush hdrBr(toGpColor(kColBannerHeader));
+        gfx.FillRectangle(&hdrBr, bx, 0.0f, bw, static_cast<float>(hdrH));
+        Gdiplus::Pen sepPen(toGpColor(kColBannerSep), std::max(1.0f, scaleDpiF(1.0f, dpi)));
+        gfx.DrawLine(&sepPen, bx, static_cast<float>(hdrH), bx + bw, static_cast<float>(hdrH));
+        if (app.bannerState.needVbCable && app.bannerState.needAdb) {
+            float midY = static_cast<float>(hdrH + rowH);
+            gfx.DrawLine(&sepPen, bx + scaleDpiF(10.0f, dpi), midY,
+                         bx + bw - scaleDpiF(10.0f, dpi), midY);
+        }
+        gfx.ResetClip();
+
+        Gdiplus::Pen borderPen(toGpColor(kColBannerBorder), std::max(1.0f, scaleDpiF(1.0f, dpi)));
+        gfx.DrawPath(&borderPen, &cardPath);
+    } else {
+        HBRUSH brBg = CreateSolidBrush(kColBannerBg);
+        HBRUSH brHdr = CreateSolidBrush(kColBannerHeader);
+        HPEN penBorder = CreatePen(PS_SOLID, std::max(1, scaleDpi(1, dpi)), kColBannerBorder);
+        HPEN penSep = CreatePen(PS_SOLID, std::max(1, scaleDpi(1, dpi)), kColBannerSep);
+
+        HGDIOBJ oldBr = SelectObject(mem, brBg);
+        HGDIOBJ oldPen = SelectObject(mem, penBorder);
+        int rad = scaleDpi(10, dpi);
+        RoundRect(mem, left, 0, right, h, rad, rad);
+
+        RECT rHdrBg{left + 1, 1, right - 1, hdrH};
+        FillRect(mem, &rHdrBg, brHdr);
+
+        SelectObject(mem, GetStockObject(NULL_BRUSH));
+        SelectObject(mem, penBorder);
+        RoundRect(mem, left, 0, right, h, rad, rad);
+
+        SelectObject(mem, penSep);
+        MoveToEx(mem, left + 1, hdrH, nullptr);
+        LineTo(mem, right - 1, hdrH);
+        if (app.bannerState.needVbCable && app.bannerState.needAdb) {
+            MoveToEx(mem, left + scaleDpi(10, dpi), hdrH + rowH, nullptr);
+            LineTo(mem, right - scaleDpi(10, dpi), hdrH + rowH);
+        }
+
+        SelectObject(mem, oldPen);
+        SelectObject(mem, oldBr);
+        DeleteObject(brBg);
+        DeleteObject(brHdr);
+        DeleteObject(penBorder);
+        DeleteObject(penSep);
+    }
+
+    SetBkMode(mem, TRANSPARENT);
+    HGDIOBJ oldFont = SelectObject(mem, app.hFontBold);
+
+    RECT rHdrTitle{left + scaleDpi(12, dpi), scaleDpi(6, dpi), right - scaleDpi(92, dpi), scaleDpi(28, dpi)};
+    SetTextColor(mem, kColText);
+    DrawTextW(mem, L"环境准备", -1, &rHdrTitle, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
+    RECT rMeasure = rHdrTitle;
+    DrawTextW(mem, L"环境准备", -1, &rMeasure, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_CALCRECT);
+
+    SelectObject(mem, app.hFontSmall);
+    SetTextColor(mem, kColSub);
+    wchar_t countBuf[48]{};
+    swprintf_s(countBuf, L"  (%d 项待完成)", app.bannerState.missingCount);
+    RECT rCount{rMeasure.right, scaleDpi(7, dpi), right - scaleDpi(92, dpi), scaleDpi(28, dpi)};
+    DrawTextW(mem, countBuf, -1, &rCount, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+    auto drawTaggedLine = [&](int x, int y, int maxX,
+                              const wchar_t* prefix,
+                              const wchar_t* highlight,
+                              const wchar_t* suffix) {
+        int curX = x;
+        int lineH = scaleDpi(18, dpi);
+        auto drawSeg = [&](const wchar_t* txt, HFONT font, COLORREF col) {
+            if (!txt || !*txt || curX >= maxX) return;
+            SelectObject(mem, font);
+            SetTextColor(mem, col);
+            RECT rDraw{curX, y, maxX, y + lineH};
+            DrawTextW(mem, txt, -1, &rDraw, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            RECT rCalc = rDraw;
+            DrawTextW(mem, txt, -1, &rCalc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_CALCRECT);
+            curX = rCalc.right;
+        };
+        drawSeg(prefix, app.hFontBold, kColText);
+        drawSeg(highlight, app.hFontBold, kColWarn);
+        drawSeg(suffix, app.hFontSmall, kColSub);
+    };
+
+    int rowY = hdrH;
+    if (app.bannerState.needVbCable) {
+        drawTaggedLine(left + scaleDpi(12, dpi), rowY + scaleDpi(6, dpi), scaleDpi(356, dpi),
+                       L"VB-Cable 虚拟声卡 · ", L"未安装", L" (必需)");
+        SelectObject(mem, app.hFontSmall);
+        SetTextColor(mem, kColSub);
+        RECT rSub{left + scaleDpi(12, dpi), rowY + scaleDpi(25, dpi),
+                  scaleDpi(356, dpi), rowY + scaleDpi(42, dpi)};
+        DrawTextW(mem, L"避免手表音频直通电脑扬声器产生啸叫", -1, &rSub,
+                  DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        rowY += rowH;
+    }
+
+    if (app.bannerState.needAdb) {
+        drawTaggedLine(left + scaleDpi(12, dpi), rowY + scaleDpi(6, dpi), scaleDpi(304, dpi),
+                       L"Android ADB 工具 · ", L"未找到", L" (仅 USB)");
+        SelectObject(mem, app.hFontSmall);
+        SetTextColor(mem, kColSub);
+        const wchar_t* adbSub = app.lastStatus.usbHardwarePresent
+            ? L"检测到 USB 底座，安装 Platform-Tools 后即可直连"
+            : L"USB 模式需要 Platform-Tools，或直接改用 Wi-Fi";
+        RECT rSub{left + scaleDpi(12, dpi), rowY + scaleDpi(25, dpi),
+                  scaleDpi(304, dpi), rowY + scaleDpi(42, dpi)};
+        DrawTextW(mem, adbSub, -1, &rSub, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    }
+
+    BitBlt(hdc, 0, top, w, h, mem, 0, 0, SRCCOPY);
+    if (oldFont && oldFont != HGDI_ERROR) SelectObject(mem, oldFont);
 }
 
 void createUiControls(HWND hwnd, AppState& app) {
-    auto mkLabel = [&](int x, int y, int w, int h, const wchar_t* text, HFONT font = nullptr) {
-        HWND ctl = CreateWindowExW(0, L"STATIC", text, WS_CHILD | WS_VISIBLE | SS_LEFT,
-                                   x, y, w, h, hwnd, nullptr, app.hInst, nullptr);
-        SendMessageW(ctl, WM_SETFONT, reinterpret_cast<WPARAM>(font ? font : app.hFont), TRUE);
+    const UINT dpi = app.dpi;
+    app.controls.clear();
+
+    auto registerControl = [&](HWND ctl, FontKind font = FontKind::Normal, bool isCombo = false) {
+        app.controls.push_back(ControlMeta{ctl, font, isCombo});
+        HFONT f = app.hFont;
+        if (font == FontKind::Bold) f = app.hFontBold;
+        else if (font == FontKind::Small) f = app.hFontSmall;
+        SendMessageW(ctl, WM_SETFONT, reinterpret_cast<WPARAM>(f), TRUE);
         return ctl;
     };
 
-    // Mode Section (y = 160)
-    mkLabel(18, 160, 440, 20, L"连接模式", app.hFontBold);
-    HWND rbAuto = CreateWindowExW(0, L"BUTTON", L"自动",
-        WS_CHILD | WS_VISIBLE | WS_GROUP | BS_AUTORADIOBUTTON,
-        16, 184, 54, 22, hwnd, reinterpret_cast<HMENU>(ID_RADIO_AUTO), app.hInst, nullptr);
-    HWND rbUsb = CreateWindowExW(0, L"BUTTON", L"USB 有线",
-        WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON,
-        74, 184, 82, 22, hwnd, reinterpret_cast<HMENU>(ID_RADIO_USB), app.hInst, nullptr);
-    HWND rbWifi = CreateWindowExW(0, L"BUTTON", L"Wi-Fi 项链",
-        WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON,
-        160, 184, 92, 22, hwnd, reinterpret_cast<HMENU>(ID_RADIO_WIFI), app.hInst, nullptr);
-    HWND rbWifiMic = CreateWindowExW(0, L"BUTTON", L"Wi-Fi 无外放",
-        WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON,
-        256, 184, 106, 22, hwnd, reinterpret_cast<HMENU>(ID_RADIO_WIFI_MIC), app.hInst, nullptr);
-    HWND rbBt = CreateWindowExW(0, L"BUTTON", L"蓝牙纯麦",
-        WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON,
-        366, 184, 86, 22, hwnd, reinterpret_cast<HMENU>(ID_RADIO_BT), app.hInst, nullptr);
+    auto mkLabel = [&](const wchar_t* text, FontKind font = FontKind::Normal) {
+        HWND ctl = CreateWindowExW(0, L"STATIC", text, WS_CHILD | WS_VISIBLE | SS_LEFT,
+                                   0, 0, 10, 10, hwnd, nullptr, app.hInst, nullptr);
+        return registerControl(ctl, font, false);
+    };
 
-    for (HWND rb : {rbAuto, rbUsb, rbWifi, rbWifiMic, rbBt}) {
-        SendMessageW(rb, WM_SETFONT, reinterpret_cast<WPARAM>(app.hFont), TRUE);
-        SetWindowTheme(rb, L"", L"");
-    }
-    HWND activeModeRb = rbAuto;
-    switch (app.config.mode) {
-    case nomi::ModePref::Auto:      activeModeRb = rbAuto; break;
-    case nomi::ModePref::Usb:       activeModeRb = rbUsb; break;
-    case nomi::ModePref::Wifi:      activeModeRb = rbWifi; break;
-    case nomi::ModePref::WifiMic:   activeModeRb = rbWifiMic; break;
-    case nomi::ModePref::Bluetooth: activeModeRb = rbBt; break;
-    }
-    SendMessageW(activeModeRb, BM_SETCHECK, BST_CHECKED, 0);
+    auto mkButton = [&](int id, const wchar_t* text, DWORD style, FontKind font = FontKind::Normal) {
+        HWND ctl = CreateWindowExW(0, L"BUTTON", text, style,
+                                   0, 0, 10, 10, hwnd,
+                                   reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), app.hInst, nullptr);
+        SetWindowTheme(ctl, L"DarkMode_Explorer", nullptr);
+        return registerControl(ctl, font, false);
+    };
 
-    // Bluetooth device selector (y = 214)
-    mkLabel(18, 218, 96, 20, L"蓝牙手表设备:");
-    app.cbBt = CreateWindowExW(0, L"COMBOBOX", nullptr,
-        WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_VSCROLL,
-        118, 214, 348, 200, hwnd, reinterpret_cast<HMENU>(ID_COMBO_BT), app.hInst, nullptr);
-    SendMessageW(app.cbBt, WM_SETFONT, reinterpret_cast<WPARAM>(app.hFont), TRUE);
+    auto mkCombo = [&](int id) {
+        HWND ctl = CreateWindowExW(0, L"COMBOBOX", nullptr,
+                                   WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST |
+                                       CBS_OWNERDRAWFIXED | CBS_HASSTRINGS | WS_VSCROLL,
+                                   0, 0, 10, 10, hwnd,
+                                   reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), app.hInst, nullptr);
+        SetWindowTheme(ctl, L"DarkMode_CFD", nullptr);
+        SendMessageW(ctl, CB_SETITEMHEIGHT, static_cast<WPARAM>(-1), scaleDpi(20, dpi));
+        SendMessageW(ctl, CB_SETITEMHEIGHT, 0, scaleDpi(24, dpi));
+        return registerControl(ctl, FontKind::Normal, true);
+    };
 
-    // Audio routing section (y = 254)
-    mkLabel(18, 252, 440, 20, L"音频路由 (原生 WASAPI)", app.hFontBold);
+    auto mkEdit = [&](int id, const wchar_t* text, DWORD extraStyle) {
+        HWND ctl = CreateWindowExW(0, L"EDIT", text,
+                                   WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL | extraStyle,
+                                   0, 0, 10, 10, hwnd,
+                                   reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), app.hInst, nullptr);
+        SetWindowTheme(ctl, L"DarkMode_Explorer", nullptr);
+        return registerControl(ctl, FontKind::Normal, false);
+    };
 
-    mkLabel(18, 280, 96, 20, L"虚拟麦输出:");
-    app.cbOut = CreateWindowExW(0, L"COMBOBOX", nullptr,
-        WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_VSCROLL,
-        118, 276, 348, 240, hwnd, reinterpret_cast<HMENU>(ID_COMBO_OUT), app.hInst, nullptr);
-    SendMessageW(app.cbOut, WM_SETFONT, reinterpret_cast<WPARAM>(app.hFont), TRUE);
+    auto mkSlider = [&](int id) {
+        HWND ctl = CreateWindowExW(0, TRACKBAR_CLASSW, nullptr,
+                                   WS_CHILD | WS_VISIBLE | WS_TABSTOP | TBS_HORZ | TBS_NOTICKS,
+                                   0, 0, 10, 10, hwnd,
+                                   reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), app.hInst, nullptr);
+        SetWindowTheme(ctl, L"DarkMode_Explorer", nullptr);
+        return registerControl(ctl, FontKind::Normal, false);
+    };
 
-    mkLabel(18, 314, 96, 20, L"电脑内录源:");
-    app.cbLoop = CreateWindowExW(0, L"COMBOBOX", nullptr,
-        WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_VSCROLL,
-        118, 310, 348, 240, hwnd, reinterpret_cast<HMENU>(ID_COMBO_LOOP), app.hInst, nullptr);
-    SendMessageW(app.cbLoop, WM_SETFONT, reinterpret_cast<WPARAM>(app.hFont), TRUE);
+    // Inline setup banner buttons (initially hidden; shown dynamically by applyAdaptiveLayout)
+    app.btnSetupRecheck = mkButton(ID_BTN_SETUP_RECHECK, L"重新检测",
+                                   WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON, FontKind::Small);
+    app.btnSetupVbCable = mkButton(ID_BTN_SETUP_VBCABLE, L"下载 VB-Cable",
+                                   WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON, FontKind::Small);
+    app.btnSetupAdb = mkButton(ID_BTN_SETUP_ADB, L"获取 ADB",
+                               WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON, FontKind::Small);
+    app.btnSetupWifi = mkButton(ID_BTN_SETUP_WIFI, L"改用 Wi-Fi",
+                                WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON, FontKind::Small);
 
-    // Gain sliders (y = 352)
+    // Mode Section
+    app.lblModeTitle = mkLabel(L"连接模式", FontKind::Bold);
+    app.rbAuto = mkButton(ID_RADIO_AUTO, L"自动",
+                          WS_CHILD | WS_VISIBLE | WS_GROUP | WS_TABSTOP | BS_AUTORADIOBUTTON);
+    app.rbUsb = mkButton(ID_RADIO_USB, L"USB 有线",
+                         WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON);
+    app.rbWifi = mkButton(ID_RADIO_WIFI, L"Wi-Fi 项链",
+                          WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON);
+    app.rbWifiMic = mkButton(ID_RADIO_WIFI_MIC, L"Wi-Fi 无外放",
+                             WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON);
+    app.rbBt = mkButton(ID_RADIO_BT, L"蓝牙纯麦",
+                        WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON);
+
+    SendMessageW(getActiveModeRadio(app), BM_SETCHECK, BST_CHECKED, 0);
+
+    // Bluetooth device selector
+    app.lblBt = mkLabel(L"蓝牙手表设备:");
+    app.cbBt = mkCombo(ID_COMBO_BT);
+
+    // Wi-Fi settings controls (#66, shown in Wifi / WifiMic / Auto)
+    app.lblWifiIp = mkLabel(L"手表 Wi-Fi IP:");
+    app.edWifiIp = mkEdit(ID_EDIT_WIFI_IP, app.config.wifiManualIp.c_str(), 0);
+    SendMessageW(app.edWifiIp, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"留空自动搜索"));
+
+    app.lblWifiPort = mkLabel(L"端口:");
+    std::wstring portText = std::to_wstring(app.config.wifiUplinkPort);
+    app.edWifiPort = mkEdit(ID_EDIT_WIFI_PORT, portText.c_str(), ES_NUMBER);
+
+    app.btnWifiApply = mkButton(ID_BTN_WIFI_APPLY, L"应用",
+                                WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON);
+
+    app.lblWifiBind = mkLabel(L"绑定网卡:");
+    app.cbWifiBind = mkCombo(ID_COMBO_WIFI_BIND);
+
+    // Audio settings section
+    app.lblAudioTitle = mkLabel(L"音频设置", FontKind::Bold);
+
+    app.lblOut = mkLabel(L"虚拟麦输出:");
+    app.cbOut = mkCombo(ID_COMBO_OUT);
+
+    app.lblLoop = mkLabel(L"电脑内录源:");
+    app.cbLoop = mkCombo(ID_COMBO_LOOP);
+
+    app.lblBufferPreset = mkLabel(L"缓冲预设:");
+    app.cbBufferPreset = mkCombo(ID_COMBO_BUFFER_PRESET);
+    SendMessageW(app.cbBufferPreset, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"低延迟 Low (USB 10ms / 无线 25ms)"));
+    SendMessageW(app.cbBufferPreset, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"均衡 Balanced (USB 14ms / 无线 45ms · 默认)"));
+    SendMessageW(app.cbBufferPreset, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"稳定 Stable (USB 24ms / 无线 100ms)"));
+    int presetIdx = static_cast<int>(app.config.bufferPreset);
+    if (presetIdx < 0 || presetIdx > 2) presetIdx = static_cast<int>(nomi::BufferPreset::Balanced);
+    SendMessageW(app.cbBufferPreset, CB_SETCURSEL, presetIdx, 0);
+
+    // Gain sliders
     int micPos = nomi::micGainToSliderPos(app.config.micGain);
     app.config.micGain = micPos / 10.0f;
     wchar_t micBuf[16]{};
     swprintf_s(micBuf, L"%.1fx", app.config.micGain);
 
-    mkLabel(18, 354, 96, 20, L"软件麦增益:");
-    app.slMic = CreateWindowExW(0, TRACKBAR_CLASSW, nullptr,
-        WS_CHILD | WS_VISIBLE | TBS_HORZ | TBS_NOTICKS,
-        118, 350, 285, 26, hwnd, reinterpret_cast<HMENU>(ID_SLIDER_MIC), app.hInst, nullptr);
+    app.lblMic = mkLabel(L"软件麦增益:");
+    app.slMic = mkSlider(ID_SLIDER_MIC);
     SendMessageW(app.slMic, TBM_SETRANGE, TRUE, MAKELPARAM(nomi::kMicSliderMin, nomi::kMicSliderMax));
     SendMessageW(app.slMic, TBM_SETPOS, TRUE, micPos);
-    app.lblMicVal = mkLabel(410, 354, 56, 20, micBuf);
+    app.lblMicVal = mkLabel(micBuf);
 
     int spkPos = nomi::speakerGainToSliderPos(app.config.speakerGain);
     app.config.speakerGain = spkPos / 10.0f;
     wchar_t spkBuf[16]{};
     swprintf_s(spkBuf, L"%.1fx", app.config.speakerGain);
 
-    mkLabel(18, 386, 96, 20, L"手表外放音量:");
-    app.slSpk = CreateWindowExW(0, TRACKBAR_CLASSW, nullptr,
-        WS_CHILD | WS_VISIBLE | TBS_HORZ | TBS_NOTICKS,
-        118, 382, 285, 26, hwnd, reinterpret_cast<HMENU>(ID_SLIDER_SPK), app.hInst, nullptr);
+    app.lblSpk = mkLabel(L"手表外放音量:");
+    app.slSpk = mkSlider(ID_SLIDER_SPK);
     SendMessageW(app.slSpk, TBM_SETRANGE, TRUE, MAKELPARAM(nomi::kSpkSliderMin, nomi::kSpkSliderMax));
     SendMessageW(app.slSpk, TBM_SETPOS, TRUE, spkPos);
-    app.lblSpkVal = mkLabel(410, 386, 56, 20, spkBuf);
+    app.lblSpkVal = mkLabel(spkBuf);
 
-    // Checkboxes (y = 422)
-    app.chkGate = CreateWindowExW(0, L"BUTTON", L"底噪门限",
-        WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
-        18, 422, 110, 22, hwnd, reinterpret_cast<HMENU>(ID_CHK_GATE), app.hInst, nullptr);
-    app.chkEcho = CreateWindowExW(0, L"BUTTON", L"防回声互锁 (Wi-Fi)",
-        WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
-        142, 422, 165, 22, hwnd, reinterpret_cast<HMENU>(ID_CHK_ECHO), app.hInst, nullptr);
-    app.chkAutostart = CreateWindowExW(0, L"BUTTON", L"开机自启(静默托盘)",
-        WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
-        318, 422, 152, 22, hwnd, reinterpret_cast<HMENU>(ID_CHK_AUTOSTART), app.hInst, nullptr);
+    // Checkboxes
+    app.chkGate = mkButton(ID_CHK_GATE, L"底噪门限",
+                           WS_CHILD | WS_VISIBLE | WS_GROUP | WS_TABSTOP | BS_AUTOCHECKBOX);
+    app.chkEcho = mkButton(ID_CHK_ECHO, L"防回声互锁 (Wi-Fi)",
+                           WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX);
+    app.chkAutostart = mkButton(ID_CHK_AUTOSTART, L"开机自启(静默托盘)",
+                                WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX);
+    app.chkMonitor = mkButton(ID_CHK_MONITOR, L"扬声器监听 (本机试音)",
+                              WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX);
 
-    for (HWND c : {app.chkGate, app.chkEcho, app.chkAutostart}) {
-        SendMessageW(c, WM_SETFONT, reinterpret_cast<WPARAM>(app.hFont), TRUE);
-        SetWindowTheme(c, L"", L"");
-    }
     if (app.config.noiseGate) {
         SendMessageW(app.chkGate, BM_SETCHECK, BST_CHECKED, 0);
     }
@@ -721,26 +1828,332 @@ void createUiControls(HWND hwnd, AppState& app) {
         SendMessageW(app.chkAutostart, BM_SETCHECK, BST_CHECKED, 0);
     }
 
-    // Bottom buttons (y = 462)
-    HWND btnMute = CreateWindowExW(0, L"BUTTON", L"静音切换",
-        WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-        18, 460, 140, 32, hwnd, reinterpret_cast<HMENU>(ID_BTN_MUTE), app.hInst, nullptr);
-    HWND btnRefresh = CreateWindowExW(0, L"BUTTON", L"刷新设备",
-        WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-        172, 460, 140, 32, hwnd, reinterpret_cast<HMENU>(ID_BTN_REFRESH), app.hInst, nullptr);
-    HWND btnTray = CreateWindowExW(0, L"BUTTON", L"隐藏到托盘",
-        WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-        326, 460, 140, 32, hwnd, reinterpret_cast<HMENU>(ID_BTN_TRAY), app.hInst, nullptr);
+    // Bottom buttons
+    app.btnMute = mkButton(ID_BTN_MUTE, L"静音麦克风",
+                           WS_CHILD | WS_VISIBLE | WS_DISABLED | WS_TABSTOP | BS_PUSHBUTTON);
+    app.btnRefresh = mkButton(ID_BTN_REFRESH, L"刷新设备",
+                              WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON);
+    app.btnExportDiag = mkButton(ID_BTN_EXPORT_DIAG, L"导出诊断",
+                                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON);
+    app.btnTray = mkButton(ID_BTN_TRAY, L"隐藏到托盘",
+                           WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON);
+}
 
-    for (HWND b : {btnMute, btnRefresh, btnTray}) {
-        SendMessageW(b, WM_SETFONT, reinterpret_cast<WPARAM>(app.hFont), TRUE);
+LRESULT drawCustomPushButton(const NMCUSTOMDRAW& cd, AppState& app, bool smallFont = false) {
+    HDC hdc = cd.hdc;
+    RECT rc = cd.rc;
+    const UINT dpi = app.dpi;
+
+    bool disabled = (cd.uItemState & CDIS_DISABLED) != 0;
+    bool pressed = !disabled && ((cd.uItemState & CDIS_SELECTED) != 0);
+    bool hot = !disabled && ((cd.uItemState & CDIS_HOT) != 0);
+    bool focused = !disabled && ((cd.uItemState & CDIS_FOCUS) != 0);
+
+    COLORREF bgCol = disabled ? kColDisabledBg
+                              : (pressed ? kColControlPressed : (hot ? kColControlHover : kColCard));
+    COLORREF borderCol = disabled ? kColDisabledBorder
+                                  : (focused ? kColAccent : (hot ? kColBorderControl : kColBorder));
+    COLORREF textCol = disabled ? kColDisabledText : kColText;
+
+    FillRect(hdc, &rc, app.hBrBg);
+
+    if (app.gdiplusOk) {
+        Gdiplus::Graphics gfx(hdc);
+        gfx.SetSmoothingMode(Gdiplus::SmoothingModeHighQuality);
+        gfx.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
+
+        float inset = std::max(0.5f, scaleDpiF(0.5f, dpi));
+        float rw = static_cast<float>(rc.right - rc.left) - inset * 2.0f;
+        float rh = static_cast<float>(rc.bottom - rc.top) - inset * 2.0f;
+        float radius = scaleDpiF(6.0f, dpi);
+
+        Gdiplus::GraphicsPath path;
+        addRoundedRectPath(path, static_cast<float>(rc.left) + inset, static_cast<float>(rc.top) + inset, rw, rh, radius);
+        Gdiplus::SolidBrush fillBrush(toGpColor(bgCol));
+        Gdiplus::Pen borderPen(toGpColor(borderCol), std::max(1.0f, scaleDpiF(1.0f, dpi)));
+        gfx.FillPath(&fillBrush, &path);
+        gfx.DrawPath(&borderPen, &path);
+    } else {
+        HBRUSH br = CreateSolidBrush(bgCol);
+        HPEN pen = CreatePen(PS_SOLID, std::max(1, scaleDpi(1, dpi)), borderCol);
+        HGDIOBJ oldBr = SelectObject(hdc, br);
+        HGDIOBJ oldPen = SelectObject(hdc, pen);
+        int rad = scaleDpi(6, dpi);
+        RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom, rad, rad);
+        SelectObject(hdc, oldPen);
+        SelectObject(hdc, oldBr);
+        DeleteObject(pen);
+        DeleteObject(br);
     }
+
+    wchar_t text[128]{};
+    GetWindowTextW(cd.hdr.hwndFrom, text, 128);
+    SetBkMode(hdc, TRANSPARENT);
+    SetTextColor(hdc, textCol);
+    HGDIOBJ oldFont = SelectObject(hdc, smallFont ? app.hFontSmall : app.hFont);
+    DrawTextW(hdc, text, -1, &rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    if (oldFont && oldFont != HGDI_ERROR) SelectObject(hdc, oldFont);
+
+    return CDRF_SKIPDEFAULT;
+}
+
+LRESULT drawCustomRadioOrCheck(const NMCUSTOMDRAW& cd, AppState& app, bool isRadio) {
+    HDC hdc = cd.hdc;
+    RECT rc = cd.rc;
+    const UINT dpi = app.dpi;
+
+    bool disabled = (cd.uItemState & CDIS_DISABLED) != 0;
+    bool checked = (SendMessageW(cd.hdr.hwndFrom, BM_GETCHECK, 0, 0) == BST_CHECKED);
+    bool hot = !disabled && ((cd.uItemState & CDIS_HOT) != 0);
+    bool pressed = !disabled && ((cd.uItemState & CDIS_SELECTED) != 0);
+    bool focused = !disabled && ((cd.uItemState & CDIS_FOCUS) != 0);
+
+    FillRect(hdc, &rc, app.hBrBg);
+
+    float boxSize = scaleDpiF(15.0f, dpi);
+    float boxX = static_cast<float>(rc.left) + scaleDpiF(1.0f, dpi);
+    float boxY = static_cast<float>(rc.top) + (static_cast<float>(rc.bottom - rc.top) - boxSize) * 0.5f;
+
+    COLORREF fillCol = disabled
+        ? (checked ? kColAccentMuted : kColDisabledBg)
+        : (checked ? kColAccent : (pressed ? kColControlPressed : (hot ? kColControlHover : kColCard)));
+    COLORREF borderCol = disabled
+        ? kColDisabledBorder
+        : (checked ? kColAccent : ((focused || hot) ? kColAccent : kColBorderControl));
+    COLORREF textCol = disabled ? kColDisabledText : kColText;
+
+    if (app.gdiplusOk) {
+        Gdiplus::Graphics gfx(hdc);
+        gfx.SetSmoothingMode(Gdiplus::SmoothingModeHighQuality);
+        gfx.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
+
+        float penW = std::max(1.25f, scaleDpiF(1.35f, dpi));
+        if (isRadio) {
+            Gdiplus::SolidBrush fillBr(toGpColor(fillCol));
+            Gdiplus::Pen borderPen(toGpColor(borderCol), penW);
+            gfx.FillEllipse(&fillBr, boxX, boxY, boxSize, boxSize);
+            gfx.DrawEllipse(&borderPen, boxX, boxY, boxSize, boxSize);
+
+            if (checked) {
+                float dotSize = boxSize * 0.42f;
+                float dotX = boxX + (boxSize - dotSize) * 0.5f;
+                float dotY = boxY + (boxSize - dotSize) * 0.5f;
+                Gdiplus::SolidBrush dotBr(toGpColor(kColBg));
+                gfx.FillEllipse(&dotBr, dotX, dotY, dotSize, dotSize);
+            }
+        } else {
+            float radius = scaleDpiF(3.5f, dpi);
+            Gdiplus::GraphicsPath boxPath;
+            addRoundedRectPath(boxPath, boxX, boxY, boxSize, boxSize, radius);
+            Gdiplus::SolidBrush fillBr(toGpColor(fillCol));
+            Gdiplus::Pen borderPen(toGpColor(borderCol), penW);
+            gfx.FillPath(&fillBr, &boxPath);
+            gfx.DrawPath(&borderPen, &boxPath);
+
+            if (checked) {
+                Gdiplus::Pen chkPen(toGpColor(kColBg), std::max(1.6f, scaleDpiF(1.8f, dpi)));
+                chkPen.SetStartCap(Gdiplus::LineCapRound);
+                chkPen.SetEndCap(Gdiplus::LineCapRound);
+                chkPen.SetLineJoin(Gdiplus::LineJoinRound);
+                Gdiplus::PointF pts[3] = {
+                    {boxX + boxSize * 0.24f, boxY + boxSize * 0.52f},
+                    {boxX + boxSize * 0.44f, boxY + boxSize * 0.72f},
+                    {boxX + boxSize * 0.78f, boxY + boxSize * 0.30f},
+                };
+                gfx.DrawLines(&chkPen, pts, 3);
+            }
+        }
+    } else {
+        int bx = static_cast<int>(boxX);
+        int by = static_cast<int>(boxY);
+        int bs = static_cast<int>(boxSize);
+        HBRUSH brFill = CreateSolidBrush(fillCol);
+        HPEN penBorder = CreatePen(PS_SOLID, std::max(1, scaleDpi(1, dpi)), borderCol);
+        HGDIOBJ oldBr = SelectObject(hdc, brFill);
+        HGDIOBJ oldPen = SelectObject(hdc, penBorder);
+        if (isRadio) {
+            Ellipse(hdc, bx, by, bx + bs, by + bs);
+            if (checked) {
+                int pad = std::max(2, bs / 4);
+                HBRUSH brDot = CreateSolidBrush(kColBg);
+                HPEN penDot = CreatePen(PS_SOLID, 1, kColBg);
+                SelectObject(hdc, brDot);
+                SelectObject(hdc, penDot);
+                Ellipse(hdc, bx + pad, by + pad, bx + bs - pad, by + bs - pad);
+                SelectObject(hdc, oldPen);
+                SelectObject(hdc, oldBr);
+                DeleteObject(brDot);
+                DeleteObject(penDot);
+            } else {
+                SelectObject(hdc, oldPen);
+                SelectObject(hdc, oldBr);
+            }
+        } else {
+            int rad = scaleDpi(3, dpi);
+            RoundRect(hdc, bx, by, bx + bs, by + bs, rad, rad);
+            if (checked) {
+                HPEN penChk = CreatePen(PS_SOLID, std::max(2, scaleDpi(2, dpi)), kColBg);
+                SelectObject(hdc, penChk);
+                MoveToEx(hdc, bx + bs / 4, by + bs / 2, nullptr);
+                LineTo(hdc, bx + (bs * 44) / 100, by + (bs * 72) / 100);
+                LineTo(hdc, bx + (bs * 78) / 100, by + (bs * 30) / 100);
+                SelectObject(hdc, oldPen);
+                SelectObject(hdc, oldBr);
+                DeleteObject(penChk);
+            } else {
+                SelectObject(hdc, oldPen);
+                SelectObject(hdc, oldBr);
+            }
+        }
+        DeleteObject(penBorder);
+        DeleteObject(brFill);
+    }
+
+    wchar_t text[128]{};
+    GetWindowTextW(cd.hdr.hwndFrom, text, 128);
+    RECT rText = rc;
+    rText.left = static_cast<LONG>(boxX + boxSize + scaleDpiF(6.0f, dpi));
+    SetBkMode(hdc, TRANSPARENT);
+    SetTextColor(hdc, textCol);
+    HGDIOBJ oldFont = SelectObject(hdc, app.hFont);
+    DrawTextW(hdc, text, -1, &rText, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    if (oldFont && oldFont != HGDI_ERROR) SelectObject(hdc, oldFont);
+
+    // Draw keyboard focus cue only when Windows indicates keyboard cues should be shown
+    if (focused && (cd.uItemState & CDIS_SHOWKEYBOARDCUES) != 0) {
+        DrawFocusRect(hdc, &rText);
+    }
+
+    return CDRF_SKIPDEFAULT;
+}
+
+LRESULT drawCustomTrackbar(const NMCUSTOMDRAW& cd, AppState& app) {
+    if (cd.dwDrawStage == CDDS_PREPAINT) {
+        return CDRF_NOTIFYITEMDRAW;
+    }
+    if (cd.dwDrawStage != CDDS_ITEMPREPAINT) {
+        return CDRF_DODEFAULT;
+    }
+
+    const UINT dpi = app.dpi;
+    HDC hdc = cd.hdc;
+
+    if (cd.dwItemSpec == TBCD_TICS) {
+        return CDRF_SKIPDEFAULT;
+    }
+
+    if (cd.dwItemSpec == TBCD_CHANNEL) {
+        RECT full{};
+        GetClientRect(cd.hdr.hwndFrom, &full);
+        FillRect(hdc, &full, app.hBrBg);
+
+        RECT thumbRc{};
+        SendMessageW(cd.hdr.hwndFrom, TBM_GETTHUMBRECT, 0, reinterpret_cast<LPARAM>(&thumbRc));
+        float thumbCenterX = static_cast<float>(thumbRc.left + thumbRc.right) * 0.5f;
+
+        float trackH = scaleDpiF(4.0f, dpi);
+        float trackY = static_cast<float>(cd.rc.top + cd.rc.bottom) * 0.5f - trackH * 0.5f;
+        float trackX = static_cast<float>(cd.rc.left);
+        float trackW = static_cast<float>(cd.rc.right - cd.rc.left);
+
+        if (trackW > 0.0f) {
+            if (app.gdiplusOk) {
+                Gdiplus::Graphics gfx(hdc);
+                gfx.SetSmoothingMode(Gdiplus::SmoothingModeHighQuality);
+                gfx.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
+
+                Gdiplus::GraphicsPath bgPath;
+                addRoundedRectPath(bgPath, trackX, trackY, trackW, trackH, trackH * 0.5f);
+                Gdiplus::SolidBrush bgBr(Gdiplus::Color(255, 36, 43, 54));
+                gfx.FillPath(&bgBr, &bgPath);
+
+                float activeW = std::clamp(thumbCenterX - trackX, 0.0f, trackW);
+                if (activeW > 0.5f) {
+                    Gdiplus::GraphicsPath fgPath;
+                    addRoundedRectPath(fgPath, trackX, trackY, activeW, trackH, trackH * 0.5f);
+                    Gdiplus::SolidBrush fgBr(toGpColor(kColAccent));
+                    gfx.FillPath(&fgBr, &fgPath);
+                }
+            } else {
+                HBRUSH brTrack = CreateSolidBrush(kColBorder);
+                HBRUSH brActive = CreateSolidBrush(kColAccent);
+                RECT rTrack{static_cast<LONG>(trackX), static_cast<LONG>(trackY),
+                            static_cast<LONG>(trackX + trackW), static_cast<LONG>(trackY + trackH)};
+                FillRect(hdc, &rTrack, brTrack);
+                int activeW = static_cast<int>(std::clamp(thumbCenterX - trackX, 0.0f, trackW));
+                if (activeW > 0) {
+                    RECT rActive{rTrack.left, rTrack.top, rTrack.left + activeW, rTrack.bottom};
+                    FillRect(hdc, &rActive, brActive);
+                }
+                DeleteObject(brTrack);
+                DeleteObject(brActive);
+            }
+        }
+        return CDRF_SKIPDEFAULT;
+    }
+
+    if (cd.dwItemSpec == TBCD_THUMB) {
+        bool hot = (cd.uItemState & CDIS_HOT) != 0;
+        bool pressed = (cd.uItemState & CDIS_SELECTED) != 0;
+
+        float cx = static_cast<float>(cd.rc.left + cd.rc.right) * 0.5f;
+        float cy = static_cast<float>(cd.rc.top + cd.rc.bottom) * 0.5f;
+        float outerR = scaleDpiF(pressed ? 7.5f : (hot ? 7.2f : 6.5f), dpi);
+        float innerR = scaleDpiF(pressed ? 3.5f : 3.2f, dpi);
+
+        if (app.gdiplusOk) {
+            Gdiplus::Graphics gfx(hdc);
+            gfx.SetSmoothingMode(Gdiplus::SmoothingModeHighQuality);
+            gfx.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
+
+            Gdiplus::SolidBrush outerBr(toGpColor(kColCard));
+            Gdiplus::Pen borderPen(toGpColor(hot || pressed ? kColText : kColAccent),
+                                   std::max(1.5f, scaleDpiF(1.8f, dpi)));
+            gfx.FillEllipse(&outerBr, cx - outerR, cy - outerR, outerR * 2.0f, outerR * 2.0f);
+            gfx.DrawEllipse(&borderPen, cx - outerR, cy - outerR, outerR * 2.0f, outerR * 2.0f);
+
+            Gdiplus::SolidBrush innerBr(toGpColor(kColText));
+            gfx.FillEllipse(&innerBr, cx - innerR, cy - innerR, innerR * 2.0f, innerR * 2.0f);
+        } else {
+            HBRUSH brOuter = CreateSolidBrush(kColCard);
+            HPEN penBorder = CreatePen(PS_SOLID, std::max(1, scaleDpi(2, dpi)),
+                                       (hot || pressed) ? kColText : kColAccent);
+            HBRUSH brInner = CreateSolidBrush(kColText);
+            HPEN penInner = CreatePen(PS_SOLID, 1, kColText);
+
+            HGDIOBJ oldBr = SelectObject(hdc, brOuter);
+            HGDIOBJ oldPen = SelectObject(hdc, penBorder);
+            int icx = static_cast<int>(cx), icy = static_cast<int>(cy);
+            int ior = static_cast<int>(outerR), iir = static_cast<int>(innerR);
+            Ellipse(hdc, icx - ior, icy - ior, icx + ior, icy + ior);
+
+            SelectObject(hdc, brInner);
+            SelectObject(hdc, penInner);
+            Ellipse(hdc, icx - iir, icy - iir, icx + iir, icy + iir);
+
+            SelectObject(hdc, oldPen);
+            SelectObject(hdc, oldBr);
+            DeleteObject(brOuter);
+            DeleteObject(penBorder);
+            DeleteObject(brInner);
+            DeleteObject(penInner);
+        }
+        return CDRF_SKIPDEFAULT;
+    }
+
+    return CDRF_DODEFAULT;
 }
 
 void showTrayMenu(AppState& app) {
+    app.lastStatus = app.engine.getStatus();
+    const bool connected = app.lastStatus.connected;
+    const bool muted = connected && app.lastStatus.muted;
+    const UINT muteFlags = MF_STRING | (connected ? MF_ENABLED : MF_GRAYED);
+
     HMENU menu = CreatePopupMenu();
-    AppendMenuW(menu, MF_STRING, ID_TRAY_SHOW, L"打开 Nomi Watch Mic");
-    AppendMenuW(menu, MF_STRING, ID_TRAY_MUTE, app.lastStatus.muted ? L"取消静音" : L"静音麦克风");
+    AppendMenuW(menu, MF_STRING, ID_TRAY_SHOW, L"打开 Micwatch");
+    AppendMenuW(menu, muteFlags, ID_TRAY_MUTE, muted ? L"取消静音" : L"静音麦克风");
+    AppendMenuW(menu, MF_STRING, ID_TRAY_EXPORT_DIAG, L"导出诊断报告");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, ID_TRAY_EXIT, L"退出");
 
@@ -756,10 +2169,22 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
     switch (msg) {
     case WM_CREATE: {
-        // Enable dark title bar on Windows 10/11
         BOOL dark = TRUE;
         DwmSetWindowAttribute(hwnd, 20, &dark, sizeof(dark));
         DwmSetWindowAttribute(hwnd, 19, &dark, sizeof(dark));
+        enableDarkModeForWindow(hwnd);
+        return 0;
+    }
+
+    case WM_DPICHANGED: {
+        if (app) {
+            UINT newDpi = HIWORD(wParam);
+            if (newDpi >= 96) {
+                app->dpi = newDpi;
+                const RECT* suggested = reinterpret_cast<const RECT*>(lParam);
+                applyAdaptiveLayout(*app, true, suggested);
+            }
+        }
         return 0;
     }
 
@@ -783,15 +2208,125 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         break;
     }
 
+    case WM_CTLCOLORLISTBOX:
+    case WM_CTLCOLOREDIT: {
+        if (app && app->hBrControl) {
+            HDC hdc = reinterpret_cast<HDC>(wParam);
+            SetTextColor(hdc, kColText);
+            SetBkColor(hdc, kColControl);
+            return reinterpret_cast<LRESULT>(app->hBrControl);
+        }
+        break;
+    }
+
     case WM_CTLCOLORBTN: {
+        if (app && app->hBrBg) {
+            HDC hdc = reinterpret_cast<HDC>(wParam);
+            SetTextColor(hdc, kColText);
+            SetBkColor(hdc, kColBg);
+            return reinterpret_cast<LRESULT>(app->hBrBg);
+        }
+        break;
+    }
+
+    case WM_MEASUREITEM: {
         if (app) {
-            HWND ctl = reinterpret_cast<HWND>(lParam);
-            LONG st = GetWindowLongW(ctl, GWL_STYLE) & BS_TYPEMASK;
-            if (st != BS_PUSHBUTTON && st != BS_DEFPUSHBUTTON) {
-                HDC hdc = reinterpret_cast<HDC>(wParam);
-                SetTextColor(hdc, kColText);
-                SetBkColor(hdc, kColBg);
-                return reinterpret_cast<LRESULT>(app->hBrBg);
+            auto* mis = reinterpret_cast<MEASUREITEMSTRUCT*>(lParam);
+            if (mis && mis->CtlType == ODT_COMBOBOX) {
+                mis->itemHeight = static_cast<UINT>(scaleDpi(24, app->dpi));
+                return TRUE;
+            }
+        }
+        break;
+    }
+
+    case WM_DRAWITEM: {
+        if (app) {
+            auto* dis = reinterpret_cast<DRAWITEMSTRUCT*>(lParam);
+            if (dis && dis->CtlType == ODT_COMBOBOX) {
+                HDC hdc = dis->hDC;
+                RECT rc = dis->rcItem;
+                bool selected = (dis->itemState & ODS_SELECTED) != 0;
+                bool inEdit = (dis->itemState & ODS_COMBOBOXEDIT) != 0;
+                HBRUSH br = (selected && !inEdit) ? app->hBrControlHover : app->hBrControl;
+                if (br) {
+                    FillRect(hdc, &rc, br);
+                }
+
+                if (dis->itemID != static_cast<UINT>(-1)) {
+                    LRESULT len = SendMessageW(dis->hwndItem, CB_GETLBTEXTLEN, dis->itemID, 0);
+                    if (len >= 0 && len < 1024) {
+                        std::wstring text(static_cast<size_t>(len) + 1, L'\0');
+                        SendMessageW(dis->hwndItem, CB_GETLBTEXT, dis->itemID,
+                                     reinterpret_cast<LPARAM>(text.data()));
+                        text.resize(static_cast<size_t>(len));
+
+                        RECT rText = rc;
+                        rText.left += scaleDpi(8, app->dpi);
+                        rText.right -= scaleDpi(6, app->dpi);
+                        SetBkMode(hdc, TRANSPARENT);
+                        SetTextColor(hdc, kColText);
+                        HGDIOBJ oldFont = SelectObject(hdc, app->hFont);
+                        DrawTextW(hdc, text.c_str(), -1, &rText,
+                                  DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+                        if (oldFont && oldFont != HGDI_ERROR) SelectObject(hdc, oldFont);
+                    }
+                }
+                if ((dis->itemState & ODS_FOCUS) && !inEdit) {
+                    DrawFocusRect(hdc, &rc);
+                }
+                return TRUE;
+            }
+        }
+        break;
+    }
+
+    case WM_NOTIFY: {
+        if (app) {
+            auto* nm = reinterpret_cast<NMHDR*>(lParam);
+            if (nm && nm->code == NM_CUSTOMDRAW) {
+                auto* cd = reinterpret_cast<NMCUSTOMDRAW*>(lParam);
+                switch (nm->idFrom) {
+                case ID_BTN_MUTE:
+                case ID_BTN_REFRESH:
+                case ID_BTN_EXPORT_DIAG:
+                case ID_BTN_TRAY:
+                case ID_BTN_WIFI_APPLY:
+                    if (cd->dwDrawStage == CDDS_PREPAINT) {
+                        return drawCustomPushButton(*cd, *app, false);
+                    }
+                    break;
+                case ID_BTN_SETUP_RECHECK:
+                case ID_BTN_SETUP_VBCABLE:
+                case ID_BTN_SETUP_ADB:
+                case ID_BTN_SETUP_WIFI:
+                    if (cd->dwDrawStage == CDDS_PREPAINT) {
+                        return drawCustomPushButton(*cd, *app, true);
+                    }
+                    break;
+                case ID_RADIO_AUTO:
+                case ID_RADIO_USB:
+                case ID_RADIO_WIFI:
+                case ID_RADIO_WIFI_MIC:
+                case ID_RADIO_BT:
+                    if (cd->dwDrawStage == CDDS_PREPAINT) {
+                        return drawCustomRadioOrCheck(*cd, *app, true);
+                    }
+                    break;
+                case ID_CHK_GATE:
+                case ID_CHK_ECHO:
+                case ID_CHK_AUTOSTART:
+                case ID_CHK_MONITOR:
+                    if (cd->dwDrawStage == CDDS_PREPAINT) {
+                        return drawCustomRadioOrCheck(*cd, *app, false);
+                    }
+                    break;
+                case ID_SLIDER_MIC:
+                case ID_SLIDER_SPK:
+                    return drawCustomTrackbar(*cd, *app);
+                default:
+                    break;
+                }
             }
         }
         break;
@@ -803,22 +2338,47 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         if (app) {
             RECT rc{};
             GetClientRect(hwnd, &rc);
-            drawStatusHeader(hdc, rc, *app);
+            int headerBottom = scaleDpi(app->currentLayout.headerHeight, app->dpi);
+            if (ps.rcPaint.top < headerBottom) {
+                drawStatusHeader(hdc, rc, *app);
+            }
+            if (app->bannerState.visible && ps.rcPaint.bottom > headerBottom) {
+                drawSetupBanner(hdc, rc, *app);
+            }
         }
         EndPaint(hwnd, &ps);
         return 0;
     }
 
     case WM_TIMER: {
-        if (app && wParam == TIMER_UI && app->uiVisible) {
+        if (!app) return 0;
+        if (wParam == TIMER_UI && app->uiVisible) {
             app->lastStatus = app->engine.getStatus();
+            applyAdaptiveLayout(*app);
             app->animPhase += 0.06f;
             app->smoothMic += (app->lastStatus.micLevel - app->smoothMic) * 0.35f;
             app->smoothSpk += (app->lastStatus.spkLevel - app->smoothSpk) * 0.35f;
-            RECT rc{};
-            GetClientRect(hwnd, &rc);
-            rc.bottom = 152;
-            InvalidateRect(hwnd, &rc, FALSE);
+            invalidateHeaderArea(*app);
+        } else if (wParam == TIMER_AUDIO_DEBOUNCE) {
+            KillTimer(hwnd, TIMER_AUDIO_DEBOUNCE);
+            if (!app->quitting) {
+                populateDeviceCombos(*app, false);
+                syncUiFromStatus(*app, true);
+            }
+        }
+        return 0;
+    }
+
+    case WM_APP_STATE_CHANGED: {
+        if (app && !app->quitting) {
+            syncUiFromStatus(*app, true);
+        }
+        return 0;
+    }
+
+    case WM_APP_AUDIO_DEVICES_CHANGED: {
+        if (app && !app->quitting) {
+            SetTimer(hwnd, TIMER_AUDIO_DEBOUNCE, kAudioDeviceDebounceMs, nullptr);
         }
         return 0;
     }
@@ -847,16 +2407,22 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         }
 
         switch (id) {
-
         case ID_COMBO_OUT:
             if (code == CBN_SELCHANGE) {
                 int sel = static_cast<int>(SendMessageW(app->cbOut, CB_GETCURSEL, 0, 0));
-                if (sel >= 0 && static_cast<size_t>(sel) < app->outputs.size()) {
-                    app->activeOutputId = app->outputs[sel].id;
-                    app->config.outputDeviceId = app->outputs[sel].id;
-                    app->engine.setOutputDevice(app->outputs[sel].id);
+                int devIdx = nomi::outputComboIndexToDeviceIndex(sel, app->outputHasPlaceholder, app->outputs.size());
+                if (devIdx >= 0) {
+                    app->activeOutputId = app->outputs[devIdx].id;
+                    app->config.outputDeviceId = app->outputs[devIdx].id;
+                    app->engine.setOutputDevice(app->outputs[devIdx].id);
+                    saveConfig(*app);
+                } else if (app->outputHasPlaceholder && sel == 0) {
+                    app->activeOutputId.clear();
+                    app->config.outputDeviceId.clear();
+                    app->engine.setOutputDevice(L"");
                     saveConfig(*app);
                 }
+                syncUiFromStatus(*app, true);
             }
             break;
 
@@ -869,6 +2435,19 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     app->engine.setLoopbackDevice(app->loopbacks[sel].id);
                     saveConfig(*app);
                 }
+            }
+            break;
+
+        case ID_COMBO_BUFFER_PRESET:
+            if (code == CBN_SELCHANGE) {
+                int sel = static_cast<int>(SendMessageW(app->cbBufferPreset, CB_GETCURSEL, 0, 0));
+                nomi::BufferPreset preset = nomi::BufferPreset::Balanced;
+                if (sel == 0) preset = nomi::BufferPreset::Low;
+                else if (sel == 1) preset = nomi::BufferPreset::Balanced;
+                else if (sel == 2) preset = nomi::BufferPreset::Stable;
+                app->config.bufferPreset = preset;
+                app->engine.setBufferPreset(preset);
+                saveConfig(*app);
             }
             break;
 
@@ -885,6 +2464,24 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             }
             break;
 
+        case ID_COMBO_WIFI_BIND:
+            if (code == CBN_SELCHANGE) {
+                int sel = static_cast<int>(SendMessageW(app->cbWifiBind, CB_GETCURSEL, 0, 0));
+                if (sel >= 0 && static_cast<size_t>(sel) < app->bindComboIps.size()) {
+                    app->config.wifiBindIp = app->bindComboIps[sel];
+                    setValidationHint(*app, L"");
+                    applyWifiConfigToEngine(*app);
+                    saveConfig(*app);
+                }
+            }
+            break;
+
+        case ID_BTN_WIFI_APPLY:
+            if (code == BN_CLICKED) {
+                applyManualWifiSettingsFromUi(*app);
+            }
+            break;
+
         case ID_CHK_GATE:
             if (code == BN_CLICKED) {
                 bool en = (SendMessageW(app->chkGate, BM_GETCHECK, 0, 0) == BST_CHECKED);
@@ -893,6 +2490,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 saveConfig(*app);
             }
             break;
+
         case ID_CHK_ECHO:
             if (code == BN_CLICKED) {
                 bool en = (SendMessageW(app->chkEcho, BM_GETCHECK, 0, 0) == BST_CHECKED);
@@ -901,27 +2499,60 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 saveConfig(*app);
             }
             break;
+
         case ID_CHK_AUTOSTART:
             if (code == BN_CLICKED) {
                 setAutostartEnabled(SendMessageW(app->chkAutostart, BM_GETCHECK, 0, 0) == BST_CHECKED);
             }
             break;
 
+        case ID_CHK_MONITOR:
+            if (code == BN_CLICKED) {
+                bool en = (SendMessageW(app->chkMonitor, BM_GETCHECK, 0, 0) == BST_CHECKED);
+                app->engine.setLocalMonitor(en, app->activeLoopbackId);
+            }
+            break;
+
         case ID_BTN_MUTE:
         case ID_TRAY_MUTE:
-            app->engine.toggleWatchMute();
+            if (!app->engine.toggleWatchMute()) {
+                syncUiFromStatus(*app, true);
+            }
             break;
+
         case ID_BTN_REFRESH:
+        case ID_BTN_SETUP_RECHECK:
             populateDeviceCombos(*app, false);
-            app->engine.reconnectUsb();
+            app->engine.refreshUsbIfDisconnected();
+            syncUiFromStatus(*app, true);
             break;
+
+        case ID_BTN_SETUP_VBCABLE:
+            ShellExecuteW(hwnd, L"open", kVbCableDownloadUrl, nullptr, nullptr, SW_SHOWNORMAL);
+            break;
+
+        case ID_BTN_SETUP_ADB:
+            ShellExecuteW(hwnd, L"open", kAdbDownloadUrl, nullptr, nullptr, SW_SHOWNORMAL);
+            break;
+
+        case ID_BTN_SETUP_WIFI:
+            setModeFromUi(*app, nomi::ModePref::Wifi, true);
+            break;
+
+        case ID_BTN_EXPORT_DIAG:
+        case ID_TRAY_EXPORT_DIAG:
+            exportDiagnosticsReport(*app);
+            break;
+
         case ID_BTN_TRAY:
             flushDirtyConfig(*app);
             hideToTray(*app);
             break;
+
         case ID_TRAY_SHOW:
             restoreFromTray(*app);
             break;
+
         case ID_TRAY_EXIT:
             app->quitting = true;
             DestroyWindow(hwnd);
@@ -966,14 +2597,21 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             flushDirtyConfig(*app);
             return 0;
         }
+        if (app) {
+            disableLocalMonitor(*app);
+        }
         DestroyWindow(hwnd);
         return 0;
     }
 
     case WM_DESTROY: {
         if (app) {
+            app->quitting = true;
+            disableLocalMonitor(*app);
             flushDirtyConfig(*app);
             KillTimer(hwnd, TIMER_UI);
+            KillTimer(hwnd, TIMER_AUDIO_DEBOUNCE);
+            app->engine.setNotificationWindow(nullptr, 0, 0);
             if (app->trayAdded) {
                 Shell_NotifyIconW(NIM_DELETE, &app->nid);
                 app->trayAdded = false;
@@ -994,6 +2632,9 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow) 
     // Restrict default DLL search order to System32 to prevent DLL hijacking
     SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
 
+    // Enable Per-Monitor V2 DPI awareness before any UI or metric calls
+    enablePerMonitorV2Dpi();
+
     // Single-instance check: wake existing window and exit immediately
     HANDLE hMutex = CreateMutexW(nullptr, FALSE, kMutexName);
     if (hMutex && GetLastError() == ERROR_ALREADY_EXISTS) {
@@ -1010,65 +2651,104 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow) 
     INITCOMMONCONTROLSEX icc{sizeof(icc), ICC_BAR_CLASSES | ICC_STANDARD_CLASSES};
     InitCommonControlsEx(&icc);
 
+    ULONG_PTR gdiplusToken = 0;
+    Gdiplus::GdiplusStartupInput gdiplusStartupInput;
+    bool gdiplusOk = (Gdiplus::GdiplusStartup(&gdiplusToken, &gdiplusStartupInput, nullptr) == Gdiplus::Ok);
+
+    enableDarkModeForApp();
+
     AppState app;
     g_app = &app;
     app.hInst = hInst;
-    app.hIcon = createNomiIcon();
+    app.dpi = getInitialDpi();
+    app.layoutDpi = app.dpi;
+    app.gdiplusOk = gdiplusOk;
+    app.hIconIdle = createNomiIcon(nomi::TrayIconState::Idle);
+    app.hIconConnected = createNomiIcon(nomi::TrayIconState::Connected);
+    app.hIconMuted = createNomiIcon(nomi::TrayIconState::Muted);
+    app.hIconLowBattery = createNomiIcon(nomi::TrayIconState::LowBattery);
     app.hBrBg = CreateSolidBrush(kColBg);
     app.hBrCard = CreateSolidBrush(kColCard);
-    initHeaderGdi(app);
-    app.hFont = CreateFontW(-14, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-                            OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-                            DEFAULT_PITCH | FF_SWISS, L"Microsoft YaHei UI");
-    app.hFontBold = CreateFontW(-15, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-                                OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-                                DEFAULT_PITCH | FF_SWISS, L"Microsoft YaHei UI");
-    app.hFontSmall = CreateFontW(-12, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-                                 OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-                                 DEFAULT_PITCH | FF_SWISS, L"Microsoft YaHei UI");
+    app.hBrControl = CreateSolidBrush(kColControl);
+    app.hBrControlHover = CreateSolidBrush(kColControlHover);
+    createFontsForDpi(app.dpi, app.hFont, app.hFontBold, app.hFontSmall);
 
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof(wc);
     wc.style = CS_HREDRAW | CS_VREDRAW;
     wc.lpfnWndProc = wndProc;
     wc.hInstance = hInst;
-    wc.hIcon = app.hIcon;
-    wc.hIconSm = app.hIcon;
+    wc.hIcon = app.hIconIdle;
+    wc.hIconSm = app.hIconIdle;
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     wc.hbrBackground = app.hBrBg;
     wc.lpszClassName = kWindowClass;
     RegisterClassExW(&wc);
 
-    DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
-    RECT wr{0, 0, 488, 512};
-    AdjustWindowRect(&wr, style, FALSE);
+    app.configPath = nomi::getConfigDir() + L"\\config.ini";
+    app.config = nomi::loadAppConfig(app.configPath);
+    const nomi::WindowLayout initialLayout = nomi::computeWindowLayout(app.config.mode, false);
+
+    DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
+    RECT wr{0, 0, scaleDpi(initialLayout.clientWidth, app.dpi), scaleDpi(initialLayout.clientHeight, app.dpi)};
+    adjustWindowRectForDpi(wr, style, 0, app.dpi);
 
     int winW = wr.right - wr.left;
     int winH = wr.bottom - wr.top;
-    int sx = (GetSystemMetrics(SM_CXSCREEN) - winW) / 2;
-    int sy = (GetSystemMetrics(SM_CYSCREEN) - winH) / 2;
+    RECT workArea{0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)};
+    HMONITOR hMon = MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    if (hMon && GetMonitorInfoW(hMon, &mi)) {
+        workArea = mi.rcWork;
+    }
+    int sx = workArea.left + ((workArea.right - workArea.left) - winW) / 2;
+    int sy = workArea.top + ((workArea.bottom - workArea.top) - winH) / 2;
 
     app.hwnd = CreateWindowExW(
-        0, kWindowClass, L"Micwatch · Nomi Watch Mic",
+        0, kWindowClass, L"Micwatch",
         style, sx, sy, winW, winH,
         nullptr, nullptr, hInst, nullptr);
 
-    app.configPath = nomi::getConfigDir() + L"\\config.ini";
-    app.config = nomi::loadAppConfig(app.configPath);
+    // Sync with actual window DPI in case Windows placed it on a different monitor
+    UINT actualDpi = getWindowDpi(app.hwnd);
+    if (actualDpi != app.dpi) {
+        app.dpi = actualDpi;
+        updateControlFontsForDpi(app, app.dpi);
+        app.layoutDpi = app.dpi;
+    }
 
     createUiControls(app.hwnd, app);
+    app.engine.setNotificationWindow(app.hwnd, WM_APP_STATE_CHANGED, WM_APP_AUDIO_DEVICES_CHANGED);
     applyConfigToEngine(app);
     populateDeviceCombos(app, true);
 
     // Add system tray icon
+    app.lastStatus = app.engine.getStatus();
+    app.trayIconState = nomi::TrayIconState::Idle;
+    app.trayTooltip = nomi::formatTrayTooltip(app.lastStatus);
     app.nid.cbSize = sizeof(app.nid);
     app.nid.hWnd = app.hwnd;
     app.nid.uID = 1;
     app.nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     app.nid.uCallbackMessage = WM_TRAY_ICON;
-    app.nid.hIcon = app.hIcon;
-    wcscpy_s(app.nid.szTip, L"Micwatch · Nomi Watch Mic");
+    app.nid.hIcon = app.hIconIdle;
+    copyWideTrunc(app.nid.szTip, app.trayTooltip.c_str());
     app.trayAdded = (Shell_NotifyIconW(NIM_ADD, &app.nid) == TRUE);
+
+    syncUiFromStatus(app, false);
+    applyAdaptiveLayout(app, true);
+
+    // Re-center vertically if setup banner expanded the initial window height
+    {
+        RECT wndRc{};
+        GetWindowRect(app.hwnd, &wndRc);
+        int curW = wndRc.right - wndRc.left;
+        int curH = wndRc.bottom - wndRc.top;
+        int cx = workArea.left + ((workArea.right - workArea.left) - curW) / 2;
+        int cy = workArea.top + ((workArea.bottom - workArea.top) - curH) / 2;
+        SetWindowPos(app.hwnd, nullptr, cx, cy, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    }
 
     if (startMinimized) {
         hideToTray(app);
@@ -1081,17 +2761,28 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow) 
 
     MSG msg{};
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
-        TranslateMessage(&msg);
-        DispatchMessageW(&msg);
+        if (!IsDialogMessageW(app.hwnd, &msg)) {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
     }
 
-    releaseHeaderGdi(app);
+    app.headerGdi.release();
+    app.bannerGdi.release();
     DeleteObject(app.hFont);
     DeleteObject(app.hFontBold);
     DeleteObject(app.hFontSmall);
     DeleteObject(app.hBrBg);
     DeleteObject(app.hBrCard);
-    DestroyIcon(app.hIcon);
+    DeleteObject(app.hBrControl);
+    DeleteObject(app.hBrControlHover);
+    if (app.hIconIdle) DestroyIcon(app.hIconIdle);
+    if (app.hIconConnected) DestroyIcon(app.hIconConnected);
+    if (app.hIconMuted) DestroyIcon(app.hIconMuted);
+    if (app.hIconLowBattery) DestroyIcon(app.hIconLowBattery);
+    if (gdiplusOk) {
+        Gdiplus::GdiplusShutdown(gdiplusToken);
+    }
     if (hMutex) CloseHandle(hMutex);
     return 0;
 }
