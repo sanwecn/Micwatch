@@ -54,9 +54,11 @@ inline std::wstring getDeviceIdString(IMMDevice* dev) {
 
 class AudioDeviceNotificationClient final : public IMMNotificationClient {
 public:
-    AudioDeviceNotificationClient(HWND hwnd, UINT msg) : hwnd_(hwnd), msg_(msg) {}
+    AudioDeviceNotificationClient(HWND hwnd, UINT msg, HANDLE monitorWakeEvent = nullptr)
+        : hwnd_(hwnd), msg_(msg), monitorWakeEvent_(monitorWakeEvent) {}
 
     void detachWindow() { hwnd_.store(nullptr, std::memory_order_release); }
+    void detachMonitorWakeEvent() { monitorWakeEvent_.store(nullptr, std::memory_order_release); }
 
     ULONG STDMETHODCALLTYPE AddRef() override {
         return static_cast<ULONG>(refCount_.fetch_add(1, std::memory_order_relaxed) + 1);
@@ -114,11 +116,16 @@ private:
         if (target && msg_ != 0) {
             PostMessageW(target, msg_, 0, 0);
         }
+        HANDLE monEvt = monitorWakeEvent_.load(std::memory_order_acquire);
+        if (monEvt) {
+            SetEvent(monEvt);
+        }
     }
 
     std::atomic<LONG> refCount_{1};
     std::atomic<HWND> hwnd_{nullptr};
     UINT msg_ = 0;
+    std::atomic<HANDLE> monitorWakeEvent_{nullptr};
 };
 
 class WasapiAudioSystem {
@@ -231,6 +238,7 @@ public:
             std::lock_guard<std::mutex> lk(notifyMtx_);
             if (activeNotifyClient_) {
                 activeNotifyClient_->detachWindow();
+                activeNotifyClient_->detachMonitorWakeEvent();
             }
         }
         stopMonitor();
@@ -473,15 +481,18 @@ private:
                 targetHwnd = notifyHwnd_.load(std::memory_order_acquire);
                 targetMsg = audioDevicesChangedMsg_;
             }
-            if (running_.load() && targetHwnd && targetMsg != 0) {
+            if (running_.load() && ((targetHwnd && targetMsg != 0) || monitorWakeEvent_)) {
                 if (SUCCEEDED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
                                                __uuidof(IMMDeviceEnumerator), reinterpret_cast<void**>(&notifyEnum))) &&
                     notifyEnum) {
-                    notifyClient = new AudioDeviceNotificationClient(targetHwnd, targetMsg);
+                    notifyClient = new AudioDeviceNotificationClient(targetHwnd, targetMsg, monitorWakeEvent_);
                     if (SUCCEEDED(notifyEnum->RegisterEndpointNotificationCallback(notifyClient))) {
                         std::lock_guard<std::mutex> lk(notifyMtx_);
                         activeNotifyClient_ = notifyClient;
-                        if (!running_.load() || !notifyHwnd_.load(std::memory_order_acquire)) {
+                        if (!running_.load()) {
+                            notifyClient->detachWindow();
+                            notifyClient->detachMonitorWakeEvent();
+                        } else if (!notifyHwnd_.load(std::memory_order_acquire)) {
                             notifyClient->detachWindow();
                         }
                     } else {
@@ -669,6 +680,7 @@ private:
                 }
             }
             notifyClient->detachWindow();
+            notifyClient->detachMonitorWakeEvent();
             if (notifyEnum) {
                 notifyEnum->UnregisterEndpointNotificationCallback(notifyClient);
             }
@@ -951,6 +963,12 @@ private:
         HANDLE mmcss = AvSetMmThreadCharacteristicsW(L"Pro Audio", &taskIdx);
         HANDLE renderEvt = CreateEventW(nullptr, FALSE, FALSE, nullptr);
 
+        IMMDeviceEnumerator* monitorEnum = nullptr;
+        if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, __uuidof(IMMDeviceEnumerator),
+                                    reinterpret_cast<void**>(&monitorEnum)))) {
+            monitorEnum = nullptr;
+        }
+
         DriftResampler resampler;
         float monoBuf[4096];
 
@@ -969,12 +987,10 @@ private:
 
             bool suppressed = false;
             bool ok = false;
-            if (SUCCEEDED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
-                                           __uuidof(IMMDeviceEnumerator), reinterpret_cast<void**>(&ep.enumerator))) &&
-                ep.enumerator) {
+            if (monitorEnum) {
                 std::wstring defaultRenderId;
                 IMMDevice* defDev = nullptr;
-                if (SUCCEEDED(ep.enumerator->GetDefaultAudioEndpoint(eRender, eConsole, &defDev)) && defDev) {
+                if (SUCCEEDED(monitorEnum->GetDefaultAudioEndpoint(eRender, eConsole, &defDev)) && defDev) {
                     defaultRenderId = getDeviceIdString(defDev);
                     defDev->Release();
                 }
@@ -989,9 +1005,8 @@ private:
                         monitorRing_.clear();
                         resetMonitorResampler_.store(true, std::memory_order_relaxed);
                     }
-                    HRESULT hrDev = monId.empty()
-                                        ? ep.enumerator->GetDefaultAudioEndpoint(eRender, eConsole, &ep.device)
-                                        : ep.enumerator->GetDevice(monId.c_str(), &ep.device);
+                    HRESULT hrDev = monId.empty() ? monitorEnum->GetDefaultAudioEndpoint(eRender, eConsole, &ep.device)
+                                                  : monitorEnum->GetDevice(monId.c_str(), &ep.device);
                     if (SUCCEEDED(hrDev) && ep.device) {
                         if (SUCCEEDED(ep.device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr,
                                                           reinterpret_cast<void**>(&ep.audioClient))) &&
@@ -1023,8 +1038,9 @@ private:
 
             if (suppressed) {
                 releaseEndpoint(ep, rc);
+                if (!monitorRunning_.load(std::memory_order_acquire)) break;
                 if (monitorWakeEvent_) {
-                    WaitForSingleObject(monitorWakeEvent_, 200);
+                    WaitForSingleObject(monitorWakeEvent_, INFINITE);
                 } else {
                     Sleep(200);
                 }
@@ -1106,6 +1122,10 @@ private:
             releaseEndpoint(ep, rc);
         }
 
+        if (monitorEnum) {
+            monitorEnum->Release();
+            monitorEnum = nullptr;
+        }
         if (renderEvt) CloseHandle(renderEvt);
         if (mmcss) AvRevertMmThreadCharacteristics(mmcss);
         CoUninitialize();
