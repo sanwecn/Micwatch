@@ -68,6 +68,12 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
     static final long ONBOARDING_HINT_DURATION_MS = 4000L;
     private static final long WAVE_HELLO_DURATION_MS = 2300L;
 
+    static final long FRAME_INTERVAL_ACTIVE_MS = 22L;
+    static final long FRAME_INTERVAL_AWAKE_IDLE_BLOUB_MS = 33L;
+    static final long FRAME_INTERVAL_AWAKE_IDLE_NOMI_MS = 42L;
+    static final long FRAME_INTERVAL_DISCONNECTED_MS = 60L;
+    static final long FRAME_INTERVAL_DEEP_REST_MS = 333L;
+
     // Precomputed LUTs (0 calls to Math.pow / per-vertex sin/cos in hot render loop!)
     private static final int HALO_STEPS = 80;
     private static final float[] SQUIRCLE_UX = new float[HALO_STEPS + 1];
@@ -569,6 +575,47 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
         }
     }
 
+    static long computeTargetFrameIntervalMs(
+            Skin skin,
+            float audioBlend,
+            float waveBlend,
+            float connectBlend,
+            float exprBlend,
+            float muteBlend,
+            float sleepBlend,
+            boolean blinking,
+            boolean isGazeMoving,
+            boolean pointerDown,
+            boolean singleTapPending,
+            long nowMs,
+            long hudExpireTime,
+            long gestureHintExpireTime) {
+        boolean isTransitioning = (muteBlend > 0.01f && muteBlend < 0.99f)
+                || (sleepBlend > 0.01f && sleepBlend < 0.99f)
+                || (connectBlend > 0.01f && connectBlend < 0.99f)
+                || (waveBlend > 0.01f && waveBlend < 0.99f)
+                || (exprBlend > 0.01f && exprBlend < 0.99f)
+                || (audioBlend > 0.01f && audioBlend < 0.99f);
+        boolean isActiveMotion = audioBlend > 0.02f || waveBlend > 0.02f
+                || exprBlend > 0.02f || blinking || isGazeMoving || isTransitioning || pointerDown
+                || singleTapPending
+                || nowMs < hudExpireTime
+                || nowMs < gestureHintExpireTime;
+        if (isActiveMotion) {
+            return FRAME_INTERVAL_ACTIVE_MS;
+        }
+        boolean isDeepRest = sleepBlend > 0.98f || muteBlend > 0.98f;
+        if (isDeepRest) {
+            return FRAME_INTERVAL_DEEP_REST_MS;
+        }
+        if (connectBlend <= 0.01f) {
+            return FRAME_INTERVAL_DISCONNECTED_MS;
+        }
+        return (skin == Skin.BLOUB_CLOUD)
+                ? FRAME_INTERVAL_AWAKE_IDLE_BLOUB_MS
+                : FRAME_INTERVAL_AWAKE_IDLE_NOMI_MS;
+    }
+
     private void renderLoop() {
         int consecutiveLockFails = 0;
 
@@ -616,31 +663,23 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
                 }
             }
 
-            // Silky adaptive FPS pacing (pre-baked sprites keep CPU/thermal load low even at 45 FPS):
+            // Silky adaptive FPS pacing:
             // Active motion (audio / expression / blink / gaze spring / transitions / HUD) -> 45 FPS (22ms)
             // Calm awake breathing idle -> 30 FPS (33ms) for Bloub Cloud, 24 FPS (42ms) for NOMI
-            // Deep rest (sleep / mute, steady) -> 12 FPS (83ms) so slow breathing stays fluid
+            // Steady disconnected waiting (connectBlend <= 0.01) -> ~16.7 FPS (60ms)
+            // Deep rest (sleep / mute, steady) -> ~3 FPS (333ms) so slow breathing stays fluid with minimal CPU
             boolean isGazeMoving = Math.abs(targetGazeX - gazeX) > 0.008f
                     || Math.abs(targetGazeY - gazeY) > 0.008f
                     || Math.abs(gazeVelX) > 0.02f || Math.abs(gazeVelY) > 0.02f
                     || Math.abs(targetHeadTilt - headTilt) > 0.08f
                     || Math.abs(headTiltVel) > 0.08f
                     || Math.abs(eyeSquash) > 0.01f || Math.abs(eyeSquashVel) > 0.02f;
-            boolean isTransitioning = (muteBlend > 0.01f && muteBlend < 0.99f)
-                    || (sleepBlend > 0.01f && sleepBlend < 0.99f)
-                    || (connectBlend > 0.01f && connectBlend < 0.99f)
-                    || (waveBlend > 0.01f && waveBlend < 0.99f)
-                    || (exprBlend > 0.01f && exprBlend < 0.99f)
-                    || (audioBlend > 0.01f && audioBlend < 0.99f);
             long nowLoop = SystemClock.uptimeMillis();
-            boolean isActiveMotion = audioBlend > 0.02f || waveBlend > 0.02f || connectBlend < 0.98f
-                    || exprBlend > 0.02f || blinking || isGazeMoving || isTransitioning || pointerDown
-                    || singleTapPending
-                    || nowLoop < hudExpireTime
-                    || nowLoop < gestureHintExpireTime;
-            boolean isDeepRest = (sleepBlend > 0.98f || muteBlend > 0.98f) && !isActiveMotion;
-            long idleTargetMs = (skin == Skin.BLOUB_CLOUD) ? 33L : 42L;
-            long targetMs = isActiveMotion ? 22L : (isDeepRest ? 83L : idleTargetMs);
+            long targetMs = computeTargetFrameIntervalMs(
+                    skin,
+                    audioBlend, waveBlend, connectBlend, exprBlend, muteBlend, sleepBlend,
+                    blinking, isGazeMoving, pointerDown, singleTapPending,
+                    nowLoop, hudExpireTime, gestureHintExpireTime);
             long spent = SystemClock.uptimeMillis() - frameStart;
             long sleepMs = targetMs - spent;
             if (sleepMs > 0L) {
@@ -909,7 +948,7 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
         }
     }
 
-    private void renderFrame(Canvas canvas, int w, int h) {
+    void renderFrame(Canvas canvas, int w, int h) {
         if (w <= 0 || h <= 0) return;
         canvas.drawColor(Color.BLACK);
 
@@ -1161,8 +1200,10 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
             } else if (connectBlend < 0.98f) {
                 float hintAlpha = (1f - connectBlend) * (0.55f + 0.25f * breatheWave);
                 float hintX = w * 0.5f + driftX * 0.3f;
+                Mode currentMode = mode;
+                String waitingText = (currentMode != null) ? currentMode.waitingLabel : Mode.NONE.waitingLabel;
                 String ip = localIp;
-                boolean showWifiIp = (mode == Mode.WIFI || mode == Mode.WIFI_MIC)
+                boolean showWifiIp = (currentMode == Mode.WIFI || currentMode == Mode.WIFI_MIC)
                         && ip != null && !ip.isEmpty();
                 if (showWifiIp) {
                     float ipSize = Math.min(ipTextSizePx, h * 0.066f);
@@ -1172,7 +1213,7 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
                     float topY = bottomY - ipSize * 1.28f;
                     textPaint.setAlpha(Math.round(baseAlpha * hintAlpha));
                     textPaint.setTextSize(line1Size);
-                    canvas.drawText(mode.label + " · 等待连接", hintX, topY, textPaint);
+                    canvas.drawText(waitingText, hintX, topY, textPaint);
                     textPaint.setAlpha(Math.round(baseAlpha * hintAlpha * 0.92f));
                     textPaint.setTextSize(ipSize);
                     canvas.drawText(ip, hintX, bottomY, textPaint);
@@ -1182,7 +1223,7 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
                             w, h, roundScreen, chinInsetPx, squareBottomMarginPx, hintSize);
                     textPaint.setAlpha(Math.round(baseAlpha * hintAlpha));
                     textPaint.setTextSize(hintSize);
-                    canvas.drawText(mode.label + " · 等待连接", hintX, hintY, textPaint);
+                    canvas.drawText(waitingText, hintX, hintY, textPaint);
                 }
             }
         }

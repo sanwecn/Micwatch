@@ -4,8 +4,10 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <cwchar>
 #include <cwctype>
+#include <iterator>
 #include <string>
 #include <vector>
 
@@ -76,6 +78,14 @@ inline bool equalsInsensitive(const std::wstring& a, const std::wstring& b) {
 inline int gainToSliderPos(float gain, float minGain, float maxGain, int minSlider, int maxSlider) {
     float clamped = std::clamp(gain, minGain, maxGain);
     return std::clamp(static_cast<int>(std::lround(clamped * 10.0f)), minSlider, maxSlider);
+}
+
+inline std::wstring sanitizeIniValue(const std::wstring& s) {
+    std::wstring out;
+    out.reserve(s.size());
+    std::copy_if(s.begin(), s.end(), std::back_inserter(out),
+                 [](wchar_t c) { return c != L'\r' && c != L'\n' && c != L'\0'; });
+    return out;
 }
 
 } // namespace detail
@@ -330,35 +340,202 @@ inline int resolveBluetoothSelection(const std::vector<BtDeviceInfo>& btDevices,
     return fallback;
 }
 
+inline std::wstring serializeAppConfigIni(const AppConfig& cfg) {
+    std::wstring out;
+    out.reserve(512);
+    auto appendLine = [&](const wchar_t* key, const std::wstring& val) {
+        out.append(key);
+        out.push_back(L'=');
+        out.append(detail::sanitizeIniValue(val));
+        out.append(L"\r\n");
+    };
+
+    out.append(L"[Settings]\r\n");
+    appendLine(L"mode", modePrefToString(cfg.mode));
+    appendLine(L"buffer_preset", bufferPresetToString(cfg.bufferPreset));
+    appendLine(L"output_device_id", cfg.outputDeviceId);
+    appendLine(L"loopback_device_id", cfg.loopbackDeviceId);
+    appendLine(L"bt_mac", cfg.btMac);
+    appendLine(L"wifi_manual_ip", cfg.wifiManualIp);
+    appendLine(L"wifi_uplink_port", std::to_wstring(cfg.wifiUplinkPort));
+    appendLine(L"wifi_bind_ip", cfg.wifiBindIp);
+    appendLine(L"mic_gain", formatGainValue(std::clamp(cfg.micGain, kMicGainMin, kMicGainMax)));
+    appendLine(L"speaker_gain", formatGainValue(std::clamp(cfg.speakerGain, kSpkGainMin, kSpkGainMax)));
+    appendLine(L"noise_gate", cfg.noiseGate ? L"1" : L"0");
+    appendLine(L"echo_interlock", cfg.echoInterlock ? L"1" : L"0");
+    appendLine(L"tray_notice_shown", cfg.trayNoticeShown ? L"1" : L"0");
+    appendLine(L"flash_on_disconnect", cfg.flashOnDisconnect ? L"1" : L"0");
+    return out;
+}
+
+inline AppConfig parseAppConfigIni(const std::wstring& content) {
+    AppConfig cfg;
+    size_t pos = 0;
+    if (!content.empty() && content[0] == static_cast<wchar_t>(0xFEFF)) {
+        pos = 1;
+    }
+
+    bool inSettings = false;
+    while (pos < content.size()) {
+        size_t lineEnd = content.find(L'\n', pos);
+        size_t nextPos = (lineEnd == std::wstring::npos) ? content.size() : lineEnd + 1;
+        size_t lineLen = ((lineEnd == std::wstring::npos) ? content.size() : lineEnd) - pos;
+        if (lineLen > 0 && content[pos + lineLen - 1] == L'\r') {
+            --lineLen;
+        }
+
+        std::wstring trimmed = detail::trimWhitespace(content.substr(pos, lineLen));
+        pos = nextPos;
+
+        if (trimmed.empty() || trimmed[0] == L';' || trimmed[0] == L'#') {
+            continue;
+        }
+        if (trimmed[0] == L'[') {
+            size_t close = trimmed.find(L']');
+            if (close != std::wstring::npos) {
+                std::wstring section = detail::trimWhitespace(trimmed.substr(1, close - 1));
+                inSettings = detail::equalsInsensitive(section, L"Settings");
+            }
+            continue;
+        }
+        if (!inSettings) {
+            continue;
+        }
+
+        size_t eq = trimmed.find(L'=');
+        if (eq == std::wstring::npos) {
+            continue;
+        }
+
+        std::wstring key = detail::trimWhitespace(trimmed.substr(0, eq));
+        std::wstring val = detail::trimWhitespace(trimmed.substr(eq + 1));
+
+        if (detail::equalsInsensitive(key, L"mode")) {
+            cfg.mode = parseModePref(val);
+        } else if (detail::equalsInsensitive(key, L"buffer_preset")) {
+            cfg.bufferPreset = parseBufferPreset(val);
+        } else if (detail::equalsInsensitive(key, L"output_device_id")) {
+            cfg.outputDeviceId = val;
+        } else if (detail::equalsInsensitive(key, L"loopback_device_id")) {
+            cfg.loopbackDeviceId = val;
+        } else if (detail::equalsInsensitive(key, L"bt_mac")) {
+            cfg.btMac = val;
+        } else if (detail::equalsInsensitive(key, L"wifi_manual_ip")) {
+            cfg.wifiManualIp = parseOptionalIpv4OrDefault(val);
+        } else if (detail::equalsInsensitive(key, L"wifi_uplink_port")) {
+            cfg.wifiUplinkPort = parseWifiPortOrDefault(val, UDP_UPLINK_PORT);
+        } else if (detail::equalsInsensitive(key, L"wifi_bind_ip")) {
+            cfg.wifiBindIp = parseOptionalIpv4OrDefault(val);
+        } else if (detail::equalsInsensitive(key, L"mic_gain")) {
+            cfg.micGain = parseFloatClamped(val, 1.0f, kMicGainMin, kMicGainMax);
+        } else if (detail::equalsInsensitive(key, L"speaker_gain")) {
+            cfg.speakerGain = parseFloatClamped(val, 1.0f, kSpkGainMin, kSpkGainMax);
+        } else if (detail::equalsInsensitive(key, L"noise_gate")) {
+            cfg.noiseGate = parseBoolOrDefault(val, false);
+        } else if (detail::equalsInsensitive(key, L"echo_interlock")) {
+            cfg.echoInterlock = parseBoolOrDefault(val, true);
+        } else if (detail::equalsInsensitive(key, L"tray_notice_shown")) {
+            cfg.trayNoticeShown = parseBoolOrDefault(val, false);
+        } else if (detail::equalsInsensitive(key, L"flash_on_disconnect")) {
+            cfg.flashOnDisconnect = parseBoolOrDefault(val, true);
+        }
+    }
+
+    return cfg;
+}
+
 #ifdef _WIN32
+
+namespace detail {
+
+inline std::wstring multiByteToWide(UINT codePage, DWORD flags, const char* data, size_t size) {
+    if (size == 0) return L"";
+    int needed = MultiByteToWideChar(codePage, flags, data, static_cast<int>(size), nullptr, 0);
+    if (needed <= 0) return L"";
+    std::wstring out(static_cast<size_t>(needed), L'\0');
+    int written = MultiByteToWideChar(codePage, flags, data, static_cast<int>(size), out.data(), needed);
+    if (written <= 0) return L"";
+    out.resize(static_cast<size_t>(written));
+    return out;
+}
+
+inline std::wstring decodeIniBytesToWide(const char* data, size_t size) {
+    if (size == 0) return L"";
+
+    const auto* bytes = reinterpret_cast<const unsigned char*>(data);
+
+    // UTF-16LE BOM
+    if (size >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE) {
+        size_t remBytes = size - 2;
+        size_t wcharCount = remBytes / sizeof(wchar_t);
+        if (wcharCount == 0) return L"";
+        std::wstring out(wcharCount, L'\0');
+        std::memcpy(out.data(), data + 2, wcharCount * sizeof(wchar_t));
+        return out;
+    }
+
+    // UTF-8 BOM
+    const char* text = data;
+    size_t textSize = size;
+    if (size >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF) {
+        text = data + 3;
+        textSize = size - 3;
+        if (textSize == 0) return L"";
+    }
+
+    // Strict UTF-8 first, then CP_ACP fallback for legacy ANSI INI files.
+    std::wstring utf8Decoded = multiByteToWide(CP_UTF8, MB_ERR_INVALID_CHARS, text, textSize);
+    if (!utf8Decoded.empty()) {
+        return utf8Decoded;
+    }
+    return multiByteToWide(CP_ACP, 0, text, textSize);
+}
+
+} // namespace detail
 
 inline AppConfig loadAppConfig(const std::wstring& iniPath) {
     AppConfig cfg;
     if (iniPath.empty()) return cfg;
 
-    constexpr wchar_t kSection[] = L"Settings";
-    auto readKey = [&](const wchar_t* key, const wchar_t* defVal) -> std::wstring {
-        wchar_t buf[512]{};
-        DWORD len = GetPrivateProfileStringW(kSection, key, defVal, buf,
-                                             static_cast<DWORD>(sizeof(buf) / sizeof(buf[0])), iniPath.c_str());
-        return std::wstring(buf, len);
-    };
+    constexpr size_t kMaxConfigFileBytes = 1024u * 1024u;
 
-    cfg.mode = parseModePref(readKey(L"mode", L"auto"));
-    cfg.bufferPreset = parseBufferPreset(readKey(L"buffer_preset", L"balanced"));
-    cfg.outputDeviceId = detail::trimWhitespace(readKey(L"output_device_id", L""));
-    cfg.loopbackDeviceId = detail::trimWhitespace(readKey(L"loopback_device_id", L""));
-    cfg.btMac = detail::trimWhitespace(readKey(L"bt_mac", L""));
-    cfg.wifiManualIp = parseOptionalIpv4OrDefault(readKey(L"wifi_manual_ip", L""));
-    cfg.wifiUplinkPort = parseWifiPortOrDefault(readKey(L"wifi_uplink_port", L"19679"), UDP_UPLINK_PORT);
-    cfg.wifiBindIp = parseOptionalIpv4OrDefault(readKey(L"wifi_bind_ip", L""));
-    cfg.micGain = parseFloatClamped(readKey(L"mic_gain", L"1.0"), 1.0f, kMicGainMin, kMicGainMax);
-    cfg.speakerGain = parseFloatClamped(readKey(L"speaker_gain", L"1.0"), 1.0f, kSpkGainMin, kSpkGainMax);
-    cfg.noiseGate = parseBoolOrDefault(readKey(L"noise_gate", L"0"), false);
-    cfg.echoInterlock = parseBoolOrDefault(readKey(L"echo_interlock", L"1"), true);
-    cfg.trayNoticeShown = parseBoolOrDefault(readKey(L"tray_notice_shown", L"0"), false);
-    cfg.flashOnDisconnect = parseBoolOrDefault(readKey(L"flash_on_disconnect", L"1"), true);
-    return cfg;
+    HANDLE hFile = CreateFileW(iniPath.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                               nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+    if (hFile == INVALID_HANDLE_VALUE) {
+        return cfg;
+    }
+
+    LARGE_INTEGER fileSize{};
+    if (!GetFileSizeEx(hFile, &fileSize) || fileSize.QuadPart <= 0 ||
+        fileSize.QuadPart > static_cast<LONGLONG>(kMaxConfigFileBytes)) {
+        CloseHandle(hFile);
+        return cfg;
+    }
+
+    const auto targetSize = static_cast<size_t>(fileSize.QuadPart);
+    std::string raw(targetSize, '\0');
+    size_t totalRead = 0;
+    while (totalRead < targetSize) {
+        DWORD chunkRead = 0;
+        DWORD toRead = static_cast<DWORD>(targetSize - totalRead);
+        if (!ReadFile(hFile, raw.data() + totalRead, toRead, &chunkRead, nullptr)) {
+            CloseHandle(hFile);
+            return cfg;
+        }
+        if (chunkRead == 0) {
+            break;
+        }
+        totalRead += static_cast<size_t>(chunkRead);
+    }
+    CloseHandle(hFile);
+
+    if (totalRead == 0) {
+        return cfg;
+    }
+    raw.resize(totalRead);
+
+    std::wstring decoded = detail::decodeIniBytesToWide(raw.data(), raw.size());
+    return parseAppConfigIni(decoded);
 }
 
 inline void saveAppConfig(const std::wstring& iniPath, const AppConfig& cfg) {
@@ -370,25 +547,59 @@ inline void saveAppConfig(const std::wstring& iniPath, const AppConfig& cfg) {
         CreateDirectoryW(parentDir.c_str(), nullptr);
     }
 
-    constexpr wchar_t kSection[] = L"Settings";
-    auto writeKey = [&](const wchar_t* key, const std::wstring& val) {
-        WritePrivateProfileStringW(kSection, key, val.c_str(), iniPath.c_str());
-    };
+    std::wstring content = serializeAppConfigIni(cfg);
+    if (content.empty()) return;
 
-    writeKey(L"mode", modePrefToString(cfg.mode));
-    writeKey(L"buffer_preset", bufferPresetToString(cfg.bufferPreset));
-    writeKey(L"output_device_id", cfg.outputDeviceId);
-    writeKey(L"loopback_device_id", cfg.loopbackDeviceId);
-    writeKey(L"bt_mac", cfg.btMac);
-    writeKey(L"wifi_manual_ip", cfg.wifiManualIp);
-    writeKey(L"wifi_uplink_port", std::to_wstring(cfg.wifiUplinkPort));
-    writeKey(L"wifi_bind_ip", cfg.wifiBindIp);
-    writeKey(L"mic_gain", formatGainValue(std::clamp(cfg.micGain, kMicGainMin, kMicGainMax)));
-    writeKey(L"speaker_gain", formatGainValue(std::clamp(cfg.speakerGain, kSpkGainMin, kSpkGainMax)));
-    writeKey(L"noise_gate", cfg.noiseGate ? L"1" : L"0");
-    writeKey(L"echo_interlock", cfg.echoInterlock ? L"1" : L"0");
-    writeKey(L"tray_notice_shown", cfg.trayNoticeShown ? L"1" : L"0");
-    writeKey(L"flash_on_disconnect", cfg.flashOnDisconnect ? L"1" : L"0");
+    int utf8Len =
+        WideCharToMultiByte(CP_UTF8, 0, content.data(), static_cast<int>(content.size()), nullptr, 0, nullptr, nullptr);
+    if (utf8Len <= 0) return;
+
+    std::string utf8(static_cast<size_t>(utf8Len), '\0');
+    int writtenLen = WideCharToMultiByte(CP_UTF8, 0, content.data(), static_cast<int>(content.size()), utf8.data(),
+                                         utf8Len, nullptr, nullptr);
+    if (writtenLen <= 0) return;
+    utf8.resize(static_cast<size_t>(writtenLen));
+
+    std::wstring tmpPath = iniPath + L".tmp";
+    HANDLE hFile =
+        CreateFileW(tmpPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hFile == INVALID_HANDLE_VALUE) {
+        return;
+    }
+
+    size_t totalWritten = 0;
+    bool writeOk = true;
+    while (totalWritten < utf8.size()) {
+        DWORD chunkWritten = 0;
+        DWORD toWrite = static_cast<DWORD>(utf8.size() - totalWritten);
+        if (!WriteFile(hFile, utf8.data() + totalWritten, toWrite, &chunkWritten, nullptr) || chunkWritten == 0) {
+            writeOk = false;
+            break;
+        }
+        totalWritten += static_cast<size_t>(chunkWritten);
+    }
+    CloseHandle(hFile);
+
+    if (!writeOk) {
+        DeleteFileW(tmpPath.c_str());
+        return;
+    }
+
+    bool moved = false;
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        if (MoveFileExW(tmpPath.c_str(), iniPath.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+            moved = true;
+            break;
+        }
+        DWORD err = GetLastError();
+        if (err != ERROR_SHARING_VIOLATION && err != ERROR_ACCESS_DENIED) {
+            break;
+        }
+        Sleep(10);
+    }
+    if (!moved) {
+        DeleteFileW(tmpPath.c_str());
+    }
 }
 
 #endif // _WIN32
