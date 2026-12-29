@@ -10,9 +10,9 @@
 
 <p align="center">
   <a href="https://github.com/sanwecn/Micwatch/releases/latest">
-    <img src="https://img.shields.io/badge/Release-v1.5.0%20(APK%20%2B%20EXE)-111827?style=flat-square&logo=github" alt="Latest Release" />
+    <img src="https://img.shields.io/badge/Release-v1.6.0%20(APK%20%2B%20EXE)-111827?style=flat-square&logo=github" alt="Latest Release" />
   </a>
-  <img src="https://img.shields.io/badge/PC%20Companion-498%20KB%20Native%20C%2B%2B20-0f172a?style=flat-square" alt="498 KB Native C++20" />
+  <img src="https://img.shields.io/badge/PC%20Companion-593%20KB%20Native%20C%2B%2B20-0f172a?style=flat-square" alt="593 KB Native C++20" />
   <img src="https://img.shields.io/badge/Wear%20OS-NOMI%20%26%20Bloub%20Cloud-1f87fc?style=flat-square" alt="Wear OS Dual Skins" />
   <img src="https://img.shields.io/badge/Coding%20by-Antigravity-000000?style=flat-square&logo=google" alt="Coding by Antigravity" />
   <img src="https://img.shields.io/badge/License-MIT-334155?style=flat-square" alt="MIT License" />
@@ -34,7 +34,7 @@
     </td>
     <td align="center" width="44%">
       <img src="docs/images/pc-companion.png" alt="Native C++20 PC Companion" width="360" /><br />
-      <sub><strong>原生 C++20 Windows 伴侣（498 KB 单文件）</strong><br />PerMonitorV2 深色 GDI+ 面板 · 四模自适应折叠 · <code>IMMNotificationClient</code> 热插拔 · 防啸叫门控 · 隐藏托盘零唤醒</sub>
+      <sub><strong>原生 C++20 Windows 伴侣（593 KB 单文件）</strong><br />PerMonitorV2 深色 GDI+ 面板 · 四模自适应折叠 · <code>IMMNotificationClient</code> 热插拔 · Wi-Fi AES-256-GCM 加密 · 防啸叫门控 · 托盘/最小化零唤醒</sub>
     </td>
   </tr>
 </table>
@@ -43,10 +43,12 @@
 
 ## 一键下载预编译包（免编译）
 
-前往 **[GitHub Releases v1.5.0](https://github.com/sanwecn/Micwatch/releases/tag/v1.5.0)** 直接下载预编译双端安装包（含 `SHA256SUMS.txt` 校验），或按文末说明一键从源码编译：
+前往 **[GitHub Releases v1.6.0](https://github.com/sanwecn/Micwatch/releases/tag/v1.6.0)** 直接下载预编译双端安装包（含 `SHA256SUMS.txt` 校验），或按文末说明一键从源码编译：
 
-- **`NomiWatchMic.exe`**（`498 KB`）：Windows 原生 C++20 单文件绿软，无需 Python / 运行库，双击即用（支持 `--minimized` 静默托盘自启、PerMonitorV2 高分屏深色界面、WASAPI 设备热插拔、三档缓冲预设与丢帧统计、本机试音监听、防啸叫门控与一键导出诊断报告）。
-- **`NomiWatchMic.apk`**（`74.2 KB`）：小米手表 / Wear OS (API 26+) 安装包，内置 **NOMI** 与 **Bloub 云朵** 双皮肤、圆/方表盘适配、手势提示与错误恢复覆盖层、无线省电门控及「仅 USB 底座 / 用户设置常亮」策略，通过 `adb install -r NomiWatchMic.apk` 一键装入。
+> **v1.6.0 协议安全升级提示**：本版本将 USB 通道升级为带 `SO_PEERCRED` UID 鉴权的抽象本地套接字（`localabstract:nomi_watchmic_usb`），并将 Wi-Fi UDP 升级为双向认证 + HKDF-SHA256 + 逐包 AES-256-GCM 加密传输。**请同步更新手表端 APK 与 Windows 客户端**；首次使用 Wi-Fi 模式前，只需将手表插一次 USB 底座连接即可通过安全通道自动完成 256-bit Wi-Fi 密钥配对（双端均支持在界面查看密钥指纹、轮换密钥或取消配对）。
+
+- **`NomiWatchMic.exe`**（`593 KB`）：Windows 原生 C++20 单文件绿软，无需 Python / 运行库，双击即用（支持 `--minimized` 静默托盘自启、PerMonitorV2 高分屏深色界面、WASAPI 设备热插拔、Wi-Fi AES-256-GCM 加密与 DPAPI 密钥管理、三档缓冲预设与丢帧统计、本机试音监听、防啸叫门控与一键导出诊断报告）。
+- **`NomiWatchMic.apk`**（`84.5 KB`）：小米手表 / Wear OS (API 26+) 安装包，内置 **NOMI** 与 **Bloub 云朵** 双皮肤、圆/方表盘适配、手势提示与错误恢复覆盖层、USB 抽象套接字鉴权、Wi-Fi AES-256-GCM 加密与 Keystore 密钥存储、无线省电门控及「仅 USB 底座 / 用户设置常亮」策略，通过 `adb install -r NomiWatchMic.apk` 一键装入。
 
 ### 首次运行前置条件（Windows）
 - **虚拟声卡 VB-Cable（必需）**：下载并安装免费的 [VB-Cable](https://vb-audio.com/Cable/)（解压后以管理员身份运行 `VBCABLE_Setup_x64.exe`），用于将手表拾音安全路由为系统虚拟麦克风 **`CABLE Output (VB-Audio Virtual Cable)`**。未安装时，`NomiWatchMic.exe` 会自动暂停扬声器输出以防止啸叫，并在主窗口顶部提供一键下载与重新检测引导。
@@ -65,12 +67,12 @@ flowchart LR
     end
 
     subgraph Link["四模零开销安全链路"]
-        USB["USB 48kHz · 10ms<br/>仅 127.0.0.1:19681 ↔ 5037 (0子进程)"]
-        WIFI["Wi-Fi 16kHz 双向 / 无外放纯麦<br/>UDP 19678-19680 + DTX心跳"]
-        BT["蓝牙 SPP 纯麦<br/>非阻塞可取消连接 + 通道缓存"]
+        USB["USB 48kHz · 10ms<br/>localabstract:nomi_watchmic_usb (UID鉴权 · 0子进程)"]
+        WIFI["Wi-Fi 16kHz 双向 / 无外放纯麦<br/>UDP AES-256-GCM + HKDF-SHA256 + DTX心跳"]
+        BT["蓝牙 SPP 纯麦<br/>非阻塞并发探测 + 通道缓存"]
     end
 
-    subgraph PC["Windows 原生 C++20 伴侣 (498 KB)"]
+    subgraph PC["Windows 原生 C++20 伴侣 (593 KB)"]
         PI["无锁环形缓冲 + ±0.15% PI 晶振漂移重采样<br/>config.ini 持久化 · System32 安全加载"]
         WASAPI["双路事件驱动 Pro Audio WASAPI<br/>(仅 Wi-Fi 双向按需开启 Loopback)"]
         VBC["VB-Cable 虚拟麦克风<br/>(CABLE Output) · 零泄漏 GDI 托盘"]
@@ -88,8 +90,8 @@ flowchart LR
 ## 核心特性
 
 ### 1. 四种连接模式
-- **USB 麦克风（48kHz · 10ms 帧 · 超低延迟）**：插上 USB 充电底座打开 App 自动进入；电脑端直连 ADB 协议端口 `127.0.0.1:5037`（`host:track-devices` 事件推送 + `tcp:19681` 音频直通），**0 `adb.exe` 轮询子进程**、无需 `adb forward`、边充边用全天挂机。
-- **Wi-Fi 项链模式（16kHz 双向听 + 说）**：局域网 UDP 自动发现 + 记忆手表 IP 单播直连（连上后立即停止所有发现广播）。手表麦克风拾音送入电脑虚拟麦，电脑通过原生 WASAPI Loopback + **7-tap 半带抗混叠 FIR 滤波**下采样回传手表扬声器；内置**双端防回声互锁**，彻底消除外放自激死循环。
+- **USB 麦克风（48kHz · 10ms 帧 · 超低延迟）**：插上 USB 充电底座打开 App 自动进入；电脑端直连 ADB 协议端口 `127.0.0.1:5037`（`host:track-devices` 事件推送 + `localabstract:nomi_watchmic_usb` 抽象套接字音频直通），手表端通过 `SO_PEERCRED` 严格校验对端 UID（仅允许 `adbd`），**0 `adb.exe` 轮询子进程**、无需 `adb forward`、边充边用全天挂机，并在首次连入时自动通过 USB 通道安全同步 256-bit Wi-Fi 密钥。
+- **Wi-Fi 项链模式（16kHz 双向听 + 说 · AES-256-GCM 加密）**：局域网 v2 双向 HMAC 认证发现 + 记忆手表 IP 单播直连（连上后立即停止广播并锁定对端 IP），每次会话通过 HKDF-SHA256 派生独立方向密钥与 4 字节 Nonce 盐值，逐包 AES-256-GCM 加密并提供 64 包滑动窗口防重放。手表麦克风拾音送入电脑虚拟麦，电脑通过原生 WASAPI Loopback + **7-tap 半带抗混叠 FIR 滤波** + 无锁 SPSC 下行队列回传手表扬声器；内置**双端防回声互锁**，彻底消除外放自激死循环。
 - **Wi-Fi 无外放 / 纯麦模式（16kHz 无线纯收音）**：适合桌搭有独立音箱/耳机、仅需无线收音的场景。手表端**不打开 `AudioTrack`、不切扬声器路由、关闭回声互锁**（电脑出声绝不截断你的语音）；电脑端自动识别手表 `FLAG_DUPLEX=0` 或由 PC 界面手动切至 **「Wi-Fi 无外放」**，**彻底关闭 WASAPI Loopback 内录**，仅每 1.2s 发送 6 字节 UDP 心跳保活，零内录开销且更省电。
 - **蓝牙纯麦模式（无网离线）**：基于 Classic Bluetooth SPP（RFCOMM）协议直连 Windows 蓝牙，电脑端采用原生 Windows SDP（`WSALookupServiceBeginW(NS_BTH)`）秒级解析 RFCOMM 通道（~0.3s 直连）。
 
@@ -107,7 +109,7 @@ flowchart LR
   - **GDI 句柄缓存 + 零唤醒托盘**：头部卡片画笔/画刷/双缓冲全程缓存复用，彻底消除 GDI 句柄泄漏；隐藏到系统托盘后停掉 UI 定时器（0 次/秒界面重绘），实测 48kHz 持续推流仅占 **0.31% 单核 CPU / 2.84 MB 私有内存**。
 - **手表端深度优化（`watch-app/`）**：
   - **实时音频提权 & 低延迟外放**：音频收发线程提升至 `THREAD_PRIORITY_URGENT_AUDIO`（nice `-19`），避免渲染抢占 10ms 帧；Wi-Fi 双向外放改用 `AudioTrack.Builder` + `PERFORMANCE_MODE_LOW_LATENCY`（失败自动回退）。
-  - **USB 回环安全绑定**：USB 模式 TCP `19681` 端口严格绑定 `127.0.0.1` 并拒绝非回环连接，防止同 Wi-Fi 局域网未授权直连监听。
+  - **USB 抽象本地套接字鉴权**：USB 模式采用 `localabstract:nomi_watchmic_usb`（`LocalServerSocket`）并通过 `SO_PEERCRED` 仅放行 `adbd`（`SHELL_UID` / `root`），配合 `Os.poll` 与 `shutdownInput/Output` 彻底杜绝本地非授权 App 窃听及 Android 9 关闭阻塞。
   - **零 Binder IPC 电量缓存 & 非阻塞退出**：改用 `BroadcastReceiver` 异步缓存电量，消除实时音频线程周期性跨进程 IPC；服务销毁采用非阻塞信号停机，杜绝退出 ANR。
   - **动态 80Hz HPF + 单遍 `short[]` DSP + DTX**：静音或回声互锁期间停发全零 PCM，改发 6–8 字节心跳（流量降低 >2,000×）。
   - **渲染 LUT + 降温护屏**：预计算 81 点圆角超椭圆 LUT 与静态云朵 `Path` 缓存；待机静默 / 静音自动降至 **1.5 FPS** 深度降温（保持独立 `SurfaceView` + 毫秒级画布自愈看门狗，根治 Wear 3100 `SurfaceFlinger` 卡死）。
