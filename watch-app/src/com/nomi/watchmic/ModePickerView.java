@@ -4,14 +4,17 @@ import android.content.Context;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
+import android.util.DisplayMetrics;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
+import android.view.WindowInsets;
 import android.widget.LinearLayout;
+import android.widget.ScrollView;
 import android.widget.TextView;
 
 /**
- * Monochrome OLED mode picker tailored for 368x448 square watch display.
+ * Monochrome OLED mode picker adapted for both round and square Wear OS displays.
  */
 public class ModePickerView extends LinearLayout {
 
@@ -23,34 +26,51 @@ public class ModePickerView extends LinearLayout {
         void onSkinChanged(Skin skin);
     }
 
-    private static final int FG_PRIMARY = Color.rgb(234, 244, 255);
-    private static final int FG_SUB = Color.rgb(138, 152, 168);
-    private static final int CARD_BG = Color.rgb(18, 21, 26);
-    private static final int CARD_STROKE = Color.rgb(52, 62, 74);
-    private static final int CARD_SEL_STROKE = Color.rgb(234, 244, 255);
-    private static final int BLOUB_BLUE = Color.rgb(31, 135, 252);
-    private static final int BLOUB_CHIP_BG = Color.rgb(16, 36, 62);
+    private static final int FG_PRIMARY = 0xFFEAF4FF;
+    private static final int FG_SUB = 0xFF8A98A8;
+    private static final int CARD_BG = 0xFF12151A;
+    private static final int CARD_STROKE = 0xFF343E4A;
+    private static final int CARD_SEL_STROKE = 0xFFEAF4FF;
+    private static final int BLOUB_BLUE = 0xFF1F87FC;
+    private static final int BLOUB_CHIP_BG = 0xFF10243E;
+
+    // Wear OS inscribed-square safe inset factor: (1 - sqrt(2)/2) / 2 ~= 0.14645
+    static final float ROUND_INSET_FACTOR = 0.1465f;
 
     private final View[] cards = new View[4];
     private final Mode[] modes = new Mode[]{Mode.USB, Mode.WIFI, Mode.WIFI_MIC, Mode.BLUETOOTH};
+    private final ScrollView scrollView;
+    private final LinearLayout contentContainer;
     private int focusedIndex = 1; // Default highlight Wi-Fi necklace mode
     private Skin currentSkin = Skin.NOMI;
     private TextView skinChipView;
     private OnModeSelectedListener listener;
     private OnSkinChangedListener skinListener;
+    private boolean isScreenRound;
+    private int bottomChinInsetPx = 0;
 
     public ModePickerView(Context context) {
         super(context);
         setOrientation(VERTICAL);
         setBackgroundColor(Color.BLACK);
         setGravity(Gravity.CENTER_HORIZONTAL);
-        setPadding(22, 16, 22, 12);
+
+        isScreenRound = context.getResources().getConfiguration().isScreenRound();
+
+        scrollView = new ScrollView(context);
+        scrollView.setClipToPadding(false);
+        scrollView.setFillViewport(true);
+        scrollView.setVerticalScrollBarEnabled(false);
+
+        contentContainer = new LinearLayout(context);
+        contentContainer.setOrientation(VERTICAL);
+        contentContainer.setGravity(Gravity.CENTER_HORIZONTAL);
 
         LinearLayout headerRow = new LinearLayout(context);
         headerRow.setOrientation(HORIZONTAL);
         headerRow.setGravity(Gravity.CENTER_VERTICAL);
         LayoutParams headerLp = new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT);
-        headerLp.bottomMargin = 10;
+        headerLp.bottomMargin = dp(6f);
 
         TextView title = new TextView(context);
         title.setText("音频模式");
@@ -65,7 +85,7 @@ public class ModePickerView extends LinearLayout {
         skinChipView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
         skinChipView.setTypeface(Typeface.DEFAULT_BOLD);
         skinChipView.setGravity(Gravity.CENTER);
-        skinChipView.setPadding(16, 6, 16, 6);
+        skinChipView.setPadding(dp(8f), dp(3f), dp(8f), dp(3f));
         skinChipView.setClickable(true);
         skinChipView.setOnClickListener(new OnClickListener() {
             @Override
@@ -78,7 +98,7 @@ public class ModePickerView extends LinearLayout {
             }
         });
         headerRow.addView(skinChipView, new LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT));
-        addView(headerRow, headerLp);
+        contentContainer.addView(headerRow, headerLp);
         updateSkinChipStyle();
 
         cards[0] = buildCard(context, 0, "USB 麦克风", "有线 48kHz · 插线自动连", Mode.USB);
@@ -86,19 +106,115 @@ public class ModePickerView extends LinearLayout {
         cards[2] = buildCard(context, 2, "Wi-Fi 纯麦", "无外放 · 无线纯收音省电", Mode.WIFI_MIC);
         cards[3] = buildCard(context, 3, "蓝牙纯麦", "无网直连 · 离线省电", Mode.BLUETOOTH);
 
-        for (View c : cards) {
-            LayoutParams lp = new LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f);
-            lp.bottomMargin = 8;
-            addView(c, lp);
+        int cardBottomMargin = dp(5f);
+        for (int i = 0; i < cards.length; i++) {
+            LayoutParams lp = new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT);
+            if (i < cards.length - 1) {
+                lp.bottomMargin = cardBottomMargin;
+            }
+            contentContainer.addView(cards[i], lp);
         }
+
+        scrollView.addView(contentContainer, new ScrollView.LayoutParams(
+                LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT));
+        addView(scrollView, new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
+
+        DisplayMetrics dm = getResources().getDisplayMetrics();
+        updateSafePadding(dm.widthPixels, dm.heightPixels);
         updateFocusStyles();
+    }
+
+    private float dpF(float dp) {
+        return TypedValue.applyDimension(
+                TypedValue.COMPLEX_UNIT_DIP, dp, getResources().getDisplayMetrics());
+    }
+
+    private int dp(float dp) {
+        return Math.round(dpF(dp));
+    }
+
+    static int[] computeSafePadding(
+            int widthPx,
+            int heightPx,
+            boolean isRound,
+            int bottomChinPx,
+            int baseHorizPx,
+            int baseTopPx,
+            int baseBottomPx) {
+        int safeHoriz = Math.max(0, baseHorizPx);
+        int safeTop = Math.max(0, baseTopPx);
+        int safeBottom = Math.max(0, baseBottomPx);
+        int safeChin = Math.max(0, bottomChinPx);
+
+        int roundSafe = 0;
+        if (isRound && widthPx > 0 && heightPx > 0) {
+            int minDim = Math.min(widthPx, heightPx);
+            roundSafe = (int) Math.ceil(minDim * ROUND_INSET_FACTOR);
+        }
+
+        int left = Math.max(safeHoriz, roundSafe);
+        int right = Math.max(safeHoriz, roundSafe);
+        int top = Math.max(safeTop, roundSafe);
+        int bottom = Math.max(safeBottom, roundSafe) + safeChin;
+        return new int[]{left, top, right, bottom};
+    }
+
+    private void updateSafePadding(int widthPx, int heightPx) {
+        if (scrollView == null) return;
+        int[] pad = computeSafePadding(
+                widthPx,
+                heightPx,
+                isScreenRound,
+                bottomChinInsetPx,
+                dp(11f),
+                dp(8f),
+                dp(6f));
+        scrollView.setPadding(pad[0], pad[1], pad[2], pad[3]);
+    }
+
+    @Override
+    protected void onAttachedToWindow() {
+        super.onAttachedToWindow();
+        requestApplyInsets();
+    }
+
+    @Override
+    public WindowInsets onApplyWindowInsets(WindowInsets insets) {
+        if (insets != null) {
+            boolean roundChanged = insets.isRound() && !isScreenRound;
+            if (roundChanged) {
+                isScreenRound = true;
+            }
+            int chin = Math.max(0, insets.getSystemWindowInsetBottom());
+            if (chin != bottomChinInsetPx || roundChanged) {
+                bottomChinInsetPx = chin;
+                int w = getWidth();
+                int h = getHeight();
+                if (w <= 0 || h <= 0) {
+                    DisplayMetrics dm = getResources().getDisplayMetrics();
+                    w = dm.widthPixels;
+                    h = dm.heightPixels;
+                }
+                updateSafePadding(w, h);
+            }
+        }
+        return super.onApplyWindowInsets(insets);
+    }
+
+    @Override
+    protected void onSizeChanged(int w, int h, int oldw, int oldh) {
+        super.onSizeChanged(w, h, oldw, oldh);
+        if (w > 0 && h > 0) {
+            updateSafePadding(w, h);
+        }
     }
 
     private View buildCard(Context context, final int idx, String mainText, String subText, final Mode mode) {
         LinearLayout box = new LinearLayout(context);
         box.setOrientation(VERTICAL);
         box.setGravity(Gravity.CENTER_VERTICAL);
-        box.setPadding(18, 6, 18, 6);
+        box.setPadding(dp(10f), dp(5f), dp(10f), dp(5f));
+        box.setMinimumHeight(dp(40f));
         box.setClickable(true);
 
         TextView tvMain = new TextView(context);
@@ -146,9 +262,9 @@ public class ModePickerView extends LinearLayout {
         skinChipView.setText(isCloud ? "● 云朵皮肤" : "● NOMI皮肤");
         skinChipView.setTextColor(isCloud ? Color.WHITE : FG_PRIMARY);
         GradientDrawable gd = new GradientDrawable();
-        gd.setCornerRadius(99f);
+        gd.setCornerRadius(dpF(99f));
         gd.setColor(isCloud ? BLOUB_CHIP_BG : CARD_BG);
-        gd.setStroke(2, isCloud ? BLOUB_BLUE : CARD_STROKE);
+        gd.setStroke(Math.max(1, dp(1f)), isCloud ? BLOUB_BLUE : CARD_STROKE);
         skinChipView.setBackground(gd);
     }
 
@@ -160,6 +276,25 @@ public class ModePickerView extends LinearLayout {
             focusedIndex = next;
             updateFocusStyles();
         }
+        scrollFocusedCardIntoView();
+    }
+
+    private void scrollFocusedCardIntoView() {
+        if (scrollView == null || focusedIndex < 0 || focusedIndex >= cards.length) return;
+        final View target = cards[focusedIndex];
+        if (target == null) return;
+        scrollView.post(new Runnable() {
+            @Override
+            public void run() {
+                int viewportHeight = scrollView.getHeight()
+                        - scrollView.getPaddingTop()
+                        - scrollView.getPaddingBottom();
+                if (viewportHeight <= 0) return;
+                int cardCenter = (target.getTop() + target.getBottom()) / 2;
+                int targetScrollY = Math.max(0, cardCenter - viewportHeight / 2);
+                scrollView.smoothScrollTo(0, targetScrollY);
+            }
+        });
     }
 
     public Mode getFocusedMode() {
@@ -167,11 +302,15 @@ public class ModePickerView extends LinearLayout {
     }
 
     private void updateFocusStyles() {
+        float cornerRadiusPx = dpF(10f);
+        int selectedStrokePx = Math.max(2, dp(1.5f));
+        int normalStrokePx = Math.max(1, dp(0.75f));
         for (int i = 0; i < cards.length; i++) {
             GradientDrawable gd = new GradientDrawable();
-            gd.setCornerRadius(20f);
+            gd.setCornerRadius(cornerRadiusPx);
             gd.setColor(CARD_BG);
-            gd.setStroke(i == focusedIndex ? 3 : 1, i == focusedIndex ? CARD_SEL_STROKE : CARD_STROKE);
+            gd.setStroke(i == focusedIndex ? selectedStrokePx : normalStrokePx,
+                    i == focusedIndex ? CARD_SEL_STROKE : CARD_STROKE);
             cards[i].setBackground(gd);
         }
     }

@@ -113,19 +113,69 @@ final class BloubCloudRenderer {
         100.534f, -14.173f, 102.33f, -10.971f, 103.788f, -7.624f
     };
 
-    // Cached normalized cloud path (radius = 1.0f) built once
-    private static final Path UNIT_CLOUD_PATH = new Path();
+    // Bounded aura geometry constants (matching render() peak squash, ringExpand, offset, OLED drift)
+    static final float DEFAULT_BASE_RADIUS_FRACTION = 0.340f;
+    static final float CLOUD_MAX_EXTENT = 1.095f;
+    static final float PEAK_WIDTH_FACTOR = 1.22f;
+    static final float PEAK_BODY_SCALE = 1.076f; // 1.0 + 0.012 breathe + 0.064 peak voice
+    static final float PEAK_RING_EXPAND = 1.107f; // 1.042 + 0.055 + 0.010
+    static final float MAX_BODY_OFFSET_FRAC = 0.09f;
+    static final float MAX_OLED_DRIFT_X_PX = 9.0f;
+    static final float MAX_OLED_DRIFT_Y_PX = 11.0f;
+    static final float CENTER_Y_SHIFT_FRAC = 0.015f; // cy = 0.485 * h => 0.015 * h above center
+    static final float AURA_STROKE_PAD_PX = 5.0f;
+    static final float ROUND_BEZEL_MARGIN_PX = 4.0f;
 
-    static {
-        final float inv = 0.01f;
-        UNIT_CLOUD_PATH.moveTo(CLOUD_START_X * inv, CLOUD_START_Y * inv);
-        for (int i = 0; i < CLOUD_CUBICS.length; i += 6) {
-            UNIT_CLOUD_PATH.cubicTo(
-                    CLOUD_CUBICS[i] * inv, CLOUD_CUBICS[i + 1] * inv,
-                    CLOUD_CUBICS[i + 2] * inv, CLOUD_CUBICS[i + 3] * inv,
-                    CLOUD_CUBICS[i + 4] * inv, CLOUD_CUBICS[i + 5] * inv);
+    // Lazily cached normalized cloud path (radius = 1.0f) so static geometry helpers run on JVM
+    private static Path unitCloudPath;
+
+    private static Path getUnitCloudPath() {
+        if (unitCloudPath == null) {
+            Path p = new Path();
+            final float inv = 0.01f;
+            p.moveTo(CLOUD_START_X * inv, CLOUD_START_Y * inv);
+            for (int i = 0; i < CLOUD_CUBICS.length; i += 6) {
+                p.cubicTo(
+                        CLOUD_CUBICS[i] * inv, CLOUD_CUBICS[i + 1] * inv,
+                        CLOUD_CUBICS[i + 2] * inv, CLOUD_CUBICS[i + 3] * inv,
+                        CLOUD_CUBICS[i + 4] * inv, CLOUD_CUBICS[i + 5] * inv);
+            }
+            p.close();
+            unitCloudPath = p;
         }
-        UNIT_CLOUD_PATH.close();
+        return unitCloudPath;
+    }
+
+    static float computeBaseRadius(int w, int h, boolean isRound) {
+        if (w <= 0 || h <= 0) return 0f;
+        float peakPerBaseR = CLOUD_MAX_EXTENT * PEAK_BODY_SCALE * PEAK_WIDTH_FACTOR * PEAK_RING_EXPAND
+                + MAX_BODY_OFFSET_FRAC;
+        float avail;
+        if (isRound) {
+            float maxShiftY = MAX_OLED_DRIFT_Y_PX + h * CENTER_Y_SHIFT_FRAC;
+            float radialDrift = (float) Math.hypot(MAX_OLED_DRIFT_X_PX, maxShiftY);
+            avail = Math.min(w, h) * 0.5f - radialDrift - AURA_STROKE_PAD_PX - ROUND_BEZEL_MARGIN_PX;
+        } else {
+            float availX = w * 0.5f - MAX_OLED_DRIFT_X_PX - AURA_STROKE_PAD_PX;
+            float availY = h * 0.5f - (MAX_OLED_DRIFT_Y_PX + h * CENTER_Y_SHIFT_FRAC) - AURA_STROKE_PAD_PX;
+            avail = Math.min(availX, availY);
+        }
+        if (avail <= 0f) return 0f;
+        float desired = Math.min(w, h) * DEFAULT_BASE_RADIUS_FRACTION;
+        float bounded = avail / peakPerBaseR;
+        return Math.min(desired, bounded);
+    }
+
+    static float computePeakAuraExtentPx(float baseR, int h, boolean isRound) {
+        if (baseR <= 0f || h <= 0) return 0f;
+        float peakPerBaseR = CLOUD_MAX_EXTENT * PEAK_BODY_SCALE * PEAK_WIDTH_FACTOR * PEAK_RING_EXPAND
+                + MAX_BODY_OFFSET_FRAC;
+        if (isRound) {
+            float maxShiftY = MAX_OLED_DRIFT_Y_PX + h * CENTER_Y_SHIFT_FRAC;
+            float radialDrift = (float) Math.hypot(MAX_OLED_DRIFT_X_PX, maxShiftY);
+            return baseR * peakPerBaseR + radialDrift + AURA_STROKE_PAD_PX;
+        }
+        return baseR * peakPerBaseR + MAX_OLED_DRIFT_X_PX + AURA_STROKE_PAD_PX;
     }
 
     // Reusable paints & scratch geometry (0 allocations in render loop)
@@ -175,7 +225,7 @@ final class BloubCloudRenderer {
         Matrix m = new Matrix();
         m.setScale(radius, radius);
         m.postTranslate(halfW, halfH);
-        UNIT_CLOUD_PATH.transform(m, scaled);
+        getUnitCloudPath().transform(m, scaled);
 
         int blueColor = Color.rgb(BODY_R, BODY_G, BODY_B);
         int muteColor = Color.rgb(MUTE_R, MUTE_G, MUTE_B);
@@ -213,6 +263,7 @@ final class BloubCloudRenderer {
             Canvas canvas,
             int w,
             int h,
+            boolean isRound,
             double tSec,
             float driftX,
             float driftY,
@@ -233,7 +284,8 @@ final class BloubCloudRenderer {
             float blinkClose,
             float haloPhase) {
 
-        float baseR = Math.min(w, h) * 0.340f;
+        float baseR = computeBaseRadius(w, h, isRound);
+        if (baseR <= 0f) return;
         ensureCloudSprites(baseR);
 
         float cx = w * 0.5f + driftX;

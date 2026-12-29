@@ -1,6 +1,7 @@
 package com.nomi.watchmic;
 
 import android.content.Context;
+import android.content.res.Configuration;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Color;
@@ -13,9 +14,13 @@ import android.graphics.RectF;
 import android.graphics.Shader;
 import android.graphics.SweepGradient;
 import android.os.SystemClock;
+import android.util.DisplayMetrics;
+import android.util.TypedValue;
 import android.view.MotionEvent;
 import android.view.SurfaceHolder;
 import android.view.SurfaceView;
+import android.view.ViewConfiguration;
+import android.view.WindowInsets;
 
 /**
  * NIO NOMI Mate 2.0/3.0 inspired monochrome animation & gesture engine for 368x448 AMOLED.
@@ -41,7 +46,17 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
     private static final int FG_R = 234;
     private static final int FG_G = 244;
     private static final int FG_B = 255;
-    private static final int COLOR_FG = Color.rgb(FG_R, FG_G, FG_B);
+    private static final int COLOR_FG = 0xFF000000 | (FG_R << 16) | (FG_G << 8) | FG_B;
+
+    static final float MAX_OVERLAY_FONT_SCALE = 1.35f;
+    static final float ROUND_BOTTOM_INSET_FACTOR = 0.15f;
+    private static final float HINT_TEXT_SP = 10f;
+    private static final float HUD_TEXT_SP = 11f;
+    private static final float OVERLAY_STROKE_DP = 2.5f;
+    private static final float RING_PAD_DP = 6f;
+    private static final float SQUARE_BOTTOM_MARGIN_DP = 16f;
+    private static final float SQUARE_HUD_BAR_INSET_DP = 8f;
+    private static final float ROUND_HUD_ARC_INSET_DP = 10f;
 
     private static final long DOUBLE_TAP_WINDOW_MS = 340L;
     private static final long LONG_PRESS_DURATION_MS = 720L;
@@ -162,6 +177,8 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
     private float haloPhase = 0f;
 
     // Touch anti-accidental-touch state (volatile for safe UI->RenderThread reads)
+    private final float dragCancelSlopSq;
+    private final float doubleTapSlopSq;
     private long lastTapUpMs = 0L;
     private float lastTapX = 0f;
     private float lastTapY = 0f;
@@ -171,11 +188,32 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
     private float pointerDownY = 0f;
     private volatile boolean longPressTriggered = false;
 
+    // Cached display shape, chin insets & density-scaled overlay metrics (UI->RenderThread volatile)
+    private volatile boolean isScreenRound;
+    private volatile int bottomChinInsetPx = 0;
+    private volatile float hintTextSizePx;
+    private volatile float hudTextSizePx;
+    private volatile float overlayStrokePx;
+    private volatile float ringPadPx;
+    private volatile float squareBottomMarginPx;
+    private volatile float squareHudBarInsetPx;
+    private volatile float roundHudArcInsetPx;
+
     public NomiFaceView(Context context) {
         super(context);
         getHolder().setFormat(PixelFormat.RGBA_8888);
         getHolder().addCallback(this);
         setFocusable(true);
+
+        DisplayMetrics dm = context.getResources().getDisplayMetrics();
+        ViewConfiguration vc = ViewConfiguration.get(context);
+        float dragSlop = computeDragCancelSlopPx(vc.getScaledTouchSlop(), dm.density);
+        float doubleTapSlop = computeDoubleTapSlopPx(vc.getScaledDoubleTapSlop(), dm.density);
+        dragCancelSlopSq = dragSlop * dragSlop;
+        doubleTapSlopSq = doubleTapSlop * doubleTapSlop;
+
+        isScreenRound = context.getResources().getConfiguration().isScreenRound();
+        refreshOverlayMetrics();
 
         eyeCorePaint.setStyle(Paint.Style.FILL);
         eyeCorePaint.setColor(COLOR_FG);
@@ -205,7 +243,104 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
 
         textPaint.setColor(COLOR_FG);
         textPaint.setTextAlign(Paint.Align.CENTER);
-        textPaint.setTextSize(20f);
+        textPaint.setTextSize(hintTextSizePx);
+    }
+
+    private void refreshOverlayMetrics() {
+        DisplayMetrics dm = getResources().getDisplayMetrics();
+        float rawHintPx = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, HINT_TEXT_SP, dm);
+        float rawHudPx = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, HUD_TEXT_SP, dm);
+        hintTextSizePx = clampScaledSpPx(rawHintPx, HINT_TEXT_SP, dm.density, MAX_OVERLAY_FONT_SCALE);
+        hudTextSizePx = clampScaledSpPx(rawHudPx, HUD_TEXT_SP, dm.density, MAX_OVERLAY_FONT_SCALE);
+        overlayStrokePx = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, OVERLAY_STROKE_DP, dm);
+        ringPadPx = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, RING_PAD_DP, dm);
+        squareBottomMarginPx = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, SQUARE_BOTTOM_MARGIN_DP, dm);
+        squareHudBarInsetPx = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, SQUARE_HUD_BAR_INSET_DP, dm);
+        roundHudArcInsetPx = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, ROUND_HUD_ARC_INSET_DP, dm);
+    }
+
+    static float computeDragCancelSlopPx(int scaledTouchSlopPx, float density) {
+        float safeDensity = Math.max(0.5f, density);
+        float minWatchSlop = 16f * safeDensity;
+        return Math.max(scaledTouchSlopPx, minWatchSlop);
+    }
+
+    static float computeDoubleTapSlopPx(int scaledDoubleTapSlopPx, float density) {
+        float safeDensity = Math.max(0.5f, density);
+        if (scaledDoubleTapSlopPx > 0) {
+            return scaledDoubleTapSlopPx;
+        }
+        return 45f * safeDensity;
+    }
+
+    static float clampScaledSpPx(float rawSpPx, float baseSp, float density, float maxFontScale) {
+        float safeDensity = Math.max(0.5f, density);
+        float minPx = baseSp * safeDensity * 0.85f;
+        float maxPx = baseSp * safeDensity * Math.max(1.0f, maxFontScale);
+        if (rawSpPx <= 0f) {
+            return baseSp * safeDensity;
+        }
+        return Math.max(minPx, Math.min(maxPx, rawSpPx));
+    }
+
+    static float computeClampedSpPx(float baseSp, float density, float scaledDensity, float maxFontScale) {
+        float safeDensity = Math.max(0.5f, density);
+        float rawSpPx = (scaledDensity > 0f) ? (baseSp * scaledDensity) : (baseSp * safeDensity);
+        return clampScaledSpPx(rawSpPx, baseSp, safeDensity, maxFontScale);
+    }
+
+    static float computeBottomTextBaselineY(
+            int w,
+            int h,
+            boolean isRound,
+            int bottomChinPx,
+            float squareBottomMarginPx,
+            float textSizePx) {
+        if (w <= 0 || h <= 0) return 0f;
+        int chin = Math.max(0, bottomChinPx);
+        float baseMargin = Math.max(0f, squareBottomMarginPx);
+        float margin;
+        if (isRound) {
+            float roundSafe = Math.min(w, h) * ROUND_BOTTOM_INSET_FACTOR;
+            margin = Math.max(baseMargin, roundSafe) + chin;
+        } else {
+            margin = baseMargin + chin;
+        }
+        float baseline = h - margin;
+        float minBaseline = Math.max(textSizePx, h * 0.68f);
+        return Math.max(minBaseline, Math.min(h - 2f, baseline));
+    }
+
+    static float computeRoundHudArcRadius(int w, int h, float arcInsetPx, float strokeWidthPx) {
+        if (w <= 0 || h <= 0) return 0f;
+        float inset = Math.max(Math.max(0f, arcInsetPx), Math.max(0f, strokeWidthPx) * 2f);
+        return Math.max(0f, Math.min(w, h) * 0.5f - inset);
+    }
+
+    @Override
+    protected void onAttachedToWindow() {
+        super.onAttachedToWindow();
+        requestApplyInsets();
+    }
+
+    @Override
+    public WindowInsets onApplyWindowInsets(WindowInsets insets) {
+        if (insets != null) {
+            if (insets.isRound()) {
+                isScreenRound = true;
+            }
+            bottomChinInsetPx = Math.max(0, insets.getSystemWindowInsetBottom());
+        }
+        return super.onApplyWindowInsets(insets);
+    }
+
+    @Override
+    protected void onConfigurationChanged(Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        if (newConfig != null) {
+            isScreenRound = newConfig.isScreenRound();
+        }
+        refreshOverlayMetrics();
     }
 
     public void setGestureListener(GestureListener listener) {
@@ -420,7 +555,7 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
                 if (pointerDown) {
                     float dx = event.getX() - pointerDownX;
                     float dy = event.getY() - pointerDownY;
-                    if (dx * dx + dy * dy > 42f * 42f) {
+                    if (dx * dx + dy * dy > dragCancelSlopSq) {
                         pointerDown = false;
                     }
                 }
@@ -432,7 +567,7 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
                     if (pressTime < 280L) {
                         float dx = event.getX() - lastTapX;
                         float dy = event.getY() - lastTapY;
-                        if (now - lastTapUpMs <= DOUBLE_TAP_WINDOW_MS && (dx * dx + dy * dy) < 90f * 90f) {
+                        if (now - lastTapUpMs <= DOUBLE_TAP_WINDOW_MS && (dx * dx + dy * dy) < doubleTapSlopSq) {
                             lastTapUpMs = 0L;
                             wakeUp();
                             if (gestureListener != null) {
@@ -654,9 +789,12 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
         float lum = 1.0f - 0.50f * sleepBlend;
         int baseAlpha = Math.max(85, Math.min(255, Math.round(lum * 255f)));
 
+        boolean roundScreen = isScreenRound;
+        int chinInsetPx = bottomChinInsetPx;
+
         if (skin == Skin.BLOUB_CLOUD) {
             bloubCloudRenderer.render(
-                    canvas, w, h, tSec,
+                    canvas, w, h, roundScreen, tSec,
                     driftX, driftY, lum,
                     smoothLevel, audioBlend, muteBlend, sleepBlend, connectBlend, waveBlend,
                     activeExpr, exprBlend, curiousSign,
@@ -772,19 +910,22 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
         // 4. Minimal Bottom Mode Hint (fades cleanly to 0 once connected)
         if (connectBlend < 0.98f) {
             float hintAlpha = (1f - connectBlend) * (0.55f + 0.25f * breatheWave);
+            float hintSize = Math.min(hintTextSizePx, h * 0.08f);
+            float hintY = computeBottomTextBaselineY(
+                    w, h, roundScreen, chinInsetPx, squareBottomMarginPx, hintSize);
             textPaint.setAlpha(Math.round(baseAlpha * hintAlpha));
-            textPaint.setTextSize(19f);
-            canvas.drawText(mode.label + " · 等待连接", w * 0.5f + driftX * 0.3f, h - 32f, textPaint);
+            textPaint.setTextSize(hintSize);
+            canvas.drawText(mode.label + " · 等待连接", w * 0.5f + driftX * 0.3f, hintY, textPaint);
         }
 
-        // 5. Long-press Return Progress Ring (rounded-square frame matching 368x448 screen)
+        // 5. Long-press Return Progress Ring (inset from display bezel)
         if (pointerDown && !longPressTriggered) {
             long held = now - pointerDownMs;
             if (held > 180L) {
                 float p = Math.min(1f, (held - 180f) / (LONG_PRESS_DURATION_MS - 180f));
-                arcPaint.setStrokeWidth(4.5f);
+                arcPaint.setStrokeWidth(overlayStrokePx);
                 arcPaint.setAlpha(215);
-                float pad = 12f;
+                float pad = ringPadPx;
                 tempRect.set(pad, pad, w - pad, h - pad);
                 canvas.drawArc(tempRect, -90f, 360f * p, false, arcPaint);
             }
@@ -795,20 +936,37 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
             float remain = Math.min(1f, (hudExpireTime - now) / 360f);
             int hudAlpha = Math.round(remain * 225f);
 
-            float barX = w - 16f;
-            float barTop = h * 0.26f;
-            float barBottom = h * 0.74f;
-            arcPaint.setStrokeWidth(4.5f);
-            arcPaint.setAlpha(Math.round(hudAlpha * 0.20f));
-            canvas.drawLine(barX, barTop, barX, barBottom, arcPaint);
+            arcPaint.setStrokeWidth(overlayStrokePx);
+            if (roundScreen) {
+                float arcR = computeRoundHudArcRadius(w, h, roundHudArcInsetPx, overlayStrokePx);
+                if (arcR > 0f) {
+                    float cx = w * 0.5f;
+                    float cy = h * 0.5f;
+                    tempRect.set(cx - arcR, cy - arcR, cx + arcR, cy + arcR);
+                    arcPaint.setAlpha(Math.round(hudAlpha * 0.20f));
+                    canvas.drawArc(tempRect, -40f, 80f, false, arcPaint);
 
-            float fillTop = barBottom - (barBottom - barTop) * hudProgress;
-            arcPaint.setAlpha(hudAlpha);
-            canvas.drawLine(barX, barBottom, barX, fillTop, arcPaint);
+                    arcPaint.setAlpha(hudAlpha);
+                    canvas.drawArc(tempRect, 40f, -80f * hudProgress, false, arcPaint);
+                }
+            } else {
+                float barX = w - squareHudBarInsetPx;
+                float barTop = h * 0.26f;
+                float barBottom = h * 0.74f;
+                arcPaint.setAlpha(Math.round(hudAlpha * 0.20f));
+                canvas.drawLine(barX, barTop, barX, barBottom, arcPaint);
 
+                float fillTop = barBottom - (barBottom - barTop) * hudProgress;
+                arcPaint.setAlpha(hudAlpha);
+                canvas.drawLine(barX, barBottom, barX, fillTop, arcPaint);
+            }
+
+            float hudSize = Math.min(hudTextSizePx, h * 0.085f);
+            float hudY = computeBottomTextBaselineY(
+                    w, h, roundScreen, chinInsetPx, squareBottomMarginPx, hudSize);
             textPaint.setAlpha(hudAlpha);
-            textPaint.setTextSize(21f);
-            canvas.drawText(hudLabel, w * 0.5f, h - 32f, textPaint);
+            textPaint.setTextSize(hudSize);
+            canvas.drawText(hudLabel, w * 0.5f, hudY, textPaint);
         }
     }
 
