@@ -125,11 +125,10 @@ class WasapiAudioSystem {
 public:
     using LoopbackCallback = std::function<void(const int16_t* pcm16k, size_t samples, float rms)>;
 
-    WasapiAudioSystem() {
-        renderWakeEvent_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-        loopbackWakeEvent_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-        monitorWakeEvent_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-    }
+    WasapiAudioSystem()
+        : renderWakeEvent_(CreateEventW(nullptr, FALSE, FALSE, nullptr)),
+          loopbackWakeEvent_(CreateEventW(nullptr, FALSE, FALSE, nullptr)),
+          monitorWakeEvent_(CreateEventW(nullptr, FALSE, FALSE, nullptr)) {}
 
     ~WasapiAudioSystem() {
         stop();
@@ -149,7 +148,7 @@ public:
 
     void setNotificationWindow(HWND hwnd, UINT audioDevicesChangedMsg) {
         std::lock_guard<std::mutex> lk(notifyMtx_);
-        notifyHwnd_ = hwnd;
+        notifyHwnd_.store(hwnd, std::memory_order_release);
         audioDevicesChangedMsg_ = audioDevicesChangedMsg;
         if (!hwnd && activeNotifyClient_) {
             activeNotifyClient_->detachWindow();
@@ -471,7 +470,7 @@ private:
             UINT targetMsg = 0;
             {
                 std::lock_guard<std::mutex> lk(notifyMtx_);
-                targetHwnd = notifyHwnd_;
+                targetHwnd = notifyHwnd_.load(std::memory_order_acquire);
                 targetMsg = audioDevicesChangedMsg_;
             }
             if (running_.load() && targetHwnd && targetMsg != 0) {
@@ -482,7 +481,7 @@ private:
                     if (SUCCEEDED(notifyEnum->RegisterEndpointNotificationCallback(notifyClient))) {
                         std::lock_guard<std::mutex> lk(notifyMtx_);
                         activeNotifyClient_ = notifyClient;
-                        if (!running_.load() || !notifyHwnd_) {
+                        if (!running_.load() || !notifyHwnd_.load(std::memory_order_acquire)) {
                             notifyClient->detachWindow();
                         }
                     } else {
@@ -899,8 +898,10 @@ private:
                                 float v = static_cast<float>(pcm16kBuf[k]) / 32768.0f;
                                 sumSq += v * v;
                             }
-                            float rms = std::sqrt(sumSq / 320.0f);
-                            if (cb) cb(pcm16kBuf, 320, rms);
+                            if (cb) {
+                                float rms = std::sqrt(sumSq / 320.0f);
+                                cb(pcm16kBuf, 320, rms);
+                            }
                             lastEmitTick = GetTickCount64();
 
                             pcmAccum -= 320;
@@ -1131,7 +1132,7 @@ private:
     std::mutex monitorMtx_;
     std::mutex telemetryMtx_;
     std::mutex notifyMtx_;
-    HWND notifyHwnd_ = nullptr;
+    std::atomic<HWND> notifyHwnd_{nullptr};
     UINT audioDevicesChangedMsg_ = 0;
     AudioDeviceNotificationClient* activeNotifyClient_ = nullptr;
     std::wstring outputDeviceId_;

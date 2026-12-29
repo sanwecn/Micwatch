@@ -97,9 +97,9 @@ public:
 
         size_t avail = rb.available();
         double targetSamples = (static_cast<double>(srcRate) * targetMs) / 1000.0;
-        double primeSamples = std::max(64.0, targetSamples * 0.85);
 
         if (!primed_) {
+            double primeSamples = std::max(64.0, targetSamples * 0.85);
             if (static_cast<double>(avail) < primeSamples) {
                 // Smooth fade to zero while waiting / during DTX mute
                 for (size_t i = 0; i < outCount; ++i) {

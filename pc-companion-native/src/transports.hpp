@@ -21,6 +21,7 @@
 #include <cstdio>
 #include <cstring>
 #include <mutex>
+#include <numeric>
 #include <string>
 #include <thread>
 #include <vector>
@@ -221,11 +222,10 @@ inline int resetAllAdbWinUsbPipes() {
 
                         if (pWritePipe && !bulkOut.empty()) {
                             uint8_t payload[7] = {'h', 'o', 's', 't', ':', ':', '\0'};
-                            uint32_t sum = 0;
-                            for (uint8_t b : payload) sum += b;
-                            uint32_t hdrWords[6] = {0x4E584E43u, 0x01000000u,
-                                                    0x00040000u, static_cast<uint32_t>(sizeof(payload)),
-                                                    sum,         0x4E584E43u ^ 0xFFFFFFFFu};
+                            uint32_t sum = std::accumulate(std::begin(payload), std::end(payload), 0u);
+                            const uint32_t hdrWords[6] = {0x4E584E43u, 0x01000000u,
+                                                          0x00040000u, static_cast<uint32_t>(sizeof(payload)),
+                                                          sum,         0x4E584E43u ^ 0xFFFFFFFFu};
                             uint8_t hdrBytes[24];
                             std::memcpy(hdrBytes, hdrWords, 24);
                             if (writeOut(bulkOut[0], hdrBytes, 24)) {
@@ -515,13 +515,8 @@ inline std::vector<NetAdapterInfo> listLocalIpv4Adapters() {
             if (!inet_ntop(AF_INET, &sin->sin_addr, ipBuf, sizeof(ipBuf))) continue;
             if (std::strncmp(ipBuf, "127.", 4) == 0 || std::strcmp(ipBuf, "0.0.0.0") == 0) continue;
             std::wstring ipW = utf8ToWide(ipBuf);
-            bool dup = false;
-            for (const auto& existing : out) {
-                if (existing.ip == ipW) {
-                    dup = true;
-                    break;
-                }
-            }
+            bool dup =
+                std::any_of(out.begin(), out.end(), [&](const NetAdapterInfo& existing) { return existing.ip == ipW; });
             if (!dup) {
                 out.push_back(NetAdapterInfo{name, ipW});
             }
@@ -1087,7 +1082,7 @@ private:
             std::wstring dir(exePath);
             size_t slash = dir.find_last_of(L"\\/");
             if (slash != std::wstring::npos) {
-                dir = dir.substr(0, slash);
+                dir.resize(slash);
                 candidates.push_back(dir + L"\\adb.exe");
                 candidates.push_back(dir + L"\\..\\..\\tools\\android-sdk\\platform-tools\\adb.exe");
                 candidates.push_back(dir + L"\\..\\tools\\android-sdk\\platform-tools\\adb.exe");
@@ -1210,12 +1205,12 @@ private:
                     std::wstring diag;
                     bool hasOfflineUsb = false;
                     bool hasUnauthorizedUsb = false;
-                    size_t start = 0;
-                    while (start < payload.size()) {
-                        size_t nl = payload.find('\n', start);
-                        std::string line =
-                            (nl == std::string::npos) ? payload.substr(start) : payload.substr(start, nl - start);
-                        start = (nl == std::string::npos) ? payload.size() : nl + 1;
+                    size_t lineStart = 0;
+                    while (lineStart < payload.size()) {
+                        size_t nl = payload.find('\n', lineStart);
+                        std::string line = (nl == std::string::npos) ? payload.substr(lineStart)
+                                                                     : payload.substr(lineStart, nl - lineStart);
+                        lineStart = (nl == std::string::npos) ? payload.size() : nl + 1;
                         if (line.empty()) continue;
                         size_t tab = line.find('\t');
                         if (tab == std::string::npos) continue;
@@ -1577,8 +1572,8 @@ private:
                                        nullptr, reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buf.data()), &bufLen);
         }
         if (ret == NO_ERROR) {
-            auto* addrs = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buf.data());
-            for (auto* aa = addrs; aa != nullptr; aa = aa->Next) {
+            const auto* addrs = reinterpret_cast<const IP_ADAPTER_ADDRESSES*>(buf.data());
+            for (const auto* aa = addrs; aa != nullptr; aa = aa->Next) {
                 if (aa->OperStatus != IfOperStatusUp) continue;
                 if (aa->IfType == IF_TYPE_SOFTWARE_LOOPBACK) continue;
                 for (auto* ua = aa->FirstUnicastAddress; ua != nullptr; ua = ua->Next) {
@@ -1682,7 +1677,7 @@ private:
                 }
 
                 std::string manualIp;
-                uint16_t configuredPort = UDP_UPLINK_PORT;
+                uint16_t configuredPort;
                 {
                     std::lock_guard<std::mutex> lk(cfgMtx_);
                     manualIp = wifiManualIp_;
@@ -1920,7 +1915,7 @@ private:
 
         while (running_.load(std::memory_order_acquire)) {
             uint32_t bindSeq = wifiBindSeq_.load(std::memory_order_acquire);
-            uint16_t desiredPort = UDP_UPLINK_PORT;
+            uint16_t desiredPort;
             std::string bindIp;
             {
                 std::lock_guard<std::mutex> lk(cfgMtx_);

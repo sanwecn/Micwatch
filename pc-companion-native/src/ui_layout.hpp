@@ -238,9 +238,8 @@ inline std::wstring trimCopy(const std::wstring& s) {
 
 inline std::wstring toLowerCopy(const std::wstring& s) {
     std::wstring out = s;
-    for (auto& ch : out) {
-        ch = static_cast<wchar_t>(std::towlower(ch));
-    }
+    std::transform(out.begin(), out.end(), out.begin(),
+                   [](wchar_t ch) { return static_cast<wchar_t>(std::towlower(ch)); });
     return out;
 }
 

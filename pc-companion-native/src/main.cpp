@@ -635,7 +635,7 @@ void showFirstTrayNotice(AppState& app) {
     saveConfig(app);
 }
 
-void showTrayWarningBalloon(AppState& app, const wchar_t* title, const wchar_t* body) {
+void showTrayWarningBalloon(const AppState& app, const wchar_t* title, const wchar_t* body) {
     if (!app.trayAdded) return;
     NOTIFYICONDATAW info = app.nid;
     info.uFlags = NIF_INFO;
@@ -714,10 +714,8 @@ bool copyTextToClipboard(HWND hwnd, const std::wstring& text) {
 
 std::wstring findDeviceNameById(const std::vector<nomi::AudioDeviceInfo>& devices, const std::wstring& id) {
     if (id.empty()) return L"(Paused / None)";
-    for (const auto& d : devices) {
-        if (d.id == id) return d.name;
-    }
-    return L"(Unknown Device)";
+    auto it = std::find_if(devices.begin(), devices.end(), [&](const nomi::AudioDeviceInfo& d) { return d.id == id; });
+    return (it != devices.end()) ? it->name : L"(Unknown Device)";
 }
 
 void exportDiagnosticsReport(AppState& app) {
@@ -2261,7 +2259,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
     case WM_NOTIFY: {
         if (app) {
-            auto* nm = reinterpret_cast<NMHDR*>(lParam);
+            const auto* nm = reinterpret_cast<const NMHDR*>(lParam);
             if (nm && nm->code == NM_CUSTOMDRAW) {
                 auto* cd = reinterpret_cast<NMCUSTOMDRAW*>(lParam);
                 switch (nm->idFrom) {
@@ -2747,6 +2745,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow) 
         }
     }
 
+    g_app = nullptr;
     app.headerGdi.release();
     app.bannerGdi.release();
     DeleteObject(app.hFont);
