@@ -402,9 +402,6 @@ void releaseHeaderGdi(AppState& app) {
         }
         DeleteDC(g.memDc);
         g.memDc = nullptr;
-    } else if (g.bmp) {
-        DeleteObject(g.bmp);
-        g.bmp = nullptr;
     }
     g.width = 0;
     g.height = 0;
