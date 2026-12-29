@@ -92,46 +92,46 @@ flowchart LR
 ### 1. 四种连接模式
 - **USB 麦克风（48kHz · 10ms 帧 · 超低延迟）**：插上 USB 充电底座打开 App 自动进入；电脑端直连 ADB 协议端口 `127.0.0.1:5037`（`host:track-devices` 事件推送 + `localabstract:nomi_watchmic_usb` 抽象套接字音频直通），手表端通过 `SO_PEERCRED` 严格校验对端 UID（仅允许 `adbd`），**0 `adb.exe` 轮询子进程**、无需 `adb forward`、边充边用全天挂机，并在首次连入时自动通过 USB 通道安全同步 256-bit Wi-Fi 密钥。
 - **Wi-Fi 项链模式（16kHz 双向听 + 说 · AES-256-GCM 加密）**：局域网 v2 双向 HMAC 认证发现 + 记忆手表 IP 单播直连（连上后立即停止广播并锁定对端 IP），每次会话通过 HKDF-SHA256 派生独立方向密钥与 4 字节 Nonce 盐值，逐包 AES-256-GCM 加密并提供 64 包滑动窗口防重放。手表麦克风拾音送入电脑虚拟麦，电脑通过原生 WASAPI Loopback + **7-tap 半带抗混叠 FIR 滤波** + 无锁 SPSC 下行队列回传手表扬声器；内置**双端防回声互锁**，彻底消除外放自激死循环。
-- **Wi-Fi 无外放 / 纯麦模式（16kHz 无线纯收音）**：适合桌搭有独立音箱/耳机、仅需无线收音的场景。手表端**不打开 `AudioTrack`、不切扬声器路由、关闭回声互锁**（电脑出声绝不截断你的语音）；电脑端自动识别手表 `FLAG_DUPLEX=0` 或由 PC 界面手动切至 **「Wi-Fi 无外放」**，**彻底关闭 WASAPI Loopback 内录**，仅每 1.2s 发送 6 字节 UDP 心跳保活，零内录开销且更省电。
-- **蓝牙纯麦模式（无网离线）**：基于 Classic Bluetooth SPP（RFCOMM）协议直连 Windows 蓝牙，电脑端采用原生 Windows SDP（`WSALookupServiceBeginW(NS_BTH)`）秒级解析 RFCOMM 通道（~0.3s 直连）。
+- **Wi-Fi 无外放 / 纯麦模式（16kHz 无线纯收音 · AES-256-GCM 加密）**：适合桌搭有独立音箱/耳机、仅需无线收音的场景。手表端**不打开 `AudioTrack`、不切扬声器路由、关闭回声互锁**（电脑出声绝不截断你的语音）；电脑端自动识别手表 `FLAG_DUPLEX=0` 或由 PC 界面手动切至 **「Wi-Fi 无外放」**，**彻底关闭 WASAPI Loopback 内录**，仅每 1.2s 发送 31 字节 AES-256-GCM 认证心跳保活，零内录开销且更省电。
+- **蓝牙纯麦模式（无网离线）**：基于 Classic Bluetooth SPP（RFCOMM）协议直连 Windows 蓝牙，电脑端采用**缓存通道优先 + 原生 Windows SDP（`WSALookupServiceBeginW(NS_BTH)`）+ 4 路非阻塞并发回退探测**，重连秒级直达，切模式/退出 < 200ms 瞬时取消。
 
 ### 2. 双皮肤桌搭伴侣（NOMI & Bloub 云朵）
 - **原版 NOMI 皮肤**：纯黑无边框冰白单色表情（含待机微笑、眨眼、好奇、哈欠、连接挥手、静音嘘声等微交互），视觉能量取自 **AGC 前原始 `rawRms` 减自适应环境噪底**，仅在真实声源高于底噪时边缘浮现极细单色微波动圆角方环（~2.5px）。
-- **Bloub 云朵皮肤**：基于开源项目 [meowsora/bloub](https://github.com/meowsora/bloub)（MIT）的 `cloud` 64 段三次贝塞尔轮廓与深色主题蓝 `#1F87FC` 打造，完整移植 3D 切平面眼球投影与软弹 `squash & stretch` 物理动态；静默呼吸可爱，说话/拾音时云朵轻晃抬眼并浮现克制蓝云光环，静音自动切为低饱和灰蓝闭眼态。
-- **一键切换与持久化**：长按屏幕回到模式选择页，点击右上角 **「● NOMI皮肤 / ● 云朵皮肤」** 胶囊按钮即可即时切换并持久化记忆（重启与画布自愈均保持生效）。
+- **Bloub 云朵皮肤**：基于开源项目 [meowsora/bloub](https://github.com/meowsora/bloub)（MIT）的 `cloud` 64 段三次贝塞尔轮廓与深色主题蓝 `#1F87FC` 打造，完整移植 3D 切平面眼球投影、线性加法（`PorterDuff.Mode.ADD`）平滑过渡、静音麦标与软弹 `squash & stretch` 物理动态；静默呼吸可爱，说话/拾音时云朵轻晃抬眼并浮现克制蓝云光环，静音自动切为低饱和灰蓝闭眼态。
+- **一键切换与完整表盘适配**：适配方屏（368×448）与圆形/带下巴 Wear OS 表盘；长按屏幕回到模式选择页，点击右上角 **「⇄ NOMI / ⇄ 云朵」** 胶囊按钮（或旋转表冠统一遍历皮肤 / 四种模式 / 常亮开关 / Wi-Fi 密钥管理）即可即时切换并持久化记忆。
 
 ### 3. 第一性原理极限优化与安全加固（手表端 + 原生 PC 端）
 - **原生 C++20 PC 伴侣（`pc-companion-native/`）**：
-  - 单一静态编译 `.exe` 仅 **498 KB**，零 Python/NumPy/Pillow/Tk 依赖、零解压冷启动；启动即限制默认 DLL 与 `winusb.dll` 仅从 `System32` 加载，杜绝下载目录 DLL 劫持。
-  - **配置持久化与稳定刷新**：连接模式、输出/内录/蓝牙设备选择、增益、降噪与防回声选项自动保存至 `%APPDATA%\NomiWatchMic\config.ini`；点击「刷新设备」按稳定设备 ID / 蓝牙 MAC 还原选中项，设备未变时不中断当前音频流。
-  - **双路事件驱动 WASAPI（`Pro Audio` MMCSS）** + **±0.15% PI 晶振漂移微调重采样**：渲染与 Wi-Fi 双向 Loopback 内录均采用 `Pro Audio` 线程优先级与事件驱动等待（驱动不支持时自动回退高精度可等待定时器），全天插底座挂机无定期丢包/爆音/断流。
-  - **WinUSB Bulk 管道自愈与蓝牙非阻塞重连**：内置 SetupAPI + 动态 `winusb.dll`（无需管理员权限）看门狗处理 USB `offline` / 丢设备自愈；蓝牙 RFCOMM 改用非阻塞可取消连接与工作通道缓存，切模式或退出程序 < 200ms 瞬时响应。
-  - **GDI 句柄缓存 + 零唤醒托盘**：头部卡片画笔/画刷/双缓冲全程缓存复用，彻底消除 GDI 句柄泄漏；隐藏到系统托盘后停掉 UI 定时器（0 次/秒界面重绘），实测 48kHz 持续推流仅占 **0.31% 单核 CPU / 2.84 MB 私有内存**。
+  - 单一静态编译 `.exe` 仅 **593 KB**，零 Python/NumPy/Pillow/Tk 依赖、零解压冷启动；启动即启用 `SetSearchPathMode` 与 `System32` DLL 加载隔离，并强化 `adb.exe` 可信目录白名单查找与 `CreateProcessW` 参数构造。
+  - **全链路安全存储与配置持久化**：连接模式、音频/蓝牙/网卡设备、缓冲预设、增益、降噪与防回声选项采用**单遍解析与原子写入**保存至 `%APPDATA%\NomiWatchMic\config.ini`；256-bit Wi-Fi 密钥通过 **Windows DPAPI** 加密保存至 `wifi_psk.bin`；支持 `IMMNotificationClient` 设备热插拔无缝刷新、防啸叫门控、本机试音监听与一键导出 256 条内存环形诊断报告。
+  - **双路事件驱动 WASAPI（`Pro Audio` MMCSS）+ SPSC 下行解耦**：渲染与 Wi-Fi 双向 Loopback 内录均采用 `Pro Audio` 线程优先级与事件驱动等待，配合 **±0.15% PI 晶振漂移微调重采样** 与 **7-tap 半带抗混叠 FIR**；Loopback 回调先 `ReleaseBuffer` 再经无锁 SPSC `WifiDownlinkQueue<16>` 交由独立发送线程加密发送，彻底消除实时音频回调阻塞。
+  - **闲置零唤醒线程模型 & 后台控制队列**：ADB 监控、USB、蓝牙、Wi-Fi 发现/上行与监听工作线程全部改用 OS 事件/条件变量（`WSAEventSelect` + `WaitForSingleObject` / `condition_variable`）挂起；15 秒 TTL + `NotifyIpInterfaceChange` 缓存子网广播并支持 4 路并发 ADB/BT 探测；耗时设备控制卸载至 COM MTA `ControlWorker` 队列，UI 线程永不卡顿。
+  - **PerMonitorV2 深色 GDI+ 面板 + 零唤醒托盘/最小化**：头部静态位图与 DPI 级 GDI+ 资源全程缓存复用，无锁 `LiveMeters` 轮询配合脏区域检查；最小化或隐藏到托盘后自动停掉 UI 定时器（**0 Hz 界面唤醒**），四态托盘图标支持低电与意外断连告警。
 - **手表端深度优化（`watch-app/`）**：
-  - **实时音频提权 & 低延迟外放**：音频收发线程提升至 `THREAD_PRIORITY_URGENT_AUDIO`（nice `-19`），避免渲染抢占 10ms 帧；Wi-Fi 双向外放改用 `AudioTrack.Builder` + `PERFORMANCE_MODE_LOW_LATENCY`（失败自动回退）。
-  - **USB 抽象本地套接字鉴权**：USB 模式采用 `localabstract:nomi_watchmic_usb`（`LocalServerSocket`）并通过 `SO_PEERCRED` 仅放行 `adbd`（`SHELL_UID` / `root`），配合 `Os.poll` 与 `shutdownInput/Output` 彻底杜绝本地非授权 App 窃听及 Android 9 关闭阻塞。
-  - **零 Binder IPC 电量缓存 & 非阻塞退出**：改用 `BroadcastReceiver` 异步缓存电量，消除实时音频线程周期性跨进程 IPC；服务销毁采用非阻塞信号停机，杜绝退出 ANR。
-  - **动态 80Hz HPF + 单遍 `short[]` DSP + DTX**：静音或回声互锁期间停发全零 PCM，改发 6–8 字节心跳（流量降低 >2,000×）。
-  - **渲染 LUT + 降温护屏**：预计算 81 点圆角超椭圆 LUT 与静态云朵 `Path` 缓存；待机静默 / 静音自动降至 **1.5 FPS** 深度降温（保持独立 `SurfaceView` + 毫秒级画布自愈看门狗，根治 Wear 3100 `SurfaceFlinger` 卡死）。
+  - **实时音频提权 & 低延迟外放**：音频收发线程提升至 `THREAD_PRIORITY_URGENT_AUDIO`（nice `-19`），`WakeLock` 续期下放后台线程且通过无锁 `WifiPeerSnapshot` 消除音频热路径锁竞争；Wi-Fi 双向外放采用 `AudioTrack.Builder` + `PERFORMANCE_MODE_LOW_LATENCY`（失败自动回退）。
+  - **USB 抽象本地套接字鉴权**：USB 模式采用 `localabstract:nomi_watchmic_usb`（`LocalServerSocket`）并通过 `SO_PEERCRED` 仅放行 `adbd`（`SHELL_UID` / `root`），配合 Android 9 `Os.poll`、`Os.shutdown` 与 `shutdownInput/Output` 彻底杜绝本地非授权 App 窃听及关闭阻塞。
+  - **Wi-Fi 逐包 AES-256-GCM + Android Keystore**：v2 双向 HMAC 认证握手 + HKDF-SHA256 独立会话密钥 + 64 包无符号防重放窗口 + Peer-IP 锁定；256-bit PSK 经 Android Keystore AES-256-GCM 封装持久化（含 Wear OS 9 Keymaster 异常别名重建与 `MODE_PRIVATE` 兜底）。
+  - **无线省电门控 & 结构化错误恢复**：断连期间自动释放音频硬件与 `WifiLock`、指数退避广播并在空闲超时后退出；内置 `BridgeError` 结构化异常体系、`AudioRecord` 3 次重试、蓝牙开启自动恢复与 `RecoveryOverlayView` 交互恢复页；常亮策略坚持「仅 USB 底座 / 用户设置常亮」且只在 `onCreate()` 一次性设置，杜绝 Wear OS 9 SurfaceFlinger BufferQueue 泄漏。
+  - **自适应低帧率 & 降温护屏**：预计算 81 点圆角超椭圆 LUT 与静态云朵 `Path` 缓存；断连/静默/静音自适应降至低帧率，`onPause`/`onStop` 自动停止后台渲染（保持独立 `SurfaceView` + 毫秒级画布自愈看门狗）。
 
 ### 4. 真机实测对比（Windows 11 + 小米手表 Wear 3100）
 
-| 指标 | 旧版（Python + PyInstaller） | 极限优化版（原生 C++20 + 优化 APK） | 实测提升 |
+| 指标 | 旧版（Python + PyInstaller） | v1.6.0（原生 C++20 + 加密加固 APK） | 实测提升 |
 | :--- | :--- | :--- | :--- |
-| PC 伴侣可执行文件体积 | 29.9 MB | **498 KB** | **~60× 更小** |
-| PC 伴侣冷启动（托盘就绪） | ~2,500–3,500 ms | **183 ms** | **~15×–20× 更快** |
-| PC 托盘后台内存（私有 / RSS） | ~70–110 MB | **2.84 MB 私有（15.9 MB RSS）** | **~25×–35× 更低** |
-| PC 托盘 48kHz 持续推流 CPU | ~3–6% + 14.3 Hz UI 唤醒 | **0.31%（0 次/秒 UI 唤醒）** | **~10×–20× 更低** |
+| PC 伴侣可执行文件体积 | 29.9 MB | **593 KB**（含完整加密/GDI+/并发探测） | **~50× 更小** |
+| PC 伴侣冷启动（托盘就绪） | ~2,500–3,500 ms | **< 200 ms** | **~15×–20× 更快** |
+| PC 托盘 / 最小化空转唤醒 | 14.3 Hz UI + ~60 Hz 线程轮询 | **0 Hz UI / 0 Hz 空闲工作线程唤醒** | **彻底零唤醒** |
 | `adb.exe` 轮询子进程数 | 2,400 次/小时（每 1.5s 一次） | **0 次（5037 推送直连）** | **彻底消除** |
-| USB 音频帧长 / 目标缓冲 | 20ms 帧 / 60ms 预缓冲 | **10ms 帧 / 14ms + PI 漂移补偿** | **低延迟 + 24h 零漂移** |
-| 静音 / 回声互锁发包流量 | 32–96 KB/s（50 pkt/s 全零） | **~20 B/s（DTX 心跳）** | **>2,000× 更省** |
+| USB 音频通道与鉴权 | 明文 TCP `19681` / 20ms 帧 | **`localabstract` + `SO_PEERCRED` / 10ms 帧** | **低延迟 + 杜绝本地窃听** |
+| Wi-Fi 无线通道安全 | 明文 UDP 广播与明文 PCM | **v2 双向认证 + HKDF + 逐包 AES-256-GCM** | **全链路加密防重放** |
+| 静音 / 回声互锁发包流量 | 32–96 KB/s（50 pkt/s 全零） | **~23–90 B/s（DTX 心跳）** | **>500×–2,000× 更省** |
 | 手表底座充电实测温度 | 34.0°C | **32.0°C** | **直降 2.0°C** |
 
-### 5. 挂脖防误触与皮肤切换交互
+### 5. 挂脖防误触与交互指南
 - **单击屏幕**：忽略（防止挂脖时衣物蹭屏误触）
-- **双击屏幕 / 按侧键**：一键静音 / 取消静音（线性马达单震开麦、双震静音）
-- **长按屏幕（~0.7s）**：退回四模选择页（点击右上角胶囊按钮切换 **NOMI / Bloub 云朵** 皮肤）
-- **旋转表冠**：Wi-Fi 项链（双向）模式下调扬声器音量；USB / Wi-Fi 纯麦 / 蓝牙模式下调麦克风增益（带棘轮震感与右侧极简 HUD）
+- **双击屏幕 / 按侧键**：一键静音 / 取消静音（线性马达单震开麦、双震静音，带顶部胶囊提示）
+- **长按屏幕（~0.7s）**：退回模式选择页（可切换 **NOMI / Bloub 云朵** 皮肤、开关「常亮」或查看/取消 Wi-Fi 密钥配对）
+- **旋转表冠**：选模式页统一遍历「皮肤 → 四种模式 → 常亮开关 → Wi-Fi 密钥」；连接后 Wi-Fi 项链模式调扬声器音量，其余模式调麦克风增益（带棘轮震感与右侧极简 HUD）
 
 ---
 
@@ -139,26 +139,37 @@ flowchart LR
 
 ```text
 Micwatch/
+├── .github/workflows/          # 多平台 CI（Linux/Windows 单测+APK/EXE）、Lint/Cppcheck 与签名 Release 流水线
 ├── docs/images/                # Hero 展示图与手表双皮肤 / PC 实机截图
-├── watch-app/                  # 原生零依赖 Wear OS / Android (API 26+) 手表端 Java 源码
+├── AGENTS.md                   # 本地编译、测试验证命令与平台红线规范
+├── watch-app/                  # 原生零依赖 Wear OS / Android (API 26+) 手表端 Java 源码（84.5 KB APK）
 │   ├── src/com/nomi/watchmic/
-│   │   ├── MainActivity.java        # 四模调度、皮肤记忆、USB 自动检测、表冠/马达交互与画布自愈
-│   │   ├── AudioBridgeService.java  # 10ms USB(回环) / Wi-Fi 双向与纯麦 / BT SPP + 实时提权 / HPF / AGC / DTX
-│   │   ├── NomiFaceView.java        # 368x448 双皮肤渲染宿主（原版 NOMI 引擎 + 1.5 FPS 降温）
-│   │   ├── BloubCloudRenderer.java  # Bloub 云朵皮肤渲染引擎（64段贝塞尔轮廓 + 3D切平面眼球 + 软弹物理）
-│   │   ├── ModePickerView.java      # 深色单色四模选择页 + 右上角皮肤切换胶囊
-│   │   ├── Skin.java                # 皮肤枚举定义（NOMI / Bloub 云朵）
-│   │   ├── Mode.java
-│   │   └── Protocol.java
+│   │   ├── MainActivity.java        # 四模调度、皮肤/常亮记忆、USB 检测、表冠/马达交互、恢复层与画布自愈
+│   │   ├── AudioBridgeService.java  # USB localabstract(UID鉴权) / Wi-Fi AES-256-GCM / BT SPP + DSP / 省电门控
+│   │   ├── WifiCrypto.java          # v2 双向握手、HKDF-SHA256、逐包 AES-256-GCM 与 64 包防重放窗口
+│   │   ├── WifiKeyStore.java        # Android Keystore AES-256-GCM 密钥封装（含 Wear OS 9 异常降级兜底）
+│   │   ├── NomiFaceView.java        # 368×448/圆表双皮肤宿主、自适应低帧率、手势胶囊与画布自愈
+│   │   ├── BloubCloudRenderer.java  # Bloub 云朵皮肤引擎（64段贝塞尔 + 3D切平面眼球 + 软弹物理）
+│   │   ├── ModePickerView.java      # 方/圆表模式选择页、皮肤切换、常亮开关与 Wi-Fi 密钥管理
+│   │   ├── RecoveryOverlayView.java # 权限/音频/网络/蓝牙结构化错误恢复覆盖层
+│   │   ├── BridgeError.java / WatchPolicy.java / Skin.java / Mode.java / Protocol.java
+│   ├── test/                        # 12 套无 SDK 独立 JVM 单测（含 UsbPeerUidAuthTest / WifiCryptoTest 等）
+│   ├── test.ps1 / test.sh           # 跨平台手表端单测入口
 │   └── build.ps1                    # 一键命令行编译、打包、签名 APK（无需 Android Studio）
-└── pc-companion-native/        # 【推荐】原生 C++20 Windows 伴侣（498 KB 单文件 .exe）
+└── pc-companion-native/        # 原生 C++20 Windows 伴侣（593 KB 单文件 .exe）
     ├── src/
-    │   ├── main.cpp                 # 深色单色 Win32 控制面板、GDI 缓存、零唤醒托盘、热插拔/休眠事件与单实例锁
-    │   ├── config.hpp               # %APPDATA%\NomiWatchMic\config.ini 配置持久化与稳定设备解析
-    │   ├── transports.hpp           # ADB 5037 直连推送 / WinUSB 自愈 / Wi-Fi 双向与无外放 / 非阻塞蓝牙 SDP
-    │   ├── wasapi_audio.hpp         # 双路事件驱动 Pro Audio WASAPI 渲染 + Loopback 捕获
-    │   ├── dsp.hpp                  # 零分配环形缓冲 / PI 晶振漂移重采样 / 7-tap FIR 抗混叠
-    │   └── protocol.hpp             # 二进制音频帧协议定义
+    │   ├── main.cpp                 # PerMonitorV2 深色 GDI+ 面板、自适应布局、托盘告警与 Wi-Fi 配对 UI
+    │   ├── transports.hpp           # ADB 5037 直连(localabstract) / WinUSB 自愈 / Wi-Fi 加密 / 蓝牙并发探测
+    │   ├── wifi_crypto.hpp          # Windows CNG AES-256-GCM / HKDF / PBKDF2 / DPAPI 与 Linux 可移植测试实现
+    │   ├── wifi_downlink.hpp        # 无锁 SPSC 下行音频队列（解耦 WASAPI Loopback 回调）
+    │   ├── transport_helpers.hpp    # 15s 子网广播缓存、指数退避与 4 路并发 BT/ADB 非阻塞探测
+    │   ├── control_worker.hpp       # COM MTA 后台控制与设备枚举串行队列
+    │   ├── idle_wait_policy.hpp     # 全线程 OS 事件/条件变量零唤醒调度策略
+    │   ├── wasapi_audio.hpp         # 双路事件驱动 Pro Audio WASAPI 渲染、Loopback 与热插拔监听
+    │   ├── dsp.hpp                  # 无锁环形缓冲 / PI 晶振漂移重采样 / 7-tap FIR 抗混叠
+    │   ├── config.hpp / adb_path.hpp / diagnostics.hpp / monitor_logic.hpp / setup_logic.hpp
+    │   └── ui_layout.hpp / ui_timer_policy.hpp / render_cache.hpp / alert_policy.hpp / protocol.hpp
+    ├── tests/                       # 17 套跨平台 C++20 单测（含加密互通、零唤醒、并发探测、DSP 与布局测试）
     └── build.ps1                    # LLVM-MinGW clang++ 一键静态编译 LTO 单文件 .exe
 ```
 
@@ -194,7 +205,7 @@ powershell -ExecutionPolicy Bypass -File pc-companion-native/build.ps1
 ## USB 稳定性排查建议
 
 - **优先使用稳定的 USB 2.0 接口**：部分主板 USB 3.1/3.2 端口与老款 Wear OS USB 2.0 磁吸底座存在供电限流或高速事务兼容性问题（典型表现为每隔几十秒触发 `Input/output error` / `LIBUSB_ERROR_PIPE`，且手表 `Max charging current` 偏低甚至边充边掉电）。若遇到频繁掉线，**优先换插原生 USB 2.0 接口或带独立供电的 USB 2.0 Hub**。
-- **重插只能充电 / 偶发 `offline`**：`v1.2.1` PC 伴侣已内置 WinUSB Bulk 管道 256 KB 排空 + `CNXN` 同步重置与 ADB 自愈看门狗，通常 2–3 秒内会自动恢复；也可直接点击界面右下角 **「刷新设备」** 强制触发一次重置。
+- **重插只能充电 / 偶发 `offline`**：PC 伴侣已内置 WinUSB Bulk 管道 256 KB 排空 + `CNXN` 同步重置与事件驱动 ADB 自愈看门狗，通常 2–3 秒内会自动恢复；也可直接点击界面右下角 **「刷新设备」** 强制触发一次重置。
 - **关闭 Windows USB 选择性暂停**（推荐，减少长时间挂机或息屏唤醒后掉线）：
   ```powershell
   powercfg /SETACVALUEINDEX SCHEME_CURRENT 2a737441-1930-4402-8d77-b2bebba308a3 48e6b7a6-50f5-4782-a5d4-53bb8f07e226 0
