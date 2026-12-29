@@ -692,8 +692,9 @@ private:
         HANDLE pollTimer = nullptr;
 
         AntiAliasDownsampler downsampler;
+        static constexpr size_t kPcm16kBufCap = 4096;
         float monoIn[4096];
-        int16_t pcm16kBuf[1024];
+        int16_t pcm16kBuf[kPcm16kBufCap];
         bool hadLoopbackError = false;
 
         while (loopbackRunning_.load()) {
@@ -864,6 +865,7 @@ private:
                         continue;
                     }
 
+                    const float spkGain = speakerGain.load(std::memory_order_relaxed);
                     UINT32 offset = 0;
                     while (offset < numFrames) {
                         UINT32 chunk = std::min<UINT32>(numFrames - offset, 4096);
@@ -886,32 +888,33 @@ private:
                             }
                         }
 
-                        size_t produced =
-                            downsampler.process(monoIn, chunk, srcRate, pcm16kBuf + pcmAccum, 1024 - pcmAccum, 16000,
-                                                speakerGain.load(std::memory_order_relaxed));
-                        pcmAccum += produced;
-
-                        // Emit exact 20ms (320-sample) 16kHz frames
-                        while (pcmAccum >= 320) {
-                            float sumSq = 0.0f;
-                            for (size_t k = 0; k < 320; ++k) {
-                                float v = static_cast<float>(pcm16kBuf[k]) / 32768.0f;
-                                sumSq += v * v;
-                            }
-                            if (cb) {
-                                float rms = std::sqrt(sumSq / 320.0f);
-                                cb(pcm16kBuf, 320, rms);
-                            }
-                            lastEmitTick = GetTickCount64();
-
-                            pcmAccum -= 320;
-                            if (pcmAccum > 0) {
-                                std::memmove(pcm16kBuf, pcm16kBuf + 320, pcmAccum * sizeof(int16_t));
-                            }
+                        if (pcmAccum < kPcm16kBufCap) {
+                            size_t produced = downsampler.process(monoIn, chunk, srcRate, pcm16kBuf + pcmAccum,
+                                                                  kPcm16kBufCap - pcmAccum, 16000, spkGain);
+                            pcmAccum += produced;
                         }
                         offset += chunk;
                     }
                     cc->ReleaseBuffer(numFrames);
+
+                    // Emit exact 20ms (320-sample) 16kHz frames after releasing the WASAPI capture buffer
+                    while (pcmAccum >= 320) {
+                        float sumSq = 0.0f;
+                        for (size_t k = 0; k < 320; ++k) {
+                            float v = static_cast<float>(pcm16kBuf[k]) / 32768.0f;
+                            sumSq += v * v;
+                        }
+                        if (cb) {
+                            float rms = std::sqrt(sumSq / 320.0f);
+                            cb(pcm16kBuf, 320, rms);
+                        }
+                        lastEmitTick = GetTickCount64();
+
+                        pcmAccum -= 320;
+                        if (pcmAccum > 0) {
+                            std::memmove(pcm16kBuf, pcm16kBuf + 320, pcmAccum * sizeof(int16_t));
+                        }
+                    }
                 }
                 ep.audioClient->Stop();
                 if (FAILED(loopErr) && loopbackRunning_.load() && !loopbackReopen_.load()) {

@@ -32,6 +32,7 @@
 #include "setup_logic.hpp"
 #include "ui_layout.hpp"
 #include "wasapi_audio.hpp"
+#include "wifi_downlink.hpp"
 
 namespace nomi {
 
@@ -573,11 +574,16 @@ public:
         WSAStartup(MAKEWORD(2, 2), &wsa);
         lastWatchIp_ = loadLastWatchIp();
         audio_.setDiagnostics(&diag_);
+        wifiDownlinkWakeEvent_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     }
 
     ~NomiEngine() {
         setNotificationWindow(nullptr, 0, 0);
         stop();
+        if (wifiDownlinkWakeEvent_) {
+            CloseHandle(wifiDownlinkWakeEvent_);
+            wifiDownlinkWakeEvent_ = nullptr;
+        }
         WSACleanup();
     }
 
@@ -613,6 +619,8 @@ public:
         audio_.setMonitorDevice(loopbackDeviceId);
         audio_.start(outputDeviceId);
         // Zero overhead in USB/BT: WASAPI Loopback is only started while Wi-Fi necklace mode is connected!
+        wifiDownlinkQueue_.clear();
+        if (wifiDownlinkWakeEvent_) ResetEvent(wifiDownlinkWakeEvent_);
         running_.store(true);
 
         adbTrackerThread_ = std::thread(&NomiEngine::adbTrackerLoop, this);
@@ -620,6 +628,7 @@ public:
         usbStreamThread_ = std::thread(&NomiEngine::usbStreamLoop, this);
         wifiDiscThread_ = std::thread(&NomiEngine::wifiDiscoveryLoop, this);
         wifiUplinkThread_ = std::thread(&NomiEngine::wifiUplinkLoop, this);
+        wifiDownlinkThread_ = std::thread(&NomiEngine::wifiDownlinkLoop, this);
         btThread_ = std::thread(&NomiEngine::btStreamLoop, this);
     }
 
@@ -627,6 +636,7 @@ public:
         usbExpectedDisconnect_.store(true, std::memory_order_release);
         btExpectedDisconnect_.store(true, std::memory_order_release);
         running_.store(false);
+        if (wifiDownlinkWakeEvent_) SetEvent(wifiDownlinkWakeEvent_);
         closeSocketAtomic(adbTrackSock_);
         closeSocketAtomic(usbStreamSock_);
         closeSocketAtomic(wifiDiscSock_);
@@ -639,10 +649,12 @@ public:
         if (usbStreamThread_.joinable()) usbStreamThread_.join();
         if (wifiDiscThread_.joinable()) wifiDiscThread_.join();
         if (wifiUplinkThread_.joinable()) wifiUplinkThread_.join();
+        if (wifiDownlinkThread_.joinable()) wifiDownlinkThread_.join();
         if (btThread_.joinable()) btThread_.join();
 
         localMonitorEnabled_.store(false, std::memory_order_release);
         audio_.stop();
+        wifiDownlinkQueue_.clear();
         {
             std::lock_guard<std::mutex> lbLk(wifiLoopbackMtx_);
             wifiLoopbackRunning_ = false;
@@ -1756,6 +1768,7 @@ private:
 
     void setWifiPeer(const std::string& ip) {
         if (ip.empty()) return;
+        wifiPeerIpv4_.updateFromString(ip);
         bool isNew = false;
         {
             std::lock_guard<std::mutex> lk(statusMtx_);
@@ -1780,12 +1793,14 @@ private:
                 std::lock_guard<std::mutex> lk(cfgMtx_);
                 lbId = loopbackDeviceId_;
             }
+            wifiDownlinkQueue_.clear();
             audio_.startLoopback(lbId,
                                  [this](const int16_t* pcm, size_t cnt, float rms) { onLoopbackFrame(pcm, cnt, rms); });
             wifiLoopbackRunning_ = true;
         } else if (!shouldRun && wifiLoopbackRunning_) {
             audio_.stopLoopback();
             wifiLoopbackRunning_ = false;
+            wifiDownlinkQueue_.clear();
             spkLevel_.store(0.0f, std::memory_order_relaxed);
             lastDownlinkActiveMs_.store(0, std::memory_order_relaxed);
         }
@@ -1799,6 +1814,7 @@ private:
                 std::lock_guard<std::mutex> lbLk(wifiLoopbackMtx_);
                 syncWifiLoopbackLocked();
             }
+            wifiDownlinkQueue_.clear();
             audio_.setTelemetrySuppressed(true);
             audio_.clearMicBuffer();
             audio_.resetDropoutStats();
@@ -1807,23 +1823,16 @@ private:
             resetTelemetryIfDisconnected();
             notifyStateChanged();
         } else if (duplexWasActive) {
+            wifiDownlinkQueue_.clear();
             notifyStateChanged();
         }
     }
 
-    bool resolveWifiDownlinkTarget(SOCKET& sockOut, sockaddr_in& dstOut) {
-        SOCKET s = wifiDownlinkSock_.load();
+    bool resolveWifiDownlinkTarget(SOCKET& sockOut, sockaddr_in& dstOut) const {
+        SOCKET s = wifiDownlinkSock_.load(std::memory_order_acquire);
         if (s == INVALID_SOCKET) return false;
-        std::string ip;
-        {
-            std::lock_guard<std::mutex> lk(statusMtx_);
-            ip = wifiPeerIp_;
-        }
-        if (ip.empty()) return false;
         sockaddr_in dst{};
-        dst.sin_family = AF_INET;
-        dst.sin_port = htons(UDP_DOWNLINK_PORT);
-        if (inet_pton(AF_INET, ip.c_str(), &dst.sin_addr) != 1) return false;
+        if (!wifiPeerIpv4_.fillSockaddr(UDP_DOWNLINK_PORT, dst)) return false;
         sockOut = s;
         dstOut = dst;
         return true;
@@ -1881,25 +1890,55 @@ private:
     }
 
     void onLoopbackFrame(const int16_t* pcm16k, size_t samples, float rms) {
-        if (!wifiConnected_.load() || !wifiDuplexActive_.load() || localMonitorEnabled_.load(std::memory_order_acquire))
+        if (!wifiConnected_.load(std::memory_order_acquire) || !wifiDuplexActive_.load(std::memory_order_acquire) ||
+            localMonitorEnabled_.load(std::memory_order_acquire)) {
             return;
-        SOCKET s = INVALID_SOCKET;
-        sockaddr_in dst{};
-        if (!resolveWifiDownlinkTarget(s, dst)) return;
-
-        ULONGLONG now = GetTickCount64();
-        if (pcm16k && samples == 320 && rms > 0.0045f) {
-            sendWifiDownlinkPacket(s, dst, TYPE_SPK_AUDIO, 0, reinterpret_cast<const uint8_t*>(pcm16k), 640);
-            lastDownlinkActiveMs_.store(now, std::memory_order_relaxed);
-            lastDownlinkSentMs_.store(now, std::memory_order_relaxed);
-            spkLevel_.store(std::min(1.0f, rms * 4.2f), std::memory_order_relaxed);
+        }
+        WifiDownlinkFrame frame{};
+        frame.timestampMs = GetTickCount64();
+        if (pcm16k && samples == WifiDownlinkFrame::kPcmSamples) {
+            frame.kind = WifiDownlinkFrameKind::Audio;
+            std::memcpy(frame.pcm, pcm16k, WifiDownlinkFrame::kPcmBytes);
+            frame.rms = rms;
         } else {
-            if (now - lastDownlinkActiveMs_.load(std::memory_order_relaxed) > 220) {
-                spkLevel_.store(0.0f, std::memory_order_relaxed);
+            frame.kind = WifiDownlinkFrameKind::HeartbeatCheck;
+            frame.rms = 0.0f;
+        }
+        wifiDownlinkQueue_.push(frame);
+        if (wifiDownlinkWakeEvent_) {
+            SetEvent(wifiDownlinkWakeEvent_);
+        }
+    }
+
+    void wifiDownlinkLoop() {
+        WifiDownlinkFrame frame{};
+        while (running_.load(std::memory_order_acquire)) {
+            bool poppedAny = false;
+            while (running_.load(std::memory_order_acquire) && wifiDownlinkQueue_.pop(frame)) {
+                poppedAny = true;
+                if (!wifiConnected_.load(std::memory_order_acquire) ||
+                    !wifiDuplexActive_.load(std::memory_order_acquire) ||
+                    localMonitorEnabled_.load(std::memory_order_acquire)) {
+                    continue;
+                }
+                SOCKET s = INVALID_SOCKET;
+                sockaddr_in dst{};
+                if (!resolveWifiDownlinkTarget(s, dst)) {
+                    continue;
+                }
+                processWifiDownlinkFrame(
+                    frame, lastDownlinkActiveMs_, lastDownlinkSentMs_, spkLevel_,
+                    [this, s, &dst](uint8_t type, uint8_t flags, const uint8_t* payload, size_t payloadLen) {
+                        sendWifiDownlinkPacket(s, dst, type, flags, payload, payloadLen);
+                    });
             }
-            if (now - lastDownlinkSentMs_.load(std::memory_order_relaxed) >= 350) {
-                lastDownlinkSentMs_.store(now, std::memory_order_relaxed);
-                sendWifiDownlinkPacket(s, dst, TYPE_HEARTBEAT, 0);
+            if (!running_.load(std::memory_order_acquire)) break;
+            if (!poppedAny) {
+                if (wifiDownlinkWakeEvent_) {
+                    WaitForSingleObject(wifiDownlinkWakeEvent_, 100);
+                } else {
+                    Sleep(5);
+                }
             }
         }
     }
@@ -2446,8 +2485,11 @@ private:
     std::atomic<bool> wifiPortFallbackActive_{false};
     std::atomic<uint32_t> wifiBindSeq_{0};
     std::atomic<uint32_t> wifiProbeSeq_{0};
-    std::atomic<ULONGLONG> lastDownlinkActiveMs_{0};
-    std::atomic<ULONGLONG> lastDownlinkSentMs_{0};
+    std::atomic<uint64_t> lastDownlinkActiveMs_{0};
+    std::atomic<uint64_t> lastDownlinkSentMs_{0};
+    AtomicIpv4Peer wifiPeerIpv4_;
+    WifiDownlinkQueue<16> wifiDownlinkQueue_;
+    HANDLE wifiDownlinkWakeEvent_ = nullptr;
     std::mutex ctrlWriteMtx_;
 
     std::atomic<SOCKET> adbTrackSock_{INVALID_SOCKET};
@@ -2482,6 +2524,7 @@ private:
     std::thread usbStreamThread_;
     std::thread wifiDiscThread_;
     std::thread wifiUplinkThread_;
+    std::thread wifiDownlinkThread_;
     std::thread btThread_;
 };
 
