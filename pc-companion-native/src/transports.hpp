@@ -866,6 +866,18 @@ public:
         return true;
     }
 
+    LiveMeters getLiveMeters() const noexcept {
+        LiveMeters m;
+        m.micLevel = micLevel_.load(std::memory_order_relaxed);
+        m.spkLevel = spkLevel_.load(std::memory_order_relaxed);
+        m.connected = usbConnected_.load(std::memory_order_relaxed) || wifiConnected_.load(std::memory_order_relaxed) ||
+                      btConnected_.load(std::memory_order_relaxed);
+        m.muted = muted_.load(std::memory_order_relaxed);
+        m.bufferMs = audio_.getBufferMs();
+        m.battery = battery_.load(std::memory_order_relaxed);
+        return m;
+    }
+
     EngineStatus getStatus() {
         EngineStatus st;
         st.vbcableFound = vbCableFound_.load();

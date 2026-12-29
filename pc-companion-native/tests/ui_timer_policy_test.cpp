@@ -1,0 +1,339 @@
+// Unit tests and before/after instrumentation benchmark for UI timer pause-on-minimize,
+// lock-free LiveMeters snapshot properties, 1 Hz periodic full-status refresh, and quantized header dirty checks.
+
+#include "../src/protocol.hpp"
+#include "../src/ui_timer_policy.hpp"
+
+#include <cassert>
+#include <cmath>
+#include <cstdio>
+#include <type_traits>
+
+namespace {
+
+void testLiveMetersProperties() {
+    static_assert(std::is_trivially_copyable_v<nomi::LiveMeters>,
+                  "LiveMeters must be trivially copyable with zero heap allocations");
+    static_assert(std::is_nothrow_default_constructible_v<nomi::LiveMeters>,
+                  "LiveMeters must be nothrow default constructible");
+
+    nomi::LiveMeters m;
+    assert(m.micLevel == 0.0f);
+    assert(m.spkLevel == 0.0f);
+    assert(!m.connected);
+    assert(!m.muted);
+    assert(m.bufferMs == 0.0f);
+    assert(m.battery == -1);
+    std::printf("[PASS] LiveMeters trivially copyable and zero-allocation defaults\n");
+}
+
+void testMinimizeRestoreTransitions() {
+    nomi::UiTimerPolicy policy;
+
+    // Initial state before window shown
+    assert(!policy.isUiVisible());
+    assert(!policy.isMinimized());
+    assert(!policy.isTimerRunning());
+    assert(!policy.shouldPollTimerTick(false));
+    assert(!policy.shouldRepaintHeader(false));
+
+    // Startup visible (not minimized)
+    auto a1 = policy.onWindowShown(false);
+    assert(a1.startTimer && !a1.killTimer && !a1.syncFullUi);
+    assert(policy.isUiVisible() && !policy.isMinimized() && policy.isTimerRunning());
+    assert(policy.shouldPollTimerTick(false));
+    assert(policy.shouldRepaintHeader(false));
+
+    // IsIconic guard blocks polling and repainting even before WM_SIZE arrives
+    assert(!policy.shouldPollTimerTick(true));
+    assert(!policy.shouldRepaintHeader(true));
+
+    // WM_SIZE(SIZE_MINIMIZED) kills TIMER_UI and marks paused
+    auto a2 = policy.onSizeMinimized();
+    assert(!a2.startTimer && a2.killTimer && !a2.syncFullUi);
+    assert(policy.isUiVisible() && policy.isMinimized() && !policy.isTimerRunning());
+    assert(!policy.shouldPollTimerTick(false));
+    assert(!policy.shouldRepaintHeader(false));
+
+    // Duplicate SIZE_MINIMIZED does not issue duplicate kill
+    auto a2Dup = policy.onSizeMinimized();
+    assert(!a2Dup.startTimer && !a2Dup.killTimer && !a2Dup.syncFullUi);
+
+    // WM_SIZE(SIZE_RESTORED) while uiVisible syncs full UI and restarts TIMER_UI
+    auto a3 = policy.onSizeRestoredOrMaximized();
+    assert(a3.startTimer && !a3.killTimer && a3.syncFullUi);
+    assert(policy.isUiVisible() && !policy.isMinimized() && policy.isTimerRunning());
+    assert(policy.shouldPollTimerTick(false));
+
+    // Layout resize WM_SIZE(SIZE_RESTORED) while already visible & running is a no-op (prevents recursion/leaks)
+    auto a3Resize = policy.onSizeRestoredOrMaximized();
+    assert(!a3Resize.startTimer && !a3Resize.killTimer && !a3Resize.syncFullUi);
+
+    // Minimize again and restore via SIZE_MAXIMIZED
+    auto a4 = policy.onSizeMinimized();
+    assert(a4.killTimer && !policy.isTimerRunning());
+    auto a5 = policy.onSizeRestoredOrMaximized();
+    assert(a5.startTimer && a5.syncFullUi && policy.isTimerRunning());
+
+    // Startup already minimized (e.g. nCmdShow == SW_SHOWMINIMIZED)
+    nomi::UiTimerPolicy minStart;
+    auto aMin = minStart.onWindowShown(true);
+    assert(!aMin.startTimer && !aMin.killTimer);
+    assert(minStart.isUiVisible() && minStart.isMinimized() && !minStart.isTimerRunning());
+    assert(!minStart.shouldPollTimerTick(true));
+
+    std::printf("[PASS] Minimize-to-restore timer state transitions and IsIconic guards\n");
+}
+
+void testTrayAndMinimizeConsistency() {
+    nomi::UiTimerPolicy policy;
+    int activeTimers = 0;
+    auto apply = [&](const nomi::UiTimerAction& a) {
+        if (a.killTimer) {
+            assert(activeTimers > 0);
+            --activeTimers;
+        }
+        if (a.startTimer) {
+            ++activeTimers;
+            assert(activeTimers == 1);
+        }
+    };
+
+    // Show window
+    apply(policy.onWindowShown(false));
+    assert(activeTimers == 1);
+
+    // Minimize to taskbar, then hide to tray -> must not double-kill timer
+    apply(policy.onSizeMinimized());
+    assert(activeTimers == 0);
+    apply(policy.onHideToTray());
+    assert(activeTimers == 0);
+    assert(!policy.isUiVisible() && !policy.isMinimized());
+
+    // Spurious SIZE_RESTORED while hidden to tray must not start timer or sync
+    auto hiddenResize = policy.onSizeRestoredOrMaximized();
+    assert(!hiddenResize.startTimer && !hiddenResize.syncFullUi);
+    assert(activeTimers == 0);
+
+    // Restore from tray -> starts exactly 1 timer; subsequent WM_SIZE(SIZE_RESTORED) is no-op
+    apply(policy.onRestoreFromTray());
+    assert(activeTimers == 1);
+    auto afterTrayShow = policy.onSizeRestoredOrMaximized();
+    assert(!afterTrayShow.startTimer && !afterTrayShow.syncFullUi);
+    assert(activeTimers == 1);
+
+    // Minimize to taskbar, then user clicks tray icon -> restoreFromTray starts 1 timer, WM_SIZE is no-op
+    apply(policy.onSizeMinimized());
+    assert(activeTimers == 0);
+    apply(policy.onRestoreFromTray());
+    assert(activeTimers == 1);
+    auto afterTrayFromMin = policy.onSizeRestoredOrMaximized();
+    assert(!afterTrayFromMin.startTimer && !afterTrayFromMin.syncFullUi);
+    assert(activeTimers == 1);
+
+    // Clicking tray icon again while already visible & running must not duplicate timer
+    apply(policy.onRestoreFromTray());
+    assert(activeTimers == 1);
+
+    // Hide to tray from visible state -> kills timer cleanly
+    apply(policy.onHideToTray());
+    assert(activeTimers == 0);
+
+    std::printf("[PASS] hideToTray / restoreFromTray consistency with minimize state (zero timer leaks)\n");
+}
+
+void testPeriodicFullRefreshCadence() {
+    nomi::UiTimerPolicy policy;
+    policy.markFullRefresh(1000ULL);
+
+    // Disconnected never triggers periodic full refresh
+    assert(!policy.shouldPeriodicFullRefresh(false, 1000ULL));
+    assert(!policy.shouldPeriodicFullRefresh(false, 5000ULL));
+    assert(!policy.shouldPeriodicFullRefresh(false, 60000ULL));
+
+    // Connected triggers only after >= 1000 ms
+    assert(!policy.shouldPeriodicFullRefresh(true, 1060ULL));
+    assert(!policy.shouldPeriodicFullRefresh(true, 1999ULL));
+    assert(policy.shouldPeriodicFullRefresh(true, 2000ULL));
+
+    // Push event (WM_APP_STATE_CHANGED) resets the 1 Hz window
+    policy.markFullRefresh(2000ULL);
+    assert(!policy.shouldPeriodicFullRefresh(true, 2940ULL));
+    assert(policy.shouldPeriodicFullRefresh(true, 3000ULL));
+
+    std::printf("[PASS] 1 Hz periodic full-status refresh scheduling\n");
+}
+
+void testQuantizedHeaderDirtyChecks() {
+    constexpr int kTrackW = 270; // 96 DPI clientWidth(488) - 190 - 28
+    nomi::HeaderDirtyTracker tracker;
+
+    // Steady muted state: ringBright is constant 0 regardless of animPhase -> 0 repaints after initial frame
+    auto kMuted0 = nomi::computeHeaderVisualKey(true, true, 0.0f, 0.0f, 0.0f, kTrackW, true, false, 1);
+    assert(kMuted0.ringBright == 0);
+    assert(kMuted0.micBarPx == 0 && kMuted0.spkBarPx == 0);
+    assert(tracker.shouldRepaint(kMuted0));
+    tracker.recordPainted(kMuted0);
+
+    for (int i = 1; i <= 50; ++i) {
+        auto kMutedN = nomi::computeHeaderVisualKey(true, true, 0.001f, 0.001f, i * 0.06f, kTrackW, true, false, 1);
+        assert(!tracker.shouldRepaint(kMutedN));
+    }
+
+    // Steady idle disconnected state with unchanged quantized ringBright -> 0 repaints
+    auto kIdle0 = nomi::computeHeaderVisualKey(false, false, 0.0f, 0.0f, 0.0f, kTrackW, false, false, 2);
+    assert(tracker.shouldRepaint(kIdle0));
+    tracker.recordPainted(kIdle0);
+    // Tiny sub-pixel meter noise (< 0.5 px) and identical animPhase -> no repaint
+    auto kIdleNoise = nomi::computeHeaderVisualKey(false, false, 0.0015f, 0.5f, 0.0f, kTrackW, false, false, 2);
+    assert(kIdleNoise.micBarPx == 0);
+    assert(kIdleNoise.spkBarPx == 0); // showSpeakerMeter == false ignores smoothSpk
+    assert(!tracker.shouldRepaint(kIdleNoise));
+
+    // Meaningful mic bar movement -> triggers repaint
+    auto kMicActive = nomi::computeHeaderVisualKey(true, false, 0.25f, 0.0f, 0.0f, kTrackW, false, false, 3);
+    assert(kMicActive.micBarPx == 68);
+    assert(tracker.shouldRepaint(kMicActive));
+    tracker.recordPainted(kMicActive);
+
+    // Speaker meter change in duplex mode -> triggers repaint
+    auto kSpkActive = nomi::computeHeaderVisualKey(true, false, 0.25f, 0.5f, 0.0f, kTrackW, true, false, 3);
+    assert(kSpkActive.spkBarPx == 135);
+    assert(tracker.shouldRepaint(kSpkActive));
+    tracker.recordPainted(kSpkActive);
+
+    // Validation hint active -> triggers repaint; expiry after 6000 ms clears hint on next 60 ms tick (< 1s)
+    const uint64_t hintUntilMs = 10000ULL + 6000ULL;
+    auto kHintOn =
+        nomi::computeHeaderVisualKey(false, false, 0.0f, 0.0f, 0.0f, kTrackW, false, 10060ULL < hintUntilMs, 4);
+    assert(kHintOn.validationHintActive);
+    assert(tracker.shouldRepaint(kHintOn));
+    tracker.recordPainted(kHintOn);
+
+    // Still active at 15960 ms -> no repaint
+    auto kHintStillOn =
+        nomi::computeHeaderVisualKey(false, false, 0.0f, 0.0f, 0.0f, kTrackW, false, 15960ULL < hintUntilMs, 4);
+    assert(!tracker.shouldRepaint(kHintStillOn));
+
+    // Expired at 16020 ms (20 ms after 6s timeout, well under 1s) -> triggers repaint to clear hint
+    auto kHintExpired =
+        nomi::computeHeaderVisualKey(false, false, 0.0f, 0.0f, 0.0f, kTrackW, false, 16020ULL < hintUntilMs, 4);
+    assert(!kHintExpired.validationHintActive);
+    assert(tracker.shouldRepaint(kHintExpired));
+    tracker.recordPainted(kHintExpired);
+
+    // Status revision bump -> triggers repaint
+    auto kRevBump = nomi::computeHeaderVisualKey(false, false, 0.0f, 0.0f, 0.0f, kTrackW, false, false, 5);
+    assert(tracker.shouldRepaint(kRevBump));
+
+    // hasHeaderStatusChanged detects displayed status changes and ignores sub-0.05ms noise
+    nomi::EngineStatus s1;
+    s1.connected = true;
+    s1.bufferMs = 14.01f;
+    s1.battery = 80;
+    s1.dropouts = 0;
+    s1.transport = L"USB 有线连接";
+    s1.detail = L"已连接";
+
+    nomi::EngineStatus s2 = s1;
+    s2.bufferMs = 14.04f; // Still rounds to 14.0 ms
+    assert(!nomi::hasHeaderStatusChanged(s1, s2));
+
+    s2.bufferMs = 14.1f; // Changes displayed 14.0 -> 14.1 ms
+    assert(nomi::hasHeaderStatusChanged(s1, s2));
+
+    s2 = s1;
+    s2.dropouts = 1;
+    assert(nomi::hasHeaderStatusChanged(s1, s2));
+
+    s2 = s1;
+    s2.battery = 79;
+    assert(nomi::hasHeaderStatusChanged(s1, s2));
+
+    s2 = s1;
+    s2.errorCode = L"AUDIO_ERR";
+    assert(nomi::hasHeaderStatusChanged(s1, s2));
+
+    std::printf("[PASS] Quantized HeaderVisualKey dirty checks and validationHint expiry\n");
+}
+
+void runBeforeAfterBenchmark() {
+    constexpr uint64_t kDurationMs = 60000ULL; // 60 seconds
+    constexpr uint64_t kTickMs = nomi::kUiTimerIntervalMs;
+    constexpr int kTotalTicks = static_cast<int>(kDurationMs / kTickMs); // 1000 ticks (~16.67 Hz)
+    constexpr int kTrackW = 270;
+
+    // Baseline ("before"): 60 ms timer never pauses on minimize, calls getStatus() & invalidates every tick
+    const double beforeMinimizedWakeupsHz = static_cast<double>(kTotalTicks) / 60.0;
+    const double beforeVisibleGetStatusHz = static_cast<double>(kTotalTicks) / 60.0;
+    const double beforeMutedRepaintsHz = static_cast<double>(kTotalTicks) / 60.0;
+
+    // After (1): Minimized to taskbar for 60 seconds
+    nomi::UiTimerPolicy minPolicy;
+    minPolicy.onWindowShown(false);
+    minPolicy.onSizeMinimized();
+    int afterMinimizedWakeups = 0;
+    for (int t = 0; t < kTotalTicks; ++t) {
+        if (minPolicy.isTimerRunning() && minPolicy.shouldPollTimerTick(true)) {
+            ++afterMinimizedWakeups;
+        }
+    }
+    const double afterMinimizedWakeupsHz = static_cast<double>(afterMinimizedWakeups) / 60.0;
+    assert(afterMinimizedWakeups == 0);
+
+    // After (2): Visible & connected & muted for 60 seconds
+    nomi::UiTimerPolicy visPolicy;
+    visPolicy.onWindowShown(false);
+    visPolicy.markFullRefresh(0ULL);
+    nomi::HeaderDirtyTracker mutedTracker;
+    mutedTracker.recordPainted(nomi::computeHeaderVisualKey(true, true, 0.0f, 0.0f, 0.0f, kTrackW, true, false, 1));
+
+    int afterConnectedGetStatus = 0;
+    int afterMutedRepaints = 0;
+    for (int t = 1; t <= kTotalTicks; ++t) {
+        const uint64_t nowMs = static_cast<uint64_t>(t) * kTickMs;
+        if (visPolicy.shouldPeriodicFullRefresh(true, nowMs)) {
+            ++afterConnectedGetStatus;
+            visPolicy.markFullRefresh(nowMs);
+        }
+        auto key = nomi::computeHeaderVisualKey(true, true, 0.0f, 0.0f, t * 0.06f, kTrackW, true, false, 1);
+        if (mutedTracker.shouldRepaint(key)) {
+            ++afterMutedRepaints;
+            mutedTracker.recordPainted(key);
+        }
+    }
+    const double afterVisibleGetStatusHz = static_cast<double>(afterConnectedGetStatus) / 60.0;
+    const double afterMutedRepaintsHz = static_cast<double>(afterMutedRepaints) / 60.0;
+    assert(afterVisibleGetStatusHz <= 1.0);
+    assert(afterMutedRepaints == 0);
+
+    // After (3): Visible & disconnected for 60 seconds
+    int afterDisconnectedGetStatus = 0;
+    for (int t = 1; t <= kTotalTicks; ++t) {
+        const uint64_t nowMs = static_cast<uint64_t>(t) * kTickMs;
+        if (visPolicy.shouldPeriodicFullRefresh(false, nowMs)) {
+            ++afterDisconnectedGetStatus;
+        }
+    }
+    assert(afterDisconnectedGetStatus == 0);
+
+    std::printf("[BENCH] Minimized wakeups:     before=%.2f Hz -> after=%.2f Hz\n", beforeMinimizedWakeupsHz,
+                afterMinimizedWakeupsHz);
+    std::printf("[BENCH] Visible getStatus():   before=%.2f Hz -> after=%.2f Hz (connected), 0.00 Hz (disconnected)\n",
+                beforeVisibleGetStatusHz, afterVisibleGetStatusHz);
+    std::printf("[BENCH] Muted header repaints: before=%.2f Hz -> after=%.2f Hz\n", beforeMutedRepaintsHz,
+                afterMutedRepaintsHz);
+}
+
+} // namespace
+
+int main() {
+    testLiveMetersProperties();
+    testMinimizeRestoreTransitions();
+    testTrayAndMinimizeConsistency();
+    testPeriodicFullRefreshCadence();
+    testQuantizedHeaderDirtyChecks();
+    runBeforeAfterBenchmark();
+    std::printf("ALL UI TIMER POLICY TESTS PASSED\n");
+    return 0;
+}
