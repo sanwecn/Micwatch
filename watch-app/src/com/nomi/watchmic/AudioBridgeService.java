@@ -1172,7 +1172,6 @@ public class AudioBridgeService extends Service {
     static int parseBatteryPercent(int level, int scale, int fallback) {
         if (level < 0 || scale <= 0) return fallback;
         long pct = (level * 100L) / scale;
-        if (pct < 0L) return 0;
         if (pct > 100L) return 100;
         return (int) pct;
     }

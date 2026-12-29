@@ -18,7 +18,6 @@ import android.graphics.RectF;
 final class BloubCloudRenderer {
 
     // Expression IDs matching NomiFaceView's scheduler
-    static final int EXPR_NONE = 0;
     static final int EXPR_HAPPY = 1;
     static final int EXPR_WINK = 2;
     static final int EXPR_CURIOUS = 3;
@@ -380,8 +379,8 @@ final class BloubCloudRenderer {
 
         // Base eye parameters in reference-radius units (Bloub "natural": gap=0.535, w=0.216, h=0.453)
         float gap = 0.535f;
-        float lw = 0.216f, lh = 0.453f, ltilt = 0f, lbend = 0f, ldy = 0f;
-        float rw = 0.216f, rh = 0.453f, rtilt = 0f, rbend = 0f, rdy = 0f;
+        float lw = 0.216f, lh = 0.453f, lbend = 0f, ldy = 0f;
+        float rw = 0.216f, rh = 0.453f, rbend = 0f, rdy = 0f;
 
         // Subtle attentive eye lift during live voice (listen.ts / speak.ts)
         float audioLift = audioBlend * (0.05f + 0.14f * smoothLevel);
@@ -494,13 +493,13 @@ final class BloubCloudRenderer {
         drawProjectedEye(
                 canvas, baseR * fitScale,
                 faceDx - halfGap, faceDy + ldy - gap * rightY * 0.5f,
-                lw, lh, ltilt, lbend, open,
+                lw, lh, lbend, open,
                 -1f, rightX, rightY, downX, downY, sy, sp, cp);
 
         drawProjectedEye(
                 canvas, baseR * fitScale,
                 faceDx + halfGap, faceDy + rdy + gap * rightY * 0.5f,
-                rw, rh, rtilt, rbend, open,
+                rw, rh, rbend, open,
                 1f, rightX, rightY, downX, downY, sy, sp, cp);
 
         canvas.restore();
@@ -513,7 +512,6 @@ final class BloubCloudRenderer {
             float ey,
             float width,
             float height,
-            float tiltDeg,
             float bend,
             float open,
             float side,
@@ -529,21 +527,12 @@ final class BloubCloudRenderer {
                 + FRONT_WEIGHT * TANGENT_X;
         float acrossY = PROJECTION_WEIGHT * (rightY * TANGENT_X + side * sp * TANGENT_Z);
 
-        float tr = (float) Math.toRadians(tiltDeg);
-        float ct = (float) Math.cos(tr);
-        float st = (float) Math.sin(tr);
-
-        float a = acrossX * ct + downX * st;
-        float b = acrossY * ct + downY * st;
-        float c = (downX * ct - acrossX * st) * open;
-        float d = (downY * ct - acrossY * st) * open;
-
         // Set 2D affine matrix in pixel coordinates
-        eyeMatrixVals[0] = a;
-        eyeMatrixVals[1] = c;
+        eyeMatrixVals[0] = acrossX;
+        eyeMatrixVals[1] = downX * open;
         eyeMatrixVals[2] = ex * unitPx;
-        eyeMatrixVals[3] = b;
-        eyeMatrixVals[4] = d;
+        eyeMatrixVals[3] = acrossY;
+        eyeMatrixVals[4] = downY * open;
         eyeMatrixVals[5] = ey * unitPx;
         eyeMatrixVals[6] = 0f;
         eyeMatrixVals[7] = 0f;
