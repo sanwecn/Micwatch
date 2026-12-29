@@ -213,8 +213,12 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
         NomiFaceView fresh = createNomiFaceView();
         fresh.setMode(activeMode);
         if (bridgeService != null) {
-            fresh.setConnected(bridgeService.isConnected());
+            boolean conn = bridgeService.isConnected();
+            fresh.setConnected(conn);
             fresh.setMuted(bridgeService.isMuted());
+            if (!conn && bridgeService.getLastErrorCode() != null) {
+                fresh.setError(bridgeService.getLastErrorCode(), bridgeService.getLastErrorMessage());
+            }
         }
         nomiFaceView = fresh;
         root.addView(fresh);
@@ -270,6 +274,7 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
         modePickerView.setVisibility(View.GONE);
         nomiFaceView.setSkin(activeSkin);
         nomiFaceView.setMode(mode);
+        nomiFaceView.clearError();
         nomiFaceView.setConnected(false);
         nomiFaceView.setMuted(false);
         nomiFaceView.setVisibility(View.VISIBLE);
@@ -282,6 +287,9 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
 
     private void returnToModePicker() {
         activeMode = Mode.NONE;
+        if (nomiFaceView != null) {
+            nomiFaceView.clearError();
+        }
         if (bridgeService != null) {
             bridgeService.stopBridge();
         }
@@ -363,7 +371,12 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
 
     @Override
     public void onConnectionChanged(boolean connected) {
-        runOnUiThread(() -> nomiFaceView.setConnected(connected));
+        runOnUiThread(() -> {
+            if (connected) {
+                nomiFaceView.clearError();
+            }
+            nomiFaceView.setConnected(connected);
+        });
     }
 
     @Override
@@ -374,6 +387,15 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
     @Override
     public void onMuteChanged(boolean muted) {
         runOnUiThread(() -> nomiFaceView.setMuted(muted));
+    }
+
+    @Override
+    public void onError(String code, String message) {
+        runOnUiThread(() -> {
+            if (activeMode != Mode.NONE && nomiFaceView != null) {
+                nomiFaceView.setError(code, message);
+            }
+        });
     }
 
     // ==================== HARDWARE HELPERS ====================

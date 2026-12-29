@@ -24,6 +24,7 @@
 #include <thread>
 #include <vector>
 
+#include "diagnostics.hpp"
 #include "protocol.hpp"
 #include "wasapi_audio.hpp"
 
@@ -530,6 +531,7 @@ public:
         WSADATA wsa{};
         WSAStartup(MAKEWORD(2, 2), &wsa);
         lastWatchIp_ = loadLastWatchIp();
+        audio_.setDiagnostics(&diag_);
     }
 
     ~NomiEngine() {
@@ -749,7 +751,12 @@ public:
                 }
             }
         }
+        diag_.getActiveError(st.errorCode, st.errorSummary);
         return st;
+    }
+
+    std::vector<DiagEvent> getDiagnosticEvents() const {
+        return diag_.snapshot();
     }
 
 private:
@@ -1229,6 +1236,10 @@ private:
                     disconnectWifi();
                     usbConnected_.store(true);
                     audio_.clearMicBuffer();
+                    diag_.clearActiveErrorForSubsystem(L"USB");
+                    diag_.clearActiveErrorForSubsystem(L"WIFI");
+                    diag_.record(DiagSeverity::Info, L"USB", L"USB_CONNECTED",
+                                 L"serial=" + utf8ToWide(connectedSerial));
                 }
 
                 // Periodic 1s keepalive heartbeat to watch (allows fast dead-socket detection on watch)
@@ -1309,7 +1320,12 @@ private:
 
     void wifiDiscoveryLoop() {
         SOCKET s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-        if (s == INVALID_SOCKET) return;
+        if (s == INVALID_SOCKET) {
+            int wsaErr = WSAGetLastError();
+            diag_.record(DiagSeverity::Error, L"WIFI", L"UDP_SOCKET_FAIL",
+                         L"discovery socket WSA=" + std::to_wstring(wsaErr));
+            return;
+        }
         BOOL bcast = TRUE;
         setsockopt(s, SOL_SOCKET, SO_BROADCAST, reinterpret_cast<const char*>(&bcast), sizeof(bcast));
         DWORD to = 400;
@@ -1320,7 +1336,12 @@ private:
         bindAddr.sin_port = htons(UDP_DISCOVERY_PORT);
         bindAddr.sin_addr.s_addr = INADDR_ANY;
         if (bind(s, reinterpret_cast<sockaddr*>(&bindAddr), sizeof(bindAddr)) != 0) {
+            int wsaErr = WSAGetLastError();
             // Even if port 19678 is busy, still allow sending probes from ephemeral port
+            diag_.record(DiagSeverity::Warn, L"WIFI", L"UDP_DISC_BIND_FAIL",
+                         L"port " + std::to_wstring(UDP_DISCOVERY_PORT)
+                         + L" WSA=" + std::to_wstring(wsaErr) + L" (using ephemeral port)",
+                         DiagRingBuffer::kDefaultRetryCooldownMs);
         }
         wifiDiscSock_.store(s);
 
@@ -1517,19 +1538,46 @@ private:
     }
 
     void wifiUplinkLoop() {
-        SOCKET s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-        if (s == INVALID_SOCKET) return;
-        DWORD to = 400;
-        setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&to), sizeof(to));
+        SOCKET s = INVALID_SOCKET;
+        bool hadBindError = false;
+        while (running_.load()) {
+            SOCKET cand = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+            if (cand == INVALID_SOCKET) {
+                int wsaErr = WSAGetLastError();
+                hadBindError = true;
+                diag_.record(DiagSeverity::Error, L"WIFI", L"UDP_SOCKET_FAIL",
+                             L"uplink socket WSA=" + std::to_wstring(wsaErr),
+                             DiagRingBuffer::kDefaultRetryCooldownMs);
+                for (int i = 0; i < 20 && running_.load(); ++i) Sleep(100);
+                continue;
+            }
+            DWORD to = 400;
+            setsockopt(cand, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&to), sizeof(to));
 
-        sockaddr_in bindAddr{};
-        bindAddr.sin_family = AF_INET;
-        bindAddr.sin_port = htons(UDP_UPLINK_PORT);
-        bindAddr.sin_addr.s_addr = INADDR_ANY;
-        if (bind(s, reinterpret_cast<sockaddr*>(&bindAddr), sizeof(bindAddr)) != 0) {
-            closesocket(s);
-            return;
+            sockaddr_in bindAddr{};
+            bindAddr.sin_family = AF_INET;
+            bindAddr.sin_port = htons(UDP_UPLINK_PORT);
+            bindAddr.sin_addr.s_addr = INADDR_ANY;
+            if (bind(cand, reinterpret_cast<sockaddr*>(&bindAddr), sizeof(bindAddr)) != 0) {
+                int wsaErr = WSAGetLastError();
+                closesocket(cand);
+                hadBindError = true;
+                diag_.record(DiagSeverity::Error, L"WIFI", L"UDP_BIND_FAIL",
+                             L"port " + std::to_wstring(UDP_UPLINK_PORT)
+                             + L" WSA=" + std::to_wstring(wsaErr),
+                             DiagRingBuffer::kDefaultRetryCooldownMs);
+                for (int i = 0; i < 20 && running_.load(); ++i) Sleep(100);
+                continue;
+            }
+            s = cand;
+            break;
         }
+        if (s == INVALID_SOCKET) return;
+        if (hadBindError) {
+            diag_.record(DiagSeverity::Info, L"WIFI", L"UDP_BIND_RECOVERED",
+                         L"port " + std::to_wstring(UDP_UPLINK_PORT) + L" bound");
+        }
+        diag_.clearActiveErrorForSubsystem(L"WIFI");
         wifiUplinkSock_.store(s);
 
         SOCKET dlSock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
@@ -1568,6 +1616,9 @@ private:
             bool wantDuplex = (m != ModePref::WifiMic) && ((flags & FLAG_DUPLEX) != 0);
 
             if (!wifiConnected_.exchange(true)) {
+                diag_.clearActiveErrorForSubsystem(L"WIFI");
+                diag_.record(DiagSeverity::Info, L"WIFI", L"WIFI_CONNECTED",
+                             L"peer=" + utf8ToWide(ipBuf));
                 audio_.clearMicBuffer();
                 if (wantDuplex) {
                     wifiDuplexActive_.store(true);
@@ -1879,6 +1930,8 @@ private:
             parser.reset();
             btConnected_.store(true);
             audio_.clearMicBuffer();
+            diag_.clearActiveErrorForSubsystem(L"BT");
+            diag_.record(DiagSeverity::Info, L"BT", L"BT_CONNECTED", L"mac=" + mac);
 
             FramedStreamParser::Packet pkt;
             while (running_.load(std::memory_order_acquire) &&
@@ -1913,6 +1966,7 @@ private:
         }
     }
 
+    DiagRingBuffer diag_;
     WasapiAudioSystem audio_;
 
     std::atomic<bool> running_{false};

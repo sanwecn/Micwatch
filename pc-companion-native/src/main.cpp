@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -45,9 +46,11 @@ enum ControlIds : int {
     ID_BTN_MUTE = 115,
     ID_BTN_REFRESH = 116,
     ID_BTN_TRAY = 117,
+    ID_BTN_EXPORT_DIAG = 119,
     ID_TRAY_SHOW = 201,
     ID_TRAY_MUTE = 202,
-    ID_TRAY_EXIT = 203
+    ID_TRAY_EXIT = 203,
+    ID_TRAY_EXPORT_DIAG = 204
 };
 
 // Dark monochrome NOMI palette
@@ -58,6 +61,7 @@ constexpr COLORREF kColText = RGB(234, 244, 255);  // #EAF4FF
 constexpr COLORREF kColSub = RGB(138, 148, 166);   // #8A94A6
 constexpr COLORREF kColOk = RGB(96, 224, 152);
 constexpr COLORREF kColWarn = RGB(240, 176, 80);
+constexpr COLORREF kColErr = RGB(255, 118, 118);
 
 struct HeaderGdiCache {
     HDC memDc = nullptr;
@@ -124,7 +128,7 @@ struct AppState {
     HWND slMic = nullptr, slSpk = nullptr;
     HWND lblMicVal = nullptr, lblSpkVal = nullptr;
     HWND chkGate = nullptr, chkEcho = nullptr, chkAutostart = nullptr;
-    HWND btnMute = nullptr, btnRefresh = nullptr, btnTray = nullptr;
+    HWND btnMute = nullptr, btnRefresh = nullptr, btnExportDiag = nullptr, btnTray = nullptr;
 };
 
 AppState* g_app = nullptr;
@@ -245,6 +249,101 @@ void showFirstTrayNotice(AppState& app) {
     Shell_NotifyIconW(NIM_MODIFY, &info);
     app.config.trayNoticeShown = true;
     saveConfig(app);
+}
+
+std::string wideToUtf8(const std::wstring& s) {
+    if (s.empty()) return "";
+    int len = WideCharToMultiByte(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), nullptr, 0, nullptr, nullptr);
+    if (len <= 0) return "";
+    std::string out(static_cast<size_t>(len), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), out.data(), len, nullptr, nullptr);
+    return out;
+}
+
+bool copyTextToClipboard(HWND hwnd, const std::wstring& text) {
+    if (!OpenClipboard(hwnd)) return false;
+    EmptyClipboard();
+    size_t bytes = (text.size() + 1) * sizeof(wchar_t);
+    HGLOBAL hMem = GlobalAlloc(GMEM_MOVEABLE, bytes);
+    if (!hMem) {
+        CloseClipboard();
+        return false;
+    }
+    void* dst = GlobalLock(hMem);
+    if (!dst) {
+        GlobalFree(hMem);
+        CloseClipboard();
+        return false;
+    }
+    std::memcpy(dst, text.c_str(), bytes);
+    GlobalUnlock(hMem);
+    if (!SetClipboardData(CF_UNICODETEXT, hMem)) {
+        GlobalFree(hMem);
+        CloseClipboard();
+        return false;
+    }
+    CloseClipboard();
+    return true;
+}
+
+std::wstring findDeviceNameById(const std::vector<nomi::AudioDeviceInfo>& devices, const std::wstring& id) {
+    if (id.empty()) return L"(System Default)";
+    for (const auto& d : devices) {
+        if (d.id == id) return d.name;
+    }
+    return L"(Unknown Device)";
+}
+
+void exportDiagnosticsReport(AppState& app) {
+    nomi::EngineStatus st = app.engine.getStatus();
+    nomi::DiagReportContext ctx;
+    ctx.mode = app.config.mode;
+    ctx.vbcableFound = st.vbcableFound;
+    ctx.outputDeviceName = findDeviceNameById(app.outputs, app.activeOutputId);
+    ctx.loopbackDeviceName = findDeviceNameById(app.loopbacks, app.activeLoopbackId);
+    ctx.connected = st.connected;
+    ctx.transport = st.transport;
+    ctx.detail = st.detail;
+    ctx.lastErrorCode = st.errorCode;
+    ctx.lastErrorSummary = st.errorSummary;
+
+    std::wstring report = nomi::formatDiagnosticReport(ctx, app.engine.getDiagnosticEvents());
+    bool copied = copyTextToClipboard(app.hwnd, report);
+
+    std::wstring outPath = nomi::getConfigDir() + L"\\micwatch_diagnostics.txt";
+    bool saved = false;
+    std::string utf8 = wideToUtf8(report);
+    HANDLE hFile = CreateFileW(outPath.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr,
+                               CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hFile != INVALID_HANDLE_VALUE) {
+        DWORD written = 0;
+        saved = WriteFile(hFile, utf8.data(), static_cast<DWORD>(utf8.size()), &written, nullptr) != 0
+             && written == static_cast<DWORD>(utf8.size());
+        CloseHandle(hFile);
+    }
+
+    std::wstring msg;
+    if (copied && saved) {
+        msg = L"诊断报告已复制到剪贴板，并已保存至:\n" + outPath;
+    } else if (copied) {
+        msg = L"诊断报告已复制到剪贴板。";
+    } else if (saved) {
+        msg = L"诊断报告已保存至:\n" + outPath;
+    } else {
+        msg = L"导出诊断报告失败，请检查权限或重试。";
+    }
+
+    if (app.uiVisible) {
+        MessageBoxW(app.hwnd, msg.c_str(), L"Micwatch 诊断报告",
+                    MB_OK | ((copied || saved) ? MB_ICONINFORMATION : MB_ICONWARNING));
+    } else if (app.trayAdded) {
+        NOTIFYICONDATAW info = app.nid;
+        info.uFlags = NIF_INFO;
+        info.dwInfoFlags = (copied || saved) ? NIIF_INFO : NIIF_WARNING;
+        wcscpy_s(info.szInfoTitle, L"Micwatch 诊断报告");
+        wcsncpy_s(info.szInfo, sizeof(info.szInfo) / sizeof(info.szInfo[0]), msg.c_str(), _TRUNCATE);
+        Shell_NotifyIconW(NIM_MODIFY, &info);
+    }
 }
 
 void populateDeviceCombos(AppState& app, bool startEngine) {
@@ -555,17 +654,26 @@ void drawStatusHeader(HDC hdc, const RECT& rc, AppState& app) {
     drawBar(78, L"手表麦", app.smoothMic, st.muted ? g.hBrBarMicMuted : g.hBrBarMicActive);
     drawBar(102, L"外放流", app.smoothSpk, g.hBrBarSpk);
 
-    // Tiny footer line inside card: VB-Cable warning if missing
-    if (!st.vbcableFound) {
+    // Tiny footer line inside card: active error takes priority over VB-Cable warning
+    if (!st.errorCode.empty()) {
+        SetTextColor(mem, kColErr);
+        std::wstring errLine = L"错误: " + st.errorCode;
+        if (!st.errorSummary.empty()) {
+            errLine += L" (" + st.errorSummary + L")";
+        }
+        RECT rErr{132, 123, w - 26, 140};
+        DrawTextW(mem, errLine.c_str(), -1, &rErr,
+                  DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    } else if (!st.vbcableFound) {
         SetTextColor(mem, kColWarn);
         RECT rWarn{132, 123, w - 26, 140};
         DrawTextW(mem, L"提示: 未找到 VB-Cable Input，请确认虚拟声卡已安装", -1, &rWarn,
-                  DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+                  DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
     } else {
         SetTextColor(mem, RGB(96, 114, 132));
         RECT rFoot{132, 123, w - 26, 140};
         DrawTextW(mem, L"Native C++20 · Event WASAPI · 0 adb.exe 轮询 · 零拷贝", -1, &rFoot,
-                  DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+                  DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
     }
 
     BitBlt(hdc, 0, 0, w, h, mem, 0, 0, SRCCOPY);
@@ -688,18 +796,21 @@ void createUiControls(HWND hwnd, AppState& app) {
         SendMessageW(app.chkAutostart, BM_SETCHECK, BST_CHECKED, 0);
     }
 
-    // Bottom buttons (y = 462)
+    // Bottom buttons (y = 460)
     app.btnMute = CreateWindowExW(0, L"BUTTON", L"静音切换",
         WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-        18, 460, 140, 32, hwnd, reinterpret_cast<HMENU>(ID_BTN_MUTE), app.hInst, nullptr);
+        18, 460, 104, 32, hwnd, reinterpret_cast<HMENU>(ID_BTN_MUTE), app.hInst, nullptr);
     app.btnRefresh = CreateWindowExW(0, L"BUTTON", L"刷新设备",
         WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-        172, 460, 140, 32, hwnd, reinterpret_cast<HMENU>(ID_BTN_REFRESH), app.hInst, nullptr);
+        132, 460, 104, 32, hwnd, reinterpret_cast<HMENU>(ID_BTN_REFRESH), app.hInst, nullptr);
+    app.btnExportDiag = CreateWindowExW(0, L"BUTTON", L"导出诊断",
+        WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+        246, 460, 104, 32, hwnd, reinterpret_cast<HMENU>(ID_BTN_EXPORT_DIAG), app.hInst, nullptr);
     app.btnTray = CreateWindowExW(0, L"BUTTON", L"隐藏到托盘",
         WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-        326, 460, 140, 32, hwnd, reinterpret_cast<HMENU>(ID_BTN_TRAY), app.hInst, nullptr);
+        360, 460, 104, 32, hwnd, reinterpret_cast<HMENU>(ID_BTN_TRAY), app.hInst, nullptr);
 
-    for (HWND b : {app.btnMute, app.btnRefresh, app.btnTray}) {
+    for (HWND b : {app.btnMute, app.btnRefresh, app.btnExportDiag, app.btnTray}) {
         SendMessageW(b, WM_SETFONT, reinterpret_cast<WPARAM>(app.hFont), TRUE);
     }
 }
@@ -708,6 +819,7 @@ void showTrayMenu(AppState& app) {
     HMENU menu = CreatePopupMenu();
     AppendMenuW(menu, MF_STRING, ID_TRAY_SHOW, L"打开 Nomi Watch Mic");
     AppendMenuW(menu, MF_STRING, ID_TRAY_MUTE, app.lastStatus.muted ? L"取消静音" : L"静音麦克风");
+    AppendMenuW(menu, MF_STRING, ID_TRAY_EXPORT_DIAG, L"导出诊断报告");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, ID_TRAY_EXIT, L"退出");
 
@@ -930,6 +1042,10 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         case ID_BTN_REFRESH:
             populateDeviceCombos(*app, false);
             app->engine.reconnectUsb();
+            break;
+        case ID_BTN_EXPORT_DIAG:
+        case ID_TRAY_EXPORT_DIAG:
+            exportDiagnosticsReport(*app);
             break;
         case ID_BTN_TRAY:
             flushDirtyConfig(*app);

@@ -55,6 +55,8 @@ struct EngineStatus {
     float spkLevel = 0.0f;
     float bufferMs = 0.0f;
     bool vbcableFound = false;
+    std::wstring errorCode;
+    std::wstring errorSummary;
 };
 
 } // namespace nomi

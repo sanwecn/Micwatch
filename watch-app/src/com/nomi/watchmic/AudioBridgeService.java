@@ -68,6 +68,7 @@ public class AudioBridgeService extends Service {
         void onConnectionChanged(boolean connected);
         void onAudioLevel(float level);
         void onMuteChanged(boolean muted);
+        void onError(String code, String message);
     }
 
     public class LocalBinder extends Binder {
@@ -83,6 +84,8 @@ public class AudioBridgeService extends Service {
     private volatile boolean muted = false;
     private volatile float micGain = 24.0f; // 6.0 .. 50.0 calibrated for Mi Watch -45dBFS MEMS mic
     private volatile boolean connected = false;
+    private volatile String lastErrorCode = null;
+    private volatile String lastErrorMessage = null;
     private volatile float lastSpkVis = 0f;
     private volatile long lastSpkActiveMs = 0L;
     private float echoReleaseGain = 1.0f;
@@ -206,6 +209,14 @@ public class AudioBridgeService extends Service {
         return connected;
     }
 
+    public String getLastErrorCode() {
+        return lastErrorCode;
+    }
+
+    public String getLastErrorMessage() {
+        return lastErrorMessage;
+    }
+
     public void setMuted(boolean m) {
         this.muted = m;
         BridgeCallback cb = callback;
@@ -282,6 +293,8 @@ public class AudioBridgeService extends Service {
         final int gen = sessionGen.incrementAndGet();
         currentMode = mode;
         muted = false;
+        lastErrorCode = null;
+        lastErrorMessage = null;
         running.set(true);
 
         startForeground(NOTIF_ID, buildNotification("正在运行: " + mode.label));
@@ -316,6 +329,8 @@ public class AudioBridgeService extends Service {
         sessionGen.incrementAndGet();
         running.set(false);
         currentMode = Mode.NONE;
+        lastErrorCode = null;
+        lastErrorMessage = null;
         notifyConnected(false);
         notifyLevel(0f);
 
@@ -440,9 +455,11 @@ public class AudioBridgeService extends Service {
                                     sock.getOutputStream(),
                                     Protocol.SR_USB,
                                     Protocol.USB_FRAME_MS,
-                                    gen);
+                                    gen,
+                                    "USB_SOCKET_ERR");
                         } catch (Exception e) {
                             Log.w(TAG, "USB session err: " + e.getMessage());
+                            notifyErrorIfActive(gen, "USB_SOCKET_ERR", shortErrorMessage(e, "USB 连接异常"));
                         } finally {
                             closeQuietly(sock);
                             if (usbClientSocket == sock) {
@@ -459,6 +476,7 @@ public class AudioBridgeService extends Service {
             } catch (Exception e) {
                 if (isSessionActive(gen)) {
                     Log.w(TAG, "USB loop err: " + e.getMessage());
+                    notifyErrorIfActive(gen, "USB_SOCKET_ERR", shortErrorMessage(e, "USB 监听失败"));
                 }
             } finally {
                 synchronized (usbServerLock) {
@@ -480,6 +498,7 @@ public class AudioBridgeService extends Service {
         BluetoothAdapter adapter = BluetoothAdapter.getDefaultAdapter();
         if (adapter == null || !adapter.isEnabled()) {
             notifyConnected(false);
+            notifyErrorIfActive(gen, "BT_DISABLED", "蓝牙未开启");
             return;
         }
         while (isSessionActive(gen)) {
@@ -508,7 +527,8 @@ public class AudioBridgeService extends Service {
                         sock.getOutputStream(),
                         Protocol.SR_BT,
                         Protocol.WIRELESS_FRAME_MS,
-                        gen);
+                        gen,
+                        "BT_SOCKET_ERR");
 
                 closeQuietly(sock);
                 btClientSocket = null;
@@ -518,6 +538,7 @@ public class AudioBridgeService extends Service {
             } catch (Exception e) {
                 if (isSessionActive(gen)) {
                     Log.w(TAG, "BT loop err: " + e.getMessage());
+                    notifyErrorIfActive(gen, "BT_SOCKET_ERR", shortErrorMessage(e, "蓝牙连接失败"));
                 }
             } finally {
                 closeQuietly(server);
@@ -537,7 +558,8 @@ public class AudioBridgeService extends Service {
             OutputStream out,
             int sampleRate,
             int frameMs,
-            final int gen) {
+            final int gen,
+            final String socketErrCode) {
         resetDspForRate(sampleRate, frameMs);
         final AtomicBoolean sessionAlive = new AtomicBoolean(true);
         final long[] lastPeerRxMs = new long[]{0L};
@@ -608,6 +630,7 @@ public class AudioBridgeService extends Service {
             }
             if (recorder == null) {
                 Log.e(TAG, "AudioRecord init failed for " + sampleRate + "Hz");
+                notifyErrorIfActive(gen, "AUDIO_REC_FAIL", "麦克风初始化失败");
                 return;
             }
 
@@ -673,6 +696,9 @@ public class AudioBridgeService extends Service {
             }
         } catch (Exception e) {
             Log.i(TAG, "Stream socket ended: " + e.getMessage());
+            if (isSessionActive(gen) && sessionAlive.get()) {
+                notifyErrorIfActive(gen, socketErrCode, shortErrorMessage(e, "音频流中断"));
+            }
         } finally {
             setThreadPriorityQuietly(Process.THREAD_PRIORITY_DEFAULT);
             sessionAlive.set(false);
@@ -718,12 +744,29 @@ public class AudioBridgeService extends Service {
 
             int minRec = AudioRecord.getMinBufferSize(
                     sampleRate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT);
-            recorder = new AudioRecord(
+            int recBufSize = Math.max(minRec * 2, frameBytes * 4);
+            AudioRecord candidate = new AudioRecord(
                     MediaRecorder.AudioSource.MIC,
                     sampleRate,
                     AudioFormat.CHANNEL_IN_MONO,
                     AudioFormat.ENCODING_PCM_16BIT,
-                    Math.max(minRec * 2, frameBytes * 4));
+                    recBufSize);
+            if (candidate.getState() != AudioRecord.STATE_INITIALIZED) {
+                candidate.release();
+                candidate = new AudioRecord(
+                        MediaRecorder.AudioSource.DEFAULT,
+                        sampleRate,
+                        AudioFormat.CHANNEL_IN_MONO,
+                        AudioFormat.ENCODING_PCM_16BIT,
+                        recBufSize);
+            }
+            if (candidate.getState() != AudioRecord.STATE_INITIALIZED) {
+                candidate.release();
+                Log.e(TAG, "Wi-Fi AudioRecord init failed for " + sampleRate + "Hz");
+                notifyErrorIfActive(gen, "AUDIO_REC_FAIL", "麦克风初始化失败");
+                return;
+            }
+            recorder = candidate;
 
             if (duplex) {
                 int minPlay = AudioTrack.getMinBufferSize(
@@ -839,6 +882,13 @@ public class AudioBridgeService extends Service {
             }
         } catch (Exception e) {
             Log.e(TAG, "Wi-Fi loop error: " + e.getMessage());
+            if (isSessionActive(gen)) {
+                String msg = e.getMessage();
+                String code = (e instanceof IllegalStateException && msg != null && msg.contains("AudioTrack"))
+                        ? "AUDIO_TRACK_FAIL"
+                        : "WIFI_ERR";
+                notifyErrorIfActive(gen, code, shortErrorMessage(e, "Wi-Fi 连接异常"));
+            }
         } finally {
             setThreadPriorityQuietly(Process.THREAD_PRIORITY_DEFAULT);
             if (recorder != null) {
@@ -1194,6 +1244,10 @@ public class AudioBridgeService extends Service {
 
     private void notifyConnected(boolean conn) {
         this.connected = conn;
+        if (conn) {
+            this.lastErrorCode = null;
+            this.lastErrorMessage = null;
+        }
         BridgeCallback cb = callback;
         if (cb != null) cb.onConnectionChanged(conn);
     }
@@ -1201,6 +1255,32 @@ public class AudioBridgeService extends Service {
     private void notifyLevel(float level) {
         BridgeCallback cb = callback;
         if (cb != null) cb.onAudioLevel(level);
+    }
+
+    private void notifyErrorIfActive(int gen, String code, String message) {
+        if (!isSessionActive(gen)) return;
+        notifyError(code, message);
+    }
+
+    void notifyError(String code, String message) {
+        String safeCode = (code != null && !code.isEmpty()) ? code : "ERR";
+        String safeMsg = (message != null) ? message : "";
+        this.lastErrorCode = safeCode;
+        this.lastErrorMessage = safeMsg;
+        BridgeCallback cb = callback;
+        if (cb != null) cb.onError(safeCode, safeMsg);
+    }
+
+    static String shortErrorMessage(Throwable e, String fallback) {
+        if (e == null) return fallback;
+        String msg = e.getMessage();
+        if (msg == null) return fallback;
+        msg = msg.trim();
+        if (msg.isEmpty()) return fallback;
+        if (msg.length() > 36) {
+            return msg.substring(0, 36);
+        }
+        return msg;
     }
 
     private void createNotificationChannel() {

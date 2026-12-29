@@ -42,6 +42,7 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
     private static final int FG_G = 244;
     private static final int FG_B = 255;
     private static final int COLOR_FG = Color.rgb(FG_R, FG_G, FG_B);
+    private static final int COLOR_ERR = Color.rgb(255, 168, 92);
 
     private static final long DOUBLE_TAP_WINDOW_MS = 340L;
     private static final long LONG_PRESS_DURATION_MS = 720L;
@@ -114,6 +115,9 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
     private volatile String hudLabel = "";
     private volatile float hudProgress = 0f;
     private volatile long hudExpireTime = 0L;
+
+    // Active error indicator (cleared automatically on connect or mode reset)
+    private volatile String errorText = null;
 
     // Timing
     private long startTimeMs = SystemClock.uptimeMillis();
@@ -223,6 +227,9 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
     }
 
     public void setConnected(boolean connected) {
+        if (connected) {
+            this.errorText = null;
+        }
         if (this.connected != connected) {
             this.connected = connected;
             if (connected) {
@@ -232,6 +239,31 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
                 nextExprMs = SystemClock.uptimeMillis() + 7500L;
                 eyeSquashVel = 2.8f;
             }
+            wakeUp();
+        }
+    }
+
+    public void setError(String code, String message) {
+        String c = (code != null) ? code.trim() : "";
+        String m = (message != null) ? message.trim() : "";
+        String combined;
+        if (!c.isEmpty() && !m.isEmpty()) {
+            combined = c + " · " + m;
+        } else if (!c.isEmpty()) {
+            combined = c;
+        } else {
+            combined = m;
+        }
+        if (combined.length() > 30) {
+            combined = combined.substring(0, 29) + "…";
+        }
+        this.errorText = combined.isEmpty() ? null : combined;
+        wakeUp();
+    }
+
+    public void clearError() {
+        if (this.errorText != null) {
+            this.errorText = null;
             wakeUp();
         }
     }
@@ -769,9 +801,17 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
             canvas.restore();
         }
 
-        // 4. Minimal Bottom Mode Hint (fades cleanly to 0 once connected)
-        if (connectBlend < 0.98f) {
+        // 4. Minimal Bottom Error Indicator or Mode Hint (fades cleanly to 0 once connected)
+        String activeErr = this.errorText;
+        if (activeErr != null && now >= hudExpireTime) {
+            textPaint.setColor(COLOR_ERR);
+            textPaint.setAlpha(Math.round(baseAlpha * 0.92f));
+            textPaint.setTextSize(17f);
+            canvas.drawText(activeErr, w * 0.5f + driftX * 0.25f, h - 32f, textPaint);
+            textPaint.setColor(COLOR_FG);
+        } else if (connectBlend < 0.98f && now >= hudExpireTime) {
             float hintAlpha = (1f - connectBlend) * (0.55f + 0.25f * breatheWave);
+            textPaint.setColor(COLOR_FG);
             textPaint.setAlpha(Math.round(baseAlpha * hintAlpha));
             textPaint.setTextSize(19f);
             canvas.drawText(mode.label + " · 等待连接", w * 0.5f + driftX * 0.3f, h - 32f, textPaint);
