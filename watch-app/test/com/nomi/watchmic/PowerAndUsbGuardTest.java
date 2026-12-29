@@ -10,12 +10,16 @@ import android.os.PowerManager;
 
 import java.io.IOException;
 import java.lang.reflect.Field;
+import java.net.DatagramPacket;
 import java.net.DatagramSocket;
+import java.net.InetAddress;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
@@ -42,6 +46,9 @@ public class PowerAndUsbGuardTest {
         testBluetoothBoundedAcceptRenewsWakeLockAndTimesOut();
         testWifiInitErrorReleasesLocksAndDispatchesError();
         testWifiDisconnectedGatesAudioAndWifiLockAndBacksOffAndTimesOut();
+        testWifiPeerSnapshotLockFreeFastPathAndLifecycle();
+        testAsyncWakeLockRenewalDoesNotBlockWifiAudioLoops();
+        testStaleSessionAndDestroyGuardAsyncWakeLockRenewal();
         System.out.println("PowerAndUsbGuardTest: ALL TESTS PASSED");
     }
 
@@ -175,7 +182,19 @@ public class PowerAndUsbGuardTest {
 
         BluetoothAdapter adapter = new BluetoothAdapter();
         BluetoothServerSocket serverSocket = new BluetoothServerSocket();
-        serverSocket.onAcceptTimeoutHook = () -> service.fakeClockMs.addAndGet(30_000L);
+        serverSocket.onAcceptTimeoutHook = () -> {
+            if (service.fakeClockMs.get() >= AudioBridgeService.WAKE_LOCK_RENEW_INTERVAL_MS) {
+                long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(500);
+                while (service.testWakeLock.acquireCalls.get() < 2 && System.nanoTime() < deadline) {
+                    try {
+                        Thread.sleep(5);
+                    } catch (InterruptedException ignored) {
+                        break;
+                    }
+                }
+            }
+            service.fakeClockMs.addAndGet(30_000L);
+        };
         adapter.setEnabledForTest(true);
         adapter.setNextServerSocketForTest(serverSocket);
         service.bluetoothAdapter = adapter;
@@ -365,6 +384,307 @@ public class PowerAndUsbGuardTest {
         System.out.println("PASS testWifiDisconnectedGatesAudioAndWifiLockAndBacksOffAndTimesOut");
     }
 
+    private static void testWifiPeerSnapshotLockFreeFastPathAndLifecycle() throws Exception {
+        TestableAudioBridgeService service = new TestableAudioBridgeService();
+        try {
+            ((AtomicBoolean) getField(service, "running")).set(true);
+            ((AtomicInteger) getField(service, "sessionGen")).set(1);
+            setField(service, "currentMode", Mode.WIFI);
+
+            InetAddress peer1 = InetAddress.getByAddress(new byte[]{10, 0, 0, 11});
+            InetAddress peer1Copy = InetAddress.getByAddress(new byte[]{10, 0, 0, 11});
+            InetAddress peer2 = InetAddress.getByAddress(new byte[]{10, 0, 0, 22});
+
+            assertTrue(getField(service, "wifiPeerSnapshot") == null,
+                    "wifiPeerSnapshot must start null");
+            assertEquals("wifiLock must not be acquired before peer connect",
+                    0L, service.testWifiLock.acquireCalls.get());
+
+            // Initial connect enters slow path once, publishes snapshot, and acquires wifiLock once
+            service.fakeClockMs.set(100L);
+            service.onWifiPeerSeen(peer1, 20001, 1);
+
+            AudioBridgeService.WifiPeerSnapshot snap =
+                    (AudioBridgeService.WifiPeerSnapshot) getField(service, "wifiPeerSnapshot");
+            assertTrue(snap != null && peer1.equals(snap.address) && snap.uplinkPort == 20001,
+                    "Initial connect must publish immutable WifiPeerSnapshot");
+            assertEquals("wifiLock must be acquired once on initial connect",
+                    1L, service.testWifiLock.acquireCalls.get());
+            assertTrue(service.isConnected(), "Service must report connected after peer seen");
+            assertTrue(((AtomicBoolean) getField(service, "wifiLockAcquired")).get(),
+                    "wifiLockAcquired flag must be set after initial connect");
+
+            int isHeldBeforeSteadyState = service.testWifiLock.isHeldCalls.get();
+
+            // Hold BOTH wifiPeerMonitor and lockStateMonitor on another thread.
+            // If onWifiPeerSeen attempts to enter either monitor on the steady-state path,
+            // it will block and fail this concurrency check.
+            Object wifiPeerMonitor = getField(service, "wifiPeerMonitor");
+            Object lockStateMonitor = getField(service, "lockStateMonitor");
+            CountDownLatch monitorsHeld = new CountDownLatch(1);
+            CountDownLatch releaseMonitors = new CountDownLatch(1);
+            Thread holder = new Thread(() -> {
+                synchronized (wifiPeerMonitor) {
+                    synchronized (lockStateMonitor) {
+                        monitorsHeld.countDown();
+                        try {
+                            releaseMonitors.await(5, TimeUnit.SECONDS);
+                        } catch (InterruptedException ignored) {}
+                    }
+                }
+            }, "test-monitor-holder");
+            holder.setDaemon(true);
+            holder.start();
+            assertTrue(monitorsHeld.await(2, TimeUnit.SECONDS),
+                    "Monitor holder thread must acquire both monitors");
+
+            try {
+                // Downlink steady-state packet (advertisedUplinkPort = -1) with equal address instance
+                service.fakeClockMs.set(500L);
+                CountDownLatch downlinkDone = new CountDownLatch(1);
+                Thread t1 = new Thread(() -> {
+                    service.onWifiPeerSeen(peer1Copy, -1, 1);
+                    downlinkDone.countDown();
+                }, "test-fast-downlink");
+                t1.setDaemon(true);
+                t1.start();
+                assertTrue(downlinkDone.await(500, TimeUnit.MILLISECONDS),
+                        "Steady-state onWifiPeerSeen(downlink) must not acquire wifiPeerMonitor or lockStateMonitor");
+                assertEquals("lastWifiPeerSeenMs refreshed on lock-free downlink path",
+                        500L, ((Long) getField(service, "lastWifiPeerSeenMs")).longValue());
+
+                // Discovery steady-state packet with identical address and port
+                service.fakeClockMs.set(520L);
+                CountDownLatch discoveryDone = new CountDownLatch(1);
+                Thread t2 = new Thread(() -> {
+                    service.onWifiPeerSeen(peer1Copy, 20001, 1);
+                    discoveryDone.countDown();
+                }, "test-fast-discovery");
+                t2.setDaemon(true);
+                t2.start();
+                assertTrue(discoveryDone.await(500, TimeUnit.MILLISECONDS),
+                        "Steady-state onWifiPeerSeen(same port) must not acquire monitors");
+                assertEquals("lastWifiPeerSeenMs refreshed on lock-free discovery path",
+                        520L, ((Long) getField(service, "lastWifiPeerSeenMs")).longValue());
+
+                assertEquals("Steady-state onWifiPeerSeen must make zero wifiLock.isHeld() calls",
+                        isHeldBeforeSteadyState, service.testWifiLock.isHeldCalls.get());
+                assertEquals("Steady-state onWifiPeerSeen must not re-acquire wifiLock",
+                        1L, service.testWifiLock.acquireCalls.get());
+            } finally {
+                releaseMonitors.countDown();
+                holder.join(2000);
+            }
+
+            // Port update enters slow path, updates snapshot, and does not touch wifiLock again
+            service.fakeClockMs.set(600L);
+            service.onWifiPeerSeen(peer1, 20002, 1);
+            AudioBridgeService.WifiPeerSnapshot updatedPortSnap =
+                    (AudioBridgeService.WifiPeerSnapshot) getField(service, "wifiPeerSnapshot");
+            assertTrue(updatedPortSnap != null
+                            && peer1.equals(updatedPortSnap.address)
+                            && updatedPortSnap.uplinkPort == 20002,
+                    "Port update must publish new WifiPeerSnapshot with updated port");
+            assertEquals("Port update must not call wifiLock.isHeld() when already acquired",
+                    isHeldBeforeSteadyState, service.testWifiLock.isHeldCalls.get());
+            assertEquals("Port update must not re-acquire wifiLock",
+                    1L, service.testWifiLock.acquireCalls.get());
+
+            // Address change with -1 port preserves previous uplinkPort
+            service.fakeClockMs.set(620L);
+            service.onWifiPeerSeen(peer2, -1, 1);
+            AudioBridgeService.WifiPeerSnapshot updatedAddrSnap =
+                    (AudioBridgeService.WifiPeerSnapshot) getField(service, "wifiPeerSnapshot");
+            assertTrue(updatedAddrSnap != null
+                            && peer2.equals(updatedAddrSnap.address)
+                            && updatedAddrSnap.uplinkPort == 20002,
+                    "Address change with -1 port must preserve previous uplinkPort");
+        } finally {
+            service.onDestroy();
+        }
+        System.out.println("PASS testWifiPeerSnapshotLockFreeFastPathAndLifecycle");
+    }
+
+    private static void testAsyncWakeLockRenewalDoesNotBlockWifiAudioLoops() throws Exception {
+        TestableAudioBridgeService service = new TestableAudioBridgeService();
+        service.allowWifiAudioRecord = true;
+        service.wifiIdleTimeoutMs = 600_000L;
+        service.wifiIdlePollMs = 15L;
+        service.wifiDiscoverySocketTimeoutMs = 20;
+        service.wifiPeerTimeoutMs = 600_000L;
+
+        DatagramSocket pcPeerSocket = new DatagramSocket(0, InetAddress.getLoopbackAddress());
+        pcPeerSocket.setSoTimeout(1000);
+        try {
+            service.startMode(Mode.WIFI);
+            waitUntil(() -> service.boundDownlinkPort.get() > 0 && service.testWakeLock.acquireCalls.get() == 1,
+                    2000, "Wi-Fi mode must bind downlink socket and acquire initial wakeLock");
+
+            int gen = ((AtomicInteger) getField(service, "sessionGen")).get();
+            InetAddress loopback = InetAddress.getLoopbackAddress();
+
+            // Connect peer via discovery port update so uplink targets pcPeerSocket
+            service.fakeClockMs.set(1000L);
+            service.onWifiPeerSeen(loopback, pcPeerSocket.getLocalPort(), gen);
+            waitUntil(() -> service.isConnected() && service.testWifiLock.acquireCalls.get() == 1,
+                    2000, "Peer connect must acquire wifiLock once");
+
+            // Confirm uplink is actively streaming frames to pcPeerSocket
+            byte[] rxBuf = new byte[1024];
+            DatagramPacket rxPkt = new DatagramPacket(rxBuf, rxBuf.length);
+            pcPeerSocket.receive(rxPkt);
+            assertTrue(rxPkt.getLength() >= 6, "Initial uplink packet should be received");
+
+            int isHeldAfterConnect = service.testWifiLock.isHeldCalls.get();
+
+            // Block wakeLock.acquire(WAKE_LOCK_TIMEOUT_MS) to simulate slow PowerManagerService Binder IPC
+            CountDownLatch acquireEntered = new CountDownLatch(1);
+            CountDownLatch releaseAcquire = new CountDownLatch(1);
+            service.testWakeLock.onAcquireHook = () -> {
+                acquireEntered.countDown();
+                try {
+                    releaseAcquire.await(5, TimeUnit.SECONDS);
+                } catch (InterruptedException ignored) {}
+            };
+
+            try {
+                // Cross WAKE_LOCK_RENEW_INTERVAL_MS: maybeRenewWakeLock must return immediately on caller thread
+                long renewTime = AudioBridgeService.WAKE_LOCK_RENEW_INTERVAL_MS + 200L;
+                service.fakeClockMs.set(renewTime);
+
+                long callStartNs = System.nanoTime();
+                service.maybeRenewWakeLock(gen);
+                long callElapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - callStartNs);
+                assertTrue(callElapsedMs < 50,
+                        "maybeRenewWakeLock must return immediately without waiting for wakeLock.acquire, took "
+                                + callElapsedMs + "ms");
+
+                assertTrue(acquireEntered.await(2, TimeUnit.SECONDS),
+                        "controlExecutor must enter blocked wakeLock.acquire(WAKE_LOCK_TIMEOUT_MS)");
+
+                // Trigger duplicate calls while renewal is in flight: must be deduplicated by wakeLockRenewPending
+                for (int i = 0; i < 5; i++) {
+                    service.maybeRenewWakeLock(gen);
+                }
+
+                // While wakeLock.acquire is blocked (holding lockStateMonitor), send downlink packets and
+                // receive uplink packets to prove neither URGENT_AUDIO loop stalls!
+                int downPort = service.boundDownlinkPort.get();
+                byte[] downPayload = new byte[6];
+                downPayload[0] = Protocol.TYPE_HEARTBEAT;
+                DatagramPacket downDp = new DatagramPacket(downPayload, downPayload.length, loopback, downPort);
+
+                for (int i = 1; i <= 4; i++) {
+                    long pktTime = renewTime + (i * 20L);
+                    service.fakeClockMs.set(pktTime);
+                    pcPeerSocket.send(downDp);
+                    final long expectedTs = pktTime;
+                    waitUntil(() -> {
+                        try {
+                            return ((Long) getField(service, "lastWifiPeerSeenMs")).longValue() >= expectedTs;
+                        } catch (Exception e) {
+                            return false;
+                        }
+                    }, 1000, "runWifiDownlinkLoop must process packet #" + i + " while wakeLock.acquire is blocked");
+                }
+
+                // Uplink loop must continue streaming frames while wakeLock.acquire is blocked
+                for (int i = 0; i < 3; i++) {
+                    rxPkt.setLength(rxBuf.length);
+                    pcPeerSocket.receive(rxPkt);
+                    assertTrue(rxPkt.getLength() >= 6,
+                            "runWifiLoop must keep sending uplink frames while wakeLock.acquire is blocked");
+                }
+
+                assertEquals("Steady-state Wi-Fi audio loops must make zero wifiLock.isHeld() calls",
+                        isHeldAfterConnect, service.testWifiLock.isHeldCalls.get());
+                assertEquals("Blocked wakeLock.acquire must still be in flight",
+                        1L, service.testWakeLock.acquireCalls.get());
+            } finally {
+                service.testWakeLock.onAcquireHook = null;
+                releaseAcquire.countDown();
+            }
+
+            // Once unblocked, controlExecutor must finish the single bounded renewal
+            waitUntil(() -> service.testWakeLock.acquireCalls.get() == 2, 2000,
+                    "controlExecutor must complete bounded wakeLock.acquire");
+            assertEquals("Offloaded wakeLock renewal must use bounded timeout",
+                    AudioBridgeService.WAKE_LOCK_TIMEOUT_MS, service.testWakeLock.lastAcquireTimeoutMs);
+            Thread.sleep(40);
+            assertEquals("Duplicate maybeRenewWakeLock calls during in-flight renewal must be deduplicated",
+                    2L, service.testWakeLock.acquireCalls.get());
+
+            // Peer timeout must release wifiLock and clear wifiLockAcquired; reconnect must re-acquire once
+            service.fakeClockMs.addAndGet(service.wifiPeerTimeoutMs + 200L);
+            waitUntil(() -> !service.isConnected() && service.testWifiLock.releaseCalls.get() >= 1,
+                    2000, "Peer timeout must disconnect and release wifiLock");
+            assertTrue(!((AtomicBoolean) getField(service, "wifiLockAcquired")).get(),
+                    "wifiLockAcquired must be cleared on peer timeout");
+
+            service.onWifiPeerSeen(loopback, pcPeerSocket.getLocalPort(), gen);
+            waitUntil(() -> service.testWifiLock.acquireCalls.get() == 2, 2000,
+                    "Reconnecting after peer timeout must re-acquire wifiLock once");
+        } finally {
+            pcPeerSocket.close();
+            service.onDestroy();
+        }
+        System.out.println("PASS testAsyncWakeLockRenewalDoesNotBlockWifiAudioLoops");
+    }
+
+    private static void testStaleSessionAndDestroyGuardAsyncWakeLockRenewal() throws Exception {
+        TestableAudioBridgeService service = new TestableAudioBridgeService();
+        try {
+            service.wifiIdleTimeoutMs = 600_000L;
+            service.wifiIdlePollMs = 20L;
+            service.wifiDiscoverySocketTimeoutMs = 20;
+
+            service.startMode(Mode.WIFI);
+            waitUntil(() -> service.getCurrentMode() == Mode.WIFI && service.testWakeLock.acquireCalls.get() == 1,
+                    2000, "Wi-Fi session should start with initial wakeLock");
+            int gen = ((AtomicInteger) getField(service, "sessionGen")).get();
+
+            // Hold controlExecutor so queued renewal executes after the session is invalidated
+            ExecutorService exec = (ExecutorService) getField(service, "controlExecutor");
+            CountDownLatch blockerEntered = new CountDownLatch(1);
+            CountDownLatch releaseBlocker = new CountDownLatch(1);
+            exec.execute(() -> {
+                blockerEntered.countDown();
+                try {
+                    releaseBlocker.await(3, TimeUnit.SECONDS);
+                } catch (InterruptedException ignored) {}
+            });
+            assertTrue(blockerEntered.await(2, TimeUnit.SECONDS), "Blocker task should start");
+
+            AtomicBoolean wakeLockRenewPending = (AtomicBoolean) getField(service, "wakeLockRenewPending");
+            service.fakeClockMs.set(AudioBridgeService.WAKE_LOCK_RENEW_INTERVAL_MS + 100L);
+            service.maybeRenewWakeLock(gen);
+            assertTrue(wakeLockRenewPending.get(),
+                    "wakeLockRenewPending must be true while renewal is queued");
+
+            // Invalidate session and release wakeLock before queued renewal task runs
+            service.failSession(gen, BridgeError.AUDIO_INIT_FAILED);
+            assertTrue(!service.testWakeLock.isHeld(), "wakeLock must be released on failSession");
+
+            releaseBlocker.countDown();
+            waitUntil(() -> !wakeLockRenewPending.get(),
+                    2000, "Queued stale renewal task must clear wakeLockRenewPending");
+
+            assertEquals("Stale offloaded renewal must never call wakeLock.acquire",
+                    1L, service.testWakeLock.acquireCalls.get());
+            assertTrue(!service.testWakeLock.isHeld(),
+                    "Stale offloaded renewal must never re-acquire a released wakeLock");
+
+            // After onDestroy(), maybeRenewWakeLock must be a safe no-op (no RejectedExecutionException)
+            service.onDestroy();
+            service.maybeRenewWakeLock(gen);
+            assertTrue(!wakeLockRenewPending.get(),
+                    "Post-destroy maybeRenewWakeLock must leave wakeLockRenewPending=false");
+        } finally {
+            service.onDestroy();
+        }
+        System.out.println("PASS testStaleSessionAndDestroyGuardAsyncWakeLockRenewal");
+    }
+
     private static class TestableAudioBridgeService extends AudioBridgeService {
         final PowerManager.WakeLock testWakeLock = new PowerManager().createTestWakeLock();
         final WifiManager.WifiLock testWifiLock = new WifiManager().createTestWifiLock();
@@ -372,9 +692,11 @@ public class PowerAndUsbGuardTest {
         final AtomicLong fakeClockMs = new AtomicLong(0L);
         final AtomicInteger audioRecordCreateCalls = new AtomicInteger(0);
         final AtomicInteger dspCalls = new AtomicInteger(0);
+        final AtomicInteger boundDownlinkPort = new AtomicInteger(0);
         final List<Long> broadcastTimestamps = Collections.synchronizedList(new ArrayList<>());
         volatile BluetoothAdapter bluetoothAdapter = null;
         volatile boolean failWifiSocketBind = false;
+        volatile boolean allowWifiAudioRecord = false;
 
         TestableAudioBridgeService() throws Exception {
             setField(this, "wakeLock", testWakeLock);
@@ -407,13 +729,29 @@ public class PowerAndUsbGuardTest {
                 sock.setBroadcast(true);
             }
             sock.setSoTimeout(timeoutMs);
+            if (port == Protocol.UDP_DOWNLINK_PORT) {
+                boundDownlinkPort.set(sock.getLocalPort());
+            }
             return sock;
         }
 
         @Override
         AudioRecord createWifiAudioRecord(int sampleRate, int frameBytes, int gen) {
             audioRecordCreateCalls.incrementAndGet();
-            throw new AssertionError("AudioRecord should not be created while disconnected");
+            if (!allowWifiAudioRecord) {
+                throw new AssertionError("AudioRecord should not be created while disconnected");
+            }
+            return new AudioRecord(0, AudioRecord.STATE_INITIALIZED) {
+                @Override
+                public int read(short[] audioData, int offsetInShorts, int sizeInShorts) {
+                    try {
+                        Thread.sleep(2);
+                    } catch (InterruptedException e) {
+                        return 0;
+                    }
+                    return sizeInShorts;
+                }
+            };
         }
 
         @Override
@@ -450,6 +788,20 @@ public class PowerAndUsbGuardTest {
                 f.setAccessible(true);
                 f.set(target, value);
                 return;
+            } catch (NoSuchFieldException ignored) {
+                cls = cls.getSuperclass();
+            }
+        }
+        throw new NoSuchFieldException(name);
+    }
+
+    private static Object getField(Object target, String name) throws Exception {
+        Class<?> cls = target.getClass();
+        while (cls != null) {
+            try {
+                Field f = cls.getDeclaredField(name);
+                f.setAccessible(true);
+                return f.get(target);
             } catch (NoSuchFieldException ignored) {
                 cls = cls.getSuperclass();
             }
