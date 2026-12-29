@@ -18,6 +18,7 @@ public class WifiManager {
         private final AtomicBoolean held = new AtomicBoolean(false);
         public final AtomicInteger acquireCalls = new AtomicInteger(0);
         public final AtomicInteger releaseCalls = new AtomicInteger(0);
+        public final AtomicInteger isHeldCalls = new AtomicInteger(0);
         public volatile boolean referenceCounted = true;
 
         public void setReferenceCounted(boolean value) {
@@ -35,6 +36,7 @@ public class WifiManager {
         }
 
         public boolean isHeld() {
+            isHeldCalls.incrementAndGet();
             return held.get();
         }
     }
