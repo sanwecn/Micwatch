@@ -15,6 +15,7 @@
 #include <thread>
 #include <vector>
 
+#include "config.hpp"
 #include "dsp.hpp"
 #include "protocol.hpp"
 
@@ -23,14 +24,6 @@
 #endif
 
 namespace nomi {
-
-inline bool containsInsensitive(const std::wstring& hay, const std::wstring& needle) {
-    if (needle.empty()) return true;
-    auto it = std::search(
-        hay.begin(), hay.end(), needle.begin(), needle.end(),
-        [](wchar_t a, wchar_t b) { return towlower(a) == towlower(b); });
-    return it != hay.end();
-}
 
 inline std::wstring getDeviceFriendlyName(IMMDevice* dev) {
     IPropertyStore* props = nullptr;
@@ -239,6 +232,59 @@ private:
         return false;
     }
 
+    struct WasapiEndpoint {
+        IMMDeviceEnumerator* enumerator = nullptr;
+        IMMDevice* device = nullptr;
+        IAudioClient* audioClient = nullptr;
+        WAVEFORMATEX* mixFormat = nullptr;
+    };
+
+    static bool openRenderEndpoint(const std::wstring& devId, WasapiEndpoint& out) {
+        if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
+                                    __uuidof(IMMDeviceEnumerator),
+                                    reinterpret_cast<void**>(&out.enumerator))) || !out.enumerator) {
+            return false;
+        }
+        HRESULT hrDev = devId.empty()
+            ? out.enumerator->GetDefaultAudioEndpoint(eRender, eConsole, &out.device)
+            : out.enumerator->GetDevice(devId.c_str(), &out.device);
+        if (FAILED(hrDev) || !out.device) {
+            return false;
+        }
+        if (FAILED(out.device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr,
+                                        reinterpret_cast<void**>(&out.audioClient))) || !out.audioClient) {
+            return false;
+        }
+        if (FAILED(out.audioClient->GetMixFormat(&out.mixFormat)) || !out.mixFormat) {
+            return false;
+        }
+        return true;
+    }
+
+    template <typename ServiceClient>
+    static void releaseEndpoint(WasapiEndpoint& ep, ServiceClient*& serviceClient) {
+        if (ep.mixFormat) {
+            CoTaskMemFree(ep.mixFormat);
+            ep.mixFormat = nullptr;
+        }
+        if (serviceClient) {
+            serviceClient->Release();
+            serviceClient = nullptr;
+        }
+        if (ep.audioClient) {
+            ep.audioClient->Release();
+            ep.audioClient = nullptr;
+        }
+        if (ep.device) {
+            ep.device->Release();
+            ep.device = nullptr;
+        }
+        if (ep.enumerator) {
+            ep.enumerator->Release();
+            ep.enumerator = nullptr;
+        }
+    }
+
     void renderLoop() {
         CoInitializeEx(nullptr, COINIT_MULTITHREADED);
         DWORD taskIdx = 0;
@@ -258,50 +304,37 @@ private:
                 devId = outputDeviceId_;
             }
 
-            IMMDeviceEnumerator* en = nullptr;
-            IMMDevice* dev = nullptr;
-            IAudioClient* ac = nullptr;
+            WasapiEndpoint ep;
             IAudioRenderClient* rc = nullptr;
-            WAVEFORMATEX* wf = nullptr;
 
             bool ok = false;
-            if (SUCCEEDED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
-                                           __uuidof(IMMDeviceEnumerator), reinterpret_cast<void**>(&en))) && en) {
-                HRESULT hrDev = devId.empty()
-                    ? en->GetDefaultAudioEndpoint(eRender, eConsole, &dev)
-                    : en->GetDevice(devId.c_str(), &dev);
-                if (SUCCEEDED(hrDev) && dev) {
-                    if (SUCCEEDED(dev->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(&ac))) && ac) {
-                        if (SUCCEEDED(ac->GetMixFormat(&wf)) && wf) {
-                            REFERENCE_TIME defPeriod = 0, minPeriod = 0;
-                            ac->GetDevicePeriod(&defPeriod, &minPeriod);
-                            REFERENCE_TIME bufDur = (minPeriod > 0) ? minPeriod : 100000; // ~10ms low-latency shared
-                            HRESULT hrInit = ac->Initialize(
-                                AUDCLNT_SHAREMODE_SHARED,
-                                AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-                                bufDur, 0, wf, nullptr);
-                            if (FAILED(hrInit)) {
-                                // Fallback to default period if driver requires exact default
-                                hrInit = ac->Initialize(
-                                    AUDCLNT_SHAREMODE_SHARED,
-                                    AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-                                    defPeriod, 0, wf, nullptr);
-                            }
-                            if (SUCCEEDED(hrInit) && SUCCEEDED(ac->SetEventHandle(wakeEvt))
-                                && SUCCEEDED(ac->GetService(__uuidof(IAudioRenderClient), reinterpret_cast<void**>(&rc))) && rc) {
-                                ok = SUCCEEDED(ac->Start());
-                            }
-                        }
-                    }
+            if (openRenderEndpoint(devId, ep)) {
+                REFERENCE_TIME defPeriod = 0, minPeriod = 0;
+                ep.audioClient->GetDevicePeriod(&defPeriod, &minPeriod);
+                REFERENCE_TIME bufDur = (minPeriod > 0) ? minPeriod : 100000; // ~10ms low-latency shared
+                HRESULT hrInit = ep.audioClient->Initialize(
+                    AUDCLNT_SHAREMODE_SHARED,
+                    AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                    bufDur, 0, ep.mixFormat, nullptr);
+                if (FAILED(hrInit)) {
+                    // Fallback to default period if driver requires exact default
+                    hrInit = ep.audioClient->Initialize(
+                        AUDCLNT_SHAREMODE_SHARED,
+                        AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                        defPeriod, 0, ep.mixFormat, nullptr);
+                }
+                if (SUCCEEDED(hrInit) && SUCCEEDED(ep.audioClient->SetEventHandle(wakeEvt))
+                    && SUCCEEDED(ep.audioClient->GetService(__uuidof(IAudioRenderClient), reinterpret_cast<void**>(&rc))) && rc) {
+                    ok = SUCCEEDED(ep.audioClient->Start());
                 }
             }
 
             if (ok) {
                 UINT32 bufFrames = 0;
-                ac->GetBufferSize(&bufFrames);
-                uint32_t dstRate = wf->nSamplesPerSec;
-                uint16_t dstCh = wf->nChannels;
-                bool useFloat = isFloatFormat(wf);
+                ep.audioClient->GetBufferSize(&bufFrames);
+                uint32_t dstRate = ep.mixFormat->nSamplesPerSec;
+                uint16_t dstCh = ep.mixFormat->nChannels;
+                bool useFloat = isFloatFormat(ep.mixFormat);
                 resampler.reset();
 
                 while (running_.load() && !renderReopen_.load()) {
@@ -314,7 +347,7 @@ private:
                     }
 
                     UINT32 padding = 0;
-                    if (FAILED(ac->GetCurrentPadding(&padding))) break;
+                    if (FAILED(ep.audioClient->GetCurrentPadding(&padding))) break;
                     UINT32 avail = (bufFrames > padding) ? (bufFrames - padding) : 0;
                     if (avail == 0) continue;
                     if (avail > 4096) avail = 4096;
@@ -347,16 +380,12 @@ private:
 
                     if (FAILED(rc->ReleaseBuffer(avail, 0))) break;
                 }
-                ac->Stop();
+                ep.audioClient->Stop();
             } else {
                 Sleep(500);
             }
 
-            if (wf) CoTaskMemFree(wf);
-            if (rc) rc->Release();
-            if (ac) ac->Release();
-            if (dev) dev->Release();
-            if (en) en->Release();
+            releaseEndpoint(ep, rc);
         }
 
         renderWakeEvent_ = nullptr;
@@ -386,57 +415,44 @@ private:
                 cb = loopbackCb_;
             }
 
-            IMMDeviceEnumerator* en = nullptr;
-            IMMDevice* dev = nullptr;
-            IAudioClient* ac = nullptr;
+            WasapiEndpoint ep;
             IAudioCaptureClient* cc = nullptr;
-            WAVEFORMATEX* wf = nullptr;
 
             bool ok = false;
             bool useEventDriven = false;
-            if (SUCCEEDED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
-                                           __uuidof(IMMDeviceEnumerator), reinterpret_cast<void**>(&en))) && en) {
-                HRESULT hrDev = devId.empty()
-                    ? en->GetDefaultAudioEndpoint(eRender, eConsole, &dev)
-                    : en->GetDevice(devId.c_str(), &dev);
-                if (SUCCEEDED(hrDev) && dev) {
-                    if (SUCCEEDED(dev->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(&ac))) && ac) {
-                        if (SUCCEEDED(ac->GetMixFormat(&wf)) && wf) {
-                            constexpr REFERENCE_TIME kLoopbackBufDur = 500000; // 50ms shared loopback buffer
-                            HRESULT hrInit = E_FAIL;
-                            if (captureEvt) {
-                                ResetEvent(captureEvt);
-                                hrInit = ac->Initialize(
-                                    AUDCLNT_SHAREMODE_SHARED,
-                                    AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-                                    kLoopbackBufDur, 0, wf, nullptr);
-                                if (SUCCEEDED(hrInit)) {
-                                    if (SUCCEEDED(ac->SetEventHandle(captureEvt))) {
-                                        useEventDriven = true;
-                                    } else {
-                                        hrInit = E_FAIL;
-                                    }
-                                }
-                            }
-                            if (FAILED(hrInit)) {
-                                // Fallback for drivers rejecting loopback event callbacks:
-                                // re-activate a fresh IAudioClient and use high-res waitable timer polling.
-                                ac->Release();
-                                ac = nullptr;
-                                if (SUCCEEDED(dev->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr,
-                                                            reinterpret_cast<void**>(&ac))) && ac) {
-                                    hrInit = ac->Initialize(
-                                        AUDCLNT_SHAREMODE_SHARED,
-                                        AUDCLNT_STREAMFLAGS_LOOPBACK,
-                                        kLoopbackBufDur, 0, wf, nullptr);
-                                }
-                            }
-                            if (SUCCEEDED(hrInit) && ac
-                                && SUCCEEDED(ac->GetService(__uuidof(IAudioCaptureClient), reinterpret_cast<void**>(&cc))) && cc) {
-                                ok = SUCCEEDED(ac->Start());
-                            }
+            if (openRenderEndpoint(devId, ep)) {
+                constexpr REFERENCE_TIME kLoopbackBufDur = 500000; // 50ms shared loopback buffer
+                HRESULT hrInit = E_FAIL;
+                if (captureEvt) {
+                    ResetEvent(captureEvt);
+                    hrInit = ep.audioClient->Initialize(
+                        AUDCLNT_SHAREMODE_SHARED,
+                        AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                        kLoopbackBufDur, 0, ep.mixFormat, nullptr);
+                    if (SUCCEEDED(hrInit)) {
+                        if (SUCCEEDED(ep.audioClient->SetEventHandle(captureEvt))) {
+                            useEventDriven = true;
+                        } else {
+                            hrInit = E_FAIL;
                         }
                     }
+                }
+                if (FAILED(hrInit)) {
+                    // Fallback for drivers rejecting loopback event callbacks:
+                    // re-activate a fresh IAudioClient and use high-res waitable timer polling.
+                    ep.audioClient->Release();
+                    ep.audioClient = nullptr;
+                    if (SUCCEEDED(ep.device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr,
+                                                      reinterpret_cast<void**>(&ep.audioClient))) && ep.audioClient) {
+                        hrInit = ep.audioClient->Initialize(
+                            AUDCLNT_SHAREMODE_SHARED,
+                            AUDCLNT_STREAMFLAGS_LOOPBACK,
+                            kLoopbackBufDur, 0, ep.mixFormat, nullptr);
+                    }
+                }
+                if (SUCCEEDED(hrInit) && ep.audioClient
+                    && SUCCEEDED(ep.audioClient->GetService(__uuidof(IAudioCaptureClient), reinterpret_cast<void**>(&cc))) && cc) {
+                    ok = SUCCEEDED(ep.audioClient->Start());
                 }
             }
 
@@ -449,9 +465,9 @@ private:
                     }
                 }
 
-                uint32_t srcRate = wf->nSamplesPerSec;
-                uint16_t srcCh = wf->nChannels;
-                bool useFloat = isFloatFormat(wf);
+                uint32_t srcRate = ep.mixFormat->nSamplesPerSec;
+                uint16_t srcCh = ep.mixFormat->nChannels;
+                bool useFloat = isFloatFormat(ep.mixFormat);
                 downsampler.reset();
                 size_t pcmAccum = 0;
                 ULONGLONG lastEmitTick = GetTickCount64();
@@ -576,7 +592,7 @@ private:
                     }
                     cc->ReleaseBuffer(numFrames);
                 }
-                ac->Stop();
+                ep.audioClient->Stop();
             } else {
                 if (loopbackWakeEvent_) {
                     WaitForSingleObject(loopbackWakeEvent_, 400);
@@ -585,11 +601,7 @@ private:
                 }
             }
 
-            if (wf) CoTaskMemFree(wf);
-            if (cc) cc->Release();
-            if (ac) ac->Release();
-            if (dev) dev->Release();
-            if (en) en->Release();
+            releaseEndpoint(ep, cc);
         }
 
         if (pollTimer) CloseHandle(pollTimer);

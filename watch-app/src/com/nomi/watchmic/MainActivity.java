@@ -117,7 +117,7 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
         // Set KEEP_SCREEN_ON once at creation — never mutate WindowManager.LayoutParams at runtime
         // to avoid Android 9 Wear OS SurfaceFlinger BufferQueue buffer leaks.
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-        vibrator = (Vibrator) getSystemService(Context.VIBRATOR_SERVICE);
+        vibrator = getSystemService(Vibrator.class);
 
         SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
         activeSkin = Skin.fromId(prefs.getString(PREF_SKIN, Skin.NOMI.id));
@@ -336,7 +336,8 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
             nomiFaceView.showCrownHud("音量 " + Math.round(vol * 100) + "%", vol);
         } else {
             float gain = bridgeService.adjustMicGain(step * 3.0f);
-            float norm = (gain - 6.0f) / (50.0f - 6.0f);
+            float norm = (gain - AudioBridgeService.MIC_GAIN_MIN)
+                    / (AudioBridgeService.MIC_GAIN_MAX - AudioBridgeService.MIC_GAIN_MIN);
             nomiFaceView.showCrownHud("增益 " + Math.round(gain) + "x", norm);
         }
     }
