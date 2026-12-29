@@ -30,6 +30,8 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
     private static final String ACTION_USB_STATE = "android.hardware.usb.action.USB_STATE";
     private static final String PREFS_NAME = "nomi_watch_prefs";
     private static final String PREF_SKIN = "skin_id";
+    private static final String PREF_LAST_MODE = "last_mode";
+    private static final String PREF_MIC_GAIN = "mic_gain";
 
     private FrameLayout root;
     private ModePickerView modePickerView;
@@ -57,6 +59,10 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
             bridgeService = ((AudioBridgeService.LocalBinder) binder).getService();
             serviceBound = true;
             bridgeService.setCallback(MainActivity.this);
+            SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+            float savedGain = parseSavedMicGain(
+                    prefs.getFloat(PREF_MIC_GAIN, AudioBridgeService.DEFAULT_MIC_GAIN));
+            bridgeService.setMicGain(savedGain);
 
             if (activeMode != Mode.NONE) {
                 bridgeService.startMode(activeMode);
@@ -114,19 +120,18 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
-        // Set KEEP_SCREEN_ON once at creation — never mutate WindowManager.LayoutParams at runtime
-        // to avoid Android 9 Wear OS SurfaceFlinger BufferQueue buffer leaks.
-        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         vibrator = (Vibrator) getSystemService(Context.VIBRATOR_SERVICE);
 
         SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
         activeSkin = Skin.fromId(prefs.getString(PREF_SKIN, Skin.NOMI.id));
+        Mode savedMode = parseSavedMode(prefs.getString(PREF_LAST_MODE, null), Mode.WIFI);
 
         root = new FrameLayout(this);
         root.setBackgroundColor(android.graphics.Color.BLACK);
 
         modePickerView = new ModePickerView(this);
         modePickerView.setSkin(activeSkin);
+        modePickerView.setFocusedMode(savedMode);
         modePickerView.setOnModeSelectedListener(this::enterMode);
         modePickerView.setOnSkinChangedListener(skin -> {
             activeSkin = skin;
@@ -265,8 +270,18 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
             return;
         }
         activeMode = mode;
+        if (mode != null && mode != Mode.NONE) {
+            getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+                    .edit()
+                    .putString(PREF_LAST_MODE, mode.name())
+                    .apply();
+            if (modePickerView != null) {
+                modePickerView.setFocusedMode(mode);
+            }
+        }
         vibrateOneShot(22, 150);
 
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         modePickerView.setVisibility(View.GONE);
         nomiFaceView.setSkin(activeSkin);
         nomiFaceView.setMode(mode);
@@ -292,6 +307,9 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
         nomiFaceView.stopAnimation();
         nomiFaceView.setVisibility(View.GONE);
         modePickerView.setVisibility(View.VISIBLE);
+        // Clear KEEP_SCREEN_ON only after nomiFaceView is stopped and hidden to avoid
+        // Android 9 Wear OS SurfaceFlinger BufferQueue buffer leaks.
+        getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
     }
 
     private void toggleMuteWithHaptic() {
@@ -336,7 +354,12 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
             nomiFaceView.showCrownHud("音量 " + Math.round(vol * 100) + "%", vol);
         } else {
             float gain = bridgeService.adjustMicGain(step * 3.0f);
-            float norm = (gain - 6.0f) / (50.0f - 6.0f);
+            getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+                    .edit()
+                    .putFloat(PREF_MIC_GAIN, gain)
+                    .apply();
+            float norm = (gain - AudioBridgeService.MIN_MIC_GAIN)
+                    / (AudioBridgeService.MAX_MIC_GAIN - AudioBridgeService.MIN_MIC_GAIN);
             nomiFaceView.showCrownHud("增益 " + Math.round(gain) + "x", norm);
         }
     }
@@ -374,6 +397,33 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
     @Override
     public void onMuteChanged(boolean muted) {
         runOnUiThread(() -> nomiFaceView.setMuted(muted));
+    }
+
+    @Override
+    public void onIdleTimeout() {
+        runOnUiThread(() -> {
+            if (isFinishing() || isDestroyed() || !AudioBridgeService.isWirelessMode(activeMode)) {
+                return;
+            }
+            activeMode = Mode.NONE;
+            showModePickerUi();
+        });
+    }
+
+    static Mode parseSavedMode(String modeName, Mode fallback) {
+        if (modeName == null || modeName.isEmpty()) {
+            return fallback;
+        }
+        try {
+            Mode parsed = Mode.valueOf(modeName);
+            return parsed == Mode.NONE ? fallback : parsed;
+        } catch (IllegalArgumentException e) {
+            return fallback;
+        }
+    }
+
+    static float parseSavedMicGain(float savedGain) {
+        return AudioBridgeService.clampMicGain(savedGain);
     }
 
     // ==================== HARDWARE HELPERS ====================

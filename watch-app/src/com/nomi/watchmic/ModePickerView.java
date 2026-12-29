@@ -166,6 +166,19 @@ public class ModePickerView extends LinearLayout {
         return modes[focusedIndex];
     }
 
+    public void setFocusedMode(Mode mode) {
+        if (mode == null) return;
+        for (int i = 0; i < modes.length; i++) {
+            if (modes[i] == mode) {
+                if (focusedIndex != i) {
+                    focusedIndex = i;
+                    updateFocusStyles();
+                }
+                return;
+            }
+        }
+    }
+
     private void updateFocusStyles() {
         for (int i = 0; i < cards.length; i++) {
             GradientDrawable gd = new GradientDrawable();

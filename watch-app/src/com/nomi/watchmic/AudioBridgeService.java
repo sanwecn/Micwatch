@@ -63,11 +63,17 @@ public class AudioBridgeService extends Service {
     private static final String CHANNEL_ID = "nomi_mic_channel";
     private static final int NOTIF_ID = 1001;
     private static final long DTX_HEARTBEAT_MS = 350L;
+    public static final long DEFAULT_WIRELESS_IDLE_TIMEOUT_MS = 3L * 60L * 1000L; // 3 minutes
+    private static final int BT_ACCEPT_TIMEOUT_MS = 1000;
+    public static final float DEFAULT_MIC_GAIN = 24.0f;
+    public static final float MIN_MIC_GAIN = 6.0f;
+    public static final float MAX_MIC_GAIN = 50.0f;
 
     public interface BridgeCallback {
         void onConnectionChanged(boolean connected);
         void onAudioLevel(float level);
         void onMuteChanged(boolean muted);
+        void onIdleTimeout();
     }
 
     public class LocalBinder extends Binder {
@@ -81,8 +87,11 @@ public class AudioBridgeService extends Service {
 
     private volatile Mode currentMode = Mode.NONE;
     private volatile boolean muted = false;
-    private volatile float micGain = 24.0f; // 6.0 .. 50.0 calibrated for Mi Watch -45dBFS MEMS mic
+    private volatile float micGain = DEFAULT_MIC_GAIN; // 6.0 .. 50.0 calibrated for Mi Watch -45dBFS MEMS mic
     private volatile boolean connected = false;
+    private volatile long wirelessIdleTimeoutMs = DEFAULT_WIRELESS_IDLE_TIMEOUT_MS;
+    private volatile long disconnectedSinceMs = 0L;
+    private final AtomicBoolean idleTimeoutTriggered = new AtomicBoolean(false);
     private volatile float lastSpkVis = 0f;
     private volatile long lastSpkActiveMs = 0L;
     private float echoReleaseGain = 1.0f;
@@ -206,6 +215,38 @@ public class AudioBridgeService extends Service {
         return connected;
     }
 
+    public Mode getCurrentMode() {
+        return currentMode;
+    }
+
+    public long getWirelessIdleTimeoutMs() {
+        return wirelessIdleTimeoutMs;
+    }
+
+    public void setWirelessIdleTimeoutMs(long timeoutMs) {
+        this.wirelessIdleTimeoutMs = timeoutMs > 0L ? timeoutMs : DEFAULT_WIRELESS_IDLE_TIMEOUT_MS;
+    }
+
+    static boolean isWirelessMode(Mode mode) {
+        return mode == Mode.WIFI || mode == Mode.WIFI_MIC || mode == Mode.BLUETOOTH;
+    }
+
+    static float clampMicGain(float gain) {
+        if (Float.isNaN(gain) || Float.isInfinite(gain)) {
+            return DEFAULT_MIC_GAIN;
+        }
+        return Math.max(MIN_MIC_GAIN, Math.min(MAX_MIC_GAIN, gain));
+    }
+
+    public float getMicGain() {
+        return micGain;
+    }
+
+    public float setMicGain(float gain) {
+        micGain = clampMicGain(gain);
+        return micGain;
+    }
+
     public void setMuted(boolean m) {
         this.muted = m;
         BridgeCallback cb = callback;
@@ -218,8 +259,7 @@ public class AudioBridgeService extends Service {
     }
 
     public float adjustMicGain(float delta) {
-        micGain = Math.max(6.0f, Math.min(50.0f, micGain + delta));
-        return micGain;
+        return setMicGain(micGain + delta);
     }
 
     public float adjustSpeakerVolume(int direction) {
@@ -282,6 +322,8 @@ public class AudioBridgeService extends Service {
         final int gen = sessionGen.incrementAndGet();
         currentMode = mode;
         muted = false;
+        idleTimeoutTriggered.set(false);
+        disconnectedSinceMs = isWirelessMode(mode) ? SystemClock.elapsedRealtime() : 0L;
         running.set(true);
 
         startForeground(NOTIF_ID, buildNotification("正在运行: " + mode.label));
@@ -316,6 +358,7 @@ public class AudioBridgeService extends Service {
         sessionGen.incrementAndGet();
         running.set(false);
         currentMode = Mode.NONE;
+        disconnectedSinceMs = 0L;
         notifyConnected(false);
         notifyLevel(0f);
 
@@ -483,6 +526,9 @@ public class AudioBridgeService extends Service {
             return;
         }
         while (isSessionActive(gen)) {
+            if (checkWirelessIdleTimeout(gen)) {
+                return;
+            }
             BluetoothServerSocket server = null;
             try {
                 server = adapter.listenUsingRfcommWithServiceRecord(
@@ -490,17 +536,38 @@ public class AudioBridgeService extends Service {
                 btServerSocket = server;
                 notifyConnected(false);
 
-                BluetoothSocket sock = server.accept();
+                BluetoothSocket sock = null;
+                while (isSessionActive(gen) && sock == null) {
+                    if (checkWirelessIdleTimeout(gen)) {
+                        return;
+                    }
+                    long acceptStart = SystemClock.elapsedRealtime();
+                    try {
+                        sock = server.accept(BT_ACCEPT_TIMEOUT_MS);
+                    } catch (IOException e) {
+                        if (!isSessionActive(gen)) {
+                            return;
+                        }
+                        if (checkWirelessIdleTimeout(gen)) {
+                            return;
+                        }
+                        long elapsed = SystemClock.elapsedRealtime() - acceptStart;
+                        if (!adapter.isEnabled() || elapsed < 50L) {
+                            throw e;
+                        }
+                    }
+                }
                 closeQuietly(server);
                 btServerSocket = null;
                 server = null;
 
-                if (!isSessionActive(gen)) {
+                if (!isSessionActive(gen) || sock == null) {
                     closeQuietly(sock);
                     break;
                 }
                 btClientSocket = sock;
 
+                disconnectedSinceMs = 0L;
                 notifyConnected(true);
                 streamMicOverStreamSocket(
                         sock,
@@ -513,6 +580,7 @@ public class AudioBridgeService extends Service {
                 closeQuietly(sock);
                 btClientSocket = null;
                 if (isSessionActive(gen)) {
+                    disconnectedSinceMs = SystemClock.elapsedRealtime();
                     notifyConnected(false);
                 }
             } catch (Exception e) {
@@ -526,6 +594,9 @@ public class AudioBridgeService extends Service {
                 }
             }
             if (isSessionActive(gen)) {
+                if (checkWirelessIdleTimeout(gen)) {
+                    return;
+                }
                 sleepQuietly(1000);
             }
         }
@@ -787,6 +858,7 @@ public class AudioBridgeService extends Service {
                     wifiPeerAddress = null;
                     peer = null;
                     lastSpkVis = 0f;
+                    disconnectedSinceMs = SystemClock.elapsedRealtime();
                     notifyConnected(false);
                 }
 
@@ -866,6 +938,9 @@ public class AudioBridgeService extends Service {
         while (isSessionActive(gen)) {
             // Stop ALL discovery broadcasts once connected! Only broadcast while disconnected.
             if (wifiPeerAddress == null) {
+                if (checkWirelessIdleTimeout(gen)) {
+                    break;
+                }
                 long now = System.currentTimeMillis();
                 if (now - lastHelloMs >= 1000L) {
                     lastHelloMs = now;
@@ -880,6 +955,7 @@ public class AudioBridgeService extends Service {
                     InetAddress addr = rx.getAddress();
                     wifiPeerAddress = addr;
                     lastWifiPeerSeenMs = System.currentTimeMillis();
+                    disconnectedSinceMs = 0L;
                     if (!connected) {
                         notifyConnected(true);
                     }
@@ -936,6 +1012,7 @@ public class AudioBridgeService extends Service {
                 wifiPeerAddress = rx.getAddress();
                 long nowMs = System.currentTimeMillis();
                 lastWifiPeerSeenMs = nowMs;
+                disconnectedSinceMs = 0L;
                 if (!connected) {
                     notifyConnected(true);
                 }
@@ -1192,10 +1269,43 @@ public class AudioBridgeService extends Service {
         return cachedBatteryPct;
     }
 
+    boolean isWirelessIdleExpired(long nowMs) {
+        if (!isWirelessMode(currentMode) || connected) {
+            return false;
+        }
+        long since = disconnectedSinceMs;
+        return since > 0L && (nowMs - since) >= wirelessIdleTimeoutMs;
+    }
+
+    private boolean checkWirelessIdleTimeout(int gen) {
+        if (!isSessionActive(gen)) {
+            return true;
+        }
+        if (!isWirelessIdleExpired(SystemClock.elapsedRealtime())) {
+            return false;
+        }
+        if (idleTimeoutTriggered.compareAndSet(false, true)) {
+            Log.i(TAG, "Wireless idle timeout reached (" + wirelessIdleTimeoutMs + "ms), stopping bridge");
+            stopBridge();
+            notifyIdleTimeout();
+        }
+        return true;
+    }
+
     private void notifyConnected(boolean conn) {
         this.connected = conn;
+        if (conn) {
+            disconnectedSinceMs = 0L;
+        } else if (isWirelessMode(currentMode) && disconnectedSinceMs == 0L) {
+            disconnectedSinceMs = SystemClock.elapsedRealtime();
+        }
         BridgeCallback cb = callback;
         if (cb != null) cb.onConnectionChanged(conn);
+    }
+
+    private void notifyIdleTimeout() {
+        BridgeCallback cb = callback;
+        if (cb != null) cb.onIdleTimeout();
     }
 
     private void notifyLevel(float level) {
