@@ -251,12 +251,10 @@ struct AppState {
 
     // Controls
     std::vector<ControlLayout> controls;
-    HWND rbAuto = nullptr, rbUsb = nullptr, rbWifi = nullptr, rbWifiMic = nullptr, rbBt = nullptr;
     HWND cbBt = nullptr, cbOut = nullptr, cbLoop = nullptr;
     HWND slMic = nullptr, slSpk = nullptr;
     HWND lblMicVal = nullptr, lblSpkVal = nullptr;
     HWND chkGate = nullptr, chkEcho = nullptr, chkAutostart = nullptr;
-    HWND btnMute = nullptr, btnRefresh = nullptr, btnTray = nullptr;
 };
 
 AppState* g_app = nullptr;
@@ -506,9 +504,6 @@ void releaseHeaderGdi(AppState& app) {
         }
         DeleteDC(g.memDc);
         g.memDc = nullptr;
-    } else if (g.bmp) {
-        DeleteObject(g.bmp);
-        g.bmp = nullptr;
     }
     g.width = 0;
     g.height = 0;
@@ -799,29 +794,29 @@ void createUiControls(HWND hwnd, AppState& app) {
 
     // Mode Section (y = 160)
     mkLabel(18, 160, 440, 20, L"连接模式", true);
-    app.rbAuto = mkButton(ID_RADIO_AUTO, L"自动",
-                          WS_CHILD | WS_VISIBLE | WS_GROUP | WS_TABSTOP | BS_AUTORADIOBUTTON,
-                          16, 184, 54, 22);
-    app.rbUsb = mkButton(ID_RADIO_USB, L"USB 有线",
-                         WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON,
-                         74, 184, 82, 22);
-    app.rbWifi = mkButton(ID_RADIO_WIFI, L"Wi-Fi 项链",
+    HWND rbAuto = mkButton(ID_RADIO_AUTO, L"自动",
+                           WS_CHILD | WS_VISIBLE | WS_GROUP | WS_TABSTOP | BS_AUTORADIOBUTTON,
+                           16, 184, 54, 22);
+    HWND rbUsb = mkButton(ID_RADIO_USB, L"USB 有线",
                           WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON,
-                          160, 184, 92, 22);
-    app.rbWifiMic = mkButton(ID_RADIO_WIFI_MIC, L"Wi-Fi 无外放",
-                             WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON,
-                             256, 184, 106, 22);
-    app.rbBt = mkButton(ID_RADIO_BT, L"蓝牙纯麦",
-                        WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON,
-                        366, 184, 86, 22);
+                          74, 184, 82, 22);
+    HWND rbWifi = mkButton(ID_RADIO_WIFI, L"Wi-Fi 项链",
+                           WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON,
+                           160, 184, 92, 22);
+    HWND rbWifiMic = mkButton(ID_RADIO_WIFI_MIC, L"Wi-Fi 无外放",
+                              WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON,
+                              256, 184, 106, 22);
+    HWND rbBt = mkButton(ID_RADIO_BT, L"蓝牙纯麦",
+                         WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON,
+                         366, 184, 86, 22);
 
-    HWND activeModeRb = app.rbAuto;
+    HWND activeModeRb = rbAuto;
     switch (app.config.mode) {
-    case nomi::ModePref::Auto:      activeModeRb = app.rbAuto; break;
-    case nomi::ModePref::Usb:       activeModeRb = app.rbUsb; break;
-    case nomi::ModePref::Wifi:      activeModeRb = app.rbWifi; break;
-    case nomi::ModePref::WifiMic:   activeModeRb = app.rbWifiMic; break;
-    case nomi::ModePref::Bluetooth: activeModeRb = app.rbBt; break;
+    case nomi::ModePref::Auto:      activeModeRb = rbAuto; break;
+    case nomi::ModePref::Usb:       activeModeRb = rbUsb; break;
+    case nomi::ModePref::Wifi:      activeModeRb = rbWifi; break;
+    case nomi::ModePref::WifiMic:   activeModeRb = rbWifiMic; break;
+    case nomi::ModePref::Bluetooth: activeModeRb = rbBt; break;
     }
     SendMessageW(activeModeRb, BM_SETCHECK, BST_CHECKED, 0);
 
@@ -883,15 +878,15 @@ void createUiControls(HWND hwnd, AppState& app) {
     }
 
     // Bottom buttons (y = 460)
-    app.btnMute = mkButton(ID_BTN_MUTE, L"静音切换",
-                           WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
-                           18, 460, 140, 32);
-    app.btnRefresh = mkButton(ID_BTN_REFRESH, L"刷新设备",
-                              WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
-                              172, 460, 140, 32);
-    app.btnTray = mkButton(ID_BTN_TRAY, L"隐藏到托盘",
-                           WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
-                           326, 460, 140, 32);
+    mkButton(ID_BTN_MUTE, L"静音切换",
+             WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+             18, 460, 140, 32);
+    mkButton(ID_BTN_REFRESH, L"刷新设备",
+             WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+             172, 460, 140, 32);
+    mkButton(ID_BTN_TRAY, L"隐藏到托盘",
+             WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+             326, 460, 140, 32);
 }
 
 LRESULT drawCustomPushButton(const NMCUSTOMDRAW& cd, AppState& app) {
