@@ -148,9 +148,7 @@ void testBtAndUsbWorkerParking() {
         std::condition_variable cv;
 
         auto notifyBt = [&]() {
-            {
-                std::lock_guard<std::mutex> lk(mtx);
-            }
+            { std::lock_guard<std::mutex> lk(mtx); }
             cv.notify_all();
         };
 
@@ -220,9 +218,7 @@ void testBtAndUsbWorkerParking() {
         std::condition_variable cv;
 
         auto notifyUsb = [&]() {
-            {
-                std::lock_guard<std::mutex> lk(mtx);
-            }
+            { std::lock_guard<std::mutex> lk(mtx); }
             cv.notify_all();
         };
 
