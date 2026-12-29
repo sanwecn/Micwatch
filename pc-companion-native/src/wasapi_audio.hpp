@@ -26,9 +26,8 @@ namespace nomi {
 
 inline bool containsInsensitive(const std::wstring& hay, const std::wstring& needle) {
     if (needle.empty()) return true;
-    auto it = std::search(
-        hay.begin(), hay.end(), needle.begin(), needle.end(),
-        [](wchar_t a, wchar_t b) { return towlower(a) == towlower(b); });
+    auto it = std::search(hay.begin(), hay.end(), needle.begin(), needle.end(),
+                          [](wchar_t a, wchar_t b) { return towlower(a) == towlower(b); });
     return it != hay.end();
 }
 
@@ -61,9 +60,7 @@ class WasapiAudioSystem {
 public:
     using LoopbackCallback = std::function<void(const int16_t* pcm16k, size_t samples, float rms)>;
 
-    WasapiAudioSystem() {
-        loopbackWakeEvent_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-    }
+    WasapiAudioSystem() : loopbackWakeEvent_(CreateEventW(nullptr, FALSE, FALSE, nullptr)) {}
     ~WasapiAudioSystem() {
         stop();
         if (loopbackWakeEvent_) {
@@ -72,8 +69,7 @@ public:
         }
     }
 
-    void enumerateDevices(std::vector<AudioDeviceInfo>& outOutputs,
-                          std::vector<AudioDeviceInfo>& outLoopbacks,
+    void enumerateDevices(std::vector<AudioDeviceInfo>& outOutputs, std::vector<AudioDeviceInfo>& outLoopbacks,
                           bool& outVbCableFound) {
         outOutputs.clear();
         outLoopbacks.clear();
@@ -83,8 +79,9 @@ public:
         bool didInit = SUCCEEDED(hrCo);
 
         IMMDeviceEnumerator* enumerator = nullptr;
-        if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
-                                    __uuidof(IMMDeviceEnumerator), reinterpret_cast<void**>(&enumerator))) || !enumerator) {
+        if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, __uuidof(IMMDeviceEnumerator),
+                                    reinterpret_cast<void**>(&enumerator))) ||
+            !enumerator) {
             if (didInit) CoUninitialize();
             return;
         }
@@ -109,8 +106,8 @@ public:
                 info.name = getDeviceFriendlyName(dev);
                 info.isDefault = (info.id == defaultRenderId);
 
-                bool isVbCable = containsInsensitive(info.name, L"cable input")
-                              || containsInsensitive(info.name, L"vb-audio");
+                bool isVbCable =
+                    containsInsensitive(info.name, L"cable input") || containsInsensitive(info.name, L"vb-audio");
                 if (containsInsensitive(info.name, L"cable input")) {
                     outVbCableFound = true;
                 }
@@ -183,9 +180,8 @@ public:
     }
 
     // Feed incoming watch mic PCM16 mono into WASAPI output ring buffer (zero allocations)
-    void pushWatchMicPcm(const int16_t* pcm, size_t samples, uint32_t srcRate,
-                         bool isWirelessMode, float boost, bool noiseGate,
-                         float& outMicLevel) {
+    void pushWatchMicPcm(const int16_t* pcm, size_t samples, uint32_t srcRate, bool isWirelessMode, float boost,
+                         bool noiseGate, float& outMicLevel) {
         if (samples == 0) return;
         if (samples > 2048) samples = 2048;
 
@@ -231,8 +227,7 @@ private:
         if (wf->wFormatTag == WAVE_FORMAT_IEEE_FLOAT) return true;
         if (wf->wFormatTag == WAVE_FORMAT_EXTENSIBLE && wf->cbSize >= 22) {
             static constexpr GUID kSubtypeIeeeFloat = {
-                0x00000003, 0x0000, 0x0010, {0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71}
-            };
+                0x00000003, 0x0000, 0x0010, {0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71}};
             auto* wfe = reinterpret_cast<const WAVEFORMATEXTENSIBLE*>(wf);
             return IsEqualGUID(wfe->SubFormat, kSubtypeIeeeFloat) != 0;
         }
@@ -266,29 +261,29 @@ private:
 
             bool ok = false;
             if (SUCCEEDED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
-                                           __uuidof(IMMDeviceEnumerator), reinterpret_cast<void**>(&en))) && en) {
-                HRESULT hrDev = devId.empty()
-                    ? en->GetDefaultAudioEndpoint(eRender, eConsole, &dev)
-                    : en->GetDevice(devId.c_str(), &dev);
+                                           __uuidof(IMMDeviceEnumerator), reinterpret_cast<void**>(&en))) &&
+                en) {
+                HRESULT hrDev = devId.empty() ? en->GetDefaultAudioEndpoint(eRender, eConsole, &dev)
+                                              : en->GetDevice(devId.c_str(), &dev);
                 if (SUCCEEDED(hrDev) && dev) {
-                    if (SUCCEEDED(dev->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(&ac))) && ac) {
+                    if (SUCCEEDED(dev->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr,
+                                                reinterpret_cast<void**>(&ac))) &&
+                        ac) {
                         if (SUCCEEDED(ac->GetMixFormat(&wf)) && wf) {
                             REFERENCE_TIME defPeriod = 0, minPeriod = 0;
                             ac->GetDevicePeriod(&defPeriod, &minPeriod);
                             REFERENCE_TIME bufDur = (minPeriod > 0) ? minPeriod : 100000; // ~10ms low-latency shared
-                            HRESULT hrInit = ac->Initialize(
-                                AUDCLNT_SHAREMODE_SHARED,
-                                AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-                                bufDur, 0, wf, nullptr);
+                            HRESULT hrInit = ac->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                                                            bufDur, 0, wf, nullptr);
                             if (FAILED(hrInit)) {
                                 // Fallback to default period if driver requires exact default
-                                hrInit = ac->Initialize(
-                                    AUDCLNT_SHAREMODE_SHARED,
-                                    AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-                                    defPeriod, 0, wf, nullptr);
+                                hrInit = ac->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                                                        defPeriod, 0, wf, nullptr);
                             }
-                            if (SUCCEEDED(hrInit) && SUCCEEDED(ac->SetEventHandle(wakeEvt))
-                                && SUCCEEDED(ac->GetService(__uuidof(IAudioRenderClient), reinterpret_cast<void**>(&rc))) && rc) {
+                            if (SUCCEEDED(hrInit) && SUCCEEDED(ac->SetEventHandle(wakeEvt)) &&
+                                SUCCEEDED(
+                                    ac->GetService(__uuidof(IAudioRenderClient), reinterpret_cast<void**>(&rc))) &&
+                                rc) {
                                 ok = SUCCEEDED(ac->Start());
                             }
                         }
@@ -395,21 +390,23 @@ private:
             bool ok = false;
             bool useEventDriven = false;
             if (SUCCEEDED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
-                                           __uuidof(IMMDeviceEnumerator), reinterpret_cast<void**>(&en))) && en) {
-                HRESULT hrDev = devId.empty()
-                    ? en->GetDefaultAudioEndpoint(eRender, eConsole, &dev)
-                    : en->GetDevice(devId.c_str(), &dev);
+                                           __uuidof(IMMDeviceEnumerator), reinterpret_cast<void**>(&en))) &&
+                en) {
+                HRESULT hrDev = devId.empty() ? en->GetDefaultAudioEndpoint(eRender, eConsole, &dev)
+                                              : en->GetDevice(devId.c_str(), &dev);
                 if (SUCCEEDED(hrDev) && dev) {
-                    if (SUCCEEDED(dev->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(&ac))) && ac) {
+                    if (SUCCEEDED(dev->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr,
+                                                reinterpret_cast<void**>(&ac))) &&
+                        ac) {
                         if (SUCCEEDED(ac->GetMixFormat(&wf)) && wf) {
                             constexpr REFERENCE_TIME kLoopbackBufDur = 500000; // 50ms shared loopback buffer
                             HRESULT hrInit = E_FAIL;
                             if (captureEvt) {
                                 ResetEvent(captureEvt);
-                                hrInit = ac->Initialize(
-                                    AUDCLNT_SHAREMODE_SHARED,
-                                    AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-                                    kLoopbackBufDur, 0, wf, nullptr);
+                                hrInit =
+                                    ac->Initialize(AUDCLNT_SHAREMODE_SHARED,
+                                                   AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                                                   kLoopbackBufDur, 0, wf, nullptr);
                                 if (SUCCEEDED(hrInit)) {
                                     if (SUCCEEDED(ac->SetEventHandle(captureEvt))) {
                                         useEventDriven = true;
@@ -424,15 +421,16 @@ private:
                                 ac->Release();
                                 ac = nullptr;
                                 if (SUCCEEDED(dev->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr,
-                                                            reinterpret_cast<void**>(&ac))) && ac) {
-                                    hrInit = ac->Initialize(
-                                        AUDCLNT_SHAREMODE_SHARED,
-                                        AUDCLNT_STREAMFLAGS_LOOPBACK,
-                                        kLoopbackBufDur, 0, wf, nullptr);
+                                                            reinterpret_cast<void**>(&ac))) &&
+                                    ac) {
+                                    hrInit = ac->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK,
+                                                            kLoopbackBufDur, 0, wf, nullptr);
                                 }
                             }
-                            if (SUCCEEDED(hrInit) && ac
-                                && SUCCEEDED(ac->GetService(__uuidof(IAudioCaptureClient), reinterpret_cast<void**>(&cc))) && cc) {
+                            if (SUCCEEDED(hrInit) && ac &&
+                                SUCCEEDED(
+                                    ac->GetService(__uuidof(IAudioCaptureClient), reinterpret_cast<void**>(&cc))) &&
+                                cc) {
                                 ok = SUCCEEDED(ac->Start());
                             }
                         }
@@ -442,8 +440,8 @@ private:
 
             if (ok) {
                 if (!useEventDriven && !pollTimer) {
-                    pollTimer = CreateWaitableTimerExW(
-                        nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+                    pollTimer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                                                       TIMER_ALL_ACCESS);
                     if (!pollTimer) {
                         pollTimer = CreateWaitableTimerW(nullptr, FALSE, nullptr);
                     }
@@ -469,7 +467,7 @@ private:
 
                         if (useEventDriven) {
                             if (loopbackWakeEvent_) {
-                                HANDLE handles[2] = { loopbackWakeEvent_, captureEvt };
+                                HANDLE handles[2] = {loopbackWakeEvent_, captureEvt};
                                 DWORD waitRes = WaitForMultipleObjects(2, handles, FALSE, 60);
                                 if (waitRes == WAIT_OBJECT_0) {
                                     if (!loopbackRunning_.load() || loopbackReopen_.load()) break;
@@ -485,7 +483,7 @@ private:
                             dueTime.QuadPart = -50000LL; // 5ms relative wait in 100-ns units
                             if (SetWaitableTimer(pollTimer, &dueTime, 0, nullptr, nullptr, FALSE)) {
                                 if (loopbackWakeEvent_) {
-                                    HANDLE handles[2] = { loopbackWakeEvent_, pollTimer };
+                                    HANDLE handles[2] = {loopbackWakeEvent_, pollTimer};
                                     DWORD waitRes = WaitForMultipleObjects(2, handles, FALSE, 60);
                                     if (waitRes == WAIT_OBJECT_0) {
                                         CancelWaitableTimer(pollTimer);
@@ -545,15 +543,15 @@ private:
                             for (UINT32 f = 0; f < chunk; ++f) {
                                 float sum = 0.0f;
                                 uint16_t mixCh = std::min<uint16_t>(srcCh, 2);
-                                for (uint16_t c = 0; c < mixCh; ++c) sum += static_cast<float>(src[f * srcCh + c]) / 32768.0f;
+                                for (uint16_t c = 0; c < mixCh; ++c)
+                                    sum += static_cast<float>(src[f * srcCh + c]) / 32768.0f;
                                 monoIn[f] = sum / static_cast<float>(mixCh);
                             }
                         }
 
-                        size_t produced = downsampler.process(
-                            monoIn, chunk, srcRate,
-                            pcm16kBuf + pcmAccum, 1024 - pcmAccum, 16000,
-                            speakerGain.load(std::memory_order_relaxed));
+                        size_t produced =
+                            downsampler.process(monoIn, chunk, srcRate, pcm16kBuf + pcmAccum, 1024 - pcmAccum, 16000,
+                                                speakerGain.load(std::memory_order_relaxed));
                         pcmAccum += produced;
 
                         // Emit exact 20ms (320-sample) 16kHz frames
@@ -563,8 +561,10 @@ private:
                                 float v = static_cast<float>(pcm16kBuf[k]) / 32768.0f;
                                 sumSq += v * v;
                             }
-                            float rms = std::sqrt(sumSq / 320.0f);
-                            if (cb) cb(pcm16kBuf, 320, rms);
+                            if (cb) {
+                                float rms = std::sqrt(sumSq / 320.0f);
+                                cb(pcm16kBuf, 320, rms);
+                            }
                             lastEmitTick = GetTickCount64();
 
                             pcmAccum -= 320;

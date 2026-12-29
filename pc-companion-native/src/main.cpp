@@ -51,11 +51,11 @@ enum ControlIds : int {
 };
 
 // Dark monochrome NOMI palette
-constexpr COLORREF kColBg = RGB(11, 13, 16);       // #0B0D10
-constexpr COLORREF kColCard = RGB(20, 24, 31);     // #14181F
-constexpr COLORREF kColBorder = RGB(36, 43, 54);   // #242B36
-constexpr COLORREF kColText = RGB(234, 244, 255);  // #EAF4FF
-constexpr COLORREF kColSub = RGB(138, 148, 166);   // #8A94A6
+constexpr COLORREF kColBg = RGB(11, 13, 16);      // #0B0D10
+constexpr COLORREF kColCard = RGB(20, 24, 31);    // #14181F
+constexpr COLORREF kColBorder = RGB(36, 43, 54);  // #242B36
+constexpr COLORREF kColText = RGB(234, 244, 255); // #EAF4FF
+constexpr COLORREF kColSub = RGB(138, 148, 166);  // #8A94A6
 constexpr COLORREF kColOk = RGB(96, 224, 152);
 constexpr COLORREF kColWarn = RGB(240, 176, 80);
 
@@ -186,8 +186,8 @@ HICON createNomiIcon() {
 
 bool isAutostartEnabled() {
     HKEY hKey = nullptr;
-    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Run",
-                      0, KEY_READ, &hKey) != ERROR_SUCCESS) {
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Run", 0, KEY_READ, &hKey) !=
+        ERROR_SUCCESS) {
         return false;
     }
     DWORD type = 0, len = 0;
@@ -198,16 +198,15 @@ bool isAutostartEnabled() {
 
 void setAutostartEnabled(bool enable) {
     HKEY hKey = nullptr;
-    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Run",
-                      0, KEY_WRITE, &hKey) != ERROR_SUCCESS) {
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Run", 0, KEY_WRITE, &hKey) !=
+        ERROR_SUCCESS) {
         return;
     }
     if (enable) {
         wchar_t exePath[MAX_PATH]{};
         if (GetModuleFileNameW(nullptr, exePath, MAX_PATH) > 0) {
             std::wstring val = L"\"" + std::wstring(exePath) + L"\" --minimized";
-            RegSetValueExW(hKey, L"NomiWatchMic", 0, REG_SZ,
-                           reinterpret_cast<const BYTE*>(val.c_str()),
+            RegSetValueExW(hKey, L"NomiWatchMic", 0, REG_SZ, reinterpret_cast<const BYTE*>(val.c_str()),
                            static_cast<DWORD>((val.size() + 1) * sizeof(wchar_t)));
         }
     } else {
@@ -477,8 +476,8 @@ void drawStatusHeader(HDC hdc, const RECT& rc, AppState& app) {
     int r = 40;
     float breath = 0.5f + 0.5f * std::sin(app.animPhase * 2.2f);
     int ringBright = st.connected
-        ? static_cast<int>(185 + 65 * std::min(1.0f, app.smoothMic + app.smoothSpk + breath * 0.25f))
-        : static_cast<int>(70 + 35 * breath);
+                         ? static_cast<int>(185 + 65 * std::min(1.0f, app.smoothMic + app.smoothSpk + breath * 0.25f))
+                         : static_cast<int>(70 + 35 * breath);
     COLORREF ringCol = st.muted ? RGB(105, 112, 125) : RGB(ringBright, ringBright, std::min(255, ringBright + 10));
     int ringWidth = st.connected ? 3 : 2;
     if (!g.hPenRing || g.ringPenWidth != ringWidth || g.ringPenCol != ringCol) {
@@ -502,12 +501,14 @@ void drawStatusHeader(HDC hdc, const RECT& rc, AppState& app) {
     SelectObject(mem, penEye);
 
     int eyeH = st.muted ? 2 : static_cast<int>(10 + app.smoothMic * 7);
-    int eyeW = 5;
     int eyeY = cy - 2;
     if (st.muted) {
-        MoveToEx(mem, cx - 18, eyeY, nullptr); LineTo(mem, cx - 8, eyeY);
-        MoveToEx(mem, cx + 8, eyeY, nullptr); LineTo(mem, cx + 18, eyeY);
+        MoveToEx(mem, cx - 18, eyeY, nullptr);
+        LineTo(mem, cx - 8, eyeY);
+        MoveToEx(mem, cx + 8, eyeY, nullptr);
+        LineTo(mem, cx + 18, eyeY);
     } else {
+        int eyeW = 5;
         RoundRect(mem, cx - 14 - eyeW, eyeY - eyeH, cx - 14 + eyeW, eyeY + eyeH, 8, 8);
         RoundRect(mem, cx + 14 - eyeW, eyeY - eyeH, cx + 14 + eyeW, eyeY + eyeH, 8, 8);
     }
@@ -525,11 +526,10 @@ void drawStatusHeader(HDC hdc, const RECT& rc, AppState& app) {
     SetTextColor(mem, kColSub);
     wchar_t subBuf[256];
     if (st.connected) {
-        swprintf_s(subBuf, L"%s   |   电量 %d%%   |   缓冲 %.1f ms",
-                   st.detail.c_str(), st.battery >= 0 ? st.battery : 0, st.bufferMs);
+        swprintf_s(subBuf, L"%s   |   电量 %d%%   |   缓冲 %.1f ms", st.detail.c_str(),
+                   st.battery >= 0 ? st.battery : 0, st.bufferMs);
     } else {
-        swprintf_s(subBuf, L"%s   |   VB-Cable: %s",
-                   st.detail.c_str(), st.vbcableFound ? L"已就绪" : L"未检测到");
+        swprintf_s(subBuf, L"%s   |   VB-Cable: %s", st.detail.c_str(), st.vbcableFound ? L"已就绪" : L"未检测到");
     }
     RECT rSub{132, 48, w - 26, 68};
     DrawTextW(mem, subBuf, -1, &rSub, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
@@ -576,29 +576,24 @@ void drawStatusHeader(HDC hdc, const RECT& rc, AppState& app) {
 
 void createUiControls(HWND hwnd, AppState& app) {
     auto mkLabel = [&](int x, int y, int w, int h, const wchar_t* text, HFONT font = nullptr) {
-        HWND ctl = CreateWindowExW(0, L"STATIC", text, WS_CHILD | WS_VISIBLE | SS_LEFT,
-                                   x, y, w, h, hwnd, nullptr, app.hInst, nullptr);
+        HWND ctl = CreateWindowExW(0, L"STATIC", text, WS_CHILD | WS_VISIBLE | SS_LEFT, x, y, w, h, hwnd, nullptr,
+                                   app.hInst, nullptr);
         SendMessageW(ctl, WM_SETFONT, reinterpret_cast<WPARAM>(font ? font : app.hFont), TRUE);
         return ctl;
     };
 
     // Mode Section (y = 160)
     mkLabel(18, 160, 440, 20, L"连接模式", app.hFontBold);
-    app.rbAuto = CreateWindowExW(0, L"BUTTON", L"自动",
-        WS_CHILD | WS_VISIBLE | WS_GROUP | BS_AUTORADIOBUTTON,
-        16, 184, 54, 22, hwnd, reinterpret_cast<HMENU>(ID_RADIO_AUTO), app.hInst, nullptr);
-    app.rbUsb = CreateWindowExW(0, L"BUTTON", L"USB 有线",
-        WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON,
-        74, 184, 82, 22, hwnd, reinterpret_cast<HMENU>(ID_RADIO_USB), app.hInst, nullptr);
-    app.rbWifi = CreateWindowExW(0, L"BUTTON", L"Wi-Fi 项链",
-        WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON,
-        160, 184, 92, 22, hwnd, reinterpret_cast<HMENU>(ID_RADIO_WIFI), app.hInst, nullptr);
-    app.rbWifiMic = CreateWindowExW(0, L"BUTTON", L"Wi-Fi 无外放",
-        WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON,
-        256, 184, 106, 22, hwnd, reinterpret_cast<HMENU>(ID_RADIO_WIFI_MIC), app.hInst, nullptr);
-    app.rbBt = CreateWindowExW(0, L"BUTTON", L"蓝牙纯麦",
-        WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON,
-        366, 184, 86, 22, hwnd, reinterpret_cast<HMENU>(ID_RADIO_BT), app.hInst, nullptr);
+    app.rbAuto = CreateWindowExW(0, L"BUTTON", L"自动", WS_CHILD | WS_VISIBLE | WS_GROUP | BS_AUTORADIOBUTTON, 16, 184,
+                                 54, 22, hwnd, reinterpret_cast<HMENU>(ID_RADIO_AUTO), app.hInst, nullptr);
+    app.rbUsb = CreateWindowExW(0, L"BUTTON", L"USB 有线", WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON, 74, 184, 82, 22,
+                                hwnd, reinterpret_cast<HMENU>(ID_RADIO_USB), app.hInst, nullptr);
+    app.rbWifi = CreateWindowExW(0, L"BUTTON", L"Wi-Fi 项链", WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON, 160, 184, 92,
+                                 22, hwnd, reinterpret_cast<HMENU>(ID_RADIO_WIFI), app.hInst, nullptr);
+    app.rbWifiMic = CreateWindowExW(0, L"BUTTON", L"Wi-Fi 无外放", WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON, 256, 184,
+                                    106, 22, hwnd, reinterpret_cast<HMENU>(ID_RADIO_WIFI_MIC), app.hInst, nullptr);
+    app.rbBt = CreateWindowExW(0, L"BUTTON", L"蓝牙纯麦", WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON, 366, 184, 86, 22,
+                               hwnd, reinterpret_cast<HMENU>(ID_RADIO_BT), app.hInst, nullptr);
 
     for (HWND rb : {app.rbAuto, app.rbUsb, app.rbWifi, app.rbWifiMic, app.rbBt}) {
         SendMessageW(rb, WM_SETFONT, reinterpret_cast<WPARAM>(app.hFont), TRUE);
@@ -606,34 +601,41 @@ void createUiControls(HWND hwnd, AppState& app) {
     }
     HWND activeModeRb = app.rbAuto;
     switch (app.config.mode) {
-    case nomi::ModePref::Auto:      activeModeRb = app.rbAuto; break;
-    case nomi::ModePref::Usb:       activeModeRb = app.rbUsb; break;
-    case nomi::ModePref::Wifi:      activeModeRb = app.rbWifi; break;
-    case nomi::ModePref::WifiMic:   activeModeRb = app.rbWifiMic; break;
-    case nomi::ModePref::Bluetooth: activeModeRb = app.rbBt; break;
+    case nomi::ModePref::Auto:
+        activeModeRb = app.rbAuto;
+        break;
+    case nomi::ModePref::Usb:
+        activeModeRb = app.rbUsb;
+        break;
+    case nomi::ModePref::Wifi:
+        activeModeRb = app.rbWifi;
+        break;
+    case nomi::ModePref::WifiMic:
+        activeModeRb = app.rbWifiMic;
+        break;
+    case nomi::ModePref::Bluetooth:
+        activeModeRb = app.rbBt;
+        break;
     }
     SendMessageW(activeModeRb, BM_SETCHECK, BST_CHECKED, 0);
 
     // Bluetooth device selector (y = 214)
     mkLabel(18, 218, 96, 20, L"蓝牙手表设备:");
-    app.cbBt = CreateWindowExW(0, L"COMBOBOX", nullptr,
-        WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_VSCROLL,
-        118, 214, 348, 200, hwnd, reinterpret_cast<HMENU>(ID_COMBO_BT), app.hInst, nullptr);
+    app.cbBt = CreateWindowExW(0, L"COMBOBOX", nullptr, WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_VSCROLL, 118, 214,
+                               348, 200, hwnd, reinterpret_cast<HMENU>(ID_COMBO_BT), app.hInst, nullptr);
     SendMessageW(app.cbBt, WM_SETFONT, reinterpret_cast<WPARAM>(app.hFont), TRUE);
 
     // Audio routing section (y = 254)
     mkLabel(18, 252, 440, 20, L"音频路由 (原生 WASAPI)", app.hFontBold);
 
     mkLabel(18, 280, 96, 20, L"虚拟麦输出:");
-    app.cbOut = CreateWindowExW(0, L"COMBOBOX", nullptr,
-        WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_VSCROLL,
-        118, 276, 348, 240, hwnd, reinterpret_cast<HMENU>(ID_COMBO_OUT), app.hInst, nullptr);
+    app.cbOut = CreateWindowExW(0, L"COMBOBOX", nullptr, WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_VSCROLL, 118,
+                                276, 348, 240, hwnd, reinterpret_cast<HMENU>(ID_COMBO_OUT), app.hInst, nullptr);
     SendMessageW(app.cbOut, WM_SETFONT, reinterpret_cast<WPARAM>(app.hFont), TRUE);
 
     mkLabel(18, 314, 96, 20, L"电脑内录源:");
-    app.cbLoop = CreateWindowExW(0, L"COMBOBOX", nullptr,
-        WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_VSCROLL,
-        118, 310, 348, 240, hwnd, reinterpret_cast<HMENU>(ID_COMBO_LOOP), app.hInst, nullptr);
+    app.cbLoop = CreateWindowExW(0, L"COMBOBOX", nullptr, WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_VSCROLL, 118,
+                                 310, 348, 240, hwnd, reinterpret_cast<HMENU>(ID_COMBO_LOOP), app.hInst, nullptr);
     SendMessageW(app.cbLoop, WM_SETFONT, reinterpret_cast<WPARAM>(app.hFont), TRUE);
 
     // Gain sliders (y = 352)
@@ -643,9 +645,8 @@ void createUiControls(HWND hwnd, AppState& app) {
     swprintf_s(micBuf, L"%.1fx", app.config.micGain);
 
     mkLabel(18, 354, 96, 20, L"软件麦增益:");
-    app.slMic = CreateWindowExW(0, TRACKBAR_CLASSW, nullptr,
-        WS_CHILD | WS_VISIBLE | TBS_HORZ | TBS_NOTICKS,
-        118, 350, 285, 26, hwnd, reinterpret_cast<HMENU>(ID_SLIDER_MIC), app.hInst, nullptr);
+    app.slMic = CreateWindowExW(0, TRACKBAR_CLASSW, nullptr, WS_CHILD | WS_VISIBLE | TBS_HORZ | TBS_NOTICKS, 118, 350,
+                                285, 26, hwnd, reinterpret_cast<HMENU>(ID_SLIDER_MIC), app.hInst, nullptr);
     SendMessageW(app.slMic, TBM_SETRANGE, TRUE, MAKELPARAM(nomi::kMicSliderMin, nomi::kMicSliderMax));
     SendMessageW(app.slMic, TBM_SETPOS, TRUE, micPos);
     app.lblMicVal = mkLabel(410, 354, 56, 20, micBuf);
@@ -656,23 +657,20 @@ void createUiControls(HWND hwnd, AppState& app) {
     swprintf_s(spkBuf, L"%.1fx", app.config.speakerGain);
 
     mkLabel(18, 386, 96, 20, L"手表外放音量:");
-    app.slSpk = CreateWindowExW(0, TRACKBAR_CLASSW, nullptr,
-        WS_CHILD | WS_VISIBLE | TBS_HORZ | TBS_NOTICKS,
-        118, 382, 285, 26, hwnd, reinterpret_cast<HMENU>(ID_SLIDER_SPK), app.hInst, nullptr);
+    app.slSpk = CreateWindowExW(0, TRACKBAR_CLASSW, nullptr, WS_CHILD | WS_VISIBLE | TBS_HORZ | TBS_NOTICKS, 118, 382,
+                                285, 26, hwnd, reinterpret_cast<HMENU>(ID_SLIDER_SPK), app.hInst, nullptr);
     SendMessageW(app.slSpk, TBM_SETRANGE, TRUE, MAKELPARAM(nomi::kSpkSliderMin, nomi::kSpkSliderMax));
     SendMessageW(app.slSpk, TBM_SETPOS, TRUE, spkPos);
     app.lblSpkVal = mkLabel(410, 386, 56, 20, spkBuf);
 
     // Checkboxes (y = 422)
-    app.chkGate = CreateWindowExW(0, L"BUTTON", L"底噪门限",
-        WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
-        18, 422, 110, 22, hwnd, reinterpret_cast<HMENU>(ID_CHK_GATE), app.hInst, nullptr);
-    app.chkEcho = CreateWindowExW(0, L"BUTTON", L"防回声互锁 (Wi-Fi)",
-        WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
-        142, 422, 165, 22, hwnd, reinterpret_cast<HMENU>(ID_CHK_ECHO), app.hInst, nullptr);
-    app.chkAutostart = CreateWindowExW(0, L"BUTTON", L"开机自启(静默托盘)",
-        WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
-        318, 422, 152, 22, hwnd, reinterpret_cast<HMENU>(ID_CHK_AUTOSTART), app.hInst, nullptr);
+    app.chkGate = CreateWindowExW(0, L"BUTTON", L"底噪门限", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 18, 422, 110, 22,
+                                  hwnd, reinterpret_cast<HMENU>(ID_CHK_GATE), app.hInst, nullptr);
+    app.chkEcho = CreateWindowExW(0, L"BUTTON", L"防回声互锁 (Wi-Fi)", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 142,
+                                  422, 165, 22, hwnd, reinterpret_cast<HMENU>(ID_CHK_ECHO), app.hInst, nullptr);
+    app.chkAutostart =
+        CreateWindowExW(0, L"BUTTON", L"开机自启(静默托盘)", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 318, 422, 152, 22,
+                        hwnd, reinterpret_cast<HMENU>(ID_CHK_AUTOSTART), app.hInst, nullptr);
 
     for (HWND c : {app.chkGate, app.chkEcho, app.chkAutostart}) {
         SendMessageW(c, WM_SETFONT, reinterpret_cast<WPARAM>(app.hFont), TRUE);
@@ -689,15 +687,12 @@ void createUiControls(HWND hwnd, AppState& app) {
     }
 
     // Bottom buttons (y = 462)
-    app.btnMute = CreateWindowExW(0, L"BUTTON", L"静音切换",
-        WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-        18, 460, 140, 32, hwnd, reinterpret_cast<HMENU>(ID_BTN_MUTE), app.hInst, nullptr);
-    app.btnRefresh = CreateWindowExW(0, L"BUTTON", L"刷新设备",
-        WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-        172, 460, 140, 32, hwnd, reinterpret_cast<HMENU>(ID_BTN_REFRESH), app.hInst, nullptr);
-    app.btnTray = CreateWindowExW(0, L"BUTTON", L"隐藏到托盘",
-        WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-        326, 460, 140, 32, hwnd, reinterpret_cast<HMENU>(ID_BTN_TRAY), app.hInst, nullptr);
+    app.btnMute = CreateWindowExW(0, L"BUTTON", L"静音切换", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 18, 460, 140, 32,
+                                  hwnd, reinterpret_cast<HMENU>(ID_BTN_MUTE), app.hInst, nullptr);
+    app.btnRefresh = CreateWindowExW(0, L"BUTTON", L"刷新设备", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 172, 460, 140,
+                                     32, hwnd, reinterpret_cast<HMENU>(ID_BTN_REFRESH), app.hInst, nullptr);
+    app.btnTray = CreateWindowExW(0, L"BUTTON", L"隐藏到托盘", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 326, 460, 140, 32,
+                                  hwnd, reinterpret_cast<HMENU>(ID_BTN_TRAY), app.hInst, nullptr);
 
     for (HWND b : {app.btnMute, app.btnRefresh, app.btnTray}) {
         SendMessageW(b, WM_SETFONT, reinterpret_cast<WPARAM>(app.hFont), TRUE);
@@ -962,7 +957,8 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     }
 
     case WM_DEVICECHANGE: {
-        if (app && (wParam == DBT_DEVICEARRIVAL || wParam == DBT_DEVNODES_CHANGED || wParam == DBT_DEVICEREMOVECOMPLETE)) {
+        if (app &&
+            (wParam == DBT_DEVICEARRIVAL || wParam == DBT_DEVNODES_CHANGED || wParam == DBT_DEVICEREMOVECOMPLETE)) {
             app->engine.onSystemUsbOrPowerEvent();
         }
         return TRUE;
@@ -1033,15 +1029,14 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow) 
     app.hBrBg = CreateSolidBrush(kColBg);
     app.hBrCard = CreateSolidBrush(kColCard);
     initHeaderGdi(app);
-    app.hFont = CreateFontW(-14, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-                            OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-                            DEFAULT_PITCH | FF_SWISS, L"Microsoft YaHei UI");
-    app.hFontBold = CreateFontW(-15, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-                                OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-                                DEFAULT_PITCH | FF_SWISS, L"Microsoft YaHei UI");
-    app.hFontSmall = CreateFontW(-12, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-                                 OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-                                 DEFAULT_PITCH | FF_SWISS, L"Microsoft YaHei UI");
+    app.hFont = CreateFontW(-14, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+                            CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Microsoft YaHei UI");
+    app.hFontBold =
+        CreateFontW(-15, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+                    CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Microsoft YaHei UI");
+    app.hFontSmall =
+        CreateFontW(-12, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+                    CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Microsoft YaHei UI");
 
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof(wc);
@@ -1064,10 +1059,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow) 
     int sx = (GetSystemMetrics(SM_CXSCREEN) - winW) / 2;
     int sy = (GetSystemMetrics(SM_CYSCREEN) - winH) / 2;
 
-    app.hwnd = CreateWindowExW(
-        0, kWindowClass, L"Micwatch · Nomi Watch Mic",
-        style, sx, sy, winW, winH,
-        nullptr, nullptr, hInst, nullptr);
+    app.hwnd = CreateWindowExW(0, kWindowClass, L"Micwatch · Nomi Watch Mic", style, sx, sy, winW, winH, nullptr,
+                               nullptr, hInst, nullptr);
 
     app.configPath = nomi::getConfigDir() + L"\\config.ini";
     app.config = nomi::loadAppConfig(app.configPath);
@@ -1108,6 +1101,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow) 
     DeleteObject(app.hBrBg);
     DeleteObject(app.hBrCard);
     DestroyIcon(app.hIcon);
+    g_app = nullptr;
     if (hMutex) CloseHandle(hMutex);
     return 0;
 }

@@ -23,9 +23,7 @@ public:
     static constexpr size_t kCap = 32768;
     static constexpr size_t kMask = kCap - 1;
 
-    void clear() {
-        readIdx_.store(writeIdx_.load(std::memory_order_acquire), std::memory_order_release);
-    }
+    void clear() { readIdx_.store(writeIdx_.load(std::memory_order_acquire), std::memory_order_release); }
 
     size_t available() const {
         size_t w = writeIdx_.load(std::memory_order_acquire);
@@ -84,8 +82,8 @@ public:
         lastSample_ = 0.0f;
     }
 
-    float pull(AudioRingBuffer& rb, float* dstMono, size_t outCount,
-               uint32_t srcRate, uint32_t dstRate, float targetMs) {
+    float pull(AudioRingBuffer& rb, float* dstMono, size_t outCount, uint32_t srcRate, uint32_t dstRate,
+               float targetMs) {
         if (srcRate == 0 || dstRate == 0) {
             std::memset(dstMono, 0, outCount * sizeof(float));
             return 0.0f;
@@ -93,9 +91,9 @@ public:
 
         size_t avail = rb.available();
         double targetSamples = (static_cast<double>(srcRate) * targetMs) / 1000.0;
-        double primeSamples = std::max(64.0, targetSamples * 0.85);
 
         if (!primed_) {
+            double primeSamples = std::max(64.0, targetSamples * 0.85);
             if (static_cast<double>(avail) < primeSamples) {
                 // Smooth fade to zero while waiting / during DTX mute
                 for (size_t i = 0; i < outCount; ++i) {
@@ -172,13 +170,11 @@ public:
         phase_ = 0.0;
     }
 
-    size_t process(const float* inMono, size_t inCount, uint32_t srcRate,
-                   int16_t* outPcm16, size_t maxOut, uint32_t dstRate, float gain) {
+    size_t process(const float* inMono, size_t inCount, uint32_t srcRate, int16_t* outPcm16, size_t maxOut,
+                   uint32_t dstRate, float gain) {
         if (srcRate == 0 || dstRate == 0 || inCount == 0) return 0;
         // Exact 7-tap symmetric low-pass kernel (normalized sum = 1.0)
-        static constexpr float kTap[7] = {
-            -0.044f, 0.0f, 0.294f, 0.500f, 0.294f, 0.0f, -0.044f
-        };
+        static constexpr float kTap[7] = {-0.044f, 0.0f, 0.294f, 0.500f, 0.294f, 0.0f, -0.044f};
 
         double ratio = static_cast<double>(srcRate) / static_cast<double>(dstRate);
         size_t outIdx = 0;
@@ -197,9 +193,8 @@ public:
             if (phase_ >= ratio) {
                 phase_ -= ratio;
                 if (outIdx < maxOut) {
-                    float y = kTap[0] * hist_[0] + kTap[2] * hist_[2]
-                            + kTap[3] * hist_[3] + kTap[4] * hist_[4]
-                            + kTap[6] * hist_[6];
+                    float y = kTap[0] * hist_[0] + kTap[2] * hist_[2] + kTap[3] * hist_[3] + kTap[4] * hist_[4] +
+                              kTap[6] * hist_[6];
                     y = std::clamp(y * gain, -1.0f, 1.0f);
                     outPcm16[outIdx++] = static_cast<int16_t>(y * 32767.0f);
                 }

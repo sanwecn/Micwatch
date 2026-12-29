@@ -64,9 +64,8 @@ inline bool equalsInsensitive(const std::wstring& a, const std::wstring& b) {
 
 inline bool containsInsensitiveLocal(const std::wstring& hay, const std::wstring& needle) {
     if (needle.empty()) return true;
-    auto it = std::search(
-        hay.begin(), hay.end(), needle.begin(), needle.end(),
-        [](wchar_t a, wchar_t b) { return std::towlower(a) == std::towlower(b); });
+    auto it = std::search(hay.begin(), hay.end(), needle.begin(), needle.end(),
+                          [](wchar_t a, wchar_t b) { return std::towlower(a) == std::towlower(b); });
     return it != hay.end();
 }
 
@@ -74,11 +73,16 @@ inline bool containsInsensitiveLocal(const std::wstring& hay, const std::wstring
 
 inline const wchar_t* modePrefToString(ModePref mode) {
     switch (mode) {
-    case ModePref::Auto:      return L"auto";
-    case ModePref::Usb:       return L"usb";
-    case ModePref::Wifi:      return L"wifi";
-    case ModePref::WifiMic:   return L"wifi_mic";
-    case ModePref::Bluetooth: return L"bt";
+    case ModePref::Auto:
+        return L"auto";
+    case ModePref::Usb:
+        return L"usb";
+    case ModePref::Wifi:
+        return L"wifi";
+    case ModePref::WifiMic:
+        return L"wifi_mic";
+    case ModePref::Bluetooth:
+        return L"bt";
     }
     return L"auto";
 }
@@ -210,8 +214,7 @@ inline AppConfig loadAppConfig(const std::wstring& iniPath) {
     auto readKey = [&](const wchar_t* key, const wchar_t* defVal) -> std::wstring {
         wchar_t buf[512]{};
         DWORD len = GetPrivateProfileStringW(kSection, key, defVal, buf,
-                                             static_cast<DWORD>(sizeof(buf) / sizeof(buf[0])),
-                                             iniPath.c_str());
+                                             static_cast<DWORD>(sizeof(buf) / sizeof(buf[0])), iniPath.c_str());
         return std::wstring(buf, len);
     };
 
