@@ -8,8 +8,10 @@ public enum Mode {
     BLUETOOTH("蓝牙纯麦");
 
     public final String label;
+    public final String waitingLabel;
 
     Mode(String label) {
         this.label = label;
+        this.waitingLabel = label + " · 等待连接";
     }
 }

@@ -35,6 +35,7 @@ public class PowerAndUsbGuardTest {
 
     public static void main(String[] args) throws Exception {
         testUsbAutoSwitchOnlyWhenIdle();
+        testResumeFaceAnimationPolicy();
         testKeepScreenOnOnCreatePolicy();
         testSavedPreferencesAndMicGainClamping();
         testDiscoveryBackoffProgression();
@@ -59,6 +60,26 @@ public class PowerAndUsbGuardTest {
         assertTrue(!WatchPolicy.shouldAutoEnterUsb(Mode.USB),
                 "USB auto-switch must not re-enter when already in Mode.USB");
         System.out.println("PASS testUsbAutoSwitchOnlyWhenIdle");
+    }
+
+    private static void testResumeFaceAnimationPolicy() {
+        assertTrue(!WatchPolicy.shouldResumeFaceAnimation(null, false),
+                "Face animation must not resume when activeMode is null");
+        assertTrue(!WatchPolicy.shouldResumeFaceAnimation(Mode.NONE, false),
+                "Face animation must not resume when activeMode is Mode.NONE");
+        assertTrue(!WatchPolicy.shouldResumeFaceAnimation(Mode.WIFI, true),
+                "Face animation must not resume while RecoveryOverlayView is visible");
+        assertTrue(!WatchPolicy.shouldResumeFaceAnimation(Mode.USB, true),
+                "Face animation must not resume in USB mode while RecoveryOverlayView is visible");
+        assertTrue(WatchPolicy.shouldResumeFaceAnimation(Mode.USB, false),
+                "Face animation must resume in USB mode when recovery overlay is hidden");
+        assertTrue(WatchPolicy.shouldResumeFaceAnimation(Mode.WIFI, false),
+                "Face animation must resume in WIFI mode when recovery overlay is hidden");
+        assertTrue(WatchPolicy.shouldResumeFaceAnimation(Mode.WIFI_MIC, false),
+                "Face animation must resume in WIFI_MIC mode when recovery overlay is hidden");
+        assertTrue(WatchPolicy.shouldResumeFaceAnimation(Mode.BLUETOOTH, false),
+                "Face animation must resume in BLUETOOTH mode when recovery overlay is hidden");
+        System.out.println("PASS testResumeFaceAnimationPolicy");
     }
 
     private static void testKeepScreenOnOnCreatePolicy() {
