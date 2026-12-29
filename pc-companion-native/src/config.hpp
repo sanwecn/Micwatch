@@ -19,6 +19,7 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#include <aclapi.h>
 #else
 #include <arpa/inet.h>
 #endif
@@ -47,6 +48,7 @@ struct AppConfig {
     std::wstring wifiManualIp;
     uint16_t wifiUplinkPort = UDP_UPLINK_PORT;
     std::wstring wifiBindIp;
+    std::wstring wifiPskHex;
     float micGain = 1.0f;
     float speakerGain = 1.0f;
     bool noiseGate = false;
@@ -264,6 +266,25 @@ inline std::string wideAsciiToString(const std::wstring& s) {
     return out;
 }
 
+inline std::wstring parseOptionalWifiPskHex(const std::wstring& raw) {
+    std::wstring s = detail::trimWhitespace(raw);
+    if (s.size() != UDP_PSK_LEN * 2) return L"";
+    std::wstring normalized;
+    normalized.reserve(s.size());
+    for (wchar_t c : s) {
+        if (c >= L'0' && c <= L'9') {
+            normalized.push_back(c);
+        } else if (c >= L'a' && c <= L'f') {
+            normalized.push_back(c);
+        } else if (c >= L'A' && c <= L'F') {
+            normalized.push_back(static_cast<wchar_t>(c - L'A' + L'a'));
+        } else {
+            return L"";
+        }
+    }
+    return normalized;
+}
+
 inline int resolveBindAdapterSelection(const std::vector<NetAdapterInfo>& adapters, const std::wstring& preferredIp) {
     if (preferredIp.empty()) return 0; // Index 0 represents "Auto (0.0.0.0)"
     for (size_t i = 0; i < adapters.size(); ++i) {
@@ -332,6 +353,47 @@ inline int resolveBluetoothSelection(const std::vector<BtDeviceInfo>& btDevices,
 
 #ifdef _WIN32
 
+inline bool applyUserOnlyFileAcl(const std::wstring& filePath) {
+    if (filePath.empty()) return false;
+    HANDLE hToken = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &hToken)) {
+        return false;
+    }
+    DWORD needed = 0;
+    GetTokenInformation(hToken, TokenUser, nullptr, 0, &needed);
+    if (needed == 0) {
+        CloseHandle(hToken);
+        return false;
+    }
+    std::vector<uint8_t> buf(needed);
+    if (!GetTokenInformation(hToken, TokenUser, buf.data(), needed, &needed)) {
+        CloseHandle(hToken);
+        return false;
+    }
+    CloseHandle(hToken);
+
+    auto* tokenUser = reinterpret_cast<TOKEN_USER*>(buf.data());
+    EXPLICIT_ACCESSW ea{};
+    ea.grfAccessPermissions = GENERIC_ALL;
+    ea.grfAccessMode = SET_ACCESS;
+    ea.grfInheritance = NO_INHERITANCE;
+    ea.Trustee.TrusteeForm = TRUSTEE_IS_SID;
+    ea.Trustee.TrusteeType = TRUSTEE_IS_USER;
+    ea.Trustee.ptstrName = reinterpret_cast<LPWSTR>(tokenUser->User.Sid);
+
+    PACL newDacl = nullptr;
+    DWORD rc = SetEntriesInAclW(1, &ea, nullptr, &newDacl);
+    if (rc != ERROR_SUCCESS || !newDacl) {
+        return false;
+    }
+    std::wstring mutablePath = filePath;
+    rc = SetNamedSecurityInfoW(mutablePath.data(), SE_FILE_OBJECT,
+                               DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, nullptr, nullptr,
+                               newDacl, nullptr);
+    LocalFree(newDacl);
+    return rc == ERROR_SUCCESS;
+}
+
 inline AppConfig loadAppConfig(const std::wstring& iniPath) {
     AppConfig cfg;
     if (iniPath.empty()) return cfg;
@@ -352,6 +414,7 @@ inline AppConfig loadAppConfig(const std::wstring& iniPath) {
     cfg.wifiManualIp = parseOptionalIpv4OrDefault(readKey(L"wifi_manual_ip", L""));
     cfg.wifiUplinkPort = parseWifiPortOrDefault(readKey(L"wifi_uplink_port", L"19679"), UDP_UPLINK_PORT);
     cfg.wifiBindIp = parseOptionalIpv4OrDefault(readKey(L"wifi_bind_ip", L""));
+    cfg.wifiPskHex = parseOptionalWifiPskHex(readKey(L"wifi_psk", L""));
     cfg.micGain = parseFloatClamped(readKey(L"mic_gain", L"1.0"), 1.0f, kMicGainMin, kMicGainMax);
     cfg.speakerGain = parseFloatClamped(readKey(L"speaker_gain", L"1.0"), 1.0f, kSpkGainMin, kSpkGainMax);
     cfg.noiseGate = parseBoolOrDefault(readKey(L"noise_gate", L"0"), false);
@@ -383,12 +446,14 @@ inline void saveAppConfig(const std::wstring& iniPath, const AppConfig& cfg) {
     writeKey(L"wifi_manual_ip", cfg.wifiManualIp);
     writeKey(L"wifi_uplink_port", std::to_wstring(cfg.wifiUplinkPort));
     writeKey(L"wifi_bind_ip", cfg.wifiBindIp);
+    writeKey(L"wifi_psk", parseOptionalWifiPskHex(cfg.wifiPskHex));
     writeKey(L"mic_gain", formatGainValue(std::clamp(cfg.micGain, kMicGainMin, kMicGainMax)));
     writeKey(L"speaker_gain", formatGainValue(std::clamp(cfg.speakerGain, kSpkGainMin, kSpkGainMax)));
     writeKey(L"noise_gate", cfg.noiseGate ? L"1" : L"0");
     writeKey(L"echo_interlock", cfg.echoInterlock ? L"1" : L"0");
     writeKey(L"tray_notice_shown", cfg.trayNoticeShown ? L"1" : L"0");
     writeKey(L"flash_on_disconnect", cfg.flashOnDisconnect ? L"1" : L"0");
+    applyUserOnlyFileAcl(iniPath);
 }
 
 #endif // _WIN32

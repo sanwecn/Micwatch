@@ -77,7 +77,8 @@ enum ControlIds : int {
     ID_TRAY_SHOW = 201,
     ID_TRAY_MUTE = 202,
     ID_TRAY_EXIT = 203,
-    ID_TRAY_EXPORT_DIAG = 204
+    ID_TRAY_EXPORT_DIAG = 204,
+    ID_TRAY_RESET_PAIRING = 205
 };
 
 // Dark monochrome NOMI palette
@@ -545,6 +546,7 @@ void flushDirtyConfig(AppState& app) {
 }
 
 void applyWifiConfigToEngine(AppState& app) {
+    app.engine.setWifiPskHex(app.config.wifiPskHex);
     app.engine.setWifiConfig(nomi::wideAsciiToString(app.config.wifiManualIp), app.config.wifiUplinkPort,
                              nomi::wideAsciiToString(app.config.wifiBindIp));
 }
@@ -2130,6 +2132,7 @@ void showTrayMenu(AppState& app) {
     HMENU menu = CreatePopupMenu();
     AppendMenuW(menu, MF_STRING, ID_TRAY_SHOW, L"打开 Micwatch");
     AppendMenuW(menu, muteFlags, ID_TRAY_MUTE, muted ? L"取消静音" : L"静音麦克风");
+    AppendMenuW(menu, MF_STRING, ID_TRAY_RESET_PAIRING, L"重置 Wi-Fi 配对密钥");
     AppendMenuW(menu, MF_STRING, ID_TRAY_EXPORT_DIAG, L"导出诊断报告");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, ID_TRAY_EXIT, L"退出");
@@ -2523,6 +2526,16 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             exportDiagnosticsReport(*app);
             break;
 
+        case ID_TRAY_RESET_PAIRING: {
+            std::wstring newHex = app->engine.resetWifiPsk();
+            if (!newHex.empty()) {
+                app->config.wifiPskHex = newHex;
+                saveConfig(*app);
+                setValidationHint(*app, L"已重置 Wi-Fi 配对密钥，请连接 USB 底座完成自动配对");
+            }
+            break;
+        }
+
         case ID_BTN_TRAY:
             flushDirtyConfig(*app);
             hideToTray(*app);
@@ -2667,6 +2680,13 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow) 
 
     app.configPath = nomi::getConfigDir() + L"\\config.ini";
     app.config = nomi::loadAppConfig(app.configPath);
+    if (app.config.wifiPskHex.empty()) {
+        nomi::WifiPsk freshPsk{};
+        if (nomi::crypto::generatePsk(freshPsk)) {
+            app.config.wifiPskHex = nomi::crypto::toWideHex(freshPsk.data(), freshPsk.size());
+            nomi::saveAppConfig(app.configPath, app.config);
+        }
+    }
     const nomi::WindowLayout initialLayout = nomi::computeWindowLayout(app.config.mode, false);
 
     DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;

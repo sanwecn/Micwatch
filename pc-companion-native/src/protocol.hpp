@@ -20,12 +20,28 @@ constexpr uint8_t TYPE_MIC_AUDIO = 0x01;
 constexpr uint8_t TYPE_SPK_AUDIO = 0x02;
 constexpr uint8_t TYPE_CTRL = 0x03;
 constexpr uint8_t TYPE_HEARTBEAT = 0x04;
+constexpr uint8_t TYPE_PAIR_KEY = 0x05;
 
 constexpr uint8_t FLAG_MUTED = 0x01;
 constexpr uint8_t FLAG_DUPLEX = 0x02;
+constexpr uint8_t FLAG_ENCRYPTED = 0x04;
+
+// Authenticated Wi-Fi UDP packet layout (Encrypt-then-MAC):
+// [0] type, [1] flags, [2] batt, [3] srKhz, [4..7] sessionId (BE), [8..13] seq48 (BE)
+// followed by optional AEAD ciphertext + 16-byte GCM tag, followed by 16-byte truncated HMAC-SHA256 tag.
+constexpr size_t UDP_PSK_LEN = 32;
+constexpr size_t UDP_NONCE_LEN = 16;
+constexpr size_t UDP_HEADER_LEN = 14;
+constexpr size_t UDP_HMAC_TAG_LEN = 16;
+constexpr size_t UDP_GCM_TAG_LEN = 16;
+constexpr size_t UDP_GCM_IV_LEN = 12;
+constexpr size_t UDP_MIN_AUTH_PACKET_LEN = UDP_HEADER_LEN + UDP_HMAC_TAG_LEN;
+constexpr uint8_t UDP_DIR_WATCH_TO_PC = 0x01;
+constexpr uint8_t UDP_DIR_PC_TO_WATCH = 0x02;
 
 constexpr const char* DISCOVER_WATCH_PREFIX = "NOMI_WATCH_HELLO:";
 constexpr const char* DISCOVER_PC_PREFIX = "NOMI_PC_HERE:";
+constexpr const char* DISCOVER_PC_PROBE_PREFIX = "NOMI_PC_PROBE:";
 
 enum class ModePref : int {
     Auto = 0, // USB priority + Wi-Fi auto (follows watch duplex flag)

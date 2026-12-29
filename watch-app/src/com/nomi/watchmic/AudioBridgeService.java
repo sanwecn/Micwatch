@@ -13,6 +13,7 @@ import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
+import android.content.SharedPreferences;
 import android.media.AudioAttributes;
 import android.media.AudioFormat;
 import android.media.AudioManager;
@@ -44,6 +45,7 @@ import java.net.ServerSocket;
 import java.net.Socket;
 import java.net.SocketTimeoutException;
 import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
 import java.util.Enumeration;
 import java.util.Locale;
 import java.util.concurrent.ExecutorService;
@@ -51,6 +53,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * High-efficiency foreground audio bridge:
@@ -66,6 +69,8 @@ public class AudioBridgeService extends Service {
     private static final String CHANNEL_ID = "nomi_mic_channel";
     private static final int NOTIF_ID = 1001;
     private static final long DTX_HEARTBEAT_MS = 350L;
+    static final String PREFS_NAME = "nomi_watch_prefs";
+    static final String PREF_WIFI_PSK = "wifi_psk";
 
     static final float DEFAULT_MIC_GAIN = 24.0f;
     static final float MIC_GAIN_MIN = 6.0f;
@@ -145,6 +150,11 @@ public class AudioBridgeService extends Service {
     private volatile int wifiPeerUplinkPort = Protocol.UDP_UPLINK_PORT;
     private volatile String localWifiIp = "";
     private volatile long lastWifiPeerSeenMs = 0L;
+    private volatile byte[] wifiPsk;
+    private volatile byte[] wifiWatchNonce = WifiCrypto.generateNonce();
+    private volatile WifiCrypto.SessionKeys wifiSessionKeys;
+    private final WifiCrypto.ReplayWindow wifiDownlinkReplay = new WifiCrypto.ReplayWindow();
+    private final AtomicLong wifiUplinkSeq = new AtomicLong(0L);
 
     private final Object wifiPeerMonitor = new Object();
     private final Object wifiPlayerLock = new Object();
@@ -206,6 +216,7 @@ public class AudioBridgeService extends Service {
         } catch (Exception e) {
             Log.w(TAG, "Battery receiver register error: " + e.getMessage());
         }
+        loadWifiSharedSecretFromPrefs();
         createNotificationChannel();
     }
 
@@ -255,6 +266,91 @@ public class AudioBridgeService extends Service {
 
     public String getLocalWifiIp() {
         return localWifiIp;
+    }
+
+    public boolean hasWifiSharedSecret() {
+        byte[] psk = getOrLoadWifiSharedSecret();
+        return psk != null && psk.length == Protocol.UDP_PSK_LEN;
+    }
+
+    public void setWifiSharedSecret(byte[] psk) {
+        if (psk == null || psk.length != Protocol.UDP_PSK_LEN) {
+            return;
+        }
+        byte[] copy = Arrays.copyOf(psk, Protocol.UDP_PSK_LEN);
+        wifiPsk = copy;
+        persistWifiSharedSecret(WifiCrypto.toHex(copy));
+    }
+
+    public boolean pairWithCode(String pairingCode) {
+        byte[] derived = WifiCrypto.derivePskFromPairingCode(pairingCode);
+        if (derived == null) {
+            return false;
+        }
+        setWifiSharedSecret(derived);
+        clearWifiPeerState();
+        return true;
+    }
+
+    public void resetWifiSharedSecret() {
+        wifiPsk = null;
+        persistWifiSharedSecret(null);
+        clearWifiPeerState();
+        if (connected && (currentMode == Mode.WIFI || currentMode == Mode.WIFI_MIC)) {
+            notifyConnected(false);
+            notifyLevel(0f);
+        }
+    }
+
+    byte[] getOrLoadWifiSharedSecret() {
+        byte[] psk = wifiPsk;
+        if (psk != null && psk.length == Protocol.UDP_PSK_LEN) {
+            return psk;
+        }
+        loadWifiSharedSecretFromPrefs();
+        return wifiPsk;
+    }
+
+    private void loadWifiSharedSecretFromPrefs() {
+        try {
+            SharedPreferences prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+            if (prefs == null) return;
+            String hex = prefs.getString(PREF_WIFI_PSK, null);
+            byte[] decoded = WifiCrypto.fromHex(hex, Protocol.UDP_PSK_LEN);
+            if (decoded != null) {
+                wifiPsk = decoded;
+            }
+        } catch (Exception ignored) {}
+    }
+
+    private void persistWifiSharedSecret(String hexOrNull) {
+        try {
+            SharedPreferences prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+            if (prefs == null) return;
+            SharedPreferences.Editor ed = prefs.edit();
+            if (hexOrNull == null) {
+                ed.remove(PREF_WIFI_PSK);
+            } else {
+                ed.putString(PREF_WIFI_PSK, hexOrNull);
+            }
+            ed.apply();
+        } catch (Exception ignored) {}
+    }
+
+    byte[] getWifiWatchNonceCopy() {
+        byte[] n = wifiWatchNonce;
+        return (n != null) ? Arrays.copyOf(n, n.length) : null;
+    }
+
+    private void clearWifiPeerState() {
+        synchronized (wifiPeerMonitor) {
+            wifiPeerAddress = null;
+            wifiPeerUplinkPort = Protocol.UDP_UPLINK_PORT;
+            wifiSessionKeys = null;
+            wifiDownlinkReplay.reset();
+            wifiUplinkSeq.set(0L);
+            wifiWatchNonce = WifiCrypto.generateNonce();
+        }
     }
 
     public BridgeError getActiveError() {
@@ -487,8 +583,7 @@ public class AudioBridgeService extends Service {
 
         closeActiveSockets();
         interruptAllWorkers();
-        wifiPeerAddress = null;
-        wifiPeerUplinkPort = Protocol.UDP_UPLINK_PORT;
+        clearWifiPeerState();
         notifyLocalIp("");
         restoreAudioRouting();
         releaseLocks();
@@ -522,8 +617,7 @@ public class AudioBridgeService extends Service {
         interruptQuietly(usbSessionThread);
         interruptQuietly(downlinkThread);
         interruptQuietly(discoveryThread);
-        wifiPeerAddress = null;
-        wifiPeerUplinkPort = Protocol.UDP_UPLINK_PORT;
+        clearWifiPeerState();
 
         restoreAudioRouting();
         releaseLocks();
@@ -567,8 +661,7 @@ public class AudioBridgeService extends Service {
         workerThread = null;
         downlinkThread = null;
         discoveryThread = null;
-        wifiPeerAddress = null;
-        wifiPeerUplinkPort = Protocol.UDP_UPLINK_PORT;
+        clearWifiPeerState();
         notifyLocalIp("");
 
         restoreAudioRouting();
@@ -903,7 +996,13 @@ public class AudioBridgeService extends Service {
                     dis.readUnsignedByte();
                     int len = dis.readUnsignedShort();
                     if (len > 4096) break;
-                    if (len > 0) dis.skipBytes(len);
+                    if (type == Protocol.TYPE_PAIR_KEY && len == Protocol.UDP_PSK_LEN && sockRef instanceof Socket) {
+                        byte[] newPsk = new byte[Protocol.UDP_PSK_LEN];
+                        dis.readFully(newPsk);
+                        setWifiSharedSecret(newPsk);
+                    } else if (len > 0) {
+                        dis.skipBytes(len);
+                    }
                     lastPeerRxMs[0] = clockElapsedMs();
                     if (type == Protocol.TYPE_CTRL) {
                         handleControlFlags(flags);
@@ -1057,24 +1156,37 @@ public class AudioBridgeService extends Service {
         }
     }
 
-    private void onWifiPeerSeen(InetAddress addr, int advertisedUplinkPort, int gen) {
-        if (addr == null || !isSessionActive(gen)) return;
-        boolean wasDisconnected;
+    private boolean bindAuthenticatedWifiPeer(
+            InetAddress addr, int advertisedUplinkPort, WifiCrypto.SessionKeys session, int gen) {
+        if (addr == null || session == null || !isSessionActive(gen)) return false;
+        if (advertisedUplinkPort < 1024 || advertisedUplinkPort > 65535) return false;
         synchronized (wifiPeerMonitor) {
-            wasDisconnected = (wifiPeerAddress == null);
-            if (advertisedUplinkPort >= 1024 && advertisedUplinkPort <= 65535) {
-                // Write port BEFORE volatile wifiPeerAddress so uplink thread observes updated port
-                wifiPeerUplinkPort = advertisedUplinkPort;
+            // Lock wifiPeerAddress and wifiPeerUplinkPort while a session is already connected.
+            if (wifiPeerAddress != null) {
+                return false;
             }
+            wifiSessionKeys = session;
+            wifiDownlinkReplay.reset();
+            wifiUplinkSeq.set(0L);
+            // Write port & keys BEFORE volatile wifiPeerAddress so uplink/downlink threads observe them.
+            wifiPeerUplinkPort = advertisedUplinkPort;
             wifiPeerAddress = addr;
             lastWifiPeerSeenMs = clockElapsedMs();
-            if (wasDisconnected) {
-                wifiPeerMonitor.notifyAll();
-            }
+            wifiPeerMonitor.notifyAll();
         }
         acquireWifiLockIfActive(gen);
         if (!connected) {
             notifyConnected(true);
+        }
+        return true;
+    }
+
+    private void refreshWifiPeerLiveness(InetAddress addr, int gen) {
+        if (addr == null || !isSessionActive(gen)) return;
+        synchronized (wifiPeerMonitor) {
+            if (wifiPeerAddress != null && wifiPeerAddress.equals(addr)) {
+                lastWifiPeerSeenMs = clockElapsedMs();
+            }
         }
     }
 
@@ -1094,7 +1206,7 @@ public class AudioBridgeService extends Service {
         final int samples = Protocol.frameSamples(sampleRate, Protocol.WIRELESS_FRAME_MS);
         final int frameBytes = samples * 2;
         resetDspForRate(sampleRate, Protocol.WIRELESS_FRAME_MS);
-        wifiPeerUplinkPort = Protocol.UDP_UPLINK_PORT;
+        clearWifiPeerState();
         notifyLocalIp(resolveLocalIpv4Address());
 
         AudioRecord recorder = null;
@@ -1120,19 +1232,17 @@ public class AudioBridgeService extends Service {
             downlinkThread = new Thread(() -> runWifiDownlinkLoop(gen, duplex), "NomiWiFiDown");
             downlinkThread.start();
 
-            // Pre-allocated zero-GC uplink buffers & reusable DatagramPacket
+            // Pre-allocated uplink buffers & reusable DatagramPacket
             short[] pcmShorts = new short[samples];
-            byte[] audioPkt = new byte[6 + frameBytes];
-            audioPkt[0] = Protocol.TYPE_MIC_AUDIO;
-            audioPkt[3] = (byte) (sampleRate / 1000);
+            byte[] plainPcmBuf = new byte[frameBytes];
+            int maxAudioPktLen = Protocol.UDP_HEADER_LEN + frameBytes
+                    + Protocol.UDP_GCM_TAG_LEN + Protocol.UDP_HMAC_TAG_LEN;
+            byte[] audioPkt = new byte[maxAudioPktLen];
             DatagramPacket audioDp = new DatagramPacket(audioPkt, audioPkt.length);
 
-            byte[] hbPkt = new byte[6];
-            hbPkt[0] = Protocol.TYPE_HEARTBEAT;
-            hbPkt[3] = (byte) (sampleRate / 1000);
+            byte[] hbPkt = new byte[Protocol.UDP_MIN_AUTH_PACKET_LEN];
             DatagramPacket hbDp = new DatagramPacket(hbPkt, hbPkt.length);
 
-            int seq = 0;
             int battCounter = 0;
             byte battPct = (byte) getBatteryPercent();
             long lastDtxHbMs = 0L;
@@ -1236,13 +1346,14 @@ public class AudioBridgeService extends Service {
                 }
 
                 peer = wifiPeerAddress;
+                WifiCrypto.SessionKeys activeKeys = wifiSessionKeys;
                 long now = clockElapsedMs();
                 if (peer != null && (now - lastWifiPeerSeenMs) > wifiPeerTimeoutMs) {
                     synchronized (wifiPeerMonitor) {
                         if (wifiPeerAddress == peer && (now - lastWifiPeerSeenMs) > wifiPeerTimeoutMs) {
-                            wifiPeerAddress = null;
-                            wifiPeerUplinkPort = Protocol.UDP_UPLINK_PORT;
+                            clearWifiPeerState();
                             peer = null;
+                            activeKeys = null;
                         }
                     }
                     if (peer == null) {
@@ -1252,7 +1363,7 @@ public class AudioBridgeService extends Service {
                     }
                 }
 
-                if (peer == null) {
+                if (peer == null || activeKeys == null) {
                     // Peer timed out after 6.5s: immediately release audio hardware & Wi-Fi lock and pause DSP
                     releaseWifiRecorder(recorder);
                     recorder = null;
@@ -1281,11 +1392,17 @@ public class AudioBridgeService extends Service {
                     }
                     if ((now - lastDtxHbMs) >= DTX_HEARTBEAT_MS) {
                         lastDtxHbMs = now;
-                        seq = (seq + 1) & 0xFFFF;
-                        hbPkt[1] = flags;
-                        hbPkt[2] = battPct;
-                        hbPkt[4] = (byte) ((seq >> 8) & 0xFF);
-                        hbPkt[5] = (byte) (seq & 0xFF);
+                        long seq = wifiUplinkSeq.incrementAndGet();
+                        int hbLen = WifiCrypto.buildAuthenticatedHeaderOnlyPacket(
+                                activeKeys,
+                                Protocol.UDP_DIR_WATCH_TO_PC,
+                                Protocol.TYPE_HEARTBEAT,
+                                flags,
+                                battPct,
+                                (byte) (sampleRate / 1000),
+                                seq,
+                                hbPkt);
+                        hbDp.setData(hbPkt, 0, hbLen);
                         hbDp.setAddress(peer);
                         hbDp.setPort(wifiPeerUplinkPort);
                         try {
@@ -1299,14 +1416,23 @@ public class AudioBridgeService extends Service {
                 if (echoReleaseGain < 0.99f) {
                     echoReleaseGain = Math.min(1.0f, echoReleaseGain + 0.5f);
                 }
-                float micVis = processShortsToLeBytes(pcmShorts, samples, audioPkt, 6, micGain, echoReleaseGain);
+                float micVis = processShortsToLeBytes(pcmShorts, samples, plainPcmBuf, 0, micGain, echoReleaseGain);
                 notifyLevel(micVis);
 
-                seq = (seq + 1) & 0xFFFF;
-                audioPkt[1] = flags;
-                audioPkt[2] = battPct;
-                audioPkt[4] = (byte) ((seq >> 8) & 0xFF);
-                audioPkt[5] = (byte) (seq & 0xFF);
+                long seq = wifiUplinkSeq.incrementAndGet();
+                int pktLen = WifiCrypto.buildAuthenticatedAudioPacket(
+                        activeKeys,
+                        Protocol.UDP_DIR_WATCH_TO_PC,
+                        Protocol.TYPE_MIC_AUDIO,
+                        flags,
+                        battPct,
+                        (byte) (sampleRate / 1000),
+                        seq,
+                        plainPcmBuf,
+                        0,
+                        frameBytes,
+                        audioPkt);
+                audioDp.setData(audioPkt, 0, pktLen);
                 audioDp.setAddress(peer);
                 audioDp.setPort(wifiPeerUplinkPort);
                 try {
@@ -1364,10 +1490,31 @@ public class AudioBridgeService extends Service {
             try {
                 rx.setLength(rxBuf.length);
                 discSock.receive(rx);
+                // Ignore all discovery packets while a session is already connected (peer locked).
+                if (wifiPeerAddress != null) {
+                    continue;
+                }
                 String msg = new String(rx.getData(), 0, rx.getLength(), StandardCharsets.UTF_8);
-                if (msg.startsWith(Protocol.DISCOVER_PC_PREFIX)) {
-                    int advertisedPort = parseAdvertisedUplinkPort(msg, Protocol.UDP_UPLINK_PORT);
-                    onWifiPeerSeen(rx.getAddress(), advertisedPort, gen);
+                if (msg.startsWith(Protocol.DISCOVER_PC_PROBE_PREFIX)) {
+                    byte[] nonce = wifiWatchNonce;
+                    if (nonce != null) {
+                        String hello = WifiCrypto.formatWatchHello(getBatteryPercent(), 16, nonce);
+                        byte[] helloBytes = hello.getBytes(StandardCharsets.UTF_8);
+                        try {
+                            discSock.send(new DatagramPacket(
+                                    helloBytes, helloBytes.length, rx.getAddress(), rx.getPort()));
+                        } catch (IOException ignored) {}
+                    }
+                } else if (msg.startsWith(Protocol.DISCOVER_PC_PREFIX)) {
+                    byte[] psk = getOrLoadWifiSharedSecret();
+                    byte[] expectedNonce = wifiWatchNonce;
+                    WifiCrypto.HandshakeOffer offer =
+                            WifiCrypto.parseAndVerifyPcHere(msg, psk, expectedNonce);
+                    if (offer != null) {
+                        WifiCrypto.SessionKeys session = WifiCrypto.deriveSessionKeys(
+                                psk, offer.sessionId, offer.watchNonce, offer.pcNonce);
+                        bindAuthenticatedWifiPeer(rx.getAddress(), offer.uplinkPort, session, gen);
+                    }
                 }
             } catch (SocketTimeoutException ignored) {
             } catch (IOException e) {
@@ -1378,7 +1525,12 @@ public class AudioBridgeService extends Service {
 
     void sendDiscoveryBroadcast() {
         if (udpDiscoverySocket == null) return;
-        String payload = Protocol.DISCOVER_WATCH_PREFIX + getBatteryPercent() + ":16";
+        byte[] nonce = wifiWatchNonce;
+        if (nonce == null) {
+            nonce = WifiCrypto.generateNonce();
+            wifiWatchNonce = nonce;
+        }
+        String payload = WifiCrypto.formatWatchHello(getBatteryPercent(), 16, nonce);
         byte[] data = payload.getBytes(StandardCharsets.UTF_8);
         try {
             InetAddress globalBcast = InetAddress.getByName("255.255.255.255");
@@ -1407,9 +1559,11 @@ public class AudioBridgeService extends Service {
             setThreadPriorityQuietly(Process.THREAD_PRIORITY_URGENT_AUDIO);
         }
         byte[] rxBuf = new byte[2048];
+        byte[] plainPcm = new byte[1536];
+        WifiCrypto.DecodedPacket decoded = new WifiCrypto.DecodedPacket();
         DatagramPacket rx = new DatagramPacket(rxBuf, rxBuf.length);
         long lastAudioMs = 0L;
-        int lastSeq = -1;
+        long lastAudioSeq = 0L;
 
         while (isSessionActive(gen)) {
             DatagramSocket downSock = udpDownlinkSocket;
@@ -1418,32 +1572,47 @@ public class AudioBridgeService extends Service {
                 rx.setLength(rxBuf.length);
                 downSock.receive(rx);
                 int len = rx.getLength();
-                if (len < 6) continue;
+                if (len < Protocol.UDP_MIN_AUTH_PACKET_LEN) continue;
 
-                onWifiPeerSeen(rx.getAddress(), -1, gen);
+                InetAddress activePeer = wifiPeerAddress;
+                WifiCrypto.SessionKeys activeKeys = wifiSessionKeys;
+                if (activePeer == null || activeKeys == null) {
+                    continue;
+                }
+                if (!activePeer.equals(rx.getAddress())) {
+                    continue;
+                }
+                if (!WifiCrypto.verifyAndOpenPacket(
+                        activeKeys,
+                        wifiDownlinkReplay,
+                        Protocol.UDP_DIR_PC_TO_WATCH,
+                        rxBuf,
+                        len,
+                        plainPcm,
+                        decoded)) {
+                    continue;
+                }
+
+                refreshWifiPeerLiveness(rx.getAddress(), gen);
                 long nowMs = clockElapsedMs();
 
-                byte type = rxBuf[0];
-                byte flags = rxBuf[1];
-                int seq = ((rxBuf[4] & 0xFF) << 8) | (rxBuf[5] & 0xFF);
+                byte type = decoded.type;
+                byte flags = decoded.flags;
 
-                if (type == Protocol.TYPE_SPK_AUDIO && len > 6) {
+                if (type == Protocol.TYPE_SPK_AUDIO && decoded.payloadLen > 0) {
                     AudioTrack activePlayer = wifiPlayer;
                     if (!duplex || activePlayer == null) {
                         // Wi-Fi mic-only mode or player not ready: never play speaker audio or trigger echo interlock
                         continue;
                     }
-                    // Drop duplicate or out-of-order stale UDP audio packets
-                    if (lastSeq >= 0) {
-                        int diff = (short) (seq - lastSeq);
-                        if (diff <= 0 && diff > -64) {
-                            continue;
-                        }
+                    // Drop out-of-order stale audio frames (replay window already blocks duplicates)
+                    if (decoded.seq < lastAudioSeq) {
+                        continue;
                     }
-                    lastSeq = seq;
+                    lastAudioSeq = decoded.seq;
 
-                    int pcmLen = len - 6;
-                    float spkRms = computeSpkRms(rxBuf, 6, pcmLen);
+                    int pcmLen = decoded.payloadLen;
+                    float spkRms = computeSpkRms(plainPcm, 0, pcmLen);
                     lastSpkVis = spkRms > 0.015f
                             ? Math.min(1.0f, (float) Math.sqrt((spkRms - 0.015f) / 0.14f))
                             : 0f;
@@ -1453,7 +1622,7 @@ public class AudioBridgeService extends Service {
                     }
                     // Never hold wifiPlayerLock across AudioTrack.write so releaseWifiPlayer() can stop() immediately
                     try {
-                        activePlayer.write(rxBuf, 6, pcmLen, AudioTrack.WRITE_NON_BLOCKING);
+                        activePlayer.write(plainPcm, 0, pcmLen, AudioTrack.WRITE_NON_BLOCKING);
                     } catch (IllegalStateException ignored) {}
                     if (spkRms > 0.012f) {
                         lastSpkActiveMs = clockElapsedMs();
@@ -1590,7 +1759,7 @@ public class AudioBridgeService extends Service {
         throw (lastErr != null) ? lastErr : new IOException("UDP bind cancelled on port " + port);
     }
 
-    private AudioTrack createWifiAudioTrack(AudioAttributes attrs, AudioFormat format, int bufferSizeInBytes) {
+    AudioTrack createWifiAudioTrack(AudioAttributes attrs, AudioFormat format, int bufferSizeInBytes) {
         AudioTrack track = null;
         try {
             track = buildWifiAudioTrack(attrs, format, bufferSizeInBytes, AudioTrack.PERFORMANCE_MODE_LOW_LATENCY);
