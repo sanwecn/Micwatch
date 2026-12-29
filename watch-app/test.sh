@@ -2,31 +2,81 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-OUT_DIR="$SCRIPT_DIR/build/test-classes"
+SERVICE_OUT_DIR="$SCRIPT_DIR/build/test-classes-service"
+UI_OUT_DIR="$SCRIPT_DIR/build/test-classes-ui"
 
-rm -rf "$OUT_DIR"
-mkdir -p "$OUT_DIR"
+rm -rf "$SERVICE_OUT_DIR" "$UI_OUT_DIR"
+mkdir -p "$SERVICE_OUT_DIR" "$UI_OUT_DIR"
 
-JAVA_FILES=()
+# ==================== PHASE 1: Service & Policy JVM Tests ====================
+SERVICE_FILES=()
 while IFS= read -r file; do
-    JAVA_FILES+=("$file")
+    SERVICE_FILES+=("$file")
 done < <(find "$SCRIPT_DIR/test/stubs" -type f -name '*.java' | sort)
 
-JAVA_FILES+=(
+SERVICE_FILES+=(
     "$SCRIPT_DIR/src/com/nomi/watchmic/Mode.java"
     "$SCRIPT_DIR/src/com/nomi/watchmic/Protocol.java"
+    "$SCRIPT_DIR/src/com/nomi/watchmic/BridgeError.java"
+    "$SCRIPT_DIR/src/com/nomi/watchmic/WatchPolicy.java"
     "$SCRIPT_DIR/src/com/nomi/watchmic/AudioBridgeService.java"
 )
 
+SERVICE_TESTS=(
+    BatteryPercentTest
+    AudioBridgeServiceTeardownTest
+    PowerAndUsbGuardTest
+    AudioBridgeServiceErrorTest
+    WifiPairingTest
+)
+
+for test_name in "${SERVICE_TESTS[@]}"; do
+    SERVICE_FILES+=("$SCRIPT_DIR/test/com/nomi/watchmic/${test_name}.java")
+done
+
+echo "[1/11] Compiling watch-app service & policy JVM tests (JDK --release 8)..."
+javac --release 8 -encoding UTF-8 -d "$SERVICE_OUT_DIR" "${SERVICE_FILES[@]}"
+
+STEP=2
+for test_name in "${SERVICE_TESTS[@]}"; do
+    echo "[$STEP/11] Running ${test_name}..."
+    java -cp "$SERVICE_OUT_DIR" "com.nomi.watchmic.${test_name}"
+    STEP=$((STEP + 1))
+done
+
+# ==================== PHASE 2: UI, Renderer & Geometry JVM Tests ====================
+UI_FILES=()
 while IFS= read -r file; do
-    JAVA_FILES+=("$file")
-done < <(find "$SCRIPT_DIR/test/com" -type f -name '*.java' | sort)
+    UI_FILES+=("$file")
+done < <(find "$SCRIPT_DIR/test/stubs_ui" -type f -name '*.java' | sort)
 
-echo "[1/3] Compiling watch-app JVM tests (JDK --release 8)..."
-javac --release 8 -encoding UTF-8 -d "$OUT_DIR" "${JAVA_FILES[@]}"
+UI_FILES+=(
+    "$SCRIPT_DIR/src/com/nomi/watchmic/Mode.java"
+    "$SCRIPT_DIR/src/com/nomi/watchmic/Skin.java"
+    "$SCRIPT_DIR/src/com/nomi/watchmic/BloubCloudRenderer.java"
+    "$SCRIPT_DIR/src/com/nomi/watchmic/ModePickerView.java"
+    "$SCRIPT_DIR/src/com/nomi/watchmic/NomiFaceView.java"
+)
 
-echo "[2/3] Running BatteryPercentTest..."
-java -cp "$OUT_DIR" com.nomi.watchmic.BatteryPercentTest
+UI_TESTS=(
+    WatchLayoutGeometryTest
+    GestureHintLogicTest
+    BloubCloudRendererTest
+    ModePickerViewTest
+)
 
-echo "[3/3] Running AudioBridgeServiceTeardownTest..."
-java -cp "$OUT_DIR" com.nomi.watchmic.AudioBridgeServiceTeardownTest
+for test_name in "${UI_TESTS[@]}"; do
+    UI_FILES+=("$SCRIPT_DIR/test/com/nomi/watchmic/${test_name}.java")
+done
+
+echo "[$STEP/11] Compiling watch-app UI & geometry JVM tests (JDK --release 8)..."
+javac --release 8 -encoding UTF-8 -d "$UI_OUT_DIR" "${UI_FILES[@]}"
+STEP=$((STEP + 1))
+
+for test_name in "${UI_TESTS[@]}"; do
+    echo "[$STEP/11] Running ${test_name}..."
+    java -cp "$UI_OUT_DIR" "com.nomi.watchmic.${test_name}"
+    STEP=$((STEP + 1))
+done
+
+echo "ALL 9 WATCH-APP JVM TEST SUITES PASSED!"

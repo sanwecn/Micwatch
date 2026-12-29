@@ -1,7 +1,13 @@
 package android.content;
 
 public class IntentFilter {
-    public IntentFilter() {}
+    public final String action;
 
-    public IntentFilter(String action) {}
+    public IntentFilter() {
+        this.action = null;
+    }
+
+    public IntentFilter(String action) {
+        this.action = action;
+    }
 }
