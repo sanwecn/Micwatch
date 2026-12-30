@@ -88,6 +88,13 @@ inline bool hasPresentAdbUsbDevice() {
     return !listPresentAdbUsbDevicePaths().empty();
 }
 
+template <typename Fn> inline Fn getProcAddressTyped(HMODULE mod, const char* name) {
+    if (!mod) return nullptr;
+    FARPROC raw = GetProcAddress(mod, name);
+    if (!raw) return nullptr;
+    return reinterpret_cast<Fn>(reinterpret_cast<void*>(raw));
+}
+
 /**
  * Resets and drains the WinUSB Bulk IN/OUT pipes on all present Android ADB USB interfaces.
  * Fixes the Windows xHCI + adb 37.x (LIBADBUSB) DATA0/DATA1 toggle desync & stale-FIFO bug
@@ -133,16 +140,16 @@ inline int resetAllAdbWinUsbPipes() {
     using FnReadPipe = BOOL(WINAPI*)(void*, uint8_t, uint8_t*, ULONG, ULONG*, LPOVERLAPPED);
     using FnGetOvl = BOOL(WINAPI*)(void*, LPOVERLAPPED, ULONG*, BOOL);
 
-    auto pInit = reinterpret_cast<FnInit>(GetProcAddress(hWinUsb, "WinUsb_Initialize"));
-    auto pFree = reinterpret_cast<FnFree>(GetProcAddress(hWinUsb, "WinUsb_Free"));
-    auto pQueryIf = reinterpret_cast<FnQueryIf>(GetProcAddress(hWinUsb, "WinUsb_QueryInterfaceSettings"));
-    auto pQueryPipe = reinterpret_cast<FnQueryPipe>(GetProcAddress(hWinUsb, "WinUsb_QueryPipe"));
-    auto pSetPolicy = reinterpret_cast<FnSetPolicy>(GetProcAddress(hWinUsb, "WinUsb_SetPipePolicy"));
-    auto pResetPipe = reinterpret_cast<FnResetPipe>(GetProcAddress(hWinUsb, "WinUsb_ResetPipe"));
-    auto pAbortPipe = reinterpret_cast<FnAbortPipe>(GetProcAddress(hWinUsb, "WinUsb_AbortPipe"));
-    auto pWritePipe = reinterpret_cast<FnWritePipe>(GetProcAddress(hWinUsb, "WinUsb_WritePipe"));
-    auto pReadPipe = reinterpret_cast<FnReadPipe>(GetProcAddress(hWinUsb, "WinUsb_ReadPipe"));
-    auto pGetOvl = reinterpret_cast<FnGetOvl>(GetProcAddress(hWinUsb, "WinUsb_GetOverlappedResult"));
+    auto pInit = getProcAddressTyped<FnInit>(hWinUsb, "WinUsb_Initialize");
+    auto pFree = getProcAddressTyped<FnFree>(hWinUsb, "WinUsb_Free");
+    auto pQueryIf = getProcAddressTyped<FnQueryIf>(hWinUsb, "WinUsb_QueryInterfaceSettings");
+    auto pQueryPipe = getProcAddressTyped<FnQueryPipe>(hWinUsb, "WinUsb_QueryPipe");
+    auto pSetPolicy = getProcAddressTyped<FnSetPolicy>(hWinUsb, "WinUsb_SetPipePolicy");
+    auto pResetPipe = getProcAddressTyped<FnResetPipe>(hWinUsb, "WinUsb_ResetPipe");
+    auto pAbortPipe = getProcAddressTyped<FnAbortPipe>(hWinUsb, "WinUsb_AbortPipe");
+    auto pWritePipe = getProcAddressTyped<FnWritePipe>(hWinUsb, "WinUsb_WritePipe");
+    auto pReadPipe = getProcAddressTyped<FnReadPipe>(hWinUsb, "WinUsb_ReadPipe");
+    auto pGetOvl = getProcAddressTyped<FnGetOvl>(hWinUsb, "WinUsb_GetOverlappedResult");
 
     int resetCount = 0;
     if (pInit && pFree && pResetPipe) {
