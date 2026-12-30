@@ -51,7 +51,7 @@ Get-ChildItem -Path "pc-companion-native/tests" -Filter "*_test.cpp" | ForEach-O
 
 ### 2. Native Windows PC Companion (`pc-companion-native/dist/NomiWatchMic.exe`)
 
-Requires [LLVM-MinGW UCRT](https://github.com/mstorsjo/llvm-mingw) (`winget install --id MartinStorsjo.LLVM-MinGW.UCRT --exact`):
+Requires [LLVM-MinGW UCRT](https://github.com/mstorsjo/llvm-mingw) (`winget install --id MartinStorsjo.LLVM-MinGW.UCRT --exact`). `pc-companion-native/build.ps1` compiles with `-Wall -Wextra -Wno-unused-parameter -Werror` and fails on warnings:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File pc-companion-native/build.ps1
