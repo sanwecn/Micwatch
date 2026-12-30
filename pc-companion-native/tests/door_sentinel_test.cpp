@@ -5,6 +5,8 @@
 
 int main() {
     using namespace nomi;
+    // Exercise both active languages independently of the Windows display language.
+    setActiveLanguage(ResolvedLanguage::English);
 
     // 1. Wire parsing test (signed negative & positive deltaDeciPa)
     {
@@ -124,6 +126,10 @@ int main() {
         dryEv.deltaDeciPa = -48;
         assert(formatDoorWatchBannerUtf8(dryEv, false) == "DOOR -4.8Pa");
         assert(formatDoorWatchBannerUtf8(dryEv, true) == "TEST DOOR -4.8Pa");
+        setActiveLanguage(ResolvedLanguage::Chinese);
+        assert(formatDoorWatchBannerUtf8(dryEv) == "推门 -4.8Pa");
+        assert(formatDoorWatchBannerUtf8(dryEv, true) == "测试 推门 -4.8Pa");
+        setActiveLanguage(ResolvedLanguage::English);
     }
 
     // 7. TYPE_SENSOR_LIVE capability & watch-pause flags and SensorRowState resolution
