@@ -1125,6 +1125,8 @@ struct AppState {
     // Adaptive layout state (96-DPI logical coordinates, scaled to app.dpi)
     bool layoutInitialized = false;
     UINT layoutDpi = 96;
+    nomi::ResolvedLanguage layoutLanguage = nomi::ResolvedLanguage::English;
+    nomi::LayoutWidthHints layoutWidthHints;
     nomi::ModePref layoutMode = nomi::ModePref::Auto;
     bool layoutDuplexActive = false;
     bool layoutWifiPaired = false;
@@ -2011,9 +2013,9 @@ bool copyTextToClipboard(HWND hwnd, const std::wstring& text) {
 }
 
 std::wstring findDeviceNameById(const std::vector<nomi::AudioDeviceInfo>& devices, const std::wstring& id) {
-    if (id.empty()) return L"(Paused / None)";
+    if (id.empty()) return nomi::tr(nomi::StrId::DiagDevicePausedNone);
     auto it = std::find_if(devices.begin(), devices.end(), [&](const nomi::AudioDeviceInfo& d) { return d.id == id; });
-    return (it != devices.end()) ? it->name : L"(Unknown Device)";
+    return (it != devices.end()) ? it->name : nomi::tr(nomi::StrId::DiagDeviceUnknown);
 }
 
 void exportDiagnosticsReport(AppState& app) {
@@ -2023,8 +2025,8 @@ void exportDiagnosticsReport(AppState& app) {
     ctx.vbcableFound = st.vbcableFound;
     ctx.vbCableHealth = st.vbCableHealth;
     ctx.outputDeviceName = findDeviceNameById(app.outputs, app.activeOutputId);
-    ctx.loopbackDeviceName =
-        app.activeLoopbackId.empty() ? L"(System Default)" : findDeviceNameById(app.loopbacks, app.activeLoopbackId);
+    ctx.loopbackDeviceName = app.activeLoopbackId.empty() ? nomi::tr(nomi::StrId::DiagDeviceSystemDefault)
+                                                          : findDeviceNameById(app.loopbacks, app.activeLoopbackId);
     ctx.connected = st.connected;
     ctx.transport = st.transport;
     ctx.detail = st.detail;
@@ -2166,6 +2168,55 @@ RECT getMonitorWorkArea(HWND hwnd, const RECT* suggestedRect = nullptr) {
     return workArea;
 }
 
+nomi::LayoutWidthHints measureLayoutWidthHints(const AppState& app) {
+    nomi::LayoutWidthHints hints;
+    const UINT dpi = std::max<UINT>(96, app.dpi);
+    HWND dcWnd = app.hwnd;
+    HDC hdc = GetDC(dcWnd);
+    if (!hdc && dcWnd != nullptr) {
+        dcWnd = nullptr;
+        hdc = GetDC(nullptr);
+    }
+    if (!hdc) {
+        return hints;
+    }
+
+    auto measureLogicalTextW = [&](HFONT font, const wchar_t* text) -> int {
+        if (!font || !text || !*text) return 0;
+        HGDIOBJ prev = SelectObject(hdc, font);
+        RECT rc{};
+        DrawTextW(hdc, text, -1, &rc, DT_SINGLELINE | DT_CALCRECT);
+        if (prev && prev != HGDI_ERROR) SelectObject(hdc, prev);
+        const int physW = std::max(0, static_cast<int>(rc.right - rc.left));
+        return (physW * 96 + static_cast<int>(dpi) - 1) / static_cast<int>(dpi);
+    };
+
+    auto radioOrCheckW = [&](nomi::StrId id) -> int {
+        const int textW = measureLogicalTextW(app.hFont, nomi::tr(id));
+        return (textW > 0) ? (textW + 28) : 0;
+    };
+    auto smallBtnW = [&](nomi::StrId id) -> int {
+        const int textW = measureLogicalTextW(app.hFontSmall, nomi::tr(id));
+        return (textW > 0) ? (textW + 18) : 0;
+    };
+
+    hints.rbAutoW = radioOrCheckW(nomi::StrId::ModeAuto);
+    hints.rbUsbW = radioOrCheckW(nomi::StrId::ModeUsb);
+    hints.rbWifiW = radioOrCheckW(nomi::StrId::ModeWifi);
+    hints.rbWifiMicW = radioOrCheckW(nomi::StrId::ModeWifiMic);
+    hints.rbBtW = radioOrCheckW(nomi::StrId::ModeBt);
+
+    hints.btnSetupSoundSettingsW = smallBtnW(nomi::StrId::BannerSoundSettingsBtn);
+    hints.btnSetupVbRepairW = smallBtnW(nomi::StrId::BannerVbRepairBtn);
+
+    hints.chkEchoW = radioOrCheckW(nomi::StrId::ChkEchoInterlock);
+    hints.chkAutostartW = radioOrCheckW(nomi::StrId::ChkAutostart);
+    hints.chkMonitorW = radioOrCheckW(nomi::StrId::ChkLocalMonitor);
+
+    ReleaseDC(dcWnd, hdc);
+    return hints;
+}
+
 void applyAdaptiveLayout(AppState& app, bool force = false, const RECT* dpiSuggested = nullptr,
                          bool centerInWorkArea = false) {
     if (!app.hwnd) return;
@@ -2174,6 +2225,16 @@ void applyAdaptiveLayout(AppState& app, bool force = false, const RECT* dpiSugge
     const bool wifiMismatch = app.lastStatus.wifiKeyMismatch;
     const bool monitorEnabled = isLocalMonitorChecked(app);
     const nomi::SensorPanelConfig sensorCfg = currentSensorPanelConfig(app);
+    const nomi::ResolvedLanguage activeLang = nomi::getActiveLanguage();
+    const bool dpiChanged = (app.layoutDpi != app.dpi);
+    const bool langChanged = (app.layoutLanguage != activeLang);
+
+    if (dpiChanged) {
+        updateControlFontsForDpi(app, app.dpi);
+    }
+    if (!app.layoutInitialized || dpiChanged || langChanged || force) {
+        app.layoutWidthHints = measureLayoutWidthHints(app);
+    }
 
     const DWORD style = static_cast<DWORD>(GetWindowLongPtrW(app.hwnd, GWL_STYLE));
     const DWORD exStyle = static_cast<DWORD>(GetWindowLongPtrW(app.hwnd, GWL_EXSTYLE));
@@ -2193,9 +2254,9 @@ void applyAdaptiveLayout(AppState& app, bool force = false, const RECT* dpiSugge
         app.bannerCollapseUserOverride = false;
         app.bannerCollapsed = false;
     } else if (!app.bannerCollapseUserOverride) {
-        app.bannerCollapsed =
-            nomi::shouldDefaultBannerCollapsed(app.config.mode, duplex, expandedBanner, maxClientH, monitorEnabled,
-                                               wifiPaired, wifiMismatch, sensorCfg, app.showDevTelemetry);
+        app.bannerCollapsed = nomi::shouldDefaultBannerCollapsed(app.config.mode, duplex, expandedBanner, maxClientH,
+                                                                 monitorEnabled, wifiPaired, wifiMismatch, sensorCfg,
+                                                                 app.showDevTelemetry, app.layoutWidthHints);
     }
     const nomi::SetupBannerState nextBanner = nomi::computeSetupBannerState(
         app.config.mode, app.lastStatus.vbcableFound, app.lastStatus.adbMissing, app.bannerCollapsed,
@@ -2205,9 +2266,8 @@ void applyAdaptiveLayout(AppState& app, bool force = false, const RECT* dpiSugge
     bool watchAppBannerTextChanged =
         nextBanner.needWatchApp && (app.lastStatus.watchAppInstalling != app.lastBannerWatchAppInstalling ||
                                     app.lastStatus.watchAppInstallError != app.lastBannerWatchAppError);
-    bool dpiChanged = (app.layoutDpi != app.dpi);
 
-    if (!force && app.layoutInitialized && !dpiChanged && app.layoutMode == app.config.mode &&
+    if (!force && app.layoutInitialized && !dpiChanged && !langChanged && app.layoutMode == app.config.mode &&
         app.layoutDuplexActive == duplex && app.layoutMonitorEnabled == monitorEnabled &&
         app.layoutWifiPaired == wifiPaired && app.layoutWifiMismatch == wifiMismatch &&
         app.layoutShowTelemetry == app.showDevTelemetry && app.layoutSensorPanel == sensorCfg &&
@@ -2224,10 +2284,12 @@ void applyAdaptiveLayout(AppState& app, bool force = false, const RECT* dpiSugge
         return;
     }
 
-    const nomi::WindowLayout layout = nomi::computeWindowLayout(
-        app.config.mode, duplex, nextBanner, monitorEnabled, wifiPaired, wifiMismatch, sensorCfg, app.showDevTelemetry);
+    const nomi::WindowLayout layout =
+        nomi::computeWindowLayout(app.config.mode, duplex, nextBanner, monitorEnabled, wifiPaired, wifiMismatch,
+                                  sensorCfg, app.showDevTelemetry, app.layoutWidthHints);
     app.layoutInitialized = true;
     app.layoutDpi = app.dpi;
+    app.layoutLanguage = activeLang;
     app.layoutMode = app.config.mode;
     app.layoutDuplexActive = duplex;
     app.layoutWifiPaired = wifiPaired;
@@ -2242,10 +2304,6 @@ void applyAdaptiveLayout(AppState& app, bool force = false, const RECT* dpiSugge
     app.currentLayout = layout;
     app.headerDirty.reset();
     app.sensorDirty.reset();
-
-    if (dpiChanged) {
-        updateControlFontsForDpi(app, app.dpi);
-    }
 
     if (app.btnSetupToggle) {
         SetWindowTextW(app.btnSetupToggle,
@@ -3018,6 +3076,13 @@ void drawSensorTelemetryCard(HDC hdc, AppState& app) {
         } else {
             RECT r{x, y, x + bw, y + bh};
             FillRect(mem, &r, cache.gdiBrush(kind));
+            if (outlineIfHc && theme.highContrast) {
+                HGDIOBJ oldBrush = SelectObject(mem, GetStockObject(NULL_BRUSH));
+                HGDIOBJ oldPen = SelectObject(mem, cache.hPenBorder);
+                Rectangle(mem, r.left, r.top, r.right, r.bottom);
+                SelectObject(mem, oldPen);
+                SelectObject(mem, oldBrush);
+            }
         }
     };
 
@@ -3333,6 +3398,7 @@ void drawStatusHeader(HDC hdc, const RECT& rc, AppState& app) {
             addRoundedRectPath(*cache.gpScratchPath, static_cast<float>(bufBarX), static_cast<float>(bufBarY),
                                static_cast<float>(bufBarW), static_cast<float>(bufBarH), rad);
             gfx.FillPath(cache.gpTrackBrush.get(), cache.gpScratchPath.get());
+            if (theme.highContrast) gfx.DrawPath(cache.gpCardPen.get(), cache.gpScratchPath.get());
             if (bufFillW > 0) {
                 float drawW = std::min(static_cast<float>(bufBarW),
                                        std::max(static_cast<float>(bufFillW), static_cast<float>(bufBarH)));
@@ -3388,6 +3454,13 @@ void drawStatusHeader(HDC hdc, const RECT& rc, AppState& app) {
         if (st.connected) {
             RECT rTr{bufBarX, bufBarY, bufBarX + bufBarW, bufBarY + bufBarH};
             FillRect(mem, &rTr, cache.hBrTrack);
+            if (theme.highContrast) {
+                HGDIOBJ prevBrush = SelectObject(mem, GetStockObject(NULL_BRUSH));
+                HGDIOBJ prevPen = SelectObject(mem, cache.hPenBorder);
+                Rectangle(mem, rTr.left, rTr.top, rTr.right, rTr.bottom);
+                SelectObject(mem, prevPen);
+                SelectObject(mem, prevBrush);
+            }
             if (bufFillW > 0) {
                 RECT rFl{bufBarX, bufBarY, bufBarX + bufFillW, bufBarY + bufBarH};
                 HBRUSH hFl = effectiveMuted ? cache.hBrMicMuted : (bufHealthy ? cache.hBrBufOk : cache.hBrBufWarn);
@@ -3611,8 +3684,15 @@ void drawSetupBanner(HDC hdc, const RECT& rc, AppState& app) {
 
     int rowY = hdrH;
     if (app.bannerState.hasVbCableRow()) {
-        const bool twoButtons = app.bannerState.needVbRepair && app.bannerState.needSoundSettings;
-        const int maxTextX = scaleDpi(twoButtons ? 290 : 346, dpi);
+        int maxTextXLogical = 346;
+        if (app.currentLayout.showBannerVbRepair && app.currentLayout.btnSetupVbRepair.w > 0) {
+            maxTextXLogical = app.currentLayout.btnSetupVbRepair.x - 6;
+        } else if (app.currentLayout.showBannerSoundSettings && app.currentLayout.btnSetupSoundSettings.w > 0) {
+            maxTextXLogical = app.currentLayout.btnSetupSoundSettings.x - 6;
+        } else if (app.currentLayout.showBannerVbCable && app.currentLayout.btnSetupVbCable.w > 0) {
+            maxTextXLogical = app.currentLayout.btnSetupVbCable.x - 6;
+        }
+        const int maxTextX = scaleDpi(std::max(120, maxTextXLogical), dpi);
         const wchar_t* prefix = nomi::tr(nomi::StrId::BannerVbVirtualMicTitle);
         const wchar_t* highlight = nomi::tr(nomi::StrId::BannerVbCableMissing);
         const wchar_t* suffix = L"";
@@ -4094,6 +4174,7 @@ void applyLanguageChange(AppState& app, nomi::AppLanguage newLang) {
     app.sensorDirty.reset();
     app.trayTooltip.clear();
 
+    applyAdaptiveLayout(app, true);
     syncHotkeyActionButtons(app);
     syncUiFromStatus(app, true);
     if (app.hwnd) {
@@ -4224,10 +4305,16 @@ LRESULT drawCustomPushButton(const NMCUSTOMDRAW& cd, AppState& app, bool smallFo
 
     wchar_t text[128]{};
     GetWindowTextW(cd.hdr.hwndFrom, text, 128);
+    RECT rText = rc;
+    const int padX = scaleDpi(6, dpi);
+    if ((rText.right - rText.left) > padX * 2) {
+        rText.left += padX;
+        rText.right -= padX;
+    }
     SetBkMode(hdc, TRANSPARENT);
     SetTextColor(hdc, static_cast<COLORREF>(textCol));
     HGDIOBJ oldFont = SelectObject(hdc, smallFont ? app.hFontSmall : app.hFont);
-    DrawTextW(hdc, text, -1, &rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    DrawTextW(hdc, text, -1, &rText, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
     if (oldFont && oldFont != HGDI_ERROR) SelectObject(hdc, oldFont);
 
     return CDRF_SKIPDEFAULT;
@@ -4352,10 +4439,11 @@ LRESULT drawCustomRadioOrCheck(const NMCUSTOMDRAW& cd, AppState& app, bool isRad
     GetWindowTextW(cd.hdr.hwndFrom, text, 128);
     RECT rText = rc;
     rText.left = static_cast<LONG>(boxX + boxSize + scaleDpiF(6.0f, dpi));
+    rText.right = std::max(rText.left, rc.right - static_cast<LONG>(scaleDpi(4, dpi)));
     SetBkMode(hdc, TRANSPARENT);
     SetTextColor(hdc, static_cast<COLORREF>(textCol));
     HGDIOBJ oldFont = SelectObject(hdc, app.hFont);
-    DrawTextW(hdc, text, -1, &rText, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    DrawTextW(hdc, text, -1, &rText, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
     if (oldFont && oldFont != HGDI_ERROR) SelectObject(hdc, oldFont);
 
     // Draw keyboard focus cue only when Windows indicates keyboard cues should be shown
@@ -5504,7 +5592,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             break;
 
         case ID_TRAY_LAB_TEST_ALERT:
-            app->engine.sendDeskAlert(nomi::DESK_ALERT_SUCCESS, "Micwatch OK");
+            app->engine.sendDeskAlert(nomi::DESK_ALERT_SUCCESS, nomi::trUtf8(nomi::StrId::WatchAlertTestOk));
             break;
 
         case ID_TRAY_EXIT:
@@ -5641,11 +5729,12 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     swprintf_s(body, nomi::tr(nomi::StrId::BalloonRoomEqOkFmt), res->snrDb, res->gainsDb[0],
                                res->gainsDb[1], res->gainsDb[2], res->gainsDb[3]);
                     showTrayBalloon(*app, nomi::tr(nomi::StrId::BalloonRoomEqTitle), body, NIIF_INFO);
-                    app->engine.sendDeskAlert(nomi::DESK_ALERT_SUCCESS, "EQ Calibrated");
+                    app->engine.sendDeskAlert(nomi::DESK_ALERT_SUCCESS,
+                                              nomi::trUtf8(nomi::StrId::WatchAlertEqCalibrated));
                 } else {
                     showTrayBalloon(*app, nomi::tr(nomi::StrId::BalloonRoomEqTitle),
                                     nomi::tr(nomi::StrId::BalloonRoomEqFail), NIIF_WARNING);
-                    app->engine.sendDeskAlert(nomi::DESK_ALERT_ERROR, "EQ Cal Failed");
+                    app->engine.sendDeskAlert(nomi::DESK_ALERT_ERROR, nomi::trUtf8(nomi::StrId::WatchAlertEqFailed));
                 }
             }
             delete res;
