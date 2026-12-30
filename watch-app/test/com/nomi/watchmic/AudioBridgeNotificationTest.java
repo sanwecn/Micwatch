@@ -10,6 +10,7 @@ import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -41,6 +42,7 @@ public class AudioBridgeNotificationTest {
         testBuildNotificationStructureAndDynamicActions();
         testStartModePostsLiveFormattedForegroundNotification();
         testRefreshNotificationOnMuteAndConnectionTransitions();
+        testAsyncRefreshReChecksStateBeforeNotify();
         testOnStartCommandToggleMuteAndStopActions();
         testStaleIntentsIgnoredWhenIdleOrDestroying();
         testTeardownPathsNeverRepostNotification();
@@ -58,9 +60,9 @@ public class AudioBridgeNotificationTest {
             assertEquals(mode.label + " · 已静音",
                     AudioBridgeService.formatNotificationText(mode, true, true),
                     "Connected + muted should show muted status for " + mode);
-            assertEquals(mode.label + " · 已静音",
+            assertEquals(mode.label + " · 等待连接 (已静音)",
                     AudioBridgeService.formatNotificationText(mode, false, true),
-                    "Disconnected + muted should show muted status for " + mode);
+                    "Disconnected + muted should preserve waiting state for " + mode);
         }
         assertEquals(Mode.NONE.label,
                 AudioBridgeService.formatNotificationText(Mode.NONE, false, false),
@@ -152,12 +154,12 @@ public class AudioBridgeNotificationTest {
             assertEquals("静音", String.valueOf(initialNotif.actions.get(0).title),
                     "Initial unmuted notification should show 静音 action");
 
-            // Switching modes while muted preserves mute and posts muted notification immediately
+            // Switching modes while muted preserves mute and posts waiting+muted notification immediately
             service.setMuted(true);
             startInternal.invoke(service, Mode.WIFI);
             Notification switchedNotif = service.lastStartForegroundNotification;
-            assertEquals("Wi-Fi 项链 · 已静音", String.valueOf(switchedNotif.contentText),
-                    "Mode switch while muted should post live muted notification");
+            assertEquals("Wi-Fi 项链 · 等待连接 (已静音)", String.valueOf(switchedNotif.contentText),
+                    "Mode switch while muted and waiting should preserve waiting state");
             assertEquals("取消静音", String.valueOf(switchedNotif.actions.get(0).title),
                     "Mode switch while muted should show 取消静音 action");
         } finally {
@@ -170,10 +172,14 @@ public class AudioBridgeNotificationTest {
         TestAudioBridgeService service = new TestAudioBridgeService();
         try {
             activateSession(service, Mode.WIFI);
+            Thread callerThread = Thread.currentThread();
 
             invokeNotifyConnected(service, true);
+            drainControlExecutor(service);
             assertEquals(1, service.notificationManager.getNotifyCount(),
                     "notifyConnected(true) should refresh foreground notification");
+            assertTrue(service.notificationManager.getLastNotifyThread() != callerThread,
+                    "notifyConnected(true) must dispatch NotificationManager.notify off the caller thread");
             assertEquals(1001, service.notificationManager.getLastId(), "Should refresh NOTIF_ID");
             Notification n1 = service.notificationManager.getLastNotification();
             assertEquals("Wi-Fi 项链 · 采集中", String.valueOf(n1.contentText),
@@ -182,33 +188,103 @@ public class AudioBridgeNotificationTest {
                     "Unmuted notification should offer 静音 action");
 
             service.setMuted(true);
+            drainControlExecutor(service);
             assertEquals(2, service.notificationManager.getNotifyCount(),
                     "setMuted(true) should refresh foreground notification");
+            assertTrue(service.notificationManager.getLastNotifyThread() != callerThread,
+                    "setMuted(true) must dispatch NotificationManager.notify off the caller thread");
             Notification n2 = service.notificationManager.getLastNotification();
             assertEquals("Wi-Fi 项链 · 已静音", String.valueOf(n2.contentText),
                     "Muted notification should show muted status");
             assertEquals("取消静音", String.valueOf(n2.actions.get(0).title),
                     "Muted notification should offer 取消静音 action");
 
-            service.setMuted(false);
-            assertEquals(3, service.notificationManager.getNotifyCount(),
-                    "setMuted(false) should refresh foreground notification");
-            Notification n3 = service.notificationManager.getLastNotification();
-            assertEquals("Wi-Fi 项链 · 采集中", String.valueOf(n3.contentText),
-                    "Unmuting while connected should restore live capture text");
-            assertEquals("静音", String.valueOf(n3.actions.get(0).title),
-                    "Unmuting should restore 静音 action");
-
             invokeNotifyConnected(service, false);
+            drainControlExecutor(service);
+            assertEquals(3, service.notificationManager.getNotifyCount(),
+                    "notifyConnected(false) while muted should refresh foreground notification");
+            Notification n3 = service.notificationManager.getLastNotification();
+            assertEquals("Wi-Fi 项链 · 等待连接 (已静音)", String.valueOf(n3.contentText),
+                    "Disconnected + muted active session should show waiting + muted text");
+            assertEquals("取消静音", String.valueOf(n3.actions.get(0).title),
+                    "Muted waiting notification should keep 取消静音 action");
+
+            service.setMuted(false);
+            drainControlExecutor(service);
             assertEquals(4, service.notificationManager.getNotifyCount(),
-                    "notifyConnected(false) while active should refresh foreground notification");
+                    "setMuted(false) should refresh foreground notification");
             Notification n4 = service.notificationManager.getLastNotification();
             assertEquals(Mode.WIFI.waitingLabel, String.valueOf(n4.contentText),
-                    "Disconnected active session should show waitingLabel");
+                    "Disconnected + unmuted active session should show waitingLabel");
+            assertEquals("静音", String.valueOf(n4.actions.get(0).title),
+                    "Unmuting should restore 静音 action");
         } finally {
             shutdownService(service);
         }
         System.out.println("PASS testRefreshNotificationOnMuteAndConnectionTransitions");
+    }
+
+    private static void testAsyncRefreshReChecksStateBeforeNotify() throws Exception {
+        // 1. Queued refresh must be skipped if session stops before controlExecutor executes it
+        TestAudioBridgeService s1 = new TestAudioBridgeService();
+        try {
+            activateSession(s1, Mode.USB);
+            ExecutorService exec = (ExecutorService) getField(s1, "controlExecutor");
+            CountDownLatch entered = new CountDownLatch(1);
+            CountDownLatch release = new CountDownLatch(1);
+            exec.execute(() -> {
+                entered.countDown();
+                try {
+                    release.await(5, TimeUnit.SECONDS);
+                } catch (InterruptedException ignored) {}
+            });
+            assertTrue(entered.await(5, TimeUnit.SECONDS), "Blocker task should start on controlExecutor");
+
+            // Call notifyConnected(true) while controlExecutor is blocked: must return immediately without notify
+            invokeNotifyConnected(s1, true);
+            s1.setMuted(true);
+            assertEquals(0, s1.notificationManager.getNotifyCount(),
+                    "notifyConnected/setMuted must not call nm.notify synchronously on caller thread");
+
+            // Invalidate session before queued notification tasks run
+            Method signalStop = AudioBridgeService.class.getDeclaredMethod("signalStopNonBlocking");
+            signalStop.setAccessible(true);
+            signalStop.invoke(s1);
+
+            release.countDown();
+            drainControlExecutor(s1);
+            assertEquals(0, s1.notificationManager.getNotifyCount(),
+                    "Queued refresh must re-check active session state and skip nm.notify after stop");
+        } finally {
+            shutdownService(s1);
+        }
+
+        // 2. Queued refresh must be skipped if waitingForBluetooth becomes true before execution
+        TestAudioBridgeService s2 = new TestAudioBridgeService();
+        try {
+            activateSession(s2, Mode.BLUETOOTH);
+            ExecutorService exec = (ExecutorService) getField(s2, "controlExecutor");
+            CountDownLatch entered = new CountDownLatch(1);
+            CountDownLatch release = new CountDownLatch(1);
+            exec.execute(() -> {
+                entered.countDown();
+                try {
+                    release.await(5, TimeUnit.SECONDS);
+                } catch (InterruptedException ignored) {}
+            });
+            assertTrue(entered.await(5, TimeUnit.SECONDS), "Blocker task should start on controlExecutor");
+
+            invokeNotifyConnected(s2, true);
+            ((AtomicBoolean) getField(s2, "waitingForBluetooth")).set(true);
+
+            release.countDown();
+            drainControlExecutor(s2);
+            assertEquals(0, s2.notificationManager.getNotifyCount(),
+                    "Queued refresh must re-check waitingForBluetooth and skip nm.notify");
+        } finally {
+            shutdownService(s2);
+        }
+        System.out.println("PASS testAsyncRefreshReChecksStateBeforeNotify");
     }
 
     private static void testOnStartCommandToggleMuteAndStopActions() throws Exception {
@@ -216,6 +292,7 @@ public class AudioBridgeNotificationTest {
         try {
             activateSession(service, Mode.USB);
             invokeNotifyConnected(service, true);
+            drainControlExecutor(service);
             service.notificationManager.clear();
 
             List<Boolean> muteEvents = new ArrayList<>();
@@ -247,7 +324,8 @@ public class AudioBridgeNotificationTest {
             Intent muteIntent = new Intent(service, AudioBridgeService.class)
                     .setAction(AudioBridgeService.ACTION_TOGGLE_MUTE);
             int rc1 = service.onStartCommand(muteIntent, 0, 1);
-            assertEquals(Service.START_STICKY, rc1, "onStartCommand must return START_STICKY");
+            drainControlExecutor(service);
+            assertEquals(Service.START_STICKY, rc1, "ACTION_TOGGLE_MUTE must return START_STICKY");
             assertTrue(service.isMuted(), "ACTION_TOGGLE_MUTE should mute active session");
             assertEquals(1, muteEvents.size(), "Mute callback should fire once");
             assertTrue(muteEvents.get(0), "Mute callback should report true");
@@ -262,6 +340,7 @@ public class AudioBridgeNotificationTest {
 
             // 2. Toggle mute OFF via notification action intent
             service.onStartCommand(muteIntent, 0, 2);
+            drainControlExecutor(service);
             assertTrue(!service.isMuted(), "Second ACTION_TOGGLE_MUTE should unmute");
             assertEquals(2, muteEvents.size(), "Mute callback should fire twice");
             assertTrue(!muteEvents.get(1), "Second mute callback should report false");
@@ -276,19 +355,23 @@ public class AudioBridgeNotificationTest {
             Intent stopIntent = new Intent(service, AudioBridgeService.class)
                     .setAction(AudioBridgeService.ACTION_STOP_BRIDGE);
             int rc2 = service.onStartCommand(stopIntent, 0, 3);
-            assertEquals(Service.START_STICKY, rc2, "Stop action must return START_STICKY");
+            assertEquals(Service.START_NOT_STICKY, rc2, "Stop action must return START_NOT_STICKY");
             assertEquals(Mode.NONE, service.getCurrentMode(), "currentMode must reset to NONE");
             assertEquals(1, stopCallbackCount.get(), "onSessionStopped must be invoked once");
             assertEquals(Mode.USB, stoppedModeRef.get(), "onSessionStopped must receive previous active mode");
             assertEquals(Mode.NONE, modeObservedInStopCallback.get(),
                     "currentMode must already be Mode.NONE when onSessionStopped runs");
+
+            // Wait for enqueued stopBridgeInternal() and stopSelf(startId) to finish
+            drainControlExecutor(service);
             assertEquals(0, service.notificationManager.getNotifyCount(),
                     "Stopping via notification action must not re-post notification");
-
-            // Wait for enqueued stopBridgeInternal() to finish stopForeground
-            drainControlExecutor(service);
             assertTrue(service.stopForegroundCalls.get() >= 1,
                     "stopBridge must call stopForeground(STOP_FOREGROUND_REMOVE)");
+            assertEquals(1, service.stopSelfCalls.get(),
+                    "ACTION_STOP_BRIDGE must call stopSelf(startId) after teardown");
+            assertEquals(3, service.lastStopSelfStartId,
+                    "stopSelf must be invoked with the ACTION_STOP_BRIDGE startId");
         } finally {
             shutdownService(service);
         }
@@ -326,20 +409,30 @@ public class AudioBridgeNotificationTest {
                     "Actionless intent should return START_STICKY");
 
             // Stale mute and stop intents when idle (Mode.NONE, running=false)
-            service.onStartCommand(new Intent(service, AudioBridgeService.class)
-                    .setAction(AudioBridgeService.ACTION_TOGGLE_MUTE), 0, 3);
-            service.onStartCommand(new Intent(service, AudioBridgeService.class)
-                    .setAction(AudioBridgeService.ACTION_STOP_BRIDGE), 0, 4);
+            assertEquals(Service.START_STICKY,
+                    service.onStartCommand(new Intent(service, AudioBridgeService.class)
+                            .setAction(AudioBridgeService.ACTION_TOGGLE_MUTE), 0, 3),
+                    "Idle mute intent should return START_STICKY");
+            assertEquals(Service.START_NOT_STICKY,
+                    service.onStartCommand(new Intent(service, AudioBridgeService.class)
+                            .setAction(AudioBridgeService.ACTION_STOP_BRIDGE), 0, 4),
+                    "Idle stop intent should return START_NOT_STICKY");
+            drainControlExecutor(service);
 
             assertTrue(!service.isMuted(), "Stale mute intent when idle must not toggle mute");
             assertEquals(0, muteCallbacks.get(), "Stale mute intent must not fire callback");
             assertEquals(0, stopCallbacks.get(), "Stale stop intent must not fire callback");
+            assertEquals(1, service.stopSelfCalls.get(),
+                    "Idle ACTION_STOP_BRIDGE should call stopSelf(startId) to avoid leaving idle service alive");
+            assertEquals(4, service.lastStopSelfStartId,
+                    "Idle ACTION_STOP_BRIDGE should pass its startId to stopSelf");
             assertEquals(0, service.notificationManager.getNotifyCount(),
                     "Idle state must not post notifications");
 
             // Direct setMuted / notifyConnected when idle must not post notification
             service.setMuted(true);
             invokeNotifyConnected(service, true);
+            drainControlExecutor(service);
             assertEquals(0, service.notificationManager.getNotifyCount(),
                     "State setters when idle must not post notifications");
 
@@ -348,14 +441,21 @@ public class AudioBridgeNotificationTest {
             ((AtomicBoolean) getField(service, "destroying")).set(true);
             muteCallbacks.set(0);
             stopCallbacks.set(0);
+            service.stopSelfCalls.set(0);
             service.notificationManager.clear();
 
-            service.onStartCommand(new Intent(service, AudioBridgeService.class)
-                    .setAction(AudioBridgeService.ACTION_TOGGLE_MUTE), 0, 5);
-            service.onStartCommand(new Intent(service, AudioBridgeService.class)
-                    .setAction(AudioBridgeService.ACTION_STOP_BRIDGE), 0, 6);
+            assertEquals(Service.START_STICKY,
+                    service.onStartCommand(new Intent(service, AudioBridgeService.class)
+                            .setAction(AudioBridgeService.ACTION_TOGGLE_MUTE), 0, 5),
+                    "Mute intent during destroy should return START_STICKY");
+            assertEquals(Service.START_NOT_STICKY,
+                    service.onStartCommand(new Intent(service, AudioBridgeService.class)
+                            .setAction(AudioBridgeService.ACTION_STOP_BRIDGE), 0, 6),
+                    "Stop intent during destroy should return START_NOT_STICKY");
+            drainControlExecutor(service);
             assertEquals(0, muteCallbacks.get(), "Mute intent during destroy must be ignored");
             assertEquals(0, stopCallbacks.get(), "Stop intent during destroy must be ignored");
+            assertEquals(0, service.stopSelfCalls.get(), "Stop intent during destroy must not call stopSelf");
             assertEquals(0, service.notificationManager.getNotifyCount(),
                     "Destroy state must not post notifications");
         } finally {
@@ -371,6 +471,7 @@ public class AudioBridgeNotificationTest {
             int gen = activateSession(s1, Mode.WIFI);
             s1.notificationManager.clear();
             s1.failSession(gen, BridgeError.NETWORK_BIND_FAILED);
+            drainControlExecutor(s1);
             assertEquals(0, s1.notificationManager.getNotifyCount(),
                     "failSession teardown must not re-post notification");
         } finally {
@@ -385,6 +486,7 @@ public class AudioBridgeNotificationTest {
             Method cleanup = AudioBridgeService.class.getDeclaredMethod("cleanupOnWorkerExit", int.class);
             cleanup.setAccessible(true);
             cleanup.invoke(s2, gen);
+            drainControlExecutor(s2);
             assertEquals(0, s2.notificationManager.getNotifyCount(),
                     "cleanupOnWorkerExit teardown must not re-post notification");
         } finally {
@@ -399,6 +501,7 @@ public class AudioBridgeNotificationTest {
             Method stopInternal = AudioBridgeService.class.getDeclaredMethod("stopBridgeInternal");
             stopInternal.setAccessible(true);
             stopInternal.invoke(s3);
+            drainControlExecutor(s3);
             assertEquals(0, s3.notificationManager.getNotifyCount(),
                     "stopBridgeInternal teardown must not re-post notification");
         } finally {
@@ -414,6 +517,7 @@ public class AudioBridgeNotificationTest {
                     "enterBluetoothWaitingState", int.class, android.bluetooth.BluetoothAdapter.class);
             enterBtWait.setAccessible(true);
             enterBtWait.invoke(s4, gen, null);
+            drainControlExecutor(s4);
             assertEquals(0, s4.notificationManager.getNotifyCount(),
                     "enterBluetoothWaitingState must not re-post notification after stopForeground");
             assertTrue(s4.stopForegroundCalls.get() >= 1,

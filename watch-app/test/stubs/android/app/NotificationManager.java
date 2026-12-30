@@ -8,12 +8,14 @@ public class NotificationManager {
 
     public final List<Integer> postedIds = new ArrayList<>();
     public final List<Notification> postedNotifications = new ArrayList<>();
+    public final List<Thread> notifyThreads = new ArrayList<>();
 
     public void createNotificationChannel(NotificationChannel channel) {}
 
     public synchronized void notify(int id, Notification notification) {
         postedIds.add(id);
         postedNotifications.add(notification);
+        notifyThreads.add(Thread.currentThread());
     }
 
     public synchronized int getNotifyCount() {
@@ -34,8 +36,16 @@ public class NotificationManager {
         return postedIds.get(postedIds.size() - 1);
     }
 
+    public synchronized Thread getLastNotifyThread() {
+        if (notifyThreads.isEmpty()) {
+            return null;
+        }
+        return notifyThreads.get(notifyThreads.size() - 1);
+    }
+
     public synchronized void clear() {
         postedIds.clear();
         postedNotifications.clear();
+        notifyThreads.clear();
     }
 }

@@ -256,23 +256,30 @@ public class AudioBridgeService extends Service {
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
-        if (intent != null && !destroying.get()) {
-            String action = intent.getAction();
-            if (ACTION_TOGGLE_MUTE.equals(action)) {
-                if (running.get() && currentMode != null && currentMode != Mode.NONE) {
-                    toggleMute();
-                }
-            } else if (ACTION_STOP_BRIDGE.equals(action)) {
-                Mode stoppedMode = currentMode;
-                if (running.get() && stoppedMode != null && stoppedMode != Mode.NONE) {
-                    signalStopNonBlocking();
-                    stopBridge();
-                    BridgeCallback cb = callback;
-                    if (cb != null) {
-                        cb.onSessionStopped(stoppedMode);
-                    }
-                }
+        String action = (intent != null) ? intent.getAction() : null;
+        if (destroying.get()) {
+            return ACTION_STOP_BRIDGE.equals(action) ? START_NOT_STICKY : START_STICKY;
+        }
+        if (ACTION_TOGGLE_MUTE.equals(action)) {
+            if (running.get() && currentMode != null && currentMode != Mode.NONE) {
+                toggleMute();
             }
+            return START_STICKY;
+        }
+        if (ACTION_STOP_BRIDGE.equals(action)) {
+            Mode stoppedMode = currentMode;
+            if (running.get() && stoppedMode != null && stoppedMode != Mode.NONE) {
+                signalStopNonBlocking();
+                stopBridge();
+                enqueueStopSelfIfIdle(startId);
+                BridgeCallback cb = callback;
+                if (cb != null) {
+                    cb.onSessionStopped(stoppedMode);
+                }
+            } else if (!running.get() && (stoppedMode == null || stoppedMode == Mode.NONE)) {
+                stopSelf(startId);
+            }
+            return START_NOT_STICKY;
         }
         return START_STICKY;
     }
@@ -492,6 +499,18 @@ public class AudioBridgeService extends Service {
         }
     }
 
+    private void enqueueStopSelfIfIdle(final int startId) {
+        if (destroying.get() || controlExecutor.isShutdown()) return;
+        try {
+            controlExecutor.execute(() -> {
+                if (!destroying.get() && !running.get()
+                        && (currentMode == null || currentMode == Mode.NONE)) {
+                    stopSelf(startId);
+                }
+            });
+        } catch (RejectedExecutionException ignored) {}
+    }
+
     /**
      * Drops any stale/half-open USB client socket immediately (e.g. on USB unplug/replug)
      * without tearing down the USB LocalServerSocket accept loop.
@@ -534,7 +553,9 @@ public class AudioBridgeService extends Service {
             cb.onWifiDuplexChanged(wifiDuplexActive);
         }
 
-        startForeground(NOTIF_ID, buildNotification(formatNotificationText(mode, connected, muted)));
+        boolean isMuted = muted;
+        startForeground(NOTIF_ID, buildNotification(
+                formatNotificationText(mode, connected, isMuted), isMuted));
         acquireWakeLockIfActive(gen);
 
         if (mode == Mode.USB) {
@@ -2319,28 +2340,44 @@ public class AudioBridgeService extends Service {
         if (mode == null || mode == Mode.NONE) {
             return Mode.NONE.label;
         }
-        if (isMuted) {
-            return mode.label + " · 已静音";
-        }
         if (isConnected) {
-            return mode.label + " · 采集中";
+            return isMuted ? (mode.label + " · 已静音") : (mode.label + " · 采集中");
         }
-        return mode.waitingLabel;
+        return isMuted ? (mode.waitingLabel + " (已静音)") : mode.waitingLabel;
     }
 
     private void refreshForegroundNotification() {
         Mode mode = currentMode;
         if (destroying.get() || !running.get() || waitingForBluetooth.get()
+                || mode == null || mode == Mode.NONE || controlExecutor.isShutdown()) {
+            return;
+        }
+        final int gen = sessionGen.get();
+        try {
+            controlExecutor.execute(() -> postForegroundNotificationIfActive(gen));
+        } catch (RejectedExecutionException ignored) {}
+    }
+
+    private void postForegroundNotificationIfActive(int gen) {
+        Mode mode = currentMode;
+        if (destroying.get() || !isSessionActive(gen) || waitingForBluetooth.get()
                 || mode == null || mode == Mode.NONE) {
             return;
         }
+        boolean isConnected = connected;
+        boolean isMuted = muted;
         NotificationManager nm = getSystemService(NotificationManager.class);
         if (nm != null) {
-            nm.notify(NOTIF_ID, buildNotification(formatNotificationText(mode, connected, muted)));
+            nm.notify(NOTIF_ID, buildNotification(
+                    formatNotificationText(mode, isConnected, isMuted), isMuted));
         }
     }
 
     Notification buildNotification(String text) {
+        return buildNotification(text, muted);
+    }
+
+    private Notification buildNotification(String text, boolean isMuted) {
         Intent intent = new Intent(this, MainActivity.class);
         PendingIntent pi = PendingIntent.getActivity(
                 this, NOTIF_REQ_OPEN_APP, intent, PendingIntent.FLAG_UPDATE_CURRENT);
@@ -2348,7 +2385,7 @@ public class AudioBridgeService extends Service {
         Intent muteIntent = new Intent(this, AudioBridgeService.class).setAction(ACTION_TOGGLE_MUTE);
         PendingIntent mutePi = PendingIntent.getService(
                 this, NOTIF_REQ_TOGGLE_MUTE, muteIntent, PendingIntent.FLAG_UPDATE_CURRENT);
-        String muteLabel = muted ? "取消静音" : "静音";
+        String muteLabel = isMuted ? "取消静音" : "静音";
         Notification.Action muteAction = new Notification.Action.Builder(0, muteLabel, mutePi).build();
 
         Intent stopIntent = new Intent(this, AudioBridgeService.class).setAction(ACTION_STOP_BRIDGE);
