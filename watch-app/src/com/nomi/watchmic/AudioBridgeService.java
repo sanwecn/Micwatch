@@ -71,12 +71,14 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 
 /**
@@ -199,6 +201,11 @@ public class AudioBridgeService extends Service {
     private final AtomicBoolean stopPending = new AtomicBoolean(false);
     private final AtomicInteger sessionGen = new AtomicInteger(0);
     private final ExecutorService controlExecutor = Executors.newSingleThreadExecutor();
+    private final ExecutorService storageExecutor = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "NomiStorage");
+        t.setDaemon(true);
+        return t;
+    });
     private volatile Thread workerThread;
     private volatile Thread usbSessionThread;
     private volatile Thread downlinkThread;
@@ -326,6 +333,9 @@ public class AudioBridgeService extends Service {
     private WifiKeyStore wifiKeyStore;
     // Immutable byte[] snapshot once published so concurrent readers never observe zeroized bytes
     private volatile byte[] wifiPsk;
+    private final AtomicBoolean wifiPskReady = new AtomicBoolean(true);
+    private volatile CountDownLatch wifiPskLoadLatch;
+    private final AtomicLong wifiPskMutationEpoch = new AtomicLong(0L);
     private volatile byte[] wifiWatchNonce;
     private volatile byte[] wifiActivePcNonce;
     private volatile WifiCrypto.Session wifiCryptoSession;
@@ -472,15 +482,21 @@ public class AudioBridgeService extends Service {
         } catch (Exception e) {
             Log.w(TAG, "Battery receiver register error: " + e.getMessage());
         }
-        wifiKeyStore = new WifiKeyStore(this);
-        byte[] savedPsk = wifiKeyStore.loadPsk();
-        if (savedPsk != null) {
-            wifiPsk = savedPsk;
+        final long loadEpoch;
+        final CountDownLatch loadLatch = new CountDownLatch(1);
+        synchronized (wifiCryptoLock) {
+            loadEpoch = wifiPskMutationEpoch.get();
+            wifiPskLoadLatch = loadLatch;
+            wifiPskReady.set(false);
         }
-        SharedPreferences prefs = getSharedPreferences(WatchStrings.PREFS_NAME, MODE_PRIVATE);
-        if (prefs != null) {
-            WatchStrings.applyStoredPref(
-                    prefs.getString(WatchStrings.PREF_LANGUAGE, WatchStrings.LangPref.AUTO.id));
+        if (destroying.get() || storageExecutor.isShutdown()) {
+            markWifiPskReady(loadLatch);
+        } else {
+            try {
+                storageExecutor.execute(() -> loadStartupStorageState(loadEpoch, loadLatch));
+            } catch (RejectedExecutionException ignored) {
+                markWifiPskReady(loadLatch);
+            }
         }
         createNotificationChannel();
     }
@@ -523,6 +539,7 @@ public class AudioBridgeService extends Service {
     @Override
     public void onDestroy() {
         destroying.set(true);
+        markWifiPskReady(wifiPskLoadLatch);
         signalStopNonBlocking();
         unregisterBluetoothReceiver();
         if (batteryReceiverRegistered) {
@@ -534,6 +551,7 @@ public class AudioBridgeService extends Service {
         stopForeground(STOP_FOREGROUND_REMOVE);
         enqueueStopBridge();
         controlExecutor.shutdown();
+        storageExecutor.shutdown();
         super.onDestroy();
     }
 
@@ -570,6 +588,10 @@ public class AudioBridgeService extends Service {
         return psk != null && psk.length == Protocol.WIFI_CRYPTO_KEY_LEN;
     }
 
+    public boolean isWifiPskReady() {
+        return wifiPskReady.get();
+    }
+
     public boolean isWifiPaired() {
         return hasWifiPsk();
     }
@@ -578,21 +600,140 @@ public class AudioBridgeService extends Service {
         return WifiCrypto.keyFingerprint(wifiPsk);
     }
 
+    WifiKeyStore createWifiKeyStore() {
+        return new WifiKeyStore(this);
+    }
+
+    private WifiKeyStore getOrCreateWifiKeyStore() {
+        synchronized (wifiCryptoLock) {
+            if (wifiKeyStore == null) {
+                wifiKeyStore = createWifiKeyStore();
+            }
+            return wifiKeyStore;
+        }
+    }
+
+    private void markWifiPskReady(CountDownLatch latch) {
+        synchronized (wifiCryptoLock) {
+            if (latch == null || wifiPskLoadLatch == latch) {
+                wifiPskReady.set(true);
+            }
+        }
+        if (latch != null) {
+            latch.countDown();
+        }
+    }
+
+    private void loadStartupStorageState(long loadEpoch, CountDownLatch loadLatch) {
+        boolean pairedNow = false;
+        String keyIdNow = "";
+        try {
+            if (destroying.get()) {
+                return;
+            }
+            SharedPreferences prefs = getSharedPreferences(WatchStrings.PREFS_NAME, MODE_PRIVATE);
+            if (prefs != null) {
+                WatchStrings.LangPref prevLang = WatchStrings.getLanguagePref();
+                WatchStrings.applyStoredPref(
+                        prefs.getString(WatchStrings.PREF_LANGUAGE, WatchStrings.LangPref.AUTO.id));
+                if (WatchStrings.getLanguagePref() != prevLang && !destroying.get()) {
+                    refreshNotificationLanguage();
+                }
+            }
+            if (destroying.get()) {
+                return;
+            }
+            WifiKeyStore store = getOrCreateWifiKeyStore();
+            byte[] savedPsk = store.loadPsk();
+            synchronized (wifiCryptoLock) {
+                if (wifiPskMutationEpoch.get() == loadEpoch) {
+                    if (savedPsk != null && savedPsk.length == Protocol.WIFI_CRYPTO_KEY_LEN) {
+                        wifiPsk = savedPsk;
+                        pairedNow = true;
+                        keyIdNow = WifiCrypto.keyFingerprint(savedPsk);
+                    } else {
+                        if (savedPsk != null) {
+                            Arrays.fill(savedPsk, (byte) 0);
+                        }
+                        wifiPsk = null;
+                        pairedNow = false;
+                        keyIdNow = "";
+                    }
+                } else if (savedPsk != null) {
+                    Arrays.fill(savedPsk, (byte) 0);
+                }
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "Background startup storage load failed: " + e.getMessage());
+        } finally {
+            markWifiPskReady(loadLatch);
+        }
+        if (!destroying.get() && wifiPskMutationEpoch.get() == loadEpoch) {
+            notifyWifiPairingChanged(pairedNow, keyIdNow);
+        }
+    }
+
+    private boolean awaitWifiPskReady(int gen) {
+        while (!wifiPskReady.get()) {
+            if (!isSessionActive(gen) || destroying.get()) {
+                return false;
+            }
+            CountDownLatch latch = wifiPskLoadLatch;
+            if (latch == null) {
+                break;
+            }
+            try {
+                latch.await();
+            } catch (InterruptedException e) {
+                if (!isSessionActive(gen) || destroying.get()) {
+                    return false;
+                }
+            }
+        }
+        return isSessionActive(gen) && !destroying.get();
+    }
+
+    boolean awaitStorageIdleForTest(long timeoutMs) throws InterruptedException {
+        if (storageExecutor.isShutdown()) {
+            return storageExecutor.awaitTermination(timeoutMs, TimeUnit.MILLISECONDS);
+        }
+        final CountDownLatch barrier = new CountDownLatch(1);
+        try {
+            storageExecutor.execute(barrier::countDown);
+        } catch (RejectedExecutionException e) {
+            return storageExecutor.awaitTermination(timeoutMs, TimeUnit.MILLISECONDS);
+        }
+        return barrier.await(timeoutMs, TimeUnit.MILLISECONDS);
+    }
+
     public boolean setWifiPsk(byte[] psk) {
         if (psk == null || psk.length != Protocol.WIFI_CRYPTO_KEY_LEN) {
             return false;
         }
-        byte[] copy = Arrays.copyOf(psk, Protocol.WIFI_CRYPTO_KEY_LEN);
-        boolean persisted = true;
+        final byte[] copy = Arrays.copyOf(psk, Protocol.WIFI_CRYPTO_KEY_LEN);
+        final long mutationEpoch;
+        final CountDownLatch latchToOpen;
         synchronized (wifiCryptoLock) {
+            mutationEpoch = wifiPskMutationEpoch.incrementAndGet();
             wifiPsk = copy;
-            if (wifiKeyStore == null) {
-                wifiKeyStore = new WifiKeyStore(this);
-            }
-            persisted = wifiKeyStore.savePsk(copy);
+            wifiPskReady.set(true);
+            latchToOpen = wifiPskLoadLatch;
         }
-        if (!persisted) {
-            Log.w(TAG, "Wi-Fi PSK active in memory but failed to persist to storage");
+        if (latchToOpen != null) {
+            latchToOpen.countDown();
+        }
+        if (!destroying.get() && !storageExecutor.isShutdown()) {
+            try {
+                storageExecutor.execute(() -> {
+                    if (wifiPskMutationEpoch.get() != mutationEpoch) {
+                        return;
+                    }
+                    WifiKeyStore store = getOrCreateWifiKeyStore();
+                    if (!store.savePsk(copy)) {
+                        Log.w(TAG, "Wi-Fi PSK active in memory but failed to persist to storage");
+                    }
+                });
+            } catch (RejectedExecutionException ignored) {}
         }
         resetWifiCryptoSession(true);
         resetWifiHmacMismatch();
@@ -624,20 +765,42 @@ public class AudioBridgeService extends Service {
     }
 
     public void clearWifiPsk() {
+        final long clearEpoch;
+        final CountDownLatch latchToOpen;
         synchronized (wifiCryptoLock) {
+            clearEpoch = wifiPskMutationEpoch.incrementAndGet();
             wifiPsk = null;
-            if (wifiKeyStore == null) {
-                wifiKeyStore = new WifiKeyStore(this);
-            }
-            wifiKeyStore.clearPsk();
+            // Revoke the live session immediately, even when storage is busy.
+            resetWifiCryptoSession(true);
+            wifiPskReady.set(true);
+            latchToOpen = wifiPskLoadLatch;
         }
-        resetWifiCryptoSession(true);
+        if (latchToOpen != null) {
+            latchToOpen.countDown();
+        }
         resetWifiHmacMismatch();
-        boolean hadPeer;
+        final boolean hadPeer;
         synchronized (wifiPeerMonitor) {
             hadPeer = (wifiPeerSnapshot != null);
             wifiPeerSnapshot = null;
             lastWifiPeerSeenMs = 0L;
+        }
+        if (destroying.get() || storageExecutor.isShutdown()) {
+            return;
+        }
+        try {
+            storageExecutor.execute(() -> clearWifiPskOnStorage(clearEpoch, hadPeer));
+        } catch (RejectedExecutionException ignored) {}
+    }
+
+    private void clearWifiPskOnStorage(long clearEpoch, boolean hadPeer) {
+        if (wifiPskMutationEpoch.get() != clearEpoch) {
+            return;
+        }
+        WifiKeyStore store = getOrCreateWifiKeyStore();
+        store.clearPsk();
+        if (wifiPskMutationEpoch.get() != clearEpoch) {
+            return;
         }
         if (hadPeer) {
             wakeWifiDiscoverySocket();
@@ -645,7 +808,9 @@ public class AudioBridgeService extends Service {
         if (currentMode == Mode.WIFI || currentMode == Mode.WIFI_MIC) {
             notifyConnected(false);
         }
-        notifyWifiPairingChanged(false, "");
+        if (!destroying.get()) {
+            notifyWifiPairingChanged(false, "");
+        }
     }
 
     public void unpairWifi() {
@@ -2089,6 +2254,9 @@ public class AudioBridgeService extends Service {
         boolean duplexAudioRoutingActive = false;
 
         try {
+            if (!awaitWifiPskReady(gen)) {
+                return;
+            }
             try {
                 udpUplinkSocket = createUdpUplinkSocket();
                 udpDownlinkSocket = createUdpBoundSocket(Protocol.UDP_DOWNLINK_PORT, false, 0, gen);
@@ -2731,6 +2899,7 @@ public class AudioBridgeService extends Service {
                         continue;
                     }
                     synchronized (wifiCryptoLock) {
+                        if (psk != wifiPsk || watchNonce != wifiWatchNonce) continue;
                         boolean sameSession = wifiCryptoSession != null
                                 && !wifiCryptoSession.isClosed()
                                 && wifiActivePcNonce != null
