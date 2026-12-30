@@ -237,6 +237,204 @@ void testPeriodicUploadPolicy() {
     std::printf("[PASS] periodicUploadPolicy (30-min cadence, idle skip, retry, long-session, manual reset)\n");
 }
 
+void testStitchCliTrustedPathFiltering() {
+    const std::wstring appDir = L"C:\\Users\\alice\\Downloads";
+
+    // isPathInsideDirectory boundary and case-insensitivity checks
+    assert(nomi::isPathInsideDirectory(L"C:\\Users\\alice\\Downloads", appDir));
+    assert(nomi::isPathInsideDirectory(L"c:/users/alice/downloads/node.exe", appDir));
+    assert(nomi::isPathInsideDirectory(L"C:\\Users\\alice\\Downloads\\sub\\stitch.js", appDir));
+    assert(!nomi::isPathInsideDirectory(L"C:\\Users\\alice\\Downloads2\\node.exe", appDir));
+    assert(!nomi::isPathInsideDirectory(L"C:\\Program Files\\nodejs\\node.exe", appDir));
+    assert(!nomi::isPathInsideDirectory(L"C:\\Program Files\\nodejs\\node.exe", L"C:\\"));
+
+    // Reject relative paths, UNC/device paths, traversal segments, drive roots, single-level root dirs, and appDir
+    assert(!nomi::isTrustedStitchCandidatePath(L"", appDir));
+    assert(!nomi::isTrustedStitchCandidatePath(L"node.exe", appDir));
+    assert(!nomi::isTrustedStitchCandidatePath(L".\\node.exe", appDir));
+    assert(!nomi::isTrustedStitchCandidatePath(L"..\\node.exe", appDir));
+    assert(!nomi::isTrustedStitchCandidatePath(L"nodejs\\node.exe", appDir));
+    assert(!nomi::isTrustedStitchCandidatePath(L"C:nodejs\\node.exe", appDir));
+    assert(!nomi::isTrustedStitchCandidatePath(L"\\Program Files\\nodejs\\node.exe", appDir));
+    assert(!nomi::isTrustedStitchCandidatePath(L"\\\\attacker\\share\\nodejs\\node.exe", appDir));
+    assert(!nomi::isTrustedStitchCandidatePath(L"//attacker/share/nodejs/node.exe", appDir));
+    assert(!nomi::isTrustedStitchCandidatePath(L"\\\\?\\C:\\Program Files\\nodejs\\node.exe", appDir));
+    assert(!nomi::isTrustedStitchCandidatePath(L"C:\\Program Files\\nodejs\\..\\node.exe", appDir));
+    assert(!nomi::isTrustedStitchCandidatePath(L"C:\\Program Files\\..\\nodejs\\node.exe", appDir));
+    assert(!nomi::isTrustedStitchCandidatePath(L"C:\\node.exe", appDir));
+    assert(!nomi::isTrustedStitchCandidatePath(L"C:\\nodejs\\node.exe", appDir));
+    assert(!nomi::isTrustedStitchCandidatePath(L"D:\\node\\node.exe", appDir));
+    assert(!nomi::isTrustedStitchCandidatePath(L"C:\\Users\\alice\\Downloads\\node.exe", appDir));
+    assert(!nomi::isTrustedStitchCandidatePath(L"C:\\Users\\alice\\Downloads\\sub\\stitch.js", appDir));
+
+    // Accept standard trusted install roots
+    assert(nomi::isTrustedStitchCandidatePath(L"C:\\Program Files\\nodejs\\node.exe", appDir));
+    assert(nomi::isTrustedStitchCandidatePath(
+        L"C:\\Users\\alice\\AppData\\Roaming\\npm\\node_modules\\@google\\stitch\\dist\\stitch.js", appDir));
+    assert(nomi::isTrustedStitchCandidatePath(
+        L"C:\\Users\\alice\\AppData\\Local\\hermes\\tools\\node-v22.14.0-win-x64\\node.exe", appDir));
+
+    // PATH extraction filters out untrusted entries and appDir while preserving trusted entries
+    const std::wstring pathEnv = L";.;..;.\\bin;C:\\;C:\\nodejs;\\\\attacker\\share\\bin;"
+                                 L"C:\\Users\\alice\\Downloads;C:\\Users\\alice\\Downloads\\tools;"
+                                 L"C:\\Program Files\\..\\nodejs;"
+                                 L"\"C:\\Program Files\\nodejs\\\";"
+                                 L"C:/Users/alice/AppData/Roaming/npm/;";
+    const std::vector<std::wstring> trustedDirs = nomi::extractTrustedStitchPathDirectories(pathEnv, appDir);
+    assert(trustedDirs.size() == 2);
+    assert(trustedDirs[0] == L"C:\\Program Files\\nodejs");
+    assert(trustedDirs[1] == L"C:\\Users\\alice\\AppData\\Roaming\\npm");
+
+    std::printf("[PASS] stitchCliTrustedPathFiltering\n");
+}
+
+void testSelectStitchCliLocation() {
+    auto makeMockResolver = [](std::vector<std::pair<std::wstring, std::wstring>> files) {
+        return [files = std::move(files)](const std::wstring& path) -> std::wstring {
+            const std::wstring norm = nomi::normalizePathEntry(path);
+            for (const auto& kv : files) {
+                if (nomi::detail::equalsIgnoreCaseAscii(nomi::normalizePathEntry(kv.first), norm)) {
+                    return kv.second;
+                }
+            }
+            return {};
+        };
+    };
+
+    const std::wstring appDir = L"C:\\Users\\alice\\Downloads";
+    const std::wstring pfNode = L"C:\\Program Files\\nodejs\\node.exe";
+    const std::wstring appDataJs =
+        L"C:\\Users\\alice\\AppData\\Roaming\\npm\\node_modules\\@google\\stitch\\dist\\stitch.js";
+    const std::wstring plantedNode = L"C:\\Users\\alice\\Downloads\\node.exe";
+    const std::wstring plantedCmd = L"C:\\Users\\alice\\Downloads\\stitch.cmd";
+    const std::wstring plantedJs = L"C:\\Users\\alice\\Downloads\\node_modules\\@google\\stitch\\dist\\stitch.js";
+    const std::wstring pathNode = L"D:\\Tools\\nodejs\\node.exe";
+    const std::wstring pathCmd = L"D:\\Tools\\nodejs\\stitch.cmd";
+    const std::wstring pathJs = L"D:\\Tools\\nodejs\\node_modules\\@google\\stitch\\dist\\stitch.js";
+
+    // 1. Trusted install root (%ProgramFiles%\nodejs + %APPDATA%\npm) takes precedence over PATH and ignores appDir
+    {
+        nomi::StitchCliSearchEnv env;
+        env.programFiles = L"C:\\Program Files";
+        env.appData = L"C:\\Users\\alice\\AppData\\Roaming";
+        env.pathEnv = L".;C:\\Users\\alice\\Downloads;C:\\nodejs;D:\\Tools\\nodejs";
+        env.appDir = appDir;
+
+        auto resolver = makeMockResolver({
+            {plantedNode, plantedNode},
+            {plantedCmd, plantedCmd},
+            {plantedJs, plantedJs},
+            {pathNode, pathNode},
+            {pathCmd, pathCmd},
+            {pathJs, pathJs},
+            {pfNode, pfNode},
+            {appDataJs, appDataJs},
+        });
+        nomi::StitchCliLocation loc = nomi::selectStitchCliLocation(env, resolver);
+        assert(loc.valid());
+        assert(loc.nodeExe == pfNode);
+        assert(loc.stitchJs == appDataJs);
+    }
+
+    // 2. %LOCALAPPDATA%\hermes\tools\node-* picks highest version before falling back to PATH
+    {
+        const std::wstring hermesOld = L"C:\\Users\\alice\\AppData\\Local\\hermes\\tools\\node-v20.11.0-win-x64";
+        const std::wstring hermesNew = L"C:\\Users\\alice\\AppData\\Local\\hermes\\tools\\node-v22.14.0-win-x64";
+        nomi::StitchCliSearchEnv env;
+        env.programFiles = L"C:\\Program Files";
+        env.appData = L"C:\\Users\\alice\\AppData\\Roaming";
+        env.localAppData = L"C:\\Users\\alice\\AppData\\Local";
+        env.pathEnv = L"D:\\Tools\\nodejs";
+        env.appDir = appDir;
+        env.hermesNodeDirs = {hermesOld, hermesNew};
+
+        auto resolver = makeMockResolver({
+            {hermesOld + L"\\node.exe", hermesOld + L"\\node.exe"},
+            {hermesOld + L"\\node_modules\\@google\\stitch\\dist\\stitch.js",
+             hermesOld + L"\\node_modules\\@google\\stitch\\dist\\stitch.js"},
+            {hermesNew + L"\\node.exe", hermesNew + L"\\node.exe"},
+            {hermesNew + L"\\node_modules\\@google\\stitch\\dist\\stitch.js",
+             hermesNew + L"\\node_modules\\@google\\stitch\\dist\\stitch.js"},
+            {pathNode, pathNode},
+            {pathCmd, pathCmd},
+            {pathJs, pathJs},
+        });
+        nomi::StitchCliLocation loc = nomi::selectStitchCliLocation(env, resolver);
+        assert(loc.valid());
+        assert(loc.nodeExe == hermesNew + L"\\node.exe");
+        assert(loc.stitchJs == hermesNew + L"\\node_modules\\@google\\stitch\\dist\\stitch.js");
+    }
+
+    // 3. Trusted PATH fallback ignores untrusted PATH entries (relative, UNC, C:\nodejs, appDir)
+    {
+        const std::wstring rootNode = L"C:\\nodejs\\node.exe";
+        const std::wstring rootCmd = L"C:\\nodejs\\stitch.cmd";
+        const std::wstring rootJs = L"C:\\nodejs\\node_modules\\@google\\stitch\\dist\\stitch.js";
+        nomi::StitchCliSearchEnv env;
+        env.programFiles = L"C:\\Program Files";
+        env.appData = L"C:\\Users\\alice\\AppData\\Roaming";
+        env.pathEnv = L".;C:\\Users\\alice\\Downloads;C:\\nodejs;\\\\attacker\\share\\node;D:\\Tools\\nodejs";
+        env.appDir = appDir;
+
+        auto resolver = makeMockResolver({
+            {plantedNode, plantedNode},
+            {plantedCmd, plantedCmd},
+            {plantedJs, plantedJs},
+            {rootNode, rootNode},
+            {rootCmd, rootCmd},
+            {rootJs, rootJs},
+            {pathNode, pathNode},
+            {pathCmd, pathCmd},
+            {pathJs, pathJs},
+        });
+        nomi::StitchCliLocation loc = nomi::selectStitchCliLocation(env, resolver);
+        assert(loc.valid());
+        assert(loc.nodeExe == pathNode);
+        assert(loc.stitchJs == pathJs);
+    }
+
+    // 4. Rejects candidates whose canonicalized path resolves inside appDir
+    {
+        nomi::StitchCliSearchEnv env;
+        env.programFiles = L"C:\\Program Files";
+        env.appData = L"C:\\Users\\alice\\AppData\\Roaming";
+        env.pathEnv = L"D:\\Tools\\nodejs";
+        env.appDir = appDir;
+
+        auto resolver = makeMockResolver({
+            // Simulate a canonicalized path redirecting into the untrusted Downloads appDir
+            {pathNode, plantedNode},
+            {pathCmd, pathCmd},
+            {pathJs, pathJs},
+        });
+        nomi::StitchCliLocation loc = nomi::selectStitchCliLocation(env, resolver);
+        assert(!loc.valid());
+    }
+
+    // 5. Returns invalid location when only untrusted / appDir binaries exist
+    {
+        nomi::StitchCliSearchEnv env;
+        env.programFiles = L"C:\\Program Files";
+        env.appData = L"C:\\Users\\alice\\AppData\\Roaming";
+        env.pathEnv = L".;..;C:\\nodejs;C:\\Users\\alice\\Downloads;\\\\attacker\\share\\node";
+        env.appDir = appDir;
+
+        auto resolver = makeMockResolver({
+            {plantedNode, plantedNode},
+            {plantedCmd, plantedCmd},
+            {plantedJs, plantedJs},
+            {L"C:\\nodejs\\node.exe", L"C:\\nodejs\\node.exe"},
+            {L"C:\\nodejs\\stitch.cmd", L"C:\\nodejs\\stitch.cmd"},
+            {L"C:\\nodejs\\node_modules\\@google\\stitch\\dist\\stitch.js",
+             L"C:\\nodejs\\node_modules\\@google\\stitch\\dist\\stitch.js"},
+        });
+        nomi::StitchCliLocation loc = nomi::selectStitchCliLocation(env, resolver);
+        assert(!loc.valid());
+    }
+
+    std::printf("[PASS] selectStitchCliLocation\n");
+}
+
 } // namespace
 
 int main() {
@@ -246,6 +444,8 @@ int main() {
     testDiagErrorAggregationAndPiiSanitization();
     testWindowsCommandQuoting();
     testPeriodicUploadPolicy();
+    testStitchCliTrustedPathFiltering();
+    testSelectStitchCliLocation();
     std::printf("ALL TELEMETRY TESTS PASSED\n");
     return 0;
 }

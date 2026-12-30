@@ -1,5 +1,6 @@
 #pragma once
 
+#include "adb_path.hpp"
 #include "config.hpp"
 #include "diagnostics.hpp"
 #include "protocol.hpp"
@@ -14,9 +15,11 @@
 #include <ctime>
 #include <deque>
 #include <functional>
+#include <iterator>
 #include <map>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -569,8 +572,6 @@ struct TelemetryUploadPolicy {
     }
 };
 
-#ifdef _WIN32
-
 struct StitchCliLocation {
     std::wstring nodeExe;
     std::wstring stitchJs;
@@ -578,9 +579,228 @@ struct StitchCliLocation {
     bool valid() const { return !nodeExe.empty() && !stitchJs.empty(); }
 };
 
-inline bool fileExistsWin32(const std::wstring& path) {
+struct StitchCliSearchEnv {
+    std::wstring programFiles;
+    std::wstring appData;
+    std::wstring localAppData;
+    std::wstring pathEnv;
+    std::wstring appDir;
+    std::vector<std::wstring> hermesNodeDirs;
+};
+
+/**
+ * Returns true if candidatePath resolves to directoryPath itself or any descendant inside it
+ * (case-insensitive ASCII comparison with path-separator boundary enforcement).
+ * Bare drive roots (e.g. "C:\") are ignored as directoryPath so launching from a drive root
+ * does not block unrelated trusted installation roots on the same drive.
+ */
+inline bool isPathInsideDirectory(std::wstring_view candidatePath, std::wstring_view directoryPath) {
+    const std::wstring normCandidate = normalizePathEntry(candidatePath);
+    const std::wstring normDir = normalizePathEntry(directoryPath);
+    if (normCandidate.empty() || normDir.size() <= 3) {
+        return false;
+    }
+    if (normCandidate.size() < normDir.size()) {
+        return false;
+    }
+    if (!detail::equalsIgnoreCaseAscii(std::wstring_view(normCandidate).substr(0, normDir.size()), normDir)) {
+        return false;
+    }
+    return normCandidate.size() == normDir.size() || normCandidate[normDir.size()] == L'\\';
+}
+
+/**
+ * Validates that a candidate executable/script file path for Stitch CLI resides in a trusted
+ * directory (absolute drive-qualified path with >= 2 directory levels below the drive root,
+ * no relative/UNC/device/traversal components) and does not reside inside appDir.
+ */
+inline bool isTrustedStitchCandidatePath(std::wstring_view candidatePath, std::wstring_view appDir = {}) {
+    const std::wstring norm = normalizePathEntry(candidatePath);
+    if (norm.empty()) {
+        return false;
+    }
+    const size_t slash = norm.find_last_of(L'\\');
+    if (slash == std::wstring::npos || slash + 1 >= norm.size()) {
+        return false;
+    }
+    const std::wstring_view fileName = std::wstring_view(norm).substr(slash + 1);
+    if (fileName.empty() || fileName == L"." || fileName == L"..") {
+        return false;
+    }
+    const std::wstring_view parentDir = (slash == 2 && norm[1] == L':') ? std::wstring_view(norm).substr(0, 3)
+                                                                        : std::wstring_view(norm).substr(0, slash);
+    if (!isTrustedAdbPathDirectory(parentDir)) {
+        return false;
+    }
+    if (!appDir.empty() && isPathInsideDirectory(norm, appDir)) {
+        return false;
+    }
+    return true;
+}
+
+/**
+ * Extracts trusted, deduplicated PATH directories suitable for Stitch CLI lookup, excluding
+ * untrusted entries and any directory inside the application load directory.
+ */
+inline std::vector<std::wstring> extractTrustedStitchPathDirectories(std::wstring_view pathEnv,
+                                                                     std::wstring_view appDir = {}) {
+    std::vector<std::wstring> trusted = extractTrustedPathDirectories(pathEnv);
+    if (appDir.empty()) {
+        return trusted;
+    }
+    std::vector<std::wstring> filtered;
+    filtered.reserve(trusted.size());
+    std::copy_if(trusted.begin(), trusted.end(), std::back_inserter(filtered),
+                 [appDir](const std::wstring& dir) { return !isPathInsideDirectory(dir, appDir); });
+    return filtered;
+}
+
+/**
+ * Portable Stitch CLI candidate selector:
+ * 1. Checks explicit trusted installation roots first (%ProgramFiles%\nodejs,
+ *    %LOCALAPPDATA%\hermes\tools\node-*, paired with %APPDATA%\npm or local node_modules).
+ * 2. Falls back to trusted PATH directories filtered via extractTrustedPathDirectories,
+ *    never searching the application load directory or current working directory.
+ * 3. Canonicalizes every candidate via resolveExistingFile and rejects any candidate whose
+ *    resolved path fails trusted-directory validation or lies inside env.appDir.
+ */
+template <typename ResolveExistingFileFn>
+inline StitchCliLocation selectStitchCliLocation(const StitchCliSearchEnv& env,
+                                                 ResolveExistingFileFn&& resolveExistingFile) {
+    auto resolveTrustedFile = [&](const std::wstring& rawCandidate) -> std::wstring {
+        if (!isTrustedStitchCandidatePath(rawCandidate, env.appDir)) {
+            return {};
+        }
+        std::wstring resolved = resolveExistingFile(rawCandidate);
+        if (resolved.empty() || !isTrustedStitchCandidatePath(resolved, env.appDir)) {
+            return {};
+        }
+        return resolved;
+    };
+
+    auto tryPair = [&](const std::wstring& nodeCandidate, const std::wstring& jsCandidate) -> StitchCliLocation {
+        std::wstring resolvedNode = resolveTrustedFile(nodeCandidate);
+        if (resolvedNode.empty()) {
+            return {};
+        }
+        std::wstring resolvedJs = resolveTrustedFile(jsCandidate);
+        if (resolvedJs.empty()) {
+            return {};
+        }
+        return {std::move(resolvedNode), std::move(resolvedJs)};
+    };
+
+    const std::wstring normAppData = normalizePathEntry(env.appData);
+    const std::wstring appDataStitchJs =
+        normAppData.empty() ? std::wstring() : (normAppData + L"\\npm\\node_modules\\@google\\stitch\\dist\\stitch.js");
+
+    // 1. Check explicit trusted Node.js install roots before PATH
+    const std::wstring normProgFiles = normalizePathEntry(env.programFiles);
+    if (!normProgFiles.empty()) {
+        const std::wstring pfNode = normProgFiles + L"\\nodejs\\node.exe";
+        if (!appDataStitchJs.empty()) {
+            if (auto loc = tryPair(pfNode, appDataStitchJs); loc.valid()) return loc;
+        }
+        if (auto loc = tryPair(pfNode, normProgFiles + L"\\nodejs\\node_modules\\@google\\stitch\\dist\\stitch.js");
+            loc.valid()) {
+            return loc;
+        }
+    }
+
+    if (!env.hermesNodeDirs.empty()) {
+        std::vector<std::wstring> sortedDirs;
+        sortedDirs.reserve(env.hermesNodeDirs.size());
+        std::transform(env.hermesNodeDirs.begin(), env.hermesNodeDirs.end(), std::back_inserter(sortedDirs),
+                       [](const std::wstring& dir) { return normalizePathEntry(dir); });
+        std::sort(sortedDirs.begin(), sortedDirs.end(), std::greater<std::wstring>());
+        for (const auto& dir : sortedDirs) {
+            if (dir.empty()) continue;
+            const std::wstring hermesNode = dir + L"\\node.exe";
+            if (auto loc = tryPair(hermesNode, dir + L"\\node_modules\\@google\\stitch\\dist\\stitch.js");
+                loc.valid()) {
+                return loc;
+            }
+            if (!appDataStitchJs.empty()) {
+                if (auto loc = tryPair(hermesNode, appDataStitchJs); loc.valid()) return loc;
+            }
+        }
+    }
+
+    // 2. Fall back to trusted PATH directories (never CWD or application load directory)
+    const std::vector<std::wstring> trustedPathDirs = extractTrustedStitchPathDirectories(env.pathEnv, env.appDir);
+    std::wstring foundNode;
+    for (const auto& dir : trustedPathDirs) {
+        std::wstring resolved = resolveTrustedFile(dir + L"\\node.exe");
+        if (!resolved.empty()) {
+            foundNode = std::move(resolved);
+            break;
+        }
+    }
+
+    for (const auto& dir : trustedPathDirs) {
+        if (resolveTrustedFile(dir + L"\\stitch.cmd").empty()) {
+            continue;
+        }
+        const std::wstring js = dir + L"\\node_modules\\@google\\stitch\\dist\\stitch.js";
+        if (auto loc = tryPair(dir + L"\\node.exe", js); loc.valid()) return loc;
+        if (!foundNode.empty()) {
+            if (auto loc = tryPair(foundNode, js); loc.valid()) return loc;
+        }
+    }
+
+    if (!foundNode.empty() && !appDataStitchJs.empty()) {
+        if (auto loc = tryPair(foundNode, appDataStitchJs); loc.valid()) return loc;
+    }
+
+    return {};
+}
+
+#ifdef _WIN32
+
+inline std::wstring resolveCanonicalExistingFileWin32(const std::wstring& path) {
     DWORD attrs = GetFileAttributesW(path.c_str());
-    return attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0;
+    if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+        return L"";
+    }
+    DWORD reqLen = GetFullPathNameW(path.c_str(), 0, nullptr, nullptr);
+    if (reqLen == 0) {
+        return L"";
+    }
+    std::wstring full(reqLen, L'\0');
+    DWORD written = GetFullPathNameW(path.c_str(), reqLen, full.data(), nullptr);
+    if (written == 0 || written >= reqLen) {
+        return L"";
+    }
+    full.resize(written);
+    return full;
+}
+
+inline std::wstring getApplicationDirectoryWin32() {
+    std::wstring buf(MAX_PATH, L'\0');
+    while (true) {
+        DWORD written = GetModuleFileNameW(nullptr, buf.data(), static_cast<DWORD>(buf.size()));
+        if (written == 0) {
+            return L"";
+        }
+        if (written < buf.size()) {
+            buf.resize(written);
+            break;
+        }
+        if (buf.size() >= 32768u) {
+            return L"";
+        }
+        buf.resize(buf.size() * 2u);
+    }
+    size_t slash = buf.find_last_of(L"\\/");
+    if (slash == std::wstring::npos) {
+        return L"";
+    }
+    if (slash == 2 && buf[1] == L':') {
+        buf.resize(3);
+    } else {
+        buf.resize(slash);
+    }
+    return normalizePathEntry(buf);
 }
 
 inline std::wstring getEnvVarWin32(const wchar_t* name) {
@@ -594,81 +814,29 @@ inline std::wstring getEnvVarWin32(const wchar_t* name) {
 }
 
 inline StitchCliLocation locateStitchCli() {
-    auto tryPair = [](const std::wstring& nodeExe, const std::wstring& stitchJs) -> StitchCliLocation {
-        if (fileExistsWin32(nodeExe) && fileExistsWin32(stitchJs)) {
-            return {nodeExe, stitchJs};
-        }
-        return {};
-    };
+    StitchCliSearchEnv env;
+    env.programFiles = getEnvVarWin32(L"ProgramFiles");
+    env.appData = getEnvVarWin32(L"APPDATA");
+    env.localAppData = getEnvVarWin32(L"LOCALAPPDATA");
+    env.pathEnv = getEnvVarWin32(L"PATH");
+    env.appDir = getApplicationDirectoryWin32();
 
-    // 1. Check stitch.cmd / node.exe on PATH
-    wchar_t pathBuf[MAX_PATH]{};
-    std::wstring foundNode;
-    if (SearchPathW(nullptr, L"node.exe", nullptr, MAX_PATH, pathBuf, nullptr) > 0) {
-        foundNode = pathBuf;
-    }
-
-    if (SearchPathW(nullptr, L"stitch.cmd", nullptr, MAX_PATH, pathBuf, nullptr) > 0) {
-        std::wstring cmdPath = pathBuf;
-        size_t slash = cmdPath.find_last_of(L"\\/");
-        if (slash != std::wstring::npos) {
-            std::wstring dir = cmdPath.substr(0, slash);
-            std::wstring js = dir + L"\\node_modules\\@google\\stitch\\dist\\stitch.js";
-            std::wstring localNode = dir + L"\\node.exe";
-            if (auto loc = tryPair(localNode, js); loc.valid()) return loc;
-            if (!foundNode.empty()) {
-                if (auto loc = tryPair(foundNode, js); loc.valid()) return loc;
-            }
-        }
-    }
-
-    // 2. Check standard global npm prefix (%APPDATA%\npm)
-    std::wstring appData = getEnvVarWin32(L"APPDATA");
-    if (!appData.empty() && !foundNode.empty()) {
-        std::wstring js = appData + L"\\npm\\node_modules\\@google\\stitch\\dist\\stitch.js";
-        if (auto loc = tryPair(foundNode, js); loc.valid()) return loc;
-    }
-
-    // 3. Check common Node.js install roots (%ProgramFiles%\nodejs, %LOCALAPPDATA%\hermes\tools\node-*)
-    std::wstring progFiles = getEnvVarWin32(L"ProgramFiles");
-    if (!progFiles.empty()) {
-        std::wstring pfNode = progFiles + L"\\nodejs\\node.exe";
-        if (!appData.empty()) {
-            std::wstring js = appData + L"\\npm\\node_modules\\@google\\stitch\\dist\\stitch.js";
-            if (auto loc = tryPair(pfNode, js); loc.valid()) return loc;
-        }
-        if (auto loc = tryPair(pfNode, progFiles + L"\\nodejs\\node_modules\\@google\\stitch\\dist\\stitch.js");
-            loc.valid()) {
-            return loc;
-        }
-    }
-
-    std::wstring localAppData = getEnvVarWin32(L"LOCALAPPDATA");
-    if (!localAppData.empty()) {
-        std::wstring searchDir = localAppData + L"\\hermes\\tools\\node-*";
+    const std::wstring normLocalAppData = normalizePathEntry(env.localAppData);
+    if (!normLocalAppData.empty() && isTrustedAdbPathDirectory(normLocalAppData)) {
+        std::wstring searchDir = normLocalAppData + L"\\hermes\\tools\\node-*";
         WIN32_FIND_DATAW fd{};
         HANDLE hFind = FindFirstFileW(searchDir.c_str(), &fd);
         if (hFind != INVALID_HANDLE_VALUE) {
-            std::wstring bestDir;
             do {
                 if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
-                    std::wstring candidate = localAppData + L"\\hermes\\tools\\" + fd.cFileName;
-                    if (fileExistsWin32(candidate + L"\\node.exe") &&
-                        fileExistsWin32(candidate + L"\\node_modules\\@google\\stitch\\dist\\stitch.js")) {
-                        if (candidate > bestDir) {
-                            bestDir = candidate;
-                        }
-                    }
+                    env.hermesNodeDirs.push_back(normLocalAppData + L"\\hermes\\tools\\" + fd.cFileName);
                 }
             } while (FindNextFileW(hFind, &fd));
             FindClose(hFind);
-            if (!bestDir.empty()) {
-                return {bestDir + L"\\node.exe", bestDir + L"\\node_modules\\@google\\stitch\\dist\\stitch.js"};
-            }
         }
     }
 
-    return {};
+    return selectStitchCliLocation(env, resolveCanonicalExistingFileWin32);
 }
 
 inline bool writeUtf8FileAtomic(const std::wstring& path, const std::string& utf8) {
