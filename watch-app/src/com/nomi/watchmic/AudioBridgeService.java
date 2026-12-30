@@ -129,7 +129,6 @@ public class AudioBridgeService extends Service {
     static final long WIFI_IDLE_TIMEOUT_MS = 10L * 60L * 1000L;
     static final long BT_IDLE_TIMEOUT_MS = 10L * 60L * 1000L;
     static final int BT_ACCEPT_MAX_TIMEOUT_MS = 30_000;
-    static final int BT_ACCEPT_TIMEOUT_MS = BT_ACCEPT_MAX_TIMEOUT_MS;
     static final long TEARDOWN_JOIN_DEADLINE_MS = 1500L;
     static final long CTRL_READER_JOIN_TIMEOUT_MS = 200L;
     static final long USB_PREEMPT_JOIN_TIMEOUT_MS = 500L;
