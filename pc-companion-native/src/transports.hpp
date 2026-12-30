@@ -931,6 +931,9 @@ public:
             }
             activeWifiPeerAddr_ = 0;
             pendingWifiHandshakes_.clear();
+            wifiMismatchTracker_.reset();
+            wifiKeyMismatch_.store(false, std::memory_order_release);
+            wifiKeySyncPending_.store(false, std::memory_order_release);
             crypto_detail::fillRandomBytes(wifiPcNonce_.data(), wifiPcNonce_.size());
         }
         disconnectWifi(true);
@@ -972,6 +975,8 @@ public:
             }
             activeWifiPeerAddr_ = 0;
             pendingWifiHandshakes_.clear();
+            wifiMismatchTracker_.reset();
+            wifiKeyMismatch_.store(false, std::memory_order_release);
             crypto_detail::fillRandomBytes(wifiPcNonce_.data(), wifiPcNonce_.size());
         }
         disconnectWifi(true);
@@ -984,6 +989,7 @@ public:
             usbSynced = sendStreamPacketWithPayload(sUsb, TYPE_KEY_SYNC, 0, 0, 48, nextPsk.data(),
                                                     static_cast<uint16_t>(nextPsk.size()));
         }
+        wifiKeySyncPending_.store(!usbSynced, std::memory_order_release);
         crypto_detail::secureZero(nextPsk.data(), nextPsk.size());
         diag_.record(DiagSeverity::Info, L"WIFI", L"WIFI_KEY_ROTATED",
                      L"fp=" + fp + (usbSynced ? L" usbSynced=1" : L" usbSynced=0"));
@@ -1006,6 +1012,9 @@ public:
             }
             activeWifiPeerAddr_ = 0;
             pendingWifiHandshakes_.clear();
+            wifiMismatchTracker_.reset();
+            wifiKeyMismatch_.store(false, std::memory_order_release);
+            wifiKeySyncPending_.store(false, std::memory_order_release);
             crypto_detail::secureZero(wifiPsk_.data(), wifiPsk_.size());
             wifiPskReady_.store(false, std::memory_order_release);
             wifiPskFingerprint_.clear();
@@ -1020,6 +1029,19 @@ public:
         disconnectWifi(true);
         diag_.record(DiagSeverity::Info, L"WIFI", L"WIFI_UNPAIRED", L"Wi-Fi PSK cleared");
         notifyStateChanged();
+    }
+
+    /** Clears the non-blocking Wi-Fi discovery key mismatch hint immediately. */
+    void clearWifiKeyMismatch() {
+        bool cleared = false;
+        {
+            std::lock_guard<std::mutex> lk(wifiCryptoMtx_);
+            wifiMismatchTracker_.reset();
+            cleared = wifiKeyMismatch_.exchange(false, std::memory_order_acq_rel);
+        }
+        if (cleared) {
+            notifyStateChanged();
+        }
     }
 
     bool sendStreamPacket(SOCKET s, uint8_t type, uint8_t flags, uint8_t byte4, uint8_t srKhz) {
@@ -1088,9 +1110,17 @@ public:
         st.lastDisconnectExpected = lastDisconnectExpected_.load(std::memory_order_acquire);
         {
             std::lock_guard<std::mutex> lk(wifiCryptoMtx_);
+            const uint64_t nowMs = GetTickCount64();
             bool paired = wifiPskReady_.load(std::memory_order_acquire);
+            if (wifiMismatchTracker_.expireIfNeeded(nowMs)) {
+                wifiKeyMismatch_.store(false, std::memory_order_release);
+            }
+            const bool mismatchActive = paired && wifiMismatchTracker_.isActive(nowMs);
+            wifiKeyMismatch_.store(mismatchActive, std::memory_order_release);
             st.wifiPaired = paired;
             st.wifiKeyIdHex = paired ? wifiPskFingerprint_ : L"";
+            st.wifiKeySyncPending = paired && wifiKeySyncPending_.load(std::memory_order_acquire);
+            st.wifiKeyMismatch = mismatchActive;
         }
 
         StatusCopyInput in;
@@ -2049,9 +2079,15 @@ private:
                     {
                         std::array<uint8_t, WIFI_CRYPTO_KEY_LEN> pskCopy{};
                         if (ensureOrGetWifiPsk(pskCopy)) {
-                            sendStreamPacketWithPayload(s, TYPE_KEY_SYNC, 0, 0, 48, pskCopy.data(),
-                                                        static_cast<uint16_t>(pskCopy.size()));
+                            bool synced = sendStreamPacketWithPayload(s, TYPE_KEY_SYNC, 0, 0, 48, pskCopy.data(),
+                                                                      static_cast<uint16_t>(pskCopy.size()));
                             crypto_detail::secureZero(pskCopy.data(), pskCopy.size());
+                            if (synced) {
+                                std::lock_guard<std::mutex> lk(wifiCryptoMtx_);
+                                wifiMismatchTracker_.reset();
+                                wifiKeyMismatch_.store(false, std::memory_order_release);
+                                wifiKeySyncPending_.store(false, std::memory_order_release);
+                            }
                         }
                     }
                     disconnectWifi(true);
@@ -2498,21 +2534,50 @@ private:
                     if (wifiConnected_.load(std::memory_order_acquire)) {
                         return;
                     }
+                    uint32_t peerAddr = static_cast<uint32_t>(fromIn.sin_addr.s_addr);
+                    uint32_t manualAddr = wifiManualAddr_.load(std::memory_order_acquire);
+                    if (!matchesManualIpv4Addr(manualAddr, peerAddr)) {
+                        return;
+                    }
                     std::array<uint8_t, WIFI_CRYPTO_HS_NONCE_LEN> watchNonce{};
-                    if (parseAndVerifyWifiWatchHello(std::string(rxBuf, static_cast<size_t>(n)), psk, watchNonce)) {
-                        uint32_t peerAddr = static_cast<uint32_t>(fromIn.sin_addr.s_addr);
-                        uint32_t manualAddr = wifiManualAddr_.load(std::memory_order_acquire);
-                        if (matchesManualIpv4Addr(manualAddr, peerAddr)) {
-                            std::array<uint8_t, WIFI_CRYPTO_HS_NONCE_LEN> sessionPcNonce{};
-                            if (preparePendingWifiHandshake(peerAddr, psk, watchNonce, GetTickCount64(),
-                                                            sessionPcNonce)) {
-                                probeBackoff.reset();
-                                std::string pairedReply = buildWifiPcHello(psk, advertisedPort, UDP_DOWNLINK_PORT,
-                                                                           sessionPcNonce, &watchNonce);
-                                sockaddr_in replyAddr = fromIn;
-                                replyAddr.sin_port = htons(UDP_DISCOVERY_PORT);
-                                sendto(s, pairedReply.data(), static_cast<int>(pairedReply.size()), 0,
-                                       reinterpret_cast<sockaddr*>(&replyAddr), sizeof(replyAddr));
+                    WifiHelloVerifyStatus verifyStatus =
+                        verifyWifiWatchHello(std::string(rxBuf, static_cast<size_t>(n)), psk, watchNonce);
+                    if (verifyStatus == WifiHelloVerifyStatus::Ok) {
+                        bool clearedMismatch = false;
+                        {
+                            std::lock_guard<std::mutex> lk(wifiCryptoMtx_);
+                            wifiMismatchTracker_.reset();
+                            clearedMismatch = wifiKeyMismatch_.exchange(false, std::memory_order_acq_rel);
+                        }
+                        if (clearedMismatch) {
+                            notifyStateChanged();
+                        }
+                        std::array<uint8_t, WIFI_CRYPTO_HS_NONCE_LEN> sessionPcNonce{};
+                        if (preparePendingWifiHandshake(peerAddr, psk, watchNonce, GetTickCount64(), sessionPcNonce)) {
+                            probeBackoff.reset();
+                            std::string pairedReply =
+                                buildWifiPcHello(psk, advertisedPort, UDP_DOWNLINK_PORT, sessionPcNonce, &watchNonce);
+                            sockaddr_in replyAddr = fromIn;
+                            replyAddr.sin_port = htons(UDP_DISCOVERY_PORT);
+                            sendto(s, pairedReply.data(), static_cast<int>(pairedReply.size()), 0,
+                                   reinterpret_cast<sockaddr*>(&replyAddr), sizeof(replyAddr));
+                        }
+                    } else if (verifyStatus == WifiHelloVerifyStatus::HmacMismatch) {
+                        bool mismatchActive = false;
+                        bool newlyTriggered = false;
+                        {
+                            std::lock_guard<std::mutex> lk(wifiCryptoMtx_);
+                            mismatchActive = wifiMismatchTracker_.recordMismatch(peerAddr, GetTickCount64());
+                            if (mismatchActive) {
+                                newlyTriggered = !wifiKeyMismatch_.exchange(true, std::memory_order_acq_rel);
+                            }
+                        }
+                        if (mismatchActive) {
+                            diag_.record(DiagSeverity::Warn, L"WIFI", L"WIFI_KEY_MISMATCH",
+                                         L"Watch discovery HMAC mismatch; resync Wi-Fi key via pairing code or USB",
+                                         DiagRingBuffer::kDefaultRetryCooldownMs);
+                            if (newlyTriggered) {
+                                notifyStateChanged();
                             }
                         }
                     }
@@ -3551,6 +3616,9 @@ private:
     mutable std::mutex wifiCryptoMtx_;
     std::array<uint8_t, WIFI_CRYPTO_KEY_LEN> wifiPsk_{};
     std::atomic<bool> wifiPskReady_{false};
+    std::atomic<bool> wifiKeySyncPending_{false};
+    std::atomic<bool> wifiKeyMismatch_{false};
+    WifiKeyMismatchTracker wifiMismatchTracker_;
     std::wstring wifiPskFingerprint_;
     std::array<uint8_t, WIFI_CRYPTO_HS_NONCE_LEN> wifiPcNonce_{};
     std::shared_ptr<WifiCryptoSession> activeWifiSession_;

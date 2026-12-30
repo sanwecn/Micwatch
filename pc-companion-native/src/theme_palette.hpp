@@ -58,6 +58,13 @@ struct ThemePalette {
     ColorRgb buttonHoverText = rgb(234, 244, 255);
     ColorRgb buttonPressedBg = rgb(16, 20, 26); // #10141A
     ColorRgb buttonPressedText = rgb(234, 244, 255);
+    ColorRgb buttonDangerBg = rgb(11, 13, 16);        // #0B0D10
+    ColorRgb buttonDangerHoverBg = rgb(42, 22, 26);   // #2A161A
+    ColorRgb buttonDangerPressedBg = rgb(16, 20, 26); // #10141A
+    ColorRgb buttonDangerBorder = rgb(255, 118, 118); // #FF7676
+    ColorRgb buttonDangerText = rgb(255, 118, 118);   // #FF7676
+    ColorRgb buttonDangerHoverText = rgb(255, 118, 118);
+    ColorRgb buttonDangerPressedText = rgb(255, 118, 118);
 
     // Disabled states
     ColorRgb disabledBg = rgb(15, 18, 23);     // #0F1217
@@ -137,12 +144,20 @@ constexpr ThemePalette resolveThemePalette(bool highContrast,
     p.controlPressed = sys.highlight;
     p.controlPressedText = sys.highlightText;
 
+    const ColorRgb dangerTextCol = (focusCol != sys.btnFace) ? focusCol : sys.btnText;
     p.buttonBg = sys.btnFace;
     p.buttonText = sys.btnText;
     p.buttonHoverBg = sys.highlight;
     p.buttonHoverText = sys.highlightText;
     p.buttonPressedBg = sys.highlight;
     p.buttonPressedText = sys.highlightText;
+    p.buttonDangerBg = sys.btnFace;
+    p.buttonDangerHoverBg = sys.highlight;
+    p.buttonDangerPressedBg = sys.highlight;
+    p.buttonDangerBorder = focusCol;
+    p.buttonDangerText = dangerTextCol;
+    p.buttonDangerHoverText = sys.highlightText;
+    p.buttonDangerPressedText = sys.highlightText;
 
     p.disabledBg = sys.window;
     p.disabledBorder = sys.grayText;

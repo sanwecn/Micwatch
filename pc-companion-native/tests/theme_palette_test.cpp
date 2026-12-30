@@ -40,6 +40,13 @@ void testDarkNomiPaletteDefaults() {
     assert(p.ok == nomi::rgb(96, 224, 152));
     assert(p.warn == nomi::rgb(240, 176, 80));
     assert(p.err == nomi::rgb(255, 118, 118));
+    assert(p.buttonDangerBg == nomi::rgb(11, 13, 16));
+    assert(p.buttonDangerHoverBg == nomi::rgb(42, 22, 26));
+    assert(p.buttonDangerPressedBg == nomi::rgb(16, 20, 26));
+    assert(p.buttonDangerBorder == nomi::rgb(255, 118, 118));
+    assert(p.buttonDangerText == nomi::rgb(255, 118, 118));
+    assert(p.buttonDangerHoverText == nomi::rgb(255, 118, 118));
+    assert(p.buttonDangerPressedText == nomi::rgb(255, 118, 118));
 
     // Setup banner surfaces
     assert(p.bannerBg == nomi::rgb(24, 24, 27));     // #18181B
@@ -81,6 +88,13 @@ void testHighContrastAquaticAndBlack() {
     assert(p.buttonText == hcBlack.btnText);
     assert(p.buttonHoverBg == hcBlack.highlight);
     assert(p.buttonHoverText == hcBlack.highlightText);
+    assert(p.buttonDangerBg == hcBlack.btnFace);
+    assert(p.buttonDangerHoverBg == hcBlack.highlight);
+    assert(p.buttonDangerPressedBg == hcBlack.highlight);
+    assert(p.buttonDangerBorder == hcBlack.hotLight);
+    assert(p.buttonDangerText == hcBlack.hotLight);
+    assert(p.buttonDangerHoverText == hcBlack.highlightText);
+    assert(p.buttonDangerPressedText == hcBlack.highlightText);
     assert(p.controlHover == hcBlack.highlight);
     assert(p.controlHoverText == hcBlack.highlightText);
     assert(p.disabledBg == hcBlack.window);

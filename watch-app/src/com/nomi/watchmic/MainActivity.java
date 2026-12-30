@@ -940,8 +940,17 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
     @Override
     public void onWifiPairingChanged(boolean paired, String keyIdHex) {
         runOnUiThread(() -> {
+            if (isFinishing() || isDestroyed()) return;
             if (modePickerView != null) {
                 modePickerView.setWifiPaired(paired, keyIdHex);
+            }
+            if (paired && activeMode == Mode.USB && nomiFaceView != null) {
+                String shortId = (keyIdHex != null && keyIdHex.length() > 8)
+                        ? keyIdHex.substring(0, 8)
+                        : (keyIdHex != null ? keyIdHex : "");
+                String banner = shortId.isEmpty() ? "密钥已同步" : ("密钥已同步 " + shortId);
+                nomiFaceView.showStatusBanner(banner);
+                vibrateOneShot(24, 180);
             }
             if (paired && isWifiPairingVisible() && pendingWifiModeAfterPairing != Mode.NONE) {
                 Mode target = pendingWifiModeAfterPairing;
@@ -957,6 +966,16 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
         runOnUiThread(() -> {
             if (nomiFaceView != null) {
                 nomiFaceView.setWifiDuplexActive(duplexActive);
+            }
+        });
+    }
+
+    @Override
+    public void onWifiKeyMismatchHint(boolean active) {
+        runOnUiThread(() -> {
+            if (isFinishing() || isDestroyed()) return;
+            if (active && (activeMode == Mode.WIFI || activeMode == Mode.WIFI_MIC) && nomiFaceView != null) {
+                nomiFaceView.showStatusBanner("密钥可能不匹配 · 请重新配对");
             }
         });
     }
