@@ -168,6 +168,35 @@ void testDualLanguageFormatters() {
     assert(zhStatus.transport == L"USB 有线");
     assert(zhStatus.detail == L"已连接手表");
 
+    // Watch app missing / installing dual-language status copy & disconnected details
+    for (nomi::ModePref m : {nomi::ModePref::Usb, nomi::ModePref::Auto}) {
+        nomi::StatusCopyInput appIn;
+        appIn.mode = m;
+        appIn.adbReachable = true;
+        appIn.hasUsbDevice = true;
+        appIn.firstUsbSerial = L"WATCH01";
+        appIn.watchAppMissing = true;
+        nomi::EngineStatus enMissingSt;
+        nomi::populatePlainStatusCopy(appIn, enMissingSt, nomi::ResolvedLanguage::English);
+        assert(!containsCjk(enMissingSt.detail));
+        assert(enMissingSt.detail.find(L"watch app not installed") != std::wstring::npos);
+
+        appIn.watchAppInstalling = true;
+        nomi::EngineStatus enInstallSt;
+        nomi::populatePlainStatusCopy(appIn, enInstallSt, nomi::ResolvedLanguage::English);
+        assert(!containsCjk(enInstallSt.detail));
+        assert(enInstallSt.detail.find(L"Installing app on USB watch") != std::wstring::npos);
+
+        const std::wstring enDetailMissing = nomi::formatDisconnectedDetail(m, true, false, true, L"WATCH01", L"", true,
+                                                                            false, nomi::ResolvedLanguage::English);
+        const std::wstring enDetailInstalling = nomi::formatDisconnectedDetail(
+            m, true, false, true, L"WATCH01", L"", true, true, nomi::ResolvedLanguage::English);
+        assert(!containsCjk(enDetailMissing));
+        assert(!containsCjk(enDetailInstalling));
+        assert(enDetailMissing.find(L"WATCH01") != std::wstring::npos);
+        assert(enDetailInstalling.find(L"WATCH01") != std::wstring::npos);
+    }
+
     // loopDeviceLabel, outputPausedPlaceholder, formatWifiPairStatusLabel, WifiKeyConfirmState, resolveStatusFooter
     assert(std::wstring(nomi::loopDeviceLabel(true, nomi::ResolvedLanguage::English)) == L"PC Loopback:");
     assert(std::wstring(nomi::loopDeviceLabel(false, nomi::ResolvedLanguage::English)) == L"Monitor Out:");

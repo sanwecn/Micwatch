@@ -87,6 +87,9 @@ void verifyLayoutGeometry(nomi::ModePref mode, bool duplexActive,
         visible.push_back({"btnSetupAdb", lo.btnSetupAdb});
         visible.push_back({"btnSetupWifi", lo.btnSetupWifi});
     }
+    if (lo.showBannerWatchApp) {
+        visible.push_back({"btnSetupInstallApk", lo.btnSetupInstallApk});
+    }
     if (lo.showBt) {
         visible.push_back({"lblBt", lo.lblBt});
         visible.push_back({"cbBt", visualCombo(lo.cbBt)});
@@ -213,23 +216,42 @@ void testModeVisibilityAndLayout() {
         auto bVb = nomi::computeSetupBannerState(m, false, false);
         auto bBoth = nomi::computeSetupBannerState(m, false, true);
         auto bCollapsed = nomi::computeSetupBannerState(m, false, true, /*collapsed=*/true);
+        auto bWatch = nomi::computeSetupBannerState(m, true, false, /*collapsed=*/false,
+                                                    nomi::VbCableHealthStatus::Healthy, /*watchAppMissing=*/true);
+        auto bVbWatch = nomi::computeSetupBannerState(m, false, false, /*collapsed=*/false,
+                                                      nomi::VbCableHealthStatus::Healthy, /*watchAppMissing=*/true);
+        auto bWatchCollapsed = nomi::computeSetupBannerState(
+            m, false, false, /*collapsed=*/true, nomi::VbCableHealthStatus::Healthy, /*watchAppMissing=*/true);
         auto bRepair =
             nomi::computeSetupBannerState(m, true, true, false, nomi::VbCableHealthStatus::InputMutedOrLowVolume);
+        auto bRepairWatch = nomi::computeSetupBannerState(
+            m, true, false, false, nomi::VbCableHealthStatus::InputMutedOrLowVolume, /*watchAppMissing=*/true);
         auto bInputDisabled =
             nomi::computeSetupBannerState(m, false, true, false, nomi::VbCableHealthStatus::InputDisabled);
         auto bSoundOnly =
             nomi::computeSetupBannerState(m, true, true, false, nomi::VbCableHealthStatus::OutputDisabledOrMissing);
+        const bool expectWatchRow = (m == nomi::ModePref::Auto || m == nomi::ModePref::Usb);
+        assert(nomi::computeWindowLayout(m, false, bWatch).showBannerWatchApp == expectWatchRow);
+        assert(nomi::computeWindowLayout(m, false, bVbWatch).showBannerWatchApp == expectWatchRow);
+        assert(nomi::computeWindowLayout(m, false, bRepairWatch).showBannerWatchApp == expectWatchRow);
+        assert(!nomi::computeWindowLayout(m, false, bWatchCollapsed).showBannerWatchApp);
         for (bool wifiPaired : {false, true}) {
             verifyLayoutGeometry(m, false, bVb, false, wifiPaired);
             verifyLayoutGeometry(m, false, bBoth, false, wifiPaired);
             verifyLayoutGeometry(m, false, bCollapsed, false, wifiPaired);
+            verifyLayoutGeometry(m, false, bWatch, false, wifiPaired);
+            verifyLayoutGeometry(m, false, bVbWatch, false, wifiPaired);
+            verifyLayoutGeometry(m, false, bWatchCollapsed, false, wifiPaired);
             verifyLayoutGeometry(m, false, bRepair, false, wifiPaired);
+            verifyLayoutGeometry(m, false, bRepairWatch, false, wifiPaired);
             verifyLayoutGeometry(m, false, bInputDisabled, false, wifiPaired);
             verifyLayoutGeometry(m, false, bSoundOnly, false, wifiPaired);
             if (m == nomi::ModePref::Auto || m == nomi::ModePref::Wifi) {
                 verifyLayoutGeometry(m, true, bBoth, false, wifiPaired);
                 verifyLayoutGeometry(m, true, bCollapsed, false, wifiPaired);
+                verifyLayoutGeometry(m, true, bVbWatch, false, wifiPaired);
                 verifyLayoutGeometry(m, true, bRepair, false, wifiPaired);
+                verifyLayoutGeometry(m, true, bRepairWatch, false, wifiPaired);
                 verifyLayoutGeometry(m, true, bInputDisabled, false, wifiPaired);
                 verifyLayoutGeometry(m, true, bSoundOnly, false, wifiPaired);
             }
@@ -488,6 +510,31 @@ void testPlainStatusCopyAndStructuredFields() {
         assert(nomi::shouldClearPendingWifiPairingCode(stUnpaired));
     }
 
+    // Verify watch app missing / installing plain status copy in USB and Auto modes
+    for (nomi::ModePref m : {nomi::ModePref::Usb, nomi::ModePref::Auto}) {
+        nomi::StatusCopyInput in;
+        in.mode = m;
+        in.adbReachable = true;
+        in.hasUsbDevice = true;
+        in.firstUsbSerial = L"WATCH123456";
+        in.watchAppMissing = true;
+        in.watchAppInstalling = false;
+        nomi::EngineStatus stMissing;
+        nomi::populatePlainStatusCopy(in, stMissing);
+        assert(!stMissing.connected);
+        assert(containsSubstring(stMissing.detail, L"尚未安装手表应用"));
+        assertNoForbiddenJargon(stMissing.transport);
+        assertNoForbiddenJargon(stMissing.detail);
+
+        in.watchAppInstalling = true;
+        nomi::EngineStatus stInstalling;
+        nomi::populatePlainStatusCopy(in, stInstalling);
+        assert(!stInstalling.connected);
+        assert(containsSubstring(stInstalling.detail, L"正在向 USB 手表安装应用"));
+        assertNoForbiddenJargon(stInstalling.transport);
+        assertNoForbiddenJargon(stInstalling.detail);
+    }
+
     std::printf("[PASS] Structured EngineStatus fields and plain Chinese status copy\n");
 }
 
@@ -723,6 +770,16 @@ void testCollapsibleBannerAndWorkAreaClamping() {
     assert(loCollapsed.clientHeight < loExpanded.clientHeight);
     assert(loCollapsed.clientHeight <= max1080);
     assert(loDuplexCollapsed.clientHeight <= max768);
+
+    // Watch app row accounted for by auto-collapse check
+    const auto bAutoVbWatch = nomi::computeSetupBannerState(nomi::ModePref::Auto, false, false, /*collapsed=*/false,
+                                                            nomi::VbCableHealthStatus::Healthy,
+                                                            /*watchAppMissing=*/true);
+    const auto loAutoVbWatch = nomi::computeWindowLayout(nomi::ModePref::Auto, false, bAutoVbWatch, false);
+    assert(loAutoVbWatch.showBannerWatchApp);
+    assert(
+        nomi::shouldDefaultBannerCollapsed(nomi::ModePref::Auto, false, bAutoVbWatch, loAutoVbWatch.clientHeight - 1));
+    assert(!nomi::shouldDefaultBannerCollapsed(nomi::ModePref::Auto, false, bAutoVbWatch, loAutoVbWatch.clientHeight));
 
     // Local monitor row accounted for by auto-collapse check
     const auto loMonExpanded = nomi::computeWindowLayout(nomi::ModePref::Usb, false, bAutoBoth, true);
