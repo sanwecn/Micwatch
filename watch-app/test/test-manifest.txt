@@ -33,6 +33,7 @@ BarometerDoorDetectorTest
 AudioBridgeDspTest
 CrownControllerTest
 RoomCalibrationPreflightTest
+StartupStorageOffloadTest
 StreamControlReaderTest
 
 [ui_sources]
