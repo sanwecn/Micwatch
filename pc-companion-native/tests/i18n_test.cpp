@@ -260,6 +260,18 @@ void testDualLanguageFormatters() {
     assert(nomi::formatTrayMuteMenuLabel(true, L"Ctrl+Win+M", nomi::ResolvedLanguage::Chinese) ==
            L"取消静音\tCtrl+Win+M");
 
+    // Hotkey dirty hint & VB-Cable repair feedback strings (EN vs ZH)
+    const nomi::StrId feedbackIds[] = {
+        nomi::StrId::BannerVbRepairBtnRepairing, nomi::StrId::HintHotkeyPendingApply,
+        nomi::StrId::HintVbRepairRepairedPrefix, nomi::StrId::HintVbRepairRepairedSuffix,
+        nomi::StrId::HintVbRepairAlreadyHealthy, nomi::StrId::HintVbRepairFailedPrefix,
+    };
+    for (nomi::StrId id : feedbackIds) {
+        const std::wstring enStr = nomi::tr(id, nomi::ResolvedLanguage::English);
+        const std::wstring zhStr = nomi::tr(id, nomi::ResolvedLanguage::Chinese);
+        assert(!enStr.empty() && !containsCjk(enStr));
+        assert(!zhStr.empty() && containsCjk(zhStr));
+    }
     // Developer telemetry upload status messages must be CJK-free in English and localized in Chinese
     for (nomi::StrId id :
          {nomi::StrId::TrayTelemetryUpdatedBody, nomi::StrId::TrayTelemetryCreatedBody,

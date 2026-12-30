@@ -163,12 +163,241 @@ public final class BarometerDoorDetectorTest {
                 Math.abs(det.getCurrentDeltaPa()) < 0.5);
     }
 
+    /**
+     * Exact uncached reference model mirroring BarometerDoorDetector math without interval caching.
+     */
+    private static final class UncachedBarometerReference {
+        boolean initialized = false;
+        long startMs = 0L;
+        long lastSampleMs = 0L;
+        long lastTriggerMs = Long.MIN_VALUE / 4L;
+        int warmupSampleCount = 0;
+        double baselinePa = 0.0;
+        double fastPa = 0.0;
+        double noiseMadPa = BarometerDoorDetector.DEFAULT_NOISE_FLOOR_PA;
+        int activeSign = 0;
+        int consecutiveAbove = 0;
+        long pulseStartMs = 0L;
+        long freezeStartMs = 0L;
+        double pulsePeakDeltaPa = 0.0;
+
+        BarometerDoorDetector.Event onSampleHpa(float pressureHpa, long nowMs) {
+            if (!Float.isFinite(pressureHpa) || pressureHpa < 300.0f || pressureHpa > 1200.0f) {
+                return null;
+            }
+            double pressurePa = pressureHpa * 100.0;
+            if (!initialized || (nowMs - lastSampleMs) > BarometerDoorDetector.MAX_SAMPLE_GAP_MS || nowMs < lastSampleMs) {
+                initialized = true;
+                startMs = nowMs;
+                lastSampleMs = nowMs;
+                warmupSampleCount = 1;
+                baselinePa = pressurePa;
+                fastPa = pressurePa;
+                noiseMadPa = BarometerDoorDetector.DEFAULT_NOISE_FLOOR_PA;
+                freezeStartMs = 0L;
+                resetCandidate();
+                return null;
+            }
+            double dtSec = Math.max(0.005, (nowMs - lastSampleMs) / 1000.0);
+            lastSampleMs = nowMs;
+            warmupSampleCount++;
+
+            double fastAlpha = 1.0 - Math.exp(-dtSec / 0.06);
+            fastPa += (pressurePa - fastPa) * fastAlpha;
+
+            double deltaPa = fastPa - baselinePa;
+            double absDelta = Math.abs(deltaPa);
+            double thresholdPa = getCurrentThresholdPa();
+            boolean warmedUp = (nowMs - startMs) >= BarometerDoorDetector.DEFAULT_WARMUP_MS && warmupSampleCount >= 12;
+            boolean inPulse = (absDelta > Math.max(2.0, thresholdPa * 0.65));
+
+            if (!warmedUp) {
+                double warmAlpha = 1.0 - Math.exp(-dtSec / 0.8);
+                baselinePa += (pressurePa - baselinePa) * warmAlpha;
+                double rawErr = Math.abs(pressurePa - baselinePa);
+                double noiseAlpha = 1.0 - Math.exp(-dtSec / 2.0);
+                noiseMadPa = clampNoise(noiseMadPa + (rawErr - noiseMadPa) * noiseAlpha);
+                resetCandidate();
+                return null;
+            }
+            if ((nowMs - lastTriggerMs) < BarometerDoorDetector.DEFAULT_COOLDOWN_MS) {
+                double recoverAlpha = 1.0 - Math.exp(-dtSec / 0.5);
+                baselinePa += (fastPa - baselinePa) * recoverAlpha;
+                freezeStartMs = 0L;
+                resetCandidate();
+                return null;
+            }
+            if (inPulse) {
+                if (freezeStartMs == 0L) freezeStartMs = nowMs;
+                if ((nowMs - freezeStartMs) > 1500L) {
+                    double reanchorAlpha = 1.0 - Math.exp(-dtSec / 1.0);
+                    baselinePa += (fastPa - baselinePa) * reanchorAlpha;
+                }
+            } else {
+                freezeStartMs = 0L;
+                double baseAlpha = 1.0 - Math.exp(-dtSec / 6.0);
+                baselinePa += (pressurePa - baselinePa) * baseAlpha;
+                double rawErr = Math.abs(pressurePa - baselinePa);
+                double noiseAlpha = 1.0 - Math.exp(-dtSec / 10.0);
+                noiseMadPa = clampNoise(noiseMadPa + (rawErr - noiseMadPa) * noiseAlpha);
+            }
+            if (absDelta >= thresholdPa) {
+                int sign = (deltaPa < 0.0) ? -1 : 1;
+                if (sign != activeSign) {
+                    activeSign = sign;
+                    consecutiveAbove = 1;
+                    pulseStartMs = nowMs;
+                    pulsePeakDeltaPa = deltaPa;
+                } else {
+                    consecutiveAbove++;
+                    if (Math.abs(deltaPa) > Math.abs(pulsePeakDeltaPa)) {
+                        pulsePeakDeltaPa = deltaPa;
+                    }
+                }
+                if (consecutiveAbove >= BarometerDoorDetector.DEFAULT_CONFIRM_SAMPLES) {
+                    lastTriggerMs = nowMs;
+                    int kind = (pulsePeakDeltaPa < 0.0)
+                            ? Protocol.DOOR_KIND_OPEN_DROP
+                            : Protocol.DOOR_KIND_CLOSE_RISE;
+                    int deltaDeciPa = (int) Math.round(pulsePeakDeltaPa * 10.0);
+                    int noiseDeciPa = (int) Math.round(noiseMadPa * 10.0);
+                    int durationMs = (int) Math.max(40L, Math.min(60000L, nowMs - pulseStartMs));
+                    baselinePa = fastPa;
+                    freezeStartMs = 0L;
+                    resetCandidate();
+                    return new BarometerDoorDetector.Event(kind, deltaDeciPa, noiseDeciPa, durationMs);
+                }
+            } else {
+                resetCandidate();
+            }
+            return null;
+        }
+
+        double getCurrentDeltaPa() {
+            return initialized ? (fastPa - baselinePa) : 0.0;
+        }
+
+        double getBaselinePa() {
+            return baselinePa;
+        }
+
+        double getCurrentThresholdPa() {
+            return Math.max(BarometerDoorDetector.DEFAULT_MIN_THRESHOLD_PA,
+                    noiseMadPa * BarometerDoorDetector.DEFAULT_SNR_MULTIPLIER);
+        }
+
+        private void resetCandidate() {
+            activeSign = 0;
+            consecutiveAbove = 0;
+            pulseStartMs = 0L;
+            pulsePeakDeltaPa = 0.0;
+        }
+
+        private static double clampNoise(double val) {
+            if (val < BarometerDoorDetector.DEFAULT_NOISE_FLOOR_PA) return BarometerDoorDetector.DEFAULT_NOISE_FLOOR_PA;
+            if (val > BarometerDoorDetector.DEFAULT_MAX_NOISE_PA) return BarometerDoorDetector.DEFAULT_MAX_NOISE_PA;
+            return val;
+        }
+    }
+
+    private static void assertEventsAndStateMatch(
+            String label,
+            BarometerDoorDetector det,
+            UncachedBarometerReference ref,
+            BarometerDoorDetector.Event actual,
+            BarometerDoorDetector.Event expected) {
+        TestSupport.assertTrue(label + ": event nullness mismatch", (actual == null) == (expected == null));
+        if (actual != null && expected != null) {
+            TestSupport.assertEquals(label + ": event kind", expected.kind, actual.kind);
+            TestSupport.assertEquals(label + ": event deltaDeciPa", expected.deltaDeciPa, actual.deltaDeciPa);
+            TestSupport.assertEquals(label + ": event noiseDeciPa", expected.noiseDeciPa, actual.noiseDeciPa);
+            TestSupport.assertEquals(label + ": event durationMs", expected.durationMs, actual.durationMs);
+        }
+        TestSupport.assertTrue(
+                label + ": deltaPa diff=" + Math.abs(det.getCurrentDeltaPa() - ref.getCurrentDeltaPa()),
+                Math.abs(det.getCurrentDeltaPa() - ref.getCurrentDeltaPa()) <= 1e-12);
+        TestSupport.assertTrue(
+                label + ": baselinePa diff=" + Math.abs(det.getBaselinePa() - ref.getBaselinePa()),
+                Math.abs(det.getBaselinePa() - ref.getBaselinePa()) <= 1e-12);
+        TestSupport.assertTrue(
+                label + ": thresholdPa diff=" + Math.abs(det.getCurrentThresholdPa() - ref.getCurrentThresholdPa()),
+                Math.abs(det.getCurrentThresholdPa() - ref.getCurrentThresholdPa()) <= 1e-12);
+    }
+
+    private static void testCachedDecayFactorsSteady40msAndJittered() {
+        // 1. Steady 40 ms sequence: warmup + 500 steady samples (must execute 0 Math.exp after first steady fill) + door pulse
+        BarometerDoorDetector detSteady = new BarometerDoorDetector();
+        UncachedBarometerReference refSteady = new UncachedBarometerReference();
+        double[] noisePa = {0.4, -0.5, 0.6, -0.3, 0.2, -0.7, 0.5, -0.4};
+        long t = 1000L;
+
+        // Warmup (60 samples = 2.4 s) + 1 steady-state sample to fill steady cache
+        for (int i = 0; i < 61; i++) {
+            float hpa = (float) (1004.90 + noisePa[i % noisePa.length] / 100.0);
+            BarometerDoorDetector.Event ev = detSteady.onSampleHpa(hpa, t);
+            BarometerDoorDetector.Event refEv = refSteady.onSampleHpa(hpa, t);
+            assertEventsAndStateMatch("steady-warmup-" + i, detSteady, refSteady, ev, refEv);
+            t += 40L;
+        }
+
+        int expCountAfterCacheFill = detSteady.getExpComputeCountForTest();
+        for (int i = 0; i < 500; i++) {
+            float hpa = (float) (1004.90 + noisePa[i % noisePa.length] / 100.0);
+            BarometerDoorDetector.Event ev = detSteady.onSampleHpa(hpa, t);
+            BarometerDoorDetector.Event refEv = refSteady.onSampleHpa(hpa, t);
+            assertEventsAndStateMatch("steady-run-" + i, detSteady, refSteady, ev, refEv);
+            t += 40L;
+        }
+        TestSupport.assertEquals(
+                "Steady 40 ms samples must execute 0 Math.exp() calls after cache fill",
+                expCountAfterCacheFill,
+                detSteady.getExpComputeCountForTest());
+
+        // Door open pulse on steady 40 ms cadence
+        int steadyEvents = 0;
+        double[] pulsePa = {-2.2, -4.9, -6.4, -6.8, -5.2, -3.0, -1.0};
+        for (int i = 0; i < pulsePa.length; i++) {
+            float hpa = (float) (1004.90 + pulsePa[i] / 100.0);
+            BarometerDoorDetector.Event ev = detSteady.onSampleHpa(hpa, t);
+            BarometerDoorDetector.Event refEv = refSteady.onSampleHpa(hpa, t);
+            assertEventsAndStateMatch("steady-pulse-" + i, detSteady, refSteady, ev, refEv);
+            if (ev != null) steadyEvents++;
+            t += 40L;
+        }
+        TestSupport.assertEquals("Steady cached detector must trigger door open event", 1, steadyEvents);
+
+        // 2. Jittered interval sequence: mixed dtMs (25, 38, 40, 40, 43, 60, 18, 55 ms) + door close pulse
+        BarometerDoorDetector detJitter = new BarometerDoorDetector();
+        UncachedBarometerReference refJitter = new UncachedBarometerReference();
+        long[] dtPattern = {40L, 38L, 42L, 40L, 40L, 25L, 60L, 40L, 18L, 55L};
+        long tj = 2000L;
+        for (int i = 0; i < 160; i++) {
+            float hpa = (float) (1004.90 + noisePa[i % noisePa.length] / 100.0);
+            BarometerDoorDetector.Event ev = detJitter.onSampleHpa(hpa, tj);
+            BarometerDoorDetector.Event refEv = refJitter.onSampleHpa(hpa, tj);
+            assertEventsAndStateMatch("jitter-quiet-" + i, detJitter, refJitter, ev, refEv);
+            tj += dtPattern[i % dtPattern.length];
+        }
+        int jitterEvents = 0;
+        double[] closePulsePa = {2.5, 5.1, 6.9, 7.2, 5.8, 3.1, 1.0};
+        for (int i = 0; i < closePulsePa.length; i++) {
+            float hpa = (float) (1004.90 + closePulsePa[i] / 100.0);
+            BarometerDoorDetector.Event ev = detJitter.onSampleHpa(hpa, tj);
+            BarometerDoorDetector.Event refEv = refJitter.onSampleHpa(hpa, tj);
+            assertEventsAndStateMatch("jitter-pulse-" + i, detJitter, refJitter, ev, refEv);
+            if (ev != null) jitterEvents++;
+            tj += dtPattern[(i + 3) % dtPattern.length];
+        }
+        TestSupport.assertEquals("Jittered cached detector must trigger door close event", 1, jitterEvents);
+    }
+
     public static void main(String[] args) {
         testQuietRoomAndSlowDriftNeverTrigger();
         testSingleSampleGlitchRejected();
         testDoorOpenDropAndCooldown();
         testProtocolEncodeAndParseRoundTrips();
         testPermanentPressureStepTriggersOnlyOnce();
+        testCachedDecayFactorsSteady40msAndJittered();
         System.out.println("BarometerDoorDetectorTest PASSED");
     }
 }
