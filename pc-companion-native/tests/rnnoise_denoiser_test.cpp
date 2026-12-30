@@ -469,6 +469,235 @@ void testDeterministicOutput() {
     std::printf("[PASS] Deterministic RNNoise output across reset and fresh instances\n");
 }
 
+void testUpsampler3xBitExactRingBufferAndReset() {
+    constexpr size_t kHistoryLen = nomi::Upsampler3x::kHistoryLen;
+    constexpr size_t kTaps = nomi::Upsampler3x::kTapsPerPhase;
+
+    // Reference shift-register implementation matching the original polyphase algorithm
+    auto runReference = [](const float* in, size_t n, float hist[kHistoryLen], float* out) {
+        size_t outIdx = 0;
+        for (size_t i = 0; i < n; ++i) {
+            const float xNew = in[i];
+            out[outIdx++] = hist[5];
+            float acc1 = nomi::Upsampler3x::kP1[kTaps - 1] * xNew;
+            float acc2 = nomi::Upsampler3x::kP2[kTaps - 1] * xNew;
+            for (size_t j = 0; j < kHistoryLen; ++j) {
+                const float h = hist[j];
+                acc1 += nomi::Upsampler3x::kP1[j] * h;
+                acc2 += nomi::Upsampler3x::kP2[j] * h;
+            }
+            out[outIdx++] = acc1;
+            out[outIdx++] = acc2;
+            for (size_t j = 0; j + 1 < kHistoryLen; ++j) {
+                hist[j] = hist[j + 1];
+            }
+            hist[kHistoryLen - 1] = xNew;
+        }
+    };
+
+    SimpleRng rng;
+    constexpr size_t kTotalIn = 1024;
+    std::vector<float> input(kTotalIn, 0.0f);
+    for (size_t i = 0; i < kTotalIn; ++i) {
+        const float t = static_cast<float>(i) / 16000.0f;
+        input[i] = 0.5f * std::sin(2.0f * kPi * 1000.0f * t) + 0.25f * rng.nextUniform();
+    }
+
+    nomi::Upsampler3x up;
+    std::vector<float> actual(kTotalIn * 3, 0.0f);
+    std::vector<float> expected(kTotalIn * 3, 0.0f);
+
+    // Process across varied chunk sizes (wrapping head_ many times) and verify zero allocations
+    const size_t chunks[] = {1, 7, 11, 12, 23, 320, 650};
+    float refHist[kHistoryLen]{};
+
+    g_allocCount.store(0, std::memory_order_relaxed);
+    g_trackAllocs.store(true, std::memory_order_release);
+
+    size_t pos = 0;
+    for (size_t chunk : chunks) {
+        const size_t got = up.process(input.data() + pos, chunk, actual.data() + pos * 3);
+        assert(got == chunk * 3);
+        runReference(input.data() + pos, chunk, refHist, expected.data() + pos * 3);
+        pos += chunk;
+    }
+    assert(pos == kTotalIn);
+    for (size_t i = 0; i < kTotalIn * 3; ++i) {
+        assert(actual[i] == expected[i]);
+    }
+
+    // Reset and re-run from scratch to verify head_ and doubled history buffer are cleared cleanly
+    up.reset();
+    std::fill(std::begin(refHist), std::end(refHist), 0.0f);
+    const size_t gotAfterReset = up.process(input.data(), kTotalIn, actual.data());
+    assert(gotAfterReset == kTotalIn * 3);
+    runReference(input.data(), kTotalIn, refHist, expected.data());
+
+    g_trackAllocs.store(false, std::memory_order_release);
+    assert(g_allocCount.load(std::memory_order_relaxed) == 0);
+
+    for (size_t i = 0; i < kTotalIn * 3; ++i) {
+        assert(actual[i] == expected[i]);
+    }
+
+    std::printf("[PASS] Upsampler3x doubled ring buffer is bit-exact across wrap-around and reset\n");
+}
+
+void testSilenceToSpeechTransition() {
+    // Active speech (frames 0..49) -> silence (frames 50..129) -> resumed speech (frames 130..209)
+    constexpr size_t kFrameSize = 480;
+    constexpr size_t kTotalFrames = 210;
+    constexpr size_t kTotalSamples = kTotalFrames * kFrameSize;
+
+    std::vector<int16_t> fixture48k(kTotalSamples, 0);
+    float phase = 0.0f;
+    for (size_t n = 0; n < kTotalSamples; ++n) {
+        const size_t frameIdx = n / kFrameSize;
+        if (frameIdx < 50 || frameIdx >= 130) {
+            const float t = static_cast<float>(n) / 48000.0f;
+            const float f0 = 160.0f + 15.0f * std::sin(2.0f * kPi * 3.0f * t);
+            phase += 2.0f * kPi * f0 / 48000.0f;
+            if (phase > 2.0f * kPi) phase -= 2.0f * kPi;
+            const float speech = 0.24f * std::sin(phase) + 0.16f * std::sin(2.0f * phase) +
+                                 0.10f * std::sin(3.0f * phase) + 0.06f * std::sin(4.0f * phase);
+            fixture48k[n] = static_cast<int16_t>(std::clamp(speech, -0.98f, 0.98f) * 32767.0f);
+        }
+    }
+
+    auto run48k = [&](nomi::RnnoiseDenoiser& denoiser, std::vector<float>& out) {
+        uint32_t outRate = 0;
+        for (size_t f = 0; f < kTotalFrames; ++f) {
+            const size_t produced = denoiser.processPcm16(fixture48k.data() + f * kFrameSize, kFrameSize, 48000,
+                                                          out.data() + f * kFrameSize, kFrameSize, outRate);
+            assert(produced == kFrameSize);
+            assert(outRate == 48000);
+        }
+    };
+
+    nomi::RnnoiseDenoiser denoiserA;
+    nomi::RnnoiseDenoiser denoiserB;
+    std::vector<float> out1(kTotalSamples, 0.0f);
+    std::vector<float> out2(kTotalSamples, 0.0f);
+    std::vector<float> out3(kTotalSamples, 0.0f);
+
+    g_allocCount.store(0, std::memory_order_relaxed);
+    g_trackAllocs.store(true, std::memory_order_release);
+
+    run48k(denoiserA, out1);
+    denoiserA.reset();
+    run48k(denoiserA, out2);
+    run48k(denoiserB, out3);
+
+    // Also verify 16 kHz silence-to-speech transition is allocation-free and finite
+    int16_t silent16k[320]{};
+    int16_t speech16k[320]{};
+    for (size_t i = 0; i < 320; ++i) {
+        const float t = static_cast<float>(i) / 16000.0f;
+        const float s = 0.25f * std::sin(2.0f * kPi * 200.0f * t) + 0.15f * std::sin(2.0f * kPi * 400.0f * t);
+        speech16k[i] = static_cast<int16_t>(s * 32767.0f);
+    }
+    float out16k[960]{};
+    uint32_t rate16k = 0;
+    denoiserA.reset();
+    for (int f = 0; f < 25; ++f) {
+        assert(denoiserA.processPcm16(silent16k, 320, 16000, out16k, 960, rate16k) == 960);
+        assert(rate16k == 48000);
+    }
+    for (int f = 0; f < 25; ++f) {
+        assert(denoiserA.processPcm16(speech16k, 320, 16000, out16k, 960, rate16k) == 960);
+        assert(rate16k == 48000);
+    }
+
+    g_trackAllocs.store(false, std::memory_order_release);
+    assert(g_allocCount.load(std::memory_order_relaxed) == 0);
+
+    for (size_t i = 0; i < kTotalSamples; ++i) {
+        assert(std::isfinite(out1[i]));
+        assert(out1[i] == out2[i]);
+        assert(out1[i] == out3[i]);
+    }
+    for (size_t i = 0; i < 960; ++i) {
+        assert(std::isfinite(out16k[i]));
+    }
+
+    const float silenceRms = computeRms(out1.data() + 60 * kFrameSize, 70 * kFrameSize);
+    const float resumedSpeechRms = computeRms(out1.data() + 135 * kFrameSize, 75 * kFrameSize);
+    const float resumed16kRms = computeRms(out16k, 960);
+    float transitionMaxAbs = 0.0f;
+    for (size_t i = 130 * kFrameSize; i < 135 * kFrameSize; ++i) {
+        transitionMaxAbs = std::max(transitionMaxAbs, std::fabs(out1[i]));
+    }
+
+    std::printf("[INFO] Silence-to-speech: silenceRms=%.6f, resumedSpeechRms=%.4f, transitionMax=%.4f, "
+                "resumed16kRms=%.4f\n",
+                silenceRms, resumedSpeechRms, transitionMaxAbs, resumed16kRms);
+    assert(silenceRms < 1e-4f);
+    assert(resumedSpeechRms > 0.12f);
+    assert(resumed16kRms > 0.10f);
+    assert(transitionMaxAbs <= 1.2f);
+
+    std::printf("[PASS] Silence-to-speech transition deterministic, clean, and allocation-free\n");
+}
+
+void testSilentFrameCpuCostWellBelowActive() {
+    constexpr int kWarmup = 50;
+    constexpr int kFrames = 2000;
+    constexpr size_t kFrameSize = 480;
+
+    int16_t silentPcm[kFrameSize]{};
+    int16_t activePcm[kFrameSize]{};
+    for (size_t i = 0; i < kFrameSize; ++i) {
+        const float t = static_cast<float>(i) / 48000.0f;
+        const float s = 0.22f * std::sin(2.0f * kPi * 155.0f * t) + 0.16f * std::sin(2.0f * kPi * 310.0f * t) +
+                        0.11f * std::sin(2.0f * kPi * 465.0f * t) + 0.07f * std::sin(2.0f * kPi * 620.0f * t);
+        activePcm[i] = static_cast<int16_t>(s * 32767.0f);
+    }
+
+    nomi::RnnoiseDenoiser silentDenoiser;
+    nomi::RnnoiseDenoiser activeDenoiser;
+    float out[kFrameSize]{};
+    uint32_t outRate = 0;
+
+    for (int i = 0; i < kWarmup; ++i) {
+        silentDenoiser.processPcm16(silentPcm, kFrameSize, 48000, out, kFrameSize, outRate);
+        activeDenoiser.processPcm16(activePcm, kFrameSize, 48000, out, kFrameSize, outRate);
+    }
+
+    g_allocCount.store(0, std::memory_order_relaxed);
+    g_trackAllocs.store(true, std::memory_order_release);
+
+    volatile float sink = 0.0f;
+    const auto t0 = std::chrono::steady_clock::now();
+    for (int i = 0; i < kFrames; ++i) {
+        const size_t n = silentDenoiser.processPcm16(silentPcm, kFrameSize, 48000, out, kFrameSize, outRate);
+        assert(n == kFrameSize);
+        sink += out[0];
+    }
+    const auto t1 = std::chrono::steady_clock::now();
+
+    const auto t2 = std::chrono::steady_clock::now();
+    for (int i = 0; i < kFrames; ++i) {
+        const size_t n = activeDenoiser.processPcm16(activePcm, kFrameSize, 48000, out, kFrameSize, outRate);
+        assert(n == kFrameSize);
+        sink += out[0];
+    }
+    const auto t3 = std::chrono::steady_clock::now();
+
+    g_trackAllocs.store(false, std::memory_order_release);
+    assert(g_allocCount.load(std::memory_order_relaxed) == 0);
+    (void)sink;
+
+    const double silentUs = std::chrono::duration<double, std::micro>(t1 - t0).count() / static_cast<double>(kFrames);
+    const double activeUs = std::chrono::duration<double, std::micro>(t3 - t2).count() / static_cast<double>(kFrames);
+    const double ratio = silentUs / std::max(activeUs, 1e-6);
+
+    std::printf("[INFO] RNNoise CPU cost: silent=%.2f us/frame, active=%.2f us/frame (silent/active=%.1f%%)\n",
+                silentUs, activeUs, ratio * 100.0);
+    assert(silentUs < 0.50 * activeUs);
+
+    std::printf("[PASS] Silent-frame CPU cost well below active speech cost\n");
+}
+
 void testRealTimeCpuOverhead() {
     nomi::RnnoiseDenoiser denoiser;
     int16_t pcm[480]{};
@@ -501,9 +730,12 @@ void testRealTimeCpuOverhead() {
 int main() {
     testAllocationFree48kAnd16kAndReset();
     testUpsampler3xSpectrumAndThd();
+    testUpsampler3xBitExactRingBufferAndReset();
     testSpeechPlusNoiseAndClicksAttenuation();
     testSteadyStateRingBufferZeroDrops();
     testDeterministicOutput();
+    testSilenceToSpeechTransition();
+    testSilentFrameCpuCostWellBelowActive();
     testRealTimeCpuOverhead();
     std::printf("ALL RNNOISE DENOISER TESTS PASSED\n");
     return 0;

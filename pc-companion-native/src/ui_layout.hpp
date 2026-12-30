@@ -63,6 +63,7 @@ struct WindowLayout {
     bool showLoopDevice = false;
     bool showMonitorAccent = false;
     bool showSensorPanel = false;
+    bool showTelemetry = false;
     SensorPanelConfig sensorPanel{};
 
     int headerHeight = kHeaderHeightCompact;
@@ -222,12 +223,12 @@ inline ClampedWindowBounds clampWindowRectToWorkArea(int desiredX, int desiredY,
     return out;
 }
 
-inline WindowLayout computeWindowLayout(ModePref mode, bool duplexActive,
-                                        const SetupBannerState& banner = SetupBannerState{},
-                                        bool localMonitorEnabled = false, bool wifiPaired = true,
-                                        bool showWifiMismatch = false,
-                                        const SensorPanelConfig& sensorPanel = SensorPanelConfig{}) {
+inline WindowLayout
+computeWindowLayout(ModePref mode, bool duplexActive, const SetupBannerState& banner = SetupBannerState{},
+                    bool localMonitorEnabled = false, bool wifiPaired = true, bool showWifiMismatch = false,
+                    const SensorPanelConfig& sensorPanel = SensorPanelConfig{}, bool showTelemetry = false) {
     WindowLayout lo;
+    lo.showTelemetry = showTelemetry;
     lo.showBanner = banner.visible;
     lo.bannerCollapsed = banner.visible && banner.collapsed;
     lo.showBannerVbCable = banner.visible && !banner.collapsed && banner.needVbCable;
@@ -402,8 +403,13 @@ inline WindowLayout computeWindowLayout(ModePref mode, bool duplexActive,
     }
     y += 26;
 
-    lo.chkPresenceWake = {18, y, 214, 22};
-    lo.chkTelemetry = {244, y, 222, 22};
+    if (lo.showTelemetry) {
+        lo.chkPresenceWake = {18, y, 214, 22};
+        lo.chkTelemetry = {244, y, 222, 22};
+    } else {
+        lo.chkPresenceWake = {18, y, 448, 22};
+        lo.chkTelemetry = {};
+    }
     y += 26;
 
     lo.lblMuteHotkey = {18, y + 2, 96, 20};
@@ -426,15 +432,16 @@ inline WindowLayout computeWindowLayout(ModePref mode, bool duplexActive,
 inline bool shouldDefaultBannerCollapsed(ModePref mode, bool duplexActive, const SetupBannerState& banner,
                                          int maxClientHeight, bool localMonitorEnabled = false, bool wifiPaired = true,
                                          bool showWifiMismatch = false,
-                                         const SensorPanelConfig& sensorPanel = SensorPanelConfig{}) {
+                                         const SensorPanelConfig& sensorPanel = SensorPanelConfig{},
+                                         bool showTelemetry = false) {
     if (!banner.visible || maxClientHeight <= 0) {
         return false;
     }
     const SetupBannerState expanded = computeSetupBannerState(
         mode, !banner.needVbCable && banner.vbCableHealth != VbCableHealthStatus::InputDisabled, banner.needAdb,
-        /*collapsed=*/false, banner.vbCableHealth, banner.needWatchApp);
+        /*collapsed=*/false, banner.vbCableHealth, banner.needWatchApp, banner.needDefaultMicHint);
     const WindowLayout expandedLayout = computeWindowLayout(mode, duplexActive, expanded, localMonitorEnabled,
-                                                            wifiPaired, showWifiMismatch, sensorPanel);
+                                                            wifiPaired, showWifiMismatch, sensorPanel, showTelemetry);
     return expandedLayout.clientHeight > maxClientHeight;
 }
 
@@ -963,6 +970,9 @@ inline StatusFooterDisplay resolveStatusFooter(const EngineStatus& st, const std
     case VbCableHealthStatus::OutputMutedOrLowVolume:
         return {StatusFooterTone::Warning, tr(StrId::FooterVbOutputMutedOrLow, lang)};
     case VbCableHealthStatus::Healthy:
+        if (st.vbCableHealth.needsDefaultCaptureHint()) {
+            return {StatusFooterTone::Subtle, tr(StrId::FooterVbNotDefaultMic, lang)};
+        }
         break;
     }
     return {StatusFooterTone::Subtle, tr(StrId::FooterVirtualMicReady, lang)};
