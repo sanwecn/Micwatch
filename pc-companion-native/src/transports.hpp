@@ -699,10 +699,15 @@ public:
             sendAcousticCmd(ACOUSTIC_CMD_SET_SENSOR_LIVE, enabled ? 1u : 0u, 0u);
         }
         if (!enabled) {
-            std::lock_guard<std::mutex> lk(sensorLiveMtx_);
-            watchSensorLive_ = SensorLivePacket{};
+            {
+                std::lock_guard<std::mutex> lk(sensorLiveMtx_);
+                watchSensorLive_ = SensorLivePacket{};
+            }
+            sensorLiveSeq_.fetch_add(1, std::memory_order_release);
         }
     }
+
+    uint64_t sensorLiveSequence() const noexcept { return sensorLiveSeq_.load(std::memory_order_acquire); }
 
     SensorLiveSnapshot getSensorLiveSnapshot() const {
         SensorLiveSnapshot snap{};
@@ -3345,8 +3350,11 @@ private:
         } else if (type == TYPE_SENSOR_LIVE && payload && payloadBytes >= SENSOR_LIVE_PAYLOAD_LEN) {
             SensorLivePacket pkt{};
             if (parseSensorLivePayload(payload, payloadBytes, pkt)) {
-                std::lock_guard<std::mutex> lk(sensorLiveMtx_);
-                watchSensorLive_ = pkt;
+                {
+                    std::lock_guard<std::mutex> lk(sensorLiveMtx_);
+                    watchSensorLive_ = pkt;
+                }
+                sensorLiveSeq_.fetch_add(1, std::memory_order_release);
             }
         }
     }
@@ -4325,6 +4333,7 @@ private:
     std::atomic<bool> sensorLiveStreamEnabled_{false};
     mutable std::mutex sensorLiveMtx_;
     SensorLivePacket watchSensorLive_{};
+    std::atomic<uint64_t> sensorLiveSeq_{0};
 
     std::thread adbTrackerThread_;
     std::thread adbWatchdogThread_;
