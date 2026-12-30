@@ -14,7 +14,7 @@ concurrency:
 
 jobs:
   lint:
-    name: Pre-commit, Clang-Format, and Cppcheck
+    name: Pre-commit, Actionlint, Clang-Format, and Cppcheck
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -36,10 +36,10 @@ jobs:
           restore-keys: |
             pre-commit-${{ runner.os }}-py3.12-
 
-      - name: Install cppcheck
+      - name: Install cppcheck and shellcheck
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends cppcheck
+          sudo apt-get install -y --no-install-recommends cppcheck shellcheck
 
       - name: Install pre-commit
         run: python -m pip install --upgrade pip pre-commit

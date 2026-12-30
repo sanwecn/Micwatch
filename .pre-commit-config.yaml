@@ -18,6 +18,11 @@ repos:
         types_or: [c++]
         files: ^pc-companion-native/(src|tests)/
 
+  - repo: https://github.com/rhysd/actionlint
+    rev: v1.7.12
+    hooks:
+      - id: actionlint
+
   - repo: local
     hooks:
       - id: cppcheck
@@ -31,4 +36,4 @@ repos:
         name: Require GitHub Actions to be pinned to 40-char commit SHAs
         entry: '^\s*-?\s*uses:\s+(?!\./)[^@\s]+@(?![0-9a-f]{40}(\s|$))'
         language: pygrep
-        files: ^\.github/workflows/.*\.ya?ml$
+        files: ^\.github/(workflows|actions)/.*\.ya?ml$

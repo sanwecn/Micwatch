@@ -7,7 +7,7 @@ Guidance and exact verification commands for contributors and coding agents work
 - `pc-companion-native/`: Native C++20 Windows companion (`build.ps1` -> `pc-companion-native/dist/NomiWatchMic.exe`) and portable C++20 unit tests (`tests/*_test.cpp`).
 - `watch-app/`: Native Wear OS / Android (API 26+, target API 28) Java watch app (`AndroidManifest.xml`, `src/`, `res/`, `build.ps1` -> `watch-app/build/NomiWatchMic.apk`) and standalone JVM unit tests (`test.sh` / `test.ps1`, `test/com/nomi/watchmic/`, `test/stubs/`).
 - `.github/workflows/ci.yml`: Multi-OS CI matrix (`native-unit-tests`, `pc-companion-native-build`, `watch-app-build-and-test`).
-- `.github/workflows/lint.yml`: Pre-commit, LF line-ending, `clang-format`, and `cppcheck` static analysis guardrails.
+- `.github/workflows/lint.yml`: Pre-commit, LF line-ending, `actionlint` (with `shellcheck`), GitHub Actions SHA pinning, `clang-format`, and `cppcheck` static analysis guardrails.
 - `.github/workflows/release.yml`: Automated tag-triggered (`v*`) signed release pipeline with `SHA256SUMS.txt` and SLSA provenance attestations.
 
 ## Local Build & Verification Commands
@@ -89,10 +89,16 @@ Requires JDK 17+ (`javac --release 8`, `jar`, `keytool`) and Android SDK (`platf
 
 ### 5. Lint & Static Analysis
 
-Run all repository hooks (formatting, LF line endings, YAML/XML/TOML validation, GitHub Actions SHA pinning, `clang-format`, and `cppcheck`) with `pre-commit` (requires `cppcheck` installed on your system):
+Run all repository hooks (formatting, LF line endings, YAML/XML/TOML validation, GitHub Actions SHA pinning under both `.github/workflows/` and `.github/actions/`, `actionlint`, `clang-format`, and `cppcheck`) with `pre-commit` (requires `cppcheck`, and `shellcheck` for inline workflow shell checks, installed on your system):
 
 ```bash
 pre-commit run --all-files --show-diff-on-failure
+```
+
+To run the GitHub Actions workflow linter standalone (or run `actionlint` directly if installed locally):
+
+```bash
+pre-commit run actionlint --all-files
 ```
 
 To run the C++ formatting or static analysis checks standalone (matching `.pre-commit-config.yaml`):
