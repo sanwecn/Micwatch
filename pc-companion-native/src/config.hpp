@@ -219,12 +219,6 @@ inline std::wstring formatGainValue(float gain) {
     return std::wstring(buf);
 }
 
-inline bool isValidIpv4String(const std::string& ip) {
-    if (ip.empty()) return false;
-    in_addr addr{};
-    return inet_pton(AF_INET, ip.c_str(), &addr) == 1;
-}
-
 inline uint32_t parseManualIpv4Addr(const std::string& manualIp) {
     if (manualIp.empty()) return 0u;
     in_addr addr{};

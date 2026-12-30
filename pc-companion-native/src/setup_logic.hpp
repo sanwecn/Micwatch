@@ -9,9 +9,6 @@
 
 namespace nomi {
 
-constexpr int kDefaultClientWidth = 488;
-constexpr int kDefaultClientHeight = 512;
-constexpr int kSetupBannerTop = 154;
 constexpr int kSetupBannerHeaderHeight = 34;
 constexpr int kSetupBannerRowHeight = 46;
 constexpr int kSetupBannerBottomPad = 4;

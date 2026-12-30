@@ -83,7 +83,6 @@ public:
         lowBatteryArmed_ = true;
     }
 
-    bool isConnected() const { return wasConnected_; }
     bool isLowBatteryArmed() const { return lowBatteryArmed_; }
 
 private:

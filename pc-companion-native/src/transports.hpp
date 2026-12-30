@@ -855,8 +855,6 @@ public:
         });
     }
 
-    bool isLocalMonitorEnabled() const { return localMonitorEnabled_.load(std::memory_order_acquire); }
-
     void setBluetoothTarget(uint64_t btAddr, const std::wstring& macStr) {
         {
             std::lock_guard<std::mutex> lk(cfgMtx_);
@@ -905,11 +903,6 @@ public:
     void setBufferPreset(BufferPreset preset) { audio_.setBufferPreset(preset); }
 
     bool isWifiPaired() const { return wifiPskReady_.load(std::memory_order_acquire); }
-
-    std::wstring getWifiKeyIdHex() const {
-        std::lock_guard<std::mutex> lk(wifiCryptoMtx_);
-        return wifiPskReady_.load(std::memory_order_acquire) ? wifiPskFingerprint_ : L"";
-    }
 
     bool setWifiPsk(const std::array<uint8_t, WIFI_CRYPTO_KEY_LEN>& psk) {
         {
