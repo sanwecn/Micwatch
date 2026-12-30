@@ -19,10 +19,6 @@ on:
 permissions:
   contents: read
 
-env:
-  LLVM_MINGW_VERSION: "20241217"
-  LLVM_MINGW_SHA256: "f4f3ad8616c4183ce7b0d72df634400945b41ea9816145fc2430df6003455db7"
-
 jobs:
   preflight:
     name: Preflight Release Checks
@@ -280,84 +276,13 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Provision LLVM-MinGW UCRT
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-          $InstallDir = "C:\tools\llvm-mingw"
-          if (-not (Test-Path $InstallDir)) {
-            New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
-          }
-          $clang = Get-ChildItem -Path $InstallDir -Filter "clang++.exe" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
-          if (-not $clang) {
-            $Version = $env:LLVM_MINGW_VERSION
-            $ExpectedSha256 = $env:LLVM_MINGW_SHA256
-            if ([string]::IsNullOrWhiteSpace($ExpectedSha256)) {
-              throw "LLVM_MINGW_SHA256 environment variable is required."
-            }
-            $ExpectedSha256 = $ExpectedSha256.Trim().ToLowerInvariant()
-
-            $ArchiveName = "llvm-mingw-$Version-ucrt-x86_64.zip"
-            $DownloadUrl = "https://github.com/mstorsjo/llvm-mingw/releases/download/$Version/$ArchiveName"
-            $ZipPath = Join-Path $env:RUNNER_TEMP $ArchiveName
-
-            $MaxAttempts = 3
-            $Downloaded = $false
-            for ($Attempt = 1; $Attempt -le $MaxAttempts; $Attempt++) {
-              try {
-                if (Test-Path -LiteralPath $ZipPath) {
-                  Remove-Item -LiteralPath $ZipPath -Force -ErrorAction SilentlyContinue
-                }
-                Write-Host "Downloading LLVM-MinGW UCRT $Version from $DownloadUrl (attempt $Attempt/$MaxAttempts)..."
-                Invoke-WebRequest -Uri $DownloadUrl -OutFile $ZipPath -UseBasicParsing
-                $Downloaded = $true
-                break
-              } catch {
-                Remove-Item -LiteralPath $ZipPath -Force -ErrorAction SilentlyContinue
-                if ($Attempt -eq $MaxAttempts) {
-                  throw "Failed to download $DownloadUrl after $MaxAttempts attempts: $($_.Exception.Message)"
-                }
-                $DelaySeconds = $Attempt * 5
-                Write-Warning "Download attempt $Attempt/$MaxAttempts failed ($($_.Exception.Message)); retrying in ${DelaySeconds}s..."
-                Start-Sleep -Seconds $DelaySeconds
-              }
-            }
-            if (-not $Downloaded) {
-              throw "Failed to download $DownloadUrl"
-            }
-
-            $ActualSha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath $ZipPath).Hash.ToLowerInvariant()
-            if ($ActualSha256 -ne $ExpectedSha256) {
-              Remove-Item -LiteralPath $ZipPath -Force -ErrorAction SilentlyContinue
-              throw "SHA-256 mismatch for $ArchiveName. Expected: $ExpectedSha256, Actual: $ActualSha256"
-            }
-            Write-Host "Verified SHA-256 for ${ArchiveName}: $ActualSha256"
-
-            try {
-              tar -xf $ZipPath -C $InstallDir
-              if ($LASTEXITCODE -ne 0) { throw "tar extraction failed with exit code $LASTEXITCODE" }
-            } finally {
-              Remove-Item -LiteralPath $ZipPath -Force -ErrorAction SilentlyContinue
-            }
-
-            $clang = Get-ChildItem -Path $InstallDir -Filter "clang++.exe" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
-          }
-          if (-not $clang) {
-            throw "LLVM-MinGW UCRT clang++.exe not found after installation."
-          }
-          $binDir = Split-Path -Parent $clang.FullName
-          $binDir | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
-          Write-Host "Using LLVM-MinGW UCRT bin directory: $binDir"
+      - name: Set up LLVM-MinGW UCRT toolchain
+        uses: ./.github/actions/setup-llvm-mingw
 
       - name: Build PC Companion EXE
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          $target = & clang++ -dumpmachine
-          Write-Host "clang++ target: $target"
-          if ($target -notmatch "mingw|windows-gnu") {
-            throw "Expected LLVM-MinGW UCRT clang++ target, got: $target"
-          }
           powershell -ExecutionPolicy Bypass -File pc-companion-native/build.ps1
           if ($LASTEXITCODE -ne 0) { throw "pc-companion-native/build.ps1 failed with exit code $LASTEXITCODE" }
 

@@ -27,7 +27,13 @@ std::atomic<size_t> g_allocCount{0};
 
 } // namespace
 
-void* operator new(std::size_t sz) {
+#if defined(__GNUC__) || defined(__clang__)
+#define TEST_NOINLINE __attribute__((noinline))
+#else
+#define TEST_NOINLINE
+#endif
+
+TEST_NOINLINE void* operator new(std::size_t sz) {
     if (g_trackAllocs.load(std::memory_order_relaxed)) {
         g_allocCount.fetch_add(1, std::memory_order_relaxed);
     }
@@ -36,11 +42,23 @@ void* operator new(std::size_t sz) {
     return p;
 }
 
-void operator delete(void* p) noexcept {
+TEST_NOINLINE void* operator new[](std::size_t sz) {
+    return ::operator new(sz);
+}
+
+TEST_NOINLINE void operator delete(void* p) noexcept {
     std::free(p);
 }
 
-void operator delete(void* p, std::size_t) noexcept {
+TEST_NOINLINE void operator delete(void* p, std::size_t) noexcept {
+    std::free(p);
+}
+
+TEST_NOINLINE void operator delete[](void* p) noexcept {
+    std::free(p);
+}
+
+TEST_NOINLINE void operator delete[](void* p, std::size_t) noexcept {
     std::free(p);
 }
 
@@ -319,6 +337,85 @@ void testSteadyStateRingBufferZeroDrops() {
     std::printf("[PASS] Steady-state ring buffer zero drops and zero underruns (USB 48kHz & Wireless 16kHz)\n");
 }
 
+void testUpsampler3xSpectrumAndThd() {
+    // 1. Verify exact mirror symmetry, unit DC gain, and uniform ~1/3 phase centroid spacing
+    double sum1 = 0.0, sum2 = 0.0;
+    double mom1 = 0.0, mom2 = 0.0;
+    constexpr size_t K = nomi::Upsampler3x::kTapsPerPhase;
+    for (size_t j = 0; j < K; ++j) {
+        const double c1 = static_cast<double>(nomi::Upsampler3x::kP1[j]);
+        const double c2 = static_cast<double>(nomi::Upsampler3x::kP2[j]);
+        assert(std::fabs(c2 - static_cast<double>(nomi::Upsampler3x::kP1[K - 1 - j])) < 1e-7);
+        sum1 += c1;
+        sum2 += c2;
+        mom1 += static_cast<double>(j) * c1;
+        mom2 += static_cast<double>(j) * c2;
+    }
+    assert(std::fabs(sum1 - 1.0) < 1e-5);
+    assert(std::fabs(sum2 - 1.0) < 1e-5);
+
+    const double cent0 = 5.0; // exact identity tap at hist_[5]
+    const double cent1 = mom1 / sum1;
+    const double cent2 = mom2 / sum2;
+    const double d01 = cent1 - cent0;
+    const double d12 = cent2 - cent1;
+    const double d20 = (cent0 + 1.0) - cent2;
+    assert(std::fabs(d01 - 1.0 / 3.0) < 0.005);
+    assert(std::fabs(d12 - 1.0 / 3.0) < 0.005);
+    assert(std::fabs(d20 - 1.0 / 3.0) < 0.005);
+
+    // 2. Verify 16 kHz -> 48 kHz sine wave passband flatness & DFT THD+N / image rejection
+    auto checkSine = [](double freqHz, double maxGainErrDb, double maxThdDb) {
+        nomi::Upsampler3x up;
+        constexpr size_t kInSamples = 1600; // 100 ms @ 16 kHz
+        std::vector<float> in(kInSamples, 0.0f);
+        std::vector<float> out(kInSamples * 3, 0.0f);
+        for (size_t n = 0; n < kInSamples; ++n) {
+            in[n] = static_cast<float>(
+                std::sin(2.0 * static_cast<double>(kPi) * freqHz * static_cast<double>(n) / 16000.0));
+        }
+        const size_t produced = up.process(in.data(), kInSamples, out.data());
+        assert(produced == kInSamples * 3);
+
+        // Analyze steady-state 480-sample window (10 ms @ 48 kHz; exact integer cycles for 100 Hz multiples)
+        constexpr size_t kOffset = 2400;
+        constexpr size_t kN = 480;
+        const size_t fundBin = static_cast<size_t>(std::llround(freqHz * static_cast<double>(kN) / 48000.0));
+        double fundPow = 0.0;
+        double distPow = 0.0;
+        for (size_t k = 1; k < kN / 2; ++k) {
+            double re = 0.0;
+            double im = 0.0;
+            for (size_t n = 0; n < kN; ++n) {
+                const double angle =
+                    2.0 * static_cast<double>(kPi) * static_cast<double>(k * n) / static_cast<double>(kN);
+                const double s = static_cast<double>(out[kOffset + n]);
+                re += s * std::cos(angle);
+                im -= s * std::sin(angle);
+            }
+            const double p2 = re * re + im * im;
+            if (k == fundBin) {
+                fundPow = p2;
+            } else {
+                distPow += p2;
+            }
+        }
+        const double gainDb =
+            10.0 * std::log10(fundPow / ((static_cast<double>(kN) * 0.5) * (static_cast<double>(kN) * 0.5)));
+        const double thdDb = 10.0 * std::log10(std::max(distPow, 1e-30) / fundPow);
+        std::printf("[INFO] Upsampler3x %.0f Hz: gain=%+.3f dB, THD+N=%.2f dB\n", freqHz, gainDb, thdDb);
+        assert(std::fabs(gainDb) <= maxGainErrDb);
+        assert(thdDb <= maxThdDb);
+    };
+
+    checkSine(300.0, 0.05, -55.0);
+    checkSine(1000.0, 0.05, -55.0);
+    checkSine(3000.0, 0.05, -55.0);
+    checkSine(6000.0, 0.30, -30.0);
+
+    std::printf("[PASS] Upsampler3x symmetry, uniform 1/3 phase spacing, and 16kHz sine THD+N\n");
+}
+
 void testRealTimeCpuOverhead() {
     nomi::RnnoiseDenoiser denoiser;
     int16_t pcm[480]{};
@@ -350,6 +447,7 @@ void testRealTimeCpuOverhead() {
 
 int main() {
     testAllocationFree48kAnd16kAndReset();
+    testUpsampler3xSpectrumAndThd();
     testSpeechPlusNoiseAndClicksAttenuation();
     testSteadyStateRingBufferZeroDrops();
     testRealTimeCpuOverhead();

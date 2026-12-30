@@ -1,17 +1,24 @@
 package com.nomi.watchmic;
 
 import android.media.AudioManager;
+import android.media.AudioRecord;
+import android.media.AudioTrack;
 import android.net.LocalServerSocket;
 import android.net.wifi.WifiManager;
 import android.os.PowerManager;
 
 import java.lang.reflect.Field;
+import java.lang.reflect.Method;
 import java.net.DatagramSocket;
+import java.net.InetAddress;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * JVM unit test harness verifying non-blocking AudioBridgeService teardown,
@@ -33,6 +40,8 @@ public class AudioBridgeServiceTeardownTest {
         testConcurrentStartModeAndOnDestroy();
         testOnDestroyDoesNotContendWithInFlightStopBridgeInternal();
         testAdjustMicGainClampsToBounds();
+        testCleanupOnWorkerExitOrderingAndDestroyingGuard();
+        testWifiPeerAndDuplexTeardownHelpers();
         System.out.println("ALL TESTS PASSED");
     }
 
@@ -320,6 +329,213 @@ public class AudioBridgeServiceTeardownTest {
                 "adjustMicGain within bounds should step accurately, got " + mid);
 
         System.out.println("PASS testAdjustMicGainClampsToBounds (min=" + low + ", max=" + high + ")");
+    }
+
+    private static void testCleanupOnWorkerExitOrderingAndDestroyingGuard() throws Exception {
+        AudioBridgeService service = new AudioBridgeService();
+        DatagramSocket udpUplink = new DatagramSocket(0);
+        try {
+            AudioManager audioManager = new AudioManager();
+            audioManager.setMode(0);
+            audioManager.setSpeakerphoneOn(false);
+            PowerManager.WakeLock wakeLock = new PowerManager().createTestWakeLock();
+            wakeLock.acquire();
+            WifiManager.WifiLock wifiLock = new WifiManager().createTestWifiLock();
+            wifiLock.acquire();
+
+            setField(service, "audioManager", audioManager);
+            setField(service, "savedAudioMode", 3);
+            setField(service, "savedSpeakerphone", true);
+            setField(service, "wakeLock", wakeLock);
+            setField(service, "wifiLock", wifiLock);
+            ((AtomicBoolean) getField(service, "wifiLockAcquired")).set(true);
+            setField(service, "udpUplinkSocket", udpUplink);
+            setField(service, "wifiPeerSnapshot",
+                    new AudioBridgeService.WifiPeerSnapshot(InetAddress.getLoopbackAddress(), 12345));
+            ((AtomicBoolean) getField(service, "running")).set(true);
+            ((AtomicInteger) getField(service, "sessionGen")).set(5);
+            setField(service, "currentMode", Mode.WIFI);
+            setField(service, "wifiDuplexActive", true);
+            setField(service, "lastSpkVis", 0.7f);
+            setField(service, "lastSpkActiveMs", 1234L);
+
+            List<String> localIps = new ArrayList<>();
+            AtomicBoolean socketOpenWhenLocalIpCleared = new AtomicBoolean(false);
+            AtomicReference<Mode> stoppedModeRef = new AtomicReference<>();
+            AtomicInteger sessionStoppedCalls = new AtomicInteger(0);
+
+            service.setCallback(new AudioBridgeService.BridgeCallback() {
+                @Override
+                public void onConnectionChanged(boolean connected) {}
+
+                @Override
+                public void onAudioLevel(float level) {}
+
+                @Override
+                public void onMuteChanged(boolean muted) {}
+
+                @Override
+                public void onLocalIpChanged(String ip) {
+                    localIps.add(ip);
+                    if (localIps.size() == 1) {
+                        socketOpenWhenLocalIpCleared.set(!udpUplink.isClosed());
+                    }
+                }
+
+                @Override
+                public void onSessionStopped(Mode stoppedMode) {
+                    stoppedModeRef.set(stoppedMode);
+                    sessionStoppedCalls.incrementAndGet();
+                }
+            });
+
+            Method cleanup = AudioBridgeService.class.getDeclaredMethod("cleanupOnWorkerExit", int.class);
+            cleanup.setAccessible(true);
+            cleanup.invoke(service, 5);
+
+            assertTrue(localIps.size() == 1 && "".equals(localIps.get(0)),
+                    "cleanupOnWorkerExit must emit notifyLocalIp(\"\") exactly once, got " + localIps);
+            assertTrue(socketOpenWhenLocalIpCleared.get(),
+                    "notifyLocalIp(\"\") in cleanupOnWorkerExit must fire before sockets are closed");
+            assertTrue(udpUplink.isClosed(), "cleanupOnWorkerExit must close active sockets");
+            assertTrue(getField(service, "wifiPeerSnapshot") == null,
+                    "cleanupOnWorkerExit must clear wifiPeerSnapshot");
+            assertTrue(audioManager.mode == 3 && audioManager.speakerphoneOn,
+                    "cleanupOnWorkerExit must restore audio routing");
+            assertTrue(!wakeLock.isHeld() && wakeLock.releaseCalls.get() == 1,
+                    "cleanupOnWorkerExit must release wakeLock once");
+            assertTrue(!wifiLock.isHeld() && wifiLock.releaseCalls.get() == 1,
+                    "cleanupOnWorkerExit must release wifiLock once");
+            assertTrue(service.stopForegroundCalls.get() == 1,
+                    "cleanupOnWorkerExit must stop foreground service when not destroying");
+            assertTrue(sessionStoppedCalls.get() == 1 && stoppedModeRef.get() == Mode.WIFI,
+                    "cleanupOnWorkerExit must invoke onSessionStopped(Mode.WIFI)");
+
+            // Verify destroying=true prevents double stopForeground
+            ((AtomicBoolean) getField(service, "destroying")).set(true);
+            ((AtomicBoolean) getField(service, "running")).set(true);
+            ((AtomicInteger) getField(service, "sessionGen")).set(8);
+            setField(service, "currentMode", Mode.USB);
+            cleanup.invoke(service, 8);
+            assertTrue(service.stopForegroundCalls.get() == 1,
+                    "cleanupOnWorkerExit must not call stopForeground when destroying=true");
+        } finally {
+            udpUplink.close();
+            ((ExecutorService) getField(service, "controlExecutor")).shutdownNow();
+        }
+        System.out.println("PASS testCleanupOnWorkerExitOrderingAndDestroyingGuard");
+    }
+
+    private static void testWifiPeerAndDuplexTeardownHelpers() throws Exception {
+        AudioBridgeService service = new AudioBridgeService();
+        try {
+            AudioManager audioManager = new AudioManager();
+            audioManager.setMode(0);
+            audioManager.setSpeakerphoneOn(false);
+            WifiManager.WifiLock wifiLock = new WifiManager().createTestWifiLock();
+            wifiLock.acquire();
+
+            setField(service, "audioManager", audioManager);
+            setField(service, "savedAudioMode", 2);
+            setField(service, "savedSpeakerphone", true);
+            setField(service, "wifiLock", wifiLock);
+            ((AtomicBoolean) getField(service, "wifiLockAcquired")).set(true);
+
+            AtomicInteger playerStopCalls = new AtomicInteger(0);
+            AtomicInteger playerReleaseCalls = new AtomicInteger(0);
+            AudioTrack trackingPlayer1 = new AudioTrack() {
+                @Override
+                public void stop() {
+                    playerStopCalls.incrementAndGet();
+                }
+
+                @Override
+                public void release() {
+                    playerReleaseCalls.incrementAndGet();
+                }
+            };
+            setField(service, "wifiPlayer", trackingPlayer1);
+            setField(service, "lastSpkVis", 0.8f);
+            setField(service, "lastSpkActiveMs", 999L);
+
+            Method teardownDuplex = AudioBridgeService.class.getDeclaredMethod(
+                    "teardownWifiDuplexPlayback", boolean.class);
+            teardownDuplex.setAccessible(true);
+            boolean routingActive = (Boolean) teardownDuplex.invoke(service, true);
+
+            assertTrue(!routingActive, "teardownWifiDuplexPlayback must return false");
+            assertTrue(getField(service, "wifiPlayer") == null,
+                    "teardownWifiDuplexPlayback must clear wifiPlayer");
+            assertTrue(playerStopCalls.get() == 1 && playerReleaseCalls.get() == 1,
+                    "teardownWifiDuplexPlayback must stop and release wifiPlayer");
+            assertTrue(audioManager.mode == 2 && audioManager.speakerphoneOn,
+                    "teardownWifiDuplexPlayback must restore audio routing when active");
+            assertTrue(((Float) getField(service, "lastSpkVis")) == 0f
+                    && ((Long) getField(service, "lastSpkActiveMs")) == 0L,
+                    "teardownWifiDuplexPlayback must zero speaker visual state");
+
+            // Now test cleanupWifiPeerAudio with active recorder, player, routing, disabled duplex, and wifiLock
+            audioManager.setMode(0);
+            audioManager.setSpeakerphoneOn(false);
+            AudioRecord recorder = new AudioRecord(0, AudioRecord.STATE_INITIALIZED);
+            AudioTrack trackingPlayer2 = new AudioTrack() {
+                @Override
+                public void stop() {
+                    playerStopCalls.incrementAndGet();
+                }
+
+                @Override
+                public void release() {
+                    playerReleaseCalls.incrementAndGet();
+                }
+            };
+            setField(service, "wifiPlayer", trackingPlayer2);
+            setField(service, "lastSpkVis", 0.5f);
+            setField(service, "lastSpkActiveMs", 555L);
+            setField(service, "wifiDuplexActive", false);
+
+            List<Boolean> duplexEvents = new ArrayList<>();
+            service.setCallback(new AudioBridgeService.BridgeCallback() {
+                @Override
+                public void onConnectionChanged(boolean connected) {}
+
+                @Override
+                public void onAudioLevel(float level) {}
+
+                @Override
+                public void onMuteChanged(boolean muted) {}
+
+                @Override
+                public void onWifiDuplexChanged(boolean duplexActive) {
+                    duplexEvents.add(duplexActive);
+                }
+            });
+
+            Method cleanupPeer = AudioBridgeService.class.getDeclaredMethod(
+                    "cleanupWifiPeerAudio", AudioRecord.class, boolean.class, boolean.class);
+            cleanupPeer.setAccessible(true);
+            cleanupPeer.invoke(service, recorder, true, true);
+
+            assertTrue(recorder.released.get(), "cleanupWifiPeerAudio must release AudioRecord");
+            assertTrue(getField(service, "wifiPlayer") == null,
+                    "cleanupWifiPeerAudio must clear wifiPlayer");
+            assertTrue(playerStopCalls.get() == 2 && playerReleaseCalls.get() == 2,
+                    "cleanupWifiPeerAudio must stop and release wifiPlayer");
+            assertTrue(audioManager.mode == 2 && audioManager.speakerphoneOn,
+                    "cleanupWifiPeerAudio must restore duplex audio routing");
+            assertTrue(((Float) getField(service, "lastSpkVis")) == 0f
+                    && ((Long) getField(service, "lastSpkActiveMs")) == 0L,
+                    "cleanupWifiPeerAudio must zero speaker visual state");
+            assertTrue((Boolean) getField(service, "wifiDuplexActive"),
+                    "cleanupWifiPeerAudio must re-enable wifiDuplexActive when allowDuplex=true");
+            assertTrue(duplexEvents.size() == 1 && duplexEvents.get(0),
+                    "cleanupWifiPeerAudio must notify onWifiDuplexChanged(true)");
+            assertTrue(!wifiLock.isHeld() && wifiLock.releaseCalls.get() == 1,
+                    "cleanupWifiPeerAudio must release wifiLock");
+        } finally {
+            ((ExecutorService) getField(service, "controlExecutor")).shutdownNow();
+        }
+        System.out.println("PASS testWifiPeerAndDuplexTeardownHelpers");
     }
 
     private static Thread spawnUninterruptibleBlockedThread(

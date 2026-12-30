@@ -45,6 +45,8 @@ void verifyLayoutGeometry(nomi::ModePref mode, bool duplexActive,
 
     std::vector<NamedRect> visible = {
         {"lblModeTitle", lo.lblModeTitle},
+        {"lblLanguage", lo.lblLanguage},
+        {"cbLanguage", visualCombo(lo.cbLanguage)},
         {"rbAuto", lo.rbAuto},
         {"rbUsb", lo.rbUsb},
         {"rbWifi", lo.rbWifi},
@@ -744,6 +746,7 @@ void testCollapsibleBannerAndWorkAreaClamping() {
 } // namespace
 
 int main() {
+    nomi::setActiveLanguage(nomi::ResolvedLanguage::Chinese);
     testModeVisibilityAndLayout();
     testCollapsibleBannerAndWorkAreaClamping();
     testBluetoothDeviceLabels();

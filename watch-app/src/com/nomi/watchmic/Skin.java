@@ -12,6 +12,14 @@ public enum Skin {
         this.label = label;
     }
 
+    public String getLabel() {
+        return WatchStrings.skinLabel(this);
+    }
+
+    public String getLabel(WatchStrings.Lang lang) {
+        return WatchStrings.skinLabel(this, lang);
+    }
+
     public Skin next() {
         Skin[] all = values();
         return all[(ordinal() + 1) % all.length];

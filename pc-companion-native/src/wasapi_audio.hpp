@@ -349,6 +349,10 @@ public:
         if (samples == 0) return;
         if (samples > 2048) samples = 2048;
 
+        // Serialize producer-side access to denoiser_, scratch buffers, and SPSC ring writes
+        // (e.g. during Auto-mode USB preemption of Wi-Fi where two loops may briefly overlap).
+        std::lock_guard<std::mutex> pushLock(pushMtx_);
+
         if (resetDenoiser_.exchange(false, std::memory_order_acq_rel)) {
             denoiser_.reset();
             gateGain_ = 1.0f;
@@ -385,11 +389,14 @@ public:
     void resetNoiseSuppressor() { resetDenoiser_.store(true, std::memory_order_release); }
 
     void clearMicBuffer() {
+        std::lock_guard<std::mutex> pushLock(pushMtx_);
         ring_.clear();
         resetResampler_.store(true);
         monitorRing_.clear();
         resetMonitorResampler_.store(true);
-        resetDenoiser_.store(true, std::memory_order_release);
+        denoiser_.reset();
+        gateGain_ = 1.0f;
+        resetDenoiser_.store(false, std::memory_order_release);
     }
 
     float getBufferMs() const { return lastBufferMs_.load(std::memory_order_relaxed); }
@@ -1183,6 +1190,7 @@ private:
     std::mutex monitorMtx_;
     std::mutex telemetryMtx_;
     std::mutex notifyMtx_;
+    std::mutex pushMtx_;
     std::atomic<HWND> notifyHwnd_{nullptr};
     std::atomic<bool> notifyRegistered_{false};
     UINT audioDevicesChangedMsg_ = 0;

@@ -10,12 +10,28 @@
 namespace nomi {
 
 /**
- * Allocation-free 3x polyphase windowed-sinc FIR upsampler (16 kHz -> 48 kHz).
- * Uses 4 taps per phase (12-tap prototype at 48 kHz, ~0.09 ms group delay) to
- * suppress 16 kHz spectral images before feeding 48 kHz RNNoise Bark bands.
+ * Allocation-free 3x polyphase linear-phase Nyquist-3 FIR upsampler (16 kHz -> 48 kHz).
+ * Derived from a strictly symmetric 35-tap Kaiser-windowed sinc prototype (beta = 6.0,
+ * fc = fs/6 = 8 kHz @ 48 kHz, center tap h[18] = 1.0, h[18 - d] = h[18 + d], exact constant
+ * group delay of 18 samples = 0.375 ms @ 48 kHz):
+ * - Phase 0 (offset +0/3): exact identity tap x[i - 6] (centroid 5.000, zero multiplies)
+ * - Phase 1 (offset +1/3): 12-tap Kaiser-sinc branch (unit DC gain, exact mirror of Phase 2)
+ * - Phase 2 (offset +2/3): exact time-reversal of Phase 1 (kP2[j] == kP1[11 - j])
  */
 class Upsampler3x {
 public:
+    static constexpr size_t kTapsPerPhase = 12;
+    static constexpr size_t kHistoryLen = kTapsPerPhase - 1;
+
+    static constexpr float kP1[kTapsPerPhase] = {
+        -0.00379141f, +0.01351526f, -0.03499462f, +0.07882127f, -0.18178648f, +0.82094306f,
+        +0.40070902f, -0.13505648f, +0.06056001f, -0.02605808f, +0.00929155f, -0.00215310f,
+    };
+    static constexpr float kP2[kTapsPerPhase] = {
+        -0.00215310f, +0.00929155f, -0.02605808f, +0.06056001f, -0.13505648f, +0.40070902f,
+        +0.82094306f, -0.18178648f, +0.07882127f, -0.03499462f, +0.01351526f, -0.00379141f,
+    };
+
     void reset() { std::memset(hist_, 0, sizeof(hist_)); }
 
     /**
@@ -25,38 +41,35 @@ public:
     size_t process(const float* in, size_t inCount, float* out) {
         if (!in || !out || inCount == 0) return 0;
 
-        // 12-tap Kaiser/Hann windowed-sinc prototype for 3x interpolation (cutoff ~7.2 kHz @ 48 kHz),
-        // split into 3 polyphase branches, each normalized to unit DC gain (sum = 1.0).
-        // Phase 0 (offset +0/3): exact sample alignment at tap 1 with slight smoothing
-        // Phase 1 (offset +1/3): cubic-like sinc interpolation
-        // Phase 2 (offset +2/3): symmetric mirror of Phase 1
-        static constexpr float kP0[4] = {-0.0360f, 0.9640f, 0.0900f, -0.0180f};
-        static constexpr float kP1[4] = {-0.0680f, 0.7220f, 0.4040f, -0.0580f};
-        static constexpr float kP2[4] = {-0.0580f, 0.4040f, 0.7220f, -0.0680f};
-
-        float h0 = hist_[0];
-        float h1 = hist_[1];
-        float h2 = hist_[2];
-
         size_t outIdx = 0;
         for (size_t i = 0; i < inCount; ++i) {
-            const float x3 = in[i];
-            out[outIdx++] = kP0[0] * h0 + kP0[1] * h1 + kP0[2] * h2 + kP0[3] * x3;
-            out[outIdx++] = kP1[0] * h0 + kP1[1] * h1 + kP1[2] * h2 + kP1[3] * x3;
-            out[outIdx++] = kP2[0] * h0 + kP2[1] * h1 + kP2[2] * h2 + kP2[3] * x3;
-            h0 = h1;
-            h1 = h2;
-            h2 = x3;
+            const float xNew = in[i];
+
+            // Phase 0: exact identity tap at index 5 (x[i - 6])
+            out[outIdx++] = hist_[5];
+
+            // Phase 1 & Phase 2: symmetric mirror 12-tap polyphase dot products
+            float acc1 = kP1[kTapsPerPhase - 1] * xNew;
+            float acc2 = kP2[kTapsPerPhase - 1] * xNew;
+            for (size_t j = 0; j < kHistoryLen; ++j) {
+                const float h = hist_[j];
+                acc1 += kP1[j] * h;
+                acc2 += kP2[j] * h;
+            }
+            out[outIdx++] = acc1;
+            out[outIdx++] = acc2;
+
+            for (size_t j = 0; j + 1 < kHistoryLen; ++j) {
+                hist_[j] = hist_[j + 1];
+            }
+            hist_[kHistoryLen - 1] = xNew;
         }
 
-        hist_[0] = h0;
-        hist_[1] = h1;
-        hist_[2] = h2;
         return outIdx;
     }
 
 private:
-    float hist_[3]{};
+    float hist_[kHistoryLen]{};
 };
 
 /**

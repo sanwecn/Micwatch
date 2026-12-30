@@ -1,5 +1,7 @@
 #pragma once
 
+#include "i18n.hpp"
+
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
@@ -127,8 +129,8 @@ struct EngineStatus {
     bool connected = false;
     ActiveTransport activeTransport = ActiveTransport::None;
     bool duplexActive = false;
-    std::wstring transport = L"未连接";
-    std::wstring detail = L"等待手表连接...";
+    std::wstring transport = tr(StrId::StatusDisconnected);
+    std::wstring detail = tr(StrId::StatusWaitingForWatch);
     std::wstring diagnosticDetail;
     std::wstring wifiError;
     uint16_t wifiUplinkPort = UDP_UPLINK_PORT;

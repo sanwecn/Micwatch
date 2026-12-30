@@ -158,9 +158,9 @@ void testSerializeAndParseRoundTrip() {
     assert(parsed.trayNoticeShown == cfg.trayNoticeShown);
     assert(parsed.flashOnDisconnect == cfg.flashOnDisconnect);
 
-    // Default config round-trip (defaults to RNNoise enabled)
+    // Default config round-trip (defaults to Off for lowest latency)
     nomi::AppConfig defCfg;
-    assert(defCfg.noiseSuppression == nomi::NoiseSuppressionMode::Rnnoise);
+    assert(defCfg.noiseSuppression == nomi::NoiseSuppressionMode::Off);
     nomi::AppConfig defParsed = nomi::parseAppConfigIni(nomi::serializeAppConfigIni(defCfg));
     assert(defParsed.mode == nomi::ModePref::Auto);
     assert(defParsed.bufferPreset == nomi::BufferPreset::Balanced);
@@ -172,7 +172,7 @@ void testSerializeAndParseRoundTrip() {
     assert(defParsed.wifiBindIp.empty());
     assert(std::fabs(defParsed.micGain - 1.0f) < 0.001f);
     assert(std::fabs(defParsed.speakerGain - 1.0f) < 0.001f);
-    assert(defParsed.noiseSuppression == nomi::NoiseSuppressionMode::Rnnoise);
+    assert(defParsed.noiseSuppression == nomi::NoiseSuppressionMode::Off);
     assert(defParsed.noiseGate == false);
     assert(defParsed.echoInterlock == true);
     assert(defParsed.trayNoticeShown == false);
@@ -302,9 +302,9 @@ void testSerializeSanitizesNewlinesAndClampsGains() {
 }
 
 void testNoiseSuppressionConfigAndLegacyMigration() {
-    // 1. Fresh install / missing keys -> defaults to RNNoise
+    // 1. Fresh install / missing keys -> defaults to Off (preserves ultra-low-latency USB default)
     nomi::AppConfig fresh = nomi::parseAppConfigIni(L"[Settings]\r\nmode=usb\r\n");
-    assert(fresh.noiseSuppression == nomi::NoiseSuppressionMode::Rnnoise);
+    assert(fresh.noiseSuppression == nomi::NoiseSuppressionMode::Off);
     assert(fresh.noiseGate == false);
 
     // 2. Legacy INI with noise_gate=1 (no noise_suppression) -> migrates to LegacyGate
@@ -317,9 +317,9 @@ void testNoiseSuppressionConfigAndLegacyMigration() {
     assert(legacyOff.noiseSuppression == nomi::NoiseSuppressionMode::Off);
     assert(legacyOff.noiseGate == false);
 
-    // 4. Legacy INI with invalid noise_gate -> falls back to default RNNoise
+    // 4. Legacy INI with invalid noise_gate -> falls back to default Off
     nomi::AppConfig legacyBad = nomi::parseAppConfigIni(L"[Settings]\r\nnoise_gate=invalid\r\n");
-    assert(legacyBad.noiseSuppression == nomi::NoiseSuppressionMode::Rnnoise);
+    assert(legacyBad.noiseSuppression == nomi::NoiseSuppressionMode::Off);
     assert(legacyBad.noiseGate == false);
 
     // 5. Explicit noise_suppression overrides legacy noise_gate
