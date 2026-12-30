@@ -23,6 +23,10 @@ public class View {
     private int visibility = VISIBLE;
     private int width, height, top, bottom;
     private OnClickListener clickListener;
+    public int setBackgroundCount = 0;
+    public int postCount = 0;
+    public int removeCallbacksCount = 0;
+    public Runnable lastPostedRunnable;
 
     public View(Context context) {
         this.context = context;
@@ -40,7 +44,10 @@ public class View {
     public void setBackgroundColor(int color) { this.backgroundColor = color; }
     public int getBackgroundColor() { return backgroundColor; }
 
-    public void setBackground(Drawable bg) { this.background = bg; }
+    public void setBackground(Drawable bg) {
+        this.background = bg;
+        this.setBackgroundCount++;
+    }
     public Drawable getBackground() { return background; }
 
     public void setClickable(boolean clickable) { this.clickable = clickable; }
@@ -61,6 +68,8 @@ public class View {
     public int getBottom() { return bottom; }
 
     public boolean post(Runnable action) {
+        this.postCount++;
+        this.lastPostedRunnable = action;
         if (action != null) action.run();
         return true;
     }
@@ -70,6 +79,7 @@ public class View {
     }
 
     public boolean removeCallbacks(Runnable action) {
+        this.removeCallbacksCount++;
         return true;
     }
 

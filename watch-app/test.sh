@@ -41,6 +41,7 @@ SERVICE_TESTS=(
     AudioBridgeNotificationTest
     WatchTelemetryTest
     PresenceLightDetectorTest
+    AudioBridgeDspTest
 )
 
 for test_name in "${SERVICE_TESTS[@]}"; do
@@ -72,6 +73,7 @@ UI_FILES+=(
     "$SCRIPT_DIR/src/com/nomi/watchmic/WatchOverlayView.java"
     "$SCRIPT_DIR/src/com/nomi/watchmic/ModePickerView.java"
     "$SCRIPT_DIR/src/com/nomi/watchmic/WifiPairingView.java"
+    "$SCRIPT_DIR/src/com/nomi/watchmic/RecoveryOverlayView.java"
     "$SCRIPT_DIR/src/com/nomi/watchmic/NomiFaceView.java"
     "$SCRIPT_DIR/test/com/nomi/watchmic/TestSupport.java"
 )

@@ -4,6 +4,7 @@ import android.content.Context;
 import android.graphics.Color;
 import android.graphics.drawable.GradientDrawable;
 import android.text.TextUtils;
+import android.view.View;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
@@ -27,6 +28,8 @@ public class ModePickerViewTest {
         testWifiUnpairFocusAndCallback();
         testKeepScreenOnDimensionsUsbLabelAndSetFocusedIndex();
         testLanguageToggleChipAndImmediateRefresh();
+        testDrawableReuseTextGuardAndScrollCoalescing();
+        testRecoveryOverlayFocusNoOpAndDrawableReuse();
         System.out.println("ModePickerViewTest: all " + TestSupport.passedCount() + " assertions passed.");
     }
 
@@ -360,5 +363,229 @@ public class ModePickerViewTest {
         TestSupport.assertEquals("EN title restored", "Audio Mode", titleView.getText().toString());
 
         WatchStrings.setLanguagePref(WatchStrings.LangPref.AUTO);
+    }
+
+    private static void testDrawableReuseTextGuardAndScrollCoalescing() {
+        final long[] fakeNowMs = new long[]{1000L};
+        Context ctx = new Context();
+        ModePickerView view = new ModePickerView(ctx) {
+            @Override
+            long clockNowMs() {
+                return fakeNowMs[0];
+            }
+        };
+        view.setOnWifiUnpairListener(() -> {});
+        view.setWifiPaired(true, "630DCD29");
+
+        ScrollView scroll = (ScrollView) view.getChildAt(0);
+        LinearLayout container = getContentContainer(view);
+        TextView skinChip = findSkinChip(view);
+        View card0 = container.getChildAt(1);
+        View card1 = container.getChildAt(2);
+        View card2 = container.getChildAt(3);
+        View card3 = container.getChildAt(4);
+        TextView keepChip = findKeepScreenOnChip(view);
+        TextView unpairChip = (TextView) container.getChildAt(6);
+        TextView langChip = (TextView) container.getChildAt(7);
+
+        View[] allFocusViews = new View[]{skinChip, card0, card1, card2, card3, keepChip, unpairChip, langChip};
+        GradientDrawable[] initialDrawables = new GradientDrawable[allFocusViews.length];
+        int[] initialBgCounts = new int[allFocusViews.length];
+        for (int i = 0; i < allFocusViews.length; i++) {
+            initialDrawables[i] = (GradientDrawable) allFocusViews[i].getBackground();
+            TestSupport.assertTrue("focus view " + i + " has GradientDrawable after construction",
+                    initialDrawables[i] != null);
+            initialBgCounts[i] = allFocusViews[i].setBackgroundCount;
+        }
+
+        int skinTextBefore = skinChip.setTextCount;
+        int keepTextBefore = keepChip.setTextCount;
+        int unpairTextBefore = unpairChip.setTextCount;
+        int langTextBefore = langChip.setTextCount;
+        int dmCountBefore = ctx.getResources().getDisplayMetricsCount;
+
+        // Simulate 100 crown ticks traversing across all items
+        Runnable firstScrollRunnable = null;
+        int dir = 1;
+        for (int tick = 0; tick < 100; tick++) {
+            int beforeIdx = view.getFocusedIndex();
+            int postsBefore = scroll.postCount;
+            int removesBefore = scroll.removeCallbacksCount;
+            view.moveFocus(dir);
+            if (view.getFocusedIndex() != beforeIdx) {
+                TestSupport.assertEquals("real focus move posts scroll once", postsBefore + 1, scroll.postCount);
+                TestSupport.assertEquals("real focus move removes pending scroll callback first",
+                        removesBefore + 1, scroll.removeCallbacksCount);
+                if (firstScrollRunnable == null) {
+                    firstScrollRunnable = scroll.lastPostedRunnable;
+                } else {
+                    TestSupport.assertTrue("scrollTargetIntoView reuses single Runnable instance",
+                            scroll.lastPostedRunnable == firstScrollRunnable);
+                }
+            } else {
+                TestSupport.assertEquals("boundary tick does not post scroll runnable",
+                        postsBefore, scroll.postCount);
+                dir = -dir;
+            }
+        }
+
+        // Verify zero per-tick GradientDrawable replacements, zero unchanged setText, zero DisplayMetrics lookups
+        for (int i = 0; i < allFocusViews.length; i++) {
+            TestSupport.assertTrue("focus view " + i + " preserves exact GradientDrawable identity across 100 ticks",
+                    allFocusViews[i].getBackground() == initialDrawables[i]);
+            TestSupport.assertEquals("focus view " + i + " has zero setBackground calls across 100 ticks",
+                    initialBgCounts[i], allFocusViews[i].setBackgroundCount);
+        }
+        TestSupport.assertEquals("skinChip unchanged label triggers zero setText calls across 100 ticks",
+                skinTextBefore, skinChip.setTextCount);
+        TestSupport.assertEquals("keepChip unchanged label triggers zero setText calls across 100 ticks",
+                keepTextBefore, keepChip.setTextCount);
+        TestSupport.assertEquals("unpairChip unchanged label triggers zero setText calls across 100 ticks",
+                unpairTextBefore, unpairChip.setTextCount);
+        TestSupport.assertEquals("langChip unchanged label triggers zero setText calls across 100 ticks",
+                langTextBefore, langChip.setTextCount);
+        TestSupport.assertEquals("zero DisplayMetrics lookups across 100 crown ticks",
+                dmCountBefore, ctx.getResources().getDisplayMetricsCount);
+
+        // Verify boundary ticks at both ends do not post scroll runnables
+        view.setFocusedIndex(ModePickerView.FOCUS_SKIN);
+        int postsAtTop = scroll.postCount;
+        view.moveFocus(-1);
+        TestSupport.assertEquals("top boundary tick does not post scroll", postsAtTop, scroll.postCount);
+        view.setFocusedIndex(ModePickerView.FOCUS_LANGUAGE);
+        int postsAtBottom = scroll.postCount;
+        view.moveFocus(1);
+        TestSupport.assertEquals("bottom boundary tick does not post scroll", postsAtBottom, scroll.postCount);
+
+        // Verify in-place color & stroke mutations on skinChipView (NOMI <-> BLOUB_CLOUD)
+        view.setFocusedIndex(ModePickerView.FOCUS_FIRST_MODE); // unfocus skin chip
+        view.setSkin(Skin.BLOUB_CLOUD);
+        TestSupport.assertTrue("skinChip preserves GradientDrawable on BLOUB_CLOUD switch",
+                skinChip.getBackground() == initialDrawables[0]);
+        TestSupport.assertEquals("BLOUB_CLOUD fillColor updated in place", 0xFF10243E, initialDrawables[0].fillColor);
+        TestSupport.assertEquals("BLOUB_CLOUD strokeColor updated in place", 0xFF1F87FC, initialDrawables[0].strokeColor);
+        view.setSkin(Skin.NOMI);
+        TestSupport.assertEquals("NOMI fillColor restored in place", WatchOverlayView.CARD_BG, initialDrawables[0].fillColor);
+        TestSupport.assertEquals("NOMI strokeColor restored in place", WatchOverlayView.CARD_STROKE, initialDrawables[0].strokeColor);
+
+        // Verify in-place color & stroke mutations on wifiUnpairView (paired -> armed -> paired -> unpaired)
+        view.setFocusedIndex(ModePickerView.FOCUS_WIFI_UNPAIR);
+        view.activateFocusedItem(); // arm
+        TestSupport.assertTrue("unpairChip preserves GradientDrawable when armed",
+                unpairChip.getBackground() == initialDrawables[6]);
+        TestSupport.assertEquals("armed unpairChip fillColor updated in place", 0xFF1A0F12, initialDrawables[6].fillColor);
+        TestSupport.assertEquals("armed unpairChip strokeColor updated in place", 0xFFFFB4AB, initialDrawables[6].strokeColor);
+        TestSupport.assertEquals("armed unpairChip strokeWidth is 3px", 3, initialDrawables[6].strokeWidth);
+
+        // Disarm by moving focus away -> restores CARD_BG and CARD_STROKE without stale armed colors
+        view.moveFocus(-1);
+        TestSupport.assertTrue("unpairChip preserves GradientDrawable after disarm",
+                unpairChip.getBackground() == initialDrawables[6]);
+        TestSupport.assertEquals("disarmed unpairChip fillColor restored to CARD_BG",
+                WatchOverlayView.CARD_BG, initialDrawables[6].fillColor);
+        TestSupport.assertEquals("disarmed unpairChip strokeColor restored to CARD_STROKE",
+                WatchOverlayView.CARD_STROKE, initialDrawables[6].strokeColor);
+        TestSupport.assertEquals("disarmed unpairChip strokeWidth restored to 2px", 2, initialDrawables[6].strokeWidth);
+
+        // Transition to unpaired
+        view.setWifiPaired(false, "");
+        TestSupport.assertTrue("unpairChip preserves GradientDrawable when unpaired",
+                unpairChip.getBackground() == initialDrawables[6]);
+        TestSupport.assertEquals("unpaired unpairChip fillColor is CARD_BG",
+                WatchOverlayView.CARD_BG, initialDrawables[6].fillColor);
+
+        // Verify onDetachedFromWindow cancels pending scroll callbacks
+        int removesBeforeDetach = scroll.removeCallbacksCount;
+        view.onDetachedFromWindow();
+        TestSupport.assertTrue("onDetachedFromWindow removes scroll callbacks",
+                scroll.removeCallbacksCount > removesBeforeDetach);
+    }
+
+    private static void testRecoveryOverlayFocusNoOpAndDrawableReuse() {
+        Context ctx = new Context();
+        RecoveryOverlayView overlay = new RecoveryOverlayView(ctx);
+        ScrollView scroll = (ScrollView) overlay.getChildAt(0);
+        LinearLayout container = (LinearLayout) scroll.getChildAt(0);
+        // Children: 0=badge, 1=title, 2=message, 3=spacer, 4=primaryButton, 5=backButton
+        TextView primaryBtn = (TextView) container.getChildAt(4);
+        TextView backBtn = (TextView) container.getChildAt(5);
+
+        GradientDrawable primaryBg = (GradientDrawable) primaryBtn.getBackground();
+        GradientDrawable backBg = (GradientDrawable) backBtn.getBackground();
+        TestSupport.assertTrue("primaryBtn has GradientDrawable after construction", primaryBg != null);
+        TestSupport.assertTrue("backBtn has GradientDrawable after construction", backBg != null);
+
+        // Non-recoverable error -> primaryVisible == false, focusedIndex == BTN_BACK
+        overlay.showError(BridgeError.BLUETOOTH_UNAVAILABLE, false);
+        int primaryBgCount = primaryBtn.setBackgroundCount;
+        int backBgCount = backBtn.setBackgroundCount;
+        int scrollPosts = scroll.postCount;
+        int dmCount = ctx.getResources().getDisplayMetricsCount;
+
+        for (int i = 0; i < 100; i++) {
+            overlay.moveFocus((i % 2 == 0) ? 1 : -1);
+        }
+        overlay.moveFocus(0);
+
+        TestSupport.assertEquals("moveFocus is no-op on primaryBtn when primaryVisible is false",
+                primaryBgCount, primaryBtn.setBackgroundCount);
+        TestSupport.assertEquals("moveFocus is no-op on backBtn when primaryVisible is false",
+                backBgCount, backBtn.setBackgroundCount);
+        TestSupport.assertEquals("moveFocus posts no scroll callbacks when primaryVisible is false",
+                scrollPosts, scroll.postCount);
+        TestSupport.assertEquals("moveFocus performs zero DisplayMetrics lookups when primaryVisible is false",
+                dmCount, ctx.getResources().getDisplayMetricsCount);
+
+        // Recoverable error -> primaryVisible == true, focusedIndex == BTN_PRIMARY
+        overlay.showError(BridgeError.AUDIO_INIT_FAILED, true);
+        TestSupport.assertTrue("primaryBtn preserves GradientDrawable across showError",
+                primaryBtn.getBackground() == primaryBg);
+        TestSupport.assertTrue("backBtn preserves GradientDrawable across showError",
+                backBtn.getBackground() == backBg);
+        TestSupport.assertEquals("primaryBtn focused strokeColor is CARD_SEL_STROKE",
+                WatchOverlayView.CARD_SEL_STROKE, primaryBg.strokeColor);
+        TestSupport.assertEquals("backBtn unfocused strokeColor is CARD_STROKE",
+                WatchOverlayView.CARD_STROKE, backBg.strokeColor);
+
+        // Boundary tick up at BTN_PRIMARY does not post scroll
+        int postsAtPrimary = scroll.postCount;
+        overlay.moveFocus(-1);
+        TestSupport.assertEquals("boundary tick at BTN_PRIMARY does not post scroll",
+                postsAtPrimary, scroll.postCount);
+
+        // Move focus down to BTN_BACK updates strokes in place and posts scroll once
+        overlay.moveFocus(1);
+        TestSupport.assertEquals("moving to BTN_BACK posts scroll once", postsAtPrimary + 1, scroll.postCount);
+        TestSupport.assertTrue("primaryBtn preserves GradientDrawable after moveFocus",
+                primaryBtn.getBackground() == primaryBg);
+        TestSupport.assertTrue("backBtn preserves GradientDrawable after moveFocus",
+                backBtn.getBackground() == backBg);
+        TestSupport.assertEquals("primaryBtn unfocused strokeColor is CARD_STROKE",
+                WatchOverlayView.CARD_STROKE, primaryBg.strokeColor);
+        TestSupport.assertEquals("backBtn focused strokeColor is CARD_SEL_STROKE",
+                WatchOverlayView.CARD_SEL_STROKE, backBg.strokeColor);
+
+        // Boundary tick down at BTN_BACK does not post scroll
+        int postsAtBack = scroll.postCount;
+        overlay.moveFocus(1);
+        TestSupport.assertEquals("boundary tick at BTN_BACK does not post scroll",
+                postsAtBack, scroll.postCount);
+
+        // Clicking already-focused backBtn invokes callback without replacing drawables
+        final int[] backCalls = new int[]{0};
+        overlay.setListener(new RecoveryOverlayView.Listener() {
+            @Override
+            public void onPrimaryAction(BridgeError error) {}
+
+            @Override
+            public void onBackToModes() {
+                backCalls[0]++;
+            }
+        });
+        int backBgBeforeClick = backBtn.setBackgroundCount;
+        TestSupport.assertTrue("backBtn click handled", backBtn.performClick());
+        TestSupport.assertEquals("backBtn click invokes listener", 1, backCalls[0]);
+        TestSupport.assertEquals("clicking already-focused backBtn does not replace background",
+                backBgBeforeClick, backBtn.setBackgroundCount);
     }
 }

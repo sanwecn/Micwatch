@@ -837,8 +837,10 @@ public:
     void stop() {
         signalTransportShutdown();
 
-        // Stop and join the control worker after closing sockets so any blocked control write unblocks immediately
+        // Stop and join the control and watch-app workers after signaling shutdown so any blocked
+        // control write or in-flight ADB subprocess unblocks immediately
         controlWorker_.stop();
+        watchAppWorker_.stop();
 
         stopTransportsAndAudio(false);
 
@@ -1155,9 +1157,9 @@ public:
             watchAppInstallErrorId_ = StrId::Count;
         }
         notifyStateChanged();
-        ensureControlWorkerStarted();
-        if (!controlWorker_.enqueueCoalesced(kCoalesceWatchAppInstall,
-                                             [this, apkPath]() { runInstallWatchApkOnWorker(apkPath); })) {
+        ensureWatchAppWorkerStarted();
+        if (!watchAppWorker_.enqueueCoalesced(kCoalesceWatchAppInstall,
+                                              [this, apkPath]() { runInstallWatchApkOnWorker(apkPath); })) {
             watchAppInstalling_.store(false, std::memory_order_release);
             notifyStateChanged();
             return false;
@@ -1301,6 +1303,8 @@ private:
                 }
             });
     }
+
+    void ensureWatchAppWorkerStarted() { watchAppWorker_.start(); }
 
     void signalTransportShutdown() {
         usbExpectedDisconnect_.store(true, std::memory_order_release);
@@ -1791,8 +1795,8 @@ private:
         if (serial.empty() || !running_.load(std::memory_order_acquire)) {
             return;
         }
-        ensureControlWorkerStarted();
-        controlWorker_.enqueueCoalesced(kCoalesceWatchAppProbe, [this, serial]() {
+        ensureWatchAppWorkerStarted();
+        watchAppWorker_.enqueueCoalesced(kCoalesceWatchAppProbe, [this, serial]() {
             if (!running_.load(std::memory_order_acquire) || watchAppInstalling_.load(std::memory_order_acquire)) {
                 return;
             }
@@ -4177,6 +4181,7 @@ private:
     bool hasDeviceSnapshot_ = false;
     bool controlWorkerComInit_ = false;
     ControlWorker controlWorker_;
+    ControlWorker watchAppWorker_;
 
     std::mutex presenceWakeMtx_;
     std::function<void(const PresenceWakeEvent&)> presenceWakeCb_;
