@@ -61,8 +61,4 @@ final class MicGainDebouncer {
     boolean isDirty() {
         return dirty;
     }
-
-    float getPendingGain() {
-        return pendingGain;
-    }
 }
