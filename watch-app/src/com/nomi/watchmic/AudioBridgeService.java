@@ -78,7 +78,7 @@ import java.util.concurrent.atomic.AtomicReference;
  *   stop-broadcast-on-connect, reusable DatagramPacket (zero GC), seq ordering, DTX on mute/echo-interlock.
  * - Mode 3 (Bluetooth Pure Mic): Classic BT RFCOMM SPP, 16kHz / 20ms frames, DTX on mute.
  *
- * DSP: Exact sample-rate-calibrated 80Hz HPF + single-pass short[] AGC + fast Pade tanh limiter.
+ * DSP: Exact sample-rate-calibrated 80Hz HPF + single-pass short[] AGC + PCM16 tanh LUT limiter.
  */
 public class AudioBridgeService extends Service {
     private static final String TAG = "NomiAudioBridge";
@@ -96,6 +96,23 @@ public class AudioBridgeService extends Service {
     static final float DEFAULT_MIC_GAIN = 24.0f;
     static final float MIC_GAIN_MIN = 6.0f;
     static final float MIC_GAIN_MAX = 50.0f;
+
+    // 2049-entry (4 KiB) PCM16 tanh lookup table covering [-3.0f, 3.0f]
+    private static final int TANH_LUT_SIZE = 2049;
+    private static final int TANH_LUT_MAX_IDX = TANH_LUT_SIZE - 1;
+    private static final int TANH_LUT_MID = TANH_LUT_MAX_IDX / 2;
+    private static final float TANH_LUT_LIMIT = 3.0f;
+    private static final float TANH_LUT_SCALE = TANH_LUT_MID / TANH_LUT_LIMIT;
+    private static final short[] TANH_LUT = new short[TANH_LUT_SIZE];
+
+    static {
+        TANH_LUT[0] = -32767;
+        TANH_LUT[TANH_LUT_MAX_IDX] = 32767;
+        for (int i = 1; i < TANH_LUT_MAX_IDX; i++) {
+            double x = (i - TANH_LUT_MID) * (TANH_LUT_LIMIT / (double) TANH_LUT_MID);
+            TANH_LUT[i] = (short) Math.round(Math.tanh(x) * 32767.0);
+        }
+    }
 
     static final long WAKE_LOCK_TIMEOUT_MS = 5L * 60L * 1000L;
     static final long WAKE_LOCK_RENEW_INTERVAL_MS = 2L * 60L * 1000L;
@@ -2418,7 +2435,7 @@ public class AudioBridgeService extends Service {
     }
 
     /**
-     * Sample-rate-calibrated 80Hz HPF + smooth AGC + fast Pade rational tanh soft-limiter.
+     * Sample-rate-calibrated 80Hz HPF + smooth AGC + PCM16 tanh lookup-table soft-limiter.
      * Writes little-endian PCM16 directly into dst[dstOffset..], zero per-frame allocations.
      */
     float processShortsToLeBytes(short[] src, int samples, byte[] dst, int dstOffset, float baseGain, float postScale) {
@@ -2468,23 +2485,33 @@ public class AudioBridgeService extends Service {
         if (ambientNoiseFloor < 0.0003f) ambientNoiseFloor = 0.0003f;
         else if (ambientNoiseFloor > 0.015f) ambientNoiseFloor = 0.015f;
 
+        final short[] lut = TANH_LUT;
+        final float lutGain = effGain * TANH_LUT_SCALE;
+        final float lutMid = TANH_LUT_MID + 0.5f;
         int o = dstOffset;
-        for (int s = 0; s < samples; s++) {
-            float x = hpBuf[s] * effGain;
-            // Fast Pade approximation of tanh(x): exact within 0.004, ~10x faster than Math.tanh on ARMv7
-            float limited;
-            if (x >= 3.0f) limited = 1.0f;
-            else if (x <= -3.0f) limited = -1.0f;
-            else {
-                float x2 = x * x;
-                limited = x * (27.0f + x2) / (27.0f + 9.0f * x2);
+        if (postScale == 1.0f) {
+            for (int s = 0; s < samples; s++) {
+                int idx = Math.max(0, Math.min(TANH_LUT_MAX_IDX, (int) (hpBuf[s] * lutGain + lutMid)));
+                int outS = lut[idx];
+                dst[o++] = (byte) (outS & 0xFF);
+                dst[o++] = (byte) ((outS >> 8) & 0xFF);
             }
-            limited *= postScale;
-            int outS = (int) (limited * 32767.0f);
-            if (outS > 32767) outS = 32767;
-            else if (outS < -32768) outS = -32768;
-            dst[o++] = (byte) (outS & 0xFF);
-            dst[o++] = (byte) ((outS >> 8) & 0xFF);
+        } else if (postScale >= -1.0f && postScale <= 1.0f) {
+            for (int s = 0; s < samples; s++) {
+                int idx = Math.max(0, Math.min(TANH_LUT_MAX_IDX, (int) (hpBuf[s] * lutGain + lutMid)));
+                int outS = (int) (lut[idx] * postScale);
+                dst[o++] = (byte) (outS & 0xFF);
+                dst[o++] = (byte) ((outS >> 8) & 0xFF);
+            }
+        } else {
+            for (int s = 0; s < samples; s++) {
+                int idx = Math.max(0, Math.min(TANH_LUT_MAX_IDX, (int) (hpBuf[s] * lutGain + lutMid)));
+                int outS = (int) (lut[idx] * postScale);
+                if (outS > 32767) outS = 32767;
+                else if (outS < -32768) outS = -32768;
+                dst[o++] = (byte) (outS & 0xFF);
+                dst[o++] = (byte) ((outS >> 8) & 0xFF);
+            }
         }
 
         // Visual energy derived strictly from pre-AGC SNR excess above ambient noise floor (zero extra DSP)
