@@ -1,3 +1,4 @@
+#include "../src/protocol.hpp"
 #include "../src/room_eq.hpp"
 
 #include <cassert>
@@ -122,6 +123,115 @@ int main() {
         for (size_t i = 0; i < 4; ++i) {
             assert(std::fabs(out[i] - in[i]) < 0.02f);
         }
+    }
+
+    // 5. Monotonic wall-clock timeout with ZERO PCM frames (DTX/muted/disconnect stall)
+    {
+        RoomSweepCalibrator cal;
+        cal.start(48000u, 1000);
+        assert(cal.isActive());
+
+        auto rBefore = cal.checkTimeout(1000 + RoomSweepCalibrator::kWaitTimeoutMs - 1);
+        assert(!rBefore.completed);
+        assert(cal.isActive());
+
+        auto rAt = cal.checkTimeout(1000 + RoomSweepCalibrator::kWaitTimeoutMs);
+        assert(rAt.completed);
+        assert(!rAt.ok);
+        assert(rAt.failure == RoomCalibrationFailure::Timeout);
+        assert(!cal.isActive());
+
+        // Calling checkTimeout again after expiry must be a safe no-op
+        auto rAfter = cal.checkTimeout(1000 + RoomSweepCalibrator::kWaitTimeoutMs + 5000);
+        assert(!rAfter.completed);
+    }
+
+    // 6. Explicit cancel() clears active state and suppresses subsequent timeouts
+    {
+        RoomSweepCalibrator cal;
+        cal.start(48000u, 2000);
+        assert(cal.isActive());
+        cal.cancel();
+        assert(!cal.isActive());
+        auto r = cal.checkTimeout(2000 + RoomSweepCalibrator::kWaitTimeoutMs + 1000);
+        assert(!r.completed);
+    }
+
+    // 7. Mid-sweep stall times out via wall-clock deadline even after marker detection
+    {
+        constexpr uint32_t sr = 48000u;
+        RoomSweepCalibrator cal;
+        cal.start(sr, 5000);
+
+        const size_t markerN = static_cast<size_t>(RoomSweepCalibrator::kMarkerSec * sr);
+        std::vector<int16_t> marker(markerN);
+        for (size_t i = 0; i < markerN; ++i) {
+            marker[i] = static_cast<int16_t>(
+                0.25 * std::sin(2.0 * kPi * RoomSweepCalibrator::kMarkerHz * static_cast<double>(i) / sr) * 32000.0);
+        }
+        auto rMarker = cal.feedPcm16(marker.data(), marker.size(), sr, 5080);
+        assert(!rMarker.completed);
+        assert(cal.isActive());
+
+        // No more PCM arrives; wall-clock timeout must still fire at deadline
+        auto rStall = cal.checkTimeout(5000 + RoomSweepCalibrator::kWaitTimeoutMs);
+        assert(rStall.completed);
+        assert(!rStall.ok);
+        assert(rStall.failure == RoomCalibrationFailure::Timeout);
+        assert(!cal.isActive());
+    }
+
+    // 8. Low-SNR sweep produces typed RoomCalibrationFailure::LowSnr
+    {
+        constexpr uint32_t sr = 48000u;
+        RoomSweepCalibrator cal;
+        cal.start(sr, 10000);
+
+        const size_t quietN = static_cast<size_t>(0.080 * sr);
+        const size_t markerN = static_cast<size_t>(RoomSweepCalibrator::kMarkerSec * sr);
+        const size_t gapN = static_cast<size_t>(RoomSweepCalibrator::kGapSec * sr);
+        const size_t sweepN = static_cast<size_t>(RoomSweepCalibrator::kSweepSec * sr) + 960;
+        std::vector<int16_t> pcm(quietN + markerN + gapN + sweepN, 0);
+        for (size_t i = 0; i < markerN; ++i) {
+            pcm[quietN + i] = static_cast<int16_t>(
+                0.25 * std::sin(2.0 * kPi * RoomSweepCalibrator::kMarkerHz * static_cast<double>(i) / sr) * 32000.0);
+        }
+        // Leave sweep window completely silent -> SNR <= 0 dB -> LowSnr
+        RoomCalibrationResult res{};
+        int64_t nowMs = 10000;
+        for (size_t off = 0; off < pcm.size(); off += 480) {
+            size_t n = std::min<size_t>(480, pcm.size() - off);
+            nowMs += 10;
+            res = cal.feedPcm16(pcm.data() + off, n, sr, nowMs);
+            if (res.completed) {
+                break;
+            }
+        }
+        assert(res.completed);
+        assert(!res.ok);
+        assert(res.failure == RoomCalibrationFailure::LowSnr);
+    }
+
+    // 9. Typed preflight guard rules (USB 48 kHz + unmuted + not already running)
+    {
+        assert(evaluateRoomCalibrationPreflight(true, false, true) == RoomCalibrationFailure::AlreadyRunning);
+        assert(evaluateRoomCalibrationPreflight(false, false, false) == RoomCalibrationFailure::NotUsb);
+        assert(evaluateRoomCalibrationPreflight(true, true, false) == RoomCalibrationFailure::WatchMuted);
+        assert(evaluateRoomCalibrationPreflight(true, false, false) == RoomCalibrationFailure::None);
+    }
+
+    // 10. ACOUSTIC_CMD_CANCEL_RIR_SWEEP wire packet parsing
+    {
+        uint8_t payload[ACOUSTIC_CMD_PAYLOAD_LEN] = {};
+        assert(encodeAcousticCmdPayload(ACOUSTIC_CMD_CANCEL_RIR_SWEEP, ACOUSTIC_CANCEL_REASON_SPEAKER_MUTED, 0x2Au,
+                                        payload, sizeof(payload)) == ACOUSTIC_CMD_PAYLOAD_LEN);
+        AcousticCmdPacket parsed{};
+        assert(parseAcousticCmdPayload(payload, sizeof(payload), parsed));
+        assert(parsed.version == ACOUSTIC_CMD_VERSION);
+        assert(parsed.cmd == ACOUSTIC_CMD_CANCEL_RIR_SWEEP);
+        assert(parsed.arg0 == ACOUSTIC_CANCEL_REASON_SPEAKER_MUTED);
+        assert(parsed.arg1 == 0x2Au);
+        assert(!parseAcousticCmdPayload(payload, 3, parsed));
     }
 
     std::cout << "room_eq_test PASSED\n";

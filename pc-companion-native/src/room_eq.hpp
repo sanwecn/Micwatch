@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -183,9 +184,36 @@ private:
     std::array<BiquadFilter, kNumBands> bands_{};
 };
 
+enum class RoomCalibrationFailure : uint8_t {
+    None = 0,
+    NotUsb = 1,
+    WatchMuted = 2,
+    WatchSpeakerMuted = 3,
+    Timeout = 4,
+    LowSnr = 5,
+    Canceled = 6,
+    SendFailed = 7,
+    AlreadyRunning = 8
+};
+
+inline RoomCalibrationFailure evaluateRoomCalibrationPreflight(bool usbConnected, bool watchMuted,
+                                                               bool alreadyRunning) noexcept {
+    if (alreadyRunning) {
+        return RoomCalibrationFailure::AlreadyRunning;
+    }
+    if (!usbConnected) {
+        return RoomCalibrationFailure::NotUsb;
+    }
+    if (watchMuted) {
+        return RoomCalibrationFailure::WatchMuted;
+    }
+    return RoomCalibrationFailure::None;
+}
+
 struct RoomCalibrationResult {
     bool completed = false;
     bool ok = false;
+    RoomCalibrationFailure failure = RoomCalibrationFailure::None;
     std::array<float, RoomEqBank::kNumBands> gainsDb{0.0f, 0.0f, 0.0f, 0.0f};
     float snrDb = 0.0f;
 };
@@ -204,6 +232,7 @@ public:
     static constexpr double kSweepStartHz = 250.0;
     static constexpr double kSweepEndHz = 12000.0;
     static constexpr double kWaitTimeoutSec = 2.8;
+    static constexpr uint64_t kWaitTimeoutMs = 2800ULL;
     static constexpr float kMinValidSnrDb = 8.0f;
 
     // Band boundaries matching RoomEqBank centers (350, 1000, 2800, 6500 Hz)
@@ -211,9 +240,16 @@ public:
 
     enum class State : uint8_t { Idle = 0, WaitingMarker = 1, InMarkerAndGap = 2, CapturingSweep = 3 };
 
-    void start(uint32_t sampleRate) {
+    static uint64_t monotonicNowMs() noexcept {
+        return static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch())
+                .count());
+    }
+
+    void start(uint32_t sampleRate, uint64_t nowMs = monotonicNowMs()) {
         sampleRate_ = (sampleRate > 0) ? sampleRate : 48000u;
         state_ = State::WaitingMarker;
+        startTimeMs_ = nowMs;
         waitSamples_ = 0;
         skipSamplesRemaining_ = 0;
         sweepSampleIdx_ = 0;
@@ -224,20 +260,55 @@ public:
         bandSampleCount_.fill(0);
     }
 
-    bool isActive() const { return state_ != State::Idle; }
+    bool cancel() noexcept {
+        if (state_ == State::Idle) {
+            return false;
+        }
+        state_ = State::Idle;
+        startTimeMs_ = 0;
+        waitSamples_ = 0;
+        skipSamplesRemaining_ = 0;
+        sweepSampleIdx_ = 0;
+        return true;
+    }
+
+    bool isActive() const noexcept { return state_ != State::Idle; }
+
+    /**
+     * Enforces monotonic wall-clock timeout even when zero PCM frames arrive.
+     * Returns completed=true, ok=false, failure=Timeout once kWaitTimeoutMs elapses.
+     */
+    RoomCalibrationResult checkTimeout(uint64_t nowMs = monotonicNowMs()) noexcept {
+        RoomCalibrationResult res{};
+        if (state_ == State::Idle) {
+            return res;
+        }
+        if (nowMs >= startTimeMs_ && (nowMs - startTimeMs_) >= kWaitTimeoutMs) {
+            state_ = State::Idle;
+            res.completed = true;
+            res.ok = false;
+            res.failure = RoomCalibrationFailure::Timeout;
+        }
+        return res;
+    }
 
     /**
      * Feeds raw incoming PCM16 samples during calibration.
      * Returns a result with completed == true once calibration succeeds or times out.
      */
-    RoomCalibrationResult feedPcm16(const int16_t* pcm, size_t count, uint32_t sampleRate) {
-        RoomCalibrationResult res{};
+    RoomCalibrationResult feedPcm16(const int16_t* pcm, size_t count, uint32_t sampleRate,
+                                    uint64_t nowMs = monotonicNowMs()) {
+        RoomCalibrationResult res = checkTimeout(nowMs);
+        if (res.completed) {
+            return res;
+        }
         if (state_ == State::Idle || !pcm || count == 0) {
             return res;
         }
         if (sampleRate != sampleRate_ && sampleRate > 0) {
-            // Sample rate changed mid-sweep; restart cleanly
-            start(sampleRate);
+            // Sample rate changed mid-sweep; restart cleanly while preserving wall-clock start
+            const uint64_t prevStart = startTimeMs_;
+            start(sampleRate, prevStart);
         }
 
         const double sr = static_cast<double>(sampleRate_);
@@ -283,14 +354,7 @@ public:
             noiseEnergySum_ += chunkSumSq;
             noiseSampleCount_ += count;
             waitSamples_ += count;
-
-            if (waitSamples_ > static_cast<size_t>(kWaitTimeoutSec * sr)) {
-                state_ = State::Idle;
-                res.completed = true;
-                res.ok = false;
-                return res;
-            }
-            return res;
+            return checkTimeout(nowMs);
         }
 
         size_t offset = 0;
@@ -354,6 +418,7 @@ private:
         for (size_t b = 0; b < RoomEqBank::kNumBands; ++b) {
             if (bandSampleCount_[b] == 0) {
                 res.ok = false;
+                res.failure = RoomCalibrationFailure::LowSnr;
                 return res;
             }
             totalSweepEnergy += bandEnergySum_[b];
@@ -368,6 +433,7 @@ private:
         res.snrDb = static_cast<float>(20.0 * std::log10(overallSweepRms / noiseRms));
         if (res.snrDb < kMinValidSnrDb) {
             res.ok = false;
+            res.failure = RoomCalibrationFailure::LowSnr;
             return res;
         }
 
@@ -379,11 +445,13 @@ private:
             res.gainsDb[b] = std::clamp(static_cast<float>(correction), RoomEqBank::kMinGainDb, RoomEqBank::kMaxGainDb);
         }
         res.ok = true;
+        res.failure = RoomCalibrationFailure::None;
         return res;
     }
 
     uint32_t sampleRate_ = 48000u;
     State state_ = State::Idle;
+    uint64_t startTimeMs_ = 0;
     size_t waitSamples_ = 0;
     size_t skipSamplesRemaining_ = 0;
     size_t sweepSampleIdx_ = 0;

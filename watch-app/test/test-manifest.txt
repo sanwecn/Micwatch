@@ -32,6 +32,7 @@ PresenceLightDetectorTest
 BarometerDoorDetectorTest
 AudioBridgeDspTest
 CrownControllerTest
+RoomCalibrationPreflightTest
 StartupStorageOffloadTest
 StreamControlReaderTest
 
@@ -45,6 +46,7 @@ src/com/nomi/watchmic/BloubCloudRenderer.java
 src/com/nomi/watchmic/WatchOverlayView.java
 src/com/nomi/watchmic/ModePickerView.java
 src/com/nomi/watchmic/WifiPairingView.java
+src/com/nomi/watchmic/CalibrationOverlayView.java
 src/com/nomi/watchmic/RecoveryOverlayView.java
 src/com/nomi/watchmic/NomiFaceView.java
 
