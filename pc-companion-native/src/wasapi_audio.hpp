@@ -562,8 +562,11 @@ public:
 
     // Feed incoming watch mic PCM16 mono into WASAPI output & optional monitor ring buffers (zero allocations)
     void pushWatchMicPcm(const int16_t* pcm, size_t samples, uint32_t srcRate, bool isWirelessMode, float boost,
-                         NoiseSuppressionMode noiseMode, float& outMicLevel) {
-        if (samples == 0) return;
+                         NoiseSuppressionMode noiseMode, float& outMicLevel, MicMeterSample* outMeter = nullptr) {
+        if (samples == 0) {
+            if (outMeter) *outMeter = MicMeterSample{};
+            return;
+        }
         if (samples > 2048) samples = 2048;
 
         // Serialize producer-side access to denoiser_, scratch buffers, and SPSC ring writes
@@ -612,7 +615,7 @@ public:
             uint32_t effectiveRate = expectedRate;
             processAndTeeWatchMicPcm(pcm, samples, srcRate, isWirelessMode, boost, noiseMode, gateGain_, pushScratch_,
                                      ring_, monitorRing_, teeToMonitor, outMicLevel, preset, pushToPrimary, &denoiser_,
-                                     &effectiveRate, &roomEq_);
+                                     &effectiveRate, &roomEq_, outMeter);
             if (effectiveRate != expectedRate) {
                 srcSampleRate_.store(effectiveRate, std::memory_order_relaxed);
                 lastEffectiveRate_ = effectiveRate;

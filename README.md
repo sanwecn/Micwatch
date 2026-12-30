@@ -10,9 +10,9 @@
 
 <p align="center">
   <a href="https://github.com/sanwecn/Micwatch/releases/latest">
-    <img src="https://img.shields.io/badge/Release-v1.6.0%20(APK%20%2B%20EXE)-111827?style=flat-square&logo=github" alt="Latest Release" />
+    <img src="https://img.shields.io/badge/Release-latest%20(APK%20%2B%20EXE)-111827?style=flat-square&logo=github" alt="Latest Release" />
   </a>
-  <img src="https://img.shields.io/badge/PC%20Companion-593%20KB%20Native%20C%2B%2B20-0f172a?style=flat-square" alt="593 KB Native C++20" />
+  <img src="https://img.shields.io/badge/PC%20Companion-Native%20C%2B%2B20-0f172a?style=flat-square" alt="Native C++20" />
   <img src="https://img.shields.io/badge/Wear%20OS-NOMI%20%26%20Bloub%20Cloud-1f87fc?style=flat-square" alt="Wear OS Dual Skins" />
   <img src="https://img.shields.io/badge/Coding%20by-Antigravity-000000?style=flat-square&logo=google" alt="Coding by Antigravity" />
   <img src="https://img.shields.io/badge/License-MIT-334155?style=flat-square" alt="MIT License" />
@@ -34,7 +34,7 @@
     </td>
     <td align="center" width="44%">
       <img src="docs/images/pc-companion.png" alt="Native C++20 PC Companion" width="360" /><br />
-      <sub><strong>原生 C++20 Windows 伴侣（593 KB 单文件）</strong><br />PerMonitorV2 深色 GDI+ 面板 · 四模自适应折叠 · <code>IMMNotificationClient</code> 热插拔 · Wi-Fi AES-256-GCM 加密 · 防啸叫门控 · 托盘/最小化零唤醒</sub>
+      <sub><strong>原生 C++20 Windows 伴侣（单文件）</strong><br />PerMonitorV2 深色 GDI+ 面板 · 四模自适应折叠 · <code>IMMNotificationClient</code> 热插拔 · Wi-Fi AES-256-GCM 加密 · 防啸叫门控 · 托盘/最小化零唤醒</sub>
     </td>
   </tr>
 </table>
@@ -43,14 +43,16 @@
 
 ## 一键下载预编译包（免编译）
 
-前往 **[GitHub Releases v1.6.0](https://github.com/sanwecn/Micwatch/releases/tag/v1.6.0)** 直接下载预编译双端安装包（含 `SHA256SUMS.txt` 校验），或按文末说明一键从源码编译：
+前往 **[GitHub 最新发布页](https://github.com/sanwecn/Micwatch/releases/latest)** 直接下载预编译双端安装包（含 `SHA256SUMS.txt` 校验），或按文末说明一键从源码编译：
+
+> 桌面提醒、气压计推门哨兵和房间 EQ 在 v1.7.0 标签之后加入主线。使用这些功能前，请确认发布说明已包含相应功能，或从同一提交构建双端。
 
 > **v1.6.0 协议安全升级提示**：本版本将 USB 通道升级为带 `SO_PEERCRED` UID 鉴权的抽象本地套接字（`localabstract:nomi_watchmic_usb`），并将 Wi-Fi UDP 升级为双向认证 + HKDF-SHA256 + 逐包 AES-256-GCM 加密传输。**请同步更新手表端 APK 与 Windows 客户端**；首次使用 Wi-Fi 模式前，支持以下两种方式完成 256-bit Wi-Fi 密钥配对（双端均支持在界面查看密钥指纹、轮换密钥或取消配对）：
 > 1. **免 ADB 6 位配对码配对**：在 Windows 客户端切至 Wi-Fi 模式查看/输入 6 位配对码，并在手表端选择 Wi-Fi 模式后于配对键盘输入相同 6 位码，双端本地通过 PBKDF2-HMAC-SHA256 派生一致的 256-bit 加密密钥并立即开始局域网直连。
 > 2. **USB 一次插线自动同步**：将手表插一次 USB 底座连接，即可通过安全通道自动同步随机 256-bit Wi-Fi 密钥，后续切至 Wi-Fi 无需手动输入配对码。
 
-- **`NomiWatchMic.exe`**（`593 KB`）：Windows 原生 C++20 单文件绿软，无需 Python / 运行库，双击即用（支持 `--minimized` 静默托盘自启、PerMonitorV2 高分屏深色界面、WASAPI 设备热插拔、Wi-Fi AES-256-GCM 加密与 DPAPI 密钥管理、三档缓冲预设与丢帧统计、本机试音监听、防啸叫门控与一键导出诊断报告）。
-- **`NomiWatchMic.apk`**（`84.5 KB`）：小米手表 / Wear OS (API 26+) 安装包，内置 **NOMI** 与 **Bloub 云朵** 双皮肤、圆/方表盘适配、手势提示与错误恢复覆盖层、USB 抽象套接字鉴权、Wi-Fi AES-256-GCM 加密与 Keystore 密钥存储、无线省电门控及「仅 USB 底座 / 用户设置常亮」策略。将 `NomiWatchMic.apk` 放在 `NomiWatchMic.exe` 同目录（或点击弹窗选择 APK）后，插上 USB 底座即可在 Windows 伴侣顶部引导栏点击 **「安装手表端」** 一键完成安装、授予录音权限并启动，也支持手动执行 `adb install -r NomiWatchMic.apk`。
+- **`NomiWatchMic.exe`**：Windows 原生 C++20 单文件绿软，无需 Python / 运行库，双击即用（支持 `--minimized` 静默托盘自启、PerMonitorV2 高分屏深色界面、WASAPI 设备热插拔、Wi-Fi AES-256-GCM 加密与 DPAPI 密钥管理、三档缓冲预设与丢帧统计、本机试音监听、防啸叫门控与一键导出诊断报告）。
+- **`NomiWatchMic.apk`**：小米手表 / Wear OS (API 26+) 安装包，内置 **NOMI** 与 **Bloub 云朵** 双皮肤、圆/方表盘适配、手势提示与错误恢复覆盖层、USB 抽象套接字鉴权、Wi-Fi AES-256-GCM 加密与 Keystore 密钥存储、无线省电门控及「仅 USB 底座 / 用户设置常亮」策略。将 `NomiWatchMic.apk` 放在 `NomiWatchMic.exe` 同目录（或点击弹窗选择 APK）后，插上 USB 底座即可在 Windows 伴侣顶部引导栏点击 **「安装手表端」** 一键完成安装、授予录音权限并启动，也支持手动执行 `adb install -r NomiWatchMic.apk`。
 
 ### 首次运行前置条件（Windows）
 - **虚拟声卡 VB-Cable（必需）**：下载并安装免费的 [VB-Cable](https://vb-audio.com/Cable/)（解压后以管理员身份运行 `VBCABLE_Setup_x64.exe`），用于将手表拾音安全路由为系统虚拟麦克风 **`CABLE Output (VB-Audio Virtual Cable)`**。未安装时，`NomiWatchMic.exe` 会自动暂停扬声器输出以防止啸叫，并在主窗口顶部提供一键下载与重新检测引导。
@@ -74,7 +76,7 @@ flowchart LR
         BT["蓝牙 SPP 纯麦<br/>非阻塞并发探测 + 通道缓存"]
     end
 
-    subgraph PC["Windows 原生 C++20 伴侣 (593 KB)"]
+    subgraph PC["Windows 原生 C++20 伴侣"]
         PI["无锁环形缓冲 + ±0.15% PI 晶振漂移重采样<br/>config.ini 持久化 · System32 安全加载"]
         WASAPI["双路事件驱动 Pro Audio WASAPI<br/>(仅 Wi-Fi 双向按需开启 Loopback)"]
         VBC["VB-Cable 虚拟麦克风<br/>(CABLE Output) · 零泄漏 GDI 托盘"]
@@ -83,7 +85,7 @@ flowchart LR
     MIC --> USB & WIFI & BT
     MIC -. "AGC 前超噪底平滑能量" .-> NOMI
     USB & WIFI & BT --> PI --> WASAPI --> VBC
-    WASAPI -- "仅 Wi-Fi 项链双向模式回传" --> WIFI --> SPK
+    WASAPI -- "仅 Wi-Fi 双工模式回传" --> WIFI --> SPK
     SPK -. "Wi-Fi 双向外放能量" .-> NOMI
 ```
 
@@ -93,7 +95,7 @@ flowchart LR
 
 ### 1. 四种连接模式
 - **USB 麦克风（48kHz · 10ms 帧 · 超低延迟）**：插上 USB 充电底座打开 App 自动进入；电脑端直连 ADB 协议端口 `127.0.0.1:5037`（`host:track-devices` 事件推送 + `localabstract:nomi_watchmic_usb` 抽象套接字音频直通），手表端通过 `SO_PEERCRED` 严格校验对端 UID（仅允许 `adbd`），**0 `adb.exe` 轮询子进程**、无需 `adb forward`、边充边用全天挂机，并在首次连入时自动通过 USB 通道安全同步 256-bit Wi-Fi 密钥。
-- **Wi-Fi 项链模式（16kHz 双向听 + 说 · AES-256-GCM 加密）**：局域网 v2 双向 HMAC 认证发现 + 记忆手表 IP 单播直连（连上后立即停止广播并锁定对端 IP），每次会话通过 HKDF-SHA256 派生独立方向密钥与 4 字节 Nonce 盐值，逐包 AES-256-GCM 加密并提供 64 包滑动窗口防重放。手表麦克风拾音送入电脑虚拟麦，电脑通过原生 WASAPI Loopback + **7-tap 半带抗混叠 FIR 滤波** + 无锁 SPSC 下行队列回传手表扬声器；内置**双端防回声互锁**，彻底消除外放自激死循环。
+- **Wi-Fi 双工模式（16kHz 双向听 + 说 · AES-256-GCM 加密）**：局域网 v2 双向 HMAC 认证发现 + 记忆手表 IP 单播直连（连上后立即停止广播并锁定对端 IP），每次会话通过 HKDF-SHA256 派生独立方向密钥与 4 字节 Nonce 盐值，逐包 AES-256-GCM 加密并提供 64 包滑动窗口防重放。手表麦克风拾音送入电脑虚拟麦，电脑通过原生 WASAPI Loopback + **7-tap 半带抗混叠 FIR 滤波** + 无锁 SPSC 下行队列回传手表扬声器；内置**双端防回声互锁**，彻底消除外放自激死循环。
 - **Wi-Fi 无外放 / 纯麦模式（16kHz 无线纯收音 · AES-256-GCM 加密）**：适合桌搭有独立音箱/耳机、仅需无线收音的场景。手表端**不打开 `AudioTrack`、不切扬声器路由、关闭回声互锁**（电脑出声绝不截断你的语音）；电脑端自动识别手表 `FLAG_DUPLEX=0` 或由 PC 界面手动切至 **「Wi-Fi 无外放」**，**彻底关闭 WASAPI Loopback 内录**，仅每 1.2s 发送 31 字节 AES-256-GCM 认证心跳保活，零内录开销且更省电。
 - **蓝牙纯麦模式（无网离线）**：基于 Classic Bluetooth SPP（RFCOMM）协议直连 Windows 蓝牙，电脑端采用**缓存通道优先 + 原生 Windows SDP（`WSALookupServiceBeginW(NS_BTH)`）+ 4 路非阻塞并发回退探测**，重连秒级直达，切模式/退出 < 200ms 瞬时取消。
 
@@ -104,7 +106,7 @@ flowchart LR
 
 ### 3. 第一性原理极限优化与安全加固（手表端 + 原生 PC 端）
 - **原生 C++20 PC 伴侣（`pc-companion-native/`）**：
-  - 单一静态编译 `.exe` 仅 **593 KB**，零 Python/NumPy/Pillow/Tk 依赖、零解压冷启动；启动即启用 `SetSearchPathMode` 与 `System32` DLL 加载隔离，并强化 `adb.exe` 可信目录白名单查找与 `CreateProcessW` 参数构造。
+  - 单一静态编译 `.exe`，零 Python/NumPy/Pillow/Tk 依赖、零解压冷启动；启动即启用 `SetSearchPathMode` 与 `System32` DLL 加载隔离，并强化 `adb.exe` 可信目录白名单查找与 `CreateProcessW` 参数构造。
   - **全链路安全存储与配置持久化**：连接模式、音频/蓝牙/网卡设备、缓冲预设、增益、降噪与防回声选项采用**单遍解析与原子写入**保存至 `%APPDATA%\NomiWatchMic\config.ini`；256-bit Wi-Fi 密钥通过 **Windows DPAPI** 加密保存至 `wifi_psk.bin`；支持 `IMMNotificationClient` 设备热插拔无缝刷新、防啸叫门控、本机试音监听与一键导出 256 条内存环形诊断报告。
   - **嵌入式 PC 端实时语音降噪（可选）**：静态内嵌 BSD-3-Clause C99 RNNoise 神经网络降噪，无需外部 DLL。默认**关闭（原始人声 · 0ms 额外延迟）**以保留 USB 10ms 超低延迟核心体验；可在界面下拉菜单一键切换 **AI 降噪（RNNoise · +10ms 算法重叠相加延迟，强效抑制风扇与键盘声）** 或 **底噪门限（传统 · 0ms）**。
   - **双路事件驱动 WASAPI（`Pro Audio` MMCSS）+ SPSC 下行解耦**：渲染与 Wi-Fi 双向 Loopback 内录均采用 `Pro Audio` 线程优先级与事件驱动等待，配合 **±0.15% PI 晶振漂移微调重采样** 与 **7-tap 半带抗混叠 FIR**；Loopback 回调先 `ReleaseBuffer` 再经无锁 SPSC `WifiDownlinkQueue<16>` 交由独立发送线程加密发送，彻底消除实时音频回调阻塞。
@@ -134,7 +136,7 @@ flowchart LR
 - **单击屏幕**：忽略（防止挂脖时衣物蹭屏误触）
 - **双击屏幕 / 按侧键**：一键静音 / 取消静音（线性马达单震开麦、双震静音，带顶部胶囊提示）
 - **长按屏幕（~0.7s）**：退回模式选择页（可切换 **NOMI / Bloub 云朵** 皮肤、开关「常亮」或查看/取消 Wi-Fi 密钥配对）
-- **旋转表冠**：选模式页统一遍历「皮肤 → 四种模式 → 常亮开关 → Wi-Fi 密钥」；连接后 Wi-Fi 项链模式调扬声器音量，其余模式调麦克风增益（带棘轮震感与右侧极简 HUD）
+- **旋转表冠**：选模式页统一遍历「皮肤 → 四种模式 → 常亮开关 → Wi-Fi 密钥」；连接后 Wi-Fi 双工模式调扬声器音量，其余模式调麦克风增益（带棘轮震感与右侧极简 HUD）
 
 ---
 
@@ -145,7 +147,7 @@ Micwatch/
 ├── .github/workflows/          # 多平台 CI（Linux/Windows 单测+APK/EXE）、Lint/Cppcheck 与签名 Release 流水线
 ├── docs/images/                # Hero 展示图与手表双皮肤 / PC 实机截图
 ├── AGENTS.md                   # 本地编译、测试验证命令与平台红线规范
-├── watch-app/                  # 原生零依赖 Wear OS / Android (API 26+) 手表端 Java 源码（84.5 KB APK）
+├── watch-app/                  # 原生零依赖 Wear OS / Android (API 26+) 手表端 Java 源码
 │   ├── src/com/nomi/watchmic/
 │   │   ├── MainActivity.java        # 四模调度、皮肤/常亮记忆、USB 检测、表冠/马达交互、恢复层与画布自愈
 │   │   ├── AudioBridgeService.java  # USB localabstract(UID鉴权) / Wi-Fi AES-256-GCM / BT SPP + DSP / 省电门控
@@ -159,7 +161,7 @@ Micwatch/
 │   ├── test/                        # 12 套无 SDK 独立 JVM 单测（含 UsbPeerUidAuthTest / WifiCryptoTest 等）
 │   ├── test.ps1 / test.sh           # 跨平台手表端单测入口
 │   └── build.ps1                    # 一键命令行编译、打包、签名 APK（无需 Android Studio）
-└── pc-companion-native/        # 原生 C++20 Windows 伴侣（593 KB 单文件 .exe）
+└── pc-companion-native/        # 原生 C++20 Windows 伴侣（单文件 .exe）
     ├── src/
     │   ├── main.cpp                 # PerMonitorV2 深色 GDI+ 面板、自适应布局、托盘告警与 Wi-Fi 配对 UI
     │   ├── transports.hpp           # ADB 5037 直连(localabstract) / WinUSB 自愈 / Wi-Fi 加密 / 蓝牙并发探测

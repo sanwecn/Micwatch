@@ -257,8 +257,13 @@ inline VbCableHealthStatus classifyVbCableHealth(const VbCableHealth& h) {
     return VbCableHealthStatus::Healthy;
 }
 
+constexpr float kMicMeterFloorDbfs = -60.0f;
+constexpr float kMicClipThreshold = 0.99f;
+
 struct LiveMeters {
     float micLevel = 0.0f;
+    float micPeakDbfs = kMicMeterFloorDbfs;
+    uint32_t micClipCount = 0;
     float spkLevel = 0.0f;
     bool connected = false;
     bool muted = false;

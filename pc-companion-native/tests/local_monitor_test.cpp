@@ -321,12 +321,124 @@ void testWifiDuplexLoopbackPauseAndResume() {
     std::printf("[PASS] Wi-Fi duplex loopback pause/resume and keepalives\n");
 }
 
+void testMicPeakDbfsAndClipDetection() {
+    nomi::AudioRingBuffer primaryRing;
+    nomi::AudioRingBuffer monitorRing;
+    float scratch[2048]{};
+    float gateGain = 1.0f;
+    float micLevel = 0.0f;
+
+    // 1. Empty frame resets meter to floor without clipping
+    {
+        nomi::MicMeterSample meter{};
+        meter.peakDbfs = -10.0f;
+        meter.clipped = true;
+        nomi::processAndTeeWatchMicPcm(nullptr, 0, 48000, false, 1.0f, nomi::NoiseSuppressionMode::Off, gateGain,
+                                       scratch, primaryRing, monitorRing, false, micLevel, nomi::BufferPreset::Balanced,
+                                       true, nullptr, nullptr, nullptr, &meter);
+        assert(approxEq(meter.peakDbfs, nomi::kMicMeterFloorDbfs, 1e-4f));
+        assert(!meter.clipped);
+    }
+
+    // 2. Unboosted half-scale sine (~0.5 -> -6.02 dBFS, no clip)
+    int16_t halfScalePcm[480]{};
+    for (size_t i = 0; i < 480; ++i) {
+        float s = 0.5f * std::sin(2.0f * 3.14159265f * 440.0f * static_cast<float>(i) / 48000.0f);
+        halfScalePcm[i] = static_cast<int16_t>(s * 32768.0f);
+    }
+    {
+        nomi::MicMeterSample meter{};
+        nomi::processAndTeeWatchMicPcm(halfScalePcm, 480, 48000, false, 1.0f, nomi::NoiseSuppressionMode::Off, gateGain,
+                                       scratch, primaryRing, monitorRing, false, micLevel, nomi::BufferPreset::Balanced,
+                                       true, nullptr, nullptr, nullptr, &meter);
+        assert(meter.peakDbfs > -6.3f && meter.peakDbfs < -5.8f);
+        assert(!meter.clipped);
+    }
+
+    // 3. Unboosted full-scale sample (>= 0.99f -> ~0 dBFS, clipped = true)
+    int16_t fullScalePcm[480]{};
+    fullScalePcm[10] = 32767;
+    {
+        nomi::MicMeterSample meter{};
+        nomi::processAndTeeWatchMicPcm(fullScalePcm, 480, 48000, false, 1.0f, nomi::NoiseSuppressionMode::Off, gateGain,
+                                       scratch, primaryRing, monitorRing, false, micLevel, nomi::BufferPreset::Balanced,
+                                       true, nullptr, nullptr, nullptr, &meter);
+        assert(meter.peakDbfs > -0.1f && meter.peakDbfs <= 0.0f);
+        assert(meter.clipped);
+    }
+
+    // 4. fastTanh-boosted frame: 0.5 * 3.0x = 1.5 pre-clip (fastTanh compresses output < 1.0, yet pre-clip flags clip!)
+    {
+        primaryRing.clear();
+        nomi::MicMeterSample meter{};
+        nomi::processAndTeeWatchMicPcm(halfScalePcm, 480, 48000, false, 3.0f, nomi::NoiseSuppressionMode::Off, gateGain,
+                                       scratch, primaryRing, monitorRing, false, micLevel, nomi::BufferPreset::Balanced,
+                                       true, nullptr, nullptr, nullptr, &meter);
+        assert(approxEq(meter.peakDbfs, 0.0f, 1e-4f));
+        assert(meter.clipped);
+        // Verify fastTanh indeed compressed the output below 1.0 while meter still caught the pre-clip peak
+        float maxOut = 0.0f;
+        for (size_t i = 0; i < 480; ++i) {
+            maxOut = std::max(maxOut, std::fabs(scratch[i]));
+        }
+        assert(maxOut < 0.98f);
+    }
+
+    // 5. LegacyGate frame: quiet noise is gated down (no clip); loud boosted frame still sets clip
+    {
+        int16_t quietPcm[480]{};
+        for (size_t i = 0; i < 480; ++i) {
+            quietPcm[i] = static_cast<int16_t>((i % 2 == 0) ? 100 : -100);
+        }
+        gateGain = 0.1f;
+        nomi::MicMeterSample quietMeter{};
+        nomi::processAndTeeWatchMicPcm(quietPcm, 480, 48000, false, 1.0f, nomi::NoiseSuppressionMode::LegacyGate,
+                                       gateGain, scratch, primaryRing, monitorRing, false, micLevel,
+                                       nomi::BufferPreset::Balanced, true, nullptr, nullptr, nullptr, &quietMeter);
+        assert(quietMeter.peakDbfs <= -58.0f);
+        assert(!quietMeter.clipped);
+
+        gateGain = 0.2f;
+        nomi::MicMeterSample loudMeter{};
+        nomi::processAndTeeWatchMicPcm(halfScalePcm, 480, 48000, false, 3.0f, nomi::NoiseSuppressionMode::LegacyGate,
+                                       gateGain, scratch, primaryRing, monitorRing, false, micLevel,
+                                       nomi::BufferPreset::Balanced, true, nullptr, nullptr, nullptr, &loudMeter);
+        assert(loudMeter.clipped);
+    }
+
+    // 6. RNNoise frame: unboosted speech-like tone produces valid dBFS; boosted RNNoise frame detects pre-clip peak
+    {
+        nomi::RnnoiseDenoiser denoiser;
+        assert(denoiser.isReady());
+        nomi::MicMeterSample rnUnboosted{};
+        nomi::MicMeterSample rnBoosted{};
+        for (int f = 0; f < 4; ++f) {
+            nomi::processAndTeeWatchMicPcm(halfScalePcm, 480, 48000, false, 1.0f, nomi::NoiseSuppressionMode::Rnnoise,
+                                           gateGain, scratch, primaryRing, monitorRing, false, micLevel,
+                                           nomi::BufferPreset::Balanced, true, &denoiser, nullptr, nullptr,
+                                           &rnUnboosted);
+        }
+        assert(rnUnboosted.peakDbfs >= nomi::kMicMeterFloorDbfs && rnUnboosted.peakDbfs <= 0.0f);
+
+        for (int f = 0; f < 4; ++f) {
+            nomi::processAndTeeWatchMicPcm(halfScalePcm, 480, 48000, false, 4.0f, nomi::NoiseSuppressionMode::Rnnoise,
+                                           gateGain, scratch, primaryRing, monitorRing, false, micLevel,
+                                           nomi::BufferPreset::Balanced, true, &denoiser, nullptr, nullptr, &rnBoosted);
+        }
+        assert(rnBoosted.peakDbfs > rnUnboosted.peakDbfs || approxEq(rnBoosted.peakDbfs, 0.0f, 1e-3f));
+        assert(rnBoosted.clipped);
+    }
+
+    std::printf("[PASS] Pre-clip peak dBFS and clip detection across bypass, boost, LegacyGate, and RNNoise\n");
+}
+
 } // namespace
 
 int main() {
     testProcessedPcmTeeingAndIndependentResamplers();
     testDuplicateDeviceSuppression();
     testWifiDuplexLoopbackPauseAndResume();
+    testMicPeakDbfsAndClipDetection();
     std::printf("ALL LOCAL MONITOR TESTS PASSED\n");
     return 0;
 }
