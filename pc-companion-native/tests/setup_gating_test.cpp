@@ -215,6 +215,64 @@ void testSetupBannerStates() {
         assert(nonUsbWatch.layoutOffsetY == 0);
     }
 
+    // Windows Firewall row: shown in Auto, Wi-Fi, Wi-Fi Mic when missing; hidden in USB & Bluetooth or when present
+    for (nomi::ModePref m : {nomi::ModePref::Auto, nomi::ModePref::Wifi, nomi::ModePref::WifiMic}) {
+        assert(nomi::modeRequiresWifiFirewall(m));
+        auto fwMissing = nomi::computeSetupBannerState(m, true, false, /*collapsed=*/false,
+                                                       nomi::VbCableHealthStatus::Healthy, /*watchAppMissing=*/false,
+                                                       /*firewallMissing=*/true);
+        assert(fwMissing.visible);
+        assert(fwMissing.needFirewall);
+        assert(!fwMissing.needVbCable);
+        assert(!fwMissing.needAdb);
+        assert(!fwMissing.needWatchApp);
+        assert(fwMissing.missingCount == 1);
+        assert(fwMissing.bannerHeight ==
+               nomi::kSetupBannerHeaderHeight + nomi::kSetupBannerRowHeight + nomi::kSetupBannerBottomPad);
+        assert(fwMissing.layoutOffsetY == fwMissing.bannerHeight + nomi::kSetupBannerGapBelow);
+
+        auto fwPresent = nomi::computeSetupBannerState(m, true, false, /*collapsed=*/false,
+                                                       nomi::VbCableHealthStatus::Healthy, /*watchAppMissing=*/false,
+                                                       /*firewallMissing=*/false);
+        assert(!fwPresent.visible);
+        assert(!fwPresent.needFirewall);
+        assert(fwPresent.missingCount == 0);
+        assert(fwPresent.layoutOffsetY == 0);
+
+        auto fwCollapsed = nomi::computeSetupBannerState(m, true, false, /*collapsed=*/true,
+                                                         nomi::VbCableHealthStatus::Healthy, /*watchAppMissing=*/false,
+                                                         /*firewallMissing=*/true);
+        assert(fwCollapsed.visible);
+        assert(fwCollapsed.collapsed);
+        assert(fwCollapsed.needFirewall);
+        assert(fwCollapsed.missingCount == 1);
+        assert(fwCollapsed.bannerHeight == nomi::kSetupBannerHeaderHeight);
+    }
+
+    for (nomi::ModePref m : {nomi::ModePref::Usb, nomi::ModePref::Bluetooth}) {
+        assert(!nomi::modeRequiresWifiFirewall(m));
+        auto fwHidden = nomi::computeSetupBannerState(m, true, false, /*collapsed=*/false,
+                                                      nomi::VbCableHealthStatus::Healthy, /*watchAppMissing=*/false,
+                                                      /*firewallMissing=*/true);
+        assert(!fwHidden.visible);
+        assert(!fwHidden.needFirewall);
+        assert(fwHidden.missingCount == 0);
+        assert(fwHidden.bannerHeight == 0);
+        assert(fwHidden.layoutOffsetY == 0);
+    }
+
+    // Combined Auto mode with VB-Cable + ADB + Firewall missing -> 3 rows
+    auto autoAllThree = nomi::computeSetupBannerState(nomi::ModePref::Auto, false, true, /*collapsed=*/false,
+                                                      nomi::VbCableHealthStatus::Healthy, /*watchAppMissing=*/false,
+                                                      /*firewallMissing=*/true);
+    assert(autoAllThree.visible);
+    assert(autoAllThree.needVbCable);
+    assert(autoAllThree.needAdb);
+    assert(autoAllThree.needFirewall);
+    assert(autoAllThree.missingCount == 3);
+    assert(autoAllThree.bannerHeight ==
+           nomi::kSetupBannerHeaderHeight + 3 * nomi::kSetupBannerRowHeight + nomi::kSetupBannerBottomPad);
+
     std::printf("[PASS] setup banner visibility, collapsed summary, and layout offset states\n");
 }
 
@@ -491,11 +549,27 @@ void testSetupBannerAndFooterHealthStates() {
         st.vbCableHealth.outputIsDefaultConsole = false;
         st.vbCableHealth.outputIsDefaultComm = false;
         st.vbCableHealth.status = nomi::VbCableHealthStatus::Healthy;
+        st.firewallNeedsAttention = false;
+        st.firewallPublicProfile = false;
         auto fReady = nomi::resolveStatusFooter(st, L"", false, lang);
         assert(fReady.tone == nomi::StatusFooterTone::Subtle);
         assert(fReady.text == nomi::tr(nomi::StrId::FooterVirtualMicReady, lang));
 
+        // Firewall warning surfaces in footer when VB-Cable is healthy (Private vs Public copy)
+        st.firewallNeedsAttention = true;
+        st.firewallPublicProfile = false;
+        auto fFwPriv = nomi::resolveStatusFooter(st, L"", false, lang);
+        assert(fFwPriv.tone == nomi::StatusFooterTone::Warning);
+        assert(fFwPriv.text == nomi::tr(nomi::StrId::FooterFirewallMissing, lang));
+
+        st.firewallPublicProfile = true;
+        auto fFwPub = nomi::resolveStatusFooter(st, L"", false, lang);
+        assert(fFwPub.tone == nomi::StatusFooterTone::Warning);
+        assert(fFwPub.text == nomi::tr(nomi::StrId::FooterFirewallPublic, lang));
+
         // Higher-priority states (outputPaused, errorCode, validationHint) still take precedence over VB-Cable health
+        st.firewallNeedsAttention = false;
+        st.firewallPublicProfile = false;
         st.vbCableHealth.status = nomi::VbCableHealthStatus::InputMutedOrLowVolume;
         st.outputPaused = true;
         auto fPaused = nomi::resolveStatusFooter(st, L"", false, lang);

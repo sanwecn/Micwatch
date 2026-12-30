@@ -299,6 +299,8 @@ struct EngineStatus {
     bool watchAppMissing = false;
     bool watchAppInstalling = false;
     std::wstring watchAppInstallError;
+    bool firewallNeedsAttention = false;
+    bool firewallPublicProfile = false;
     bool outputPaused = false;
     bool localMonitorActive = false;
     bool localMonitorSuppressed = false;

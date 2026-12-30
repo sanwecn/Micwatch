@@ -25,6 +25,7 @@ struct SetupBannerState {
     VbCableHealthStatus vbCableHealth = VbCableHealthStatus::Healthy;
     bool needAdb = false;
     bool needWatchApp = false;
+    bool needFirewall = false;
     int missingCount = 0;
     bool visible = false;
     bool collapsed = false;
@@ -40,10 +41,14 @@ inline bool modeRequiresAdb(ModePref mode) {
     return mode == ModePref::Auto || mode == ModePref::Usb;
 }
 
+inline bool modeRequiresWifiFirewall(ModePref mode) {
+    return mode == ModePref::Auto || mode == ModePref::Wifi || mode == ModePref::WifiMic;
+}
+
 inline SetupBannerState computeSetupBannerState(ModePref mode, bool vbCableFound, bool adbMissing,
                                                 bool collapsed = false,
                                                 VbCableHealthStatus vbHealth = VbCableHealthStatus::Healthy,
-                                                bool watchAppMissing = false) {
+                                                bool watchAppMissing = false, bool firewallMissing = false) {
     SetupBannerState st;
     if (vbHealth == VbCableHealthStatus::InputDisabled) {
         st.needSoundSettings = true;
@@ -70,7 +75,9 @@ inline SetupBannerState computeSetupBannerState(ModePref mode, bool vbCableFound
     }
     st.needAdb = adbMissing && modeRequiresAdb(mode);
     st.needWatchApp = watchAppMissing && !adbMissing && modeRequiresAdb(mode);
-    st.missingCount = (st.hasVbCableRow() ? 1 : 0) + (st.needAdb ? 1 : 0) + (st.needWatchApp ? 1 : 0);
+    st.needFirewall = firewallMissing && modeRequiresWifiFirewall(mode);
+    st.missingCount =
+        (st.hasVbCableRow() ? 1 : 0) + (st.needAdb ? 1 : 0) + (st.needWatchApp ? 1 : 0) + (st.needFirewall ? 1 : 0);
     st.visible = (st.missingCount > 0);
     if (st.visible) {
         st.collapsed = collapsed;

@@ -53,6 +53,7 @@ struct WindowLayout {
     bool showBannerSoundSettings = false;
     bool showBannerAdb = false;
     bool showBannerWatchApp = false;
+    bool showBannerFirewall = false;
     bool showBt = false;
     bool showWifi = false;
     bool showWifiPairedControls = false;
@@ -88,6 +89,8 @@ struct WindowLayout {
     UiRect btnSetupAdb;
     UiRect btnSetupWifi;
     UiRect btnSetupInstallApk;
+    UiRect btnSetupFirewallAllow;
+    UiRect btnSetupFirewallSettings;
 
     // Mode section
     UiRect lblModeTitle;
@@ -234,6 +237,7 @@ inline WindowLayout computeWindowLayout(ModePref mode, bool duplexActive,
     lo.showBannerSoundSettings = banner.visible && !banner.collapsed && banner.needSoundSettings;
     lo.showBannerAdb = banner.visible && !banner.collapsed && banner.needAdb;
     lo.showBannerWatchApp = banner.visible && !banner.collapsed && banner.needWatchApp;
+    lo.showBannerFirewall = banner.visible && !banner.collapsed && banner.needFirewall;
     lo.showBt = shouldShowBluetoothRow(mode);
     lo.showWifi = shouldShowWifiControls(mode);
     lo.showWifiPairedControls = lo.showWifi && wifiPaired;
@@ -298,6 +302,12 @@ inline WindowLayout computeWindowLayout(ModePref mode, bool duplexActive,
         }
         if (lo.showBannerWatchApp) {
             lo.btnSetupInstallApk = {354, rowY + 10, 110, 26};
+            rowY += kSetupBannerRowHeight;
+        }
+        if (lo.showBannerFirewall) {
+            lo.btnSetupFirewallAllow = {266, rowY + 10, 108, 26};
+            lo.btnSetupFirewallSettings = {380, rowY + 10, 84, 26};
+            rowY += kSetupBannerRowHeight;
         }
 
         y = lo.bannerTop + lo.bannerHeight + kSetupBannerGapBelow;
@@ -430,7 +440,7 @@ inline bool shouldDefaultBannerCollapsed(ModePref mode, bool duplexActive, const
     }
     const SetupBannerState expanded = computeSetupBannerState(
         mode, !banner.needVbCable && banner.vbCableHealth != VbCableHealthStatus::InputDisabled, banner.needAdb,
-        /*collapsed=*/false, banner.vbCableHealth, banner.needWatchApp);
+        /*collapsed=*/false, banner.vbCableHealth, banner.needWatchApp, banner.needFirewall);
     const WindowLayout expandedLayout = computeWindowLayout(mode, duplexActive, expanded, localMonitorEnabled,
                                                             wifiPaired, showWifiMismatch, sensorPanel);
     return expandedLayout.clientHeight > maxClientHeight;
@@ -949,6 +959,10 @@ inline StatusFooterDisplay resolveStatusFooter(const EngineStatus& st, const std
         return {StatusFooterTone::Warning, tr(StrId::FooterVbOutputMutedOrLow, lang)};
     case VbCableHealthStatus::Healthy:
         break;
+    }
+    if (st.firewallNeedsAttention) {
+        return {StatusFooterTone::Warning,
+                tr(st.firewallPublicProfile ? StrId::FooterFirewallPublic : StrId::FooterFirewallMissing, lang)};
     }
     return {StatusFooterTone::Subtle, tr(StrId::FooterVirtualMicReady, lang)};
 }

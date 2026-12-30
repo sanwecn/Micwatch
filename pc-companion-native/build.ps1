@@ -127,6 +127,7 @@ try {
         $ResObj,
         "-o", $OutExe,
         "-lole32",
+        "-loleaut32",
         "-luuid",
         "-lavrt",
         "-lws2_32",

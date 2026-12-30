@@ -18,6 +18,7 @@
 #include "ui_layout.hpp"
 #include "ui_timer_policy.hpp"
 #include "win32_text_file_utils.hpp"
+#include "windows_firewall.hpp"
 
 #include <commctrl.h>
 #include <dbt.h>
@@ -60,6 +61,9 @@ constexpr UINT WM_APP_PRESENCE_WAKE = WM_APP + 8;
 constexpr UINT WM_APP_DOOR_EVENT = WM_APP + 9;
 constexpr UINT WM_APP_DESK_ALERT = WM_APP + 10;
 constexpr UINT WM_APP_ROOM_CALIBRATION = WM_APP + 11;
+constexpr UINT WM_APP_FIREWALL_PROBED = WM_APP + 12;
+constexpr UINT WM_APP_FIREWALL_HELPER_DONE = WM_APP + 13;
+constexpr uint32_t kFirewallProbeCoalesceKey = 1;
 constexpr GUID kGuidConsoleDisplayState = {
     0x6fe69556, 0x704a, 0x47a0, {0x8f, 0x24, 0xc2, 0x8d, 0x93, 0x6f, 0xda, 0x47}};
 constexpr UINT_PTR TIMER_UI = 1;
@@ -119,6 +123,8 @@ enum ControlIds : int {
     ID_BTN_MUTE_HOTKEY_CLEAR = 143,
     ID_CHK_TELEMETRY = 144,
     ID_CHK_PRESENCE_WAKE = 145,
+    ID_BTN_SETUP_FIREWALL_ALLOW = 146,
+    ID_BTN_SETUP_FIREWALL_SETTINGS = 147,
     ID_TRAY_SHOW = 201,
     ID_TRAY_MUTE = 202,
     ID_TRAY_EXIT = 203,
@@ -941,6 +947,12 @@ struct AppState {
     bool lastBannerUsbPresent = false;
     bool lastBannerWatchAppInstalling = false;
     std::wstring lastBannerWatchAppError;
+    nomi::FirewallProbeResult firewallProbe;
+    nomi::FirewallProbeResult lastBannerFirewallProbe;
+    bool firewallHelperRunning = false;
+    uint64_t latestFirewallProbeGen = 0;
+    uint64_t lastAppliedFirewallProbeGen = 0;
+    nomi::ControlWorker firewallWorker;
     nomi::WindowLayout currentLayout;
 
     // Controls metadata (for font & DPI updates)
@@ -948,9 +960,12 @@ struct AppState {
 
     // Setup banner buttons
     HWND btnSetupToggle = nullptr, btnSetupRecheck = nullptr, btnSetupVbCable = nullptr, btnSetupVbRepair = nullptr,
-         btnSetupSoundSettings = nullptr, btnSetupAdb = nullptr, btnSetupWifi = nullptr, btnSetupInstallApk = nullptr;
+         btnSetupSoundSettings = nullptr, btnSetupAdb = nullptr, btnSetupWifi = nullptr, btnSetupInstallApk = nullptr,
+         btnSetupFirewallAllow = nullptr, btnSetupFirewallSettings = nullptr;
     int lastBtnSetupInstallEnabled = -1;
     std::wstring lastBtnSetupInstallText;
+    int lastBtnSetupFirewallAllowEnabled = -1;
+    std::wstring lastBtnSetupFirewallAllowText;
 
     // Mode controls
     HWND lblModeTitle = nullptr;
@@ -1277,6 +1292,22 @@ void applyWifiConfigToEngine(AppState& app) {
                              nomi::wideAsciiToString(app.config.wifiBindIp));
 }
 
+void requestFirewallProbe(AppState& app) {
+    if (app.quitting || !app.hwnd || !app.firewallWorker.isRunning()) {
+        return;
+    }
+    const uint64_t gen = ++app.latestFirewallProbeGen;
+    const HWND hwnd = app.hwnd;
+    const uint16_t port = app.config.wifiUplinkPort;
+    app.firewallWorker.enqueueCoalesced(kFirewallProbeCoalesceKey, [hwnd, port, gen]() {
+        const std::wstring exePath = nomi::getCurrentExecutablePath();
+        auto* res = new nomi::FirewallProbeResult(nomi::probeWindowsFirewall(exePath, port));
+        if (!PostMessageW(hwnd, WM_APP_FIREWALL_PROBED, static_cast<WPARAM>(gen), reinterpret_cast<LPARAM>(res))) {
+            delete res;
+        }
+    });
+}
+
 void applyConfigToEngine(AppState& app) {
     app.engine.setMode(app.config.mode);
     app.engine.setBufferPreset(app.config.bufferPreset);
@@ -1558,6 +1589,7 @@ void applyManualWifiSettingsFromUi(AppState& app) {
                                       ? app.bindComboIps[selBind]
                                       : app.config.wifiBindIp;
 
+    const uint16_t prevPort = app.config.wifiUplinkPort;
     app.config.wifiManualIp = parsedIp;
     app.config.wifiUplinkPort = parsedPort;
     app.config.wifiBindIp = selectedBindIp;
@@ -1568,6 +1600,9 @@ void applyManualWifiSettingsFromUi(AppState& app) {
 
     applyWifiConfigToEngine(app);
     saveConfig(app);
+    if (parsedPort != prevPort) {
+        requestFirewallProbe(app);
+    }
 }
 
 void clearPendingWifiPairingCode(AppState& app) {
@@ -1916,9 +1951,10 @@ void applyAdaptiveLayout(AppState& app, bool force = false, const RECT* dpiSugge
 
     const bool watchAppMissingForBanner =
         app.lastStatus.adbReachable && app.lastStatus.hasOnlineUsbDevice && app.lastStatus.watchAppMissing;
-    const nomi::SetupBannerState expandedBanner =
-        nomi::computeSetupBannerState(app.config.mode, app.lastStatus.vbcableFound, app.lastStatus.adbMissing, false,
-                                      app.lastStatus.vbCableHealth.status, watchAppMissingForBanner);
+    const bool firewallMissingForBanner = app.firewallProbe.needsAttention();
+    const nomi::SetupBannerState expandedBanner = nomi::computeSetupBannerState(
+        app.config.mode, app.lastStatus.vbcableFound, app.lastStatus.adbMissing, false,
+        app.lastStatus.vbCableHealth.status, watchAppMissingForBanner, firewallMissingForBanner);
     if (!expandedBanner.visible) {
         app.bannerCollapseUserOverride = false;
         app.bannerCollapsed = false;
@@ -1928,22 +1964,25 @@ void applyAdaptiveLayout(AppState& app, bool force = false, const RECT* dpiSugge
     }
     const nomi::SetupBannerState nextBanner = nomi::computeSetupBannerState(
         app.config.mode, app.lastStatus.vbcableFound, app.lastStatus.adbMissing, app.bannerCollapsed,
-        app.lastStatus.vbCableHealth.status, watchAppMissingForBanner);
+        app.lastStatus.vbCableHealth.status, watchAppMissingForBanner, firewallMissingForBanner);
 
     bool usbPresentChanged = nextBanner.needAdb && (app.lastStatus.usbHardwarePresent != app.lastBannerUsbPresent);
     bool watchAppBannerTextChanged =
         nextBanner.needWatchApp && (app.lastStatus.watchAppInstalling != app.lastBannerWatchAppInstalling ||
                                     app.lastStatus.watchAppInstallError != app.lastBannerWatchAppError);
+    bool firewallBannerTextChanged = nextBanner.needFirewall && (app.firewallProbe != app.lastBannerFirewallProbe);
     bool dpiChanged = (app.layoutDpi != app.dpi);
 
     if (!force && app.layoutInitialized && !dpiChanged && app.layoutMode == app.config.mode &&
         app.layoutDuplexActive == duplex && app.layoutMonitorEnabled == monitorEnabled &&
         app.layoutWifiPaired == wifiPaired && app.layoutWifiMismatch == wifiMismatch &&
         app.layoutSensorPanel == sensorCfg && app.bannerState == nextBanner) {
-        if ((usbPresentChanged || watchAppBannerTextChanged) && app.uiVisible && !IsIconic(app.hwnd)) {
+        if ((usbPresentChanged || watchAppBannerTextChanged || firewallBannerTextChanged) && app.uiVisible &&
+            !IsIconic(app.hwnd)) {
             app.lastBannerUsbPresent = app.lastStatus.usbHardwarePresent;
             app.lastBannerWatchAppInstalling = app.lastStatus.watchAppInstalling;
             app.lastBannerWatchAppError = app.lastStatus.watchAppInstallError;
+            app.lastBannerFirewallProbe = app.firewallProbe;
             RECT rBanner{scaleDpi(14, app.dpi), scaleDpi(app.currentLayout.bannerTop, app.dpi),
                          scaleDpi(nomi::kClientWidth - 14, app.dpi),
                          scaleDpi(app.currentLayout.bannerTop + app.currentLayout.bannerHeight, app.dpi)};
@@ -1966,6 +2005,7 @@ void applyAdaptiveLayout(AppState& app, bool force = false, const RECT* dpiSugge
     app.lastBannerUsbPresent = app.lastStatus.usbHardwarePresent;
     app.lastBannerWatchAppInstalling = app.lastStatus.watchAppInstalling;
     app.lastBannerWatchAppError = app.lastStatus.watchAppInstallError;
+    app.lastBannerFirewallProbe = app.firewallProbe;
     app.currentLayout = layout;
     app.headerDirty.reset();
     app.sensorDirty.reset();
@@ -2006,6 +2046,10 @@ void applyAdaptiveLayout(AppState& app, bool force = false, const RECT* dpiSugge
         }
         if (!layout.showBannerWatchApp) {
             hidingFocused = hidingFocused || isWindowOrChildFocused(app.btnSetupInstallApk, focused);
+        }
+        if (!layout.showBannerFirewall) {
+            hidingFocused = hidingFocused || isWindowOrChildFocused(app.btnSetupFirewallAllow, focused) ||
+                            isWindowOrChildFocused(app.btnSetupFirewallSettings, focused);
         }
         if (!layout.showBt) {
             hidingFocused = hidingFocused || isWindowOrChildFocused(app.cbBt, focused) ||
@@ -2053,7 +2097,7 @@ void applyAdaptiveLayout(AppState& app, bool force = false, const RECT* dpiSugge
         SendMessageW(app.hwnd, WM_SETREDRAW, FALSE, 0);
     }
 
-    HDWP hdwp = BeginDeferWindowPos(56);
+    HDWP hdwp = BeginDeferWindowPos(58);
     auto place = [&](HWND ctl, const nomi::UiRect& r, bool show) {
         if (!ctl) return;
         UINT flags =
@@ -2081,6 +2125,8 @@ void applyAdaptiveLayout(AppState& app, bool force = false, const RECT* dpiSugge
     place(app.btnSetupAdb, layout.btnSetupAdb, layout.showBannerAdb);
     place(app.btnSetupWifi, layout.btnSetupWifi, layout.showBannerAdb);
     place(app.btnSetupInstallApk, layout.btnSetupInstallApk, layout.showBannerWatchApp);
+    place(app.btnSetupFirewallAllow, layout.btnSetupFirewallAllow, layout.showBannerFirewall);
+    place(app.btnSetupFirewallSettings, layout.btnSetupFirewallSettings, layout.showBannerFirewall);
 
     place(app.lblModeTitle, layout.lblModeTitle, true);
     place(app.lblLanguage, layout.lblLanguage, true);
@@ -2241,6 +2287,8 @@ void syncUiFromStatus(AppState& app, bool invalidateIfVisible) {
         clearPendingWifiPairingCode(app);
     }
     nomi::applyPendingWifiPairingOverlay(st, app.config.mode, app.pendingWifiPairingCodeDisplay);
+    st.firewallNeedsAttention = nomi::modeRequiresWifiFirewall(app.config.mode) && app.firewallProbe.needsAttention();
+    st.firewallPublicProfile = app.firewallProbe.isPublicProfileActive();
     app.uiTimer.markFullRefresh(GetTickCount64());
     if (!app.hasSyncedHeaderStatus || nomi::hasHeaderStatusChanged(app.lastSyncedHeaderStatus, st)) {
         ++app.headerStatusRevision;
@@ -2356,6 +2404,21 @@ void syncUiFromStatus(AppState& app, bool invalidateIfVisible) {
         if (app.lastBtnSetupInstallText != wantText) {
             app.lastBtnSetupInstallText = wantText;
             SetWindowTextW(app.btnSetupInstallApk, wantText.c_str());
+        }
+    }
+
+    // Windows Firewall allow button enabled state & label
+    if (app.btnSetupFirewallAllow) {
+        const int wantEnabled = app.firewallHelperRunning ? 0 : 1;
+        if (app.lastBtnSetupFirewallAllowEnabled != wantEnabled) {
+            app.lastBtnSetupFirewallAllowEnabled = wantEnabled;
+            EnableWindow(app.btnSetupFirewallAllow, app.firewallHelperRunning ? FALSE : TRUE);
+        }
+        const std::wstring wantText = nomi::tr(app.firewallHelperRunning ? nomi::StrId::BannerFirewallBtnAllowing
+                                                                         : nomi::StrId::BannerFirewallBtnAllow);
+        if (app.lastBtnSetupFirewallAllowText != wantText) {
+            app.lastBtnSetupFirewallAllowText = wantText;
+            SetWindowTextW(app.btnSetupFirewallAllow, wantText.c_str());
         }
     }
 
@@ -3344,6 +3407,20 @@ void drawSetupBanner(HDC hdc, const RECT& rc, AppState& app) {
                                                        : nomi::tr(nomi::StrId::BannerWatchAppDesc));
         RECT rSub{left + scaleDpi(12, dpi), rowY + scaleDpi(25, dpi), scaleDpi(346, dpi), rowY + scaleDpi(42, dpi)};
         DrawTextW(mem, watchSub, -1, &rSub, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        rowY += rowH;
+    }
+
+    if (app.bannerState.needFirewall) {
+        const bool isBlocked = (app.firewallProbe.outcome == nomi::FirewallProbeOutcome::BlockedByRule);
+        drawTaggedLine(left + scaleDpi(12, dpi), rowY + scaleDpi(6, dpi), scaleDpi(260, dpi),
+                       nomi::tr(nomi::StrId::BannerFirewallTitle),
+                       nomi::tr(isBlocked ? nomi::StrId::BannerFirewallBlocked : nomi::StrId::BannerFirewallMissing),
+                       nomi::tr(nomi::StrId::BannerFirewallWifiTag));
+        SelectObject(mem, app.hFontSmall);
+        SetTextColor(mem, static_cast<COLORREF>(isBlocked ? theme.err : theme.subText));
+        const std::wstring fwSub = nomi::formatFirewallBannerSubtext(app.firewallProbe);
+        RECT rSub{left + scaleDpi(12, dpi), rowY + scaleDpi(25, dpi), scaleDpi(260, dpi), rowY + scaleDpi(42, dpi)};
+        DrawTextW(mem, fwSub.c_str(), -1, &rSub, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
     }
 
     BitBlt(hdc, 0, top, w, h, mem, 0, 0, SRCCOPY);
@@ -3420,6 +3497,11 @@ void createUiControls(HWND hwnd, AppState& app) {
                                 WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON, FontKind::Small);
     app.btnSetupInstallApk = mkButton(ID_BTN_SETUP_INSTALL_APK, nomi::tr(nomi::StrId::BannerWatchAppBtn),
                                       WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON, FontKind::Small);
+    app.btnSetupFirewallAllow = mkButton(ID_BTN_SETUP_FIREWALL_ALLOW, nomi::tr(nomi::StrId::BannerFirewallBtnAllow),
+                                         WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON, FontKind::Small);
+    app.btnSetupFirewallSettings =
+        mkButton(ID_BTN_SETUP_FIREWALL_SETTINGS, nomi::tr(nomi::StrId::BannerFirewallBtnSettings),
+                 WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON, FontKind::Small);
 
     // Mode Section + compact language selector
     app.lblModeTitle = mkLabel(nomi::tr(nomi::StrId::ModeSectionTitle), FontKind::Bold);
@@ -3604,6 +3686,10 @@ void applyLanguageChange(AppState& app, nomi::AppLanguage newLang) {
     setText(app.btnSetupSoundSettings, nomi::StrId::BannerSoundSettingsBtn);
     setText(app.btnSetupAdb, nomi::StrId::BannerAdbBtn);
     setText(app.btnSetupWifi, nomi::StrId::BannerWifiBtn);
+    app.lastBtnSetupFirewallAllowText.clear();
+    setText(app.btnSetupFirewallAllow,
+            app.firewallHelperRunning ? nomi::StrId::BannerFirewallBtnAllowing : nomi::StrId::BannerFirewallBtnAllow);
+    setText(app.btnSetupFirewallSettings, nomi::StrId::BannerFirewallBtnSettings);
 
     // Mode section + language selector
     setText(app.lblModeTitle, nomi::StrId::ModeSectionTitle);
@@ -4477,6 +4563,8 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 case ID_BTN_SETUP_ADB:
                 case ID_BTN_SETUP_WIFI:
                 case ID_BTN_SETUP_INSTALL_APK:
+                case ID_BTN_SETUP_FIREWALL_ALLOW:
+                case ID_BTN_SETUP_FIREWALL_SETTINGS:
                     if (cd->dwDrawStage == CDDS_PREPAINT) {
                         return drawCustomPushButton(*cd, *app, true, ButtonSurface::BannerBody);
                     }
@@ -4942,6 +5030,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         case ID_BTN_SETUP_RECHECK:
             populateDeviceCombos(*app, false);
             app->engine.refreshUsbIfDisconnected();
+            requestFirewallProbe(*app);
             syncUiFromStatus(*app, true);
             break;
 
@@ -5042,6 +5131,63 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             }
             break;
         }
+
+        case ID_BTN_SETUP_FIREWALL_ALLOW: {
+            if (app->firewallHelperRunning || app->quitting) {
+                break;
+            }
+            const std::wstring exePath = nomi::getCurrentExecutablePath();
+            if (exePath.empty()) {
+                setValidationHint(
+                    *app, nomi::formatFirewallElevationFallbackHint(app->config.wifiUplinkPort, false,
+                                                                    app->firewallProbe.isPublicProfileActive()));
+                break;
+            }
+            const std::wstring params = nomi::buildFirewallHelperArgs(app->config.wifiUplinkPort);
+            SHELLEXECUTEINFOW sei{};
+            sei.cbSize = sizeof(sei);
+            sei.fMask = SEE_MASK_NOCLOSEPROCESS;
+            sei.hwnd = hwnd;
+            sei.lpVerb = L"runas";
+            sei.lpFile = exePath.c_str();
+            sei.lpParameters = params.c_str();
+            sei.nShow = SW_HIDE;
+            if (!ShellExecuteExW(&sei)) {
+                const DWORD err = GetLastError();
+                const bool canceled = (err == ERROR_CANCELLED);
+                setValidationHint(
+                    *app, nomi::formatFirewallElevationFallbackHint(app->config.wifiUplinkPort, canceled,
+                                                                    app->firewallProbe.isPublicProfileActive()));
+                break;
+            }
+            if (sei.hProcess != nullptr) {
+                app->firewallHelperRunning = true;
+                syncUiFromStatus(*app, false);
+                HANDLE hProc = sei.hProcess;
+                const bool queued = app->firewallWorker.enqueue([hwnd, hProc]() {
+                    DWORD waitRes = WaitForSingleObject(hProc, 30000);
+                    DWORD exitCode = 1;
+                    if (waitRes == WAIT_OBJECT_0) {
+                        GetExitCodeProcess(hProc, &exitCode);
+                    }
+                    CloseHandle(hProc);
+                    PostMessageW(hwnd, WM_APP_FIREWALL_HELPER_DONE, (exitCode == 0) ? 1 : 0, 0);
+                });
+                if (!queued) {
+                    CloseHandle(hProc);
+                    app->firewallHelperRunning = false;
+                    syncUiFromStatus(*app, false);
+                    requestFirewallProbe(*app);
+                }
+            } else {
+                requestFirewallProbe(*app);
+            }
+            break;
+        }
+
+        case ID_BTN_SETUP_FIREWALL_SETTINGS:
+            nomi::openWindowsFirewallSettings(hwnd);
+            break;
 
         case ID_BTN_EXPORT_DIAG:
         case ID_TRAY_EXPORT_DIAG:
@@ -5303,6 +5449,39 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         return 0;
     }
 
+    case WM_APP_FIREWALL_PROBED: {
+        auto* res = reinterpret_cast<nomi::FirewallProbeResult*>(lParam);
+        if (res) {
+            const uint64_t gen = static_cast<uint64_t>(wParam);
+            if (app && !app->quitting &&
+                nomi::shouldAcceptDeviceRefreshGeneration(gen, app->latestFirewallProbeGen,
+                                                          app->lastAppliedFirewallProbeGen)) {
+                app->lastAppliedFirewallProbeGen = gen;
+                app->firewallProbe = *res;
+                syncUiFromStatus(*app, true);
+            }
+            delete res;
+        }
+        return 0;
+    }
+
+    case WM_APP_FIREWALL_HELPER_DONE: {
+        if (app && !app->quitting) {
+            app->firewallHelperRunning = false;
+            const bool ok = (wParam != 0);
+            if (ok) {
+                setValidationHint(*app, nomi::tr(nomi::StrId::HintFirewallApplied));
+            } else {
+                setValidationHint(
+                    *app, nomi::formatFirewallElevationFallbackHint(app->config.wifiUplinkPort, false,
+                                                                    app->firewallProbe.isPublicProfileActive()));
+            }
+            syncUiFromStatus(*app, true);
+            requestFirewallProbe(*app);
+        }
+        return 0;
+    }
+
     case WM_DESTROY: {
         if (app) {
             app->quitting = true;
@@ -5330,6 +5509,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 app->trayAdded = false;
             }
             app->engine.stop();
+            app->firewallWorker.stop();
             app->telemetryUploader.stop();
         }
         PostQuitMessage(0);
@@ -5365,6 +5545,11 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow) 
             nomi::DeskAlertRequest alertReq{};
             if (nomi::parseDeskAlertCliArgs(cliArgs, alertReq)) {
                 return nomi::sendDeskAlertViaPipe(alertReq) ? 0 : 1;
+            }
+            uint16_t fwUplinkPort = nomi::UDP_UPLINK_PORT;
+            if (nomi::parseFirewallHelperCliArgs(cliArgs, fwUplinkPort)) {
+                const std::wstring exePath = nomi::getCurrentExecutablePath();
+                return nomi::applyMicwatchFirewallRules(exePath, fwUplinkPort) ? 0 : 1;
             }
         }
     }
@@ -5499,6 +5684,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow) 
     });
     applyConfigToEngine(app);
     populateDeviceCombos(app, true);
+    app.firewallWorker.start();
+    requestFirewallProbe(app);
 
     // Add system tray icon
     app.lastStatus = app.engine.getStatus();

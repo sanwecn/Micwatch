@@ -98,6 +98,10 @@ void verifyLayoutGeometry(nomi::ModePref mode, bool duplexActive,
     if (lo.showBannerWatchApp) {
         visible.push_back({"btnSetupInstallApk", lo.btnSetupInstallApk});
     }
+    if (lo.showBannerFirewall) {
+        visible.push_back({"btnSetupFirewallAllow", lo.btnSetupFirewallAllow});
+        visible.push_back({"btnSetupFirewallSettings", lo.btnSetupFirewallSettings});
+    }
     if (lo.showBt) {
         visible.push_back({"lblBt", lo.lblBt});
         visible.push_back({"cbBt", visualCombo(lo.cbBt)});
@@ -238,11 +242,22 @@ void testModeVisibilityAndLayout() {
             nomi::computeSetupBannerState(m, false, true, false, nomi::VbCableHealthStatus::InputDisabled);
         auto bSoundOnly =
             nomi::computeSetupBannerState(m, true, true, false, nomi::VbCableHealthStatus::OutputDisabledOrMissing);
+        auto bFirewall = nomi::computeSetupBannerState(m, true, false, false, nomi::VbCableHealthStatus::Healthy, false,
+                                                       /*firewallMissing=*/true);
+        auto bAllFirewall = nomi::computeSetupBannerState(m, false, true, false, nomi::VbCableHealthStatus::Healthy,
+                                                          false, /*firewallMissing=*/true);
+        auto bWatchAndFirewall =
+            nomi::computeSetupBannerState(m, true, false, false, nomi::VbCableHealthStatus::Healthy, true,
+                                          /*firewallMissing=*/true);
         const bool expectWatchRow = (m == nomi::ModePref::Auto || m == nomi::ModePref::Usb);
+        const bool expectFirewallRow =
+            (m == nomi::ModePref::Auto || m == nomi::ModePref::Wifi || m == nomi::ModePref::WifiMic);
         assert(nomi::computeWindowLayout(m, false, bWatch).showBannerWatchApp == expectWatchRow);
         assert(nomi::computeWindowLayout(m, false, bVbWatch).showBannerWatchApp == expectWatchRow);
         assert(nomi::computeWindowLayout(m, false, bRepairWatch).showBannerWatchApp == expectWatchRow);
         assert(!nomi::computeWindowLayout(m, false, bWatchCollapsed).showBannerWatchApp);
+        assert(nomi::computeWindowLayout(m, false, bFirewall).showBannerFirewall == expectFirewallRow);
+        assert(nomi::computeWindowLayout(m, false, bAllFirewall).showBannerFirewall == expectFirewallRow);
         for (bool wifiPaired : {false, true}) {
             verifyLayoutGeometry(m, false, bVb, false, wifiPaired);
             verifyLayoutGeometry(m, false, bBoth, false, wifiPaired);
@@ -254,6 +269,9 @@ void testModeVisibilityAndLayout() {
             verifyLayoutGeometry(m, false, bRepairWatch, false, wifiPaired);
             verifyLayoutGeometry(m, false, bInputDisabled, false, wifiPaired);
             verifyLayoutGeometry(m, false, bSoundOnly, false, wifiPaired);
+            verifyLayoutGeometry(m, false, bFirewall, false, wifiPaired);
+            verifyLayoutGeometry(m, false, bAllFirewall, false, wifiPaired);
+            verifyLayoutGeometry(m, false, bWatchAndFirewall, false, wifiPaired);
             if (m == nomi::ModePref::Auto || m == nomi::ModePref::Wifi) {
                 verifyLayoutGeometry(m, true, bBoth, false, wifiPaired);
                 verifyLayoutGeometry(m, true, bCollapsed, false, wifiPaired);
@@ -262,6 +280,8 @@ void testModeVisibilityAndLayout() {
                 verifyLayoutGeometry(m, true, bRepairWatch, false, wifiPaired);
                 verifyLayoutGeometry(m, true, bInputDisabled, false, wifiPaired);
                 verifyLayoutGeometry(m, true, bSoundOnly, false, wifiPaired);
+                verifyLayoutGeometry(m, true, bFirewall, false, wifiPaired);
+                verifyLayoutGeometry(m, true, bAllFirewall, false, wifiPaired);
             }
         }
     }
