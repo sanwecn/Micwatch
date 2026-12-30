@@ -134,7 +134,7 @@ public class ModePickerView extends LinearLayout {
         contentContainer.addView(headerRow, headerLp);
 
         cards[0] = buildCard(context, 0, "有线 48kHz · 插线自动连", Mode.USB);
-        cards[1] = buildCard(context, 1, "双向听+说 · 硬件回声消除", Mode.WIFI);
+        cards[1] = buildCard(context, 1, "双向听+说 · 防回声互锁", Mode.WIFI);
         cards[2] = buildCard(context, 2, "无外放 · 无线纯收音省电", Mode.WIFI_MIC);
         cards[3] = buildCard(context, 3, "无网直连 · 离线省电", Mode.BLUETOOTH);
 

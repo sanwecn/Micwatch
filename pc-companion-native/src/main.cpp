@@ -2252,7 +2252,7 @@ void createUiControls(HWND hwnd, AppState& app) {
     app.rbAuto = mkButton(ID_RADIO_AUTO, L"自动", WS_CHILD | WS_VISIBLE | WS_GROUP | WS_TABSTOP | BS_AUTORADIOBUTTON);
     app.rbUsb = mkButton(ID_RADIO_USB, L"USB 有线", WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON);
     app.rbWifi = mkButton(ID_RADIO_WIFI, L"Wi-Fi 项链", WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON);
-    app.rbWifiMic = mkButton(ID_RADIO_WIFI_MIC, L"Wi-Fi 无外放", WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON);
+    app.rbWifiMic = mkButton(ID_RADIO_WIFI_MIC, L"Wi-Fi 纯麦", WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON);
     app.rbBt = mkButton(ID_RADIO_BT, L"蓝牙纯麦", WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON);
 
     SendMessageW(getActiveModeRadio(app), BM_SETCHECK, BST_CHECKED, 0);

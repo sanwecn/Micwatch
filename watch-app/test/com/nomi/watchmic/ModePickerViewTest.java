@@ -74,6 +74,12 @@ public class ModePickerViewTest {
         view.setSkin(Skin.BLOUB_CLOUD);
         assertEquals("Bloub Cloud chip label uses swap arrow + Skin.BLOUB_CLOUD.label",
                 "⇄ " + Skin.BLOUB_CLOUD.label, chip.getText().toString());
+
+        // Verify Mode.WIFI card subtitle uses accurate echo interlock copy
+        LinearLayout wifiCard = (LinearLayout) getContentContainer(view).getChildAt(2);
+        TextView wifiSubtitle = (TextView) wifiCard.getChildAt(1);
+        assertEquals("Mode.WIFI card subtitle uses echo interlock copy",
+                "双向听+说 · 防回声互锁", wifiSubtitle.getText().toString());
     }
 
     private static void testCrownFocusTraversalAndActivation() {
