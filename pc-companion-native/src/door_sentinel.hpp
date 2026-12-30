@@ -1,5 +1,6 @@
 #pragma once
 
+#include "i18n.hpp"
 #include "protocol.hpp"
 
 #include <cmath>
@@ -154,15 +155,21 @@ inline std::wstring formatDoorPressureDelta(int16_t deltaDeciPa) {
     return std::wstring(buf);
 }
 
-inline std::string formatDoorWatchBannerUtf8(const DoorPressureEvent& ev, bool dryRun = false) {
+inline std::string formatDoorWatchBannerUtf8(const DoorPressureEvent& ev, ResolvedLanguage lang = getActiveLanguage(),
+                                             bool dryRun = false) {
     double pa = static_cast<double>(ev.deltaDeciPa) / 10.0;
-    char buf[48]{};
-    if (dryRun) {
-        std::snprintf(buf, sizeof(buf), "TEST DOOR %+.1fPa", pa);
-    } else {
-        std::snprintf(buf, sizeof(buf), "DOOR %+.1fPa", pa);
+    std::string prefix = trUtf8(StrId::WatchAlertDoorPrefix, lang);
+    if (prefix.empty()) {
+        prefix = "DOOR";
     }
+    char buf[48]{};
+    if (dryRun) prefix = (lang == ResolvedLanguage::Chinese ? "测试 " : "TEST ") + prefix;
+    std::snprintf(buf, sizeof(buf), "%s %+.1fPa", prefix.c_str(), pa);
     return std::string(buf);
+}
+
+inline std::string formatDoorWatchBannerUtf8(const DoorPressureEvent& ev, bool dryRun) {
+    return formatDoorWatchBannerUtf8(ev, getActiveLanguage(), dryRun);
 }
 
 class DoorSentinelPolicy {

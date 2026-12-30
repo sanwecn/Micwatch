@@ -237,6 +237,10 @@ void testAcousticFeedbackOrderingUnderRapidMonitorToggles() {
 
 void testDeviceRefreshGenerationFiltering() {
     // Initial request gen=1, nothing applied yet
+    // A queued refresh already applied generation 2 before repair completed.
+    assert(nomi::shouldAcceptDeviceRefreshGeneration(3, 2, 2));
+    assert(!nomi::shouldAcceptDeviceRefreshGeneration(3, 2, 3));
+
     assert(nomi::shouldAcceptDeviceRefreshGeneration(/*snapshotGen=*/1, /*latestRequestedGen=*/1,
                                                      /*lastAppliedGen=*/0));
 

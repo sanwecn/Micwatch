@@ -25,6 +25,10 @@ int main() {
         assert(ev.noiseDeciPa == 6);
         assert(ev.durationMs == 240);
         assert(formatDoorWatchBannerUtf8(ev) == "DOOR -6.4Pa");
+        assert(formatDoorWatchBannerUtf8(ev, ResolvedLanguage::English) == "DOOR -6.4Pa");
+        const std::string zhBanner = formatDoorWatchBannerUtf8(ev, ResolvedLanguage::Chinese);
+        assert(zhBanner == "推门 -6.4Pa");
+        assert(zhBanner.size() < 48);
         assert(formatDoorPressureDelta(ev.deltaDeciPa) == L"-6.4 Pa");
     }
 

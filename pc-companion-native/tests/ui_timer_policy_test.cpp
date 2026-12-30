@@ -287,6 +287,58 @@ void testSensorVisualKeyCapabilitiesAndPause() {
     std::printf("[PASS] SensorVisualKey capability and watch-pause dirty transitions\n");
 }
 
+void testSensorSnapshotSequenceGating() {
+    nomi::SensorPollGate gate;
+
+    // 1. Room-EQ-only mode (streamEnabled == false): never fetches snapshot even when connected
+    for (int t = 0; t < 100; ++t) {
+        assert(gate.evaluate(false, true, 0) == nomi::SensorPollAction::Skip);
+    }
+
+    // 2. Live streaming enabled while disconnected: skips snapshot fetches
+    for (int t = 0; t < 50; ++t) {
+        assert(gate.evaluate(true, false, 0) == nomi::SensorPollAction::Skip);
+    }
+
+    // 3. Watch connects with stream enabled -> fetches once
+    assert(gate.evaluate(true, true, 0) == nomi::SensorPollAction::FetchSnapshot);
+
+    // 4. Steady-state ticks with unchanged sequence -> skips snapshot fetch (zero mutex locks)
+    for (int t = 0; t < 1000; ++t) {
+        assert(gate.evaluate(true, true, 0) == nomi::SensorPollAction::Skip);
+    }
+
+    // 5. New TYPE_SENSOR_LIVE packet arrives (sequence increments) -> fetches once, then skips again
+    assert(gate.evaluate(true, true, 1) == nomi::SensorPollAction::FetchSnapshot);
+    for (int t = 0; t < 100; ++t) {
+        assert(gate.evaluate(true, true, 1) == nomi::SensorPollAction::Skip);
+    }
+
+    // 6. Watch disconnects -> clears stale snapshot once, then skips while disconnected
+    assert(gate.evaluate(true, false, 1) == nomi::SensorPollAction::ClearSnapshot);
+    for (int t = 0; t < 50; ++t) {
+        assert(gate.evaluate(true, false, 1) == nomi::SensorPollAction::Skip);
+    }
+
+    // 7. Watch reconnects even if sequence did not change -> fetches fresh snapshot once
+    assert(gate.evaluate(true, true, 1) == nomi::SensorPollAction::FetchSnapshot);
+    assert(gate.evaluate(true, true, 1) == nomi::SensorPollAction::Skip);
+
+    // 8. Live streaming disabled (e.g. Presence Wake & Door Sentinel turned off) -> clears stale snapshot once
+    assert(gate.evaluate(false, true, 2) == nomi::SensorPollAction::ClearSnapshot);
+    assert(gate.evaluate(false, true, 2) == nomi::SensorPollAction::Skip);
+
+    // 9. Re-enabling stream fetches again
+    assert(gate.evaluate(true, true, 2) == nomi::SensorPollAction::FetchSnapshot);
+    assert(gate.evaluate(true, true, 2) == nomi::SensorPollAction::Skip);
+
+    // 10. Explicit reset forces fresh fetch on next connected stream tick
+    gate.reset();
+    assert(gate.evaluate(true, true, 2) == nomi::SensorPollAction::FetchSnapshot);
+
+    std::printf("[PASS] SensorPollGate sequence/connection/stream gating skips steady-state mutex polling\n");
+}
+
 void runBeforeAfterBenchmark() {
     constexpr uint64_t kDurationMs = 60000ULL; // 60 seconds
     constexpr uint64_t kTickMs = nomi::kUiTimerIntervalMs;
@@ -297,6 +349,7 @@ void runBeforeAfterBenchmark() {
     const double beforeMinimizedWakeupsHz = static_cast<double>(kTotalTicks) / 60.0;
     const double beforeVisibleGetStatusHz = static_cast<double>(kTotalTicks) / 60.0;
     const double beforeMutedRepaintsHz = static_cast<double>(kTotalTicks) / 60.0;
+    const double beforeSensorMutexLocksHz = static_cast<double>(kTotalTicks) / 60.0;
 
     // After (1): Minimized to taskbar for 60 seconds -> 0 wakeups, 0 full refreshes
     nomi::UiTimerPolicy minPolicy;
@@ -364,12 +417,37 @@ void runBeforeAfterBenchmark() {
     }
     assert(afterTrayWakeups == 0);
 
+    // After (5): Sensor panel visible for 60 seconds with no new TYPE_SENSOR_LIVE packets
+    nomi::SensorPollGate steadyGate;
+    assert(steadyGate.evaluate(true, true, 1) == nomi::SensorPollAction::FetchSnapshot);
+    int afterSteadySensorLocks = 0;
+    for (int t = 1; t <= kTotalTicks; ++t) {
+        if (steadyGate.evaluate(true, true, 1) == nomi::SensorPollAction::FetchSnapshot) {
+            ++afterSteadySensorLocks;
+        }
+    }
+    const double afterSteadySensorLocksHz = static_cast<double>(afterSteadySensorLocks) / 60.0;
+    assert(afterSteadySensorLocks == 0);
+
+    // After (6): Room-EQ-only sensor panel visible for 60 seconds (stream disabled)
+    nomi::SensorPollGate roomEqOnlyGate;
+    int afterRoomEqOnlyLocks = 0;
+    for (int t = 1; t <= kTotalTicks; ++t) {
+        if (roomEqOnlyGate.evaluate(false, true, 0) == nomi::SensorPollAction::FetchSnapshot) {
+            ++afterRoomEqOnlyLocks;
+        }
+    }
+    const double afterRoomEqOnlyLocksHz = static_cast<double>(afterRoomEqOnlyLocks) / 60.0;
+    assert(afterRoomEqOnlyLocks == 0);
+
     std::printf("[BENCH] Minimized wakeups:     before=%.2f Hz -> after=%.2f Hz\n", beforeMinimizedWakeupsHz,
                 afterMinimizedWakeupsHz);
     std::printf("[BENCH] Visible getStatus():   before=%.2f Hz -> after=%.2f Hz (connected), %.2f Hz (disconnected)\n",
                 beforeVisibleGetStatusHz, afterVisibleGetStatusHz, afterDisconnectedGetStatusHz);
     std::printf("[BENCH] Muted header repaints: before=%.2f Hz -> after=%.2f Hz\n", beforeMutedRepaintsHz,
                 afterMutedRepaintsHz);
+    std::printf("[BENCH] Sensor mutex locks:    before=%.2f Hz -> after=%.2f Hz (steady), %.2f Hz (room-EQ-only)\n",
+                beforeSensorMutexLocksHz, afterSteadySensorLocksHz, afterRoomEqOnlyLocksHz);
 }
 
 } // namespace
@@ -381,6 +459,7 @@ int main() {
     testPeriodicFullRefreshCadence();
     testQuantizedHeaderDirtyChecks();
     testSensorVisualKeyCapabilitiesAndPause();
+    testSensorSnapshotSequenceGating();
     runBeforeAfterBenchmark();
     std::printf("ALL UI TIMER POLICY TESTS PASSED\n");
     return 0;

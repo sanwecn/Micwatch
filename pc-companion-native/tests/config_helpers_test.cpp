@@ -436,12 +436,21 @@ void testMuteHotkeyParsingAndFormatting() {
         assert(nomi::classifyHotkeyCaptureKey(static_cast<uint32_t>(L'M'), 0u, cap) ==
                nomi::HotkeyCaptureAction::InvalidNeedsModifier);
 
-        // Tab / Shift+Tab / Alt+F4 pass through; Esc cancels; bare Backspace/Delete clears
+        // Tab / Shift+Tab / Alt+F4 pass through; bare Enter commits; Esc cancels; bare Backspace/Delete clears
         assert(nomi::classifyHotkeyCaptureKey(0x09u, 0u, cap) == nomi::HotkeyCaptureAction::PassThrough);
         assert(nomi::classifyHotkeyCaptureKey(0x09u, nomi::kHotkeyModShift, cap) ==
                nomi::HotkeyCaptureAction::PassThrough);
         assert(nomi::classifyHotkeyCaptureKey(0x73u, nomi::kHotkeyModAlt, cap) ==
                nomi::HotkeyCaptureAction::PassThrough);
+        assert(nomi::classifyHotkeyCaptureKey(0x0Du, 0u, cap) == nomi::HotkeyCaptureAction::Commit);
+        assert(nomi::classifyHotkeyCaptureKey(0x0Du, nomi::kHotkeyModCtrl, cap) ==
+               nomi::HotkeyCaptureAction::UnsupportedKey);
+        assert(nomi::classifyHotkeyCaptureKey(0x0Du, nomi::kHotkeyModAlt, cap) ==
+               nomi::HotkeyCaptureAction::UnsupportedKey);
+        assert(nomi::classifyHotkeyCaptureKey(0x0Du, nomi::kHotkeyModShift, cap) ==
+               nomi::HotkeyCaptureAction::UnsupportedKey);
+        assert(nomi::classifyHotkeyCaptureKey(0x0Du, nomi::kHotkeyModWin, cap) ==
+               nomi::HotkeyCaptureAction::UnsupportedKey);
         assert(nomi::classifyHotkeyCaptureKey(0x1Bu, 0u, cap) == nomi::HotkeyCaptureAction::Cancel);
         assert(nomi::classifyHotkeyCaptureKey(0x08u, 0u, cap) == nomi::HotkeyCaptureAction::Clear);
         assert(nomi::classifyHotkeyCaptureKey(0x2Eu, 0u, cap) == nomi::HotkeyCaptureAction::Clear);

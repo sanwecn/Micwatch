@@ -117,6 +117,43 @@ void testCatalogCompletenessAndNoCjkInEnglish() {
     std::printf("[PASS] string catalog completeness and zero CJK in English\n");
 }
 
+void testFixedCopyAndNewStrIds() {
+    // Requirement 1: Wi-Fi Duplex Chinese translation must be "Wi-Fi 双工" (never "Wi-Fi 项链")
+    assert(std::wstring(nomi::tr(nomi::StrId::StatusWifiDuplex, nomi::ResolvedLanguage::Chinese)) == L"Wi-Fi 双工");
+    assert(std::wstring(nomi::tr(nomi::StrId::ModeWifi, nomi::ResolvedLanguage::Chinese)) == L"Wi-Fi 双工");
+    assert(std::wstring(nomi::tr(nomi::StrId::StatusWifiDuplex, nomi::ResolvedLanguage::English)) == L"Wi-Fi Duplex");
+    assert(std::wstring(nomi::tr(nomi::StrId::ModeWifi, nomi::ResolvedLanguage::English)) == L"Wi-Fi Duplex");
+
+    // Requirement 2: Formal Door Sentinel Chinese copy without informal slang
+    const std::wstring doorSentinelZh = nomi::tr(nomi::StrId::TrayLabDoorSentinel, nomi::ResolvedLanguage::Chinese);
+    assert(doorSentinelZh == L"气压计推门哨兵");
+    assert(doorSentinelZh.find(L"社死") == std::wstring::npos);
+
+    // Requirement 3: New diagnostics device names and watch desk alert StrIds in EN and ZH
+    assert(std::wstring(nomi::tr(nomi::StrId::DiagDevicePausedNone, nomi::ResolvedLanguage::English)) ==
+           L"(Paused / None)");
+    assert(std::wstring(nomi::tr(nomi::StrId::DiagDevicePausedNone, nomi::ResolvedLanguage::Chinese)) ==
+           L"(已暂停 / 无)");
+    assert(std::wstring(nomi::tr(nomi::StrId::DiagDeviceUnknown, nomi::ResolvedLanguage::English)) ==
+           L"(Unknown Device)");
+    assert(std::wstring(nomi::tr(nomi::StrId::DiagDeviceUnknown, nomi::ResolvedLanguage::Chinese)) == L"(未知设备)");
+    assert(std::wstring(nomi::tr(nomi::StrId::DiagDeviceSystemDefault, nomi::ResolvedLanguage::English)) ==
+           L"(System Default)");
+    assert(std::wstring(nomi::tr(nomi::StrId::DiagDeviceSystemDefault, nomi::ResolvedLanguage::Chinese)) ==
+           L"(系统默认)");
+
+    assert(nomi::trUtf8(nomi::StrId::WatchAlertTestOk, nomi::ResolvedLanguage::English) == "Micwatch OK");
+    assert(nomi::trUtf8(nomi::StrId::WatchAlertTestOk, nomi::ResolvedLanguage::Chinese) == "Micwatch 正常");
+    assert(nomi::trUtf8(nomi::StrId::WatchAlertEqCalibrated, nomi::ResolvedLanguage::English) == "EQ Calibrated");
+    assert(nomi::trUtf8(nomi::StrId::WatchAlertEqCalibrated, nomi::ResolvedLanguage::Chinese) == "EQ 校准完成");
+    assert(nomi::trUtf8(nomi::StrId::WatchAlertEqFailed, nomi::ResolvedLanguage::English) == "EQ Cal Failed");
+    assert(nomi::trUtf8(nomi::StrId::WatchAlertEqFailed, nomi::ResolvedLanguage::Chinese) == "EQ 校准失败");
+    assert(nomi::trUtf8(nomi::StrId::WatchAlertDoorPrefix, nomi::ResolvedLanguage::English) == "DOOR");
+    assert(nomi::trUtf8(nomi::StrId::WatchAlertDoorPrefix, nomi::ResolvedLanguage::Chinese) == "推门");
+
+    std::printf("[PASS] fixed translations, formal Door Sentinel copy, and new EN/ZH StrIds\n");
+}
+
 void testDualLanguageFormatters() {
     // formatDisconnectedDetail EN vs ZH
     const std::wstring enUsbNoAdb = nomi::formatDisconnectedDetail(nomi::ModePref::Usb, false, true, true, L"", L"",
@@ -223,6 +260,18 @@ void testDualLanguageFormatters() {
     assert(nomi::formatTrayMuteMenuLabel(true, L"Ctrl+Win+M", nomi::ResolvedLanguage::Chinese) ==
            L"取消静音\tCtrl+Win+M");
 
+    // Hotkey dirty hint & VB-Cable repair feedback strings (EN vs ZH)
+    const nomi::StrId feedbackIds[] = {
+        nomi::StrId::BannerVbRepairBtnRepairing, nomi::StrId::HintHotkeyPendingApply,
+        nomi::StrId::HintVbRepairRepairedPrefix, nomi::StrId::HintVbRepairRepairedSuffix,
+        nomi::StrId::HintVbRepairAlreadyHealthy, nomi::StrId::HintVbRepairFailedPrefix,
+    };
+    for (nomi::StrId id : feedbackIds) {
+        const std::wstring enStr = nomi::tr(id, nomi::ResolvedLanguage::English);
+        const std::wstring zhStr = nomi::tr(id, nomi::ResolvedLanguage::Chinese);
+        assert(!enStr.empty() && !containsCjk(enStr));
+        assert(!zhStr.empty() && containsCjk(zhStr));
+    }
     // Developer telemetry upload status messages must be CJK-free in English and localized in Chinese
     for (nomi::StrId id :
          {nomi::StrId::TrayTelemetryUpdatedBody, nomi::StrId::TrayTelemetryCreatedBody,
@@ -245,6 +294,7 @@ int main() {
     testLocaleResolution();
     testIniLanguagePersistence();
     testCatalogCompletenessAndNoCjkInEnglish();
+    testFixedCopyAndNewStrIds();
     testDualLanguageFormatters();
     std::printf("ALL I18N TESTS PASSED\n");
     return 0;
