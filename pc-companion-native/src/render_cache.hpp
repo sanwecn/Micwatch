@@ -10,6 +10,7 @@ struct HeaderStaticCacheKey {
     uint32_t dpi = 0;
     bool showSpeakerMeter = false;
     bool gdiplusOk = false;
+    uint64_t themeGen = 0;
 
     bool operator==(const HeaderStaticCacheKey&) const = default;
 };
@@ -18,14 +19,15 @@ struct HeaderStaticCacheState {
     HeaderStaticCacheKey key{};
     bool valid = false;
 
-    bool needsRebuild(int width, int height, uint32_t dpi, bool showSpeakerMeter, bool gdiplusOk) const {
+    bool needsRebuild(int width, int height, uint32_t dpi, bool showSpeakerMeter, bool gdiplusOk,
+                      uint64_t themeGen = 0) const {
         if (!valid) return true;
-        HeaderStaticCacheKey next{width, height, dpi, showSpeakerMeter, gdiplusOk};
+        HeaderStaticCacheKey next{width, height, dpi, showSpeakerMeter, gdiplusOk, themeGen};
         return !(key == next);
     }
 
-    void markBuilt(int width, int height, uint32_t dpi, bool showSpeakerMeter, bool gdiplusOk) {
-        key = HeaderStaticCacheKey{width, height, dpi, showSpeakerMeter, gdiplusOk};
+    void markBuilt(int width, int height, uint32_t dpi, bool showSpeakerMeter, bool gdiplusOk, uint64_t themeGen = 0) {
+        key = HeaderStaticCacheKey{width, height, dpi, showSpeakerMeter, gdiplusOk, themeGen};
         valid = true;
     }
 
@@ -35,6 +37,7 @@ struct HeaderStaticCacheState {
 struct DpiResourceCacheKey {
     uint32_t dpi = 0;
     bool gdiplusOk = false;
+    uint64_t themeGen = 0;
 
     bool operator==(const DpiResourceCacheKey&) const = default;
 };
@@ -43,14 +46,14 @@ struct DpiResourceCacheState {
     DpiResourceCacheKey key{};
     bool valid = false;
 
-    bool needsRebuild(uint32_t dpi, bool gdiplusOk) const {
+    bool needsRebuild(uint32_t dpi, bool gdiplusOk, uint64_t themeGen = 0) const {
         if (!valid) return true;
-        DpiResourceCacheKey next{dpi, gdiplusOk};
+        DpiResourceCacheKey next{dpi, gdiplusOk, themeGen};
         return !(key == next);
     }
 
-    void markBuilt(uint32_t dpi, bool gdiplusOk) {
-        key = DpiResourceCacheKey{dpi, gdiplusOk};
+    void markBuilt(uint32_t dpi, bool gdiplusOk, uint64_t themeGen = 0) {
+        key = DpiResourceCacheKey{dpi, gdiplusOk, themeGen};
         valid = true;
     }
 
