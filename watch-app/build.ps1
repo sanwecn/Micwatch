@@ -1,5 +1,6 @@
 param(
     [string]$SdkDir = "",
+    [string]$BuildToolsVersion = $env:ANDROID_BUILD_TOOLS_VERSION,
     [switch]$Release
 )
 
@@ -61,21 +62,63 @@ if (-not $SdkDir) {
     $SdkDir = Join-Path $ProjRoot "tools\android-sdk"
 }
 
-$PreferredJar = Join-Path $SdkDir "platforms\android-28\android.jar"
+$ApiLevel = if (-not [string]::IsNullOrWhiteSpace($env:ANDROID_API_LEVEL)) { $env:ANDROID_API_LEVEL.Trim() } else { "28" }
+$PreferredJar = Join-Path $SdkDir "platforms\android-$ApiLevel\android.jar"
 if (Test-Path -LiteralPath $PreferredJar -PathType Leaf) {
     $AndroidJar = $PreferredJar
 } else {
-    $AndroidJar = (Get-ChildItem -Path (Join-Path $SdkDir "platforms") -Filter "android.jar" -Recurse | Select-Object -First 1).FullName
+    $AndroidJar = (Get-ChildItem -Path (Join-Path $SdkDir "platforms") -Filter "android.jar" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1).FullName
 }
-$Aapt2 = (Get-ChildItem -Path (Join-Path $SdkDir "build-tools") -Filter "aapt2.exe" -Recurse | Select-Object -First 1).FullName
+
+$BuildToolsRoot = Join-Path $SdkDir "build-tools"
+$BuildToolsVersion = if ($null -ne $BuildToolsVersion) { $BuildToolsVersion.Trim() } else { "" }
+
+if (-not [string]::IsNullOrWhiteSpace($BuildToolsVersion)) {
+    $Aapt2 = Join-Path (Join-Path $BuildToolsRoot $BuildToolsVersion) "aapt2.exe"
+    if (-not (Test-Path -LiteralPath $Aapt2 -PathType Leaf)) {
+        throw "Requested Android build-tools version '$BuildToolsVersion' not found (missing $Aapt2)."
+    }
+} else {
+    $PreferredBuildToolsVersion = "34.0.0"
+    $PreferredAapt2 = Join-Path (Join-Path $BuildToolsRoot $PreferredBuildToolsVersion) "aapt2.exe"
+    if (Test-Path -LiteralPath $PreferredAapt2 -PathType Leaf) {
+        $Aapt2 = $PreferredAapt2
+    } elseif (Test-Path -LiteralPath $BuildToolsRoot -PathType Container) {
+        $BuildToolsCandidates = @(
+            Get-ChildItem -LiteralPath $BuildToolsRoot -Directory -ErrorAction SilentlyContinue |
+                Where-Object { Test-Path -LiteralPath (Join-Path $_.FullName "aapt2.exe") -PathType Leaf } |
+                Sort-Object -Descending -Property `
+                    @{
+                        Expression = {
+                            $v = $null
+                            if ([System.Version]::TryParse(($_.Name -replace '-.*$', ''), [ref]$v)) { $v } else { New-Object System.Version 0, 0 }
+                        }
+                    }, `
+                    @{ Expression = { $_.Name -notmatch '-' } }, `
+                    @{ Expression = { $_.Name } }
+        )
+        if ($BuildToolsCandidates.Count -gt 0) {
+            $Aapt2 = Join-Path $BuildToolsCandidates[0].FullName "aapt2.exe"
+        } else {
+            $Aapt2 = $null
+        }
+    } else {
+        $Aapt2 = $null
+    }
+}
+
+if (-not $AndroidJar -or -not $Aapt2) {
+    throw "Android SDK tools not found under $SdkDir"
+}
+
 $BtDir = Split-Path -Parent $Aapt2
 $D8 = Join-Path $BtDir "d8.bat"
 $ZipAlign = Join-Path $BtDir "zipalign.exe"
 $ApkSigner = Join-Path $BtDir "apksigner.bat"
 
-if (-not $AndroidJar -or -not $Aapt2) {
-    throw "Android SDK tools not found under $SdkDir"
-}
+Write-Host "Using Android SDK: $SdkDir"
+Write-Host "Using Android platform: $AndroidJar"
+Write-Host "Using Android build-tools: $BtDir"
 
 $BuildDir = Join-Path $Root "build"
 $ResCompiled = Join-Path $BuildDir "res_compiled"

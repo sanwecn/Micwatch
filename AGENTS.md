@@ -75,12 +75,13 @@ powershell -ExecutionPolicy Bypass -File watch-app/test.ps1
 
 ### 4. Watch App APK (`watch-app/build/NomiWatchMic.apk`)
 
-Requires JDK 17+ (`javac --release 8`, `jar`, `keytool`) and Android SDK (`platforms/android-28` and `build-tools`). `watch-app/build.ps1` compiles with `-Xlint:all,-options` (appending `,-this-escape` when supported by `javac`) and `-Werror`, failing on `javac` warnings.
+Requires JDK 17+ (`javac --release 8`, `jar`, `keytool`) and Android SDK (`platforms/android-28` and `build-tools`, pinned to `34.0.0` in CI and release workflows). `watch-app/build.ps1` compiles with `-Xlint:all,-options` (appending `,-this-escape` when supported by `javac`) and `-Werror`, failing on `javac` warnings.
 
 - **Local debug build** (signs with local `watch-app/debug.keystore`, generated automatically if absent):
   ```powershell
   powershell -ExecutionPolicy Bypass -File watch-app/build.ps1
   ```
+  To pin a specific `build-tools` version locally (failing fast if absent), pass `-BuildToolsVersion 34.0.0` or set `$env:ANDROID_BUILD_TOOLS_VERSION = "34.0.0"`. When unset, `build.ps1` prefers `34.0.0` and otherwise selects the highest installed version deterministically.
 - **Release build** (signs with a production keystore via environment variables; fails fast if any variable is missing):
   ```powershell
   $env:ANDROID_KEYSTORE_PATH = "C:\path\to\release.keystore"
