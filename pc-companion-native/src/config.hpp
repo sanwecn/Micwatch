@@ -27,6 +27,8 @@
 #include <arpa/inet.h>
 #endif
 
+#include "win32_text_file_utils.hpp"
+
 namespace nomi {
 
 constexpr int kMicSliderMin = 5;
@@ -1045,65 +1047,13 @@ inline AppConfig loadAppConfig(const std::wstring& iniPath) {
 inline void saveAppConfig(const std::wstring& iniPath, const AppConfig& cfg) {
     if (iniPath.empty()) return;
 
-    size_t slash = iniPath.find_last_of(L"\\/");
-    if (slash != std::wstring::npos && slash > 0) {
-        std::wstring parentDir = iniPath.substr(0, slash);
-        CreateDirectoryW(parentDir.c_str(), nullptr);
-    }
-
     std::wstring content = serializeAppConfigIni(cfg);
     if (content.empty()) return;
 
-    int utf8Len =
-        WideCharToMultiByte(CP_UTF8, 0, content.data(), static_cast<int>(content.size()), nullptr, 0, nullptr, nullptr);
-    if (utf8Len <= 0) return;
+    std::string utf8 = wideToUtf8(content);
+    if (utf8.empty()) return;
 
-    std::string utf8(static_cast<size_t>(utf8Len), '\0');
-    int writtenLen = WideCharToMultiByte(CP_UTF8, 0, content.data(), static_cast<int>(content.size()), utf8.data(),
-                                         utf8Len, nullptr, nullptr);
-    if (writtenLen <= 0) return;
-    utf8.resize(static_cast<size_t>(writtenLen));
-
-    std::wstring tmpPath = iniPath + L".tmp";
-    HANDLE hFile =
-        CreateFileW(tmpPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (hFile == INVALID_HANDLE_VALUE) {
-        return;
-    }
-
-    size_t totalWritten = 0;
-    bool writeOk = true;
-    while (totalWritten < utf8.size()) {
-        DWORD chunkWritten = 0;
-        DWORD toWrite = static_cast<DWORD>(utf8.size() - totalWritten);
-        if (!WriteFile(hFile, utf8.data() + totalWritten, toWrite, &chunkWritten, nullptr) || chunkWritten == 0) {
-            writeOk = false;
-            break;
-        }
-        totalWritten += static_cast<size_t>(chunkWritten);
-    }
-    CloseHandle(hFile);
-
-    if (!writeOk) {
-        DeleteFileW(tmpPath.c_str());
-        return;
-    }
-
-    bool moved = false;
-    for (int attempt = 0; attempt < 3; ++attempt) {
-        if (MoveFileExW(tmpPath.c_str(), iniPath.c_str(), MOVEFILE_REPLACE_EXISTING)) {
-            moved = true;
-            break;
-        }
-        DWORD err = GetLastError();
-        if (err != ERROR_SHARING_VIOLATION && err != ERROR_ACCESS_DENIED) {
-            break;
-        }
-        Sleep(10);
-    }
-    if (!moved) {
-        DeleteFileW(tmpPath.c_str());
-    }
+    writeUtf8FileAtomic(iniPath, utf8, 3, 10);
 }
 
 #endif // _WIN32

@@ -46,6 +46,7 @@
 #include "wifi_crypto.hpp"
 #include "wifi_downlink.hpp"
 #include "wifi_key_ops.hpp"
+#include "win32_text_file_utils.hpp"
 
 #ifndef SIO_UDP_CONNRESET
 #define SIO_UDP_CONNRESET _WSAIOW(IOC_VENDOR, 12)
@@ -267,15 +268,6 @@ inline int resetAllAdbWinUsbPipes() {
     }
     FreeLibrary(hWinUsb);
     return resetCount;
-}
-
-inline std::wstring utf8ToWide(const std::string& s) {
-    if (s.empty()) return L"";
-    int len = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), nullptr, 0);
-    if (len <= 0) return L"";
-    std::wstring out(len, L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), out.data(), len);
-    return out;
 }
 
 inline bool recvExact(SOCKET s, void* dst, size_t len) {
@@ -1859,7 +1851,7 @@ private:
             diag_.record(DiagSeverity::Warn, L"USB", code, detail);
         };
 
-        const std::wstring canonicalApk = resolveCanonicalExistingFile(apkPath);
+        const std::wstring canonicalApk = resolveCanonicalExistingFileWin32(apkPath);
         if (canonicalApk.empty() || canonicalApk.find(L'"') != std::wstring::npos) {
             setInstallError(StrId::ErrWatchApkMissing, L"WATCH_APK_MISSING", apkPath);
             return;
@@ -2018,24 +2010,6 @@ private:
         return adbWatchdogCv_.wait_for(lk, std::chrono::milliseconds(waitMs), wakePred);
     }
 
-    static std::wstring resolveCanonicalExistingFile(const std::wstring& path) {
-        DWORD attrs = GetFileAttributesW(path.c_str());
-        if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY)) {
-            return L"";
-        }
-        DWORD reqLen = GetFullPathNameW(path.c_str(), 0, nullptr, nullptr);
-        if (reqLen == 0) {
-            return L"";
-        }
-        std::wstring full(reqLen, L'\0');
-        DWORD written = GetFullPathNameW(path.c_str(), reqLen, full.data(), nullptr);
-        if (written == 0 || written >= reqLen) {
-            return L"";
-        }
-        full.resize(written);
-        return full;
-    }
-
     static std::wstring findAdbExecutable() {
         std::vector<std::wstring> candidates;
         wchar_t exePath[MAX_PATH]{};
@@ -2067,7 +2041,7 @@ private:
         }
 
         for (const auto& path : candidates) {
-            std::wstring resolved = resolveCanonicalExistingFile(path);
+            std::wstring resolved = resolveCanonicalExistingFileWin32(path);
             if (!resolved.empty()) {
                 return resolved;
             }
@@ -2080,7 +2054,7 @@ private:
             if (written > 0 && written < envLen) {
                 pathEnv.resize(written);
                 for (const auto& dir : extractTrustedPathDirectories(pathEnv)) {
-                    std::wstring resolved = resolveCanonicalExistingFile(dir + L"\\adb.exe");
+                    std::wstring resolved = resolveCanonicalExistingFileWin32(dir + L"\\adb.exe");
                     if (!resolved.empty()) {
                         return resolved;
                     }
