@@ -43,6 +43,7 @@ constexpr uint16_t kWifiPortMax = 65535;
 struct AppConfig {
     ModePref mode = ModePref::Auto;
     BufferPreset bufferPreset = BufferPreset::Balanced;
+    AppLanguage language = AppLanguage::Auto;
     std::wstring outputDeviceId;
     std::wstring loopbackDeviceId;
     std::wstring btMac;
@@ -147,6 +148,32 @@ inline BufferPreset parseBufferPreset(const std::wstring& raw) {
     return BufferPreset::Balanced;
 }
 
+inline const wchar_t* appLanguageToString(AppLanguage lang) {
+    switch (lang) {
+    case AppLanguage::Auto:
+        return L"auto";
+    case AppLanguage::English:
+        return L"en";
+    case AppLanguage::Chinese:
+        return L"zh";
+    }
+    return L"auto";
+}
+
+inline AppLanguage parseAppLanguage(const std::wstring& raw) {
+    std::wstring s = detail::trimWhitespace(raw);
+    if (detail::equalsInsensitive(s, L"auto") || s == L"0") return AppLanguage::Auto;
+    if (detail::equalsInsensitive(s, L"en") || detail::equalsInsensitive(s, L"en-us") ||
+        detail::equalsInsensitive(s, L"en_us") || detail::equalsInsensitive(s, L"english") || s == L"1") {
+        return AppLanguage::English;
+    }
+    if (detail::equalsInsensitive(s, L"zh") || detail::equalsInsensitive(s, L"zh-cn") ||
+        detail::equalsInsensitive(s, L"zh_cn") || detail::equalsInsensitive(s, L"chinese") || s == L"2") {
+        return AppLanguage::Chinese;
+    }
+    return AppLanguage::Auto;
+}
+
 inline bool parseBoolOrDefault(const std::wstring& raw, bool defaultVal) {
     std::wstring s = detail::trimWhitespace(raw);
     if (s == L"1" || detail::equalsInsensitive(s, L"true") || detail::equalsInsensitive(s, L"yes") ||
@@ -190,12 +217,6 @@ inline std::wstring formatGainValue(float gain) {
     wchar_t buf[32]{};
     std::swprintf(buf, sizeof(buf) / sizeof(buf[0]), L"%.1f", gain);
     return std::wstring(buf);
-}
-
-inline bool isValidIpv4String(const std::string& ip) {
-    if (ip.empty()) return false;
-    in_addr addr{};
-    return inet_pton(AF_INET, ip.c_str(), &addr) == 1;
 }
 
 inline uint32_t parseManualIpv4Addr(const std::string& manualIp) {
@@ -380,6 +401,7 @@ inline std::wstring serializeAppConfigIni(const AppConfig& cfg) {
     out.append(L"[Settings]\r\n");
     appendLine(L"mode", modePrefToString(cfg.mode));
     appendLine(L"buffer_preset", bufferPresetToString(cfg.bufferPreset));
+    appendLine(L"language", appLanguageToString(cfg.language));
     appendLine(L"output_device_id", cfg.outputDeviceId);
     appendLine(L"loopback_device_id", cfg.loopbackDeviceId);
     appendLine(L"bt_mac", cfg.btMac);
@@ -441,6 +463,8 @@ inline AppConfig parseAppConfigIni(const std::wstring& content) {
             cfg.mode = parseModePref(val);
         } else if (detail::equalsInsensitive(key, L"buffer_preset")) {
             cfg.bufferPreset = parseBufferPreset(val);
+        } else if (detail::equalsInsensitive(key, L"language")) {
+            cfg.language = parseAppLanguage(val);
         } else if (detail::equalsInsensitive(key, L"output_device_id")) {
             cfg.outputDeviceId = val;
         } else if (detail::equalsInsensitive(key, L"loopback_device_id")) {

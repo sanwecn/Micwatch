@@ -38,6 +38,7 @@ public class AudioBridgeNotificationTest {
     }
 
     public static void main(String[] args) throws Exception {
+        WatchStrings.setActiveLangForTest(WatchStrings.Lang.ZH);
         testFormatNotificationTextAllStates();
         testBuildNotificationStructureAndDynamicActions();
         testStartModePostsLiveFormattedForegroundNotification();
@@ -46,7 +47,50 @@ public class AudioBridgeNotificationTest {
         testOnStartCommandToggleMuteAndStopActions();
         testStaleIntentsIgnoredWhenIdleOrDestroying();
         testTeardownPathsNeverRepostNotification();
+        testEnglishNotificationFormattingAndLanguageRefresh();
         System.out.println("AudioBridgeNotificationTest: ALL TESTS PASSED");
+    }
+
+    private static void testEnglishNotificationFormattingAndLanguageRefresh() throws Exception {
+        WatchStrings.setActiveLangForTest(WatchStrings.Lang.EN);
+        try {
+            assertEquals("USB Mic · Waiting",
+                    AudioBridgeService.formatNotificationText(Mode.USB, false, false),
+                    "EN disconnected + unmuted");
+            assertEquals("Wi-Fi Duplex · Live",
+                    AudioBridgeService.formatNotificationText(Mode.WIFI, true, false),
+                    "EN connected + unmuted");
+            assertEquals("BT Mic · Muted",
+                    AudioBridgeService.formatNotificationText(Mode.BLUETOOTH, true, true),
+                    "EN connected + muted");
+            assertEquals("Wi-Fi Mic · Waiting (Muted)",
+                    AudioBridgeService.formatNotificationText(Mode.WIFI_MIC, false, true),
+                    "EN disconnected + muted");
+
+            TestAudioBridgeService service = new TestAudioBridgeService();
+            try {
+                activateSession(service, Mode.USB);
+                invokeNotifyConnected(service, true);
+                drainControlExecutor(service);
+                Notification enNotif = service.notificationManager.getLastNotification();
+                assertEquals("NOMI Mic", String.valueOf(enNotif.contentTitle), "EN title");
+                assertEquals("USB Mic · Live", String.valueOf(enNotif.contentText), "EN contentText");
+                assertEquals("Mute", String.valueOf(enNotif.actions.get(0).title), "EN Mute action");
+                assertEquals("Stop", String.valueOf(enNotif.actions.get(1).title), "EN Stop action");
+
+                WatchStrings.setActiveLangForTest(WatchStrings.Lang.ZH);
+                service.refreshNotificationLanguage();
+                drainControlExecutor(service);
+                Notification zhNotif = service.notificationManager.getLastNotification();
+                assertEquals("NOMI 麦克风", String.valueOf(zhNotif.contentTitle), "Refreshed ZH title");
+                assertEquals("USB 麦克风 · 采集中", String.valueOf(zhNotif.contentText), "Refreshed ZH text");
+            } finally {
+                shutdownService(service);
+            }
+        } finally {
+            WatchStrings.setLanguagePref(WatchStrings.LangPref.AUTO);
+        }
+        System.out.println("PASS testEnglishNotificationFormattingAndLanguageRefresh");
     }
 
     private static void testFormatNotificationTextAllStates() {
