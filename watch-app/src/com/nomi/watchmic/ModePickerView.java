@@ -57,7 +57,6 @@ public class ModePickerView extends LinearLayout {
 
     static final int FOCUS_SKIN = 0;
     static final int FOCUS_FIRST_MODE = 1;
-    static final int FOCUS_LAST_MODE = 4;
     static final int FOCUS_KEEP_SCREEN_ON = 5;
     static final int FOCUS_WIFI_UNPAIR = 6;
 
