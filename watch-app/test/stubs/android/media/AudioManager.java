@@ -1,5 +1,8 @@
 package android.media;
 
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
 
 public class AudioManager {
@@ -9,8 +12,17 @@ public class AudioManager {
 
     public volatile int mode = MODE_NORMAL;
     public volatile boolean speakerphoneOn = false;
+    public volatile int streamMaxVolume = 15;
+    public volatile int streamVolume = 7;
     public final AtomicInteger setModeCalls = new AtomicInteger(0);
     public final AtomicInteger setSpeakerphoneCalls = new AtomicInteger(0);
+    public final AtomicInteger getStreamMaxVolumeCalls = new AtomicInteger(0);
+    public final AtomicInteger getStreamVolumeCalls = new AtomicInteger(0);
+    public final AtomicInteger setStreamVolumeCalls = new AtomicInteger(0);
+    public final AtomicInteger mainThreadAudioCalls = new AtomicInteger(0);
+    public volatile Thread trackedMainThread = null;
+    public volatile Thread lastSetStreamVolumeThread = null;
+    public final List<Integer> appliedVolumes = Collections.synchronizedList(new ArrayList<>());
 
     public int getMode() {
         return mode;
@@ -30,13 +42,30 @@ public class AudioManager {
         setSpeakerphoneCalls.incrementAndGet();
     }
 
+    private void recordCallingThread() {
+        Thread main = trackedMainThread;
+        if (main != null && Thread.currentThread() == main) {
+            mainThreadAudioCalls.incrementAndGet();
+        }
+    }
+
     public int getStreamMaxVolume(int streamType) {
-        return 15;
+        getStreamMaxVolumeCalls.incrementAndGet();
+        recordCallingThread();
+        return streamMaxVolume;
     }
 
     public int getStreamVolume(int streamType) {
-        return 7;
+        getStreamVolumeCalls.incrementAndGet();
+        recordCallingThread();
+        return streamVolume;
     }
 
-    public void setStreamVolume(int streamType, int index, int flags) {}
+    public void setStreamVolume(int streamType, int index, int flags) {
+        setStreamVolumeCalls.incrementAndGet();
+        recordCallingThread();
+        lastSetStreamVolumeThread = Thread.currentThread();
+        streamVolume = index;
+        appliedVolumes.add(index);
+    }
 }
