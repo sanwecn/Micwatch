@@ -68,26 +68,24 @@ inline uint64_t readBe64(const uint8_t* src) {
            (static_cast<uint64_t>(src[6]) << 8) | static_cast<uint64_t>(src[7]);
 }
 
-inline std::string toHex(const uint8_t* data, size_t len) {
-    static constexpr char kHex[] = "0123456789abcdef";
+inline std::string encodeHex(const uint8_t* data, size_t len, const char alphabet[16]) {
     std::string out;
     out.resize(len * 2);
     for (size_t i = 0; i < len; ++i) {
-        out[i * 2] = kHex[(data[i] >> 4) & 0x0Fu];
-        out[i * 2 + 1] = kHex[data[i] & 0x0Fu];
+        out[i * 2] = alphabet[(data[i] >> 4) & 0x0Fu];
+        out[i * 2 + 1] = alphabet[data[i] & 0x0Fu];
     }
     return out;
 }
 
+inline std::string toHex(const uint8_t* data, size_t len) {
+    static constexpr char kHex[] = "0123456789abcdef";
+    return encodeHex(data, len, kHex);
+}
+
 inline std::string toUpperHex(const uint8_t* data, size_t len) {
     static constexpr char kHex[] = "0123456789ABCDEF";
-    std::string out;
-    out.resize(len * 2);
-    for (size_t i = 0; i < len; ++i) {
-        out[i * 2] = kHex[(data[i] >> 4) & 0x0Fu];
-        out[i * 2 + 1] = kHex[data[i] & 0x0Fu];
-    }
-    return out;
+    return encodeHex(data, len, kHex);
 }
 
 inline int hexNibble(char c) {
@@ -115,9 +113,10 @@ inline bool fillRandomBytes(uint8_t* dst, size_t len) {
     return BCryptGenRandom(nullptr, dst, static_cast<ULONG>(len), BCRYPT_USE_SYSTEM_PREFERRED_RNG) == 0;
 }
 
-inline bool sha256Bytes(const uint8_t* data, size_t len, uint8_t out[32]) {
+inline bool bcryptSha256(ULONG algFlags, const uint8_t* key, size_t keyLen,
+                         const std::pair<const uint8_t*, size_t>* parts, size_t partCount, uint8_t out[32]) {
     BCRYPT_ALG_HANDLE hAlg = nullptr;
-    if (BCryptOpenAlgorithmProvider(&hAlg, BCRYPT_SHA256_ALGORITHM, nullptr, 0) != 0) {
+    if (BCryptOpenAlgorithmProvider(&hAlg, BCRYPT_SHA256_ALGORITHM, nullptr, algFlags) != 0) {
         return false;
     }
     DWORD objLen = 0;
@@ -128,44 +127,18 @@ inline bool sha256Bytes(const uint8_t* data, size_t len, uint8_t out[32]) {
         objLen > 0) {
         std::vector<uint8_t> hashObj(objLen, 0);
         BCRYPT_HASH_HANDLE hHash = nullptr;
-        if (BCryptCreateHash(hAlg, &hHash, hashObj.data(), objLen, nullptr, 0, 0) == 0) {
+        PUCHAR secretPtr = (algFlags == 0) ? nullptr : const_cast<PUCHAR>(key);
+        ULONG secretLen = (algFlags == 0) ? 0 : static_cast<ULONG>(keyLen);
+        if (BCryptCreateHash(hAlg, &hHash, hashObj.data(), objLen, secretPtr, secretLen, 0) == 0) {
             ok = true;
-            if (data && len > 0) {
-                ok = (BCryptHashData(hHash, const_cast<PUCHAR>(data), static_cast<ULONG>(len), 0) == 0);
-            }
-            if (ok) {
-                ok = (BCryptFinishHash(hHash, out, 32, 0) == 0);
-            }
-            BCryptDestroyHash(hHash);
-        }
-        secureZero(hashObj.data(), hashObj.size());
-    }
-    BCryptCloseAlgorithmProvider(hAlg, 0);
-    return ok;
-}
-
-inline bool hmacSha256Parts(const uint8_t* key, size_t keyLen,
-                            const std::vector<std::pair<const uint8_t*, size_t>>& parts, uint8_t out[32]) {
-    BCRYPT_ALG_HANDLE hAlg = nullptr;
-    if (BCryptOpenAlgorithmProvider(&hAlg, BCRYPT_SHA256_ALGORITHM, nullptr, BCRYPT_ALG_HANDLE_HMAC_FLAG) != 0) {
-        return false;
-    }
-    DWORD objLen = 0;
-    DWORD cbData = 0;
-    bool ok = false;
-    if (BCryptGetProperty(hAlg, BCRYPT_OBJECT_LENGTH, reinterpret_cast<PUCHAR>(&objLen), sizeof(objLen), &cbData, 0) ==
-            0 &&
-        objLen > 0) {
-        std::vector<uint8_t> hashObj(objLen, 0);
-        BCRYPT_HASH_HANDLE hHash = nullptr;
-        if (BCryptCreateHash(hAlg, &hHash, hashObj.data(), objLen, const_cast<PUCHAR>(key), static_cast<ULONG>(keyLen),
-                             0) == 0) {
-            ok = true;
-            for (const auto& p : parts) {
-                if (p.first && p.second > 0) {
-                    if (BCryptHashData(hHash, const_cast<PUCHAR>(p.first), static_cast<ULONG>(p.second), 0) != 0) {
-                        ok = false;
-                        break;
+            if (parts) {
+                for (size_t i = 0; i < partCount; ++i) {
+                    const auto& p = parts[i];
+                    if (p.first && p.second > 0) {
+                        if (BCryptHashData(hHash, const_cast<PUCHAR>(p.first), static_cast<ULONG>(p.second), 0) != 0) {
+                            ok = false;
+                            break;
+                        }
                     }
                 }
             }
@@ -178,6 +151,16 @@ inline bool hmacSha256Parts(const uint8_t* key, size_t keyLen,
     }
     BCryptCloseAlgorithmProvider(hAlg, 0);
     return ok;
+}
+
+inline bool sha256Bytes(const uint8_t* data, size_t len, uint8_t out[32]) {
+    const std::pair<const uint8_t*, size_t> part{data, len};
+    return bcryptSha256(0, nullptr, 0, &part, 1, out);
+}
+
+inline bool hmacSha256Parts(const uint8_t* key, size_t keyLen,
+                            const std::vector<std::pair<const uint8_t*, size_t>>& parts, uint8_t out[32]) {
+    return bcryptSha256(BCRYPT_ALG_HANDLE_HMAC_FLAG, key, keyLen, parts.data(), parts.size(), out);
 }
 
 class Aes256GcmKey {
@@ -236,14 +219,7 @@ public:
     bool encrypt(const uint8_t nonce[12], const uint8_t* aad, size_t aadLen, const uint8_t* pt, size_t ptLen,
                  uint8_t* ctOut, uint8_t tagOut[16]) const {
         if (!hKey_) return false;
-        BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO authInfo;
-        BCRYPT_INIT_AUTH_MODE_INFO(authInfo);
-        authInfo.pbNonce = const_cast<PUCHAR>(nonce);
-        authInfo.cbNonce = 12;
-        authInfo.pbAuthData = const_cast<PUCHAR>(aad);
-        authInfo.cbAuthData = static_cast<ULONG>(aadLen);
-        authInfo.pbTag = tagOut;
-        authInfo.cbTag = 16;
+        BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO authInfo = makeAuthInfo(nonce, aad, aadLen, tagOut);
 
         ULONG outLen = 0;
         NTSTATUS st = BCryptEncrypt(hKey_, const_cast<PUCHAR>(pt), static_cast<ULONG>(ptLen), &authInfo, nullptr, 0,
@@ -254,14 +230,7 @@ public:
     bool decrypt(const uint8_t nonce[12], const uint8_t* aad, size_t aadLen, const uint8_t* ct, size_t ctLen,
                  const uint8_t tag[16], uint8_t* ptOut) const {
         if (!hKey_) return false;
-        BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO authInfo;
-        BCRYPT_INIT_AUTH_MODE_INFO(authInfo);
-        authInfo.pbNonce = const_cast<PUCHAR>(nonce);
-        authInfo.cbNonce = 12;
-        authInfo.pbAuthData = const_cast<PUCHAR>(aad);
-        authInfo.cbAuthData = static_cast<ULONG>(aadLen);
-        authInfo.pbTag = const_cast<PUCHAR>(tag);
-        authInfo.cbTag = 16;
+        BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO authInfo = makeAuthInfo(nonce, aad, aadLen, const_cast<uint8_t*>(tag));
 
         ULONG outLen = 0;
         NTSTATUS st = BCryptDecrypt(hKey_, const_cast<PUCHAR>(ct), static_cast<ULONG>(ctLen), &authInfo, nullptr, 0,
@@ -270,10 +239,31 @@ public:
     }
 
 private:
+    static BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO makeAuthInfo(const uint8_t nonce[12], const uint8_t* aad,
+                                                              size_t aadLen, uint8_t* tag) {
+        BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO authInfo;
+        BCRYPT_INIT_AUTH_MODE_INFO(authInfo);
+        authInfo.pbNonce = const_cast<PUCHAR>(nonce);
+        authInfo.cbNonce = 12;
+        authInfo.pbAuthData = const_cast<PUCHAR>(aad);
+        authInfo.cbAuthData = static_cast<ULONG>(aadLen);
+        authInfo.pbTag = tag;
+        authInfo.cbTag = 16;
+        return authInfo;
+    }
+
     BCRYPT_ALG_HANDLE hAlg_ = nullptr;
     BCRYPT_KEY_HANDLE hKey_ = nullptr;
     std::vector<uint8_t> keyObj_;
 };
+
+inline DATA_BLOB makeWifiPskDpapiEntropyBlob() {
+    static constexpr char kEntropy[] = "NomiWatchMic-WiFi-PSK-v1";
+    DATA_BLOB entropyBlob{};
+    entropyBlob.pbData = reinterpret_cast<BYTE*>(const_cast<char*>(kEntropy));
+    entropyBlob.cbData = static_cast<DWORD>(sizeof(kEntropy) - 1);
+    return entropyBlob;
+}
 
 #else // Non-Windows portable implementation strictly for Linux C++20 unit test builds
 
@@ -1057,8 +1047,6 @@ public:
         }
         txCounter_ = 0;
         rxReplay_.reset();
-        watchNonce_ = watchNonce;
-        pcNonce_ = pcNonce;
         active_ = true;
         return true;
     }
@@ -1073,24 +1061,11 @@ public:
         p2wAes_.reset();
         crypto_detail::secureZero(w2pSalt_, sizeof(w2pSalt_));
         crypto_detail::secureZero(p2wSalt_, sizeof(p2wSalt_));
-        crypto_detail::secureZero(watchNonce_.data(), watchNonce_.size());
-        crypto_detail::secureZero(pcNonce_.data(), pcNonce_.size());
     }
 
     bool isActive() const {
         std::lock_guard<std::mutex> txLk(txMtx_);
         return active_;
-    }
-
-    bool matchesWatchNonce(const std::array<uint8_t, WIFI_CRYPTO_HS_NONCE_LEN>& watchNonce,
-                           std::array<uint8_t, WIFI_CRYPTO_HS_NONCE_LEN>& outPcNonce) const {
-        std::lock_guard<std::mutex> txLk(txMtx_);
-        if (!active_) return false;
-        if (!crypto_detail::constantTimeEqual(watchNonce_.data(), watchNonce.data(), WIFI_CRYPTO_HS_NONCE_LEN)) {
-            return false;
-        }
-        outPcNonce = pcNonce_;
-        return true;
     }
 
     void setTxCounterForTest(uint64_t counter) {
@@ -1213,8 +1188,6 @@ private:
     crypto_detail::Aes256GcmKey p2wAes_;
     uint8_t w2pSalt_[WIFI_CRYPTO_SALT_LEN]{};
     uint8_t p2wSalt_[WIFI_CRYPTO_SALT_LEN]{};
-    std::array<uint8_t, WIFI_CRYPTO_HS_NONCE_LEN> watchNonce_{};
-    std::array<uint8_t, WIFI_CRYPTO_HS_NONCE_LEN> pcNonce_{};
 };
 
 #ifdef _WIN32
@@ -1223,14 +1196,11 @@ inline bool saveWifiPskDpapi(const std::wstring& dir, const std::array<uint8_t, 
     if (dir.empty()) return false;
     CreateDirectoryW(dir.c_str(), nullptr);
 
-    static constexpr char kEntropy[] = "NomiWatchMic-WiFi-PSK-v1";
     DATA_BLOB inBlob{};
     inBlob.pbData = const_cast<BYTE*>(psk.data());
     inBlob.cbData = static_cast<DWORD>(psk.size());
 
-    DATA_BLOB entropyBlob{};
-    entropyBlob.pbData = reinterpret_cast<BYTE*>(const_cast<char*>(kEntropy));
-    entropyBlob.cbData = static_cast<DWORD>(sizeof(kEntropy) - 1);
+    DATA_BLOB entropyBlob = crypto_detail::makeWifiPskDpapiEntropyBlob();
 
     DATA_BLOB outBlob{};
     if (!CryptProtectData(&inBlob, L"NomiWatchMic Wi-Fi PSK", &entropyBlob, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN,
@@ -1281,14 +1251,11 @@ inline bool loadWifiPskDpapi(const std::wstring& dir, std::array<uint8_t, WIFI_C
     CloseHandle(h);
     if (!readOk || rd != enc.size()) return false;
 
-    static constexpr char kEntropy[] = "NomiWatchMic-WiFi-PSK-v1";
     DATA_BLOB inBlob{};
     inBlob.pbData = enc.data();
     inBlob.cbData = static_cast<DWORD>(enc.size());
 
-    DATA_BLOB entropyBlob{};
-    entropyBlob.pbData = reinterpret_cast<BYTE*>(const_cast<char*>(kEntropy));
-    entropyBlob.cbData = static_cast<DWORD>(sizeof(kEntropy) - 1);
+    DATA_BLOB entropyBlob = crypto_detail::makeWifiPskDpapiEntropyBlob();
 
     DATA_BLOB outBlob{};
     if (!CryptUnprotectData(&inBlob, nullptr, &entropyBlob, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &outBlob)) {
@@ -1309,17 +1276,6 @@ inline bool deleteWifiPskDpapi(const std::wstring& dir) {
     if (dir.empty()) return false;
     std::wstring path = dir + L"\\wifi_psk.bin";
     return DeleteFileW(path.c_str()) != 0;
-}
-
-inline bool loadOrCreateWifiPskDpapi(const std::wstring& dir, std::array<uint8_t, WIFI_CRYPTO_KEY_LEN>& outPsk) {
-    if (loadWifiPskDpapi(dir, outPsk)) {
-        return true;
-    }
-    if (!crypto_detail::fillRandomBytes(outPsk.data(), outPsk.size())) {
-        return false;
-    }
-    saveWifiPskDpapi(dir, outPsk);
-    return true;
 }
 
 #endif // _WIN32

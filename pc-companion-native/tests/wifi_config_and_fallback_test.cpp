@@ -1,6 +1,7 @@
 // Unit test for manual Wi-Fi IP/port/adapter config validation and dynamic UDP uplink port fallback.
 
 #include "../src/config.hpp"
+#include "socket_test_utils.hpp"
 
 #include <atomic>
 #include <cassert>
@@ -11,29 +12,7 @@
 #include <string>
 #include <vector>
 
-#ifdef _WIN32
-#include <winsock2.h>
-#include <ws2tcpip.h>
-using socklen_t = int;
-#else
-#include <arpa/inet.h>
-#include <netinet/in.h>
-#include <sys/socket.h>
-#include <unistd.h>
-using SOCKET = int;
-constexpr SOCKET INVALID_SOCKET = -1;
-#endif
-
 namespace {
-
-void closeSock(SOCKET s) {
-    if (s == INVALID_SOCKET) return;
-#ifdef _WIN32
-    closesocket(s);
-#else
-    close(s);
-#endif
-}
 
 void testIpv4Validation() {
     std::wstring norm;
@@ -90,8 +69,8 @@ void testBindAdapterSelection() {
 }
 
 void testDynamicUplinkPortFallbackAndUnicastDiscovery() {
-    SOCKET blocker = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-    assert(blocker != INVALID_SOCKET);
+    nomi::TransportSocket blocker = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    assert(blocker != nomi::kInvalidTransportSocket);
     sockaddr_in blockerAddr{};
     blockerAddr.sin_family = AF_INET;
     blockerAddr.sin_port = htons(0);
@@ -102,8 +81,8 @@ void testDynamicUplinkPortFallbackAndUnicastDiscovery() {
     uint16_t occupiedPort = ntohs(blockerAddr.sin_port);
     assert(occupiedPort >= 1024);
 
-    SOCKET pcUplink = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-    assert(pcUplink != INVALID_SOCKET);
+    nomi::TransportSocket pcUplink = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    assert(pcUplink != nomi::kInvalidTransportSocket);
     sockaddr_in uplinkAddr{};
     uplinkAddr.sin_family = AF_INET;
     uplinkAddr.sin_port = htons(occupiedPort);
@@ -117,8 +96,8 @@ void testDynamicUplinkPortFallbackAndUnicastDiscovery() {
     uint16_t fallbackPort = ntohs(uplinkAddr.sin_port);
     assert(fallbackPort >= 1024 && fallbackPort != occupiedPort);
 
-    SOCKET watchDisc = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-    assert(watchDisc != INVALID_SOCKET);
+    nomi::TransportSocket watchDisc = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    assert(watchDisc != nomi::kInvalidTransportSocket);
     sockaddr_in watchDiscAddr{};
     watchDiscAddr.sin_family = AF_INET;
     watchDiscAddr.sin_port = htons(0);
@@ -129,8 +108,8 @@ void testDynamicUplinkPortFallbackAndUnicastDiscovery() {
 
     std::string pcHello = std::string(nomi::DISCOVER_PC_PREFIX) + std::to_string(fallbackPort) + ":" +
                           std::to_string(nomi::UDP_DOWNLINK_PORT);
-    SOCKET pcDisc = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-    assert(pcDisc != INVALID_SOCKET);
+    nomi::TransportSocket pcDisc = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    assert(pcDisc != nomi::kInvalidTransportSocket);
     assert(sendto(pcDisc, pcHello.data(), static_cast<int>(pcHello.size()), 0,
                   reinterpret_cast<sockaddr*>(&watchDiscAddr),
                   sizeof(watchDiscAddr)) == static_cast<int>(pcHello.size()));
@@ -161,10 +140,10 @@ void testDynamicUplinkPortFallbackAndUnicastDiscovery() {
     assert(nUplink == 6);
     assert(uplinkRx[0] == nomi::TYPE_HEARTBEAT && uplinkRx[2] == 88);
 
-    closeSock(pcDisc);
-    closeSock(watchDisc);
-    closeSock(pcUplink);
-    closeSock(blocker);
+    nomi::transportCloseSocket(pcDisc);
+    nomi::transportCloseSocket(watchDisc);
+    nomi::transportCloseSocket(pcUplink);
+    nomi::transportCloseSocket(blocker);
     std::printf("[PASS] Dynamic UDP uplink port fallback (occupied=%u -> fallback=%u) + unicast probe\n", occupiedPort,
                 fallbackPort);
 }
@@ -357,10 +336,7 @@ void testPeerChangeDetectionAndDeferredPersistence() {
 } // namespace
 
 int main() {
-#ifdef _WIN32
-    WSADATA wsa{};
-    WSAStartup(MAKEWORD(2, 2), &wsa);
-#endif
+    nomi::test::ScopedWinsock wsaGuard;
 
     testIpv4Validation();
     testPortValidation();
@@ -369,9 +345,6 @@ int main() {
     testManualIpv4AddrMatching();
     testPeerChangeDetectionAndDeferredPersistence();
 
-#ifdef _WIN32
-    WSACleanup();
-#endif
     std::printf("ALL WIFI CONFIG AND FALLBACK TESTS PASSED\n");
     return 0;
 }

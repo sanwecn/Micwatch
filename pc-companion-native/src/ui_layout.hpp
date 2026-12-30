@@ -62,6 +62,8 @@ struct WindowLayout {
 
     // Mode section
     UiRect lblModeTitle;
+    UiRect lblLanguage;
+    UiRect cbLanguage;
     UiRect rbAuto;
     UiRect rbUsb;
     UiRect rbWifi;
@@ -136,8 +138,8 @@ inline bool shouldShowLoopDeviceRow(ModePref mode, bool duplexActive, bool local
     return shouldShowSpeakerControls(mode, duplexActive) || localMonitorEnabled;
 }
 
-inline const wchar_t* loopDeviceLabel(bool showSpeaker) {
-    return showSpeaker ? L"电脑内录源:" : L"监听播放设备:";
+inline const wchar_t* loopDeviceLabel(bool showSpeaker, ResolvedLanguage lang = getActiveLanguage()) {
+    return showSpeaker ? tr(StrId::LblLoopbackSource, lang) : tr(StrId::LblMonitorOutput, lang);
 }
 
 inline int computeMaxClientHeightLogical(int workAreaHeightPx, int nonClientHeightPx, unsigned int dpi) {
@@ -208,30 +210,32 @@ inline WindowLayout computeWindowLayout(ModePref mode, bool duplexActive,
     if (lo.showBanner) {
         lo.bannerTop = lo.headerHeight + 6;
         lo.bannerHeight = banner.bannerHeight;
-        lo.btnSetupToggle = {332, lo.bannerTop + 5, 52, 24};
+        lo.btnSetupToggle = {318, lo.bannerTop + 5, 66, 24};
         lo.btnSetupRecheck = {390, lo.bannerTop + 5, 74, 24};
 
         int rowY = lo.bannerTop + kSetupBannerHeaderHeight;
         if (lo.showBannerVbCable) {
-            lo.btnSetupVbCable = {364, rowY + 10, 100, 26};
+            lo.btnSetupVbCable = {354, rowY + 10, 110, 26};
             rowY += kSetupBannerRowHeight;
         }
         if (lo.showBannerAdb) {
-            lo.btnSetupAdb = {310, rowY + 10, 74, 26};
-            lo.btnSetupWifi = {390, rowY + 10, 74, 26};
+            lo.btnSetupAdb = {302, rowY + 10, 78, 26};
+            lo.btnSetupWifi = {386, rowY + 10, 78, 26};
         }
 
         y = lo.bannerTop + lo.bannerHeight + kSetupBannerGapBelow;
     }
 
-    // Connection mode section
-    lo.lblModeTitle = {18, y, 440, 20};
-    y += 24;
-    lo.rbAuto = {16, y, 54, 22};
-    lo.rbUsb = {74, y, 82, 22};
-    lo.rbWifi = {160, y, 92, 22};
-    lo.rbWifiMic = {256, y, 106, 22};
-    lo.rbBt = {366, y, 86, 22};
+    // Connection mode section + compact language selector
+    lo.lblModeTitle = {18, y + 3, 226, 20};
+    lo.lblLanguage = {250, y + 3, 72, 20};
+    lo.cbLanguage = {326, y, 140, 120};
+    y += 28;
+    lo.rbAuto = {16, y, 56, 22};
+    lo.rbUsb = {74, y, 86, 22};
+    lo.rbWifi = {162, y, 114, 22};
+    lo.rbWifiMic = {278, y, 96, 22};
+    lo.rbBt = {376, y, 94, 22};
     y += 30;
 
     // Bluetooth device row (Bluetooth mode only)
@@ -269,7 +273,7 @@ inline WindowLayout computeWindowLayout(ModePref mode, bool duplexActive,
 
         if (lo.showWifiMismatch) {
             lo.wifiMismatchStrip = {18, y, 448, 30};
-            lo.btnWifiMismatchUsb = {372, y + 3, 88, 24};
+            lo.btnWifiMismatchUsb = {360, y + 3, 100, 24};
             y += 38;
         }
     }
@@ -315,7 +319,7 @@ inline WindowLayout computeWindowLayout(ModePref mode, bool duplexActive,
     }
     y += 28;
 
-    lo.chkMonitor = {18, y, 210, 22};
+    lo.chkMonitor = {18, y, 228, 22};
     y += 36;
 
     lo.btnMute = {18, y, 104, 32};
@@ -374,7 +378,8 @@ inline std::wstring shortMacSuffix4(const std::wstring& macStr) {
 
 } // namespace detail
 
-inline std::vector<std::wstring> formatBluetoothDeviceLabels(const std::vector<BtDeviceInfo>& devices) {
+inline std::vector<std::wstring> formatBluetoothDeviceLabels(const std::vector<BtDeviceInfo>& devices,
+                                                             ResolvedLanguage lang = getActiveLanguage()) {
     std::vector<std::wstring> baseNames;
     baseNames.reserve(devices.size());
     std::map<std::wstring, int> counts;
@@ -382,7 +387,7 @@ inline std::vector<std::wstring> formatBluetoothDeviceLabels(const std::vector<B
     for (const auto& dev : devices) {
         std::wstring clean = detail::trimCopy(dev.name);
         if (clean.empty()) {
-            clean = L"蓝牙设备";
+            clean = tr(StrId::BtDeviceFallbackName, lang);
         }
         baseNames.push_back(clean);
         counts[detail::toLowerCopy(clean)] += 1;
@@ -407,7 +412,6 @@ inline std::vector<std::wstring> formatBluetoothDeviceLabels(const std::vector<B
 }
 
 constexpr size_t kWifiPairingCodeLength = 6;
-constexpr size_t kMinWifiPairingCodeLength = kWifiPairingCodeLength;
 
 namespace detail {
 
@@ -494,18 +498,22 @@ inline bool generateRandomWifiPairingCodeDisplayWithRng(RngFn&& fillRandom, std:
 
 inline std::wstring formatWifiPairStatusLabel(bool wifiPaired, const std::wstring& wifiKeyIdHex,
                                               const std::wstring& pendingPairingCodeDisplay = L"",
-                                              bool wifiKeySyncPending = false) {
+                                              bool wifiKeySyncPending = false,
+                                              ResolvedLanguage lang = getActiveLanguage()) {
     if (!wifiPaired) {
-        return L"未配对";
+        return tr(StrId::WifiPairUnpaired, lang);
     }
     if (!pendingPairingCodeDisplay.empty()) {
-        return L"配对码: " + pendingPairingCodeDisplay;
+        return std::wstring(tr(StrId::WifiPairCodePrefix, lang)) + pendingPairingCodeDisplay;
     }
     std::wstring shortId = (wifiKeyIdHex.size() > 8) ? wifiKeyIdHex.substr(0, 8) : wifiKeyIdHex;
     if (wifiKeySyncPending) {
-        return shortId.empty() ? L"已配对 · 待同步" : (L"已配对 (" + shortId + L") · 待同步");
+        return shortId.empty() ? std::wstring(tr(StrId::WifiPairPairedPending, lang))
+                               : (std::wstring(tr(StrId::WifiPairPairedIdPrefix, lang)) + shortId +
+                                  tr(StrId::WifiPairPairedPendingSuffix, lang));
     }
-    return shortId.empty() ? L"已配对 (加密)" : (L"已配对 (" + shortId + L")");
+    return shortId.empty() ? std::wstring(tr(StrId::WifiPairPairedEncrypted, lang))
+                           : (std::wstring(tr(StrId::WifiPairPairedIdPrefix, lang)) + shortId + L")");
 }
 
 inline bool shouldClearPendingWifiPairingCode(const EngineStatus& st) {
@@ -517,13 +525,14 @@ inline bool shouldClearPendingWifiPairingCode(const EngineStatus& st) {
 }
 
 inline void applyPendingWifiPairingOverlay(EngineStatus& st, ModePref mode,
-                                           const std::wstring& pendingPairingCodeDisplay) {
+                                           const std::wstring& pendingPairingCodeDisplay,
+                                           ResolvedLanguage lang = getActiveLanguage()) {
     if (st.connected || !st.wifiPaired || pendingPairingCodeDisplay.empty()) {
         return;
     }
     if ((mode == ModePref::Wifi || mode == ModePref::WifiMic || mode == ModePref::Auto) && st.wifiError.empty()) {
-        st.transport = L"等待手表配对";
-        st.detail = L"正在等待手表输入配对码: " + pendingPairingCodeDisplay;
+        st.transport = tr(StrId::StatusWaitingPairing, lang);
+        st.detail = std::wstring(tr(StrId::DetailWaitingPairingCodePrefix, lang)) + pendingPairingCodeDisplay;
     }
 }
 
@@ -549,13 +558,14 @@ struct StatusCopyInput {
     std::wstring btMacStr;
 };
 
-inline void populatePlainStatusCopy(const StatusCopyInput& in, EngineStatus& st) {
+inline void populatePlainStatusCopy(const StatusCopyInput& in, EngineStatus& st,
+                                    ResolvedLanguage lang = getActiveLanguage()) {
     if (in.usbConnected) {
         st.connected = true;
         st.activeTransport = ActiveTransport::Usb;
         st.duplexActive = false;
-        st.transport = L"USB 有线";
-        st.detail = L"已连接手表";
+        st.transport = tr(StrId::StatusUsbWired, lang);
+        st.detail = tr(StrId::StatusWatchConnected, lang);
         st.diagnosticDetail = in.activeUsbSerial.empty() ? L"usb" : (L"usb:" + in.activeUsbSerial);
         return;
     }
@@ -564,8 +574,8 @@ inline void populatePlainStatusCopy(const StatusCopyInput& in, EngineStatus& st)
         st.connected = true;
         st.activeTransport = in.wifiDuplexActive ? ActiveTransport::WifiDuplex : ActiveTransport::WifiMic;
         st.duplexActive = in.wifiDuplexActive;
-        st.transport = in.wifiDuplexActive ? L"Wi-Fi 项链" : L"Wi-Fi 纯麦";
-        st.detail = in.wifiDuplexActive ? L"双向音频已连接" : L"仅麦克风已连接";
+        st.transport = tr(in.wifiDuplexActive ? StrId::StatusWifiDuplex : StrId::StatusWifiMicOnly, lang);
+        st.detail = tr(in.wifiDuplexActive ? StrId::StatusWifiDuplexConnected : StrId::StatusWifiMicConnected, lang);
         st.diagnosticDetail = in.wifiPeerIp;
         if (in.wifiUplinkPort != 0 && in.wifiUplinkPort != UDP_UPLINK_PORT) {
             if (!st.diagnosticDetail.empty()) {
@@ -581,8 +591,8 @@ inline void populatePlainStatusCopy(const StatusCopyInput& in, EngineStatus& st)
         st.connected = true;
         st.activeTransport = ActiveTransport::Bluetooth;
         st.duplexActive = false;
-        st.transport = L"蓝牙纯麦";
-        st.detail = L"已连接手表";
+        st.transport = tr(StrId::StatusBluetoothMic, lang);
+        st.detail = tr(StrId::StatusWatchConnected, lang);
         st.diagnosticDetail = in.btMacStr;
         return;
     }
@@ -590,61 +600,64 @@ inline void populatePlainStatusCopy(const StatusCopyInput& in, EngineStatus& st)
     st.connected = false;
     st.activeTransport = ActiveTransport::None;
     st.duplexActive = false;
-    st.transport = L"未连接";
+    st.transport = tr(StrId::StatusDisconnected, lang);
     st.diagnosticDetail.clear();
 
     if (in.mode == ModePref::Usb) {
         if (!in.adbReachable) {
             if (in.adbMissing) {
-                st.detail = in.usbHardwarePresent ? L"检测到 USB 底座，但未找到 adb.exe"
-                                                  : L"未找到 adb.exe，USB 模式需要 Android Platform-Tools";
+                st.detail =
+                    tr(in.usbHardwarePresent ? StrId::DetailUsbDockNoAdb : StrId::DetailNoAdbPlatformTools, lang);
                 st.diagnosticDetail = L"adb-missing";
             } else {
-                st.detail = L"正在准备 USB 连接服务...";
+                st.detail = tr(StrId::DetailPreparingUsbBridge, lang);
                 st.diagnosticDetail = L"usb-bridge-starting";
             }
         } else if (in.hasUsbDevice) {
-            st.detail = L"已检测到 USB 手表，等待进入 USB 模式...";
+            st.detail = tr(StrId::DetailUsbWatchDetectedWaiting, lang);
             st.diagnosticDetail = in.firstUsbSerial;
         } else if (!in.usbDiagState.empty()) {
             st.detail = in.usbDiagState;
         } else {
-            st.detail = L"等待 USB 底座连接...";
+            st.detail = tr(StrId::DetailWaitingUsbDock, lang);
         }
     } else if (in.mode == ModePref::Wifi || in.mode == ModePref::WifiMic) {
         if (!in.wifiError.empty()) {
             st.detail = in.wifiError;
         } else if (!in.wifiPaired) {
-            st.transport = L"Wi-Fi 未配对";
-            st.detail = L"请输入 6 位配对码（或插 USB 自动配对）";
+            st.transport = tr(StrId::StatusWifiUnpaired, lang);
+            st.detail = tr(StrId::DetailWifiUnpairedHint, lang);
             st.diagnosticDetail = L"wifi-unpaired";
         } else {
             if (!in.wifiManualIp.empty()) {
-                st.detail =
-                    (in.mode == ModePref::Wifi ? L"直连手表 " : L"直连手表(无外放) ") + in.wifiManualIp + L"...";
+                st.detail = std::wstring(tr(in.mode == ModePref::Wifi ? StrId::DetailDirectWatchPrefix
+                                                                      : StrId::DetailDirectWatchMicOnlyPrefix,
+                                            lang)) +
+                            in.wifiManualIp + L"...";
             } else {
-                st.detail =
-                    (in.mode == ModePref::Wifi) ? L"局域网搜索手表 Wi-Fi..." : L"局域网搜索手表 Wi-Fi (无外放)...";
+                st.detail = tr(
+                    in.mode == ModePref::Wifi ? StrId::DetailSearchingWifi : StrId::DetailSearchingWifiMicOnly, lang);
             }
             if (in.wifiPortFallbackActive && in.wifiUplinkPort >= 1024) {
-                st.detail += L" (动态端口 " + std::to_wstring(in.wifiUplinkPort) + L")";
+                st.detail +=
+                    std::wstring(tr(StrId::DetailDynamicPortPrefix, lang)) + std::to_wstring(in.wifiUplinkPort) + L")";
             }
         }
     } else if (in.mode == ModePref::Bluetooth) {
-        st.detail = L"等待蓝牙手表连接...";
+        st.detail = tr(StrId::DetailWaitingBtWatch, lang);
     } else {
         if (in.hasUsbDevice) {
-            st.detail = L"已检测到 USB 手表 · 监听 USB / Wi-Fi...";
+            st.detail = tr(StrId::DetailUsbWatchDetectedAuto, lang);
             st.diagnosticDetail = in.firstUsbSerial;
         } else if (!in.adbReachable && in.adbMissing && in.usbHardwarePresent) {
-            st.detail = L"检测到 USB 底座，但未找到 adb.exe (可改用 Wi-Fi)";
+            st.detail = tr(StrId::DetailUsbDockNoAdbWifiHint, lang);
             st.diagnosticDetail = L"adb-missing";
         } else if (!in.usbDiagState.empty()) {
             st.detail = in.usbDiagState;
         } else if (!in.wifiError.empty()) {
             st.detail = in.wifiError;
         } else {
-            st.detail = L"自动监听 USB 底座 / Wi-Fi...";
+            st.detail = tr(StrId::DetailAutoListening, lang);
         }
     }
 }
@@ -709,16 +722,18 @@ public:
         return static_cast<int>((remMs + 999ULL) / 1000ULL);
     }
 
-    std::wstring buttonLabel(WifiKeyConfirmAction action, uint64_t nowMs) const {
+    std::wstring buttonLabel(WifiKeyConfirmAction action, uint64_t nowMs,
+                             ResolvedLanguage lang = getActiveLanguage()) const {
         if (!isArmed(action, nowMs)) {
-            return (action == WifiKeyConfirmAction::RotateKey) ? L"轮换密钥" : L"取消配对";
+            return (action == WifiKeyConfirmAction::RotateKey) ? tr(StrId::BtnWifiRotateKey, lang)
+                                                               : tr(StrId::BtnWifiUnpair, lang);
         }
         int sec = remainingSeconds(nowMs);
         std::wstring secStr = L" (" + std::to_wstring(sec) + L"s)";
         if (action == WifiKeyConfirmAction::RotateKey) {
-            return L"确认轮换" + secStr;
+            return std::wstring(tr(StrId::BtnWifiConfirmRotate, lang)) + secStr;
         }
-        return L"确认取消" + secStr;
+        return std::wstring(tr(StrId::BtnWifiConfirmUnpair, lang)) + secStr;
     }
 
 private:
@@ -726,40 +741,42 @@ private:
     uint64_t expireMs_ = 0;
 };
 
-inline std::wstring formatWifiAppliedHint(const std::wstring& manualIp, uint16_t port) {
+inline std::wstring formatWifiAppliedHint(const std::wstring& manualIp, uint16_t port,
+                                          ResolvedLanguage lang = getActiveLanguage()) {
     if (!manualIp.empty()) {
-        return L"已应用 Wi-Fi 配置 (" + manualIp + L":" + std::to_wstring(port) + L")";
+        return std::wstring(tr(StrId::HintWifiAppliedPrefix, lang)) + manualIp + L":" + std::to_wstring(port) + L")";
     }
     if (port != UDP_UPLINK_PORT) {
-        return L"已应用 Wi-Fi 配置 (端口 " + std::to_wstring(port) + L")";
+        return std::wstring(tr(StrId::HintWifiAppliedPortPrefix, lang)) + std::to_wstring(port) + L")";
     }
-    return L"已应用 Wi-Fi 配置";
+    return tr(StrId::HintWifiAppliedSimple, lang);
 }
 
-inline std::wstring formatPlainDiagnosticError(const std::wstring& errorCode) {
+inline std::wstring formatPlainDiagnosticError(const std::wstring& errorCode,
+                                               ResolvedLanguage lang = getActiveLanguage()) {
     if (errorCode == L"WASAPI_OPEN_FAIL") {
-        return L"音频输出设备打开失败，请检查虚拟麦输出设备或点击「刷新设备」";
+        return tr(StrId::ErrWasapiOpenFail, lang);
     }
     if (errorCode == L"WASAPI_RENDER_ERR") {
-        return L"音频输出中断，正在尝试重新连接输出设备";
+        return tr(StrId::ErrWasapiRenderErr, lang);
     }
     if (errorCode == L"WASAPI_LOOPBACK_OPEN_FAIL") {
-        return L"电脑内录设备打开失败，请重新选择播放设备或点击「刷新设备」";
+        return tr(StrId::ErrWasapiLoopbackOpenFail, lang);
     }
     if (errorCode == L"WASAPI_LOOPBACK_ERR") {
-        return L"电脑内录中断，正在尝试重新连接播放设备";
+        return tr(StrId::ErrWasapiLoopbackErr, lang);
     }
     if (errorCode == L"UDP_BIND_FAIL") {
-        return L"Wi-Fi 端口占用或绑定失败，请更换端口、切换绑定网卡或检查防火墙";
+        return tr(StrId::ErrUdpBindFail, lang);
     }
     if (errorCode == L"UDP_SOCKET_FAIL") {
-        return L"Wi-Fi 网络通道创建失败，请检查网络或防火墙设置";
+        return tr(StrId::ErrUdpSocketFail, lang);
     }
     if (errorCode == L"UDP_BIND_IP_INVALID") {
-        return L"所选 Wi-Fi 绑定网卡无效，请重新选择网卡或设为自动选择";
+        return tr(StrId::ErrUdpBindIpInvalid, lang);
     }
     if (!errorCode.empty()) {
-        return L"音频或网络发生异常，请点击「导出诊断」查看详情";
+        return tr(StrId::ErrGenericAudioOrNet, lang);
     }
     return L"";
 }
@@ -776,12 +793,12 @@ struct StatusFooterDisplay {
 };
 
 inline StatusFooterDisplay resolveStatusFooter(const EngineStatus& st, const std::wstring& validationHint,
-                                               bool validationHintActive) {
+                                               bool validationHintActive, ResolvedLanguage lang = getActiveLanguage()) {
     if (validationHintActive && !validationHint.empty()) {
         return {StatusFooterTone::Warning, validationHint};
     }
     if (!st.errorCode.empty()) {
-        return {StatusFooterTone::Error, formatPlainDiagnosticError(st.errorCode)};
+        return {StatusFooterTone::Error, formatPlainDiagnosticError(st.errorCode, lang)};
     }
     if (!st.wifiError.empty()) {
         const bool hasRawCode = (st.wifiError.find(L"WSA") != std::wstring::npos) ||
@@ -789,19 +806,19 @@ inline StatusFooterDisplay resolveStatusFooter(const EngineStatus& st, const std
                                 (st.wifiError.find(L"WASAPI_") != std::wstring::npos) ||
                                 (st.wifiError.find(L"HRESULT") != std::wstring::npos);
         if (hasRawCode) {
-            return {StatusFooterTone::Warning, L"Wi-Fi 连接初始化失败，请检查网卡、端口或防火墙设置"};
+            return {StatusFooterTone::Warning, tr(StrId::FooterWifiInitFailed, lang)};
         }
         return {StatusFooterTone::Warning, st.wifiError};
     }
     if (st.localMonitorActive && st.localMonitorSuppressed) {
-        return {StatusFooterTone::Warning, L"提示: 监听设备与虚拟麦输出相同，已暂停本机监听"};
+        return {StatusFooterTone::Warning, tr(StrId::FooterMonitorSuppressed, lang)};
     }
     if (st.outputPaused) {
-        return {StatusFooterTone::Warning, L"已暂停扬声器输出以防止啸叫，请先完成下方环境准备"};
+        return {StatusFooterTone::Warning, tr(StrId::FooterOutputPaused, lang)};
     }
     if (!st.vbcableFound) {
-        return {StatusFooterTone::Warning, L"提示: 未安装 VB-Cable，当前已手动输出到物理设备"};
+        return {StatusFooterTone::Warning, tr(StrId::FooterNoVbCablePhysical, lang)};
     }
-    return {StatusFooterTone::Subtle, L"虚拟麦克风已就绪"};
+    return {StatusFooterTone::Subtle, tr(StrId::FooterVirtualMicReady, lang)};
 }
 } // namespace nomi

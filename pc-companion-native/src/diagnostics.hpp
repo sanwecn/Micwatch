@@ -142,13 +142,6 @@ public:
         return true;
     }
 
-    void clearActiveError() {
-        std::lock_guard<std::mutex> lk(mtx_);
-        activeErrorSubsystem_.clear();
-        activeErrorCode_.clear();
-        activeErrorSummary_.clear();
-    }
-
     void clearActiveErrorForSubsystem(const std::wstring& subsystem) {
         std::lock_guard<std::mutex> lk(mtx_);
         if (activeErrorSubsystem_ == subsystem) {

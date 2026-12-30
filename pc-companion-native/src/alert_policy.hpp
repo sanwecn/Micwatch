@@ -84,7 +84,6 @@ public:
         lowBatteryArmed_ = true;
     }
 
-    bool isConnected() const { return wasConnected_; }
     bool isLowBatteryArmed() const { return lowBatteryArmed_; }
 
 private:
@@ -92,26 +91,27 @@ private:
     bool lowBatteryArmed_ = true;
 };
 
-inline std::wstring formatTrayTooltip(const EngineStatus& status, size_t maxChars = 127) {
+inline std::wstring formatTrayTooltip(const EngineStatus& status, size_t maxChars = 127,
+                                      ResolvedLanguage lang = getActiveLanguage()) {
     std::wstring tip;
     if (!status.connected) {
-        tip = L"Micwatch · 未连接";
+        tip = tr(StrId::TrayTipDisconnected, lang);
     } else {
         tip = L"Micwatch · ";
-        tip += status.transport.empty() ? L"已连接" : status.transport;
+        tip += status.transport.empty() ? tr(StrId::TrayTipConnectedFallback, lang) : status.transport;
         if (status.muted) {
-            tip += L" [已静音]";
+            tip += tr(StrId::TrayTipMutedSuffix, lang);
         }
         if (isValidBatteryPercent(status.battery)) {
-            wchar_t battBuf[32]{};
+            wchar_t battBuf[64]{};
             if (status.battery <= kLowBatteryThreshold) {
-                std::swprintf(battBuf, std::size(battBuf), L" · 低电量 %d%%", status.battery);
+                std::swprintf(battBuf, std::size(battBuf), tr(StrId::TrayTipLowBatteryFmt, lang), status.battery);
             } else {
-                std::swprintf(battBuf, std::size(battBuf), L" · 电量 %d%%", status.battery);
+                std::swprintf(battBuf, std::size(battBuf), tr(StrId::TrayTipBatteryFmt, lang), status.battery);
             }
             tip += battBuf;
         } else {
-            tip += L" · 电量 --";
+            tip += tr(StrId::TrayTipBatteryUnknown, lang);
         }
     }
 

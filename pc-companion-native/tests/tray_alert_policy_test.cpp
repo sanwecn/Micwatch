@@ -207,9 +207,11 @@ void testTrayIconStateSelection() {
 }
 
 void testTooltipFormattingAndConfigDefaults() {
+    nomi::setActiveLanguage(nomi::ResolvedLanguage::Chinese);
     nomi::EngineStatus st;
     st.connected = false;
     assert(nomi::formatTrayTooltip(st) == L"Micwatch · 未连接");
+    assert(nomi::formatTrayTooltip(st, 127, nomi::ResolvedLanguage::English) == L"Micwatch · Disconnected");
 
     st.connected = true;
     st.transport = L"USB 有线";
