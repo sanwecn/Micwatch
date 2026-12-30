@@ -158,8 +158,11 @@ $JavaFiles = @(Get-ChildItem -Path (Join-Path $Root "src"), $GenDir -Filter "*.j
 if ($LASTEXITCODE -ne 0) { throw "javac failed" }
 
 Write-Host "[4/6] Converting bytecode to DEX with d8..."
-$ClassFiles = @(Get-ChildItem -Path $ClassesDir -Filter "*.class" -Recurse | ForEach-Object { $_.FullName })
-& $D8 --min-api 26 --lib $AndroidJar --output $DexDir $ClassFiles
+# d8.bat expands its arguments through cmd.exe, which limits the command line to 8191 characters.
+$ClassesJar = Join-Path $BuildDir "classes.jar"
+& jar cf $ClassesJar -C $ClassesDir .
+if ($LASTEXITCODE -ne 0) { throw "jar cf classes.jar failed" }
+& $D8 --min-api 26 --lib $AndroidJar --output $DexDir $ClassesJar
 if ($LASTEXITCODE -ne 0) { throw "d8 failed" }
 
 Write-Host "[5/6] Packaging classes.dex into APK & zipalign..."
