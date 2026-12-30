@@ -164,11 +164,6 @@ public class AudioBridgeService extends Service {
     private final AtomicBoolean stopPending = new AtomicBoolean(false);
     private final AtomicInteger sessionGen = new AtomicInteger(0);
     private final ExecutorService controlExecutor = Executors.newSingleThreadExecutor();
-    private final ExecutorService teardownIoExecutor = Executors.newSingleThreadExecutor(r -> {
-        Thread t = new Thread(r, "NomiTeardownIO");
-        t.setDaemon(true);
-        return t;
-    });
     private volatile Thread workerThread;
     private volatile Thread usbSessionThread;
     private volatile Thread downlinkThread;
@@ -368,7 +363,6 @@ public class AudioBridgeService extends Service {
         signalStopNonBlocking();
         enqueueStopBridge();
         controlExecutor.shutdown();
-        teardownIoExecutor.shutdown();
         super.onDestroy();
     }
 
@@ -726,14 +720,7 @@ public class AudioBridgeService extends Service {
     }
 
     private void stopActiveAudioRecord() {
-        stopActiveAudioRecordIfGen(-1);
-    }
-
-    private void stopActiveAudioRecordIfGen(int expectedGen) {
         synchronized (activeRecorderLock) {
-            if (expectedGen >= 0 && (running.get() || sessionGen.get() != expectedGen)) {
-                return;
-            }
             AudioRecord recorder = activeAudioRecord;
             if (recorder != null) {
                 try { recorder.stop(); } catch (Exception ignored) {}
@@ -753,27 +740,12 @@ public class AudioBridgeService extends Service {
     }
 
     private void closeActiveSockets() {
-        closeActiveSocketsIfGen(-1);
-    }
-
-    private void closeActiveSocketsIfGen(int expectedGen) {
-        if (expectedGen >= 0 && (running.get() || sessionGen.get() != expectedGen)) {
-            return;
-        }
         LocalSocket usbClient = usbClientSocket;
-        if (expectedGen < 0 || (!running.get() && sessionGen.get() == expectedGen)) {
-            usbClientSocket = null;
-            closeQuietly(usbClient);
-        }
+        usbClientSocket = null;
+        closeQuietly(usbClient);
         synchronized (usbServerLock) {
-            if (expectedGen >= 0 && (running.get() || sessionGen.get() != expectedGen)) {
-                return;
-            }
             closeQuietly(usbServerSocket);
             usbServerSocket = null;
-        }
-        if (expectedGen >= 0 && (running.get() || sessionGen.get() != expectedGen)) {
-            return;
         }
         BluetoothSocket btClient = btClientSocket;
         btClientSocket = null;
@@ -790,18 +762,6 @@ public class AudioBridgeService extends Service {
         DatagramSocket discovery = udpDiscoverySocket;
         udpDiscoverySocket = null;
         closeQuietly(discovery);
-    }
-
-    private void dispatchTeardownIoCloseAndStop(final int stoppedGen) {
-        if (teardownIoExecutor.isShutdown()) {
-            return;
-        }
-        try {
-            teardownIoExecutor.execute(() -> {
-                stopActiveAudioRecordIfGen(stoppedGen);
-                closeActiveSocketsIfGen(stoppedGen);
-            });
-        } catch (RejectedExecutionException ignored) {}
     }
 
     private void interruptAllWorkers() {
@@ -874,8 +834,13 @@ public class AudioBridgeService extends Service {
         }
     }
 
-    private int invalidateSessionStateAndInterruptWorkers() {
-        int stoppedGen = sessionGen.incrementAndGet();
+    /**
+     * Non-blocking stop signal safe for the Android main thread: invalidates the current session,
+     * stops any tracked AudioRecord, closes active sockets to unblock I/O, and interrupts worker
+     * threads without acquiring the service monitor lock or calling Thread.join().
+     */
+    private void signalStopNonBlocking() {
+        sessionGen.incrementAndGet();
         running.set(false);
         currentMode = Mode.NONE;
         wifiDuplexActive = false;
@@ -886,27 +851,15 @@ public class AudioBridgeService extends Service {
         notifyLevel(0f);
         notifyLocalIp("");
 
+        stopActiveAudioRecord();
+        closeActiveSockets();
         interruptAllWorkers();
-        return stoppedGen;
-    }
-
-    /**
-     * Non-blocking stop signal safe for the Android main thread: invalidates the current session
-     * and interrupts worker threads synchronously, while offloading tracked AudioRecord.stop() and
-     * socket shutdown/close syscalls to teardownIoExecutor without acquiring the service monitor
-     * lock, usbServerLock, or calling Thread.join().
-     */
-    private void signalStopNonBlocking() {
-        int stoppedGen = invalidateSessionStateAndInterruptWorkers();
-        dispatchTeardownIoCloseAndStop(stoppedGen);
     }
 
     private synchronized void stopBridgeInternal() {
         unregisterBluetoothReceiver();
         stopPresenceLightMonitor();
-        invalidateSessionStateAndInterruptWorkers();
-        stopActiveAudioRecord();
-        closeActiveSockets();
+        signalStopNonBlocking();
         clearBridgeError();
 
         interruptAndJoinAllUntilDeadline(

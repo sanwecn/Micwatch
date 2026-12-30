@@ -53,7 +53,7 @@ public class AudioBridgeServiceTeardownTest {
         testWifiPeerAndDuplexTeardownHelpers();
         testStopBridgeInternalSharedDeadlineWithFourBlockedThreads();
         testTrackedAudioRecordStopUnblocksCaptureInStreamAndWifi();
-        testMainThreadStopAndDestroyOffloadSocketCloseAndRecorderStop();
+        testMainThreadStopAndDestroyCloseImmediatelyWithoutCrossSessionRace();
         testUsbPeerPreemptionStopsRecorderAndBoundsJoin();
         System.out.println("ALL TESTS PASSED");
     }
@@ -135,18 +135,15 @@ public class AudioBridgeServiceTeardownTest {
         TestSupport.assertTrue("super.onDestroy() must be called once", service.onDestroyCalls.get() == 1);
         TestSupport.assertTrue("currentMode must be reset to NONE immediately", service.getCurrentMode() == Mode.NONE);
         TestSupport.assertTrue("running must be false immediately", !((AtomicBoolean) TestSupport.getField(service, "running")).get());
-        TestSupport.waitUntil(usbServer.closed::get, 500, "usbServerSocket must be closed asynchronously");
-        TestSupport.waitUntil(udpUplink::isClosed, 500, "udpUplinkSocket must be closed asynchronously");
+        TestSupport.assertTrue("usbServerSocket must be closed immediately", usbServer.closed.get());
+        TestSupport.assertTrue("udpUplinkSocket must be closed immediately", udpUplink.isClosed());
 
         // Now allow the simulated blocked threads to finish so controlExecutor completes cleanup quickly
         releaseBlock.countDown();
 
         ExecutorService exec = (ExecutorService) TestSupport.getField(service, "controlExecutor");
-        ExecutorService ioExec = (ExecutorService) TestSupport.getField(service, "teardownIoExecutor");
         TestSupport.assertTrue("controlExecutor must be shut down by onDestroy()", exec.isShutdown());
-        TestSupport.assertTrue("teardownIoExecutor must be shut down by onDestroy()", ioExec.isShutdown());
         TestSupport.assertTrue("controlExecutor must terminate cleanly", exec.awaitTermination(5, TimeUnit.SECONDS));
-        TestSupport.assertTrue("teardownIoExecutor must terminate cleanly", ioExec.awaitTermination(5, TimeUnit.SECONDS));
 
         TestSupport.assertTrue("All 4 threads must have been interrupted, got " + interruptCount.get(), interruptCount.get() >= 4);
         TestSupport.assertTrue("All 4 worker threads must be joined and dead",
@@ -621,7 +618,6 @@ public class AudioBridgeServiceTeardownTest {
             discovery.join(2000);
             service.onDestroy();
             ((ExecutorService) TestSupport.getField(service, "controlExecutor")).awaitTermination(5, TimeUnit.SECONDS);
-            ((ExecutorService) TestSupport.getField(service, "teardownIoExecutor")).awaitTermination(5, TimeUnit.SECONDS);
         }
     }
 
@@ -674,7 +670,6 @@ public class AudioBridgeServiceTeardownTest {
             try { peerToWatch.close(); } catch (IOException ignored) {}
             usbHarness.onDestroy();
             ((ExecutorService) TestSupport.getField(usbHarness, "controlExecutor")).awaitTermination(5, TimeUnit.SECONDS);
-            ((ExecutorService) TestSupport.getField(usbHarness, "teardownIoExecutor")).awaitTermination(5, TimeUnit.SECONDS);
         }
 
         // 2. Wi-Fi capture path
@@ -732,88 +727,29 @@ public class AudioBridgeServiceTeardownTest {
         } finally {
             wifiHarness.onDestroy();
             ((ExecutorService) TestSupport.getField(wifiHarness, "controlExecutor")).awaitTermination(5, TimeUnit.SECONDS);
-            ((ExecutorService) TestSupport.getField(wifiHarness, "teardownIoExecutor")).awaitTermination(5, TimeUnit.SECONDS);
         }
 
         System.out.println("PASS testTrackedAudioRecordStopUnblocksCaptureInStreamAndWifi");
     }
 
-    private static void testMainThreadStopAndDestroyOffloadSocketCloseAndRecorderStop() throws Exception {
-        // 1. Verify onStartCommand(ACTION_STOP_BRIDGE) performs zero socket/recorder syscalls on main thread
-        //    and never acquires usbServerLock on main thread.
-        verifyMainThreadOffload(false);
-        // 2. Verify onDestroy() performs zero socket/recorder syscalls on main thread
-        //    and never acquires usbServerLock on main thread.
-        verifyMainThreadOffload(true);
-        System.out.println("PASS testMainThreadStopAndDestroyOffloadSocketCloseAndRecorderStop");
+    private static void testMainThreadStopAndDestroyCloseImmediatelyWithoutCrossSessionRace() throws Exception {
+        verifyMainThreadImmediateSignal(false);
+        verifyMainThreadImmediateSignal(true);
+        verifyRapidStopThenRestartPreservesNewSessionSockets();
+        System.out.println("PASS testMainThreadStopAndDestroyCloseImmediatelyWithoutCrossSessionRace");
     }
 
-    private static void verifyMainThreadOffload(boolean testOnDestroy) throws Exception {
+    private static void verifyMainThreadImmediateSignal(boolean testOnDestroy) throws Exception {
         AudioBridgeService service = new AudioBridgeService();
-        Thread callerThread = Thread.currentThread();
+        AtomicInteger recorderStops = new AtomicInteger(0);
 
-        AtomicBoolean serverClosedOnCaller = new AtomicBoolean(false);
-        AtomicBoolean clientShutdownOrClosedOnCaller = new AtomicBoolean(false);
-        AtomicBoolean udpClosedOnCaller = new AtomicBoolean(false);
-        AtomicBoolean recorderStoppedOnCaller = new AtomicBoolean(false);
-        AtomicReference<Thread> serverCloseThread = new AtomicReference<>();
-        AtomicReference<Thread> clientCloseThread = new AtomicReference<>();
-        AtomicReference<Thread> udpCloseThread = new AtomicReference<>();
-        AtomicReference<Thread> recorderStopThread = new AtomicReference<>();
-
-        LocalServerSocket trackedServer = new LocalServerSocket(Protocol.USB_SOCKET_NAME) {
-            @Override
-            public void close() throws IOException {
-                if (Thread.currentThread() == callerThread) {
-                    serverClosedOnCaller.set(true);
-                }
-                serverCloseThread.set(Thread.currentThread());
-                super.close();
-            }
-        };
-        LocalSocket trackedClient = new LocalSocket() {
-            @Override
-            public void shutdownInput() throws IOException {
-                if (Thread.currentThread() == callerThread) {
-                    clientShutdownOrClosedOnCaller.set(true);
-                }
-                super.shutdownInput();
-            }
-
-            @Override
-            public void shutdownOutput() throws IOException {
-                if (Thread.currentThread() == callerThread) {
-                    clientShutdownOrClosedOnCaller.set(true);
-                }
-                super.shutdownOutput();
-            }
-
-            @Override
-            public void close() throws IOException {
-                if (Thread.currentThread() == callerThread) {
-                    clientShutdownOrClosedOnCaller.set(true);
-                }
-                clientCloseThread.set(Thread.currentThread());
-                super.close();
-            }
-        };
-        DatagramSocket trackedUdp = new DatagramSocket(0) {
-            @Override
-            public void close() {
-                if (Thread.currentThread() == callerThread) {
-                    udpClosedOnCaller.set(true);
-                }
-                udpCloseThread.set(Thread.currentThread());
-                super.close();
-            }
-        };
+        LocalServerSocket trackedServer = new LocalServerSocket(Protocol.USB_SOCKET_NAME);
+        LocalSocket trackedClient = new LocalSocket();
+        DatagramSocket trackedUdp = new DatagramSocket(0);
         AudioRecord trackedRecorder = new AudioRecord(MediaRecorder.AudioSource.MIC, AudioRecord.STATE_INITIALIZED) {
             @Override
             public void stop() {
-                if (Thread.currentThread() == callerThread) {
-                    recorderStoppedOnCaller.set(true);
-                }
-                recorderStopThread.set(Thread.currentThread());
+                recorderStops.incrementAndGet();
             }
         };
 
@@ -824,7 +760,7 @@ public class AudioBridgeServiceTeardownTest {
         TestSupport.setField(service, "udpUplinkSocket", trackedUdp);
         TestSupport.setField(service, "activeAudioRecord", trackedRecorder);
 
-        // Hold BOTH controlExecutor AND usbServerLock on background threads while calling stop/destroy on caller thread
+        // Block controlExecutor while calling stop/destroy on the caller thread
         ExecutorService exec = (ExecutorService) TestSupport.getField(service, "controlExecutor");
         CountDownLatch controlBlocked = new CountDownLatch(1);
         CountDownLatch releaseControl = new CountDownLatch(1);
@@ -835,21 +771,6 @@ public class AudioBridgeServiceTeardownTest {
             } catch (InterruptedException ignored) {}
         });
         TestSupport.assertTrue("controlExecutor blocker should start", controlBlocked.await(2, TimeUnit.SECONDS));
-
-        Object usbServerLock = TestSupport.getField(service, "usbServerLock");
-        CountDownLatch lockHeld = new CountDownLatch(1);
-        CountDownLatch releaseLock = new CountDownLatch(1);
-        Thread lockHolder = new Thread(() -> {
-            synchronized (usbServerLock) {
-                lockHeld.countDown();
-                try {
-                    releaseLock.await(5, TimeUnit.SECONDS);
-                } catch (InterruptedException ignored) {}
-            }
-        }, "test-usb-server-lock-holder");
-        lockHolder.setDaemon(true);
-        lockHolder.start();
-        TestSupport.assertTrue("usbServerLock holder should acquire lock", lockHeld.await(2, TimeUnit.SECONDS));
 
         try {
             long startNs = System.nanoTime();
@@ -863,47 +784,68 @@ public class AudioBridgeServiceTeardownTest {
             long wallMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNs);
 
             String label = testOnDestroy ? "onDestroy" : "onStartCommand(ACTION_STOP_BRIDGE)";
-            TestSupport.assertTrue(label + " must return in < 50 ms even while usbServerLock & controlExecutor are held, was " + wallMs + " ms",
+            TestSupport.assertTrue(label + " must return in < 50 ms even while controlExecutor is blocked, was " + wallMs + " ms",
                     wallMs < 50L);
-            TestSupport.assertTrue(label + " must reset currentMode to NONE synchronously",
+            TestSupport.assertTrue(label + " must reset currentMode to NONE immediately",
                     service.getCurrentMode() == Mode.NONE);
-            TestSupport.assertTrue(label + " must reset running to false synchronously",
+            TestSupport.assertTrue(label + " must reset running to false immediately",
                     !((AtomicBoolean) TestSupport.getField(service, "running")).get());
-            TestSupport.assertTrue(label + " must not close usbServerSocket on caller thread", !serverClosedOnCaller.get());
-            TestSupport.assertTrue(label + " must not shutdown/close usbClientSocket on caller thread", !clientShutdownOrClosedOnCaller.get());
-            TestSupport.assertTrue(label + " must not close udpUplinkSocket on caller thread", !udpClosedOnCaller.get());
-            TestSupport.assertTrue(label + " must not stop AudioRecord on caller thread", !recorderStoppedOnCaller.get());
-
-            // Release usbServerLock while controlExecutor is STILL blocked: teardownIoExecutor must finish all closes!
-            releaseLock.countDown();
-            lockHolder.join(2000);
-
-            TestSupport.waitUntil(() -> trackedServer.closed.get()
-                            && trackedClient.closed.get()
-                            && trackedUdp.isClosed()
-                            && recorderStopThread.get() != null,
-                    2000, label + " must complete async recorder stop and socket closes on teardownIoExecutor");
-
-            TestSupport.assertTrue(label + " server close must run off caller thread",
-                    serverCloseThread.get() != null && serverCloseThread.get() != callerThread);
-            TestSupport.assertTrue(label + " client close must run off caller thread",
-                    clientCloseThread.get() != null && clientCloseThread.get() != callerThread);
-            TestSupport.assertTrue(label + " UDP close must run off caller thread",
-                    udpCloseThread.get() != null && udpCloseThread.get() != callerThread);
-            TestSupport.assertTrue(label + " recorder stop must run off caller thread",
-                    recorderStopThread.get() != null && recorderStopThread.get() != callerThread);
+            TestSupport.assertTrue(label + " must close usbServerSocket immediately", trackedServer.closed.get());
+            TestSupport.assertTrue(label + " must close usbClientSocket immediately", trackedClient.closed.get());
+            TestSupport.assertTrue(label + " must close udpUplinkSocket immediately", trackedUdp.isClosed());
+            TestSupport.assertTrue(label + " must stop tracked AudioRecord immediately", recorderStops.get() >= 1);
+            TestSupport.assertTrue(label + " must clear socket references immediately",
+                    TestSupport.getField(service, "usbServerSocket") == null
+                            && TestSupport.getField(service, "usbClientSocket") == null
+                            && TestSupport.getField(service, "udpUplinkSocket") == null);
         } finally {
-            releaseLock.countDown();
             releaseControl.countDown();
-            lockHolder.join(2000);
             if (!testOnDestroy) {
                 service.onDestroy();
             }
             exec.awaitTermination(5, TimeUnit.SECONDS);
-            ExecutorService ioExec = (ExecutorService) TestSupport.getField(service, "teardownIoExecutor");
-            TestSupport.assertTrue("teardownIoExecutor must be shut down after onDestroy()", ioExec.isShutdown());
-            TestSupport.assertTrue("teardownIoExecutor must terminate cleanly", ioExec.awaitTermination(5, TimeUnit.SECONDS));
             trackedUdp.close();
+        }
+    }
+
+    private static void verifyRapidStopThenRestartPreservesNewSessionSockets() throws Exception {
+        LocalServerSocket firstServer = new LocalServerSocket(Protocol.USB_SOCKET_NAME);
+        LocalServerSocket secondServer = new LocalServerSocket(Protocol.USB_SOCKET_NAME);
+        AtomicInteger serverCreates = new AtomicInteger(0);
+        AudioBridgeService service = new AudioBridgeService() {
+            @Override
+            Notification buildNotification(String text) {
+                return new Notification();
+            }
+
+            @Override
+            LocalServerSocket createUsbServerSocket(String name) {
+                return serverCreates.getAndIncrement() == 0 ? firstServer : secondServer;
+            }
+        };
+
+        try {
+            service.startMode(Mode.USB);
+            TestSupport.waitUntil(() -> TestSupport.getField(service, "usbServerSocket") == firstServer,
+                    2000, "First USB session should bind firstServer");
+
+            Intent stopIntent = new Intent(service, AudioBridgeService.class)
+                    .setAction(AudioBridgeService.ACTION_STOP_BRIDGE);
+            service.onStartCommand(stopIntent, 0, 11);
+            TestSupport.assertTrue("First session socket must be closed immediately on ACTION_STOP_BRIDGE",
+                    firstServer.closed.get());
+
+            // Immediately switch into a new USB session without waiting for any async closer
+            service.startMode(Mode.USB);
+            TestSupport.waitUntil(() -> TestSupport.getField(service, "usbServerSocket") == secondServer,
+                    2000, "Second USB session should bind secondServer");
+
+            TestSupport.assertTrue("New session socket must remain open after rapid stop-then-restart",
+                    !secondServer.closed.get());
+            TestSupport.assertTrue("New session mode must stay USB", service.getCurrentMode() == Mode.USB);
+        } finally {
+            service.onDestroy();
+            ((ExecutorService) TestSupport.getField(service, "controlExecutor")).awaitTermination(5, TimeUnit.SECONDS);
         }
     }
 
@@ -965,7 +907,6 @@ public class AudioBridgeServiceTeardownTest {
             try { peer2ToWatch.close(); } catch (IOException ignored) {}
             service.onDestroy();
             ((ExecutorService) TestSupport.getField(service, "controlExecutor")).awaitTermination(5, TimeUnit.SECONDS);
-            ((ExecutorService) TestSupport.getField(service, "teardownIoExecutor")).awaitTermination(5, TimeUnit.SECONDS);
         }
     }
 
