@@ -19,7 +19,6 @@
 #include "ui_timer_policy.hpp"
 
 #include <commctrl.h>
-#include <commdlg.h>
 #include <dbt.h>
 #include <dwmapi.h>
 #ifndef DWMWA_USE_IMMERSIVE_DARK_MODE
@@ -27,6 +26,7 @@
 #endif
 #include <objidl.h>
 #include <shellapi.h>
+#include <shobjidl.h>
 #include <uxtheme.h>
 
 #include <algorithm>
@@ -5017,30 +5017,46 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 }
             }
             if (apkPath.empty()) {
-                std::wstring apkFilter;
-                apkFilter.append(nomi::tr(nomi::StrId::FileDialogApkFilterLabel));
-                apkFilter.push_back(L'\0');
-                apkFilter.append(L"*.apk");
-                apkFilter.push_back(L'\0');
-                apkFilter.append(nomi::tr(nomi::StrId::FileDialogAllFilesFilterLabel));
-                apkFilter.push_back(L'\0');
-                apkFilter.append(L"*.*");
-                apkFilter.push_back(L'\0');
-                apkFilter.push_back(L'\0');
-
-                wchar_t fileBuf[MAX_PATH * 4]{};
-                OPENFILENAMEW ofn{};
-                ofn.lStructSize = sizeof(ofn);
-                ofn.hwndOwner = hwnd;
-                ofn.lpstrFilter = apkFilter.c_str();
-                ofn.lpstrFile = fileBuf;
-                ofn.nMaxFile = static_cast<DWORD>(sizeof(fileBuf) / sizeof(fileBuf[0]));
-                ofn.lpstrTitle = nomi::tr(nomi::StrId::FileDialogApkTitle);
-                ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
-                if (!GetOpenFileNameW(&ofn)) {
+                const HRESULT hrInit = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+                if (FAILED(hrInit)) {
+                    // Including RPC_E_CHANGED_MODE: IFileOpenDialog requires STA, and CoUninitialize
+                    // must only be called when CoInitializeEx succeeded.
                     break;
                 }
-                apkPath = fileBuf;
+                IFileOpenDialog* dialog = nullptr;
+                if (SUCCEEDED(
+                        CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dialog))) &&
+                    dialog != nullptr) {
+                    DWORD options = 0;
+                    if (SUCCEEDED(dialog->GetOptions(&options))) {
+                        dialog->SetOptions(options | FOS_FILEMUSTEXIST | FOS_PATHMUSTEXIST | FOS_NOCHANGEDIR);
+                    }
+                    dialog->SetTitle(nomi::tr(nomi::StrId::FileDialogApkTitle));
+                    const COMDLG_FILTERSPEC filters[] = {
+                        {nomi::tr(nomi::StrId::FileDialogApkFilterLabel), L"*.apk"},
+                        {nomi::tr(nomi::StrId::FileDialogAllFilesFilterLabel), L"*.*"},
+                    };
+                    if (SUCCEEDED(dialog->SetFileTypes(static_cast<UINT>(std::size(filters)), filters))) {
+                        dialog->SetFileTypeIndex(1);
+                    }
+                    const HRESULT hrShow = dialog->Show(hwnd);
+                    if (SUCCEEDED(hrShow)) {
+                        IShellItem* item = nullptr;
+                        if (SUCCEEDED(dialog->GetResult(&item)) && item != nullptr) {
+                            PWSTR rawPath = nullptr;
+                            if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &rawPath)) && rawPath != nullptr) {
+                                apkPath = rawPath;
+                                CoTaskMemFree(rawPath);
+                            }
+                            item->Release();
+                        }
+                    }
+                    dialog->Release();
+                }
+                CoUninitialize();
+                if (apkPath.empty()) {
+                    break;
+                }
             }
             if (!apkPath.empty()) {
                 app->engine.installWatchApk(apkPath);
