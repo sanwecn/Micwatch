@@ -155,8 +155,12 @@ public final class WifiPairingView extends WatchOverlayView {
         btn.setOnClickListener(new OnClickListener() {
             @Override
             public void onClick(View v) {
-                focusedIndex = index;
-                updateFocusStyles();
+                if (index != focusedIndex) {
+                    int prev = focusedIndex;
+                    focusedIndex = index;
+                    updateFocusStyle(prev);
+                    updateFocusStyle(index);
+                }
                 handleAction(index);
             }
         });
@@ -179,8 +183,12 @@ public final class WifiPairingView extends WatchOverlayView {
         btn.setOnClickListener(new OnClickListener() {
             @Override
             public void onClick(View v) {
-                focusedIndex = index;
-                updateFocusStyles();
+                if (index != focusedIndex) {
+                    int prev = focusedIndex;
+                    focusedIndex = index;
+                    updateFocusStyle(prev);
+                    updateFocusStyle(index);
+                }
                 handleAction(index);
             }
         });
@@ -195,9 +203,13 @@ public final class WifiPairingView extends WatchOverlayView {
         clearDigits();
         busy = false;
         showingError = false;
+        int prev = focusedIndex;
         focusedIndex = FOCUS_KEY_1;
         setHint(WatchStrings.pairingHintDefault(), false);
-        updateFocusStyles();
+        if (prev != focusedIndex) {
+            updateFocusStyle(prev);
+            updateFocusStyle(focusedIndex);
+        }
         scrollFocusedItemIntoView();
     }
 
@@ -266,10 +278,12 @@ public final class WifiPairingView extends WatchOverlayView {
         if (next < 0) next = 0;
         if (next >= FOCUS_COUNT) next = FOCUS_COUNT - 1;
         if (next != focusedIndex) {
+            int prev = focusedIndex;
             focusedIndex = next;
-            updateFocusStyles();
+            updateFocusStyle(prev);
+            updateFocusStyle(next);
+            scrollFocusedItemIntoView();
         }
-        scrollFocusedItemIntoView();
     }
 
     public void activateFocusedItem() {
@@ -358,15 +372,20 @@ public final class WifiPairingView extends WatchOverlayView {
         codeDisplayView.setText(sb.toString());
     }
 
+    private void updateFocusStyle(int index) {
+        if (index < 0 || index >= FOCUS_COUNT) return;
+        TextView target = focusTargets[index];
+        if (target == null) return;
+        boolean selected = (index == focusedIndex);
+        applyFocusBackground(target, 8f, selected);
+        if (index == FOCUS_BTN_USB || index == FOCUS_BTN_BACK) {
+            target.setTextColor(selected ? FG_PRIMARY : FG_SUB);
+        }
+    }
+
     private void updateFocusStyles() {
         for (int i = 0; i < FOCUS_COUNT; i++) {
-            TextView target = focusTargets[i];
-            if (target == null) continue;
-            boolean selected = (i == focusedIndex);
-            applyFocusBackground(target, 8f, selected);
-            if (i == FOCUS_BTN_USB || i == FOCUS_BTN_BACK) {
-                target.setTextColor(selected ? FG_PRIMARY : FG_SUB);
-            }
+            updateFocusStyle(i);
         }
     }
 
