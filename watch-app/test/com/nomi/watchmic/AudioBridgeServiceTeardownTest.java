@@ -1,6 +1,9 @@
 package com.nomi.watchmic;
 
+import android.content.Context;
 import android.content.Intent;
+import android.hardware.Sensor;
+import android.hardware.SensorManager;
 import android.media.AudioManager;
 import android.media.AudioRecord;
 import android.media.AudioTrack;
@@ -9,6 +12,7 @@ import android.net.Credentials;
 import android.net.LocalServerSocket;
 import android.net.LocalSocket;
 import android.net.wifi.WifiManager;
+import android.os.HandlerThread;
 import android.os.PowerManager;
 import android.os.Process;
 
@@ -54,6 +58,7 @@ public class AudioBridgeServiceTeardownTest {
         testTrackedAudioRecordStopUnblocksCaptureInStreamAndWifi();
         testMainThreadStopAndDestroyCloseImmediatelyWithoutCrossSessionRace();
         testUsbPeerPreemptionStopsRecorderAndBoundsJoin();
+        testOnDestroyUnregistersSensorsAndTerminatesSensorHandlerThread();
         System.out.println("ALL TESTS PASSED");
     }
 
@@ -886,6 +891,60 @@ public class AudioBridgeServiceTeardownTest {
             try { peer2ToWatch.close(); } catch (IOException ignored) {}
             service.onDestroy();
             ((ExecutorService) TestSupport.getField(service, "controlExecutor")).awaitTermination(5, TimeUnit.SECONDS);
+        }
+    }
+
+    private static void testOnDestroyUnregistersSensorsAndTerminatesSensorHandlerThread() throws Exception {
+        final SensorManager fakeSm = new SensorManager();
+        fakeSm.lightWakeSensor = new Sensor(Sensor.TYPE_LIGHT, true);
+        fakeSm.pressureSensor = new Sensor(Sensor.TYPE_PRESSURE, false);
+
+        AudioBridgeService service = new AudioBridgeService() {
+            @Override
+            public Object getSystemService(String name) {
+                if (Context.SENSOR_SERVICE.equals(name)) {
+                    return fakeSm;
+                }
+                return super.getSystemService(name);
+            }
+        };
+
+        try {
+            service.onCreate();
+            service.startPresenceLightMonitor();
+            service.startBarometerMonitor();
+
+            HandlerThread sensorThread = (HandlerThread) TestSupport.getField(service, "sensorHandlerThread");
+            TestSupport.assertTrue("sensorHandlerThread must be created and alive",
+                    sensorThread != null && sensorThread.isAlive());
+            TestSupport.assertEquals("Both light and barometer listeners must be registered",
+                    2, fakeSm.registeredListeners.size());
+
+            long startNs = System.nanoTime();
+            service.onDestroy();
+            long wallMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNs);
+
+            TestSupport.assertTrue("onDestroy() with active sensors must return in < 50 ms, was " + wallMs + " ms",
+                    wallMs < 50L);
+            TestSupport.assertTrue("onDestroy() must unregister both sensor listeners",
+                    fakeSm.registeredListeners.isEmpty() && fakeSm.unregisterCalls == 2);
+            TestSupport.assertTrue("onDestroy() must clear sensorHandlerThread and sensorHandler references",
+                    TestSupport.getField(service, "sensorHandlerThread") == null
+                            && TestSupport.getField(service, "sensorHandler") == null);
+
+            sensorThread.join(2000L);
+            TestSupport.assertTrue("sensorHandlerThread must terminate cleanly after quitSafely()",
+                    !sensorThread.isAlive());
+
+            ExecutorService exec = (ExecutorService) TestSupport.getField(service, "controlExecutor");
+            TestSupport.assertTrue("controlExecutor must terminate cleanly", exec.awaitTermination(5, TimeUnit.SECONDS));
+            System.out.println("PASS testOnDestroyUnregistersSensorsAndTerminatesSensorHandlerThread (onDestroy=" + wallMs + " ms)");
+        } finally {
+            ExecutorService exec = (ExecutorService) TestSupport.getField(service, "controlExecutor");
+            if (!exec.isShutdown()) {
+                service.onDestroy();
+                exec.awaitTermination(5, TimeUnit.SECONDS);
+            }
         }
     }
 

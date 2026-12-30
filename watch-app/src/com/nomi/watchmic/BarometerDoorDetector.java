@@ -54,6 +54,14 @@ public final class BarometerDoorDetector {
     private long freezeStartMs = 0L;
     private double pulsePeakDeltaPa = 0.0;
 
+    // Interval-keyed decay factor cache (skips Math.exp() on steady 40 ms barometer ticks)
+    private long cachedDtMs = -1L;
+    private double cachedFastAlpha = 0.0;
+    private boolean cachedSteadyAlphasValid = false;
+    private double cachedBaseAlpha = 0.0;
+    private double cachedNoiseAlpha = 0.0;
+    private int expComputeCount = 0;
+
     public BarometerDoorDetector() {
         this(DEFAULT_MIN_THRESHOLD_PA, DEFAULT_SNR_MULTIPLIER, DEFAULT_WARMUP_MS,
                 DEFAULT_COOLDOWN_MS, DEFAULT_CONFIRM_SAMPLES);
@@ -82,7 +90,17 @@ public final class BarometerDoorDetector {
         fastPa = 0.0;
         noiseMadPa = DEFAULT_NOISE_FLOOR_PA;
         freezeStartMs = 0L;
+        cachedDtMs = -1L;
+        cachedFastAlpha = 0.0;
+        cachedSteadyAlphasValid = false;
+        cachedBaseAlpha = 0.0;
+        cachedNoiseAlpha = 0.0;
+        expComputeCount = 0;
         resetCandidate();
+    }
+
+    synchronized int getExpComputeCountForTest() {
+        return expComputeCount;
     }
 
     private void resetCandidate() {
@@ -130,12 +148,19 @@ public final class BarometerDoorDetector {
             return null;
         }
 
-        double dtSec = Math.max(0.005, (nowMs - lastSampleMs) / 1000.0);
+        long dtMs = nowMs - lastSampleMs;
+        double dtSec = Math.max(0.005, dtMs / 1000.0);
         lastSampleMs = nowMs;
         warmupSampleCount++;
 
         // Light 2-sample smoothing (tau=0.06s) suppresses single-sample quantization spikes
-        double fastAlpha = 1.0 - Math.exp(-dtSec / 0.06);
+        if (dtMs != cachedDtMs) {
+            cachedDtMs = dtMs;
+            cachedFastAlpha = 1.0 - Math.exp(-dtSec / 0.06);
+            expComputeCount++;
+            cachedSteadyAlphasValid = false;
+        }
+        double fastAlpha = cachedFastAlpha;
         fastPa += (pressurePa - fastPa) * fastAlpha;
 
         double deltaPa = fastPa - baselinePa;
@@ -148,9 +173,11 @@ public final class BarometerDoorDetector {
         if (!warmedUp) {
             // Fast baseline convergence during warmup
             double warmAlpha = 1.0 - Math.exp(-dtSec / 0.8);
+            expComputeCount++;
             baselinePa += (pressurePa - baselinePa) * warmAlpha;
             double rawErr = Math.abs(pressurePa - baselinePa);
             double noiseAlpha = 1.0 - Math.exp(-dtSec / 2.0);
+            expComputeCount++;
             noiseMadPa = clampNoise(noiseMadPa + (rawErr - noiseMadPa) * noiseAlpha);
             resetCandidate();
             return null;
@@ -161,6 +188,7 @@ public final class BarometerDoorDetector {
         boolean inCooldown = (nowMs - lastTriggerMs) < cooldownMs;
         if (inCooldown) {
             double recoverAlpha = 1.0 - Math.exp(-dtSec / 0.5);
+            expComputeCount++;
             baselinePa += (fastPa - baselinePa) * recoverAlpha;
             freezeStartMs = 0L;
             resetCandidate();
@@ -175,14 +203,21 @@ public final class BarometerDoorDetector {
             }
             if ((nowMs - freezeStartMs) > 1500L) {
                 double reanchorAlpha = 1.0 - Math.exp(-dtSec / 1.0);
+                expComputeCount++;
                 baselinePa += (fastPa - baselinePa) * reanchorAlpha;
             }
         } else {
             freezeStartMs = 0L;
-            double baseAlpha = 1.0 - Math.exp(-dtSec / 6.0);
+            if (!cachedSteadyAlphasValid) {
+                cachedBaseAlpha = 1.0 - Math.exp(-dtSec / 6.0);
+                cachedNoiseAlpha = 1.0 - Math.exp(-dtSec / 10.0);
+                expComputeCount += 2;
+                cachedSteadyAlphasValid = true;
+            }
+            double baseAlpha = cachedBaseAlpha;
             baselinePa += (pressurePa - baselinePa) * baseAlpha;
             double rawErr = Math.abs(pressurePa - baselinePa);
-            double noiseAlpha = 1.0 - Math.exp(-dtSec / 10.0);
+            double noiseAlpha = cachedNoiseAlpha;
             noiseMadPa = clampNoise(noiseMadPa + (rawErr - noiseMadPa) * noiseAlpha);
         }
 
