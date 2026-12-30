@@ -43,9 +43,39 @@ public class ModePickerViewTest {
         return (TextView) headerRow.getChildAt(1);
     }
 
+    private static TextView findTitleView(ModePickerView view) {
+        LinearLayout headerRow = (LinearLayout) getContentContainer(view).getChildAt(0);
+        return (TextView) headerRow.getChildAt(0);
+    }
+
+    private static TextView findModesSectionHeader(ModePickerView view) {
+        // Children: 0=headerRow, 1=modesSection, 2..5=cards, 6=divider, 7=settingsSection,
+        // 8=keepScreenOnView, 9=wifiUnpairView, 10=langChipView, 11=gestureFooter
+        return (TextView) getContentContainer(view).getChildAt(1);
+    }
+
+    private static LinearLayout findModeCard(ModePickerView view, int cardIdx) {
+        return (LinearLayout) getContentContainer(view).getChildAt(2 + cardIdx);
+    }
+
+    private static TextView findSettingsSectionHeader(ModePickerView view) {
+        return (TextView) getContentContainer(view).getChildAt(7);
+    }
+
     private static TextView findKeepScreenOnChip(ModePickerView view) {
-        // Children of contentContainer: 0=headerRow, 1..4=cards, 5=keepScreenOnView, 6=gestureFooter
-        return (TextView) getContentContainer(view).getChildAt(5);
+        return (TextView) getContentContainer(view).getChildAt(8);
+    }
+
+    private static TextView findWifiChip(ModePickerView view) {
+        return (TextView) getContentContainer(view).getChildAt(9);
+    }
+
+    private static TextView findLangChip(ModePickerView view) {
+        return (TextView) getContentContainer(view).getChildAt(10);
+    }
+
+    private static TextView findGestureFooter(ModePickerView view) {
+        return (TextView) getContentContainer(view).getChildAt(11);
     }
 
     private static void testSkinChipDimensionsAndLabel() {
@@ -65,11 +95,24 @@ public class ModePickerViewTest {
         TestSupport.assertEquals("Bloub Cloud chip label uses swap arrow + Skin.BLOUB_CLOUD.label",
                 "⇄ " + Skin.BLOUB_CLOUD.label, chip.getText().toString());
 
-        // Verify Mode.WIFI card subtitle uses accurate echo interlock copy
-        LinearLayout wifiCard = (LinearLayout) getContentContainer(view).getChildAt(2);
+        // Verify header title stays single-line with END ellipsize and section headers separate Modes from Settings
+        TextView titleView = findTitleView(view);
+        TestSupport.assertTrue("titleView is single-line", titleView.isSingleLine());
+        TestSupport.assertEquals("titleView uses END ellipsize", TextUtils.TruncateAt.END, titleView.getEllipsize());
+        TestSupport.assertEquals("ZH modes section header", "模式", findModesSectionHeader(view).getText().toString());
+        TestSupport.assertEquals("ZH settings section header", "设置", findSettingsSectionHeader(view).getText().toString());
+
+        // Verify gestureFooter wraps up to 2 lines with END ellipsize
+        TextView gestureFooter = findGestureFooter(view);
+        TestSupport.assertTrue("gestureFooter allows multi-line wrapping", !gestureFooter.isSingleLine());
+        TestSupport.assertEquals("gestureFooter maxLines is 2", 2, gestureFooter.getMaxLines());
+        TestSupport.assertEquals("gestureFooter uses END ellipsize", TextUtils.TruncateAt.END, gestureFooter.getEllipsize());
+
+        // Verify Mode.WIFI card subtitle uses plain no-echo copy
+        LinearLayout wifiCard = findModeCard(view, 1);
         TextView wifiSubtitle = (TextView) wifiCard.getChildAt(1);
-        TestSupport.assertEquals("Mode.WIFI card subtitle uses echo interlock copy",
-                "双向听+说 · 防回声互锁", wifiSubtitle.getText().toString());
+        TestSupport.assertEquals("Mode.WIFI card subtitle uses plain no-echo copy",
+                "双向听+说 · 防回声", wifiSubtitle.getText().toString());
     }
 
     private static void testCrownFocusTraversalAndActivation() {
@@ -194,38 +237,46 @@ public class ModePickerViewTest {
             }
         };
         final int[] unpairCalls = new int[]{0};
+        final int[] pairCalls = new int[]{0};
         view.setOnWifiUnpairListener(() -> unpairCalls[0]++);
+        view.setOnWifiPairListener(() -> pairCalls[0]++);
 
-        // wifiUnpairView sits at index 6, langChipView at index 7, gestureFooter at index 8
-        TextView unpairView = (TextView) getContentContainer(view).getChildAt(6);
-        TextView gestureFooter = (TextView) getContentContainer(view).getChildAt(8);
-        TestSupport.assertEquals("unpaired status label", "Wi-Fi 未配对 · 插 USB 自动配对", unpairView.getText().toString());
+        TextView unpairView = findWifiChip(view);
+        TextView gestureFooter = findGestureFooter(view);
+        TestSupport.assertEquals("unpaired status label", "配对 Wi-Fi · 配对码或 USB", unpairView.getText().toString());
         TestSupport.assertTrue("gestureFooter sits below wifiUnpairView and langChipView",
                 gestureFooter.getText().toString().contains("表冠"));
         TestSupport.assertTrue("wifiUnpairView minHeight >= 38dp (76px at 2.0x)", unpairView.getMinHeight() >= 76);
         TestSupport.assertEquals("wifiUnpairView enables END ellipsize", TextUtils.TruncateAt.END, unpairView.getEllipsize());
+        TestSupport.assertTrue("wifiUnpairView is clickable when unpaired with pair listener", unpairView.isClickable());
         TestSupport.assertTrue("WIFI card shows 需配对 badge when unpaired", view.isWifiPairBadgeVisible(Mode.WIFI));
         TestSupport.assertTrue("WIFI_MIC card shows 需配对 badge when unpaired", view.isWifiPairBadgeVisible(Mode.WIFI_MIC));
 
-        // When unpaired, crown focus MUST NOT reach FOCUS_WIFI_UNPAIR (skips directly to FOCUS_LANGUAGE)
+        // When unpaired with OnWifiPairListener, crown focus reaches FOCUS_WIFI_UNPAIR and activates pairing
         view.setFocusedMode(Mode.BLUETOOTH);
         view.moveFocus(1); // index 5: keepScreenOn
-        view.moveFocus(1); // must skip index 6 and land on index 7 (FOCUS_LANGUAGE)
-        TestSupport.assertEquals("unpaired crown focus skips FOCUS_WIFI_UNPAIR",
+        view.moveFocus(1); // index 6: FOCUS_WIFI_UNPAIR (actionable Pair Wi-Fi)
+        TestSupport.assertEquals("unpaired crown focus reaches FOCUS_WIFI_UNPAIR",
+                ModePickerView.FOCUS_WIFI_UNPAIR, view.getFocusedIndex());
+        view.activateFocusedItem();
+        TestSupport.assertEquals("unpaired activation invokes pair listener once", 1, pairCalls[0]);
+        TestSupport.assertEquals("unpaired activation does not invoke unpair", 0, unpairCalls[0]);
+        TestSupport.assertTrue("tapping unpaired wifiUnpairView invokes pair listener", unpairView.performClick());
+        TestSupport.assertEquals("tap invokes pair listener second time", 2, pairCalls[0]);
+
+        view.moveFocus(1); // index 7: FOCUS_LANGUAGE
+        TestSupport.assertEquals("moving down from FOCUS_WIFI_UNPAIR lands on FOCUS_LANGUAGE",
                 ModePickerView.FOCUS_LANGUAGE, view.getFocusedIndex());
-        view.moveFocus(-1); // back to index 5: keepScreenOn
-        TestSupport.assertEquals("moving up from FOCUS_LANGUAGE skips FOCUS_WIFI_UNPAIR to keepScreenOn",
+        view.moveFocus(-1); // index 6: FOCUS_WIFI_UNPAIR
+        view.moveFocus(-1); // index 5: keepScreenOn
+        TestSupport.assertEquals("moving up from FOCUS_WIFI_UNPAIR lands on keepScreenOn",
                 ModePickerView.FOCUS_KEEP_SCREEN_ON, view.getFocusedIndex());
 
-        // Activating while on keepScreenOn does not fire unpair callback
-        view.activateFocusedItem();
-        TestSupport.assertEquals("unpaired activation does not invoke unpair", 0, unpairCalls[0]);
-
-        // Set paired -> label shows short key fingerprint, hides 需配对 badges, and focus can reach FOCUS_WIFI_UNPAIR
+        // Set paired -> plain label without raw 8-hex key ID, hides 需配对 badges, and focus reaches FOCUS_WIFI_UNPAIR
         view.setWifiPaired(true, "630DCD29");
         TestSupport.assertTrue("WIFI card hides 需配对 badge when paired", !view.isWifiPairBadgeVisible(Mode.WIFI));
         TestSupport.assertTrue("WIFI_MIC card hides 需配对 badge when paired", !view.isWifiPairBadgeVisible(Mode.WIFI_MIC));
-        TestSupport.assertEquals("paired status label includes keyId", "Wi-Fi 密钥 630DCD29 · 取消配对",
+        TestSupport.assertEquals("paired status label omits raw 8-hex keyId", "Wi-Fi 已配对 · 取消配对",
                 unpairView.getText().toString());
         view.moveFocus(1); // index 6: wifiUnpair
         TestSupport.assertEquals("focus reaches FOCUS_WIFI_UNPAIR when paired",
@@ -242,7 +293,7 @@ public class ModePickerViewTest {
         // Moving focus away disarms safely
         view.moveFocus(-1);
         TestSupport.assertTrue("moving focus away disarms unpair", !view.isWifiUnpairArmed());
-        TestSupport.assertEquals("normal label restored after disarm", "Wi-Fi 密钥 630DCD29 · 取消配对",
+        TestSupport.assertEquals("normal label restored after disarm", "Wi-Fi 已配对 · 取消配对",
                 unpairView.getText().toString());
 
         // Arm again, let 4s expire -> must not invoke unpair on next tap (re-arms instead)
@@ -261,10 +312,12 @@ public class ModePickerViewTest {
         TestSupport.assertEquals("second activation within 4s invokes unpair once", 1, unpairCalls[0]);
         TestSupport.assertTrue("disarmed after confirming unpair", !view.isWifiUnpairArmed());
 
-        // Becoming unpaired while focused clamps focus back to FOCUS_KEEP_SCREEN_ON
+        // Becoming unpaired while pair listener is attached keeps focus on FOCUS_WIFI_UNPAIR
         view.setWifiPaired(false, "");
-        TestSupport.assertEquals("unpairing clamps focus away from FOCUS_WIFI_UNPAIR",
-                ModePickerView.FOCUS_KEEP_SCREEN_ON, view.getFocusedIndex());
+        TestSupport.assertEquals("unpairing keeps focus on FOCUS_WIFI_UNPAIR when pair listener is attached",
+                ModePickerView.FOCUS_WIFI_UNPAIR, view.getFocusedIndex());
+        TestSupport.assertTrue("wifiUnpairView stays clickable when unpaired with pair listener",
+                unpairView.isClickable());
     }
 
     private static void testKeepScreenOnDimensionsUsbLabelAndSetFocusedIndex() {
@@ -335,13 +388,15 @@ public class ModePickerViewTest {
         final List<WatchStrings.LangPref> events = new ArrayList<>();
         view.setOnLanguageChangedListener(events::add);
 
-        LinearLayout container = getContentContainer(view);
-        LinearLayout headerRow = (LinearLayout) container.getChildAt(0);
-        TextView titleView = (TextView) headerRow.getChildAt(0);
-        TextView langChip = (TextView) container.getChildAt(7);
+        TextView titleView = findTitleView(view);
+        TextView modesSection = findModesSectionHeader(view);
+        TextView settingsSection = findSettingsSectionHeader(view);
+        TextView langChip = findLangChip(view);
         TextView keepChip = findKeepScreenOnChip(view);
 
         TestSupport.assertEquals("EN title", "Audio Mode", titleView.getText().toString());
+        TestSupport.assertEquals("EN modes section", "MODES", modesSection.getText().toString());
+        TestSupport.assertEquals("EN settings section", "SETTINGS", settingsSection.getText().toString());
         TestSupport.assertEquals("EN keepScreenOn", "Screen On: Off", keepChip.getText().toString());
         TestSupport.assertEquals("EN langChip label", "Lang: English", langChip.getText().toString());
         TestSupport.assertTrue("langChip minHeight >= 36dp (72px at 2.0x)", langChip.getMinHeight() >= 72);
@@ -352,6 +407,8 @@ public class ModePickerViewTest {
         TestSupport.assertEquals("1 language change event", 1, events.size());
         TestSupport.assertEquals("cycled to ZH", WatchStrings.LangPref.ZH, events.get(0));
         TestSupport.assertEquals("ZH title refreshed immediately", "音频模式", titleView.getText().toString());
+        TestSupport.assertEquals("ZH modes section refreshed immediately", "模式", modesSection.getText().toString());
+        TestSupport.assertEquals("ZH settings section refreshed immediately", "设置", settingsSection.getText().toString());
         TestSupport.assertEquals("ZH keepScreenOn refreshed immediately", "常亮: 关", keepChip.getText().toString());
         TestSupport.assertEquals("ZH langChip label", "语言: 中文", langChip.getText().toString());
 
@@ -378,15 +435,14 @@ public class ModePickerViewTest {
         view.setWifiPaired(true, "630DCD29");
 
         ScrollView scroll = (ScrollView) view.getChildAt(0);
-        LinearLayout container = getContentContainer(view);
         TextView skinChip = findSkinChip(view);
-        View card0 = container.getChildAt(1);
-        View card1 = container.getChildAt(2);
-        View card2 = container.getChildAt(3);
-        View card3 = container.getChildAt(4);
+        View card0 = findModeCard(view, 0);
+        View card1 = findModeCard(view, 1);
+        View card2 = findModeCard(view, 2);
+        View card3 = findModeCard(view, 3);
         TextView keepChip = findKeepScreenOnChip(view);
-        TextView unpairChip = (TextView) container.getChildAt(6);
-        TextView langChip = (TextView) container.getChildAt(7);
+        TextView unpairChip = findWifiChip(view);
+        TextView langChip = findLangChip(view);
 
         View[] allFocusViews = new View[]{skinChip, card0, card1, card2, card3, keepChip, unpairChip, langChip};
         GradientDrawable[] initialDrawables = new GradientDrawable[allFocusViews.length];

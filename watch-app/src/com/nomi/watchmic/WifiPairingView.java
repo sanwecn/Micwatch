@@ -2,6 +2,7 @@ package com.nomi.watchmic;
 
 import android.content.Context;
 import android.graphics.Typeface;
+import android.text.TextUtils;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
@@ -86,7 +87,9 @@ public final class WifiPairingView extends WatchOverlayView {
         hintView.setTextColor(FG_SUB);
         hintView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f);
         hintView.setGravity(Gravity.CENTER);
-        hintView.setSingleLine(true);
+        hintView.setSingleLine(false);
+        hintView.setMaxLines(2);
+        hintView.setEllipsize(TextUtils.TruncateAt.END);
         LayoutParams hintLp = new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT);
         hintLp.bottomMargin = dp(4f);
         contentContainer.addView(hintView, hintLp);
@@ -254,6 +257,14 @@ public final class WifiPairingView extends WatchOverlayView {
         return showingError;
     }
 
+    public boolean isBusy() {
+        return busy;
+    }
+
+    TextView getHintViewForTest() {
+        return hintView;
+    }
+
     TextView[] getFocusTargetsForTest() {
         return focusTargets;
     }
@@ -277,6 +288,22 @@ public final class WifiPairingView extends WatchOverlayView {
     }
 
     private void handleAction(int index) {
+        if (index == FOCUS_BTN_USB) {
+            busy = false;
+            clearDigits();
+            if (listener != null) {
+                listener.onSwitchToUsb();
+            }
+            return;
+        }
+        if (index == FOCUS_BTN_BACK) {
+            busy = false;
+            clearDigits();
+            if (listener != null) {
+                listener.onCancel();
+            }
+            return;
+        }
         if (busy) return;
         if (index >= 0 && index <= 8) {
             appendDigit((char) ('1' + index));
@@ -286,16 +313,6 @@ public final class WifiPairingView extends WatchOverlayView {
             deleteLastDigit();
         } else if (index == FOCUS_KEY_CONFIRM) {
             submitCode();
-        } else if (index == FOCUS_BTN_USB) {
-            clearDigits();
-            if (listener != null) {
-                listener.onSwitchToUsb();
-            }
-        } else if (index == FOCUS_BTN_BACK) {
-            clearDigits();
-            if (listener != null) {
-                listener.onCancel();
-            }
         }
     }
 
@@ -327,7 +344,6 @@ public final class WifiPairingView extends WatchOverlayView {
             return;
         }
         char[] copy = Arrays.copyOf(digits, digitCount);
-        clearDigits();
         if (listener != null) {
             try {
                 listener.onPairingCodeSubmitted(copy);

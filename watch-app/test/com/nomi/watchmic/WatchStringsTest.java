@@ -24,6 +24,7 @@ public class WatchStringsTest {
             testPrefParsingAndCycle();
             testLocaleResolution();
             testDualLanguageStringsAndZeroCjkInEnglish();
+            testPlainLanguageStringsAndSectionHeaders();
             System.out.println("WatchStringsTest: all " + TestSupport.passedCount() + " assertions passed.");
         } finally {
             WatchStrings.setLanguagePref(WatchStrings.LangPref.AUTO);
@@ -129,6 +130,8 @@ public class WatchStringsTest {
         // Picker, Face, Pairing, HUD
         String[] enSamples = new String[]{
                 WatchStrings.pickerTitle(en),
+                WatchStrings.pickerSectionModes(en),
+                WatchStrings.pickerSectionSettings(en),
                 WatchStrings.badgeNeedsPair(en),
                 WatchStrings.keepScreenOnLabel(true, false, en),
                 WatchStrings.keepScreenOnLabel(false, true, en),
@@ -162,5 +165,40 @@ public class WatchStringsTest {
         for (String s : enSamples) {
             TestSupport.assertTrue("EN sample non-empty and zero CJK: " + s, s != null && !s.isEmpty() && !containsCjk(s));
         }
+    }
+
+    private static void testPlainLanguageStringsAndSectionHeaders() {
+        WatchStrings.Lang en = WatchStrings.Lang.EN;
+        WatchStrings.Lang zh = WatchStrings.Lang.ZH;
+
+        TestSupport.assertEquals("EN modes section header", "MODES", WatchStrings.pickerSectionModes(en));
+        TestSupport.assertEquals("ZH modes section header", "模式", WatchStrings.pickerSectionModes(zh));
+        TestSupport.assertEquals("EN settings section header", "SETTINGS", WatchStrings.pickerSectionSettings(en));
+        TestSupport.assertEquals("ZH settings section header", "设置", WatchStrings.pickerSectionSettings(zh));
+
+        TestSupport.assertEquals("EN WIFI subtitle plain language", "2-way talk · No echo", WatchStrings.modeSubtitle(Mode.WIFI, en));
+        TestSupport.assertEquals("ZH WIFI subtitle plain language", "双向听+说 · 防回声", WatchStrings.modeSubtitle(Mode.WIFI, zh));
+        TestSupport.assertTrue("EN WIFI subtitle omits Echo interlock",
+                !WatchStrings.modeSubtitle(Mode.WIFI, en).contains("Echo interlock"));
+
+        String enPaired = WatchStrings.wifiKeyPaired("AABBCCDD", en);
+        String zhPaired = WatchStrings.wifiKeyPaired("AABBCCDD", zh);
+        TestSupport.assertTrue("EN paired picker label omits raw 8-hex key ID", !enPaired.contains("AABBCCDD"));
+        TestSupport.assertTrue("ZH paired picker label omits raw 8-hex key ID", !zhPaired.contains("AABBCCDD"));
+        TestSupport.assertEquals("EN paired picker label", "Wi-Fi Paired · Unpair", enPaired);
+        TestSupport.assertEquals("ZH paired picker label", "Wi-Fi 已配对 · 取消配对", zhPaired);
+
+        TestSupport.assertEquals("EN unpaired picker label", "Pair Wi-Fi · Code or USB", WatchStrings.wifiUnpairedHint(en));
+        TestSupport.assertEquals("ZH unpaired picker label", "配对 Wi-Fi · 配对码或 USB", WatchStrings.wifiUnpairedHint(zh));
+
+        TestSupport.assertTrue("EN pairing busy hint avoids cryptographic jargon",
+                !WatchStrings.pairingHintDeriving(en).contains("Deriving encryption key"));
+        TestSupport.assertTrue("ZH pairing busy hint avoids cryptographic jargon",
+                !WatchStrings.pairingHintDeriving(zh).contains("派生加密密钥"));
+
+        TestSupport.assertTrue("EN audio error title avoids Audio Init Failed",
+                !WatchStrings.errorTitle(BridgeError.AUDIO_INIT_FAILED, en).contains("Audio Init Failed"));
+        TestSupport.assertTrue("EN network error message avoids port init failed",
+                !WatchStrings.errorMessage(BridgeError.NETWORK_BIND_FAILED, en).contains("port init failed"));
     }
 }

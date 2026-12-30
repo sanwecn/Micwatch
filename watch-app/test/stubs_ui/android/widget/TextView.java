@@ -11,6 +11,7 @@ public class TextView extends View {
     private int minHeight;
     private int minWidth;
     private boolean singleLine;
+    private int maxLines = Integer.MAX_VALUE;
     private TextUtils.TruncateAt ellipsize;
     public int setTextCount = 0;
 
@@ -33,6 +34,8 @@ public class TextView extends View {
     public TextUtils.TruncateAt getEllipsize() { return ellipsize; }
     public void setSingleLine(boolean singleLine) { this.singleLine = singleLine; }
     public boolean isSingleLine() { return singleLine; }
+    public void setMaxLines(int maxLines) { this.maxLines = maxLines; }
+    public int getMaxLines() { return maxLines; }
     public void setMinHeight(int minPixels) { this.minHeight = minPixels; }
     public int getMinHeight() { return minHeight; }
     public void setMinWidth(int minPixels) { this.minWidth = minPixels; }

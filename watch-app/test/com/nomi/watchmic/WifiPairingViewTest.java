@@ -2,6 +2,7 @@ package com.nomi.watchmic;
 
 import android.content.Context;
 import android.graphics.drawable.GradientDrawable;
+import android.text.TextUtils;
 import android.widget.ScrollView;
 import android.widget.TextView;
 
@@ -19,6 +20,8 @@ public class WifiPairingViewTest {
         testDigitEntryValidationAndSubmit();
         testDeleteAndBufferZeroing();
         testCrownNavigationUsbFallbackAndCancel();
+        testBusyAllowsCancelAndUsbWhileBlockingDigits();
+        testHintMultiLineConfiguration();
         testTouchTargetHeights();
         testEnglishPairingLabelsAndRefresh();
         testDrawableReuseZeroAllocationsAndBoundaryScrolls();
@@ -104,17 +107,39 @@ public class WifiPairingViewTest {
         TestSupport.assertEquals("6 digits entered", 6, view.getDigitCount());
         TestSupport.assertEquals("full displayed code", "4 8 2  9 1 5", view.getDisplayedCodeText().toString());
 
-        // Confirm submits "482915", zeroes internal digits and zeroes passed char[] after callback
+        // Confirm submits "482915", retains internal digits for single-digit retry on error,
+        // and zeroes the passed char[] copy immediately after callback
         focusIndex(view, WifiPairingView.FOCUS_KEY_CONFIRM);
         view.activateFocusedItem();
         TestSupport.assertEquals("submitting 6 digits invokes callback once", 1, submitted.size());
         TestSupport.assertEquals("submitted code matches", "482915", submitted.get(0));
-        TestSupport.assertEquals("digit buffer cleared after submit", 0, view.getDigitCount());
-        TestSupport.assertEquals("display reset after submit", "_ _ _  _ _ _", view.getDisplayedCodeText().toString());
+        TestSupport.assertEquals("digit buffer retained after submit", 6, view.getDigitCount());
+        TestSupport.assertEquals("display retains entered digits after submit", "4 8 2  9 1 5", view.getDisplayedCodeText().toString());
         TestSupport.assertTrue("captured char[] buffer is zeroed after callback", capturedRef[0] != null);
         for (char c : capturedRef[0]) {
             TestSupport.assertEquals("zeroed char", '\0', c);
         }
+
+        // Validation error keeps digits editable: one backspace + new digit retries cleanly
+        view.showValidationError(WatchStrings.pairingErrInvalidCode());
+        TestSupport.assertTrue("validation error shown after failed submit", view.isShowingError());
+        TestSupport.assertEquals("all 6 digits remain visible after validation error", 6, view.getDigitCount());
+        focusIndex(view, WifiPairingView.FOCUS_KEY_DELETE);
+        view.activateFocusedItem();
+        TestSupport.assertEquals("single backspace removes only last digit", 5, view.getDigitCount());
+        TestSupport.assertEquals("display after single backspace", "4 8 2  9 1 _", view.getDisplayedCodeText().toString());
+        focusIndex(view, 6); // '7'
+        view.activateFocusedItem();
+        TestSupport.assertEquals("re-entered 6th digit displayed", "4 8 2  9 1 7", view.getDisplayedCodeText().toString());
+        focusIndex(view, WifiPairingView.FOCUS_KEY_CONFIRM);
+        view.activateFocusedItem();
+        TestSupport.assertEquals("retry invokes callback second time", 2, submitted.size());
+        TestSupport.assertEquals("retried code matches corrected digit", "482917", submitted.get(1));
+
+        // Explicit reset clears digits
+        view.reset();
+        TestSupport.assertEquals("reset clears retained digits", 0, view.getDigitCount());
+        TestSupport.assertEquals("display reset after reset()", "_ _ _  _ _ _", view.getDisplayedCodeText().toString());
     }
 
     private static void testDeleteAndBufferZeroing() {
@@ -174,6 +199,73 @@ public class WifiPairingViewTest {
         TestSupport.assertEquals("clamps at FOCUS_BTN_BACK", WifiPairingView.FOCUS_BTN_BACK, view.getFocusedIndex());
         view.activateFocusedItem();
         TestSupport.assertEquals("cancel callback invoked", 1, cancelCalls[0]);
+    }
+
+    private static void testBusyAllowsCancelAndUsbWhileBlockingDigits() {
+        Context ctx = new Context();
+        WifiPairingView view = new WifiPairingView(ctx);
+
+        final int[] submitCalls = new int[]{0};
+        final int[] usbCalls = new int[]{0};
+        final int[] cancelCalls = new int[]{0};
+        view.setListener(new WifiPairingView.Listener() {
+            @Override
+            public void onPairingCodeSubmitted(char[] codeDigits) {
+                submitCalls[0]++;
+            }
+
+            @Override
+            public void onSwitchToUsb() {
+                usbCalls[0]++;
+            }
+
+            @Override
+            public void onCancel() {
+                cancelCalls[0]++;
+            }
+        });
+
+        // Enter 123456 and set busy
+        for (int i = 0; i < 6; i++) {
+            focusIndex(view, i);
+            view.activateFocusedItem();
+        }
+        view.setBusy(true);
+        TestSupport.assertTrue("view reports busy", view.isBusy());
+
+        // Digit, delete, and confirm are blocked while busy
+        focusIndex(view, WifiPairingView.FOCUS_KEY_DELETE);
+        view.activateFocusedItem();
+        TestSupport.assertEquals("delete blocked while busy", 6, view.getDigitCount());
+        focusIndex(view, WifiPairingView.FOCUS_KEY_CONFIRM);
+        view.activateFocusedItem();
+        TestSupport.assertEquals("confirm blocked while busy", 0, submitCalls[0]);
+
+        // Back works immediately while busy, clears busy and digits, and invokes onCancel
+        focusIndex(view, WifiPairingView.FOCUS_BTN_BACK);
+        view.activateFocusedItem();
+        TestSupport.assertEquals("Back invokes onCancel while busy", 1, cancelCalls[0]);
+        TestSupport.assertTrue("Back clears busy flag", !view.isBusy());
+        TestSupport.assertEquals("Back clears digits", 0, view.getDigitCount());
+
+        // Enter digits, set busy again, and verify USB button works while busy
+        focusIndex(view, 0);
+        view.activateFocusedItem();
+        view.setBusy(true);
+        focusIndex(view, WifiPairingView.FOCUS_BTN_USB);
+        view.activateFocusedItem();
+        TestSupport.assertEquals("USB invokes onSwitchToUsb while busy", 1, usbCalls[0]);
+        TestSupport.assertTrue("USB clears busy flag", !view.isBusy());
+        TestSupport.assertEquals("USB clears digits", 0, view.getDigitCount());
+    }
+
+    private static void testHintMultiLineConfiguration() {
+        Context ctx = new Context();
+        WifiPairingView view = new WifiPairingView(ctx);
+        TextView hintView = view.getHintViewForTest();
+        TestSupport.assertTrue("hintView allows multi-line wrapping", !hintView.isSingleLine());
+        TestSupport.assertEquals("hintView maxLines is 2", 2, hintView.getMaxLines());
+        TestSupport.assertEquals("hintView uses END ellipsize", TextUtils.TruncateAt.END, hintView.getEllipsize());
     }
 
     private static void testTouchTargetHeights() {

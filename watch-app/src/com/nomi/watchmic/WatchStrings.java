@@ -192,7 +192,7 @@ public final class WatchStrings {
             case USB:
                 return isZh(lang) ? "有线 48kHz · 插线自动连" : "Wired 48kHz · Auto-connect";
             case WIFI:
-                return isZh(lang) ? "双向听+说 · 防回声互锁" : "2-way talk · Echo interlock";
+                return isZh(lang) ? "双向听+说 · 防回声" : "2-way talk · No echo";
             case WIFI_MIC:
                 return isZh(lang) ? "无外放 · 无线纯收音省电" : "Mic only · Battery saver";
             case BLUETOOTH:
@@ -221,6 +221,22 @@ public final class WatchStrings {
 
     public static String pickerTitle(Lang lang) {
         return isZh(lang) ? "音频模式" : "Audio Mode";
+    }
+
+    public static String pickerSectionModes() {
+        return pickerSectionModes(activeLang);
+    }
+
+    public static String pickerSectionModes(Lang lang) {
+        return isZh(lang) ? "模式" : "MODES";
+    }
+
+    public static String pickerSectionSettings() {
+        return pickerSectionSettings(activeLang);
+    }
+
+    public static String pickerSectionSettings(Lang lang) {
+        return isZh(lang) ? "设置" : "SETTINGS";
     }
 
     public static String badgeNeedsPair() {
@@ -260,10 +276,9 @@ public final class WatchStrings {
     }
 
     public static String wifiKeyPaired(String keyIdShort, Lang lang) {
-        String suffix = (keyIdShort == null || keyIdShort.isEmpty()) ? "" : (" " + keyIdShort);
         return isZh(lang)
-                ? ("Wi-Fi 密钥" + suffix + " · 取消配对")
-                : ("Wi-Fi Key" + suffix + " · Unpair");
+                ? "Wi-Fi 已配对 · 取消配对"
+                : "Wi-Fi Paired · Unpair";
     }
 
     public static String wifiUnpairedHint() {
@@ -272,8 +287,8 @@ public final class WatchStrings {
 
     public static String wifiUnpairedHint(Lang lang) {
         return isZh(lang)
-                ? "Wi-Fi 未配对 · 插 USB 自动配对"
-                : "Wi-Fi Unpaired · Plug USB";
+                ? "配对 Wi-Fi · 配对码或 USB"
+                : "Pair Wi-Fi · Code or USB";
     }
 
     public static String langChipLabel(LangPref pref) {
@@ -401,7 +416,7 @@ public final class WatchStrings {
     }
 
     public static String pairingHintDeriving(Lang lang) {
-        return isZh(lang) ? "正在派生加密密钥..." : "Deriving encryption key...";
+        return isZh(lang) ? "正在配对，请稍候..." : "Pairing, please wait...";
     }
 
     public static String pairingErrSixDigits() {
@@ -425,7 +440,7 @@ public final class WatchStrings {
     }
 
     public static String pairingErrInvalidCode(Lang lang) {
-        return isZh(lang) ? "配对码无效，请重试" : "Invalid code, retry";
+        return isZh(lang) ? "配对码无效，修改后重试" : "Code didn't match. Edit a digit and retry.";
     }
 
     public static String pairingErrCanceled() {
@@ -476,9 +491,9 @@ public final class WatchStrings {
             case BLUETOOTH_DISABLED:
                 return isZh(lang) ? "蓝牙未开启" : "Bluetooth Off";
             case AUDIO_INIT_FAILED:
-                return isZh(lang) ? "音频初始化失败" : "Audio Init Failed";
+                return isZh(lang) ? "无法启动音频" : "Audio Unavailable";
             case NETWORK_BIND_FAILED:
-                return isZh(lang) ? "网络端口占用" : "Network Port Busy";
+                return isZh(lang) ? "Wi-Fi 连接失败" : "Wi-Fi Connection Busy";
             default:
                 return "";
         }
@@ -509,8 +524,8 @@ public final class WatchStrings {
                         : "Mic or speaker unavailable, please retry";
             case NETWORK_BIND_FAILED:
                 return isZh(lang)
-                        ? "Wi-Fi 音频端口初始化失败，请重试"
-                        : "Wi-Fi audio port init failed, please retry";
+                        ? "Wi-Fi 音频暂时无法连接，请重试"
+                        : "Couldn't start Wi-Fi audio, please retry";
             default:
                 return "";
         }
