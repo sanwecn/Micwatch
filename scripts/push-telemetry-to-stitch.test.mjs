@@ -27,6 +27,23 @@ function createFakeStitchJs(baseDir, relParts = ['node_modules', '@google', 'sti
   return fullPath;
 }
 
+function cliFixture(tmpDir, code) {
+  const binDir = path.join(tmpDir, 'bin');
+  const stitchJs = createFakeStitchJs(binDir, undefined, code);
+  // Keep the subprocess away from the user's profile, npm prefix and Stitch credentials.
+  const env = { HOME: tmpDir, PATH: binDir };
+  let configRoot = path.join(tmpDir, '.config');
+  if (process.platform === 'win32') {
+    env.USERPROFILE = tmpDir;
+    env.APPDATA = path.join(tmpDir, 'Roaming');
+    env.LOCALAPPDATA = path.join(tmpDir, 'Local');
+    configRoot = env.APPDATA;
+  }
+  // Node-adjacent installations take precedence over PATH. Never run a real upload.
+  assert.equal(locateStitchJs({ env }), stitchJs);
+  return { env, appDir: path.join(configRoot, 'NomiWatchMic') };
+}
+
 test('validateIdentifier accepts valid UUIDs and Stitch resource IDs', () => {
   const validIds = [
     '99e359e4-4724-4360-bb4c-0edc1726944e',
@@ -143,14 +160,29 @@ test('locateStitchJs resolves stitch.js via PATH symlink and npm_config_prefix',
   const binDir = path.join(tmpDir, 'bin');
   fs.mkdirSync(binDir, { recursive: true });
   const targetStitch = createFakeStitchJs(tmpDir, ['pkg', 'dist', 'stitch.js']);
-  fs.symlinkSync(targetStitch, path.join(binDir, 'stitch'));
+  const shim = path.join(binDir, 'stitch');
+  let fsImpl = fs;
+  try {
+    fs.symlinkSync(targetStitch, shim);
+  } catch (err) {
+    if (process.platform !== 'win32' || err.code !== 'EPERM') throw err;
+    // Without file symlink privileges, resolve the same file through a real NTFS
+    // directory junction. Only adapt the extensionless shim lookup.
+    fs.symlinkSync(path.dirname(targetStitch), shim, 'junction');
+    fsImpl = Object.create(fs);
+    fsImpl.realpathSync = (p) => fs.realpathSync(p === shim ? path.join(p, 'stitch.js') : p);
+  }
 
-  const foundViaSymlink = locateStitchJs({
+  const linkOptions = {
     platform: 'linux',
     execPath: path.join(tmpDir, 'empty-node', 'node'),
     env: { PATH: binDir },
-  });
+    fsImpl,
+  };
+  const foundViaSymlink = locateStitchJs(linkOptions);
   assert.equal(foundViaSymlink, fs.realpathSync(targetStitch));
+  fs.unlinkSync(targetStitch);
+  assert.equal(locateStitchJs(linkOptions), null, 'must reject a missing link target');
 
   const prefixDir = path.join(tmpDir, 'prefix');
   const prefixStitch = createFakeStitchJs(prefixDir);
@@ -216,14 +248,10 @@ test('CLI rejects malicious workspaceId and savedContextId before executing stit
   t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
 
   const markerFile = path.join(tmpDir, 'stitch-was-invoked.txt');
-  const binDir = path.join(tmpDir, 'bin');
-  createFakeStitchJs(
-    binDir,
-    ['node_modules', '@google', 'stitch', 'dist', 'stitch.js'],
+  const { env, appDir } = cliFixture(
+    tmpDir,
     `import fs from 'node:fs'; fs.writeFileSync(${JSON.stringify(markerFile)}, 'ran');\n`,
   );
-
-  const env = { ...process.env, HOME: tmpDir, PATH: binDir };
 
   const badCases = [
     ['--dry-run', '--workspace', 'abc&whoami'],
@@ -247,7 +275,6 @@ test('CLI rejects malicious workspaceId and savedContextId before executing stit
   }
 
   // Also test invalid telemetry_context_id from config.ini
-  const appDir = path.join(tmpDir, '.config', 'NomiWatchMic');
   fs.mkdirSync(appDir, { recursive: true });
   fs.writeFileSync(path.join(appDir, 'config.ini'), 'telemetry_context_id=bad&id\n', 'utf8');
   const iniRes = spawnSync(
@@ -282,20 +309,17 @@ test('CLI preserves normal --dry-run and live upload behavior with valid IDs', (
   const tmpDir = makeTempDir('micwatch-cli-ok-');
   t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
 
-  const binDir = path.join(tmpDir, 'bin');
   const recordedArgsPath = path.join(tmpDir, 'recorded-args.json');
-  createFakeStitchJs(
-    binDir,
-    ['node_modules', '@google', 'stitch', 'dist', 'stitch.js'],
+  const { env, appDir } = cliFixture(
+    tmpDir,
     `import fs from 'node:fs';
 fs.writeFileSync(${JSON.stringify(recordedArgsPath)}, JSON.stringify(process.argv.slice(2)));
 process.stdout.write(JSON.stringify({ id: 'ctx-created-123' }) + '\\n');
 `,
   );
 
-  const env = { ...process.env, HOME: tmpDir, PATH: binDir };
   const workspaceId = '99e359e4-4724-4360-bb4c-0edc1726944e';
-  const statePath = path.join(tmpDir, '.config', 'NomiWatchMic', 'telemetry', 'stitch_state.json');
+  const statePath = path.join(appDir, 'telemetry', 'stitch_state.json');
 
   // Dry run should pass --dry-run and not write stitch_state.json
   const dryRes = spawnSync(
@@ -311,12 +335,16 @@ process.stdout.write(JSON.stringify({ id: 'ctx-created-123' }) + '\\n');
   assert.equal(fs.existsSync(statePath), false);
 
   // Live run should write stitch_state.json
+  fs.unlinkSync(recordedArgsPath);
   const liveRes = spawnSync(
     process.execPath,
     [SCRIPT_PATH, '--workspace', workspaceId],
     { env, encoding: 'utf8' },
   );
   assert.equal(liveRes.status, 0, liveRes.stderr);
+  const liveArgs = JSON.parse(fs.readFileSync(recordedArgsPath, 'utf8'));
+  assert.deepEqual(liveArgs.slice(0, 4), ['create', 'context', '-w', workspaceId]);
+  assert.equal(liveArgs.includes('--dry-run'), false);
   const savedState = JSON.parse(fs.readFileSync(statePath, 'utf8'));
   assert.equal(savedState.workspaceId, workspaceId);
   assert.equal(savedState.contextId, 'ctx-created-123');
