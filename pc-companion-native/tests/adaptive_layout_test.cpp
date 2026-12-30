@@ -183,15 +183,18 @@ void testModeVisibilityAndLayout() {
         verifyLayoutGeometry(nomi::ModePref::Auto, true);
     }
 
-    // 6. Verify non-overlapping layout WITH 1-row and 2-row setup banners across all modes
+    // 6. Verify non-overlapping layout WITH 1-row, 2-row, and collapsed setup banners across all modes
     for (nomi::ModePref m : {nomi::ModePref::Auto, nomi::ModePref::Usb, nomi::ModePref::Wifi, nomi::ModePref::WifiMic,
                              nomi::ModePref::Bluetooth}) {
         auto bVb = nomi::computeSetupBannerState(m, false, false);
         auto bBoth = nomi::computeSetupBannerState(m, false, true);
+        auto bCollapsed = nomi::computeSetupBannerState(m, false, true, /*collapsed=*/true);
         verifyLayoutGeometry(m, false, bVb);
         verifyLayoutGeometry(m, false, bBoth);
+        verifyLayoutGeometry(m, false, bCollapsed);
         if (m == nomi::ModePref::Auto || m == nomi::ModePref::Wifi) {
             verifyLayoutGeometry(m, true, bBoth);
+            verifyLayoutGeometry(m, true, bCollapsed);
         }
     }
 
@@ -311,241 +314,6 @@ void testPlainStatusCopyAndStructuredFields() {
     }
 
     std::printf("[PASS] Structured EngineStatus fields and plain Chinese status copy\n");
-}
-
-void verifyClampedLayoutRegions(nomi::ModePref mode, bool duplexActive, const nomi::SetupBannerState& banner,
-                                int workAreaHeightPx, int nonClientHeightPx, unsigned int dpi,
-                                bool localMonitorEnabled = false) {
-    const int maxClientHeight = nomi::computeMaxClientHeightLogical(workAreaHeightPx, nonClientHeightPx, dpi);
-    const nomi::WindowLayout unclamped = nomi::computeWindowLayout(mode, duplexActive, banner, localMonitorEnabled, 0);
-    const nomi::WindowLayout lo =
-        nomi::computeWindowLayout(mode, duplexActive, banner, localMonitorEnabled, maxClientHeight);
-
-    assert(lo.clientWidth == nomi::kClientWidth);
-    assert(lo.clientHeight <= maxClientHeight);
-    assert(lo.bodyTop == lo.headerHeight);
-    assert(lo.footerTop == lo.bodyTop + lo.bodyViewportHeight);
-    assert(lo.clientHeight == lo.footerTop + lo.footerHeight);
-
-    const bool expectScroll = (unclamped.clientHeight > maxClientHeight);
-    assert(lo.scrollable == expectScroll);
-    if (expectScroll) {
-        assert(lo.maxScrollY > 0);
-        assert(lo.bodyContentHeight > lo.bodyViewportHeight);
-        assert(lo.bodyContentWidth == nomi::kClientWidth - nomi::kDefaultScrollbarWidth);
-    } else {
-        assert(lo.maxScrollY == 0);
-        assert(lo.bodyContentHeight == lo.bodyViewportHeight);
-        assert(lo.bodyContentWidth == nomi::kClientWidth);
-    }
-
-    // Physical window height must never exceed rcWork height
-    const int scaledClientH = (lo.clientHeight * static_cast<int>(dpi) + 48) / 96;
-    const int physicalWinH = scaledClientH + nonClientHeightPx;
-    assert(physicalWinH <= workAreaHeightPx);
-
-    // Verify all 4 footer buttons stay pinned inside the footer strip
-    const std::vector<NamedRect> footerBtns = {
-        {"btnMute", lo.btnMute},
-        {"btnRefresh", lo.btnRefresh},
-        {"btnExportDiag", lo.btnExportDiag},
-        {"btnTray", lo.btnTray},
-    };
-    for (const auto& btn : footerBtns) {
-        assert(btn.rect.x >= 0 && (btn.rect.x + btn.rect.w) <= lo.clientWidth);
-        assert(btn.rect.y >= lo.footerTop && (btn.rect.y + btn.rect.h) <= lo.clientHeight);
-    }
-    for (size_t i = 0; i < footerBtns.size(); ++i) {
-        for (size_t j = i + 1; j < footerBtns.size(); ++j) {
-            assert(!rectsOverlap(footerBtns[i].rect, footerBtns[j].rect));
-        }
-    }
-
-    // Verify middle controls fit within bodyContentWidth and do not overlap each other
-    auto visualCombo = [](const nomi::UiRect& r) { return nomi::UiRect{r.x, r.y, r.w, nomi::kComboVisualHeight}; };
-    std::vector<NamedRect> bodyControls = {
-        {"lblModeTitle", lo.lblModeTitle},
-        {"rbAuto", lo.rbAuto},
-        {"rbUsb", lo.rbUsb},
-        {"rbWifi", lo.rbWifi},
-        {"rbWifiMic", lo.rbWifiMic},
-        {"rbBt", lo.rbBt},
-        {"lblAudioTitle", lo.lblAudioTitle},
-        {"lblOut", lo.lblOut},
-        {"cbOut", visualCombo(lo.cbOut)},
-        {"lblBufferPreset", lo.lblBufferPreset},
-        {"cbBufferPreset", visualCombo(lo.cbBufferPreset)},
-        {"lblMic", lo.lblMic},
-        {"slMic", lo.slMic},
-        {"lblMicVal", lo.lblMicVal},
-        {"chkGate", lo.chkGate},
-        {"chkAutostart", lo.chkAutostart},
-        {"chkMonitor", lo.chkMonitor},
-    };
-    if (lo.showBanner) {
-        bodyControls.push_back({"btnSetupToggle", lo.btnSetupToggle});
-        bodyControls.push_back({"btnSetupRecheck", lo.btnSetupRecheck});
-    }
-    if (lo.showBannerVbCable) {
-        bodyControls.push_back({"btnSetupVbCable", lo.btnSetupVbCable});
-    }
-    if (lo.showBannerAdb) {
-        bodyControls.push_back({"btnSetupAdb", lo.btnSetupAdb});
-        bodyControls.push_back({"btnSetupWifi", lo.btnSetupWifi});
-    }
-    if (lo.showBt) {
-        bodyControls.push_back({"lblBt", lo.lblBt});
-        bodyControls.push_back({"cbBt", visualCombo(lo.cbBt)});
-    }
-    if (lo.showWifi) {
-        bodyControls.push_back({"lblWifiIp", lo.lblWifiIp});
-        bodyControls.push_back({"edWifiIp", lo.edWifiIp});
-        bodyControls.push_back({"lblWifiPort", lo.lblWifiPort});
-        bodyControls.push_back({"edWifiPort", lo.edWifiPort});
-        bodyControls.push_back({"btnWifiApply", lo.btnWifiApply});
-        bodyControls.push_back({"lblWifiBind", lo.lblWifiBind});
-        bodyControls.push_back({"cbWifiBind", visualCombo(lo.cbWifiBind)});
-        bodyControls.push_back({"lblWifiPair", lo.lblWifiPair});
-        bodyControls.push_back({"lblWifiPairStatus", lo.lblWifiPairStatus});
-        bodyControls.push_back({"btnWifiRotateKey", lo.btnWifiRotateKey});
-        bodyControls.push_back({"btnWifiUnpair", lo.btnWifiUnpair});
-    }
-    if (lo.showLoopDevice) {
-        bodyControls.push_back({"lblLoop", lo.lblLoop});
-        bodyControls.push_back({"cbLoop", visualCombo(lo.cbLoop)});
-    }
-    if (lo.showSpeaker) {
-        bodyControls.push_back({"lblSpk", lo.lblSpk});
-        bodyControls.push_back({"slSpk", lo.slSpk});
-        bodyControls.push_back({"lblSpkVal", lo.lblSpkVal});
-        bodyControls.push_back({"chkEcho", lo.chkEcho});
-    }
-
-    for (const auto& item : bodyControls) {
-        assert(item.rect.w > 0 && item.rect.h > 0);
-        assert(item.rect.x >= 0 && (item.rect.x + item.rect.w) <= lo.bodyContentWidth);
-        assert(item.rect.y >= lo.bodyTop && (item.rect.y + item.rect.h) <= (lo.bodyTop + lo.bodyContentHeight));
-    }
-    for (size_t i = 0; i < bodyControls.size(); ++i) {
-        for (size_t j = i + 1; j < bodyControls.size(); ++j) {
-            if (rectsOverlap(bodyControls[i].rect, bodyControls[j].rect)) {
-                std::fprintf(stderr,
-                             "CLAMPED OVERLAP mode=%d duplex=%d banner=%d collapsed=%d dpi=%u between %s and %s\n",
-                             static_cast<int>(mode), duplexActive ? 1 : 0, banner.missingCount,
-                             banner.collapsed ? 1 : 0, dpi, bodyControls[i].name, bodyControls[j].name);
-                assert(false);
-            }
-        }
-    }
-}
-
-void testWorkAreaClampingAndScrollableLayout() {
-    struct DisplayCase {
-        const char* name;
-        int workHeightPx;
-        int nonClientHeightPx;
-        unsigned int dpi;
-    };
-    const DisplayCase displays[] = {
-        {"1920x1080@150%", 1032, 48, 144},
-        {"1366x768@100%", 728, 32, 96},
-        {"2560x1440@100%", 1400, 32, 96},
-    };
-
-    for (const auto& disp : displays) {
-        for (nomi::ModePref m : {nomi::ModePref::Auto, nomi::ModePref::Usb, nomi::ModePref::Wifi,
-                                 nomi::ModePref::WifiMic, nomi::ModePref::Bluetooth}) {
-            const std::vector<nomi::SetupBannerState> banners = {
-                nomi::SetupBannerState{},
-                nomi::computeSetupBannerState(m, false, false, false),
-                nomi::computeSetupBannerState(m, false, true, false),
-                nomi::computeSetupBannerState(m, false, true, true),
-            };
-            for (const auto& b : banners) {
-                verifyClampedLayoutRegions(m, false, b, disp.workHeightPx, disp.nonClientHeightPx, disp.dpi, false);
-                verifyClampedLayoutRegions(m, false, b, disp.workHeightPx, disp.nonClientHeightPx, disp.dpi, true);
-                if (m == nomi::ModePref::Auto || m == nomi::ModePref::Wifi) {
-                    verifyClampedLayoutRegions(m, true, b, disp.workHeightPx, disp.nonClientHeightPx, disp.dpi, false);
-                }
-            }
-        }
-    }
-
-    // Verify unclamped USB mode omits scrollbar on 1080p@150% and 768p@100%
-    {
-        const int max1080 = nomi::computeMaxClientHeightLogical(1032, 48, 144);
-        const int max768 = nomi::computeMaxClientHeightLogical(728, 32, 96);
-        auto loUsb1080 =
-            nomi::computeWindowLayout(nomi::ModePref::Usb, false, nomi::SetupBannerState{}, false, max1080);
-        auto loUsb768 = nomi::computeWindowLayout(nomi::ModePref::Usb, false, nomi::SetupBannerState{}, false, max768);
-        assert(!loUsb1080.scrollable && loUsb1080.maxScrollY == 0);
-        assert(!loUsb768.scrollable && loUsb768.maxScrollY == 0);
-
-        // Auto duplex + expanded 2-row banner MUST clamp and scroll on both laptop displays
-        auto bBoth = nomi::computeSetupBannerState(nomi::ModePref::Auto, false, true, false);
-        auto loAuto1080 = nomi::computeWindowLayout(nomi::ModePref::Auto, true, bBoth, false, max1080);
-        auto loAuto768 = nomi::computeWindowLayout(nomi::ModePref::Auto, true, bBoth, false, max768);
-        assert(loAuto1080.scrollable && loAuto1080.maxScrollY > 0 && loAuto1080.clientHeight <= max1080);
-        assert(loAuto768.scrollable && loAuto768.maxScrollY > 0 && loAuto768.clientHeight <= max768);
-    }
-
-    // Verify clampWindowRectToWorkArea shifts top upward when growing from USB to Wi-Fi on 768p
-    {
-        auto b = nomi::clampWindowRectToWorkArea(400, 220, 504, 670, 0, 0, 1366, 728, false);
-        assert(b.height == 670);
-        assert(b.y + b.height <= 728);
-        assert(b.y == 58);
-        assert(b.y >= 0);
-
-        // Oversized window clamps height to rcWork and anchors to workTop
-        auto oversized = nomi::clampWindowRectToWorkArea(400, 100, 504, 900, 0, 40, 1366, 728, false);
-        assert(oversized.height == 688);
-        assert(oversized.y == 40);
-        assert(oversized.y + oversized.height == 728);
-
-        // Centering in work area stays within bounds
-        auto centered = nomi::clampWindowRectToWorkArea(0, 0, 504, 600, 0, 0, 1366, 728, true);
-        assert(centered.x == (1366 - 504) / 2);
-        assert(centered.y == (728 - 600) / 2);
-        assert(centered.y + centered.height <= 728);
-    }
-
-    std::printf("[PASS] Work-area clamping, pinned header/footer, and scrollable body across all 5 modes & DPIs\n");
-}
-
-void testBannerAutoCollapseAndScrollVisibility() {
-    // 1080p@150%: maxClientHeight = 656; Auto idle with 2-row banner (expanded ~698) defaults to collapsed
-    const int max1080 = nomi::computeMaxClientHeightLogical(1032, 48, 144);
-    const int max1440 = nomi::computeMaxClientHeightLogical(1400, 32, 96);
-    auto bAutoBoth = nomi::computeSetupBannerState(nomi::ModePref::Auto, false, true, false);
-    assert(nomi::shouldDefaultBannerCollapsed(nomi::ModePref::Auto, false, bAutoBoth, max1080));
-    assert(!nomi::shouldDefaultBannerCollapsed(nomi::ModePref::Auto, false, bAutoBoth, max1440));
-
-    // Collapsed banner hides detail row buttons and reduces body content height
-    auto bCollapsed = nomi::computeSetupBannerState(nomi::ModePref::Auto, false, true, true);
-    auto loExpanded = nomi::computeWindowLayout(nomi::ModePref::Auto, false, bAutoBoth, false, max1080);
-    auto loCollapsed = nomi::computeWindowLayout(nomi::ModePref::Auto, false, bCollapsed, false, max1080);
-    assert(loCollapsed.showBanner);
-    assert(loCollapsed.bannerCollapsed);
-    assert(!loCollapsed.showBannerVbCable);
-    assert(!loCollapsed.showBannerAdb);
-    assert(loCollapsed.bodyContentHeight < loExpanded.bodyContentHeight);
-
-    // Scroll clamping & scroll-into-view behavior
-    assert(nomi::clampScrollOffset(-20, 600, 400) == 0);
-    assert(nomi::clampScrollOffset(250, 600, 400) == 200);
-    assert(nomi::clampScrollOffset(50, 350, 400) == 0);
-
-    // Item already visible -> scroll unchanged
-    assert(nomi::computeScrollOffsetForVisibility(50, 400, 700, 100, 130, 8) == 50);
-    // Item below viewport -> scrolls down to reveal bottom + margin
-    assert(nomi::computeScrollOffsetForVisibility(0, 400, 700, 420, 450, 8) == 58);
-    // Item above viewport -> scrolls up to reveal top - margin
-    assert(nomi::computeScrollOffsetForVisibility(200, 400, 700, 80, 110, 8) == 72);
-    // Unclamped viewport -> always 0
-    assert(nomi::computeScrollOffsetForVisibility(100, 500, 400, 200, 230, 8) == 0);
-
-    std::printf("[PASS] Banner auto-collapse policy and keyboard focus scroll-into-view math\n");
 }
 
 void testInlineMonitorLayoutAndLabels() {
@@ -695,12 +463,78 @@ void testPlainDiagnosticErrorMappingAndFooterPrecedence() {
     std::printf("[PASS] Plain diagnostic error mapping and status footer precedence\n");
 }
 
+void testCollapsibleBannerAndWorkAreaClamping() {
+    // 1. Auto-collapse policy: 1080p@150% (maxClientHeight=656) auto-collapses Auto idle 2-row banner,
+    //    whereas 1440p@100% (maxClientHeight=1368) keeps it expanded.
+    const int max1080 = nomi::computeMaxClientHeightLogical(1032, 48, 144);
+    const int max768 = nomi::computeMaxClientHeightLogical(728, 32, 96);
+    const int max1440 = nomi::computeMaxClientHeightLogical(1400, 32, 96);
+    assert(max1080 == 656);
+    assert(max768 == 696);
+    assert(max1440 == 1368);
+
+    const auto bAutoBoth = nomi::computeSetupBannerState(nomi::ModePref::Auto, false, true, false);
+    const auto bCollapsed = nomi::computeSetupBannerState(nomi::ModePref::Auto, false, true, true);
+    assert(nomi::shouldDefaultBannerCollapsed(nomi::ModePref::Auto, false, bAutoBoth, max1080));
+    assert(!nomi::shouldDefaultBannerCollapsed(nomi::ModePref::Auto, false, bAutoBoth, max768));
+    assert(nomi::shouldDefaultBannerCollapsed(nomi::ModePref::Auto, true, bAutoBoth, max768));
+    assert(!nomi::shouldDefaultBannerCollapsed(nomi::ModePref::Auto, false, bAutoBoth, max1440));
+    assert(!nomi::shouldDefaultBannerCollapsed(nomi::ModePref::Auto, false, nomi::SetupBannerState{}, max1080));
+
+    // Collapsed banner hides detail row buttons and shrinks clientHeight enough to fit 1080p@150% & 768p@100%
+    const auto loExpanded = nomi::computeWindowLayout(nomi::ModePref::Auto, false, bAutoBoth, false);
+    const auto loCollapsed = nomi::computeWindowLayout(nomi::ModePref::Auto, false, bCollapsed, false);
+    const auto loDuplexCollapsed = nomi::computeWindowLayout(nomi::ModePref::Auto, true, bCollapsed, false);
+    assert(loCollapsed.showBanner);
+    assert(loCollapsed.bannerCollapsed);
+    assert(!loCollapsed.showBannerVbCable);
+    assert(!loCollapsed.showBannerAdb);
+    assert(loCollapsed.clientHeight < loExpanded.clientHeight);
+    assert(loCollapsed.clientHeight <= max1080);
+    assert(loDuplexCollapsed.clientHeight <= max768);
+
+    // Local monitor row accounted for by auto-collapse check
+    const auto loMonExpanded = nomi::computeWindowLayout(nomi::ModePref::Usb, false, bAutoBoth, true);
+    assert(nomi::shouldDefaultBannerCollapsed(nomi::ModePref::Usb, false, bAutoBoth, loMonExpanded.clientHeight - 1,
+                                              true));
+    assert(
+        !nomi::shouldDefaultBannerCollapsed(nomi::ModePref::Usb, false, bAutoBoth, loMonExpanded.clientHeight, true));
+
+    // 2. Work-area clamping & re-centering math
+    // Upward shift when growing from USB to Wi-Fi near bottom of 768p work area
+    {
+        auto b = nomi::clampWindowRectToWorkArea(400, 220, 504, 670, 0, 0, 1366, 728, false);
+        assert(b.width == 504);
+        assert(b.height == 670);
+        assert(b.x == 400);
+        assert(b.y == 58);
+        assert(b.y >= 0 && b.y + b.height <= 728);
+    }
+
+    // Oversized window clamps height to rcWork and anchors to workTop
+    {
+        auto oversized = nomi::clampWindowRectToWorkArea(400, 100, 504, 900, 0, 40, 1366, 728, false);
+        assert(oversized.height == 688);
+        assert(oversized.y == 40);
+        assert(oversized.y + oversized.height == 728);
+    }
+
+    // Centering in work area stays within bounds (including offset monitor work area)
+    {
+        auto centered = nomi::clampWindowRectToWorkArea(0, 0, 504, 600, 100, 40, 1466, 768, true);
+        assert(centered.x == 100 + (1366 - 504) / 2);
+        assert(centered.y == 40 + (728 - 600) / 2);
+        assert(centered.y >= 40 && centered.y + centered.height <= 768);
+    }
+
+    std::printf("[PASS] Collapsible setup banner auto-collapse policy and work-area clamping/re-centering\n");
+}
+
 } // namespace
 
 int main() {
     testModeVisibilityAndLayout();
-    testWorkAreaClampingAndScrollableLayout();
-    testBannerAutoCollapseAndScrollVisibility();
+    testCollapsibleBannerAndWorkAreaClamping();
     testBluetoothDeviceLabels();
     testPlainStatusCopyAndStructuredFields();
     testInlineMonitorLayoutAndLabels();

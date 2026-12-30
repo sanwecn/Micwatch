@@ -38,7 +38,6 @@ using std::min;
 namespace {
 
 constexpr wchar_t kWindowClass[] = L"NomiWatchMicNativeWindowClass";
-constexpr wchar_t kBodyViewportClass[] = L"NomiWatchMicBodyViewportClass";
 constexpr wchar_t kMutexName[] = L"Local\\NomiWatchMic_Native_SingleInstance_v2";
 constexpr UINT WM_TRAY_ICON = WM_APP + 1;
 constexpr UINT WM_WAKE_EXISTING = WM_APP + 2;
@@ -188,46 +187,6 @@ void adjustWindowRectForDpi(RECT& rc, DWORD style, DWORD exStyle, UINT dpi) {
         return;
     }
     AdjustWindowRectEx(&rc, style, FALSE, exStyle);
-}
-
-RECT getWorkAreaForWindowOrPoint(HWND hwnd, const RECT* suggestedRect = nullptr) {
-    RECT workArea{0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)};
-    HMONITOR hMon = nullptr;
-    if (suggestedRect) {
-        hMon = MonitorFromRect(suggestedRect, MONITOR_DEFAULTTONEAREST);
-    } else if (hwnd) {
-        hMon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-    } else {
-        hMon = MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
-    }
-    MONITORINFO mi{};
-    mi.cbSize = sizeof(mi);
-    if (hMon && GetMonitorInfoW(hMon, &mi)) {
-        workArea = mi.rcWork;
-    }
-    return workArea;
-}
-
-int getNonClientHeightPx(DWORD style, DWORD exStyle, UINT dpi) {
-    RECT r{0, 0, 100, 100};
-    adjustWindowRectForDpi(r, style, exStyle, dpi);
-    return std::max(0, static_cast<int>((r.bottom - r.top) - 100));
-}
-
-int getScrollbarWidthLogical(UINT dpi) {
-    int px = 0;
-    HMODULE hUser32 = GetModuleHandleW(L"user32.dll");
-    using FnGetSystemMetricsForDpi = int(WINAPI*)(int, UINT);
-    auto pGetMetrics = getProcAddressTyped<FnGetSystemMetricsForDpi>(hUser32, "GetSystemMetricsForDpi");
-    if (pGetMetrics) {
-        px = pGetMetrics(SM_CXVSCROLL, dpi);
-    } else {
-        px = GetSystemMetrics(SM_CXVSCROLL);
-    }
-    if (px <= 0 || dpi == 0) {
-        return nomi::kDefaultScrollbarWidth;
-    }
-    return std::max(12, MulDiv(px, 96, static_cast<int>(dpi)));
 }
 
 bool isWindows10Build1903OrLater() {
@@ -759,7 +718,6 @@ struct ControlMeta {
 
 struct AppState {
     HWND hwnd = nullptr;
-    HWND hwndBody = nullptr;
     HINSTANCE hInst = nullptr;
     UINT dpi = 96;
     bool gdiplusOk = false;
@@ -830,17 +788,14 @@ struct AppState {
     // Adaptive layout state (96-DPI logical coordinates, scaled to app.dpi)
     bool layoutInitialized = false;
     UINT layoutDpi = 96;
-    int layoutWorkHeightPx = 0;
     nomi::ModePref layoutMode = nomi::ModePref::Auto;
     bool layoutDuplexActive = false;
     bool layoutMonitorEnabled = false;
     nomi::SetupBannerState bannerState;
+    bool bannerCollapsed = false;
     bool bannerCollapseUserOverride = false;
-    bool bannerUserCollapsed = false;
     bool lastBannerUsbPresent = false;
     nomi::WindowLayout currentLayout;
-    int scrollY = 0;
-    int wheelDeltaAccum = 0;
 
     // Controls metadata (for font & DPI updates)
     std::vector<ControlMeta> controls;
@@ -1342,12 +1297,140 @@ bool isLocalMonitorChecked(const AppState& app) {
     return app.chkMonitor != nullptr && (SendMessageW(app.chkMonitor, BM_GETCHECK, 0, 0) == BST_CHECKED);
 }
 
-void repositionBodyControls(AppState& app) {
-    if (!app.hwndBody) return;
+RECT getMonitorWorkArea(HWND hwnd, const RECT* suggestedRect = nullptr) {
+    RECT workArea{0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)};
+    HMONITOR hMon = nullptr;
+    if (suggestedRect) {
+        hMon = MonitorFromRect(suggestedRect, MONITOR_DEFAULTTONEAREST);
+    } else if (hwnd) {
+        hMon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+    }
+    if (!hMon) {
+        hMon = MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
+    }
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    if (hMon && GetMonitorInfoW(hMon, &mi)) {
+        workArea = mi.rcWork;
+    }
+    return workArea;
+}
+
+void applyAdaptiveLayout(AppState& app, bool force = false, const RECT* dpiSuggested = nullptr,
+                         bool centerInWorkArea = false) {
+    if (!app.hwnd) return;
+    const bool duplex = app.lastStatus.duplexActive;
+    const bool monitorEnabled = isLocalMonitorChecked(app);
+
+    const DWORD style = static_cast<DWORD>(GetWindowLongPtrW(app.hwnd, GWL_STYLE));
+    const DWORD exStyle = static_cast<DWORD>(GetWindowLongPtrW(app.hwnd, GWL_EXSTYLE));
+    const RECT workArea = getMonitorWorkArea(app.hwnd, dpiSuggested);
+    RECT ncProbe{0, 0, 100, 100};
+    adjustWindowRectForDpi(ncProbe, style, exStyle, app.dpi);
+    const int nonClientH = (ncProbe.bottom - ncProbe.top) - 100;
+    const int maxClientH = nomi::computeMaxClientHeightLogical(workArea.bottom - workArea.top, nonClientH, app.dpi);
+
+    const nomi::SetupBannerState expandedBanner =
+        nomi::computeSetupBannerState(app.config.mode, app.lastStatus.vbcableFound, app.lastStatus.adbMissing, false);
+    if (!expandedBanner.visible) {
+        app.bannerCollapseUserOverride = false;
+        app.bannerCollapsed = false;
+    } else if (!app.bannerCollapseUserOverride) {
+        app.bannerCollapsed =
+            nomi::shouldDefaultBannerCollapsed(app.config.mode, duplex, expandedBanner, maxClientH, monitorEnabled);
+    }
+    const nomi::SetupBannerState nextBanner = nomi::computeSetupBannerState(
+        app.config.mode, app.lastStatus.vbcableFound, app.lastStatus.adbMissing, app.bannerCollapsed);
+
+    bool usbPresentChanged = nextBanner.needAdb && (app.lastStatus.usbHardwarePresent != app.lastBannerUsbPresent);
+    bool dpiChanged = (app.layoutDpi != app.dpi);
+
+    if (!force && app.layoutInitialized && !dpiChanged && app.layoutMode == app.config.mode &&
+        app.layoutDuplexActive == duplex && app.layoutMonitorEnabled == monitorEnabled &&
+        app.bannerState == nextBanner) {
+        if (usbPresentChanged && app.uiVisible && !IsIconic(app.hwnd)) {
+            app.lastBannerUsbPresent = app.lastStatus.usbHardwarePresent;
+            RECT rBanner{scaleDpi(14, app.dpi), scaleDpi(app.currentLayout.bannerTop, app.dpi),
+                         scaleDpi(nomi::kClientWidth - 14, app.dpi),
+                         scaleDpi(app.currentLayout.bannerTop + app.currentLayout.bannerHeight, app.dpi)};
+            InvalidateRect(app.hwnd, &rBanner, FALSE);
+        }
+        return;
+    }
+
+    const nomi::WindowLayout layout = nomi::computeWindowLayout(app.config.mode, duplex, nextBanner, monitorEnabled);
+    app.layoutInitialized = true;
+    app.layoutDpi = app.dpi;
+    app.layoutMode = app.config.mode;
+    app.layoutDuplexActive = duplex;
+    app.layoutMonitorEnabled = monitorEnabled;
+    app.bannerState = nextBanner;
+    app.lastBannerUsbPresent = app.lastStatus.usbHardwarePresent;
+    app.currentLayout = layout;
+    app.headerDirty.reset();
+
+    if (dpiChanged) {
+        updateControlFontsForDpi(app, app.dpi);
+    }
+
+    if (app.btnSetupToggle) {
+        SetWindowTextW(app.btnSetupToggle, layout.bannerCollapsed ? L"展开" : L"收起");
+    }
+
+    if (app.lblLoop) {
+        SetWindowTextW(app.lblLoop, nomi::loopDeviceLabel(layout.showSpeaker));
+    }
+
+    // Move keyboard focus to active mode radio before hiding any focused control
+    HWND focused = GetFocus();
+    if (focused && IsWindowVisible(app.hwnd)) {
+        bool hidingFocused = false;
+        if (!layout.showBanner) {
+            hidingFocused = hidingFocused || isWindowOrChildFocused(app.btnSetupToggle, focused) ||
+                            isWindowOrChildFocused(app.btnSetupRecheck, focused);
+        }
+        if (!layout.showBannerVbCable) {
+            hidingFocused = hidingFocused || isWindowOrChildFocused(app.btnSetupVbCable, focused);
+        }
+        if (!layout.showBannerAdb) {
+            hidingFocused = hidingFocused || isWindowOrChildFocused(app.btnSetupAdb, focused) ||
+                            isWindowOrChildFocused(app.btnSetupWifi, focused);
+        }
+        if (!layout.showBt) {
+            hidingFocused = hidingFocused || isWindowOrChildFocused(app.cbBt, focused) ||
+                            isWindowOrChildFocused(app.lblBt, focused);
+        }
+        if (!layout.showWifi) {
+            hidingFocused = hidingFocused || isWindowOrChildFocused(app.edWifiIp, focused) ||
+                            isWindowOrChildFocused(app.edWifiPort, focused) ||
+                            isWindowOrChildFocused(app.btnWifiApply, focused) ||
+                            isWindowOrChildFocused(app.cbWifiBind, focused) ||
+                            isWindowOrChildFocused(app.btnWifiRotateKey, focused) ||
+                            isWindowOrChildFocused(app.btnWifiUnpair, focused);
+        }
+        if (!layout.showLoopDevice) {
+            hidingFocused = hidingFocused || isWindowOrChildFocused(app.cbLoop, focused) ||
+                            isWindowOrChildFocused(app.lblLoop, focused);
+        }
+        if (!layout.showSpeaker) {
+            hidingFocused = hidingFocused || isWindowOrChildFocused(app.slSpk, focused) ||
+                            isWindowOrChildFocused(app.lblSpk, focused) ||
+                            isWindowOrChildFocused(app.lblSpkVal, focused) ||
+                            isWindowOrChildFocused(app.chkEcho, focused);
+        }
+        if (hidingFocused) {
+            HWND targetRadio = getActiveModeRadio(app);
+            if (targetRadio) {
+                SetFocus(targetRadio);
+            }
+        }
+    }
+
     const UINT dpi = app.dpi;
-    const nomi::WindowLayout& layout = app.currentLayout;
-    const int bodyTopLogical = layout.bodyTop;
-    const int scrollOffsetPx = app.scrollY;
+    const bool visible = (IsWindowVisible(app.hwnd) != FALSE);
+    if (visible) {
+        SendMessageW(app.hwnd, WM_SETREDRAW, FALSE, 0);
+    }
 
     HDWP hdwp = BeginDeferWindowPos(48);
     auto place = [&](HWND ctl, const nomi::UiRect& r, bool show) {
@@ -1355,7 +1438,7 @@ void repositionBodyControls(AppState& app) {
         UINT flags =
             SWP_NOZORDER | SWP_NOACTIVATE | (show ? SWP_SHOWWINDOW : (SWP_NOMOVE | SWP_NOSIZE | SWP_HIDEWINDOW));
         int sx = scaleDpi(r.x, dpi);
-        int sy = scaleDpi(r.y - bodyTopLogical, dpi) - scrollOffsetPx;
+        int sy = scaleDpi(r.y, dpi);
         int sw = scaleDpi(r.w, dpi);
         int sh = scaleDpi(r.h, dpi);
         if (hdwp) {
@@ -1420,317 +1503,31 @@ void repositionBodyControls(AppState& app) {
     place(app.chkAutostart, layout.chkAutostart, true);
     place(app.chkMonitor, layout.chkMonitor, true);
 
+    place(app.btnMute, layout.btnMute, true);
+    place(app.btnRefresh, layout.btnRefresh, true);
+    place(app.btnExportDiag, layout.btnExportDiag, true);
+    place(app.btnTray, layout.btnTray, true);
+
     if (hdwp) {
         EndDeferWindowPos(hdwp);
     }
-}
-
-void syncBodyScrollbar(AppState& app) {
-    if (!app.hwndBody) return;
-    const UINT dpi = app.dpi;
-    const int contentH = scaleDpi(app.currentLayout.bodyContentHeight, dpi);
-    const int viewportH = scaleDpi(app.currentLayout.bodyViewportHeight, dpi);
-    const bool wantScroll = app.currentLayout.scrollable && contentH > viewportH;
-
-    LONG_PTR style = GetWindowLongPtrW(app.hwndBody, GWL_STYLE);
-    const bool hasScroll = (style & WS_VSCROLL) != 0;
-    if (wantScroll != hasScroll) {
-        if (wantScroll) {
-            style |= WS_VSCROLL;
-        } else {
-            style &= ~static_cast<LONG_PTR>(WS_VSCROLL);
-        }
-        SetWindowLongPtrW(app.hwndBody, GWL_STYLE, style);
-        SetWindowPos(app.hwndBody, nullptr, 0, 0, 0, 0,
-                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
-    }
-
-    if (wantScroll) {
-        app.scrollY = nomi::clampScrollOffset(app.scrollY, contentH, viewportH);
-        SCROLLINFO si{};
-        si.cbSize = sizeof(si);
-        si.fMask = SIF_RANGE | SIF_PAGE | SIF_POS;
-        si.nMin = 0;
-        si.nMax = std::max(0, contentH - 1);
-        si.nPage = static_cast<UINT>(std::max(1, viewportH));
-        si.nPos = app.scrollY;
-        SetScrollInfo(app.hwndBody, SB_VERT, &si, TRUE);
-        ShowScrollBar(app.hwndBody, SB_VERT, TRUE);
-    } else {
-        app.scrollY = 0;
-        app.wheelDeltaAccum = 0;
-        ShowScrollBar(app.hwndBody, SB_VERT, FALSE);
-    }
-}
-
-void setBodyScrollY(AppState& app, int targetY) {
-    if (!app.hwndBody || !app.currentLayout.scrollable) return;
-    const UINT dpi = app.dpi;
-    const int contentH = scaleDpi(app.currentLayout.bodyContentHeight, dpi);
-    const int viewportH = scaleDpi(app.currentLayout.bodyViewportHeight, dpi);
-    const int clamped = nomi::clampScrollOffset(targetY, contentH, viewportH);
-    if (clamped == app.scrollY) return;
-
-    app.scrollY = clamped;
-    SCROLLINFO si{};
-    si.cbSize = sizeof(si);
-    si.fMask = SIF_POS;
-    si.nPos = app.scrollY;
-    SetScrollInfo(app.hwndBody, SB_VERT, &si, TRUE);
-
-    const bool visible = (IsWindowVisible(app.hwndBody) != FALSE);
-    if (visible) {
-        SendMessageW(app.hwndBody, WM_SETREDRAW, FALSE, 0);
-    }
-    repositionBodyControls(app);
-    if (visible) {
-        SendMessageW(app.hwndBody, WM_SETREDRAW, TRUE, 0);
-        RedrawWindow(app.hwndBody, nullptr, nullptr, RDW_ERASE | RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW);
-    }
-}
-
-void handleBodyMouseWheel(AppState& app, WPARAM wParam) {
-    if (!app.hwndBody || !app.currentLayout.scrollable) return;
-    const int wheelDelta = GET_WHEEL_DELTA_WPARAM(wParam);
-    if (wheelDelta == 0) return;
-
-    app.wheelDeltaAccum += wheelDelta;
-    const int notches = app.wheelDeltaAccum / WHEEL_DELTA;
-    if (notches == 0) return;
-    app.wheelDeltaAccum -= notches * WHEEL_DELTA;
-
-    const int stepPx = std::max(1, scaleDpi(36, app.dpi));
-    setBodyScrollY(app, app.scrollY - notches * stepPx);
-}
-
-void ensureFocusedControlVisible(AppState& app, HWND focused) {
-    if (!app.hwndBody || !focused || !app.currentLayout.scrollable) return;
-    if (!IsChild(app.hwndBody, focused)) return;
-
-    HWND ctl = focused;
-    while (ctl) {
-        HWND parent = GetParent(ctl);
-        if (parent == app.hwndBody) break;
-        ctl = parent;
-    }
-    if (!ctl) return;
-
-    RECT ctlRc{};
-    if (!GetWindowRect(ctl, &ctlRc)) return;
-    MapWindowPoints(nullptr, app.hwndBody, reinterpret_cast<POINT*>(&ctlRc), 2);
-
-    const UINT dpi = app.dpi;
-    const int contentH = scaleDpi(app.currentLayout.bodyContentHeight, dpi);
-    const int viewportH = scaleDpi(app.currentLayout.bodyViewportHeight, dpi);
-    const int itemTop = ctlRc.top + app.scrollY;
-    const int itemBottom = ctlRc.bottom + app.scrollY;
-    const int margin = scaleDpi(8, dpi);
-
-    const int nextScrollY =
-        nomi::computeScrollOffsetForVisibility(app.scrollY, viewportH, contentH, itemTop, itemBottom, margin);
-    if (nextScrollY != app.scrollY) {
-        setBodyScrollY(app, nextScrollY);
-    }
-}
-
-void applyAdaptiveLayout(AppState& app, bool force = false, const RECT* dpiSuggested = nullptr,
-                         bool centerInWorkArea = false) {
-    if (!app.hwnd) return;
-    const bool duplex = app.lastStatus.duplexActive;
-    const bool monitorEnabled = isLocalMonitorChecked(app);
-    const RECT workArea = getWorkAreaForWindowOrPoint(app.hwnd, dpiSuggested);
-    const int workH = std::max(1, static_cast<int>(workArea.bottom - workArea.top));
-    const DWORD style = static_cast<DWORD>(GetWindowLongPtrW(app.hwnd, GWL_STYLE));
-    const DWORD exStyle = static_cast<DWORD>(GetWindowLongPtrW(app.hwnd, GWL_EXSTYLE));
-    const int nonClientH = getNonClientHeightPx(style, exStyle, app.dpi);
-    const int maxClientHeight = nomi::computeMaxClientHeightLogical(workH, nonClientH, app.dpi);
-
-    const nomi::SetupBannerState baseBanner =
-        nomi::computeSetupBannerState(app.config.mode, app.lastStatus.vbcableFound, app.lastStatus.adbMissing, false);
-    if (!baseBanner.visible) {
-        app.bannerCollapseUserOverride = false;
-        app.bannerUserCollapsed = false;
-    }
-    const bool collapsed =
-        baseBanner.visible
-            ? (app.bannerCollapseUserOverride ? app.bannerUserCollapsed
-                                              : nomi::shouldDefaultBannerCollapsed(app.config.mode, duplex, baseBanner,
-                                                                                   maxClientHeight, monitorEnabled))
-            : false;
-    const nomi::SetupBannerState nextBanner = nomi::computeSetupBannerState(
-        app.config.mode, app.lastStatus.vbcableFound, app.lastStatus.adbMissing, collapsed);
-
-    bool usbPresentChanged =
-        nextBanner.needAdb && !nextBanner.collapsed && (app.lastStatus.usbHardwarePresent != app.lastBannerUsbPresent);
-    bool dpiChanged = (app.layoutDpi != app.dpi);
-    bool workAreaChanged = (app.layoutWorkHeightPx != workH);
-
-    if (!force && !centerInWorkArea && app.layoutInitialized && !dpiChanged && !workAreaChanged &&
-        app.layoutMode == app.config.mode && app.layoutDuplexActive == duplex &&
-        app.layoutMonitorEnabled == monitorEnabled && app.bannerState == nextBanner) {
-        if (usbPresentChanged && app.uiVisible && !IsIconic(app.hwnd) && app.hwndBody) {
-            app.lastBannerUsbPresent = app.lastStatus.usbHardwarePresent;
-            int topPx = scaleDpi(app.currentLayout.bannerTop - app.currentLayout.bodyTop, app.dpi) - app.scrollY;
-            RECT rBanner{scaleDpi(14, app.dpi), topPx, scaleDpi(app.currentLayout.bodyContentWidth - 14, app.dpi),
-                         topPx + scaleDpi(app.currentLayout.bannerHeight, app.dpi)};
-            InvalidateRect(app.hwndBody, &rBanner, FALSE);
-        }
-        return;
-    }
-
-    const int scrollbarW = getScrollbarWidthLogical(app.dpi);
-    const nomi::WindowLayout layout =
-        nomi::computeWindowLayout(app.config.mode, duplex, nextBanner, monitorEnabled, maxClientHeight, scrollbarW);
-    app.layoutInitialized = true;
-    app.layoutDpi = app.dpi;
-    app.layoutWorkHeightPx = workH;
-    app.layoutMode = app.config.mode;
-    app.layoutDuplexActive = duplex;
-    app.layoutMonitorEnabled = monitorEnabled;
-    app.bannerState = nextBanner;
-    app.lastBannerUsbPresent = app.lastStatus.usbHardwarePresent;
-    app.currentLayout = layout;
-    app.headerDirty.reset();
-
-    if (app.btnSetupToggle) {
-        SetWindowTextW(app.btnSetupToggle, layout.bannerCollapsed ? L"展开" : L"收起");
-    }
-
-    if (dpiChanged) {
-        updateControlFontsForDpi(app, app.dpi);
-    }
-
-    if (app.lblLoop) {
-        SetWindowTextW(app.lblLoop, nomi::loopDeviceLabel(layout.showSpeaker));
-    }
-
-    // Move keyboard focus to active mode radio before hiding any focused control
-    HWND focused = GetFocus();
-    if (focused && IsWindowVisible(app.hwnd)) {
-        bool hidingFocused = false;
-        if (!layout.showBanner) {
-            hidingFocused = hidingFocused || isWindowOrChildFocused(app.btnSetupToggle, focused) ||
-                            isWindowOrChildFocused(app.btnSetupRecheck, focused);
-        }
-        if (!layout.showBannerVbCable) {
-            hidingFocused = hidingFocused || isWindowOrChildFocused(app.btnSetupVbCable, focused);
-        }
-        if (!layout.showBannerAdb) {
-            hidingFocused = hidingFocused || isWindowOrChildFocused(app.btnSetupAdb, focused) ||
-                            isWindowOrChildFocused(app.btnSetupWifi, focused);
-        }
-        if (!layout.showBt) {
-            hidingFocused = hidingFocused || isWindowOrChildFocused(app.cbBt, focused) ||
-                            isWindowOrChildFocused(app.lblBt, focused);
-        }
-        if (!layout.showWifi) {
-            hidingFocused = hidingFocused || isWindowOrChildFocused(app.edWifiIp, focused) ||
-                            isWindowOrChildFocused(app.edWifiPort, focused) ||
-                            isWindowOrChildFocused(app.btnWifiApply, focused) ||
-                            isWindowOrChildFocused(app.cbWifiBind, focused) ||
-                            isWindowOrChildFocused(app.btnWifiRotateKey, focused) ||
-                            isWindowOrChildFocused(app.btnWifiUnpair, focused);
-        }
-        if (!layout.showLoopDevice) {
-            hidingFocused = hidingFocused || isWindowOrChildFocused(app.cbLoop, focused) ||
-                            isWindowOrChildFocused(app.lblLoop, focused);
-        }
-        if (!layout.showSpeaker) {
-            hidingFocused = hidingFocused || isWindowOrChildFocused(app.slSpk, focused) ||
-                            isWindowOrChildFocused(app.lblSpk, focused) ||
-                            isWindowOrChildFocused(app.lblSpkVal, focused) ||
-                            isWindowOrChildFocused(app.chkEcho, focused);
-        }
-        if (hidingFocused) {
-            HWND targetRadio = getActiveModeRadio(app);
-            if (targetRadio) {
-                SetFocus(targetRadio);
-            }
-        }
-    }
-
-    const UINT dpi = app.dpi;
-    const int contentH = scaleDpi(layout.bodyContentHeight, dpi);
-    const int viewportH = scaleDpi(layout.bodyViewportHeight, dpi);
-    if (layout.scrollable) {
-        app.scrollY = nomi::clampScrollOffset(app.scrollY, contentH, viewportH);
-    } else {
-        app.scrollY = 0;
-        app.wheelDeltaAccum = 0;
-    }
-
-    const bool visible = (IsWindowVisible(app.hwnd) != FALSE);
-    if (visible) {
-        SendMessageW(app.hwnd, WM_SETREDRAW, FALSE, 0);
-        if (app.hwndBody) {
-            SendMessageW(app.hwndBody, WM_SETREDRAW, FALSE, 0);
-        }
-    }
-
-    // Position body viewport and pinned footer buttons on main window
-    HDWP hdwpMain = BeginDeferWindowPos(6);
-    auto placeMain = [&](HWND ctl, int sx, int sy, int sw, int sh) {
-        if (!ctl) return;
-        const UINT flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW;
-        if (hdwpMain) {
-            HDWP next = DeferWindowPos(hdwpMain, ctl, nullptr, sx, sy, sw, sh, flags);
-            if (next) {
-                hdwpMain = next;
-                return;
-            }
-            hdwpMain = nullptr;
-        }
-        SetWindowPos(ctl, nullptr, sx, sy, sw, sh, flags);
-    };
-
-    placeMain(app.hwndBody, 0, scaleDpi(layout.bodyTop, dpi), scaleDpi(layout.clientWidth, dpi), viewportH);
-    auto placeFooterBtn = [&](HWND ctl, const nomi::UiRect& r) {
-        placeMain(ctl, scaleDpi(r.x, dpi), scaleDpi(r.y, dpi), scaleDpi(r.w, dpi), scaleDpi(r.h, dpi));
-    };
-    placeFooterBtn(app.btnMute, layout.btnMute);
-    placeFooterBtn(app.btnRefresh, layout.btnRefresh);
-    placeFooterBtn(app.btnExportDiag, layout.btnExportDiag);
-    placeFooterBtn(app.btnTray, layout.btnTray);
-
-    if (hdwpMain) {
-        EndDeferWindowPos(hdwpMain);
-    }
-
-    syncBodyScrollbar(app);
-    repositionBodyControls(app);
 
     RECT wr{0, 0, scaleDpi(layout.clientWidth, dpi), scaleDpi(layout.clientHeight, dpi)};
     adjustWindowRectForDpi(wr, style, exStyle, dpi);
-    const int winW = wr.right - wr.left;
-    const int winH = wr.bottom - wr.top;
-
-    int desiredX = workArea.left;
-    int desiredY = workArea.top;
-    if (dpiSuggested) {
-        desiredX = dpiSuggested->left;
-        desiredY = dpiSuggested->top;
-    } else {
-        RECT curRc{};
-        if (GetWindowRect(app.hwnd, &curRc)) {
-            desiredX = curRc.left;
-            desiredY = curRc.top;
-        }
-    }
-
-    const nomi::ClampedWindowBounds bounds = nomi::clampWindowRectToWorkArea(
+    int winW = wr.right - wr.left;
+    int winH = wr.bottom - wr.top;
+    RECT curRc{};
+    GetWindowRect(app.hwnd, &curRc);
+    const int desiredX = dpiSuggested ? dpiSuggested->left : curRc.left;
+    const int desiredY = dpiSuggested ? dpiSuggested->top : curRc.top;
+    const nomi::ClampedWindowBounds clamped = nomi::clampWindowRectToWorkArea(
         desiredX, desiredY, winW, winH, workArea.left, workArea.top, workArea.right, workArea.bottom, centerInWorkArea);
-    SetWindowPos(app.hwnd, nullptr, bounds.x, bounds.y, bounds.width, bounds.height, SWP_NOZORDER | SWP_NOACTIVATE);
+    SetWindowPos(app.hwnd, nullptr, clamped.x, clamped.y, clamped.width, clamped.height, SWP_NOZORDER | SWP_NOACTIVATE);
 
     if (visible) {
-        if (app.hwndBody) {
-            SendMessageW(app.hwndBody, WM_SETREDRAW, TRUE, 0);
-            RedrawWindow(app.hwndBody, nullptr, nullptr, RDW_ERASE | RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW);
-        }
         SendMessageW(app.hwnd, WM_SETREDRAW, TRUE, 0);
         RedrawWindow(app.hwnd, nullptr, nullptr, RDW_ERASE | RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW);
     }
-
-    ensureFocusedControlVisible(app, GetFocus());
 }
 
 void syncUiFromStatus(AppState& app, bool invalidateIfVisible) {
@@ -2287,12 +2084,10 @@ void drawStatusHeader(HDC hdc, const RECT& rc, AppState& app) {
 void drawSetupBanner(HDC hdc, const RECT& rc, AppState& app) {
     if (!hdc || !app.bannerState.visible) return;
     const UINT dpi = app.dpi;
-    const int w = rc.right - rc.left;
-    const int bodyH = rc.bottom - rc.top;
-    const int top = scaleDpi(app.currentLayout.bannerTop - app.currentLayout.bodyTop, dpi) - app.scrollY;
-    const int h = scaleDpi(app.currentLayout.bannerHeight, dpi);
+    int w = rc.right - rc.left;
+    int top = scaleDpi(app.currentLayout.bannerTop, dpi);
+    int h = scaleDpi(app.currentLayout.bannerHeight, dpi);
     if (w <= scaleDpi(32, dpi) || h <= 0) return;
-    if (top + h <= 0 || top >= bodyH) return;
 
     HDC mem = app.bannerGdi.ensure(hdc, w, h);
     if (!mem) return;
@@ -2300,11 +2095,10 @@ void drawSetupBanner(HDC hdc, const RECT& rc, AppState& app) {
     RECT full{0, 0, w, h};
     FillRect(mem, &full, app.hBrBg);
 
-    const int left = scaleDpi(14, dpi);
-    const int right = w - scaleDpi(14, dpi);
-    const int hdrH = scaleDpi(nomi::kSetupBannerHeaderHeight, dpi);
-    const int rowH = scaleDpi(nomi::kSetupBannerRowHeight, dpi);
-    const bool collapsed = app.bannerState.collapsed;
+    int left = scaleDpi(14, dpi);
+    int right = w - scaleDpi(14, dpi);
+    int hdrH = scaleDpi(nomi::kSetupBannerHeaderHeight, dpi);
+    int rowH = scaleDpi(nomi::kSetupBannerRowHeight, dpi);
 
     if (app.gdiplusOk) {
         Gdiplus::Graphics gfx(mem);
@@ -2318,27 +2112,27 @@ void drawSetupBanner(HDC hdc, const RECT& rc, AppState& app) {
 
         Gdiplus::GraphicsPath cardPath;
         addRoundedRectPath(cardPath, bx, 0.5f, bw, bh, br);
-        Gdiplus::SolidBrush bgBr(toGpColor(collapsed ? kColBannerHeader : kColBannerBg));
+        Gdiplus::SolidBrush bgBr(toGpColor(kColBannerBg));
         gfx.FillPath(&bgBr, &cardPath);
 
-        if (!collapsed) {
-            // Clip to card path and paint warm header strip
-            gfx.SetClip(&cardPath);
-            Gdiplus::SolidBrush hdrBr(toGpColor(kColBannerHeader));
-            gfx.FillRectangle(&hdrBr, bx, 0.0f, bw, static_cast<float>(hdrH));
+        // Clip to card path and paint warm header strip
+        gfx.SetClip(&cardPath);
+        Gdiplus::SolidBrush hdrBr(toGpColor(kColBannerHeader));
+        gfx.FillRectangle(&hdrBr, bx, 0.0f, bw, static_cast<float>(hdrH));
+        if (!app.bannerState.collapsed) {
             Gdiplus::Pen sepPen(toGpColor(kColBannerSep), std::max(1.0f, scaleDpiF(1.0f, dpi)));
             gfx.DrawLine(&sepPen, bx, static_cast<float>(hdrH), bx + bw, static_cast<float>(hdrH));
             if (app.bannerState.needVbCable && app.bannerState.needAdb) {
                 float midY = static_cast<float>(hdrH + rowH);
                 gfx.DrawLine(&sepPen, bx + scaleDpiF(10.0f, dpi), midY, bx + bw - scaleDpiF(10.0f, dpi), midY);
             }
-            gfx.ResetClip();
         }
+        gfx.ResetClip();
 
         Gdiplus::Pen borderPen(toGpColor(kColBannerBorder), std::max(1.0f, scaleDpiF(1.0f, dpi)));
         gfx.DrawPath(&borderPen, &cardPath);
     } else {
-        HBRUSH brBg = CreateSolidBrush(collapsed ? kColBannerHeader : kColBannerBg);
+        HBRUSH brBg = CreateSolidBrush(kColBannerBg);
         HBRUSH brHdr = CreateSolidBrush(kColBannerHeader);
         HPEN penBorder = CreatePen(PS_SOLID, std::max(1, scaleDpi(1, dpi)), kColBannerBorder);
         HPEN penSep = CreatePen(PS_SOLID, std::max(1, scaleDpi(1, dpi)), kColBannerSep);
@@ -2348,14 +2142,14 @@ void drawSetupBanner(HDC hdc, const RECT& rc, AppState& app) {
         int rad = scaleDpi(10, dpi);
         RoundRect(mem, left, 0, right, h, rad, rad);
 
-        if (!collapsed) {
-            RECT rHdrBg{left + 1, 1, right - 1, hdrH};
-            FillRect(mem, &rHdrBg, brHdr);
+        RECT rHdrBg{left + 1, 1, right - 1, std::min(h - 1, hdrH)};
+        FillRect(mem, &rHdrBg, brHdr);
 
-            SelectObject(mem, GetStockObject(NULL_BRUSH));
-            SelectObject(mem, penBorder);
-            RoundRect(mem, left, 0, right, h, rad, rad);
+        SelectObject(mem, GetStockObject(NULL_BRUSH));
+        SelectObject(mem, penBorder);
+        RoundRect(mem, left, 0, right, h, rad, rad);
 
+        if (!app.bannerState.collapsed) {
             SelectObject(mem, penSep);
             MoveToEx(mem, left + 1, hdrH, nullptr);
             LineTo(mem, right - 1, hdrH);
@@ -2376,8 +2170,7 @@ void drawSetupBanner(HDC hdc, const RECT& rc, AppState& app) {
     SetBkMode(mem, TRANSPARENT);
     HGDIOBJ oldFont = SelectObject(mem, app.hFontBold);
 
-    const int hdrRight = std::max(left + scaleDpi(24, dpi), scaleDpi(app.currentLayout.btnSetupToggle.x - 8, dpi));
-    RECT rHdrTitle{left + scaleDpi(12, dpi), scaleDpi(6, dpi), hdrRight, scaleDpi(28, dpi)};
+    RECT rHdrTitle{left + scaleDpi(12, dpi), scaleDpi(6, dpi), right - scaleDpi(150, dpi), scaleDpi(28, dpi)};
     SetTextColor(mem, kColText);
     DrawTextW(mem, L"环境准备", -1, &rHdrTitle, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
@@ -2385,57 +2178,58 @@ void drawSetupBanner(HDC hdc, const RECT& rc, AppState& app) {
     DrawTextW(mem, L"环境准备", -1, &rMeasure, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_CALCRECT);
 
     SelectObject(mem, app.hFontSmall);
-    SetTextColor(mem, collapsed ? kColWarn : kColSub);
+    SetTextColor(mem, kColSub);
     wchar_t countBuf[48]{};
     swprintf_s(countBuf, L"  (%d 项待完成)", app.bannerState.missingCount);
-    RECT rCount{rMeasure.right, scaleDpi(7, dpi), hdrRight, scaleDpi(28, dpi)};
+    RECT rCount{rMeasure.right, scaleDpi(7, dpi), right - scaleDpi(150, dpi), scaleDpi(28, dpi)};
     DrawTextW(mem, countBuf, -1, &rCount, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
-    if (!collapsed) {
-        auto drawTaggedLine = [&](int x, int y, int maxX, const wchar_t* prefix, const wchar_t* highlight,
-                                  const wchar_t* suffix) {
-            int curX = x;
-            int lineH = scaleDpi(18, dpi);
-            auto drawSeg = [&](const wchar_t* txt, HFONT font, COLORREF col) {
-                if (!txt || !*txt || curX >= maxX) return;
-                SelectObject(mem, font);
-                SetTextColor(mem, col);
-                RECT rDraw{curX, y, maxX, y + lineH};
-                DrawTextW(mem, txt, -1, &rDraw, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-                RECT rCalc = rDraw;
-                DrawTextW(mem, txt, -1, &rCalc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_CALCRECT);
-                curX = rCalc.right;
-            };
-            drawSeg(prefix, app.hFontBold, kColText);
-            drawSeg(highlight, app.hFontBold, kColWarn);
-            drawSeg(suffix, app.hFontSmall, kColSub);
+    if (app.bannerState.collapsed) {
+        BitBlt(hdc, 0, top, w, h, mem, 0, 0, SRCCOPY);
+        if (oldFont && oldFont != HGDI_ERROR) SelectObject(mem, oldFont);
+        return;
+    }
+
+    auto drawTaggedLine = [&](int x, int y, int maxX, const wchar_t* prefix, const wchar_t* highlight,
+                              const wchar_t* suffix) {
+        int curX = x;
+        int lineH = scaleDpi(18, dpi);
+        auto drawSeg = [&](const wchar_t* txt, HFONT font, COLORREF col) {
+            if (!txt || !*txt || curX >= maxX) return;
+            SelectObject(mem, font);
+            SetTextColor(mem, col);
+            RECT rDraw{curX, y, maxX, y + lineH};
+            DrawTextW(mem, txt, -1, &rDraw, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            RECT rCalc = rDraw;
+            DrawTextW(mem, txt, -1, &rCalc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_CALCRECT);
+            curX = rCalc.right;
         };
+        drawSeg(prefix, app.hFontBold, kColText);
+        drawSeg(highlight, app.hFontBold, kColWarn);
+        drawSeg(suffix, app.hFontSmall, kColSub);
+    };
 
-        int rowY = hdrH;
-        if (app.bannerState.needVbCable) {
-            const int vbMaxX = scaleDpi(app.currentLayout.btnSetupVbCable.x - 8, dpi);
-            drawTaggedLine(left + scaleDpi(12, dpi), rowY + scaleDpi(6, dpi), vbMaxX, L"VB-Cable 虚拟声卡 · ",
-                           L"未安装", L" (必需)");
-            SelectObject(mem, app.hFontSmall);
-            SetTextColor(mem, kColSub);
-            RECT rSub{left + scaleDpi(12, dpi), rowY + scaleDpi(25, dpi), vbMaxX, rowY + scaleDpi(42, dpi)};
-            DrawTextW(mem, L"避免手表音频直通电脑扬声器产生啸叫", -1, &rSub,
-                      DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-            rowY += rowH;
-        }
+    int rowY = hdrH;
+    if (app.bannerState.needVbCable) {
+        drawTaggedLine(left + scaleDpi(12, dpi), rowY + scaleDpi(6, dpi), scaleDpi(356, dpi), L"VB-Cable 虚拟声卡 · ",
+                       L"未安装", L" (必需)");
+        SelectObject(mem, app.hFontSmall);
+        SetTextColor(mem, kColSub);
+        RECT rSub{left + scaleDpi(12, dpi), rowY + scaleDpi(25, dpi), scaleDpi(356, dpi), rowY + scaleDpi(42, dpi)};
+        DrawTextW(mem, L"避免手表音频直通电脑扬声器产生啸叫", -1, &rSub,
+                  DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        rowY += rowH;
+    }
 
-        if (app.bannerState.needAdb) {
-            const int adbMaxX = scaleDpi(app.currentLayout.btnSetupAdb.x - 8, dpi);
-            drawTaggedLine(left + scaleDpi(12, dpi), rowY + scaleDpi(6, dpi), adbMaxX, L"Android ADB 工具 · ",
-                           L"未找到", L" (仅 USB)");
-            SelectObject(mem, app.hFontSmall);
-            SetTextColor(mem, kColSub);
-            const wchar_t* adbSub = app.lastStatus.usbHardwarePresent
-                                        ? L"检测到 USB 底座，安装 Platform-Tools 后即可直连"
-                                        : L"USB 模式需要 Platform-Tools，或直接改用 Wi-Fi";
-            RECT rSub{left + scaleDpi(12, dpi), rowY + scaleDpi(25, dpi), adbMaxX, rowY + scaleDpi(42, dpi)};
-            DrawTextW(mem, adbSub, -1, &rSub, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-        }
+    if (app.bannerState.needAdb) {
+        drawTaggedLine(left + scaleDpi(12, dpi), rowY + scaleDpi(6, dpi), scaleDpi(304, dpi), L"Android ADB 工具 · ",
+                       L"未找到", L" (仅 USB)");
+        SelectObject(mem, app.hFontSmall);
+        SetTextColor(mem, kColSub);
+        const wchar_t* adbSub = app.lastStatus.usbHardwarePresent ? L"检测到 USB 底座，安装 Platform-Tools 后即可直连"
+                                                                  : L"USB 模式需要 Platform-Tools，或直接改用 Wi-Fi";
+        RECT rSub{left + scaleDpi(12, dpi), rowY + scaleDpi(25, dpi), scaleDpi(304, dpi), rowY + scaleDpi(42, dpi)};
+        DrawTextW(mem, adbSub, -1, &rSub, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
     }
 
     BitBlt(hdc, 0, top, w, h, mem, 0, 0, SRCCOPY);
@@ -2445,14 +2239,6 @@ void drawSetupBanner(HDC hdc, const RECT& rc, AppState& app) {
 void createUiControls(HWND hwnd, AppState& app) {
     const UINT dpi = app.dpi;
     app.controls.clear();
-
-    // Scrollable middle body viewport child window (preserves tab order via WS_EX_CONTROLPARENT)
-    app.hwndBody = CreateWindowExW(WS_EX_CONTROLPARENT, kBodyViewportClass, nullptr,
-                                   WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN | WS_CLIPSIBLINGS, 0, 0, 10, 10, hwnd,
-                                   nullptr, app.hInst, nullptr);
-    enableDarkModeForWindow(app.hwndBody);
-    SetWindowTheme(app.hwndBody, L"DarkMode_Explorer", nullptr);
-    HWND bodyParent = app.hwndBody ? app.hwndBody : hwnd;
 
     auto registerControl = [&](HWND ctl, FontKind font = FontKind::Normal, bool isCombo = false) {
         app.controls.push_back(ControlMeta{ctl, font, isCombo});
@@ -2466,14 +2252,13 @@ void createUiControls(HWND hwnd, AppState& app) {
     };
 
     auto mkLabel = [&](const wchar_t* text, FontKind font = FontKind::Normal) {
-        HWND ctl = CreateWindowExW(0, L"STATIC", text, WS_CHILD | WS_VISIBLE | SS_LEFT, 0, 0, 10, 10, bodyParent,
-                                   nullptr, app.hInst, nullptr);
+        HWND ctl = CreateWindowExW(0, L"STATIC", text, WS_CHILD | WS_VISIBLE | SS_LEFT, 0, 0, 10, 10, hwnd, nullptr,
+                                   app.hInst, nullptr);
         return registerControl(ctl, font, false);
     };
 
-    auto mkButton = [&](int id, const wchar_t* text, DWORD style, FontKind font = FontKind::Normal,
-                        HWND parent = nullptr) {
-        HWND ctl = CreateWindowExW(0, L"BUTTON", text, style, 0, 0, 10, 10, parent ? parent : bodyParent,
+    auto mkButton = [&](int id, const wchar_t* text, DWORD style, FontKind font = FontKind::Normal) {
+        HWND ctl = CreateWindowExW(0, L"BUTTON", text, style, 0, 0, 10, 10, hwnd,
                                    reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), app.hInst, nullptr);
         SetWindowTheme(ctl, L"DarkMode_Explorer", nullptr);
         return registerControl(ctl, font, false);
@@ -2483,7 +2268,7 @@ void createUiControls(HWND hwnd, AppState& app) {
         HWND ctl = CreateWindowExW(
             0, L"COMBOBOX", nullptr,
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS | WS_VSCROLL, 0,
-            0, 10, 10, bodyParent, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), app.hInst, nullptr);
+            0, 10, 10, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), app.hInst, nullptr);
         SetWindowTheme(ctl, L"DarkMode_CFD", nullptr);
         SendMessageW(ctl, CB_SETITEMHEIGHT, static_cast<WPARAM>(-1), scaleDpi(20, dpi));
         SendMessageW(ctl, CB_SETITEMHEIGHT, 0, scaleDpi(24, dpi));
@@ -2491,17 +2276,17 @@ void createUiControls(HWND hwnd, AppState& app) {
     };
 
     auto mkEdit = [&](int id, const wchar_t* text, DWORD extraStyle) {
-        HWND ctl = CreateWindowExW(
-            0, L"EDIT", text, WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL | extraStyle, 0, 0, 10,
-            10, bodyParent, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), app.hInst, nullptr);
+        HWND ctl = CreateWindowExW(0, L"EDIT", text,
+                                   WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL | extraStyle, 0, 0,
+                                   10, 10, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), app.hInst, nullptr);
         SetWindowTheme(ctl, L"DarkMode_Explorer", nullptr);
         return registerControl(ctl, FontKind::Normal, false);
     };
 
     auto mkSlider = [&](int id) {
-        HWND ctl = CreateWindowExW(0, TRACKBAR_CLASSW, nullptr,
-                                   WS_CHILD | WS_VISIBLE | WS_TABSTOP | TBS_HORZ | TBS_NOTICKS, 0, 0, 10, 10,
-                                   bodyParent, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), app.hInst, nullptr);
+        HWND ctl =
+            CreateWindowExW(0, TRACKBAR_CLASSW, nullptr, WS_CHILD | WS_VISIBLE | WS_TABSTOP | TBS_HORZ | TBS_NOTICKS, 0,
+                            0, 10, 10, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), app.hInst, nullptr);
         SetWindowTheme(ctl, L"DarkMode_Explorer", nullptr);
         return registerControl(ctl, FontKind::Normal, false);
     };
@@ -2611,15 +2396,12 @@ void createUiControls(HWND hwnd, AppState& app) {
         SendMessageW(app.chkAutostart, BM_SETCHECK, BST_CHECKED, 0);
     }
 
-    // Bottom buttons (pinned in footer on main window)
-    app.btnMute = mkButton(ID_BTN_MUTE, L"静音麦克风", WS_CHILD | WS_VISIBLE | WS_DISABLED | WS_TABSTOP | BS_PUSHBUTTON,
-                           FontKind::Normal, hwnd);
-    app.btnRefresh = mkButton(ID_BTN_REFRESH, L"刷新设备", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
-                              FontKind::Normal, hwnd);
-    app.btnExportDiag = mkButton(ID_BTN_EXPORT_DIAG, L"导出诊断", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
-                                 FontKind::Normal, hwnd);
-    app.btnTray = mkButton(ID_BTN_TRAY, L"隐藏到托盘", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
-                           FontKind::Normal, hwnd);
+    // Bottom buttons
+    app.btnMute =
+        mkButton(ID_BTN_MUTE, L"静音麦克风", WS_CHILD | WS_VISIBLE | WS_DISABLED | WS_TABSTOP | BS_PUSHBUTTON);
+    app.btnRefresh = mkButton(ID_BTN_REFRESH, L"刷新设备", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON);
+    app.btnExportDiag = mkButton(ID_BTN_EXPORT_DIAG, L"导出诊断", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON);
+    app.btnTray = mkButton(ID_BTN_TRAY, L"隐藏到托盘", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON);
 }
 
 LRESULT drawCustomPushButton(const NMCUSTOMDRAW& cd, AppState& app, bool smallFont = false) {
@@ -2937,118 +2719,6 @@ void showTrayMenu(AppState& app) {
     DestroyMenu(menu);
 }
 
-LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
-
-LRESULT CALLBACK bodyWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
-    AppState* app = g_app;
-
-    switch (msg) {
-    case WM_ERASEBKGND: {
-        if (app && app->hBrBg) {
-            RECT rc{};
-            GetClientRect(hwnd, &rc);
-            FillRect(reinterpret_cast<HDC>(wParam), &rc, app->hBrBg);
-            return 1;
-        }
-        break;
-    }
-
-    case WM_PAINT: {
-        PAINTSTRUCT ps{};
-        HDC hdc = BeginPaint(hwnd, &ps);
-        if (app) {
-            if (app->bannerState.visible) {
-                RECT rc{};
-                GetClientRect(hwnd, &rc);
-                drawSetupBanner(hdc, rc, *app);
-            }
-            if (app->currentLayout.showMonitorAccent) {
-                const int barX = scaleDpi(12, app->dpi);
-                const int barW = std::max(2, scaleDpi(2, app->dpi));
-                const int barTop =
-                    scaleDpi(app->currentLayout.cbLoop.y - app->currentLayout.bodyTop + 2, app->dpi) - app->scrollY;
-                const int barBottom =
-                    scaleDpi(app->currentLayout.cbLoop.y - app->currentLayout.bodyTop + nomi::kComboVisualHeight - 2,
-                             app->dpi) -
-                    app->scrollY;
-                RECT rAccent{barX, barTop, barX + barW, barBottom};
-                SetDCBrushColor(hdc, kColAccent);
-                FillRect(hdc, &rAccent, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
-            }
-        }
-        EndPaint(hwnd, &ps);
-        return 0;
-    }
-
-    case WM_VSCROLL: {
-        if (app && app->currentLayout.scrollable) {
-            SCROLLINFO si{};
-            si.cbSize = sizeof(si);
-            si.fMask = SIF_ALL;
-            GetScrollInfo(hwnd, SB_VERT, &si);
-
-            int nextY = app->scrollY;
-            const int lineStep = std::max(1, scaleDpi(28, app->dpi));
-            const int pageStep = std::max(lineStep, static_cast<int>(si.nPage));
-            switch (LOWORD(wParam)) {
-            case SB_LINEUP:
-                nextY -= lineStep;
-                break;
-            case SB_LINEDOWN:
-                nextY += lineStep;
-                break;
-            case SB_PAGEUP:
-                nextY -= pageStep;
-                break;
-            case SB_PAGEDOWN:
-                nextY += pageStep;
-                break;
-            case SB_THUMBTRACK:
-            case SB_THUMBPOSITION:
-                nextY = si.nTrackPos;
-                break;
-            case SB_TOP:
-                nextY = si.nMin;
-                break;
-            case SB_BOTTOM:
-                nextY = si.nMax;
-                break;
-            default:
-                break;
-            }
-            setBodyScrollY(*app, nextY);
-            return 0;
-        }
-        break;
-    }
-
-    case WM_MOUSEWHEEL: {
-        if (app && app->currentLayout.scrollable) {
-            handleBodyMouseWheel(*app, wParam);
-            return 0;
-        }
-        break;
-    }
-
-    case WM_COMMAND:
-    case WM_NOTIFY:
-    case WM_HSCROLL:
-    case WM_CTLCOLORSTATIC:
-    case WM_CTLCOLOREDIT:
-    case WM_CTLCOLORLISTBOX:
-    case WM_CTLCOLORBTN:
-    case WM_MEASUREITEM:
-    case WM_DRAWITEM: {
-        if (app && app->hwnd) {
-            return wndProc(app->hwnd, msg, wParam, lParam);
-        }
-        break;
-    }
-    }
-
-    return DefWindowProcW(hwnd, msg, wParam, lParam);
-}
-
 LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     AppState* app = g_app;
 
@@ -3071,6 +2741,13 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 const RECT* suggested = reinterpret_cast<const RECT*>(lParam);
                 applyAdaptiveLayout(*app, true, suggested);
             }
+        }
+        return 0;
+    }
+
+    case WM_DISPLAYCHANGE: {
+        if (app) {
+            applyAdaptiveLayout(*app, true);
         }
         return 0;
     }
@@ -3231,33 +2908,20 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             if (ps.rcPaint.top < headerBottom) {
                 drawStatusHeader(hdc, rc, *app);
             }
-            int footerTopPx = scaleDpi(app->currentLayout.footerTop, app->dpi);
-            int sepH = std::max(1, scaleDpi(1, app->dpi));
-            if (ps.rcPaint.bottom >= footerTopPx && ps.rcPaint.top <= footerTopPx + sepH) {
-                RECT rSep{0, footerTopPx, rc.right, footerTopPx + sepH};
-                HBRUSH brSep = CreateSolidBrush(kColBorder);
-                if (brSep) {
-                    FillRect(hdc, &rSep, brSep);
-                    DeleteObject(brSep);
-                }
+            if (app->bannerState.visible && ps.rcPaint.bottom > headerBottom) {
+                drawSetupBanner(hdc, rc, *app);
+            }
+            if (app->currentLayout.showMonitorAccent && ps.rcPaint.bottom > headerBottom) {
+                const int barX = scaleDpi(12, app->dpi);
+                const int barW = std::max(2, scaleDpi(2, app->dpi));
+                const int barTop = scaleDpi(app->currentLayout.cbLoop.y + 2, app->dpi);
+                const int barBottom = scaleDpi(app->currentLayout.cbLoop.y + nomi::kComboVisualHeight - 2, app->dpi);
+                RECT rAccent{barX, barTop, barX + barW, barBottom};
+                SetDCBrushColor(hdc, kColAccent);
+                FillRect(hdc, &rAccent, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
             }
         }
         EndPaint(hwnd, &ps);
-        return 0;
-    }
-
-    case WM_MOUSEWHEEL: {
-        if (app && app->currentLayout.scrollable) {
-            handleBodyMouseWheel(*app, wParam);
-            return 0;
-        }
-        break;
-    }
-
-    case WM_DISPLAYCHANGE: {
-        if (app && !app->quitting) {
-            applyAdaptiveLayout(*app, false);
-        }
         return 0;
     }
 
@@ -3523,9 +3187,9 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             break;
 
         case ID_BTN_SETUP_TOGGLE:
-            if (code == BN_CLICKED && app->bannerState.visible) {
+            if (app->bannerState.visible) {
                 app->bannerCollapseUserOverride = true;
-                app->bannerUserCollapsed = !app->bannerState.collapsed;
+                app->bannerCollapsed = !app->bannerCollapsed;
                 applyAdaptiveLayout(*app, true);
             }
             break;
@@ -3700,37 +3364,22 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow) 
     wc.lpszClassName = kWindowClass;
     RegisterClassExW(&wc);
 
-    WNDCLASSEXW bodyWc{};
-    bodyWc.cbSize = sizeof(bodyWc);
-    bodyWc.style = CS_HREDRAW | CS_VREDRAW;
-    bodyWc.lpfnWndProc = bodyWndProc;
-    bodyWc.hInstance = hInst;
-    bodyWc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-    bodyWc.hbrBackground = app.hBrBg;
-    bodyWc.lpszClassName = kBodyViewportClass;
-    RegisterClassExW(&bodyWc);
-
     app.configPath = nomi::getConfigDir() + L"\\config.ini";
     app.config = nomi::loadAppConfig(app.configPath);
+    const nomi::WindowLayout initialLayout = nomi::computeWindowLayout(app.config.mode, false);
 
     DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
-    const RECT workArea = getWorkAreaForWindowOrPoint(nullptr);
-    const int initWorkH = std::max(1, static_cast<int>(workArea.bottom - workArea.top));
-    const int initNonClientH = getNonClientHeightPx(style, 0, app.dpi);
-    const int initMaxClientH = nomi::computeMaxClientHeightLogical(initWorkH, initNonClientH, app.dpi);
-    const nomi::WindowLayout initialLayout = nomi::computeWindowLayout(
-        app.config.mode, false, nomi::SetupBannerState{}, false, initMaxClientH, getScrollbarWidthLogical(app.dpi));
-
     RECT wr{0, 0, scaleDpi(initialLayout.clientWidth, app.dpi), scaleDpi(initialLayout.clientHeight, app.dpi)};
     adjustWindowRectForDpi(wr, style, 0, app.dpi);
 
-    const int winW = wr.right - wr.left;
-    const int winH = wr.bottom - wr.top;
-    const nomi::ClampedWindowBounds initBounds = nomi::clampWindowRectToWorkArea(
-        workArea.left, workArea.top, winW, winH, workArea.left, workArea.top, workArea.right, workArea.bottom, true);
+    int winW = wr.right - wr.left;
+    int winH = wr.bottom - wr.top;
+    const RECT workArea = getMonitorWorkArea(nullptr);
+    const nomi::ClampedWindowBounds initialBounds = nomi::clampWindowRectToWorkArea(
+        0, 0, winW, winH, workArea.left, workArea.top, workArea.right, workArea.bottom, true);
 
-    app.hwnd = CreateWindowExW(0, kWindowClass, L"Micwatch", style, initBounds.x, initBounds.y, initBounds.width,
-                               initBounds.height, nullptr, nullptr, hInst, nullptr);
+    app.hwnd = CreateWindowExW(0, kWindowClass, L"Micwatch", style, initialBounds.x, initialBounds.y,
+                               initialBounds.width, initialBounds.height, nullptr, nullptr, hInst, nullptr);
 
     // Sync with actual window DPI in case Windows placed it on a different monitor
     UINT actualDpi = getWindowDpi(app.hwnd);
@@ -3762,7 +3411,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow) 
     app.trayAdded = (Shell_NotifyIconW(NIM_ADD, &app.nid) == TRUE);
 
     syncUiFromStatus(app, false);
-    applyAdaptiveLayout(app, true, nullptr, true);
+    applyAdaptiveLayout(app, true, nullptr, /*centerInWorkArea=*/true);
 
     if (startMinimized) {
         hideToTray(app);
@@ -3776,14 +3425,9 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow) 
 
     MSG msg{};
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
-        HWND prevFocus = GetFocus();
         if (!IsDialogMessageW(app.hwnd, &msg)) {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
-        }
-        HWND curFocus = GetFocus();
-        if (curFocus && curFocus != prevFocus) {
-            ensureFocusedControlVisible(app, curFocus);
         }
     }
 
