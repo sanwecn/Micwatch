@@ -106,6 +106,7 @@ flowchart LR
 - **原生 C++20 PC 伴侣（`pc-companion-native/`）**：
   - 单一静态编译 `.exe` 仅 **593 KB**，零 Python/NumPy/Pillow/Tk 依赖、零解压冷启动；启动即启用 `SetSearchPathMode` 与 `System32` DLL 加载隔离，并强化 `adb.exe` 可信目录白名单查找与 `CreateProcessW` 参数构造。
   - **全链路安全存储与配置持久化**：连接模式、音频/蓝牙/网卡设备、缓冲预设、增益、降噪与防回声选项采用**单遍解析与原子写入**保存至 `%APPDATA%\NomiWatchMic\config.ini`；256-bit Wi-Fi 密钥通过 **Windows DPAPI** 加密保存至 `wifi_psk.bin`；支持 `IMMNotificationClient` 设备热插拔无缝刷新、防啸叫门控、本机试音监听与一键导出 256 条内存环形诊断报告。
+  - **嵌入式 PC 端实时语音降噪（可选）**：静态内嵌 BSD-3-Clause C99 RNNoise 神经网络降噪，无需外部 DLL。默认**关闭（原始人声 · 0ms 额外延迟）**以保留 USB 10ms 超低延迟核心体验；可在界面下拉菜单一键切换 **AI 降噪（RNNoise · +10ms 算法重叠相加延迟，强效抑制风扇与键盘声）** 或 **底噪门限（传统 · 0ms）**。
   - **双路事件驱动 WASAPI（`Pro Audio` MMCSS）+ SPSC 下行解耦**：渲染与 Wi-Fi 双向 Loopback 内录均采用 `Pro Audio` 线程优先级与事件驱动等待，配合 **±0.15% PI 晶振漂移微调重采样** 与 **7-tap 半带抗混叠 FIR**；Loopback 回调先 `ReleaseBuffer` 再经无锁 SPSC `WifiDownlinkQueue<16>` 交由独立发送线程加密发送，彻底消除实时音频回调阻塞。
   - **闲置零唤醒线程模型 & 后台控制队列**：ADB 监控、USB、蓝牙、Wi-Fi 发现/上行与监听工作线程全部改用 OS 事件/条件变量（`WSAEventSelect` + `WaitForSingleObject` / `condition_variable`）挂起；15 秒 TTL + `NotifyIpInterfaceChange` 缓存子网广播并支持 4 路并发 ADB/BT 探测；耗时设备控制卸载至 COM MTA `ControlWorker` 队列，UI 线程永不卡顿。
   - **PerMonitorV2 深色 GDI+ 面板 + 零唤醒托盘/最小化**：头部静态位图与 DPI 级 GDI+ 资源全程缓存复用，无锁 `LiveMeters` 轮询配合脏区域检查；最小化或隐藏到托盘后自动停掉 UI 定时器（**0 Hz 界面唤醒**），四态托盘图标支持低电与意外断连告警。
@@ -222,4 +223,5 @@ powershell -ExecutionPolicy Bypass -File pc-companion-native/build.ps1
 
 - **Coding by Antigravity**
 - **Bloub 云朵皮肤灵感与 `cloud` 轮廓参考**：[meowsora/bloub](https://github.com/meowsora/bloub)（MIT License）
+- **嵌入式 PC 端实时语音降噪**：[Xiph.Org RNNoise](https://github.com/xiph/rnnoise)（BSD-3-Clause License，详见 `pc-companion-native/third_party/rnnoise/COPYING`）
 - 开源协议：**MIT License**

@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <ctime>
 #include <cwchar>
+#include <iterator>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -46,7 +47,7 @@ inline const wchar_t* diagModePrefLabel(ModePref mode) {
 
 inline std::wstring formatHresultHex(uint32_t hr) {
     wchar_t buf[16]{};
-    std::swprintf(buf, sizeof(buf) / sizeof(buf[0]), L"0x%08X", static_cast<unsigned>(hr));
+    std::swprintf(buf, std::size(buf), L"0x%08X", static_cast<unsigned>(hr));
     return std::wstring(buf);
 }
 
@@ -62,7 +63,7 @@ inline std::wstring formatLocalTimestampNow() {
     localtime_r(&tt, &tmLocal);
 #endif
     wchar_t buf[40]{};
-    std::swprintf(buf, sizeof(buf) / sizeof(buf[0]), L"%04d-%02d-%02d %02d:%02d:%02d.%03d", tmLocal.tm_year + 1900,
+    std::swprintf(buf, std::size(buf), L"%04d-%02d-%02d %02d:%02d:%02d.%03d", tmLocal.tm_year + 1900,
                   tmLocal.tm_mon + 1, tmLocal.tm_mday, tmLocal.tm_hour, tmLocal.tm_min, tmLocal.tm_sec,
                   static_cast<int>(ms.count()));
     return std::wstring(buf);
@@ -219,9 +220,42 @@ private:
     std::vector<RateLimitEntry> rateLimits_;
 };
 
+inline const wchar_t* vbCableHealthStatusLabel(VbCableHealthStatus status) {
+    switch (status) {
+    case VbCableHealthStatus::Healthy:
+        return L"Healthy";
+    case VbCableHealthStatus::MissingDriver:
+        return L"Missing Driver";
+    case VbCableHealthStatus::InputDisabled:
+        return L"CABLE Input Disabled";
+    case VbCableHealthStatus::InputMutedOrLowVolume:
+        return L"CABLE Input Muted or Low Volume";
+    case VbCableHealthStatus::OutputDisabledOrMissing:
+        return L"CABLE Output Disabled or Missing";
+    case VbCableHealthStatus::OutputMutedOrLowVolume:
+        return L"CABLE Output Muted or Low Volume";
+    }
+    return L"Unknown";
+}
+
+inline std::wstring formatEndpointVolumePct(bool known, float scalar) {
+    if (!known) return L"Unknown";
+    float clamped = std::clamp(scalar, 0.0f, 1.0f);
+    int pct = static_cast<int>(clamped * 100.0f + 0.5f);
+    return std::to_wstring(pct) + L"%";
+}
+
+inline const wchar_t* formatDefaultCaptureRole(bool isConsole, bool isComm) {
+    if (isConsole && isComm) return L"Console+Communications";
+    if (isConsole) return L"Console";
+    if (isComm) return L"Communications";
+    return L"No";
+}
+
 struct DiagReportContext {
     ModePref mode = ModePref::Auto;
     bool vbcableFound = false;
+    VbCableHealth vbCableHealth;
     std::wstring outputDeviceName;
     std::wstring loopbackDeviceName;
     bool connected = false;
@@ -245,6 +279,21 @@ inline std::wstring formatDiagnosticReport(const DiagReportContext& ctx, const s
     line(L"Generated: " + formatLocalTimestampNow());
     line(L"App Mode: " + std::wstring(diagModePrefLabel(ctx.mode)));
     line(L"VB-Cable Detected: " + std::wstring(ctx.vbcableFound ? L"Yes" : L"No"));
+    if (ctx.vbCableHealth.probed) {
+        const auto& h = ctx.vbCableHealth;
+        const wchar_t* inState = h.inputActive ? L"Active" : (h.inputFound ? L"Disabled" : L"Missing");
+        const wchar_t* outState = h.outputActive ? L"Active" : (h.outputFound ? L"Disabled" : L"Missing");
+        const wchar_t* inMuted = h.inputMuteKnown ? (h.inputMuted ? L"Yes" : L"No") : L"Unknown";
+        const wchar_t* outMuted = h.outputMuteKnown ? (h.outputMuted ? L"Yes" : L"No") : L"Unknown";
+        line(L"Virtual Mic Health: " + std::wstring(vbCableHealthStatusLabel(h.status)));
+        line(L"CABLE Input: " + std::wstring(inState) + L", Muted=" + inMuted + L", Volume=" +
+             formatEndpointVolumePct(h.inputVolumeKnown, h.inputVolumeScalar));
+        line(L"CABLE Output: " + std::wstring(outState) + L", Muted=" + outMuted + L", Volume=" +
+             formatEndpointVolumePct(h.outputVolumeKnown, h.outputVolumeScalar) + L", DefaultCapture=" +
+             formatDefaultCaptureRole(h.outputIsDefaultConsole, h.outputIsDefaultComm));
+    } else {
+        line(L"Virtual Mic Health: Not Probed");
+    }
     line(L"Selected Output Device: " + (ctx.outputDeviceName.empty() ? L"(None)" : ctx.outputDeviceName));
     line(L"Selected Loopback Device: " + (ctx.loopbackDeviceName.empty() ? L"(None)" : ctx.loopbackDeviceName));
     line(L"Transport State: " + std::wstring(ctx.connected ? L"Connected" : L"Disconnected") + L" (" +

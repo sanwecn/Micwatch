@@ -1,16 +1,11 @@
 package com.nomi.watchmic;
 
 import android.content.Context;
-import android.graphics.Color;
 import android.graphics.Typeface;
-import android.graphics.drawable.GradientDrawable;
-import android.util.DisplayMetrics;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
-import android.view.WindowInsets;
 import android.widget.LinearLayout;
-import android.widget.ScrollView;
 import android.widget.TextView;
 
 import java.util.Arrays;
@@ -19,7 +14,7 @@ import java.util.Arrays;
  * Compact monochrome OLED 6-digit numeric Wi-Fi pairing keypad for square (368x448) and round
  * Wear OS displays. Supports touch, rotary crown navigation, and watch stem button activation.
  */
-public final class WifiPairingView extends LinearLayout {
+public final class WifiPairingView extends WatchOverlayView {
 
     public interface Listener {
         void onPairingCodeSubmitted(char[] codeDigits);
@@ -38,13 +33,6 @@ public final class WifiPairingView extends LinearLayout {
     static final int FOCUS_BTN_BACK = 13;
     static final int FOCUS_COUNT = 14;
 
-    private static final int FG_PRIMARY = 0xFFEAF4FF;
-    private static final int FG_SUB = 0xFF8A98A8;
-    private static final int WARN_AMBER = 0xFFF0B050;
-    private static final int CARD_BG = 0xFF12151A;
-    private static final int CARD_STROKE = 0xFF343E4A;
-    private static final int CARD_SEL_STROKE = 0xFFEAF4FF;
-
     private static final String[] KEY_LABELS = new String[]{
             "1", "2", "3",
             "4", "5", "6",
@@ -52,8 +40,6 @@ public final class WifiPairingView extends LinearLayout {
             "⌫", "0", "✓"
     };
 
-    private final ScrollView scrollView;
-    private final LinearLayout contentContainer;
     private final TextView titleView;
     private final TextView codeDisplayView;
     private final TextView hintView;
@@ -66,27 +52,11 @@ public final class WifiPairingView extends LinearLayout {
     private boolean busy = false;
     private boolean showingError = false;
     private Listener listener;
-    private boolean isScreenRound;
-    private int bottomChinInsetPx = 0;
 
     public WifiPairingView(Context context) {
-        super(context);
-        setOrientation(VERTICAL);
-        setBackgroundColor(Color.BLACK);
-        setGravity(Gravity.CENTER_HORIZONTAL);
+        super(context, 8f, 6f, 6f);
         setClickable(true);
         setFocusable(true);
-
-        isScreenRound = context.getResources().getConfiguration().isScreenRound();
-
-        scrollView = new ScrollView(context);
-        scrollView.setClipToPadding(false);
-        scrollView.setFillViewport(true);
-        scrollView.setVerticalScrollBarEnabled(false);
-
-        contentContainer = new LinearLayout(context);
-        contentContainer.setOrientation(VERTICAL);
-        contentContainer.setGravity(Gravity.CENTER_HORIZONTAL);
 
         titleView = new TextView(context);
         titleView.setText(WatchStrings.pairingTitle());
@@ -106,11 +76,7 @@ public final class WifiPairingView extends LinearLayout {
         codeDisplayView.setGravity(Gravity.CENTER);
         codeDisplayView.setSingleLine(true);
         codeDisplayView.setPadding(dp(8f), dp(4f), dp(8f), dp(4f));
-        GradientDrawable codeBg = new GradientDrawable();
-        codeBg.setCornerRadius(dpF(8f));
-        codeBg.setColor(CARD_BG);
-        codeBg.setStroke(Math.max(1, dp(0.75f)), CARD_STROKE);
-        codeDisplayView.setBackground(codeBg);
+        applyFocusBackground(codeDisplayView, 8f, false);
         LayoutParams codeLp = new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT);
         codeLp.bottomMargin = dp(2.5f);
         contentContainer.addView(codeDisplayView, codeLp);
@@ -169,73 +135,8 @@ public final class WifiPairingView extends LinearLayout {
         actionLp.topMargin = dp(1f);
         contentContainer.addView(actionRow, actionLp);
 
-        scrollView.addView(contentContainer, new ScrollView.LayoutParams(
-                LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT));
-        addView(scrollView, new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
-
-        DisplayMetrics dm = getResources().getDisplayMetrics();
-        updateSafePadding(dm.widthPixels, dm.heightPixels);
         updateCodeDisplay();
         updateFocusStyles();
-    }
-
-    private float dpF(float dp) {
-        return TypedValue.applyDimension(
-                TypedValue.COMPLEX_UNIT_DIP, dp, getResources().getDisplayMetrics());
-    }
-
-    private int dp(float dp) {
-        return Math.round(dpF(dp));
-    }
-
-    private void updateSafePadding(int widthPx, int heightPx) {
-        if (scrollView == null) return;
-        int[] pad = ModePickerView.computeSafePadding(
-                widthPx,
-                heightPx,
-                isScreenRound,
-                bottomChinInsetPx,
-                dp(8f),
-                dp(6f),
-                dp(6f));
-        scrollView.setPadding(pad[0], pad[1], pad[2], pad[3]);
-    }
-
-    @Override
-    protected void onAttachedToWindow() {
-        super.onAttachedToWindow();
-        requestApplyInsets();
-    }
-
-    @Override
-    public WindowInsets onApplyWindowInsets(WindowInsets insets) {
-        if (insets != null) {
-            boolean roundChanged = insets.isRound() && !isScreenRound;
-            if (roundChanged) {
-                isScreenRound = true;
-            }
-            int chin = Math.max(0, insets.getSystemWindowInsetBottom());
-            if (chin != bottomChinInsetPx || roundChanged) {
-                bottomChinInsetPx = chin;
-                int w = getWidth();
-                int h = getHeight();
-                if (w <= 0 || h <= 0) {
-                    DisplayMetrics dm = getResources().getDisplayMetrics();
-                    w = dm.widthPixels;
-                    h = dm.heightPixels;
-                }
-                updateSafePadding(w, h);
-            }
-        }
-        return super.onApplyWindowInsets(insets);
-    }
-
-    @Override
-    protected void onSizeChanged(int w, int h, int oldw, int oldh) {
-        super.onSizeChanged(w, h, oldw, oldh);
-        if (w > 0 && h > 0) {
-            updateSafePadding(w, h);
-        }
     }
 
     private TextView buildKeyButton(Context context, String label, final int index) {
@@ -458,19 +359,11 @@ public final class WifiPairingView extends LinearLayout {
     }
 
     private void updateFocusStyles() {
-        int selectedStroke = Math.max(2, dp(1.5f));
-        int normalStroke = Math.max(1, dp(0.75f));
-        float keyRadius = dpF(8f);
         for (int i = 0; i < FOCUS_COUNT; i++) {
             TextView target = focusTargets[i];
             if (target == null) continue;
             boolean selected = (i == focusedIndex);
-            GradientDrawable gd = new GradientDrawable();
-            gd.setCornerRadius(keyRadius);
-            gd.setColor(CARD_BG);
-            gd.setStroke(selected ? selectedStroke : normalStroke,
-                    selected ? CARD_SEL_STROKE : CARD_STROKE);
-            target.setBackground(gd);
+            applyFocusBackground(target, 8f, selected);
             if (i == FOCUS_BTN_USB || i == FOCUS_BTN_BACK) {
                 target.setTextColor(selected ? FG_PRIMARY : FG_SUB);
             }
@@ -478,20 +371,7 @@ public final class WifiPairingView extends LinearLayout {
     }
 
     private void scrollFocusedItemIntoView() {
-        if (scrollView == null || focusedIndex < 0 || focusedIndex >= FOCUS_COUNT) return;
-        final View row = focusRows[focusedIndex];
-        if (row == null) return;
-        scrollView.post(new Runnable() {
-            @Override
-            public void run() {
-                int viewportHeight = scrollView.getHeight()
-                        - scrollView.getPaddingTop()
-                        - scrollView.getPaddingBottom();
-                if (viewportHeight <= 0) return;
-                int itemCenter = (row.getTop() + row.getBottom()) / 2;
-                int targetScrollY = Math.max(0, itemCenter - viewportHeight / 2);
-                scrollView.smoothScrollTo(0, targetScrollY);
-            }
-        });
+        if (focusedIndex < 0 || focusedIndex >= FOCUS_COUNT) return;
+        scrollTargetIntoView(focusRows[focusedIndex]);
     }
 }
