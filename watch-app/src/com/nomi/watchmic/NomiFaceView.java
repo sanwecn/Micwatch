@@ -355,9 +355,9 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
 
     static String getGestureHintText(Mode mode, boolean wifiDuplexActive) {
         if (mode == Mode.WIFI && wifiDuplexActive) {
-            return "双击静音 · 长按退出 · 表冠调音量";
+            return WatchStrings.gestureHintVolume();
         }
-        return "双击静音 · 长按退出 · 表冠调增益";
+        return WatchStrings.gestureHintGain();
     }
 
     static String getGestureHintText(Mode mode) {
@@ -365,7 +365,7 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
     }
 
     static String getMuteBannerText(boolean muted) {
-        return muted ? "已静音" : "已取消静音";
+        return WatchStrings.muteBanner(muted);
     }
 
     static boolean shouldTriggerSingleTapHint(
@@ -506,14 +506,6 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
         this.hudShowBar = false;
         this.hudStartTime = now;
         this.hudExpireTime = now + HUD_DURATION_MS;
-        wakeUp();
-    }
-
-    public void showGestureHint(long durationMs) {
-        if (durationMs <= 0L) return;
-        long now = SystemClock.uptimeMillis();
-        this.gestureHintStartTime = now;
-        this.gestureHintExpireTime = now + durationMs;
         wakeUp();
     }
 
@@ -1121,7 +1113,7 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
             int labelAlpha = Math.round(Math.min(1f, longPressProgress * 3.0f) * 225f);
             textPaint.setAlpha(labelAlpha);
             textPaint.setTextSize(lpSize);
-            canvas.drawText("长按退出", w * 0.5f, lpY, textPaint);
+            canvas.drawText(WatchStrings.longPressExit(), w * 0.5f, lpY, textPaint);
         }
 
         // 5. Priority 2: Transient HUD (Crown Volume/Gain with bar/arc, OR centered mute status banner pill)
@@ -1214,7 +1206,7 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
                 float hintAlpha = (1f - connectBlend) * (0.55f + 0.25f * breatheWave);
                 float hintX = w * 0.5f + driftX * 0.3f;
                 Mode currentMode = mode;
-                String waitingText = (currentMode != null) ? currentMode.waitingLabel : Mode.NONE.waitingLabel;
+                String waitingText = (currentMode != null) ? currentMode.getWaitingLabel() : Mode.NONE.getWaitingLabel();
                 String ip = localIp;
                 boolean showWifiIp = (currentMode == Mode.WIFI || currentMode == Mode.WIFI_MIC)
                         && ip != null && !ip.isEmpty();

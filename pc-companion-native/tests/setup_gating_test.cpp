@@ -207,6 +207,7 @@ void testSetupBannerStates() {
 }
 
 void testDisconnectedStatusDetails() {
+    nomi::setActiveLanguage(nomi::ResolvedLanguage::Chinese);
     auto usbDockMissingAdb = nomi::formatDisconnectedDetail(nomi::ModePref::Usb, false, true, true, L"", L"");
     assert(usbDockMissingAdb.find(L"USB 底座") != std::wstring::npos);
     assert(usbDockMissingAdb.find(L"adb.exe") != std::wstring::npos);
@@ -248,6 +249,25 @@ void testDisconnectedStatusDetails() {
                                                               /*watchAppMissing=*/true, /*watchAppInstalling=*/true);
     assert(autoWatchInstalling.find(L"WATCH01") != std::wstring::npos);
     assert(autoWatchInstalling.find(L"安装应用") != std::wstring::npos);
+
+    // English output check
+    nomi::setActiveLanguage(nomi::ResolvedLanguage::English);
+    assert(nomi::formatDisconnectedDetail(nomi::ModePref::Auto, false, true, false, L"", L"") ==
+           L"Auto listening on USB / Wi-Fi...");
+    assert(nomi::formatDisconnectedDetail(nomi::ModePref::Wifi, false, true, true, L"", L"") ==
+           L"Searching LAN for watch Wi-Fi...");
+    auto enUsbWatchMissing = nomi::formatDisconnectedDetail(nomi::ModePref::Usb, true, false, true, L"WATCH01", L"",
+                                                            /*watchAppMissing=*/true, /*watchAppInstalling=*/false);
+    assert(enUsbWatchMissing.find(L"WATCH01") != std::wstring::npos);
+    assert(enUsbWatchMissing.find(L"watch app not found") != std::wstring::npos);
+    auto enUsbWatchInstalling = nomi::formatDisconnectedDetail(nomi::ModePref::Usb, true, false, true, L"WATCH01", L"",
+                                                               /*watchAppMissing=*/true, /*watchAppInstalling=*/true);
+    assert(enUsbWatchInstalling.find(L"WATCH01") != std::wstring::npos);
+    assert(enUsbWatchInstalling.find(L"Installing app on USB watch") != std::wstring::npos);
+    auto enAutoWatchMissing = nomi::formatDisconnectedDetail(nomi::ModePref::Auto, true, false, true, L"WATCH01", L"",
+                                                             /*watchAppMissing=*/true, /*watchAppInstalling=*/false);
+    assert(enAutoWatchMissing.find(L"WATCH01") != std::wstring::npos);
+    assert(enAutoWatchMissing.find(L"watch app not found") != std::wstring::npos);
 
     std::printf("[PASS] disconnected status detail formatting\n");
 }
