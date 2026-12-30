@@ -28,6 +28,10 @@ final class WatchPolicy {
         return (mode == Mode.WIFI || mode == Mode.WIFI_MIC) && !wifiPaired;
     }
 
+    static boolean shouldDeferWifiModeStart(Mode mode, boolean wifiPskReady) {
+        return (mode == Mode.WIFI || mode == Mode.WIFI_MIC) && !wifiPskReady;
+    }
+
     /**
      * Keep-screen-on policy evaluated ONCE inside MainActivity.onCreate() before view creation:
      * enabled when docked on USB or explicitly opted-in by the user preference.

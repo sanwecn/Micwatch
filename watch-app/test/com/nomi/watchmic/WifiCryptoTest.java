@@ -273,45 +273,51 @@ public class WifiCryptoTest {
         s.close();
     }
 
-    private static void testServicePairingPersistenceAndUnpair() {
+    private static void testServicePairingPersistenceAndUnpair() throws Exception {
         AudioBridgeService svc = new AudioBridgeService();
-        TestSupport.assertTrue("initially unpaired", !svc.isWifiPaired());
-        TestSupport.assertTrue("initial keyId hex empty", svc.getWifiKeyIdHex().isEmpty());
+        try {
+            TestSupport.assertTrue("initially unpaired", !svc.isWifiPaired());
+            TestSupport.assertTrue("initial keyId hex empty", svc.getWifiKeyIdHex().isEmpty());
 
-        final int[] callbackCount = new int[]{0};
-        final boolean[] lastPaired = new boolean[]{false};
-        final String[] lastKeyId = new String[]{""};
-        svc.setCallback(new AudioBridgeService.BridgeCallback() {
-            @Override public void onConnectionChanged(boolean connected) {}
-            @Override public void onAudioLevel(float level) {}
-            @Override public void onMuteChanged(boolean muted) {}
-            @Override
-            public void onWifiPairingChanged(boolean paired, String keyIdHex) {
-                callbackCount[0]++;
-                lastPaired[0] = paired;
-                lastKeyId[0] = keyIdHex;
-            }
-        });
+            final int[] callbackCount = new int[]{0};
+            final boolean[] lastPaired = new boolean[]{false};
+            final String[] lastKeyId = new String[]{""};
+            svc.setCallback(new AudioBridgeService.BridgeCallback() {
+                @Override public void onConnectionChanged(boolean connected) {}
+                @Override public void onAudioLevel(float level) {}
+                @Override public void onMuteChanged(boolean muted) {}
+                @Override
+                public void onWifiPairingChanged(boolean paired, String keyIdHex) {
+                    callbackCount[0]++;
+                    lastPaired[0] = paired;
+                    lastKeyId[0] = keyIdHex;
+                }
+            });
 
-        byte[] psk = hex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f");
-        TestSupport.assertTrue("setWifiPsk returns true", svc.setWifiPsk(psk));
-        TestSupport.assertTrue("paired after setWifiPsk", svc.isWifiPaired());
-        TestSupport.assertTrue("keyId matches SHA-256 fingerprint", "630DCD29".equals(svc.getWifiKeyIdHex()));
-        TestSupport.assertTrue("pairing callback fired once", callbackCount[0] == 1);
-        TestSupport.assertTrue("callback reported paired", lastPaired[0]);
-        TestSupport.assertTrue("callback reported fingerprint", "630DCD29".equals(lastKeyId[0]));
+            byte[] psk = hex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f");
+            TestSupport.assertTrue("setWifiPsk returns true", svc.setWifiPsk(psk));
+            TestSupport.assertTrue("paired after setWifiPsk", svc.isWifiPaired());
+            TestSupport.assertTrue("keyId matches SHA-256 fingerprint", "630DCD29".equals(svc.getWifiKeyIdHex()));
+            TestSupport.assertTrue("pairing callback fired once", callbackCount[0] == 1);
+            TestSupport.assertTrue("callback reported paired", lastPaired[0]);
+            TestSupport.assertTrue("callback reported fingerprint", "630DCD29".equals(lastKeyId[0]));
+            TestSupport.assertTrue("storageExecutor persists setWifiPsk", svc.awaitStorageIdleForTest(5000L));
 
-        // Reload via WifiKeyStore verifies fallback MODE_PRIVATE persistence in JVM stub
-        WifiKeyStore store = new WifiKeyStore(svc);
-        TestSupport.assertBytesEquals("reloaded PSK matches persisted PSK", psk, store.loadPsk());
+            // Reload via WifiKeyStore verifies fallback MODE_PRIVATE persistence in JVM stub
+            WifiKeyStore store = new WifiKeyStore(svc);
+            TestSupport.assertBytesEquals("reloaded PSK matches persisted PSK", psk, store.loadPsk());
 
-        // Unpair clears memory & storage and notifies callback
-        svc.unpairWifi();
-        TestSupport.assertTrue("unpaired after unpairWifi", !svc.isWifiPaired());
-        TestSupport.assertTrue("keyId empty after unpair", svc.getWifiKeyIdHex().isEmpty());
-        TestSupport.assertTrue("pairing callback fired on unpair", callbackCount[0] == 2);
-        TestSupport.assertTrue("callback reported unpaired", !lastPaired[0]);
-        TestSupport.assertTrue("store returns null after clear", store.loadPsk() == null);
+            // Unpair clears memory & storage and notifies callback
+            svc.unpairWifi();
+            TestSupport.assertTrue("unpaired after unpairWifi", !svc.isWifiPaired());
+            TestSupport.assertTrue("keyId empty after unpair", svc.getWifiKeyIdHex().isEmpty());
+            TestSupport.assertTrue("storageExecutor finishes unpairWifi", svc.awaitStorageIdleForTest(5000L));
+            TestSupport.assertTrue("pairing callback fired on unpair", callbackCount[0] == 2);
+            TestSupport.assertTrue("callback reported unpaired", !lastPaired[0]);
+            TestSupport.assertTrue("store returns null after clear", store.loadPsk() == null);
+        } finally {
+            svc.onDestroy();
+        }
     }
 
     private static void testVerifyPcHelloClassificationAndDiscoveryMismatchRecovery() throws Exception {
