@@ -129,6 +129,7 @@ void testSerializeAndParseRoundTrip() {
     cfg.flashOnDisconnect = false;
     cfg.muteHotkey = L"Alt+F9";
     cfg.presenceWake = false;
+    cfg.doorSentinelSensitivity = nomi::DoorSentinelSensitivity::High;
     cfg.telemetryEnabled = true;
     cfg.telemetryWorkspaceId = L"99e359e4-4724-4360-bb4c-0edc1726944e";
     cfg.telemetryContextId = L"ctx-rolling-001";
@@ -147,6 +148,7 @@ void testSerializeAndParseRoundTrip() {
     assert(ini.find(L"flash_on_disconnect=0\r\n") != std::wstring::npos);
     assert(ini.find(L"mute_hotkey=Alt+F9\r\n") != std::wstring::npos);
     assert(ini.find(L"presence_wake=0\r\n") != std::wstring::npos);
+    assert(ini.find(L"door_sentinel_sensitivity=high\r\n") != std::wstring::npos);
     assert(ini.find(L"telemetry_enabled=1\r\n") != std::wstring::npos);
     assert(ini.find(L"telemetry_workspace_id=99e359e4-4724-4360-bb4c-0edc1726944e\r\n") != std::wstring::npos);
     assert(ini.find(L"telemetry_context_id=ctx-rolling-001\r\n") != std::wstring::npos);
@@ -169,6 +171,7 @@ void testSerializeAndParseRoundTrip() {
     assert(parsed.flashOnDisconnect == cfg.flashOnDisconnect);
     assert(parsed.muteHotkey == cfg.muteHotkey);
     assert(parsed.presenceWake == cfg.presenceWake);
+    assert(parsed.doorSentinelSensitivity == cfg.doorSentinelSensitivity);
     assert(parsed.telemetryEnabled == cfg.telemetryEnabled);
     assert(parsed.telemetryWorkspaceId == cfg.telemetryWorkspaceId);
     assert(parsed.telemetryContextId == cfg.telemetryContextId);
@@ -200,6 +203,7 @@ void testSerializeAndParseRoundTrip() {
     assert(defParsed.flashOnDisconnect == true);
     assert(defParsed.muteHotkey == nomi::kDefaultMuteHotkey);
     assert(defParsed.presenceWake == true);
+    assert(defParsed.doorSentinelSensitivity == nomi::DoorSentinelSensitivity::Medium);
     assert(defParsed.telemetryEnabled == false);
     assert(defParsed.telemetryWorkspaceId.empty());
     assert(defParsed.telemetryContextId.empty());

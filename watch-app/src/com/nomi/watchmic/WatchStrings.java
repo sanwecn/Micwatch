@@ -14,6 +14,7 @@ public final class WatchStrings {
 
     public static final String PREFS_NAME = "nomi_watch_prefs";
     public static final String PREF_LANGUAGE = "language";
+    public static final String PREF_SENSORS_PAUSED = "sensors_paused";
 
     public enum LangPref {
         AUTO("auto"),
@@ -143,6 +144,10 @@ public final class WatchStrings {
         return isZh(lang) ? " (已静音)" : " (Muted)";
     }
 
+    public static String notifSensorsActiveSuffix(Lang lang) {
+        return isZh(lang) ? " · 传感器" : " · Sensors";
+    }
+
     public static String notifActionMute(boolean isMuted) {
         return notifActionMute(isMuted, activeLang);
     }
@@ -243,6 +248,17 @@ public final class WatchStrings {
             return isZh(lang) ? "常亮: 关 · USB 常亮" : "Screen On: Off · USB On";
         }
         return isZh(lang) ? "常亮: 关" : "Screen On: Off";
+    }
+
+    public static String sensorsChipLabel(boolean paused) {
+        return sensorsChipLabel(paused, activeLang);
+    }
+
+    public static String sensorsChipLabel(boolean paused, Lang lang) {
+        if (paused) {
+            return isZh(lang) ? "传感器: 已暂停" : "Sensors: Paused";
+        }
+        return isZh(lang) ? "传感器: 开" : "Sensors: On";
     }
 
     public static String wifiUnpairConfirm(int remainSec) {

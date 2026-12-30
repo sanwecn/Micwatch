@@ -213,9 +213,17 @@ public final class PresenceLightDetectorTest {
             svc.onCreate();
             byte[] buf = new byte[Protocol.SENSOR_LIVE_PAYLOAD_LEN];
 
-            // Uninitialized sensors must return false
-            assertTrue(!svc.encodeCurrentSensorLivePayload(buf, 0),
-                    "encodeCurrentSensorLivePayload must return false when no sensor is initialized");
+            final int expectedCapFlags = Protocol.SENSOR_LIVE_CAP_KNOWN
+                    | Protocol.SENSOR_LIVE_HW_HAS_LIGHT
+                    | Protocol.SENSOR_LIVE_HW_HAS_PRESSURE;
+            final int expectedActiveFlags = expectedCapFlags
+                    | Protocol.SENSOR_LIVE_HAS_LIGHT
+                    | Protocol.SENSOR_LIVE_HAS_BARO;
+
+            // Uninitialized sensors emit capability-only packet with HAS_LIGHT/HAS_BARO clear
+            assertTrue(svc.encodeCurrentSensorLivePayload(buf, 0),
+                    "encodeCurrentSensorLivePayload must emit capability packet when no sensor is initialized");
+            assertEquals(expectedCapFlags, buf[1] & 0xFF, "capability-only flags before monitors start");
 
             svc.startPresenceLightMonitor();
             svc.startBarometerMonitor();
@@ -223,16 +231,17 @@ public final class PresenceLightDetectorTest {
             TestSupport.setField(svc, "connected", true);
             ((AtomicBoolean) TestSupport.getField(svc, "running")).set(true);
 
-            // Still uninitialized until first samples arrive
-            assertTrue(!svc.encodeCurrentSensorLivePayload(buf, 0),
-                    "encodeCurrentSensorLivePayload must return false before first samples");
+            // Still capability-only until first samples arrive
+            assertTrue(svc.encodeCurrentSensorLivePayload(buf, 0),
+                    "encodeCurrentSensorLivePayload must emit capability packet before first samples");
+            assertEquals(expectedCapFlags, buf[1] & 0xFF, "capability-only flags before first samples");
 
             svc.onAmbientLightSample(250f, 1000L);
             svc.onBarometerSample(1004.90f, 1000L);
             assertTrue(svc.encodeCurrentSensorLivePayload(buf, 0),
                     "encodeCurrentSensorLivePayload must return true after light and baro samples");
             assertEquals(Protocol.SENSOR_LIVE_VERSION, buf[0] & 0xFF, "snapshot version");
-            assertEquals(Protocol.SENSOR_LIVE_HAS_LIGHT | Protocol.SENSOR_LIVE_HAS_BARO, buf[1] & 0xFF, "snapshot flags");
+            assertEquals(expectedActiveFlags, buf[1] & 0xFF, "snapshot flags");
             int curLux = ((buf[2] & 0xFF) << 8) | (buf[3] & 0xFF);
             int baseOff = ((buf[10] & 0xFF) << 8) | (buf[11] & 0xFF);
             assertEquals(250, curLux, "snapshot current lux");
@@ -304,7 +313,7 @@ public final class PresenceLightDetectorTest {
             for (int r = 0; r < 2000; r++) {
                 assertTrue(svc.encodeCurrentSensorLivePayload(readBuf, 0), "concurrent snapshot must remain present");
                 assertEquals(Protocol.SENSOR_LIVE_VERSION, readBuf[0] & 0xFF, "concurrent version");
-                assertEquals(Protocol.SENSOR_LIVE_HAS_LIGHT | Protocol.SENSOR_LIVE_HAS_BARO, readBuf[1] & 0xFF,
+                assertEquals(expectedActiveFlags, readBuf[1] & 0xFF,
                         "concurrent flags must never be torn");
                 int readLux = ((readBuf[2] & 0xFF) << 8) | (readBuf[3] & 0xFF);
                 int readBaseOff = ((readBuf[10] & 0xFF) << 8) | (readBuf[11] & 0xFF);
@@ -317,11 +326,13 @@ public final class PresenceLightDetectorTest {
             baroWriter.join(2000);
             assertTrue(workerError.get() == null, "concurrent writers must not throw: " + workerError.get());
 
-            // Stopping both monitors clears snapshot
+            // Stopping both monitors clears HAS_LIGHT and HAS_BARO while preserving capability flags
             svc.stopPresenceLightMonitor();
             svc.stopBarometerMonitor();
-            assertTrue(!svc.encodeCurrentSensorLivePayload(readBuf, 0),
-                    "stopping both monitors must clear live sensor snapshot");
+            assertTrue(svc.encodeCurrentSensorLivePayload(readBuf, 0),
+                    "stopping both monitors keeps capability snapshot");
+            assertEquals(expectedCapFlags, readBuf[1] & 0xFF,
+                    "stopping both monitors must clear live sensor reading flags");
         } finally {
             svc.onDestroy();
             ((ExecutorService) TestSupport.getField(svc, "controlExecutor")).awaitTermination(5, TimeUnit.SECONDS);

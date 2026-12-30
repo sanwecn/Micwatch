@@ -9,7 +9,10 @@ package com.nomi.watchmic;
  * Zero per-sample heap allocations in the hot path (only allocates Event when triggered).
  */
 public final class BarometerDoorDetector {
-    public static final double DEFAULT_MIN_THRESHOLD_PA = 3.2;
+    public static final double THRESHOLD_LOW_SENSITIVITY_PA = 5.0;
+    public static final double THRESHOLD_MEDIUM_SENSITIVITY_PA = 3.2;
+    public static final double THRESHOLD_HIGH_SENSITIVITY_PA = 2.0;
+    public static final double DEFAULT_MIN_THRESHOLD_PA = THRESHOLD_MEDIUM_SENSITIVITY_PA;
     public static final double DEFAULT_SNR_MULTIPLIER = 4.5;
     public static final double DEFAULT_NOISE_FLOOR_PA = 0.60;
     public static final double DEFAULT_MAX_NOISE_PA = 4.0;
@@ -32,8 +35,8 @@ public final class BarometerDoorDetector {
         }
     }
 
-    private final double minThresholdPa;
-    private final double snrMultiplier;
+    private double minThresholdPa;
+    private double snrMultiplier;
     private final long warmupMs;
     private final long cooldownMs;
     private final int confirmSamples;
@@ -78,6 +81,35 @@ public final class BarometerDoorDetector {
         this.warmupMs = Math.max(200L, warmupMs);
         this.cooldownMs = Math.max(500L, cooldownMs);
         this.confirmSamples = Math.max(2, confirmSamples);
+    }
+
+    public static double thresholdPaForSensitivityCode(int sensitivityCode) {
+        if (sensitivityCode == Protocol.DOOR_SENSITIVITY_LOW) {
+            return THRESHOLD_LOW_SENSITIVITY_PA;
+        }
+        if (sensitivityCode == Protocol.DOOR_SENSITIVITY_HIGH) {
+            return THRESHOLD_HIGH_SENSITIVITY_PA;
+        }
+        return THRESHOLD_MEDIUM_SENSITIVITY_PA;
+    }
+
+    public synchronized void setMinThresholdPa(double minThresholdPa) {
+        this.minThresholdPa = Math.max(1.0, minThresholdPa);
+    }
+
+    public synchronized double getMinThresholdPa() {
+        return minThresholdPa;
+    }
+
+    public synchronized void setSensitivityCode(int sensitivityCode) {
+        setMinThresholdPa(thresholdPaForSensitivityCode(sensitivityCode));
+        if (sensitivityCode == Protocol.DOOR_SENSITIVITY_HIGH) {
+            this.snrMultiplier = 3.2;
+        } else if (sensitivityCode == Protocol.DOOR_SENSITIVITY_LOW) {
+            this.snrMultiplier = 5.5;
+        } else {
+            this.snrMultiplier = DEFAULT_SNR_MULTIPLIER;
+        }
     }
 
     public synchronized void reset() {
@@ -168,7 +200,7 @@ public final class BarometerDoorDetector {
         double thresholdPa = getCurrentThresholdPa();
 
         boolean warmedUp = (nowMs - startMs) >= warmupMs && warmupSampleCount >= 12;
-        boolean inPulse = (absDelta > Math.max(2.0, thresholdPa * 0.65));
+        boolean inPulse = (absDelta > Math.max(1.2, thresholdPa * 0.65));
 
         if (!warmedUp) {
             // Fast baseline convergence during warmup

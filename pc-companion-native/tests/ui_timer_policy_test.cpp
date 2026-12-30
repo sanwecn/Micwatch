@@ -261,6 +261,34 @@ void testQuantizedHeaderDirtyChecks() {
     std::printf("[PASS] Quantized HeaderVisualKey dirty checks and validationHint expiry\n");
 }
 
+void testSensorVisualKeyCapabilitiesAndPause() {
+    const float eq[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+    nomi::SensorLiveSnapshot waiting{};
+    waiting.baroThresholdPa = 3.2f;
+
+    nomi::SensorLiveSnapshot unsupported{};
+    unsupported.capabilitiesKnown = true;
+    unsupported.lightSupported = false;
+    unsupported.baroSupported = false;
+    unsupported.baroThresholdPa = 3.2f;
+
+    nomi::SensorLiveSnapshot paused{};
+    paused.capabilitiesKnown = true;
+    paused.lightSupported = true;
+    paused.baroSupported = true;
+    paused.pausedOnWatch = true;
+    paused.baroThresholdPa = 3.2f;
+
+    auto kWaiting = nomi::computeSensorVisualKey(true, waiting, eq, 1000ULL);
+    auto kUnsupported = nomi::computeSensorVisualKey(true, unsupported, eq, 1000ULL);
+    auto kPaused = nomi::computeSensorVisualKey(true, paused, eq, 1000ULL);
+    assert(!(kWaiting == kUnsupported));
+    assert(!(kUnsupported == kPaused));
+    assert(kUnsupported.capabilitiesKnown && !kUnsupported.lightSupported && !kUnsupported.baroSupported);
+    assert(kPaused.pausedOnWatch);
+    std::printf("[PASS] SensorVisualKey capability and watch-pause dirty transitions\n");
+}
+
 void testMicMeterDbfsMappingPeakHoldAndClipLatch() {
     constexpr int kTrackW = 270;
 
@@ -527,6 +555,7 @@ int main() {
     testTrayAndMinimizeConsistency();
     testPeriodicFullRefreshCadence();
     testQuantizedHeaderDirtyChecks();
+    testSensorVisualKeyCapabilitiesAndPause();
     testMicMeterDbfsMappingPeakHoldAndClipLatch();
     testSensorSnapshotSequenceGating();
     runBeforeAfterBenchmark();

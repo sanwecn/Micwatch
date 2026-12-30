@@ -436,6 +436,11 @@ public class AudioBridgeService extends Service {
     private final Object barometerLock = new Object();
     private volatile boolean barometerRegistered = false;
     private volatile boolean doorSentinelEnabled = false;
+    private volatile boolean watchSensorsPaused = false;
+    private final Object sensorPrefLock = new Object();
+    private volatile boolean sensorPrefPending;
+    private volatile boolean pcPresenceWakeKnown = false;
+    private volatile boolean pcPresenceWakeRequested = false;
     private final BarometerDoorDetector barometerDoorDetector = new BarometerDoorDetector();
     private final AtomicReference<BarometerDoorDetector.Event> pendingDoorEvent = new AtomicReference<>();
     private final SensorEventListener barometerListener = new SensorEventListener() {
@@ -484,6 +489,7 @@ public class AudioBridgeService extends Service {
         } catch (Exception e) {
             Log.w(TAG, "Battery receiver register error: " + e.getMessage());
         }
+        sensorPrefPending = true;
         final long loadEpoch;
         final CountDownLatch loadLatch = new CountDownLatch(1);
         synchronized (wifiCryptoLock) {
@@ -501,6 +507,7 @@ public class AudioBridgeService extends Service {
             }
         }
         createNotificationChannel();
+        refreshSensorLiveSnapshot();
     }
 
     @Override
@@ -635,6 +642,18 @@ public class AudioBridgeService extends Service {
             }
             SharedPreferences prefs = getSharedPreferences(WatchStrings.PREFS_NAME, MODE_PRIVATE);
             if (prefs != null) {
+                boolean paused = prefs.getBoolean(WatchStrings.PREF_SENSORS_PAUSED, false);
+                synchronized (sensorPrefLock) {
+                    if (sensorPrefPending) {
+                        watchSensorsPaused = paused;
+                        sensorPrefPending = false;
+                    }
+                }
+                if (!destroying.get() && running.get()) {
+                    syncPresenceLightMonitorForMode(currentMode);
+                    if (!watchSensorsPaused && doorSentinelEnabled) startBarometerMonitor();
+                }
+                refreshSensorLiveSnapshot();
                 WatchStrings.LangPref prevLang = WatchStrings.getLanguagePref();
                 WatchStrings.applyStoredPref(
                         prefs.getString(WatchStrings.PREF_LANGUAGE, WatchStrings.LangPref.AUTO.id));
@@ -1150,10 +1169,13 @@ public class AudioBridgeService extends Service {
         }
 
         boolean isMuted = muted;
+        pcPresenceWakeKnown = false;
+        pcPresenceWakeRequested = false;
+        syncPresenceLightMonitorForMode(mode);
         startForeground(NOTIF_ID, buildNotification(
-                formatNotificationText(mode, connected, isMuted), isMuted));
+                formatNotificationText(mode, connected, isMuted, hasActiveWatchSensors(),
+                        WatchStrings.getActiveLang()), isMuted));
         acquireWakeLockIfActive(gen);
-        startPresenceLightMonitor();
 
         if (mode == Mode.USB) {
             workerThread = new Thread(() -> runUsbLoop(gen), "NomiUSB");
@@ -3548,7 +3570,10 @@ public class AudioBridgeService extends Service {
                 | (isDuplex ? Protocol.TELEMETRY_FLAG_DUPLEX : 0)
                 | (lowLatencyTrack ? Protocol.TELEMETRY_FLAG_LOW_LATENCY_TRACK : 0)
                 | (echoSuppressed ? Protocol.TELEMETRY_FLAG_ECHO_SUPPRESSED : 0)
-                | (isPresenceLightActive() ? Protocol.TELEMETRY_FLAG_PRESENCE_LIGHT_ACTIVE : 0);
+                | (isPresenceLightActive() ? Protocol.TELEMETRY_FLAG_PRESENCE_LIGHT_ACTIVE : 0)
+                | (hasLightSensorHardware() ? Protocol.TELEMETRY_FLAG_HAS_LIGHT : 0)
+                | (hasPressureSensorHardware() ? Protocol.TELEMETRY_FLAG_HAS_PRESSURE : 0)
+                | (watchSensorsPaused ? Protocol.TELEMETRY_FLAG_PAUSED_ON_WATCH : 0);
         int durationSec = (int) Math.max(0L, Math.min(65535L, sessionDurationMs / 1000L));
         int dtxPermille = (totalFrames > 0L)
                 ? (int) Math.max(0L, Math.min(1000L, (dtxFrames * 1000L) / totalFrames))
@@ -3613,21 +3638,29 @@ public class AudioBridgeService extends Service {
     }
 
     static String formatNotificationText(Mode mode, boolean isConnected, boolean isMuted) {
-        return formatNotificationText(mode, isConnected, isMuted, WatchStrings.getActiveLang());
+        return formatNotificationText(mode, isConnected, isMuted, false, WatchStrings.getActiveLang());
     }
 
     static String formatNotificationText(
             Mode mode, boolean isConnected, boolean isMuted, WatchStrings.Lang lang) {
+        return formatNotificationText(mode, isConnected, isMuted, false, lang);
+    }
+
+    static String formatNotificationText(
+            Mode mode, boolean isConnected, boolean isMuted, boolean sensorsActive, WatchStrings.Lang lang) {
         if (mode == null || mode == Mode.NONE) {
             return Mode.NONE.getLabel(lang);
         }
+        String base;
         if (isConnected) {
-            return isMuted
+            base = isMuted
                     ? (mode.getLabel(lang) + WatchStrings.notifMutedSuffix(lang))
                     : (mode.getLabel(lang) + WatchStrings.notifLiveSuffix(lang));
+        } else {
+            String waiting = mode.getWaitingLabel(lang);
+            base = isMuted ? (waiting + WatchStrings.notifMutedParen(lang)) : waiting;
         }
-        String waiting = mode.getWaitingLabel(lang);
-        return isMuted ? (waiting + WatchStrings.notifMutedParen(lang)) : waiting;
+        return sensorsActive ? (base + WatchStrings.notifSensorsActiveSuffix(lang)) : base;
     }
 
     private void refreshForegroundNotification() {
@@ -3653,7 +3686,8 @@ public class AudioBridgeService extends Service {
         NotificationManager nm = getSystemService(NotificationManager.class);
         if (nm != null) {
             nm.notify(NOTIF_ID, buildNotification(
-                    formatNotificationText(mode, isConnected, isMuted), isMuted));
+                    formatNotificationText(mode, isConnected, isMuted, hasActiveWatchSensors(),
+                            WatchStrings.getActiveLang()), isMuted));
         }
     }
 
@@ -3764,6 +3798,63 @@ public class AudioBridgeService extends Service {
         }
     }
 
+    public boolean isWatchSensorsPaused() {
+        return watchSensorsPaused;
+    }
+
+    public void setWatchSensorsPaused(boolean paused) {
+        synchronized (sensorPrefLock) {
+            sensorPrefPending = false;
+            watchSensorsPaused = paused;
+        }
+        if (paused) {
+            stopPresenceLightMonitor();
+            stopBarometerMonitor();
+        } else if (running.get()) {
+            syncPresenceLightMonitorForMode(currentMode);
+            if (doorSentinelEnabled) {
+                startBarometerMonitor();
+            }
+        }
+        refreshSensorLiveSnapshot();
+        refreshForegroundNotification();
+    }
+
+    boolean hasLightSensorHardware() {
+        if (sensorManager == null) return false;
+        return sensorManager.getDefaultSensor(Sensor.TYPE_LIGHT, true) != null
+                || sensorManager.getDefaultSensor(Sensor.TYPE_LIGHT, false) != null
+                || sensorManager.getDefaultSensor(Sensor.TYPE_LIGHT) != null;
+    }
+
+    boolean hasPressureSensorHardware() {
+        if (sensorManager == null) return false;
+        return sensorManager.getDefaultSensor(Sensor.TYPE_PRESSURE) != null;
+    }
+
+    boolean hasActiveWatchSensors() {
+        return !watchSensorsPaused && (isPresenceLightActive() || barometerRegistered || sensorLiveStreamEnabled);
+    }
+
+    private void syncPresenceLightMonitorForMode(Mode mode) {
+        if (destroying.get() || !running.get() || sensorPrefPending || watchSensorsPaused || mode == null || mode == Mode.NONE) {
+            stopPresenceLightMonitor();
+            return;
+        }
+        if (mode == Mode.USB) {
+            if (!pcPresenceWakeKnown || pcPresenceWakeRequested) {
+                startPresenceLightMonitor(true);
+            } else {
+                stopPresenceLightMonitor();
+            }
+        } else if (pcPresenceWakeRequested) {
+            // Wireless modes (WIFI, WIFI_MIC, BLUETOOTH): non-wake-up light listener only when PC requests Presence Wake
+            startPresenceLightMonitor(false);
+        } else {
+            stopPresenceLightMonitor();
+        }
+    }
+
     private Handler ensureSensorHandler() {
         synchronized (sensorThreadLock) {
             if (destroying.get()) {
@@ -3797,13 +3888,28 @@ public class AudioBridgeService extends Service {
     }
 
     void startPresenceLightMonitor() {
+        startPresenceLightMonitor(true);
+    }
+
+    private void startPresenceLightMonitor(boolean allowWakeUp) {
         synchronized (presenceSensorLock) {
             presenceLightDetector.reset();
             pendingPresenceWake.set(null);
-            if (!presenceSensorRegistered && sensorManager != null && !destroying.get()) {
-                Sensor light = sensorManager.getDefaultSensor(Sensor.TYPE_LIGHT, true);
-                if (light == null) {
-                    light = sensorManager.getDefaultSensor(Sensor.TYPE_LIGHT);
+            if (!presenceSensorRegistered && sensorManager != null && !destroying.get() && !watchSensorsPaused) {
+                Sensor light;
+                if (allowWakeUp) {
+                    light = sensorManager.getDefaultSensor(Sensor.TYPE_LIGHT, true);
+                    if (light == null) {
+                        light = sensorManager.getDefaultSensor(Sensor.TYPE_LIGHT);
+                    }
+                } else {
+                    light = sensorManager.getDefaultSensor(Sensor.TYPE_LIGHT, false);
+                    if (light == null) {
+                        Sensor fallback = sensorManager.getDefaultSensor(Sensor.TYPE_LIGHT);
+                        if (fallback != null && !fallback.isWakeUpSensor()) {
+                            light = fallback;
+                        }
+                    }
                 }
                 if (light != null) {
                     Handler handler = ensureSensorHandler();
@@ -3884,17 +3990,25 @@ public class AudioBridgeService extends Service {
         }
     }
 
-    private void handleAcousticCmdPayload(byte[] data, int offset, int len, boolean usb48kSession) {
+    void handleAcousticCmdPayload(byte[] data, int offset, int len, boolean usb48kSession) {
         Protocol.AcousticCmdPayload cmd = Protocol.parseAcousticCmdPayload(data, offset, len);
         if (cmd == null) return;
         if (cmd.cmd == Protocol.ACOUSTIC_CMD_SET_DOOR_SENTINEL) {
             boolean enable = (cmd.arg0 != 0);
             doorSentinelEnabled = enable;
-            if (enable && running.get()) {
+            barometerDoorDetector.setSensitivityCode(cmd.arg1);
+            if (enable && running.get() && !sensorPrefPending && !watchSensorsPaused) {
                 startBarometerMonitor();
             } else {
                 stopBarometerMonitor();
             }
+            refreshSensorLiveSnapshot();
+            refreshForegroundNotification();
+        } else if (cmd.cmd == Protocol.ACOUSTIC_CMD_SET_PRESENCE_WAKE) {
+            pcPresenceWakeKnown = true;
+            pcPresenceWakeRequested = (cmd.arg0 != 0);
+            syncPresenceLightMonitorForMode(currentMode);
+            refreshForegroundNotification();
         } else if (cmd.cmd == Protocol.ACOUSTIC_CMD_START_RIR_SWEEP) {
             int rejectReason = checkAcousticSweepPreflight(usb48kSession);
             if (rejectReason >= 0) {
@@ -3906,6 +4020,7 @@ public class AudioBridgeService extends Service {
             cancelAcousticSweepCalibration(Protocol.ACOUSTIC_CANCEL_REASON_USER, false);
         } else if (cmd.cmd == Protocol.ACOUSTIC_CMD_SET_SENSOR_LIVE) {
             sensorLiveStreamEnabled = (cmd.arg0 != 0);
+            refreshForegroundNotification();
         }
     }
 
@@ -3991,27 +4106,32 @@ public class AudioBridgeService extends Service {
 
     private void refreshSensorLiveSnapshot() {
         synchronized (sensorSnapshotPublishLock) {
-            int sFlags = 0;
+            int sFlags = Protocol.SENSOR_LIVE_CAP_KNOWN;
+            if (hasLightSensorHardware()) {
+                sFlags |= Protocol.SENSOR_LIVE_HW_HAS_LIGHT;
+            }
+            if (hasPressureSensorHardware()) {
+                sFlags |= Protocol.SENSOR_LIVE_HW_HAS_PRESSURE;
+            }
+            if (watchSensorsPaused) {
+                sFlags |= Protocol.SENSOR_LIVE_PAUSED_ON_WATCH;
+            }
             int curLux = 0;
             int baseLux = 0;
-            if (presenceSensorRegistered && presenceLightDetector.isInitialized()) {
+            if (!watchSensorsPaused && isPresenceLightActive() && presenceLightDetector.isInitialized()) {
                 sFlags |= Protocol.SENSOR_LIVE_HAS_LIGHT;
                 curLux = Math.round(presenceLightDetector.getCurrentLux());
                 baseLux = Math.round(presenceLightDetector.getBaselineLux());
             }
             int baroDeltaDpa = 0;
-            int baroThreshDpa = 32;
+            int baroThreshDpa = (int) Math.round(barometerDoorDetector.getCurrentThresholdPa() * 10.0);
             int baroBaseOffset = 0;
-            if (barometerRegistered && barometerDoorDetector.isInitialized()) {
+            if (!watchSensorsPaused && barometerRegistered && barometerDoorDetector.isInitialized()) {
                 sFlags |= Protocol.SENSOR_LIVE_HAS_BARO;
                 baroDeltaDpa = (int) Math.round(barometerDoorDetector.getCurrentDeltaPa() * 10.0);
                 baroThreshDpa = (int) Math.round(barometerDoorDetector.getCurrentThresholdPa() * 10.0);
                 double baseHpa = barometerDoorDetector.getBaselinePa() / 100.0;
                 baroBaseOffset = (int) Math.max(0L, Math.min(65535L, Math.round((baseHpa - 800.0) * 100.0)));
-            }
-            if (sFlags == 0) {
-                latestSensorLiveSnapshot.set(null);
-                return;
             }
             byte[] encoded = new byte[Protocol.SENSOR_LIVE_PAYLOAD_LEN];
             Protocol.encodeSensorLivePayload(
@@ -4021,12 +4141,16 @@ public class AudioBridgeService extends Service {
     }
 
     boolean encodeCurrentSensorLivePayload(byte[] dst, int offset) {
-        byte[] snapshot = latestSensorLiveSnapshot.get();
-        if (snapshot == null) {
-            return false;
-        }
         if (dst == null || offset < 0 || offset + Protocol.SENSOR_LIVE_PAYLOAD_LEN > dst.length) {
             throw new IllegalArgumentException("Sensor live buffer too small");
+        }
+        byte[] snapshot = latestSensorLiveSnapshot.get();
+        if (snapshot == null) {
+            refreshSensorLiveSnapshot();
+            snapshot = latestSensorLiveSnapshot.get();
+            if (snapshot == null) {
+                return false;
+            }
         }
         System.arraycopy(snapshot, 0, dst, offset, Protocol.SENSOR_LIVE_PAYLOAD_LEN);
         return true;
@@ -4036,7 +4160,7 @@ public class AudioBridgeService extends Service {
         synchronized (barometerLock) {
             barometerDoorDetector.reset();
             pendingDoorEvent.set(null);
-            if (!barometerRegistered && sensorManager != null && !destroying.get()) {
+            if (!barometerRegistered && sensorManager != null && !destroying.get() && !watchSensorsPaused) {
                 Sensor pressure = sensorManager.getDefaultSensor(Sensor.TYPE_PRESSURE);
                 if (pressure != null) {
                     Handler handler = ensureSensorHandler();
@@ -4226,6 +4350,8 @@ public class AudioBridgeService extends Service {
 
     private void signalAcousticEmittersStopNonBlocking() {
         sensorLiveStreamEnabled = false;
+        pcPresenceWakeKnown = false;
+        pcPresenceWakeRequested = false;
         pendingAcousticCancelReason.set(-1);
         boolean wasSweepRunning;
         Thread sweepThread;

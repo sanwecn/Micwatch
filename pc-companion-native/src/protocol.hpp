@@ -55,6 +55,11 @@ constexpr uint8_t ACOUSTIC_CMD_START_RIR_SWEEP = 0x01;
 constexpr uint8_t ACOUSTIC_CMD_CANCEL_RIR_SWEEP = 0x02;
 constexpr uint8_t ACOUSTIC_CMD_SET_DOOR_SENTINEL = 0x03;
 constexpr uint8_t ACOUSTIC_CMD_SET_SENSOR_LIVE = 0x04;
+constexpr uint8_t ACOUSTIC_CMD_SET_PRESENCE_WAKE = 0x05;
+
+constexpr uint8_t DOOR_SENSITIVITY_MEDIUM = 0x00; // 3.2 Pa (default, wire-compatible with arg1=0)
+constexpr uint8_t DOOR_SENSITIVITY_LOW = 0x01;    // 5.0 Pa
+constexpr uint8_t DOOR_SENSITIVITY_HIGH = 0x02;   // 2.0 Pa
 
 constexpr uint8_t ACOUSTIC_CANCEL_REASON_USER = 0x00;
 constexpr uint8_t ACOUSTIC_CANCEL_REASON_MIC_MUTED = 0x01;
@@ -65,6 +70,10 @@ constexpr uint8_t SENSOR_LIVE_VERSION = 0x01;
 constexpr size_t SENSOR_LIVE_PAYLOAD_LEN = 12;
 constexpr uint8_t SENSOR_LIVE_HAS_LIGHT = 0x01;
 constexpr uint8_t SENSOR_LIVE_HAS_BARO = 0x02;
+constexpr uint8_t SENSOR_LIVE_CAP_KNOWN = 0x04;
+constexpr uint8_t SENSOR_LIVE_HW_HAS_LIGHT = 0x08;
+constexpr uint8_t SENSOR_LIVE_HW_HAS_PRESSURE = 0x10;
+constexpr uint8_t SENSOR_LIVE_PAUSED_ON_WATCH = 0x20;
 
 constexpr uint8_t TELEMETRY_VERSION = 0x01;
 constexpr size_t TELEMETRY_PAYLOAD_LEN = 24;
@@ -73,6 +82,9 @@ constexpr uint8_t TELEMETRY_FLAG_DUPLEX = 0x02;
 constexpr uint8_t TELEMETRY_FLAG_LOW_LATENCY_TRACK = 0x04;
 constexpr uint8_t TELEMETRY_FLAG_ECHO_SUPPRESSED = 0x08;
 constexpr uint8_t TELEMETRY_FLAG_PRESENCE_LIGHT_ACTIVE = 0x10;
+constexpr uint8_t TELEMETRY_FLAG_HAS_LIGHT = 0x20;
+constexpr uint8_t TELEMETRY_FLAG_HAS_PRESSURE = 0x40;
+constexpr uint8_t TELEMETRY_FLAG_PAUSED_ON_WATCH = 0x80;
 
 constexpr uint8_t FLAG_MUTED = 0x01;
 constexpr uint8_t FLAG_DUPLEX = 0x02;
@@ -515,6 +527,10 @@ struct SensorLivePacket {
 
     bool hasLight() const { return (flags & SENSOR_LIVE_HAS_LIGHT) != 0u; }
     bool hasBaro() const { return (flags & SENSOR_LIVE_HAS_BARO) != 0u; }
+    bool capabilitiesKnown() const { return (flags & SENSOR_LIVE_CAP_KNOWN) != 0u; }
+    bool hwHasLight() const { return (flags & SENSOR_LIVE_HW_HAS_LIGHT) != 0u; }
+    bool hwHasPressure() const { return (flags & SENSOR_LIVE_HW_HAS_PRESSURE) != 0u; }
+    bool pausedOnWatch() const { return (flags & SENSOR_LIVE_PAUSED_ON_WATCH) != 0u; }
     double baroBaseHpa() const { return 800.0 + static_cast<double>(baroBaseCentiHpaOffset) / 100.0; }
 };
 
@@ -547,6 +563,11 @@ struct SensorLiveSnapshot {
     float baroDeltaPa = 0.0f;
     float baroThresholdPa = 3.2f;
     float baroBaseHpa = 0.0f;
+
+    bool capabilitiesKnown = false;
+    bool lightSupported = true;
+    bool baroSupported = true;
+    bool pausedOnWatch = false;
 };
 
 } // namespace nomi

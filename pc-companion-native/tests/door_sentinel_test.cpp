@@ -5,6 +5,8 @@
 
 int main() {
     using namespace nomi;
+    // Exercise both active languages independently of the Windows display language.
+    setActiveLanguage(ResolvedLanguage::English);
 
     // 1. Wire parsing test (signed negative & positive deltaDeciPa)
     {
@@ -91,6 +93,76 @@ int main() {
         assert(pkt.baroDeltaDeciPa == -42);
         assert(pkt.baroThresholdDeciPa == 32);
         assert(std::fabs(pkt.baroBaseHpa() - 1004.92) < 0.015);
+    }
+
+    // 6. Sensitivity presets, wire codes, and dry-run SendInput guard
+    {
+        assert(parseDoorSentinelSensitivity(doorSentinelSensitivityToString(DoorSentinelSensitivity::Low)) ==
+               DoorSentinelSensitivity::Low);
+        assert(parseDoorSentinelSensitivity(doorSentinelSensitivityToString(DoorSentinelSensitivity::Medium)) ==
+               DoorSentinelSensitivity::Medium);
+        assert(parseDoorSentinelSensitivity(doorSentinelSensitivityToString(DoorSentinelSensitivity::High)) ==
+               DoorSentinelSensitivity::High);
+        assert(parseDoorSentinelSensitivity(L"unknown") == DoorSentinelSensitivity::Medium);
+
+        assert(doorSentinelSensitivityToWireByte(DoorSentinelSensitivity::Medium) == DOOR_SENSITIVITY_MEDIUM);
+        assert(doorSentinelSensitivityToWireByte(DoorSentinelSensitivity::Low) == DOOR_SENSITIVITY_LOW);
+        assert(doorSentinelSensitivityToWireByte(DoorSentinelSensitivity::High) == DOOR_SENSITIVITY_HIGH);
+
+        assert(std::fabs(doorSentinelSensitivityThresholdPa(DoorSentinelSensitivity::Low) - 5.0f) < 0.01f);
+        assert(std::fabs(doorSentinelSensitivityThresholdPa(DoorSentinelSensitivity::Medium) - 3.2f) < 0.01f);
+        assert(std::fabs(doorSentinelSensitivityThresholdPa(DoorSentinelSensitivity::High) - 2.0f) < 0.01f);
+
+        // Live trigger executes media/boss key; dry-run NEVER executes system input actions
+        assert(shouldExecuteDoorSentinelSystemAction(DoorSentinelDecision::TriggerMediaPlayPause, false));
+        assert(shouldExecuteDoorSentinelSystemAction(DoorSentinelDecision::TriggerBossKeyMinimizeAll, false));
+        assert(!shouldExecuteDoorSentinelSystemAction(DoorSentinelDecision::TriggerNotifyOnly, false));
+        assert(!shouldExecuteDoorSentinelSystemAction(DoorSentinelDecision::TriggerMediaPlayPause, true));
+        assert(!shouldExecuteDoorSentinelSystemAction(DoorSentinelDecision::TriggerBossKeyMinimizeAll, true));
+        assert(!shouldExecuteDoorSentinelSystemAction(DoorSentinelDecision::TriggerNotifyOnly, true));
+
+        DoorPressureEvent dryEv{};
+        dryEv.kind = DOOR_KIND_OPEN_DROP;
+        dryEv.deltaDeciPa = -48;
+        assert(formatDoorWatchBannerUtf8(dryEv, false) == "DOOR -4.8Pa");
+        assert(formatDoorWatchBannerUtf8(dryEv, true) == "TEST DOOR -4.8Pa");
+        setActiveLanguage(ResolvedLanguage::Chinese);
+        assert(formatDoorWatchBannerUtf8(dryEv) == "推门 -4.8Pa");
+        assert(formatDoorWatchBannerUtf8(dryEv, true) == "测试 推门 -4.8Pa");
+        setActiveLanguage(ResolvedLanguage::English);
+    }
+
+    // 7. TYPE_SENSOR_LIVE capability & watch-pause flags and SensorRowState resolution
+    {
+        uint8_t capBuf[SENSOR_LIVE_PAYLOAD_LEN] = {
+            SENSOR_LIVE_VERSION,
+            static_cast<uint8_t>(SENSOR_LIVE_CAP_KNOWN | SENSOR_LIVE_HW_HAS_LIGHT | SENSOR_LIVE_PAUSED_ON_WATCH),
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            32,
+            0,
+            0,
+        };
+        SensorLivePacket pkt{};
+        assert(parseSensorLivePayload(capBuf, sizeof(capBuf), pkt));
+        assert(!pkt.hasLight() && !pkt.hasBaro());
+        assert(pkt.capabilitiesKnown());
+        assert(pkt.hwHasLight());
+        assert(!pkt.hwHasPressure());
+        assert(pkt.pausedOnWatch());
+
+        // State priority: Disconnected -> Waiting; PausedOnWatch > Unsupported (when capabilitiesKnown) > Live > Waiting
+        assert(resolveSensorRowState(false, false, true, false, true) == SensorRowState::Waiting);
+        assert(resolveSensorRowState(true, false, true, false, true) == SensorRowState::PausedOnWatch);
+        assert(resolveSensorRowState(true, false, true, false, false) == SensorRowState::Unsupported);
+        assert(resolveSensorRowState(true, false, false, false, false) == SensorRowState::Waiting); // legacy watch
+        assert(resolveSensorRowState(true, true, true, true, false) == SensorRowState::Live);
+        assert(resolveSensorRowState(true, false, true, true, false) == SensorRowState::Waiting);
     }
 
     std::cout << "door_sentinel_test PASSED\n";

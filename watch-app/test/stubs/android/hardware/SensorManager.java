@@ -16,6 +16,7 @@ public class SensorManager {
     public Sensor lightWakeSensor;
     public Sensor lightNonWakeSensor;
     public Sensor pressureSensor;
+    public Sensor lastRegisteredSensor;
     public final List<SensorEventListener> registeredListeners = new ArrayList<>();
     public final Map<SensorEventListener, Handler> registeredHandlers = new HashMap<>();
     public int registerCalls = 0;
@@ -45,6 +46,7 @@ public class SensorManager {
     public boolean registerListener(SensorEventListener listener, Sensor sensor, int samplingPeriodUs, Handler handler) {
         if (listener == null || sensor == null) return false;
         registerCalls++;
+        lastRegisteredSensor = sensor;
         if (handler != null) {
             registerWithHandlerCalls++;
             registeredHandlers.put(listener, handler);

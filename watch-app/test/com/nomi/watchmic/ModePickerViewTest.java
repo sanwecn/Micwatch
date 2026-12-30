@@ -28,6 +28,7 @@ public class ModePickerViewTest {
         testWifiUnpairFocusAndCallback();
         testKeepScreenOnDimensionsUsbLabelAndSetFocusedIndex();
         testLanguageToggleChipAndImmediateRefresh();
+        testSensorsPausedToggleChipAndLanguageRefresh();
         testDrawableReuseTextGuardAndScrollCoalescing();
         testRecoveryOverlayFocusNoOpAndDrawableReuse();
         System.out.println("ModePickerViewTest: all " + TestSupport.passedCount() + " assertions passed.");
@@ -145,8 +146,11 @@ public class ModePickerViewTest {
         TestSupport.assertEquals("unpaired focus skips 6 and lands on FOCUS_LANGUAGE (7)",
                 ModePickerView.FOCUS_LANGUAGE, view.getFocusedIndex());
         view.moveFocus(1);
-        TestSupport.assertEquals("focus clamps at FOCUS_LANGUAGE (7)",
-                ModePickerView.FOCUS_LANGUAGE, view.getFocusedIndex());
+        TestSupport.assertEquals("focus moves from FOCUS_LANGUAGE to FOCUS_SENSORS (8)",
+                ModePickerView.FOCUS_SENSORS, view.getFocusedIndex());
+        view.moveFocus(1);
+        TestSupport.assertEquals("focus clamps at FOCUS_SENSORS (8)",
+                ModePickerView.FOCUS_SENSORS, view.getFocusedIndex());
     }
 
     private static void testSetFocusedModeAndKeepScreenOnToggle() {
@@ -196,9 +200,9 @@ public class ModePickerViewTest {
         final int[] unpairCalls = new int[]{0};
         view.setOnWifiUnpairListener(() -> unpairCalls[0]++);
 
-        // wifiUnpairView sits at index 6, langChipView at index 7, gestureFooter at index 8
+        // wifiUnpairView sits at index 6, langChipView at index 7, sensorsChipView at index 8, gestureFooter at index 9
         TextView unpairView = (TextView) getContentContainer(view).getChildAt(6);
-        TextView gestureFooter = (TextView) getContentContainer(view).getChildAt(8);
+        TextView gestureFooter = (TextView) getContentContainer(view).getChildAt(9);
         TestSupport.assertEquals("unpaired status label", "Wi-Fi 未配对 · 插 USB 自动配对", unpairView.getText().toString());
         TestSupport.assertTrue("gestureFooter sits below wifiUnpairView and langChipView",
                 gestureFooter.getText().toString().contains("表冠"));
@@ -313,8 +317,8 @@ public class ModePickerViewTest {
                 ModePickerView.FOCUS_SKIN, view.getFocusedIndex());
 
         view.setFocusedIndex(99);
-        TestSupport.assertEquals("setFocusedIndex clamps high index to FOCUS_LANGUAGE",
-                ModePickerView.FOCUS_LANGUAGE, view.getFocusedIndex());
+        TestSupport.assertEquals("setFocusedIndex clamps high index to FOCUS_SENSORS",
+                ModePickerView.FOCUS_SENSORS, view.getFocusedIndex());
 
         view.setOnWifiUnpairListener(() -> {});
         view.setFocusedIndex(ModePickerView.FOCUS_WIFI_UNPAIR);
@@ -365,6 +369,45 @@ public class ModePickerViewTest {
         WatchStrings.setLanguagePref(WatchStrings.LangPref.AUTO);
     }
 
+    private static void testSensorsPausedToggleChipAndLanguageRefresh() {
+        WatchStrings.setLanguagePref(WatchStrings.LangPref.EN);
+        try {
+            Context ctx = new Context(); // density = 2.0f -> 36dp = 72px
+            ModePickerView view = new ModePickerView(ctx);
+            final List<Boolean> events = new ArrayList<>();
+            view.setOnSensorsPausedChangedListener(events::add);
+
+            TextView sensorsChip = (TextView) getContentContainer(view).getChildAt(8);
+            TestSupport.assertTrue("sensorsChip minHeight >= 36dp (72px at 2.0x)", sensorsChip.getMinHeight() >= 72);
+            TestSupport.assertTrue("sensors default not paused", !view.isSensorsPaused());
+            TestSupport.assertEquals("EN sensors on label", "Sensors: On", sensorsChip.getText().toString());
+
+            // Touch click focuses FOCUS_SENSORS and toggles to paused
+            TestSupport.assertTrue("sensorsChip click handled", sensorsChip.performClick());
+            TestSupport.assertEquals("sensorsChip click focuses FOCUS_SENSORS",
+                    ModePickerView.FOCUS_SENSORS, view.getFocusedIndex());
+            TestSupport.assertTrue("isSensorsPaused is true after click", view.isSensorsPaused());
+            TestSupport.assertEquals("1 sensors paused event", 1, events.size());
+            TestSupport.assertEquals("paused event is true", Boolean.TRUE, events.get(0));
+            TestSupport.assertEquals("EN sensors paused label", "Sensors: Paused", sensorsChip.getText().toString());
+
+            // Language switch refreshes label immediately
+            WatchStrings.setLanguagePref(WatchStrings.LangPref.ZH);
+            view.setLanguagePref(WatchStrings.LangPref.ZH);
+            TestSupport.assertEquals("ZH sensors paused label", "传感器: 已暂停", sensorsChip.getText().toString());
+
+            // Crown activate toggles back to on
+            view.activateFocusedItem();
+            TestSupport.assertTrue("isSensorsPaused is false after crown activate", !view.isSensorsPaused());
+            TestSupport.assertEquals("2 sensors paused events", 2, events.size());
+            TestSupport.assertEquals("resumed event is false", Boolean.FALSE, events.get(1));
+            TestSupport.assertEquals("ZH sensors on label", "传感器: 开", sensorsChip.getText().toString());
+        } finally {
+            WatchStrings.setLanguagePref(WatchStrings.LangPref.AUTO);
+            WatchStrings.setActiveLangForTest(WatchStrings.Lang.ZH);
+        }
+    }
+
     private static void testDrawableReuseTextGuardAndScrollCoalescing() {
         final long[] fakeNowMs = new long[]{1000L};
         Context ctx = new Context();
@@ -387,8 +430,9 @@ public class ModePickerViewTest {
         TextView keepChip = findKeepScreenOnChip(view);
         TextView unpairChip = (TextView) container.getChildAt(6);
         TextView langChip = (TextView) container.getChildAt(7);
+        TextView sensorsChip = (TextView) container.getChildAt(8);
 
-        View[] allFocusViews = new View[]{skinChip, card0, card1, card2, card3, keepChip, unpairChip, langChip};
+        View[] allFocusViews = new View[]{skinChip, card0, card1, card2, card3, keepChip, unpairChip, langChip, sensorsChip};
         GradientDrawable[] initialDrawables = new GradientDrawable[allFocusViews.length];
         int[] initialBgCounts = new int[allFocusViews.length];
         for (int i = 0; i < allFocusViews.length; i++) {
@@ -402,6 +446,7 @@ public class ModePickerViewTest {
         int keepTextBefore = keepChip.setTextCount;
         int unpairTextBefore = unpairChip.setTextCount;
         int langTextBefore = langChip.setTextCount;
+        int sensorsTextBefore = sensorsChip.setTextCount;
         int dmCountBefore = ctx.getResources().getDisplayMetricsCount;
 
         // Simulate 100 crown ticks traversing across all items
@@ -444,6 +489,8 @@ public class ModePickerViewTest {
                 unpairTextBefore, unpairChip.setTextCount);
         TestSupport.assertEquals("langChip unchanged label triggers zero setText calls across 100 ticks",
                 langTextBefore, langChip.setTextCount);
+        TestSupport.assertEquals("sensorsChip unchanged label triggers zero setText calls across 100 ticks",
+                sensorsTextBefore, sensorsChip.setTextCount);
         TestSupport.assertEquals("zero DisplayMetrics lookups across 100 crown ticks",
                 dmCountBefore, ctx.getResources().getDisplayMetricsCount);
 
@@ -452,7 +499,7 @@ public class ModePickerViewTest {
         int postsAtTop = scroll.postCount;
         view.moveFocus(-1);
         TestSupport.assertEquals("top boundary tick does not post scroll", postsAtTop, scroll.postCount);
-        view.setFocusedIndex(ModePickerView.FOCUS_LANGUAGE);
+        view.setFocusedIndex(ModePickerView.FOCUS_SENSORS);
         int postsAtBottom = scroll.postCount;
         view.moveFocus(1);
         TestSupport.assertEquals("bottom boundary tick does not post scroll", postsAtBottom, scroll.postCount);

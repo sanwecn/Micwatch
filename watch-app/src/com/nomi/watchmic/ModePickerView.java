@@ -39,6 +39,10 @@ public class ModePickerView extends WatchOverlayView {
     public interface OnLanguageChangedListener {
         void onLanguageChanged(WatchStrings.LangPref langPref);
     }
+
+    public interface OnSensorsPausedChangedListener {
+        void onSensorsPausedChanged(boolean paused);
+    }
     private static final int WARN_BADGE_BG = 0xFF2B2112;
     private static final int BLOUB_BLUE = 0xFF1F87FC;
     private static final int BLOUB_CHIP_BG = 0xFF10243E;
@@ -51,6 +55,7 @@ public class ModePickerView extends WatchOverlayView {
     static final int FOCUS_KEEP_SCREEN_ON = 5;
     static final int FOCUS_WIFI_UNPAIR = 6;
     static final int FOCUS_LANGUAGE = 7;
+    static final int FOCUS_SENSORS = 8;
 
     private final View[] cards = new View[4];
     private final TextView[] cardMainLabels = new TextView[4];
@@ -63,6 +68,7 @@ public class ModePickerView extends WatchOverlayView {
     private Skin currentSkin = Skin.NOMI;
     private WatchStrings.LangPref currentLangPref = WatchStrings.getLanguagePref();
     private boolean keepScreenOn = false;
+    private boolean sensorsPaused = false;
     private boolean usbDocked = false;
     private boolean wifiPaired = false;
     private String wifiKeyIdShort = "";
@@ -86,12 +92,14 @@ public class ModePickerView extends WatchOverlayView {
     private final TextView keepScreenOnView;
     private final TextView wifiUnpairView;
     private final TextView langChipView;
+    private final TextView sensorsChipView;
     private final TextView gestureFooterView;
     private OnModeSelectedListener listener;
     private OnSkinChangedListener skinListener;
     private OnKeepScreenOnChangedListener keepScreenOnListener;
     private OnWifiUnpairListener wifiUnpairListener;
     private OnLanguageChangedListener languageListener;
+    private OnSensorsPausedChangedListener sensorsPausedListener;
 
     public ModePickerView(Context context) {
         super(context, 10f, 5f, 4f);
@@ -174,6 +182,15 @@ public class ModePickerView extends WatchOverlayView {
                 disarmWifiUnpair();
                 focusFromClick(FOCUS_LANGUAGE);
                 toggleLanguage();
+            }
+        });
+
+        sensorsChipView = buildFooterChip(context, 36f, 10f, true, View.VISIBLE, new OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                disarmWifiUnpair();
+                focusFromClick(FOCUS_SENSORS);
+                toggleSensorsPaused();
             }
         });
 
@@ -315,6 +332,19 @@ public class ModePickerView extends WatchOverlayView {
         this.languageListener = listener;
     }
 
+    public void setOnSensorsPausedChangedListener(OnSensorsPausedChangedListener listener) {
+        this.sensorsPausedListener = listener;
+    }
+
+    public void setSensorsPaused(boolean paused) {
+        this.sensorsPaused = paused;
+        updateSensorsChipStyle();
+    }
+
+    public boolean isSensorsPaused() {
+        return sensorsPaused;
+    }
+
     public void setLanguagePref(WatchStrings.LangPref langPref) {
         this.currentLangPref = (langPref != null) ? langPref : WatchStrings.LangPref.AUTO;
         refreshLanguage();
@@ -348,6 +378,7 @@ public class ModePickerView extends WatchOverlayView {
         updateKeepScreenOnStyle();
         updateWifiUnpairStyle();
         updateLangChipStyle();
+        updateSensorsChipStyle();
     }
 
     public void setWifiPaired(boolean paired, String keyIdHex) {
@@ -483,6 +514,14 @@ public class ModePickerView extends WatchOverlayView {
         }
     }
 
+    private void toggleSensorsPaused() {
+        sensorsPaused = !sensorsPaused;
+        updateSensorsChipStyle();
+        if (sensorsPausedListener != null) {
+            sensorsPausedListener.onSensorsPausedChanged(sensorsPaused);
+        }
+    }
+
     private void updateSkinChipStyle() {
         if (skinChipView == null) return;
         boolean isCloud = currentSkin == Skin.BLOUB_CLOUD;
@@ -520,6 +559,18 @@ public class ModePickerView extends WatchOverlayView {
         applyFocusBackground(langChipView, 10f, isFocused);
     }
 
+    private void updateSensorsChipStyle() {
+        if (sensorsChipView == null) return;
+        boolean isFocused = focusedIndex == FOCUS_SENSORS;
+        setTextIfChanged(sensorsChipView, WatchStrings.sensorsChipLabel(sensorsPaused));
+        if (sensorsPaused) {
+            sensorsChipView.setTextColor(WARN_AMBER);
+        } else {
+            sensorsChipView.setTextColor(isFocused ? Color.WHITE : FG_PRIMARY);
+        }
+        applyFocusBackground(sensorsChipView, 10f, isFocused);
+    }
+
     private void updateWifiUnpairStyle() {
         if (wifiUnpairView == null) return;
         long now = clockNowMs();
@@ -548,7 +599,7 @@ public class ModePickerView extends WatchOverlayView {
     }
 
     private boolean isFocusIndexSelectable(int index) {
-        if (index < FOCUS_SKIN || index > FOCUS_LANGUAGE) {
+        if (index < FOCUS_SKIN || index > FOCUS_SENSORS) {
             return false;
         }
         if (index == FOCUS_WIFI_UNPAIR) {
@@ -561,10 +612,10 @@ public class ModePickerView extends WatchOverlayView {
         if (delta == 0) return;
         int dir = delta > 0 ? 1 : -1;
         int next = focusedIndex + dir;
-        while (next >= FOCUS_SKIN && next <= FOCUS_LANGUAGE && !isFocusIndexSelectable(next)) {
+        while (next >= FOCUS_SKIN && next <= FOCUS_SENSORS && !isFocusIndexSelectable(next)) {
             next += dir;
         }
-        if (next < FOCUS_SKIN || next > FOCUS_LANGUAGE) {
+        if (next < FOCUS_SKIN || next > FOCUS_SENSORS) {
             return;
         }
         if (next != focusedIndex) {
@@ -592,7 +643,7 @@ public class ModePickerView extends WatchOverlayView {
     }
 
     public void setFocusedIndex(int index) {
-        int clamped = Math.max(FOCUS_SKIN, Math.min(index, FOCUS_LANGUAGE));
+        int clamped = Math.max(FOCUS_SKIN, Math.min(index, FOCUS_SENSORS));
         if (clamped == FOCUS_WIFI_UNPAIR && !isFocusIndexSelectable(FOCUS_WIFI_UNPAIR)) {
             clamped = FOCUS_KEEP_SCREEN_ON;
         }
@@ -625,6 +676,8 @@ public class ModePickerView extends WatchOverlayView {
             handleWifiUnpairActivation();
         } else if (focusedIndex == FOCUS_LANGUAGE) {
             toggleLanguage();
+        } else if (focusedIndex == FOCUS_SENSORS) {
+            toggleSensorsPaused();
         } else {
             int cardIdx = focusedIndex - FOCUS_FIRST_MODE;
             if (cardIdx >= 0 && cardIdx < modes.length && listener != null) {
@@ -646,6 +699,9 @@ public class ModePickerView extends WatchOverlayView {
         if (focusedIndex == FOCUS_LANGUAGE) {
             return langChipView;
         }
+        if (focusedIndex == FOCUS_SENSORS) {
+            return sensorsChipView;
+        }
         int cardIdx = focusedIndex - FOCUS_FIRST_MODE;
         if (cardIdx >= 0 && cardIdx < cards.length) {
             return cards[cardIdx];
@@ -666,6 +722,8 @@ public class ModePickerView extends WatchOverlayView {
             updateWifiUnpairStyle();
         } else if (index == FOCUS_LANGUAGE) {
             updateLangChipStyle();
+        } else if (index == FOCUS_SENSORS) {
+            updateSensorsChipStyle();
         } else {
             int cardIdx = index - FOCUS_FIRST_MODE;
             if (cardIdx >= 0 && cardIdx < cards.length) {
@@ -679,6 +737,7 @@ public class ModePickerView extends WatchOverlayView {
         updateKeepScreenOnStyle();
         updateWifiUnpairStyle();
         updateLangChipStyle();
+        updateSensorsChipStyle();
         for (int i = 0; i < cards.length; i++) {
             boolean selected = (FOCUS_FIRST_MODE + i) == focusedIndex;
             applyFocusBackground(cards[i], 10f, selected);
