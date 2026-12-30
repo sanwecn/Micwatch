@@ -4,6 +4,7 @@
 #include "../src/config.hpp"
 #include "../src/setup_logic.hpp"
 #include "../src/ui_layout.hpp"
+#include "../src/ui_timer_policy.hpp"
 
 #include <cassert>
 #include <cstdio>
@@ -412,8 +413,29 @@ void testSetupBannerAndFooterHealthStates() {
         auto bHealthy =
             nomi::computeSetupBannerState(nomi::ModePref::Wifi, true, false, false, nomi::VbCableHealthStatus::Healthy);
         assert(!bHealthy.visible);
+        assert(!bHealthy.needDefaultMicHint);
+        assert(!bHealthy.needSoundSettings);
         assert(!bHealthy.hasVbCableRow());
         assert(bHealthy.missingCount == 0);
+
+        // Healthy with outputNotDefaultCapture=true shows informational banner with Sound Settings button only
+        auto bNotDefault = nomi::computeSetupBannerState(nomi::ModePref::Wifi, true, false, false,
+                                                         nomi::VbCableHealthStatus::Healthy, false, true);
+        assert(bNotDefault.visible);
+        assert(!bNotDefault.needVbCable);
+        assert(!bNotDefault.needVbRepair);
+        assert(bNotDefault.needDefaultMicHint);
+        assert(bNotDefault.needSoundSettings);
+        assert(bNotDefault.vbCableHealth == nomi::VbCableHealthStatus::Healthy);
+        assert(bNotDefault.hasVbCableRow());
+        assert(bNotDefault.missingCount == 1);
+
+        // shouldDefaultBannerCollapsed forwards needDefaultMicHint when computing expanded height
+        const auto loNotDefaultExpanded = nomi::computeWindowLayout(nomi::ModePref::Wifi, false, bNotDefault);
+        assert(nomi::shouldDefaultBannerCollapsed(nomi::ModePref::Wifi, false, bNotDefault,
+                                                  loNotDefaultExpanded.clientHeight - 1));
+        assert(!nomi::shouldDefaultBannerCollapsed(nomi::ModePref::Wifi, false, bNotDefault,
+                                                   loNotDefaultExpanded.clientHeight));
 
         // InputDisabled with vbCableFound=false must show Sound Settings (NOT Download VB-Cable)
         auto bInDisabled = nomi::computeSetupBannerState(nomi::ModePref::Wifi, false, false, false,
@@ -486,14 +508,42 @@ void testSetupBannerAndFooterHealthStates() {
         assert(fInDis.tone == nomi::StatusFooterTone::Warning);
         assert(fInDis.text == nomi::tr(nomi::StrId::FooterVbInputDisabled, lang));
 
-        // Healthy state (even when CABLE Output is not default mic) returns Subtle + ready copy
+        // Healthy + probed + not default capture returns Subtle + non-default mic hint
         st.vbcableFound = true;
+        st.vbCableHealth.probed = true;
         st.vbCableHealth.outputIsDefaultConsole = false;
         st.vbCableHealth.outputIsDefaultComm = false;
         st.vbCableHealth.status = nomi::VbCableHealthStatus::Healthy;
-        auto fReady = nomi::resolveStatusFooter(st, L"", false, lang);
-        assert(fReady.tone == nomi::StatusFooterTone::Subtle);
-        assert(fReady.text == nomi::tr(nomi::StrId::FooterVirtualMicReady, lang));
+        assert(st.vbCableHealth.needsDefaultCaptureHint());
+        auto fNotDefault = nomi::resolveStatusFooter(st, L"", false, lang);
+        assert(fNotDefault.tone == nomi::StatusFooterTone::Subtle);
+        assert(fNotDefault.text == nomi::tr(nomi::StrId::FooterVbNotDefaultMic, lang));
+
+        // Healthy + probed + default console capture returns Subtle + ready copy
+        st.vbCableHealth.outputIsDefaultConsole = true;
+        st.vbCableHealth.outputIsDefaultComm = false;
+        assert(!st.vbCableHealth.needsDefaultCaptureHint());
+        auto fReadyConsole = nomi::resolveStatusFooter(st, L"", false, lang);
+        assert(fReadyConsole.tone == nomi::StatusFooterTone::Subtle);
+        assert(fReadyConsole.text == nomi::tr(nomi::StrId::FooterVirtualMicReady, lang));
+
+        // Healthy + probed + default communications capture returns Subtle + ready copy
+        st.vbCableHealth.outputIsDefaultConsole = false;
+        st.vbCableHealth.outputIsDefaultComm = true;
+        assert(!st.vbCableHealth.needsDefaultCaptureHint());
+        auto fReadyComm = nomi::resolveStatusFooter(st, L"", false, lang);
+        assert(fReadyComm.tone == nomi::StatusFooterTone::Subtle);
+        assert(fReadyComm.text == nomi::tr(nomi::StrId::FooterVirtualMicReady, lang));
+
+        // Healthy + unprobed + not default capture does NOT show false hint before WASAPI enumeration completes
+        st.vbCableHealth.probed = false;
+        st.vbCableHealth.outputIsDefaultConsole = false;
+        st.vbCableHealth.outputIsDefaultComm = false;
+        assert(!st.vbCableHealth.needsDefaultCaptureHint());
+        auto fUnprobed = nomi::resolveStatusFooter(st, L"", false, lang);
+        assert(fUnprobed.tone == nomi::StatusFooterTone::Subtle);
+        assert(fUnprobed.text == nomi::tr(nomi::StrId::FooterVirtualMicReady, lang));
+        st.vbCableHealth.probed = true;
 
         // Higher-priority states (outputPaused, errorCode, validationHint) still take precedence over VB-Cable health
         st.vbCableHealth.status = nomi::VbCableHealthStatus::InputMutedOrLowVolume;
@@ -515,6 +565,40 @@ void testSetupBannerAndFooterHealthStates() {
     std::printf("[PASS] setup banner and status footer VB-Cable health states\n");
 }
 
+void testHeaderStatusDefaultCaptureTransitions() {
+    nomi::EngineStatus prev;
+    prev.vbcableFound = true;
+    prev.vbCableHealth.probed = false;
+    prev.vbCableHealth.status = nomi::VbCableHealthStatus::Healthy;
+    prev.vbCableHealth.outputIsDefaultConsole = false;
+    prev.vbCableHealth.outputIsDefaultComm = false;
+
+    nomi::EngineStatus next = prev;
+    assert(!nomi::hasHeaderStatusChanged(prev, next));
+
+    // Probed transition triggers header repaint
+    next.vbCableHealth.probed = true;
+    assert(nomi::hasHeaderStatusChanged(prev, next));
+
+    // Console default capture transition triggers header repaint
+    prev = next;
+    next.vbCableHealth.outputIsDefaultConsole = true;
+    assert(nomi::hasHeaderStatusChanged(prev, next));
+
+    // Switching from console default to comm default keeps isDefaultCapture() true -> no spurious repaint
+    prev = next;
+    next.vbCableHealth.outputIsDefaultConsole = false;
+    next.vbCableHealth.outputIsDefaultComm = true;
+    assert(!nomi::hasHeaderStatusChanged(prev, next));
+
+    // Losing default capture triggers header repaint
+    prev = next;
+    next.vbCableHealth.outputIsDefaultComm = false;
+    assert(nomi::hasHeaderStatusChanged(prev, next));
+
+    std::printf("[PASS] header status default capture transitions\n");
+}
+
 } // namespace
 
 int main() {
@@ -526,6 +610,7 @@ int main() {
     testDisconnectedStatusDetails();
     testVbCableHealthClassification();
     testSetupBannerAndFooterHealthStates();
+    testHeaderStatusDefaultCaptureTransitions();
     std::printf("ALL SETUP GATING TESTS PASSED\n");
     return 0;
 }
