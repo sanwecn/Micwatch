@@ -11,6 +11,7 @@
 #include "diagnostics.hpp"
 #include "render_cache.hpp"
 #include "setup_logic.hpp"
+#include "theme_palette.hpp"
 #include "ui_layout.hpp"
 #include "ui_timer_policy.hpp"
 
@@ -92,29 +93,6 @@ enum ControlIds : int {
     ID_TRAY_EXIT = 203,
     ID_TRAY_EXPORT_DIAG = 204
 };
-
-// Dark monochrome NOMI palette
-constexpr COLORREF kColBg = RGB(11, 13, 16);             // #0B0D10
-constexpr COLORREF kColCard = RGB(20, 24, 31);           // #14181F
-constexpr COLORREF kColControl = RGB(22, 27, 34);        // #161B22
-constexpr COLORREF kColControlHover = RGB(31, 38, 48);   // #1F2630
-constexpr COLORREF kColControlPressed = RGB(16, 20, 26); // #10141A
-constexpr COLORREF kColDisabledBg = RGB(15, 18, 23);     // #0F1217
-constexpr COLORREF kColDisabledBorder = RGB(28, 33, 42); // #1C212A
-constexpr COLORREF kColDisabledText = RGB(92, 102, 118); // #5C6676
-constexpr COLORREF kColBorder = RGB(36, 43, 54);         // #242B36
-constexpr COLORREF kColBorderControl = RGB(58, 69, 86);  // #3A4556
-constexpr COLORREF kColAccent = RGB(96, 165, 250);       // #60A5FA
-constexpr COLORREF kColAccentMuted = RGB(66, 94, 132);
-constexpr COLORREF kColText = RGB(234, 244, 255); // #EAF4FF
-constexpr COLORREF kColSub = RGB(138, 148, 166);  // #8A94A6
-constexpr COLORREF kColOk = RGB(96, 224, 152);
-constexpr COLORREF kColWarn = RGB(240, 176, 80);
-constexpr COLORREF kColErr = RGB(255, 118, 118);
-constexpr COLORREF kColBannerBg = RGB(24, 24, 27);
-constexpr COLORREF kColBannerHeader = RGB(36, 31, 23);
-constexpr COLORREF kColBannerBorder = RGB(164, 122, 56);
-constexpr COLORREF kColBannerSep = RGB(56, 48, 36);
 
 template <typename Fn> Fn getProcAddressTyped(HMODULE mod, const char* name) {
     if (!mod) return nullptr;
@@ -205,8 +183,33 @@ bool isWindows10Build1903OrLater() {
     return (osvi.dwMajorVersion > 10) || (osvi.dwMajorVersion == 10 && osvi.dwBuildNumber >= 18362);
 }
 
-void enableDarkModeForApp() {
+bool isSystemHighContrastEnabled() {
+    HIGHCONTRASTW hc{};
+    hc.cbSize = sizeof(hc);
+    if (!SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof(hc), &hc, 0)) {
+        return false;
+    }
+    return (hc.dwFlags & HCF_HIGHCONTRASTON) != 0;
+}
+
+nomi::SystemThemeColors querySystemThemeColors() {
+    nomi::SystemThemeColors sys{};
+    sys.window = static_cast<nomi::ColorRgb>(GetSysColor(COLOR_WINDOW));
+    sys.windowText = static_cast<nomi::ColorRgb>(GetSysColor(COLOR_WINDOWTEXT));
+    sys.btnFace = static_cast<nomi::ColorRgb>(GetSysColor(COLOR_BTNFACE));
+    sys.btnText = static_cast<nomi::ColorRgb>(GetSysColor(COLOR_BTNTEXT));
+    sys.btnShadow = static_cast<nomi::ColorRgb>(GetSysColor(COLOR_BTNSHADOW));
+    sys.windowFrame = static_cast<nomi::ColorRgb>(GetSysColor(COLOR_WINDOWFRAME));
+    sys.highlight = static_cast<nomi::ColorRgb>(GetSysColor(COLOR_HIGHLIGHT));
+    sys.highlightText = static_cast<nomi::ColorRgb>(GetSysColor(COLOR_HIGHLIGHTTEXT));
+    sys.grayText = static_cast<nomi::ColorRgb>(GetSysColor(COLOR_GRAYTEXT));
+    sys.hotLight = static_cast<nomi::ColorRgb>(GetSysColor(COLOR_HOTLIGHT));
+    return sys;
+}
+
+void setAppDarkMode(bool enableDark, bool isStartup) {
     if (!isWindows10Build1903OrLater()) return;
+    if (isStartup && !enableDark) return;
     HMODULE hUxTheme = GetModuleHandleW(L"uxtheme.dll");
     if (!hUxTheme) {
         hUxTheme = LoadLibraryExW(L"uxtheme.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
@@ -218,26 +221,49 @@ void enableDarkModeForApp() {
     auto pSetPreferredAppMode = getProcAddressTyped<FnSetPreferredAppMode>(hUxTheme, MAKEINTRESOURCEA(135));
     auto pFlushMenuThemes = getProcAddressTyped<FnFlushMenuThemes>(hUxTheme, MAKEINTRESOURCEA(136));
     if (pSetPreferredAppMode) {
-        pSetPreferredAppMode(2); // ForceDark
+        pSetPreferredAppMode(enableDark ? 2 : 0); // 2 = ForceDark, 0 = Default
     }
     if (pFlushMenuThemes) {
         pFlushMenuThemes();
     }
 }
 
-void enableDarkModeForWindow(HWND hwnd) {
-    if (!hwnd || !isWindows10Build1903OrLater()) return;
+void applyWindowDarkMode(HWND hwnd, bool enableDark) {
+    if (!hwnd) return;
+    BOOL dark = enableDark ? TRUE : FALSE;
+    DwmSetWindowAttribute(hwnd, 20, &dark, sizeof(dark));
+    DwmSetWindowAttribute(hwnd, 19, &dark, sizeof(dark));
+
+    if (!isWindows10Build1903OrLater()) return;
     HMODULE hUxTheme = GetModuleHandleW(L"uxtheme.dll");
     if (!hUxTheme) return;
     using FnAllowDarkModeForWindow = BOOL(WINAPI*)(HWND, BOOL);
     auto pAllow = getProcAddressTyped<FnAllowDarkModeForWindow>(hUxTheme, MAKEINTRESOURCEA(133));
     if (pAllow) {
-        pAllow(hwnd, TRUE);
+        pAllow(hwnd, dark);
     }
 }
 
-Gdiplus::Color toGpColor(COLORREF c, BYTE alpha = 255) {
-    return Gdiplus::Color(alpha, GetRValue(c), GetGValue(c), GetBValue(c));
+bool shouldShowKeyboardFocusCue(HWND hwnd, UINT itemState) {
+    if ((itemState & CDIS_SHOWKEYBOARDCUES) != 0) {
+        return true;
+    }
+    if (!hwnd) return false;
+    LRESULT uiState = SendMessageW(hwnd, WM_QUERYUISTATE, 0, 0);
+    return (uiState & UISF_HIDEFOCUS) == 0;
+}
+
+bool shouldShowOwnerDrawFocusCue(HWND hwnd, UINT itemState) {
+    if ((itemState & ODS_NOFOCUSRECT) != 0) {
+        return false;
+    }
+    if (!hwnd) return true;
+    LRESULT uiState = SendMessageW(hwnd, WM_QUERYUISTATE, 0, 0);
+    return (uiState & UISF_HIDEFOCUS) == 0;
+}
+
+Gdiplus::Color toGpColor(nomi::ColorRgb c, BYTE alpha = 255) {
+    return Gdiplus::Color(alpha, nomi::colorR(c), nomi::colorG(c), nomi::colorB(c));
 }
 
 void addRoundedRectPath(Gdiplus::GraphicsPath& path, float x, float y, float w, float h, float radius) {
@@ -448,39 +474,49 @@ struct HeaderRenderCache {
         gdiRingWIdle = std::max(1, scaleDpi(2, dpi));
     }
 
-    bool ensureDpiResources(UINT dpi, bool gdiplusOk) {
-        if (!dpiState.needsRebuild(dpi, gdiplusOk)) {
+    bool ensureDpiResources(UINT dpi, bool gdiplusOk, uint64_t themeGen, const nomi::ThemePalette& theme) {
+        if (!dpiState.needsRebuild(dpi, gdiplusOk, themeGen)) {
             return true;
         }
         if (gdiplusOk) {
             releaseGdi();
-            if (!gpCardBrush) gpCardBrush = std::make_unique<Gdiplus::SolidBrush>(toGpColor(kColCard));
-            if (!gpFaceBrush) gpFaceBrush = std::make_unique<Gdiplus::SolidBrush>(Gdiplus::Color(255, 6, 7, 10));
-            if (!gpTrackBrush) gpTrackBrush = std::make_unique<Gdiplus::SolidBrush>(Gdiplus::Color(255, 30, 36, 46));
-            if (!gpEyeBrush) gpEyeBrush = std::make_unique<Gdiplus::SolidBrush>(toGpColor(kColText));
-            if (!gpMeterFillBrush) gpMeterFillBrush = std::make_unique<Gdiplus::SolidBrush>(toGpColor(kColText));
+            auto ensureBrush = [](std::unique_ptr<Gdiplus::SolidBrush>& dst, nomi::ColorRgb col) {
+                if (!dst) {
+                    dst = std::make_unique<Gdiplus::SolidBrush>(toGpColor(col));
+                } else {
+                    dst->SetColor(toGpColor(col));
+                }
+            };
+            ensureBrush(gpCardBrush, theme.card);
+            ensureBrush(gpFaceBrush, theme.faceBg);
+            ensureBrush(gpTrackBrush, theme.meterTrack);
+            ensureBrush(gpEyeBrush, theme.text);
+            ensureBrush(gpMeterFillBrush, theme.text);
             if (!gpScratchPath) gpScratchPath = std::make_unique<Gdiplus::GraphicsPath>();
 
             float borderW = std::max(1.0f, scaleDpiF(1.0f, dpi));
             if (!gpCardPen) {
-                gpCardPen = std::make_unique<Gdiplus::Pen>(toGpColor(kColBorder), borderW);
+                gpCardPen = std::make_unique<Gdiplus::Pen>(toGpColor(theme.border), borderW);
             } else {
+                gpCardPen->SetColor(toGpColor(theme.border));
                 gpCardPen->SetWidth(borderW);
             }
 
             float ringInitW = scaleDpiF(2.0f, dpi);
             if (!gpRingPen) {
-                gpRingPen = std::make_unique<Gdiplus::Pen>(toGpColor(kColText), ringInitW);
+                gpRingPen = std::make_unique<Gdiplus::Pen>(toGpColor(theme.text), ringInitW);
             } else {
+                gpRingPen->SetColor(toGpColor(theme.text));
                 gpRingPen->SetWidth(ringInitW);
             }
 
             float eyePenW = scaleDpiF(2.4f, dpi);
             if (!gpEyePen) {
-                gpEyePen = std::make_unique<Gdiplus::Pen>(toGpColor(kColText), eyePenW);
+                gpEyePen = std::make_unique<Gdiplus::Pen>(toGpColor(theme.text), eyePenW);
                 gpEyePen->SetStartCap(Gdiplus::LineCapRound);
                 gpEyePen->SetEndCap(Gdiplus::LineCapRound);
             } else {
+                gpEyePen->SetColor(toGpColor(theme.text));
                 gpEyePen->SetWidth(eyePenW);
             }
 
@@ -490,17 +526,24 @@ struct HeaderRenderCache {
             }
         } else {
             releaseGdiplus();
-            if (!hBrFace) hBrFace = CreateSolidBrush(RGB(6, 7, 10));
-            if (!hBrTrack) hBrTrack = CreateSolidBrush(RGB(30, 36, 46));
-            if (!hBrMicActive) hBrMicActive = CreateSolidBrush(RGB(230, 245, 255));
-            if (!hBrMicMuted) hBrMicMuted = CreateSolidBrush(RGB(100, 108, 120));
-            if (!hBrSpk) hBrSpk = CreateSolidBrush(RGB(140, 200, 255));
-            if (!hBrEyeIdle) hBrEyeIdle = CreateSolidBrush(RGB(145, 155, 170));
-            if (!hBrEyeConnected) hBrEyeConnected = CreateSolidBrush(RGB(248, 252, 255));
-            if (!hBrEyeMuted) hBrEyeMuted = CreateSolidBrush(RGB(120, 128, 140));
+            auto replaceBrush = [](HBRUSH& dst, nomi::ColorRgb col) {
+                HBRUSH next = CreateSolidBrush(static_cast<COLORREF>(col));
+                if (next) {
+                    if (dst) DeleteObject(dst);
+                    dst = next;
+                }
+            };
+            replaceBrush(hBrFace, theme.faceBg);
+            replaceBrush(hBrTrack, theme.meterTrack);
+            replaceBrush(hBrMicActive, theme.micBarActive);
+            replaceBrush(hBrMicMuted, theme.micBarMuted);
+            replaceBrush(hBrSpk, theme.spkBar);
+            replaceBrush(hBrEyeIdle, theme.eyeIdle);
+            replaceBrush(hBrEyeConnected, theme.eyeConnected);
+            replaceBrush(hBrEyeMuted, theme.eyeMuted);
 
-            auto replacePen = [](HPEN& dst, int width, COLORREF col) {
-                HPEN next = CreatePen(PS_SOLID, width, col);
+            auto replacePen = [](HPEN& dst, int width, nomi::ColorRgb col) {
+                HPEN next = CreatePen(PS_SOLID, width, static_cast<COLORREF>(col));
                 if (next) {
                     if (dst) DeleteObject(dst);
                     dst = next;
@@ -508,10 +551,10 @@ struct HeaderRenderCache {
             };
             int borderW = std::max(1, scaleDpi(1, dpi));
             int eyeWpx = std::max(1, scaleDpi(2, dpi));
-            replacePen(hPenBorder, borderW, kColBorder);
-            replacePen(hPenEyeIdle, eyeWpx, RGB(145, 155, 170));
-            replacePen(hPenEyeConnected, eyeWpx, RGB(248, 252, 255));
-            replacePen(hPenEyeMuted, eyeWpx, RGB(120, 128, 140));
+            replacePen(hPenBorder, borderW, theme.border);
+            replacePen(hPenEyeIdle, eyeWpx, theme.eyeIdle);
+            replacePen(hPenEyeConnected, eyeWpx, theme.eyeConnected);
+            replacePen(hPenEyeMuted, eyeWpx, theme.eyeMuted);
             gdiRingPenState.invalidate();
 
             if (!hBrFace || !hBrTrack || !hBrMicActive || !hBrMicMuted || !hBrSpk || !hBrEyeIdle || !hBrEyeConnected ||
@@ -520,7 +563,7 @@ struct HeaderRenderCache {
             }
         }
 
-        dpiState.markBuilt(dpi, gdiplusOk);
+        dpiState.markBuilt(dpi, gdiplusOk, themeGen);
         return true;
     }
 
@@ -590,19 +633,32 @@ struct TrackbarRenderCache {
     // Persistent GDI+ resources (explicitly reset before GdiplusShutdown)
     std::unique_ptr<Gdiplus::SolidBrush> gpTrackBgBrush;
     std::unique_ptr<Gdiplus::SolidBrush> gpTrackFgBrush;
+    std::unique_ptr<Gdiplus::SolidBrush> gpTrackDisabledBrush;
+    std::unique_ptr<Gdiplus::Pen> gpTrackBorderPen;
+    std::unique_ptr<Gdiplus::Pen> gpFocusOutlinePen;
+    std::unique_ptr<Gdiplus::SolidBrush> gpThumbFocusHaloBrush;
     std::unique_ptr<Gdiplus::SolidBrush> gpThumbOuterBrush;
     std::unique_ptr<Gdiplus::SolidBrush> gpThumbInnerBrush;
+    std::unique_ptr<Gdiplus::SolidBrush> gpThumbDisabledBrush;
     std::unique_ptr<Gdiplus::Pen> gpThumbBorderNormalPen;
     std::unique_ptr<Gdiplus::Pen> gpThumbBorderHotPen;
+    std::unique_ptr<Gdiplus::Pen> gpThumbBorderFocusPen;
+    std::unique_ptr<Gdiplus::Pen> gpThumbBorderDisabledPen;
     std::unique_ptr<Gdiplus::GraphicsPath> gpPath;
 
     // Persistent GDI fallback resources
     HBRUSH hBrTrack = nullptr;
     HBRUSH hBrActive = nullptr;
+    HBRUSH hBrDisabled = nullptr;
     HBRUSH hBrThumbOuter = nullptr;
     HBRUSH hBrThumbInner = nullptr;
+    HPEN hPenTrackBorder = nullptr;
+    HPEN hPenFocusOutline = nullptr;
+    HPEN hPenThumbFocusHalo = nullptr;
     HPEN hPenThumbBorderNormal = nullptr;
     HPEN hPenThumbBorderHot = nullptr;
+    HPEN hPenThumbBorderFocus = nullptr;
+    HPEN hPenThumbBorderDisabled = nullptr;
     HPEN hPenThumbInner = nullptr;
 
     TrackbarRenderCache() = default;
@@ -610,70 +666,98 @@ struct TrackbarRenderCache {
     TrackbarRenderCache(const TrackbarRenderCache&) = delete;
     TrackbarRenderCache& operator=(const TrackbarRenderCache&) = delete;
 
-    bool ensureResources(UINT dpi, bool gdiplusOk) {
-        if (!dpiState.needsRebuild(dpi, gdiplusOk)) {
+    bool ensureResources(UINT dpi, bool gdiplusOk, uint64_t themeGen, const nomi::ThemePalette& theme) {
+        if (!dpiState.needsRebuild(dpi, gdiplusOk, themeGen)) {
             return true;
         }
         if (gdiplusOk) {
             releaseGdi();
-            if (!gpTrackBgBrush) {
-                gpTrackBgBrush = std::make_unique<Gdiplus::SolidBrush>(Gdiplus::Color(255, 36, 43, 54));
-            }
-            if (!gpTrackFgBrush) {
-                gpTrackFgBrush = std::make_unique<Gdiplus::SolidBrush>(toGpColor(kColAccent));
-            }
-            if (!gpThumbOuterBrush) {
-                gpThumbOuterBrush = std::make_unique<Gdiplus::SolidBrush>(toGpColor(kColCard));
-            }
-            if (!gpThumbInnerBrush) {
-                gpThumbInnerBrush = std::make_unique<Gdiplus::SolidBrush>(toGpColor(kColText));
-            }
+            auto ensureBrush = [](std::unique_ptr<Gdiplus::SolidBrush>& dst, Gdiplus::Color col) {
+                if (!dst) {
+                    dst = std::make_unique<Gdiplus::SolidBrush>(col);
+                } else {
+                    dst->SetColor(col);
+                }
+            };
+            auto ensurePen = [](std::unique_ptr<Gdiplus::Pen>& dst, Gdiplus::Color col, float width) {
+                if (!dst) {
+                    dst = std::make_unique<Gdiplus::Pen>(col, width);
+                } else {
+                    dst->SetColor(col);
+                    dst->SetWidth(width);
+                }
+            };
+
+            ensureBrush(gpTrackBgBrush, toGpColor(theme.sliderTrack));
+            ensureBrush(gpTrackFgBrush, toGpColor(theme.sliderActive));
+            ensureBrush(gpTrackDisabledBrush, toGpColor(theme.disabledBorder));
+            ensureBrush(gpThumbFocusHaloBrush, toGpColor(theme.focusRing, theme.highContrast ? 120 : 88));
+            ensureBrush(gpThumbOuterBrush, toGpColor(theme.sliderThumbFill));
+            ensureBrush(gpThumbInnerBrush, toGpColor(theme.sliderThumbInner));
+            ensureBrush(gpThumbDisabledBrush, toGpColor(theme.disabledText));
             if (!gpPath) {
                 gpPath = std::make_unique<Gdiplus::GraphicsPath>();
             }
 
+            float trackBorderW = std::max(1.0f, scaleDpiF(1.0f, dpi));
+            float focusOutlineW = std::max(1.0f, scaleDpiF(theme.highContrast ? 2.0f : 1.25f, dpi));
             float penW = std::max(1.5f, scaleDpiF(1.8f, dpi));
-            if (!gpThumbBorderNormalPen) {
-                gpThumbBorderNormalPen = std::make_unique<Gdiplus::Pen>(toGpColor(kColAccent), penW);
-            } else {
-                gpThumbBorderNormalPen->SetWidth(penW);
-            }
-            if (!gpThumbBorderHotPen) {
-                gpThumbBorderHotPen = std::make_unique<Gdiplus::Pen>(toGpColor(kColText), penW);
-            } else {
-                gpThumbBorderHotPen->SetWidth(penW);
-            }
+            ensurePen(gpTrackBorderPen, toGpColor(theme.sliderTrackBorder), trackBorderW);
+            ensurePen(gpFocusOutlinePen, toGpColor(theme.focusRing, theme.highContrast ? 255 : 165), focusOutlineW);
+            ensurePen(gpThumbBorderNormalPen, toGpColor(theme.sliderThumbBorder), penW);
+            ensurePen(gpThumbBorderHotPen, toGpColor(theme.sliderThumbBorderHot), penW);
+            ensurePen(gpThumbBorderFocusPen, toGpColor(theme.focusRing), penW);
+            ensurePen(gpThumbBorderDisabledPen, toGpColor(theme.disabledBorder), penW);
 
-            if (!gpTrackBgBrush || !gpTrackFgBrush || !gpThumbOuterBrush || !gpThumbInnerBrush ||
-                !gpThumbBorderNormalPen || !gpThumbBorderHotPen || !gpPath) {
+            if (!gpTrackBgBrush || !gpTrackFgBrush || !gpTrackDisabledBrush || !gpTrackBorderPen ||
+                !gpFocusOutlinePen || !gpThumbFocusHaloBrush || !gpThumbOuterBrush || !gpThumbInnerBrush ||
+                !gpThumbDisabledBrush || !gpThumbBorderNormalPen || !gpThumbBorderHotPen || !gpThumbBorderFocusPen ||
+                !gpThumbBorderDisabledPen || !gpPath) {
                 return false;
             }
         } else {
             releaseGdiplus();
-            if (!hBrTrack) hBrTrack = CreateSolidBrush(kColBorder);
-            if (!hBrActive) hBrActive = CreateSolidBrush(kColAccent);
-            if (!hBrThumbOuter) hBrThumbOuter = CreateSolidBrush(kColCard);
-            if (!hBrThumbInner) hBrThumbInner = CreateSolidBrush(kColText);
-            if (!hPenThumbInner) hPenThumbInner = CreatePen(PS_SOLID, 1, kColText);
-
-            auto replacePen = [](HPEN& dst, int width, COLORREF col) {
-                HPEN next = CreatePen(PS_SOLID, width, col);
+            auto replaceBrush = [](HBRUSH& dst, nomi::ColorRgb col) {
+                HBRUSH next = CreateSolidBrush(static_cast<COLORREF>(col));
                 if (next) {
                     if (dst) DeleteObject(dst);
                     dst = next;
                 }
             };
-            int borderW = std::max(1, scaleDpi(2, dpi));
-            replacePen(hPenThumbBorderNormal, borderW, kColAccent);
-            replacePen(hPenThumbBorderHot, borderW, kColText);
+            auto replacePen = [](HPEN& dst, int width, nomi::ColorRgb col) {
+                HPEN next = CreatePen(PS_SOLID, width, static_cast<COLORREF>(col));
+                if (next) {
+                    if (dst) DeleteObject(dst);
+                    dst = next;
+                }
+            };
 
-            if (!hBrTrack || !hBrActive || !hBrThumbOuter || !hBrThumbInner || !hPenThumbInner ||
-                !hPenThumbBorderNormal || !hPenThumbBorderHot) {
+            replaceBrush(hBrTrack, theme.sliderTrack);
+            replaceBrush(hBrActive, theme.sliderActive);
+            replaceBrush(hBrDisabled, theme.disabledBorder);
+            replaceBrush(hBrThumbOuter, theme.sliderThumbFill);
+            replaceBrush(hBrThumbInner, theme.sliderThumbInner);
+
+            int thinW = std::max(1, scaleDpi(1, dpi));
+            int borderW = std::max(1, scaleDpi(2, dpi));
+            int focusOutlineW = std::max(1, scaleDpi(theme.highContrast ? 2 : 1, dpi));
+            replacePen(hPenTrackBorder, thinW, theme.sliderTrackBorder);
+            replacePen(hPenFocusOutline, focusOutlineW, theme.focusRing);
+            replacePen(hPenThumbFocusHalo, thinW, theme.focusRing);
+            replacePen(hPenThumbBorderNormal, borderW, theme.sliderThumbBorder);
+            replacePen(hPenThumbBorderHot, borderW, theme.sliderThumbBorderHot);
+            replacePen(hPenThumbBorderFocus, borderW, theme.focusRing);
+            replacePen(hPenThumbBorderDisabled, borderW, theme.disabledBorder);
+            replacePen(hPenThumbInner, 1, theme.sliderThumbInner);
+
+            if (!hBrTrack || !hBrActive || !hBrDisabled || !hBrThumbOuter || !hBrThumbInner || !hPenTrackBorder ||
+                !hPenFocusOutline || !hPenThumbFocusHalo || !hPenThumbBorderNormal || !hPenThumbBorderHot ||
+                !hPenThumbBorderFocus || !hPenThumbBorderDisabled || !hPenThumbInner) {
                 return false;
             }
         }
 
-        dpiState.markBuilt(dpi, gdiplusOk);
+        dpiState.markBuilt(dpi, gdiplusOk, themeGen);
         return true;
     }
 
@@ -681,10 +765,17 @@ struct TrackbarRenderCache {
 
     void releaseGdiplus() {
         gpPath.reset();
+        gpThumbBorderDisabledPen.reset();
+        gpThumbBorderFocusPen.reset();
         gpThumbBorderHotPen.reset();
         gpThumbBorderNormalPen.reset();
+        gpThumbDisabledBrush.reset();
         gpThumbInnerBrush.reset();
         gpThumbOuterBrush.reset();
+        gpThumbFocusHaloBrush.reset();
+        gpFocusOutlinePen.reset();
+        gpTrackBorderPen.reset();
+        gpTrackDisabledBrush.reset();
         gpTrackFgBrush.reset();
         gpTrackBgBrush.reset();
     }
@@ -698,10 +789,16 @@ struct TrackbarRenderCache {
         };
         delObj(hBrTrack);
         delObj(hBrActive);
+        delObj(hBrDisabled);
         delObj(hBrThumbOuter);
         delObj(hBrThumbInner);
+        delObj(hPenTrackBorder);
+        delObj(hPenFocusOutline);
+        delObj(hPenThumbFocusHalo);
         delObj(hPenThumbBorderNormal);
         delObj(hPenThumbBorderHot);
+        delObj(hPenThumbBorderFocus);
+        delObj(hPenThumbBorderDisabled);
         delObj(hPenThumbInner);
     }
 
@@ -713,11 +810,14 @@ struct TrackbarRenderCache {
 };
 
 enum class FontKind { Normal, Bold, Small };
+enum class ControlThemeKind { None, Explorer, ComboCfd };
+enum class ButtonSurface { Window, BannerHeader, BannerBody };
 
 struct ControlMeta {
     HWND hwnd = nullptr;
     FontKind font = FontKind::Normal;
     bool isCombo = false;
+    ControlThemeKind themeKind = ControlThemeKind::None;
 };
 
 struct AppState {
@@ -725,6 +825,8 @@ struct AppState {
     HINSTANCE hInst = nullptr;
     UINT dpi = 96;
     bool gdiplusOk = false;
+    nomi::ThemePalette theme = nomi::darkNomiPalette();
+    uint64_t themeGeneration = 0;
 
     HICON hIconIdle = nullptr;
     HICON hIconConnected = nullptr;
@@ -738,6 +840,9 @@ struct AppState {
     HBRUSH hBrCard = nullptr;
     HBRUSH hBrControl = nullptr;
     HBRUSH hBrControlHover = nullptr;
+    HBRUSH hBrDisabledBg = nullptr;
+    HBRUSH hBrBannerBg = nullptr;
+    HBRUSH hBrBannerHeader = nullptr;
     OffscreenBuffer headerGdi;
     OffscreenBuffer headerStaticGdi;
     OffscreenBuffer bannerGdi;
@@ -847,6 +952,94 @@ struct AppState {
 };
 
 AppState* g_app = nullptr;
+
+void applyControlTheme(HWND ctl, ControlThemeKind themeKind, bool highContrast) {
+    if (!ctl) return;
+    if (themeKind == ControlThemeKind::Explorer) {
+        SetWindowTheme(ctl, highContrast ? nullptr : L"DarkMode_Explorer", nullptr);
+    } else if (themeKind == ControlThemeKind::ComboCfd) {
+        SetWindowTheme(ctl, highContrast ? nullptr : L"DarkMode_CFD", nullptr);
+    }
+}
+
+void applyControlThemes(const AppState& app) {
+    for (const auto& meta : app.controls) {
+        applyControlTheme(meta.hwnd, meta.themeKind, app.theme.highContrast);
+    }
+}
+
+void rebuildThemeBrushes(AppState& app) {
+    auto replaceBrush = [](HBRUSH& dst, nomi::ColorRgb col) {
+        HBRUSH next = CreateSolidBrush(static_cast<COLORREF>(col));
+        if (next) {
+            if (dst) DeleteObject(dst);
+            dst = next;
+        }
+    };
+
+    HBRUSH nextBg = CreateSolidBrush(static_cast<COLORREF>(app.theme.bg));
+    if (nextBg) {
+        if (app.hwnd) {
+            SetClassLongPtrW(app.hwnd, GCLP_HBRBACKGROUND, reinterpret_cast<LONG_PTR>(nextBg));
+        }
+        if (app.hBrBg) DeleteObject(app.hBrBg);
+        app.hBrBg = nextBg;
+    }
+    replaceBrush(app.hBrCard, app.theme.card);
+    replaceBrush(app.hBrControl, app.theme.control);
+    replaceBrush(app.hBrControlHover, app.theme.controlHover);
+    replaceBrush(app.hBrDisabledBg, app.theme.disabledBg);
+    replaceBrush(app.hBrBannerBg, app.theme.bannerBg);
+    replaceBrush(app.hBrBannerHeader, app.theme.bannerHeader);
+}
+
+void releaseThemeBrushes(AppState& app) {
+    auto delBrush = [](HBRUSH& br) {
+        if (br) {
+            DeleteObject(br);
+            br = nullptr;
+        }
+    };
+    delBrush(app.hBrBg);
+    delBrush(app.hBrCard);
+    delBrush(app.hBrControl);
+    delBrush(app.hBrControlHover);
+    delBrush(app.hBrDisabledBg);
+    delBrush(app.hBrBannerBg);
+    delBrush(app.hBrBannerHeader);
+}
+
+void refreshTheme(AppState& app, bool force = false) {
+    const bool hc = isSystemHighContrastEnabled();
+    const nomi::ThemePalette next = nomi::resolveThemePalette(hc, querySystemThemeColors());
+    if (!force && next == app.theme) {
+        return;
+    }
+
+    const bool hcChanged = (app.theme.highContrast != next.highContrast);
+    app.theme = next;
+    ++app.themeGeneration;
+
+    rebuildThemeBrushes(app);
+    app.headerCache.invalidateForDpi();
+    app.trackbarCache.invalidateForDpi();
+    app.headerDirty.reset();
+
+    if (hcChanged || force) {
+        setAppDarkMode(!app.theme.highContrast, false);
+        if (app.hwnd) {
+            applyWindowDarkMode(app.hwnd, !app.theme.highContrast);
+        }
+        applyControlThemes(app);
+    }
+
+    if (app.hwnd) {
+        SetWindowPos(app.hwnd, nullptr, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+        RedrawWindow(app.hwnd, nullptr, nullptr,
+                     RDW_ERASE | RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_FRAME | RDW_UPDATENOW);
+    }
+}
 
 // Programmatic 4-state NOMI 32x32 ARGB icon (zero Pillow / zero .ico file!)
 HICON createNomiIcon(nomi::TrayIconState state = nomi::TrayIconState::Idle) {
@@ -2007,6 +2200,9 @@ void rebuildHeaderStaticLayer(HDC staticMem, int w, int h, bool showSpeakerMeter
             cache.gpScratchPath->Reset();
             addRoundedRectPath(*cache.gpScratchPath, cache.meterBx0, by, cache.meterBw, cache.meterBh, cache.meterBr);
             gfx.FillPath(cache.gpTrackBrush.get(), cache.gpScratchPath.get());
+            if (app.theme.highContrast) {
+                gfx.DrawPath(cache.gpCardPen.get(), cache.gpScratchPath.get());
+            }
         };
         drawMeterTrack(cache.micMeterBy);
         if (showSpeakerMeter) {
@@ -2022,11 +2218,18 @@ void rebuildHeaderStaticLayer(HDC staticMem, int w, int h, bool showSpeakerMeter
         SelectObject(staticMem, GetStockObject(NULL_PEN));
         Ellipse(staticMem, cache.icx - cache.ir, cache.icy - cache.ir, cache.icx + cache.ir, cache.icy + cache.ir);
 
-        RECT rMicTrack{cache.gdiMeterBx0, cache.gdiMicTop, cache.gdiMeterBx1, cache.gdiMicBottom};
-        FillRect(staticMem, &rMicTrack, cache.hBrTrack);
+        auto drawGdiMeterTrack = [&](int top, int bottom) {
+            RECT rTrack{cache.gdiMeterBx0, top, cache.gdiMeterBx1, bottom};
+            FillRect(staticMem, &rTrack, cache.hBrTrack);
+            if (app.theme.highContrast) {
+                SelectObject(staticMem, GetStockObject(NULL_BRUSH));
+                SelectObject(staticMem, cache.hPenBorder);
+                Rectangle(staticMem, rTrack.left, rTrack.top, rTrack.right, rTrack.bottom);
+            }
+        };
+        drawGdiMeterTrack(cache.gdiMicTop, cache.gdiMicBottom);
         if (showSpeakerMeter) {
-            RECT rSpkTrack{cache.gdiMeterBx0, cache.gdiSpkTop, cache.gdiMeterBx1, cache.gdiSpkBottom};
-            FillRect(staticMem, &rSpkTrack, cache.hBrTrack);
+            drawGdiMeterTrack(cache.gdiSpkTop, cache.gdiSpkBottom);
         }
 
         SelectObject(staticMem, oldPen);
@@ -2036,6 +2239,7 @@ void rebuildHeaderStaticLayer(HDC staticMem, int w, int h, bool showSpeakerMeter
 
 void drawStatusHeader(HDC hdc, const RECT& rc, AppState& app) {
     const UINT dpi = app.dpi;
+    const auto& theme = app.theme;
     const bool showSpeakerMeter = app.currentLayout.showSpeakerMeter;
     const int baseH = showSpeakerMeter ? nomi::kHeaderHeightDuplex : nomi::kHeaderHeightCompact;
     int w = rc.right - rc.left;
@@ -2047,12 +2251,12 @@ void drawStatusHeader(HDC hdc, const RECT& rc, AppState& app) {
     if (!mem || !staticMem) return;
 
     auto& cache = app.headerCache;
-    if (!cache.ensureDpiResources(dpi, app.gdiplusOk)) return;
+    if (!cache.ensureDpiResources(dpi, app.gdiplusOk, app.themeGeneration, theme)) return;
 
-    if (cache.staticState.needsRebuild(w, h, dpi, showSpeakerMeter, app.gdiplusOk)) {
+    if (cache.staticState.needsRebuild(w, h, dpi, showSpeakerMeter, app.gdiplusOk, app.themeGeneration)) {
         cache.computeGeometry(w, h, dpi, showSpeakerMeter);
         rebuildHeaderStaticLayer(staticMem, w, h, showSpeakerMeter, app);
-        cache.staticState.markBuilt(w, h, dpi, showSpeakerMeter, app.gdiplusOk);
+        cache.staticState.markBuilt(w, h, dpi, showSpeakerMeter, app.gdiplusOk, app.themeGeneration);
     }
 
     // Blit cached static background, card, NOMI face circle, and meter tracks
@@ -2062,11 +2266,15 @@ void drawStatusHeader(HDC hdc, const RECT& rc, AppState& app) {
     const bool effectiveMuted = st.connected && st.muted;
 
     int ringBright = nomi::computeRingBright(st.connected, st.muted, app.smoothMic, app.smoothSpk, app.animPhase);
-    COLORREF ringCol =
-        effectiveMuted ? RGB(105, 112, 125) : RGB(ringBright, ringBright, std::min(255, ringBright + 10));
-    COLORREF eyeCol = effectiveMuted ? RGB(120, 128, 140) : (st.connected ? RGB(248, 252, 255) : RGB(145, 155, 170));
-    COLORREF micBarCol = effectiveMuted ? RGB(100, 108, 120) : RGB(230, 245, 255);
-    COLORREF spkBarCol = RGB(140, 200, 255);
+    nomi::ColorRgb ringCol =
+        theme.highContrast
+            ? (effectiveMuted ? theme.ringMuted : (st.connected ? theme.ringConnected : theme.ringIdle))
+            : (effectiveMuted ? theme.ringMuted
+                              : nomi::rgb(static_cast<uint8_t>(ringBright), static_cast<uint8_t>(ringBright),
+                                          static_cast<uint8_t>(std::min(255, ringBright + 10))));
+    nomi::ColorRgb eyeCol = effectiveMuted ? theme.eyeMuted : (st.connected ? theme.eyeConnected : theme.eyeIdle);
+    nomi::ColorRgb micBarCol = effectiveMuted ? theme.micBarMuted : theme.micBarActive;
+    nomi::ColorRgb spkBarCol = theme.spkBar;
 
     if (app.gdiplusOk) {
         Gdiplus::Graphics gfx(mem);
@@ -2101,7 +2309,7 @@ void drawStatusHeader(HDC hdc, const RECT& rc, AppState& app) {
         }
 
         // Dynamic meter fills
-        auto drawMeterFill = [&](float by, float level, COLORREF fillCol) {
+        auto drawMeterFill = [&](float by, float level, nomi::ColorRgb fillCol) {
             float clamped = std::clamp(level, 0.0f, 1.0f);
             float fillW = clamped * cache.meterBw;
             if (fillW > 0.5f) {
@@ -2167,14 +2375,14 @@ void drawStatusHeader(HDC hdc, const RECT& rc, AppState& app) {
     HGDIOBJ oldFont = SelectObject(mem, app.hFontBold);
     const bool wifiAttentionHeader =
         !st.connected && (st.transport == L"Wi-Fi 未配对" || st.transport == L"等待手表配对");
-    SetTextColor(mem, st.connected ? kColOk : (wifiAttentionHeader ? kColWarn : kColText));
+    SetTextColor(mem, static_cast<COLORREF>(st.connected ? theme.ok : (wifiAttentionHeader ? theme.warn : theme.text)));
     RECT rTitle{scaleDpi(132, dpi), scaleDpi(22, dpi), w - scaleDpi(26, dpi), scaleDpi(46, dpi)};
     std::wstring title = st.transport;
     if (effectiveMuted) title += L"  [已静音]";
     DrawTextW(mem, title.c_str(), -1, &rTitle, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
     SelectObject(mem, app.hFontSmall);
-    SetTextColor(mem, (st.connected && st.dropouts > 0) ? kColWarn : kColSub);
+    SetTextColor(mem, static_cast<COLORREF>((st.connected && st.dropouts > 0) ? theme.warn : theme.subText));
     wchar_t subBuf[256]{};
     if (st.connected) {
         if (nomi::isValidBatteryPercent(st.battery)) {
@@ -2191,7 +2399,7 @@ void drawStatusHeader(HDC hdc, const RECT& rc, AppState& app) {
     DrawTextW(mem, subBuf, -1, &rSub, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
     // Meter labels
-    SetTextColor(mem, kColSub);
+    SetTextColor(mem, static_cast<COLORREF>(theme.subText));
     RECT rMicLbl{scaleDpi(132, dpi), scaleDpi(76, dpi), scaleDpi(186, dpi), scaleDpi(92, dpi)};
     DrawTextW(mem, L"手表麦", -1, &rMicLbl, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
     if (showSpeakerMeter) {
@@ -2206,11 +2414,11 @@ void drawStatusHeader(HDC hdc, const RECT& rc, AppState& app) {
     bool showValidationHint = !app.validationHint.empty() && GetTickCount64() < app.validationHintUntilMs;
     const nomi::StatusFooterDisplay footer = nomi::resolveStatusFooter(st, app.validationHint, showValidationHint);
 
-    COLORREF footerColor = kColSub;
+    COLORREF footerColor = static_cast<COLORREF>(theme.subText);
     if (footer.tone == nomi::StatusFooterTone::Error) {
-        footerColor = kColErr;
+        footerColor = static_cast<COLORREF>(theme.err);
     } else if (footer.tone == nomi::StatusFooterTone::Warning) {
-        footerColor = kColWarn;
+        footerColor = static_cast<COLORREF>(theme.warn);
     }
     SetTextColor(mem, footerColor);
     DrawTextW(mem, footer.text.c_str(), -1, &rFoot, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
@@ -2222,6 +2430,7 @@ void drawStatusHeader(HDC hdc, const RECT& rc, AppState& app) {
 void drawSetupBanner(HDC hdc, const RECT& rc, AppState& app) {
     if (!hdc || !app.bannerState.visible) return;
     const UINT dpi = app.dpi;
+    const auto& theme = app.theme;
     int w = rc.right - rc.left;
     int top = scaleDpi(app.currentLayout.bannerTop, dpi);
     int h = scaleDpi(app.currentLayout.bannerHeight, dpi);
@@ -2243,22 +2452,23 @@ void drawSetupBanner(HDC hdc, const RECT& rc, AppState& app) {
         gfx.SetSmoothingMode(Gdiplus::SmoothingModeHighQuality);
         gfx.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
 
+        float borderW = std::max(1.0f, scaleDpiF(theme.highContrast ? 2.0f : 1.0f, dpi));
         float bx = static_cast<float>(left);
         float bw = static_cast<float>(right - left);
-        float bh = static_cast<float>(h) - std::max(1.0f, scaleDpiF(1.0f, dpi));
+        float bh = static_cast<float>(h) - borderW;
         float br = scaleDpiF(8.0f, dpi);
 
         Gdiplus::GraphicsPath cardPath;
-        addRoundedRectPath(cardPath, bx, 0.5f, bw, bh, br);
-        Gdiplus::SolidBrush bgBr(toGpColor(kColBannerBg));
+        addRoundedRectPath(cardPath, bx, borderW * 0.5f, bw, bh, br);
+        Gdiplus::SolidBrush bgBr(toGpColor(theme.bannerBg));
         gfx.FillPath(&bgBr, &cardPath);
 
         // Clip to card path and paint warm header strip
         gfx.SetClip(&cardPath);
-        Gdiplus::SolidBrush hdrBr(toGpColor(kColBannerHeader));
+        Gdiplus::SolidBrush hdrBr(toGpColor(theme.bannerHeader));
         gfx.FillRectangle(&hdrBr, bx, 0.0f, bw, static_cast<float>(hdrH));
         if (!app.bannerState.collapsed) {
-            Gdiplus::Pen sepPen(toGpColor(kColBannerSep), std::max(1.0f, scaleDpiF(1.0f, dpi)));
+            Gdiplus::Pen sepPen(toGpColor(theme.bannerSep), std::max(1.0f, scaleDpiF(1.0f, dpi)));
             gfx.DrawLine(&sepPen, bx, static_cast<float>(hdrH), bx + bw, static_cast<float>(hdrH));
             if (app.bannerState.needVbCable && app.bannerState.needAdb) {
                 float midY = static_cast<float>(hdrH + rowH);
@@ -2267,13 +2477,17 @@ void drawSetupBanner(HDC hdc, const RECT& rc, AppState& app) {
         }
         gfx.ResetClip();
 
-        Gdiplus::Pen borderPen(toGpColor(kColBannerBorder), std::max(1.0f, scaleDpiF(1.0f, dpi)));
+        Gdiplus::Pen borderPen(toGpColor(theme.bannerBorder), borderW);
         gfx.DrawPath(&borderPen, &cardPath);
     } else {
-        HBRUSH brBg = CreateSolidBrush(kColBannerBg);
-        HBRUSH brHdr = CreateSolidBrush(kColBannerHeader);
-        HPEN penBorder = CreatePen(PS_SOLID, std::max(1, scaleDpi(1, dpi)), kColBannerBorder);
-        HPEN penSep = CreatePen(PS_SOLID, std::max(1, scaleDpi(1, dpi)), kColBannerSep);
+        HBRUSH brBg = app.hBrBannerBg ? app.hBrBannerBg : CreateSolidBrush(static_cast<COLORREF>(theme.bannerBg));
+        HBRUSH brHdr =
+            app.hBrBannerHeader ? app.hBrBannerHeader : CreateSolidBrush(static_cast<COLORREF>(theme.bannerHeader));
+        bool ownBg = (brBg != app.hBrBannerBg);
+        bool ownHdr = (brHdr != app.hBrBannerHeader);
+        int borderPx = std::max(1, scaleDpi(theme.highContrast ? 2 : 1, dpi));
+        HPEN penBorder = CreatePen(PS_SOLID, borderPx, static_cast<COLORREF>(theme.bannerBorder));
+        HPEN penSep = CreatePen(PS_SOLID, std::max(1, scaleDpi(1, dpi)), static_cast<COLORREF>(theme.bannerSep));
 
         HGDIOBJ oldBr = SelectObject(mem, brBg);
         HGDIOBJ oldPen = SelectObject(mem, penBorder);
@@ -2299,8 +2513,8 @@ void drawSetupBanner(HDC hdc, const RECT& rc, AppState& app) {
 
         SelectObject(mem, oldPen);
         SelectObject(mem, oldBr);
-        DeleteObject(brBg);
-        DeleteObject(brHdr);
+        if (ownBg) DeleteObject(brBg);
+        if (ownHdr) DeleteObject(brHdr);
         DeleteObject(penBorder);
         DeleteObject(penSep);
     }
@@ -2309,14 +2523,14 @@ void drawSetupBanner(HDC hdc, const RECT& rc, AppState& app) {
     HGDIOBJ oldFont = SelectObject(mem, app.hFontBold);
 
     RECT rHdrTitle{left + scaleDpi(12, dpi), scaleDpi(6, dpi), right - scaleDpi(150, dpi), scaleDpi(28, dpi)};
-    SetTextColor(mem, kColText);
+    SetTextColor(mem, static_cast<COLORREF>(theme.highContrast ? theme.warn : theme.text));
     DrawTextW(mem, L"环境准备", -1, &rHdrTitle, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
     RECT rMeasure = rHdrTitle;
     DrawTextW(mem, L"环境准备", -1, &rMeasure, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_CALCRECT);
 
     SelectObject(mem, app.hFontSmall);
-    SetTextColor(mem, kColSub);
+    SetTextColor(mem, static_cast<COLORREF>(theme.subText));
     wchar_t countBuf[48]{};
     swprintf_s(countBuf, L"  (%d 项待完成)", app.bannerState.missingCount);
     RECT rCount{rMeasure.right, scaleDpi(7, dpi), right - scaleDpi(150, dpi), scaleDpi(28, dpi)};
@@ -2332,19 +2546,19 @@ void drawSetupBanner(HDC hdc, const RECT& rc, AppState& app) {
                               const wchar_t* suffix) {
         int curX = x;
         int lineH = scaleDpi(18, dpi);
-        auto drawSeg = [&](const wchar_t* txt, HFONT font, COLORREF col) {
+        auto drawSeg = [&](const wchar_t* txt, HFONT font, nomi::ColorRgb col) {
             if (!txt || !*txt || curX >= maxX) return;
             SelectObject(mem, font);
-            SetTextColor(mem, col);
+            SetTextColor(mem, static_cast<COLORREF>(col));
             RECT rDraw{curX, y, maxX, y + lineH};
             DrawTextW(mem, txt, -1, &rDraw, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
             RECT rCalc = rDraw;
             DrawTextW(mem, txt, -1, &rCalc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_CALCRECT);
             curX = rCalc.right;
         };
-        drawSeg(prefix, app.hFontBold, kColText);
-        drawSeg(highlight, app.hFontBold, kColWarn);
-        drawSeg(suffix, app.hFontSmall, kColSub);
+        drawSeg(prefix, app.hFontBold, theme.text);
+        drawSeg(highlight, app.hFontBold, theme.warn);
+        drawSeg(suffix, app.hFontSmall, theme.subText);
     };
 
     int rowY = hdrH;
@@ -2352,7 +2566,7 @@ void drawSetupBanner(HDC hdc, const RECT& rc, AppState& app) {
         drawTaggedLine(left + scaleDpi(12, dpi), rowY + scaleDpi(6, dpi), scaleDpi(356, dpi), L"VB-Cable 虚拟声卡 · ",
                        L"未安装", L" (必需)");
         SelectObject(mem, app.hFontSmall);
-        SetTextColor(mem, kColSub);
+        SetTextColor(mem, static_cast<COLORREF>(theme.subText));
         RECT rSub{left + scaleDpi(12, dpi), rowY + scaleDpi(25, dpi), scaleDpi(356, dpi), rowY + scaleDpi(42, dpi)};
         DrawTextW(mem, L"避免手表音频直通电脑扬声器产生啸叫", -1, &rSub,
                   DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
@@ -2363,7 +2577,7 @@ void drawSetupBanner(HDC hdc, const RECT& rc, AppState& app) {
         drawTaggedLine(left + scaleDpi(12, dpi), rowY + scaleDpi(6, dpi), scaleDpi(304, dpi), L"Android ADB 工具 · ",
                        L"未找到", L" (仅 USB)");
         SelectObject(mem, app.hFontSmall);
-        SetTextColor(mem, kColSub);
+        SetTextColor(mem, static_cast<COLORREF>(theme.subText));
         const wchar_t* adbSub = app.lastStatus.usbHardwarePresent ? L"检测到 USB 底座，安装 Platform-Tools 后即可直连"
                                                                   : L"USB 模式需要 Platform-Tools，或直接改用 Wi-Fi";
         RECT rSub{left + scaleDpi(12, dpi), rowY + scaleDpi(25, dpi), scaleDpi(304, dpi), rowY + scaleDpi(42, dpi)};
@@ -2378,8 +2592,10 @@ void createUiControls(HWND hwnd, AppState& app) {
     const UINT dpi = app.dpi;
     app.controls.clear();
 
-    auto registerControl = [&](HWND ctl, FontKind font = FontKind::Normal, bool isCombo = false) {
-        app.controls.push_back(ControlMeta{ctl, font, isCombo});
+    auto registerControl = [&](HWND ctl, FontKind font = FontKind::Normal, bool isCombo = false,
+                               ControlThemeKind themeKind = ControlThemeKind::None) {
+        app.controls.push_back(ControlMeta{ctl, font, isCombo, themeKind});
+        applyControlTheme(ctl, themeKind, app.theme.highContrast);
         HFONT f = app.hFont;
         if (font == FontKind::Bold)
             f = app.hFontBold;
@@ -2392,14 +2608,13 @@ void createUiControls(HWND hwnd, AppState& app) {
     auto mkLabel = [&](const wchar_t* text, FontKind font = FontKind::Normal) {
         HWND ctl = CreateWindowExW(0, L"STATIC", text, WS_CHILD | WS_VISIBLE | SS_LEFT, 0, 0, 10, 10, hwnd, nullptr,
                                    app.hInst, nullptr);
-        return registerControl(ctl, font, false);
+        return registerControl(ctl, font, false, ControlThemeKind::None);
     };
 
     auto mkButton = [&](int id, const wchar_t* text, DWORD style, FontKind font = FontKind::Normal) {
         HWND ctl = CreateWindowExW(0, L"BUTTON", text, style, 0, 0, 10, 10, hwnd,
                                    reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), app.hInst, nullptr);
-        SetWindowTheme(ctl, L"DarkMode_Explorer", nullptr);
-        return registerControl(ctl, font, false);
+        return registerControl(ctl, font, false, ControlThemeKind::Explorer);
     };
 
     auto mkCombo = [&](int id) {
@@ -2407,26 +2622,23 @@ void createUiControls(HWND hwnd, AppState& app) {
             0, L"COMBOBOX", nullptr,
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS | WS_VSCROLL, 0,
             0, 10, 10, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), app.hInst, nullptr);
-        SetWindowTheme(ctl, L"DarkMode_CFD", nullptr);
         SendMessageW(ctl, CB_SETITEMHEIGHT, static_cast<WPARAM>(-1), scaleDpi(20, dpi));
         SendMessageW(ctl, CB_SETITEMHEIGHT, 0, scaleDpi(24, dpi));
-        return registerControl(ctl, FontKind::Normal, true);
+        return registerControl(ctl, FontKind::Normal, true, ControlThemeKind::ComboCfd);
     };
 
     auto mkEdit = [&](int id, const wchar_t* text, DWORD extraStyle) {
         HWND ctl = CreateWindowExW(0, L"EDIT", text,
                                    WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL | extraStyle, 0, 0,
                                    10, 10, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), app.hInst, nullptr);
-        SetWindowTheme(ctl, L"DarkMode_Explorer", nullptr);
-        return registerControl(ctl, FontKind::Normal, false);
+        return registerControl(ctl, FontKind::Normal, false, ControlThemeKind::Explorer);
     };
 
     auto mkSlider = [&](int id) {
         HWND ctl =
             CreateWindowExW(0, TRACKBAR_CLASSW, nullptr, WS_CHILD | WS_VISIBLE | WS_TABSTOP | TBS_HORZ | TBS_NOTICKS, 0,
                             0, 10, 10, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), app.hInst, nullptr);
-        SetWindowTheme(ctl, L"DarkMode_Explorer", nullptr);
-        return registerControl(ctl, FontKind::Normal, false);
+        return registerControl(ctl, FontKind::Normal, false, ControlThemeKind::Explorer);
     };
 
     // Inline setup banner buttons (initially hidden; shown dynamically by applyAdaptiveLayout)
@@ -2554,6 +2766,7 @@ void createUiControls(HWND hwnd, AppState& app) {
 void drawWifiMismatchStrip(HDC hdc, AppState& app) {
     if (!hdc || !app.currentLayout.showWifiMismatch) return;
     const UINT dpi = app.dpi;
+    const auto& theme = app.theme;
     const nomi::UiRect& sr = app.currentLayout.wifiMismatchStrip;
     int left = scaleDpi(sr.x, dpi);
     int top = scaleDpi(sr.y, dpi);
@@ -2574,13 +2787,13 @@ void drawWifiMismatchStrip(HDC hdc, AppState& app) {
 
         Gdiplus::GraphicsPath path;
         addRoundedRectPath(path, bx, by, bw, bh, br);
-        Gdiplus::SolidBrush bgBr(toGpColor(kColBannerHeader));
-        Gdiplus::Pen borderPen(toGpColor(kColBannerBorder), std::max(1.0f, scaleDpiF(1.0f, dpi)));
+        Gdiplus::SolidBrush bgBr(toGpColor(theme.bannerHeader));
+        Gdiplus::Pen borderPen(toGpColor(theme.bannerBorder), std::max(1.0f, scaleDpiF(1.0f, dpi)));
         gfx.FillPath(&bgBr, &path);
         gfx.DrawPath(&borderPen, &path);
     } else {
-        HBRUSH brBg = CreateSolidBrush(kColBannerHeader);
-        HPEN penBorder = CreatePen(PS_SOLID, std::max(1, scaleDpi(1, dpi)), kColBannerBorder);
+        HBRUSH brBg = CreateSolidBrush(static_cast<COLORREF>(theme.bannerHeader));
+        HPEN penBorder = CreatePen(PS_SOLID, std::max(1, scaleDpi(1, dpi)), static_cast<COLORREF>(theme.bannerBorder));
         HGDIOBJ oldBr = SelectObject(hdc, brBg);
         HGDIOBJ oldPen = SelectObject(hdc, penBorder);
         int rad = scaleDpi(6, dpi);
@@ -2594,41 +2807,58 @@ void drawWifiMismatchStrip(HDC hdc, AppState& app) {
     int textRight = scaleDpi(app.currentLayout.btnWifiMismatchUsb.x - 8, dpi);
     RECT rText{left + scaleDpi(10, dpi), top, std::max(left + scaleDpi(10, dpi), textRight), bottom};
     SetBkMode(hdc, TRANSPARENT);
-    SetTextColor(hdc, kColWarn);
+    SetTextColor(hdc, static_cast<COLORREF>(theme.warn));
     HGDIOBJ oldFont = SelectObject(hdc, app.hFontSmall);
     DrawTextW(hdc, L"检测到手表密钥不匹配，请重新配对或插 USB 同步", -1, &rText,
               DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
     if (oldFont && oldFont != HGDI_ERROR) SelectObject(hdc, oldFont);
 }
 
-LRESULT drawCustomPushButton(const NMCUSTOMDRAW& cd, AppState& app, bool smallFont = false, bool dangerArmed = false) {
+LRESULT drawCustomPushButton(const NMCUSTOMDRAW& cd, AppState& app, bool smallFont = false,
+                             ButtonSurface surface = ButtonSurface::Window, bool dangerArmed = false) {
     HDC hdc = cd.hdc;
     RECT rc = cd.rc;
     const UINT dpi = app.dpi;
+    const auto& theme = app.theme;
 
     bool disabled = (cd.uItemState & CDIS_DISABLED) != 0;
     bool pressed = !disabled && ((cd.uItemState & CDIS_SELECTED) != 0);
     bool hot = !disabled && ((cd.uItemState & CDIS_HOT) != 0);
     bool focused = !disabled && ((cd.uItemState & CDIS_FOCUS) != 0);
+    bool showFocusCue = focused && shouldShowKeyboardFocusCue(cd.hdr.hwndFrom, cd.uItemState);
 
-    COLORREF bgCol = disabled ? kColDisabledBg : (pressed ? kColControlPressed : (hot ? kColControlHover : kColCard));
-    COLORREF borderCol =
-        disabled ? kColDisabledBorder : (focused ? kColAccent : (hot ? kColBorderControl : kColBorder));
-    COLORREF textCol = disabled ? kColDisabledText : kColText;
+    nomi::ColorRgb bgCol =
+        disabled ? theme.disabledBg : (pressed ? theme.buttonPressedBg : (hot ? theme.buttonHoverBg : theme.buttonBg));
+    nomi::ColorRgb borderCol =
+        disabled ? theme.disabledBorder : (focused ? theme.focusRing : (hot ? theme.borderControl : theme.border));
+    nomi::ColorRgb textCol =
+        disabled ? theme.disabledText
+                 : (pressed ? theme.buttonPressedText : (hot ? theme.buttonHoverText : theme.buttonText));
     if (!disabled && dangerArmed) {
-        bgCol = pressed ? kColControlPressed : (hot ? RGB(42, 22, 26) : kColBg);
-        borderCol = kColErr;
-        textCol = kColErr;
+        bgCol = pressed ? theme.buttonDangerPressedBg : (hot ? theme.buttonDangerHoverBg : theme.buttonDangerBg);
+        borderCol = theme.buttonDangerBorder;
+        textCol =
+            pressed ? theme.buttonDangerPressedText : (hot ? theme.buttonDangerHoverText : theme.buttonDangerText);
     }
 
-    FillRect(hdc, &rc, app.hBrBg);
+    HBRUSH backdropBr = app.hBrBg;
+    if (surface == ButtonSurface::BannerHeader && app.hBrBannerHeader) {
+        backdropBr = app.hBrBannerHeader;
+    } else if (surface == ButtonSurface::BannerBody && app.hBrBannerBg) {
+        backdropBr = app.hBrBannerBg;
+    }
+    if (backdropBr) {
+        FillRect(hdc, &rc, backdropBr);
+    }
 
+    const bool thickFocusBorder = theme.highContrast && showFocusCue;
     if (app.gdiplusOk) {
         Gdiplus::Graphics gfx(hdc);
         gfx.SetSmoothingMode(Gdiplus::SmoothingModeHighQuality);
         gfx.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
 
-        float inset = std::max(0.5f, scaleDpiF(0.5f, dpi));
+        float borderW = std::max(1.0f, scaleDpiF(thickFocusBorder ? 2.0f : 1.0f, dpi));
+        float inset = std::max(0.5f, borderW * 0.5f);
         float rw = static_cast<float>(rc.right - rc.left) - inset * 2.0f;
         float rh = static_cast<float>(rc.bottom - rc.top) - inset * 2.0f;
         float radius = scaleDpiF(6.0f, dpi);
@@ -2637,12 +2867,13 @@ LRESULT drawCustomPushButton(const NMCUSTOMDRAW& cd, AppState& app, bool smallFo
         addRoundedRectPath(path, static_cast<float>(rc.left) + inset, static_cast<float>(rc.top) + inset, rw, rh,
                            radius);
         Gdiplus::SolidBrush fillBrush(toGpColor(bgCol));
-        Gdiplus::Pen borderPen(toGpColor(borderCol), std::max(1.0f, scaleDpiF(1.0f, dpi)));
+        Gdiplus::Pen borderPen(toGpColor(borderCol), borderW);
         gfx.FillPath(&fillBrush, &path);
         gfx.DrawPath(&borderPen, &path);
     } else {
-        HBRUSH br = CreateSolidBrush(bgCol);
-        HPEN pen = CreatePen(PS_SOLID, std::max(1, scaleDpi(1, dpi)), borderCol);
+        HBRUSH br = CreateSolidBrush(static_cast<COLORREF>(bgCol));
+        int borderPx = std::max(1, scaleDpi(thickFocusBorder ? 2 : 1, dpi));
+        HPEN pen = CreatePen(PS_SOLID, borderPx, static_cast<COLORREF>(borderCol));
         HGDIOBJ oldBr = SelectObject(hdc, br);
         HGDIOBJ oldPen = SelectObject(hdc, pen);
         int rad = scaleDpi(6, dpi);
@@ -2656,7 +2887,7 @@ LRESULT drawCustomPushButton(const NMCUSTOMDRAW& cd, AppState& app, bool smallFo
     wchar_t text[128]{};
     GetWindowTextW(cd.hdr.hwndFrom, text, 128);
     SetBkMode(hdc, TRANSPARENT);
-    SetTextColor(hdc, textCol);
+    SetTextColor(hdc, static_cast<COLORREF>(textCol));
     HGDIOBJ oldFont = SelectObject(hdc, smallFont ? app.hFontSmall : app.hFont);
     DrawTextW(hdc, text, -1, &rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     if (oldFont && oldFont != HGDI_ERROR) SelectObject(hdc, oldFont);
@@ -2668,6 +2899,7 @@ LRESULT drawCustomRadioOrCheck(const NMCUSTOMDRAW& cd, AppState& app, bool isRad
     HDC hdc = cd.hdc;
     RECT rc = cd.rc;
     const UINT dpi = app.dpi;
+    const auto& theme = app.theme;
 
     bool disabled = (cd.uItemState & CDIS_DISABLED) != 0;
     bool checked = (SendMessageW(cd.hdr.hwndFrom, BM_GETCHECK, 0, 0) == BST_CHECKED);
@@ -2681,12 +2913,15 @@ LRESULT drawCustomRadioOrCheck(const NMCUSTOMDRAW& cd, AppState& app, bool isRad
     float boxX = static_cast<float>(rc.left) + scaleDpiF(1.0f, dpi);
     float boxY = static_cast<float>(rc.top) + (static_cast<float>(rc.bottom - rc.top) - boxSize) * 0.5f;
 
-    COLORREF fillCol =
-        disabled ? (checked ? kColAccentMuted : kColDisabledBg)
-                 : (checked ? kColAccent : (pressed ? kColControlPressed : (hot ? kColControlHover : kColCard)));
-    COLORREF borderCol =
-        disabled ? kColDisabledBorder : (checked ? kColAccent : ((focused || hot) ? kColAccent : kColBorderControl));
-    COLORREF textCol = disabled ? kColDisabledText : kColText;
+    nomi::ColorRgb fillCol =
+        disabled
+            ? (checked ? theme.accentMuted : theme.disabledBg)
+            : (checked ? theme.accent : (pressed ? theme.controlPressed : (hot ? theme.controlHover : theme.card)));
+    nomi::ColorRgb borderCol =
+        disabled ? theme.disabledBorder
+                 : (checked ? theme.accent : (focused ? theme.focusRing : (hot ? theme.accent : theme.borderControl)));
+    nomi::ColorRgb textCol = disabled ? theme.disabledText : theme.text;
+    nomi::ColorRgb checkMarkCol = theme.accentText;
 
     if (app.gdiplusOk) {
         Gdiplus::Graphics gfx(hdc);
@@ -2704,7 +2939,7 @@ LRESULT drawCustomRadioOrCheck(const NMCUSTOMDRAW& cd, AppState& app, bool isRad
                 float dotSize = boxSize * 0.42f;
                 float dotX = boxX + (boxSize - dotSize) * 0.5f;
                 float dotY = boxY + (boxSize - dotSize) * 0.5f;
-                Gdiplus::SolidBrush dotBr(toGpColor(kColBg));
+                Gdiplus::SolidBrush dotBr(toGpColor(checkMarkCol));
                 gfx.FillEllipse(&dotBr, dotX, dotY, dotSize, dotSize);
             }
         } else {
@@ -2717,7 +2952,7 @@ LRESULT drawCustomRadioOrCheck(const NMCUSTOMDRAW& cd, AppState& app, bool isRad
             gfx.DrawPath(&borderPen, &boxPath);
 
             if (checked) {
-                Gdiplus::Pen chkPen(toGpColor(kColBg), std::max(1.6f, scaleDpiF(1.8f, dpi)));
+                Gdiplus::Pen chkPen(toGpColor(checkMarkCol), std::max(1.6f, scaleDpiF(1.8f, dpi)));
                 chkPen.SetStartCap(Gdiplus::LineCapRound);
                 chkPen.SetEndCap(Gdiplus::LineCapRound);
                 chkPen.SetLineJoin(Gdiplus::LineJoinRound);
@@ -2733,16 +2968,16 @@ LRESULT drawCustomRadioOrCheck(const NMCUSTOMDRAW& cd, AppState& app, bool isRad
         int bx = static_cast<int>(boxX);
         int by = static_cast<int>(boxY);
         int bs = static_cast<int>(boxSize);
-        HBRUSH brFill = CreateSolidBrush(fillCol);
-        HPEN penBorder = CreatePen(PS_SOLID, std::max(1, scaleDpi(1, dpi)), borderCol);
+        HBRUSH brFill = CreateSolidBrush(static_cast<COLORREF>(fillCol));
+        HPEN penBorder = CreatePen(PS_SOLID, std::max(1, scaleDpi(1, dpi)), static_cast<COLORREF>(borderCol));
         HGDIOBJ oldBr = SelectObject(hdc, brFill);
         HGDIOBJ oldPen = SelectObject(hdc, penBorder);
         if (isRadio) {
             Ellipse(hdc, bx, by, bx + bs, by + bs);
             if (checked) {
                 int pad = std::max(2, bs / 4);
-                HBRUSH brDot = CreateSolidBrush(kColBg);
-                HPEN penDot = CreatePen(PS_SOLID, 1, kColBg);
+                HBRUSH brDot = CreateSolidBrush(static_cast<COLORREF>(checkMarkCol));
+                HPEN penDot = CreatePen(PS_SOLID, 1, static_cast<COLORREF>(checkMarkCol));
                 SelectObject(hdc, brDot);
                 SelectObject(hdc, penDot);
                 Ellipse(hdc, bx + pad, by + pad, bx + bs - pad, by + bs - pad);
@@ -2758,7 +2993,7 @@ LRESULT drawCustomRadioOrCheck(const NMCUSTOMDRAW& cd, AppState& app, bool isRad
             int rad = scaleDpi(3, dpi);
             RoundRect(hdc, bx, by, bx + bs, by + bs, rad, rad);
             if (checked) {
-                HPEN penChk = CreatePen(PS_SOLID, std::max(2, scaleDpi(2, dpi)), kColBg);
+                HPEN penChk = CreatePen(PS_SOLID, std::max(2, scaleDpi(2, dpi)), static_cast<COLORREF>(checkMarkCol));
                 SelectObject(hdc, penChk);
                 MoveToEx(hdc, bx + bs / 4, by + bs / 2, nullptr);
                 LineTo(hdc, bx + (bs * 44) / 100, by + (bs * 72) / 100);
@@ -2780,13 +3015,13 @@ LRESULT drawCustomRadioOrCheck(const NMCUSTOMDRAW& cd, AppState& app, bool isRad
     RECT rText = rc;
     rText.left = static_cast<LONG>(boxX + boxSize + scaleDpiF(6.0f, dpi));
     SetBkMode(hdc, TRANSPARENT);
-    SetTextColor(hdc, textCol);
+    SetTextColor(hdc, static_cast<COLORREF>(textCol));
     HGDIOBJ oldFont = SelectObject(hdc, app.hFont);
     DrawTextW(hdc, text, -1, &rText, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
     if (oldFont && oldFont != HGDI_ERROR) SelectObject(hdc, oldFont);
 
     // Draw keyboard focus cue only when Windows indicates keyboard cues should be shown
-    if (focused && (cd.uItemState & CDIS_SHOWKEYBOARDCUES) != 0) {
+    if (focused && shouldShowKeyboardFocusCue(cd.hdr.hwndFrom, cd.uItemState)) {
         DrawFocusRect(hdc, &rText);
     }
 
@@ -2802,11 +3037,16 @@ LRESULT drawCustomTrackbar(const NMCUSTOMDRAW& cd, AppState& app) {
     }
 
     const UINT dpi = app.dpi;
+    const auto& theme = app.theme;
     HDC hdc = cd.hdc;
 
     if (cd.dwItemSpec == TBCD_TICS) {
         return CDRF_SKIPDEFAULT;
     }
+
+    const bool disabled = (cd.uItemState & CDIS_DISABLED) != 0 || (IsWindowEnabled(cd.hdr.hwndFrom) == FALSE);
+    const bool hasFocus = !disabled && (GetFocus() == cd.hdr.hwndFrom || (cd.uItemState & CDIS_FOCUS) != 0);
+    const bool showFocusCue = hasFocus && shouldShowKeyboardFocusCue(cd.hdr.hwndFrom, cd.uItemState);
 
     if (cd.dwItemSpec == TBCD_CHANNEL) {
         RECT full{};
@@ -2822,34 +3062,71 @@ LRESULT drawCustomTrackbar(const NMCUSTOMDRAW& cd, AppState& app) {
         float trackX = static_cast<float>(cd.rc.left);
         float trackW = static_cast<float>(cd.rc.right - cd.rc.left);
 
-        if (trackW > 0.0f) {
-            auto& cache = app.trackbarCache;
-            if (!cache.ensureResources(dpi, app.gdiplusOk)) {
-                return CDRF_DODEFAULT;
-            }
-            if (app.gdiplusOk) {
-                Gdiplus::Graphics gfx(hdc);
-                gfx.SetSmoothingMode(Gdiplus::SmoothingModeHighQuality);
-                gfx.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
+        auto& cache = app.trackbarCache;
+        if (!cache.ensureResources(dpi, app.gdiplusOk, app.themeGeneration, theme)) {
+            return CDRF_DODEFAULT;
+        }
 
+        if (app.gdiplusOk) {
+            Gdiplus::Graphics gfx(hdc);
+            gfx.SetSmoothingMode(Gdiplus::SmoothingModeHighQuality);
+            gfx.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
+
+            if (showFocusCue) {
+                float outlineW = std::max(1.0f, scaleDpiF(theme.highContrast ? 2.0f : 1.25f, dpi));
+                float inset = std::max(0.75f, outlineW * 0.5f);
+                float fw = static_cast<float>(full.right - full.left) - inset * 2.0f;
+                float fh = static_cast<float>(full.bottom - full.top) - inset * 2.0f;
+                if (fw > 2.0f && fh > 2.0f) {
+                    cache.gpPath->Reset();
+                    addRoundedRectPath(*cache.gpPath, static_cast<float>(full.left) + inset,
+                                       static_cast<float>(full.top) + inset, fw, fh, scaleDpiF(6.0f, dpi));
+                    gfx.DrawPath(cache.gpFocusOutlinePen.get(), cache.gpPath.get());
+                }
+            }
+
+            if (trackW > 0.0f) {
                 cache.gpPath->Reset();
                 addRoundedRectPath(*cache.gpPath, trackX, trackY, trackW, trackH, trackH * 0.5f);
                 gfx.FillPath(cache.gpTrackBgBrush.get(), cache.gpPath.get());
+                if (theme.highContrast) {
+                    gfx.DrawPath(cache.gpTrackBorderPen.get(), cache.gpPath.get());
+                }
 
                 float activeW = std::clamp(thumbCenterX - trackX, 0.0f, trackW);
                 if (activeW > 0.5f) {
                     cache.gpPath->Reset();
                     addRoundedRectPath(*cache.gpPath, trackX, trackY, activeW, trackH, trackH * 0.5f);
-                    gfx.FillPath(cache.gpTrackFgBrush.get(), cache.gpPath.get());
+                    gfx.FillPath(disabled ? cache.gpTrackDisabledBrush.get() : cache.gpTrackFgBrush.get(),
+                                 cache.gpPath.get());
                 }
-            } else {
+            }
+        } else {
+            if (showFocusCue) {
+                HGDIOBJ oldBr = SelectObject(hdc, GetStockObject(NULL_BRUSH));
+                HGDIOBJ oldPen = SelectObject(hdc, cache.hPenFocusOutline);
+                int pad = std::max(1, scaleDpi(1, dpi));
+                int rad = scaleDpi(6, dpi);
+                RoundRect(hdc, full.left + pad, full.top + pad, full.right - pad, full.bottom - pad, rad, rad);
+                SelectObject(hdc, oldPen);
+                SelectObject(hdc, oldBr);
+            }
+
+            if (trackW > 0.0f) {
                 RECT rTrack{static_cast<LONG>(trackX), static_cast<LONG>(trackY), static_cast<LONG>(trackX + trackW),
                             static_cast<LONG>(trackY + trackH)};
                 FillRect(hdc, &rTrack, cache.hBrTrack);
+                if (theme.highContrast) {
+                    HGDIOBJ oldBr = SelectObject(hdc, GetStockObject(NULL_BRUSH));
+                    HGDIOBJ oldPen = SelectObject(hdc, cache.hPenTrackBorder);
+                    Rectangle(hdc, rTrack.left, rTrack.top, rTrack.right, rTrack.bottom);
+                    SelectObject(hdc, oldPen);
+                    SelectObject(hdc, oldBr);
+                }
                 int activeW = static_cast<int>(std::clamp(thumbCenterX - trackX, 0.0f, trackW));
                 if (activeW > 0) {
                     RECT rActive{rTrack.left, rTrack.top, rTrack.left + activeW, rTrack.bottom};
-                    FillRect(hdc, &rActive, cache.hBrActive);
+                    FillRect(hdc, &rActive, disabled ? cache.hBrDisabled : cache.hBrActive);
                 }
             }
         }
@@ -2858,38 +3135,62 @@ LRESULT drawCustomTrackbar(const NMCUSTOMDRAW& cd, AppState& app) {
 
     if (cd.dwItemSpec == TBCD_THUMB) {
         auto& cache = app.trackbarCache;
-        if (!cache.ensureResources(dpi, app.gdiplusOk)) {
+        if (!cache.ensureResources(dpi, app.gdiplusOk, app.themeGeneration, theme)) {
             return CDRF_DODEFAULT;
         }
-        bool hot = (cd.uItemState & CDIS_HOT) != 0;
-        bool pressed = (cd.uItemState & CDIS_SELECTED) != 0;
+        bool hot = !disabled && ((cd.uItemState & CDIS_HOT) != 0);
+        bool pressed = !disabled && ((cd.uItemState & CDIS_SELECTED) != 0);
+
+        RECT full{};
+        GetClientRect(cd.hdr.hwndFrom, &full);
+        float maxHalfH = std::max(4.0f, static_cast<float>(full.bottom - full.top) * 0.5f - scaleDpiF(1.5f, dpi));
 
         float cx = static_cast<float>(cd.rc.left + cd.rc.right) * 0.5f;
         float cy = static_cast<float>(cd.rc.top + cd.rc.bottom) * 0.5f;
-        float outerR = scaleDpiF(pressed ? 7.5f : (hot ? 7.2f : 6.5f), dpi);
+        float outerR = scaleDpiF(pressed ? 7.5f : ((hot || showFocusCue) ? 7.2f : 6.5f), dpi);
         float innerR = scaleDpiF(pressed ? 3.5f : 3.2f, dpi);
+        float haloR = std::min(maxHalfH, outerR + scaleDpiF(3.0f, dpi));
 
         if (app.gdiplusOk) {
             Gdiplus::Graphics gfx(hdc);
             gfx.SetSmoothingMode(Gdiplus::SmoothingModeHighQuality);
             gfx.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
 
-            Gdiplus::Pen* borderPen =
-                (hot || pressed) ? cache.gpThumbBorderHotPen.get() : cache.gpThumbBorderNormalPen.get();
+            if (showFocusCue && haloR > outerR) {
+                gfx.FillEllipse(cache.gpThumbFocusHaloBrush.get(), cx - haloR, cy - haloR, haloR * 2.0f, haloR * 2.0f);
+            }
+
+            Gdiplus::Pen* borderPen = disabled
+                                          ? cache.gpThumbBorderDisabledPen.get()
+                                          : (showFocusCue ? cache.gpThumbBorderFocusPen.get()
+                                                          : ((hot || pressed) ? cache.gpThumbBorderHotPen.get()
+                                                                              : cache.gpThumbBorderNormalPen.get()));
             gfx.FillEllipse(cache.gpThumbOuterBrush.get(), cx - outerR, cy - outerR, outerR * 2.0f, outerR * 2.0f);
             gfx.DrawEllipse(borderPen, cx - outerR, cy - outerR, outerR * 2.0f, outerR * 2.0f);
-            gfx.FillEllipse(cache.gpThumbInnerBrush.get(), cx - innerR, cy - innerR, innerR * 2.0f, innerR * 2.0f);
+            gfx.FillEllipse(disabled ? cache.gpThumbDisabledBrush.get() : cache.gpThumbInnerBrush.get(), cx - innerR,
+                            cy - innerR, innerR * 2.0f, innerR * 2.0f);
         } else {
-            HPEN penBorder = (hot || pressed) ? cache.hPenThumbBorderHot : cache.hPenThumbBorderNormal;
+            HPEN penBorder =
+                disabled ? cache.hPenThumbBorderDisabled
+                         : (showFocusCue ? cache.hPenThumbBorderFocus
+                                         : ((hot || pressed) ? cache.hPenThumbBorderHot : cache.hPenThumbBorderNormal));
 
-            HGDIOBJ oldBr = SelectObject(hdc, cache.hBrThumbOuter);
-            HGDIOBJ oldPen = SelectObject(hdc, penBorder);
             int icx = static_cast<int>(cx), icy = static_cast<int>(cy);
             int ior = static_cast<int>(outerR), iir = static_cast<int>(innerR);
+            int ihr = static_cast<int>(haloR);
+
+            HGDIOBJ oldBr = SelectObject(hdc, GetStockObject(NULL_BRUSH));
+            HGDIOBJ oldPen = SelectObject(hdc, cache.hPenThumbFocusHalo);
+            if (showFocusCue && ihr > ior) {
+                Ellipse(hdc, icx - ihr, icy - ihr, icx + ihr, icy + ihr);
+            }
+
+            SelectObject(hdc, cache.hBrThumbOuter);
+            SelectObject(hdc, penBorder);
             Ellipse(hdc, icx - ior, icy - ior, icx + ior, icy + ior);
 
-            SelectObject(hdc, cache.hBrThumbInner);
-            SelectObject(hdc, cache.hPenThumbInner);
+            SelectObject(hdc, disabled ? cache.hBrDisabled : cache.hBrThumbInner);
+            SelectObject(hdc, disabled ? cache.hPenThumbBorderDisabled : cache.hPenThumbInner);
             Ellipse(hdc, icx - iir, icy - iir, icx + iir, icy + iir);
 
             SelectObject(hdc, oldPen);
@@ -2926,10 +3227,17 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
     switch (msg) {
     case WM_CREATE: {
-        BOOL dark = TRUE;
-        DwmSetWindowAttribute(hwnd, 20, &dark, sizeof(dark));
-        DwmSetWindowAttribute(hwnd, 19, &dark, sizeof(dark));
-        enableDarkModeForWindow(hwnd);
+        const bool enableDark = app ? !app->theme.highContrast : !isSystemHighContrastEnabled();
+        applyWindowDarkMode(hwnd, enableDark);
+        return 0;
+    }
+
+    case WM_SYSCOLORCHANGE:
+    case WM_SETTINGCHANGE:
+    case WM_THEMECHANGED: {
+        if (app) {
+            refreshTheme(*app);
+        }
         return 0;
     }
 
@@ -2968,12 +3276,13 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         if (app) {
             HDC hdc = reinterpret_cast<HDC>(wParam);
             HWND ctl = reinterpret_cast<HWND>(lParam);
-            COLORREF txtCol =
-                (ctl == app->lblWifiPairStatus && app->lastStatus.wifiPaired && app->lastStatus.wifiKeySyncPending)
-                    ? kColWarn
-                    : kColText;
-            SetTextColor(hdc, txtCol);
-            SetBkColor(hdc, kColBg);
+            const bool disabled = ctl && (IsWindowEnabled(ctl) == FALSE);
+            const bool syncPendingWarn = !disabled && (ctl == app->lblWifiPairStatus) && app->lastStatus.wifiPaired &&
+                                         app->lastStatus.wifiKeySyncPending;
+            const nomi::ColorRgb txtCol =
+                disabled ? app->theme.disabledText : (syncPendingWarn ? app->theme.warn : app->theme.text);
+            SetTextColor(hdc, static_cast<COLORREF>(txtCol));
+            SetBkColor(hdc, static_cast<COLORREF>(app->theme.bg));
             return reinterpret_cast<LRESULT>(app->hBrBg);
         }
         break;
@@ -2983,9 +3292,11 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     case WM_CTLCOLOREDIT: {
         if (app && app->hBrControl) {
             HDC hdc = reinterpret_cast<HDC>(wParam);
-            SetTextColor(hdc, kColText);
-            SetBkColor(hdc, kColControl);
-            return reinterpret_cast<LRESULT>(app->hBrControl);
+            HWND ctl = reinterpret_cast<HWND>(lParam);
+            const bool disabled = ctl && (IsWindowEnabled(ctl) == FALSE);
+            SetTextColor(hdc, static_cast<COLORREF>(disabled ? app->theme.disabledText : app->theme.text));
+            SetBkColor(hdc, static_cast<COLORREF>(disabled ? app->theme.disabledBg : app->theme.control));
+            return reinterpret_cast<LRESULT>(disabled && app->hBrDisabledBg ? app->hBrDisabledBg : app->hBrControl);
         }
         break;
     }
@@ -2993,8 +3304,8 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     case WM_CTLCOLORBTN: {
         if (app && app->hBrBg) {
             HDC hdc = reinterpret_cast<HDC>(wParam);
-            SetTextColor(hdc, kColText);
-            SetBkColor(hdc, kColBg);
+            SetTextColor(hdc, static_cast<COLORREF>(app->theme.text));
+            SetBkColor(hdc, static_cast<COLORREF>(app->theme.bg));
             return reinterpret_cast<LRESULT>(app->hBrBg);
         }
         break;
@@ -3017,12 +3328,22 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             if (dis && dis->CtlType == ODT_COMBOBOX) {
                 HDC hdc = dis->hDC;
                 RECT rc = dis->rcItem;
-                bool selected = (dis->itemState & ODS_SELECTED) != 0;
-                bool inEdit = (dis->itemState & ODS_COMBOBOXEDIT) != 0;
-                HBRUSH br = (selected && !inEdit) ? app->hBrControlHover : app->hBrControl;
+                const auto& theme = app->theme;
+                const UINT dpi = app->dpi;
+                const bool disabled = (dis->itemState & ODS_DISABLED) != 0 || (IsWindowEnabled(dis->hwndItem) == FALSE);
+                const bool selected = !disabled && ((dis->itemState & ODS_SELECTED) != 0);
+                const bool inEdit = (dis->itemState & ODS_COMBOBOXEDIT) != 0;
+                const bool focused = !disabled && ((dis->itemState & ODS_FOCUS) != 0);
+                const bool showFocusCue = focused && shouldShowOwnerDrawFocusCue(dis->hwndItem, dis->itemState);
+
+                HBRUSH br = disabled ? (app->hBrDisabledBg ? app->hBrDisabledBg : app->hBrControl)
+                                     : ((selected && !inEdit) ? app->hBrControlHover : app->hBrControl);
                 if (br) {
                     FillRect(hdc, &rc, br);
                 }
+
+                nomi::ColorRgb textCol =
+                    disabled ? theme.disabledText : ((selected && !inEdit) ? theme.controlHoverText : theme.text);
 
                 if (dis->itemID != static_cast<UINT>(-1)) {
                     LRESULT len = SendMessageW(dis->hwndItem, CB_GETLBTEXTLEN, dis->itemID, 0);
@@ -3032,17 +3353,55 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                         text.resize(static_cast<size_t>(len));
 
                         RECT rText = rc;
-                        rText.left += scaleDpi(8, app->dpi);
-                        rText.right -= scaleDpi(6, app->dpi);
+                        rText.left += scaleDpi(8, dpi);
+                        rText.right -= scaleDpi(6, dpi);
                         SetBkMode(hdc, TRANSPARENT);
-                        SetTextColor(hdc, kColText);
+                        SetTextColor(hdc, static_cast<COLORREF>(textCol));
                         HGDIOBJ oldFont = SelectObject(hdc, app->hFont);
                         DrawTextW(hdc, text.c_str(), -1, &rText,
                                   DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
                         if (oldFont && oldFont != HGDI_ERROR) SelectObject(hdc, oldFont);
                     }
                 }
-                if ((dis->itemState & ODS_FOCUS) && !inEdit) {
+
+                if (inEdit && showFocusCue) {
+                    if (app->gdiplusOk) {
+                        Gdiplus::Graphics gfx(hdc);
+                        gfx.SetSmoothingMode(Gdiplus::SmoothingModeHighQuality);
+                        gfx.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
+                        float borderW = std::max(1.25f, scaleDpiF(theme.highContrast ? 2.0f : 1.5f, dpi));
+                        float inset = std::max(0.75f, borderW * 0.5f);
+                        float rw = static_cast<float>(rc.right - rc.left) - inset * 2.0f;
+                        float rh = static_cast<float>(rc.bottom - rc.top) - inset * 2.0f;
+                        if (rw > 2.0f && rh > 2.0f) {
+                            Gdiplus::GraphicsPath focusPath;
+                            addRoundedRectPath(focusPath, static_cast<float>(rc.left) + inset,
+                                               static_cast<float>(rc.top) + inset, rw, rh, scaleDpiF(3.0f, dpi));
+                            Gdiplus::Pen focusPen(toGpColor(theme.focusRing), borderW);
+                            gfx.DrawPath(&focusPen, &focusPath);
+                        }
+                    } else {
+                        int borderPx = std::max(1, scaleDpi(theme.highContrast ? 2 : 1, dpi));
+                        HPEN focusPen = CreatePen(PS_SOLID, borderPx, static_cast<COLORREF>(theme.focusRing));
+                        HGDIOBJ oldBr = SelectObject(hdc, GetStockObject(NULL_BRUSH));
+                        HGDIOBJ oldPen = SelectObject(hdc, focusPen);
+                        int pad = std::max(1, borderPx / 2);
+                        int rad = scaleDpi(3, dpi);
+                        RoundRect(hdc, rc.left + pad, rc.top + pad, rc.right - pad, rc.bottom - pad, rad, rad);
+                        SelectObject(hdc, oldPen);
+                        SelectObject(hdc, oldBr);
+                        DeleteObject(focusPen);
+                    }
+                } else if (inEdit && disabled && theme.highContrast) {
+                    HPEN disPen =
+                        CreatePen(PS_SOLID, std::max(1, scaleDpi(1, dpi)), static_cast<COLORREF>(theme.disabledBorder));
+                    HGDIOBJ oldBr = SelectObject(hdc, GetStockObject(NULL_BRUSH));
+                    HGDIOBJ oldPen = SelectObject(hdc, disPen);
+                    Rectangle(hdc, rc.left, rc.top, rc.right, rc.bottom);
+                    SelectObject(hdc, oldPen);
+                    SelectObject(hdc, oldBr);
+                    DeleteObject(disPen);
+                } else if (!inEdit && showFocusCue) {
                     DrawFocusRect(hdc, &rc);
                 }
                 return TRUE;
@@ -3065,30 +3424,34 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 case ID_BTN_WIFI_PAIR_REFRESH:
                 case ID_BTN_WIFI_PAIR_CONFIRM:
                     if (cd->dwDrawStage == CDDS_PREPAINT) {
-                        return drawCustomPushButton(*cd, *app, false);
+                        return drawCustomPushButton(*cd, *app, false, ButtonSurface::Window);
                     }
                     break;
                 case ID_BTN_WIFI_ROTATE_KEY:
                     if (cd->dwDrawStage == CDDS_PREPAINT) {
                         bool armed =
                             app->wifiKeyConfirm.isArmed(nomi::WifiKeyConfirmAction::RotateKey, GetTickCount64());
-                        return drawCustomPushButton(*cd, *app, false, armed);
+                        return drawCustomPushButton(*cd, *app, false, ButtonSurface::Window, armed);
                     }
                     break;
                 case ID_BTN_WIFI_UNPAIR:
                     if (cd->dwDrawStage == CDDS_PREPAINT) {
                         bool armed = app->wifiKeyConfirm.isArmed(nomi::WifiKeyConfirmAction::Unpair, GetTickCount64());
-                        return drawCustomPushButton(*cd, *app, false, armed);
+                        return drawCustomPushButton(*cd, *app, false, ButtonSurface::Window, armed);
                     }
                     break;
                 case ID_BTN_WIFI_MISMATCH_USB:
                 case ID_BTN_SETUP_TOGGLE:
                 case ID_BTN_SETUP_RECHECK:
+                    if (cd->dwDrawStage == CDDS_PREPAINT) {
+                        return drawCustomPushButton(*cd, *app, true, ButtonSurface::BannerHeader);
+                    }
+                    break;
                 case ID_BTN_SETUP_VBCABLE:
                 case ID_BTN_SETUP_ADB:
                 case ID_BTN_SETUP_WIFI:
                     if (cd->dwDrawStage == CDDS_PREPAINT) {
-                        return drawCustomPushButton(*cd, *app, true);
+                        return drawCustomPushButton(*cd, *app, true, ButtonSurface::BannerBody);
                     }
                     break;
                 case ID_RADIO_AUTO:
@@ -3141,7 +3504,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 const int barTop = scaleDpi(app->currentLayout.cbLoop.y + 2, app->dpi);
                 const int barBottom = scaleDpi(app->currentLayout.cbLoop.y + nomi::kComboVisualHeight - 2, app->dpi);
                 RECT rAccent{barX, barTop, barX + barW, barBottom};
-                SetDCBrushColor(hdc, kColAccent);
+                SetDCBrushColor(hdc, static_cast<COLORREF>(app->theme.accent));
                 FillRect(hdc, &rAccent, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
             }
         }
@@ -3617,7 +3980,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow) 
     Gdiplus::GdiplusStartupInput gdiplusStartupInput;
     bool gdiplusOk = (Gdiplus::GdiplusStartup(&gdiplusToken, &gdiplusStartupInput, nullptr) == Gdiplus::Ok);
 
-    enableDarkModeForApp();
+    const bool initialHighContrast = isSystemHighContrastEnabled();
+    setAppDarkMode(!initialHighContrast, true);
 
     AppState app;
     g_app = &app;
@@ -3625,14 +3989,12 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow) 
     app.dpi = getInitialDpi();
     app.layoutDpi = app.dpi;
     app.gdiplusOk = gdiplusOk;
+    app.theme = nomi::resolveThemePalette(initialHighContrast, querySystemThemeColors());
     app.hIconIdle = createNomiIcon(nomi::TrayIconState::Idle);
     app.hIconConnected = createNomiIcon(nomi::TrayIconState::Connected);
     app.hIconMuted = createNomiIcon(nomi::TrayIconState::Muted);
     app.hIconLowBattery = createNomiIcon(nomi::TrayIconState::LowBattery);
-    app.hBrBg = CreateSolidBrush(kColBg);
-    app.hBrCard = CreateSolidBrush(kColCard);
-    app.hBrControl = CreateSolidBrush(kColControl);
-    app.hBrControlHover = CreateSolidBrush(kColControlHover);
+    rebuildThemeBrushes(app);
     createFontsForDpi(app.dpi, app.hFont, app.hFontBold, app.hFontSmall);
 
     WNDCLASSEXW wc{};
@@ -3723,10 +4085,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow) 
     DeleteObject(app.hFont);
     DeleteObject(app.hFontBold);
     DeleteObject(app.hFontSmall);
-    DeleteObject(app.hBrBg);
-    DeleteObject(app.hBrCard);
-    DeleteObject(app.hBrControl);
-    DeleteObject(app.hBrControlHover);
+    releaseThemeBrushes(app);
     if (app.hIconIdle) DestroyIcon(app.hIconIdle);
     if (app.hIconConnected) DestroyIcon(app.hIconConnected);
     if (app.hIconMuted) DestroyIcon(app.hIconMuted);

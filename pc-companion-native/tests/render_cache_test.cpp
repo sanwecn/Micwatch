@@ -112,12 +112,37 @@ void testHaloPenCacheTransitions() {
     std::printf("[PASS] HaloPenCacheState transitions on (ringCol, ringWidth) and explicit invalidation\n");
 }
 
+void testThemeGenerationCacheInvalidation() {
+    nomi::HeaderStaticCacheState headerState;
+    headerState.markBuilt(488, 134, 96, false, true, 0);
+    assert(!headerState.needsRebuild(488, 134, 96, false, true, 0));
+
+    // Incrementing themeGen forces rebuild even when width/height/dpi/meter/gdiplus are unchanged
+    assert(headerState.needsRebuild(488, 134, 96, false, true, 1));
+    headerState.markBuilt(488, 134, 96, false, true, 1);
+    assert(!headerState.needsRebuild(488, 134, 96, false, true, 1));
+    assert(headerState.needsRebuild(488, 134, 96, false, true, 2));
+
+    nomi::DpiResourceCacheState dpiState;
+    dpiState.markBuilt(120, true, 0);
+    assert(!dpiState.needsRebuild(120, true, 0));
+
+    // Incrementing themeGen forces resource cache rebuild at identical DPI and GDI+ state
+    assert(dpiState.needsRebuild(120, true, 1));
+    dpiState.markBuilt(120, true, 1);
+    assert(!dpiState.needsRebuild(120, true, 1));
+    assert(dpiState.needsRebuild(120, true, 2));
+
+    std::printf("[PASS] HeaderStaticCacheState and DpiResourceCacheState invalidate on themeGen transitions\n");
+}
+
 } // namespace
 
 int main() {
     testHeaderStaticCacheKeyTransitions();
     testDpiResourceCacheTransitions();
     testHaloPenCacheTransitions();
+    testThemeGenerationCacheInvalidation();
     std::printf("ALL RENDER CACHE TESTS PASSED\n");
     return 0;
 }
