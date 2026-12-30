@@ -49,6 +49,19 @@ inline uint32_t effectiveMicRingSampleRate(uint32_t srcRate, NoiseSuppressionMod
     return srcRate;
 }
 
+struct MicMeterSample {
+    float peakDbfs = kMicMeterFloorDbfs;
+    bool clipped = false;
+};
+
+inline float linearPeakToDbfs(float peak) noexcept {
+    if (!std::isfinite(peak) || peak <= 0.0f) {
+        return kMicMeterFloorDbfs;
+    }
+    const float dbfs = 20.0f * std::log10(peak);
+    return std::clamp(dbfs, kMicMeterFloorDbfs, 0.0f);
+}
+
 /**
  * Processes incoming watch mic PCM16 mono into float samples (with RNNoise neural
  * denoising, legacy RMS gate, or bypass + optional software gain boost), pushes
@@ -62,9 +75,11 @@ inline void processAndTeeWatchMicPcm(const int16_t* pcm, size_t samples, uint32_
                                      AudioRingBuffer& primaryRing, AudioRingBuffer& monitorRing, bool teeToMonitor,
                                      float& outMicLevel, BufferPreset preset = BufferPreset::Balanced,
                                      bool pushToPrimary = true, RnnoiseDenoiser* denoiser = nullptr,
-                                     uint32_t* outEffectiveRate = nullptr, RoomEqBank* roomEq = nullptr) {
+                                     uint32_t* outEffectiveRate = nullptr, RoomEqBank* roomEq = nullptr,
+                                     MicMeterSample* outMeter = nullptr) {
     if (!pcm || !pushScratch || samples == 0) {
         if (outEffectiveRate) *outEffectiveRate = srcRate;
+        if (outMeter) *outMeter = MicMeterSample{};
         return;
     }
     constexpr size_t kScratchCap = 2048;
@@ -74,6 +89,8 @@ inline void processAndTeeWatchMicPcm(const int16_t* pcm, size_t samples, uint32_
     uint32_t effectiveRate = srcRate;
     size_t outSamples = samples;
     float rms = 0.0f;
+    float preClipPeakAbs = 0.0f;
+    float meterPeakAbs = 0.0f;
 
     if (noiseMode == NoiseSuppressionMode::Rnnoise && denoiser && denoiser->isReady() &&
         (srcRate == RnnoiseDenoiser::kTargetRate || srcRate == RnnoiseDenoiser::kWirelessRate)) {
@@ -81,22 +98,30 @@ inline void processAndTeeWatchMicPcm(const int16_t* pcm, size_t samples, uint32_
         if (outSamples == 0) {
             outMicLevel = 0.0f;
             if (outEffectiveRate) *outEffectiveRate = effectiveRate;
+            if (outMeter) *outMeter = MicMeterSample{};
             return;
         }
         float sumSq = 0.0f;
         if (doBoost) {
             for (size_t i = 0; i < outSamples; ++i) {
-                float v = fastTanh(pushScratch[i] * boost);
+                float raw = pushScratch[i] * boost;
+                float a = std::fabs(raw);
+                if (a > preClipPeakAbs) preClipPeakAbs = a;
+                float v = fastTanh(raw);
                 pushScratch[i] = v;
                 sumSq += v * v;
             }
         } else {
             for (size_t i = 0; i < outSamples; ++i) {
-                float v = std::clamp(pushScratch[i], -1.0f, 1.0f);
+                float raw = pushScratch[i];
+                float a = std::fabs(raw);
+                if (a > preClipPeakAbs) preClipPeakAbs = a;
+                float v = std::clamp(raw, -1.0f, 1.0f);
                 pushScratch[i] = v;
                 sumSq += v * v;
             }
         }
+        meterPeakAbs = preClipPeakAbs;
         rms = std::sqrt(sumSq / static_cast<float>(outSamples));
     } else {
         float sumSq = 0.0f;
@@ -104,17 +129,23 @@ inline void processAndTeeWatchMicPcm(const int16_t* pcm, size_t samples, uint32_
         if (doBoost) {
             const float scale = inv32768 * boost;
             for (size_t i = 0; i < samples; ++i) {
-                float v = fastTanh(static_cast<float>(pcm[i]) * scale);
+                float raw = static_cast<float>(pcm[i]) * scale;
+                float a = std::fabs(raw);
+                if (a > preClipPeakAbs) preClipPeakAbs = a;
+                float v = fastTanh(raw);
                 pushScratch[i] = v;
                 sumSq += v * v;
             }
         } else {
             for (size_t i = 0; i < samples; ++i) {
                 float v = static_cast<float>(pcm[i]) * inv32768;
+                float a = std::fabs(v);
+                if (a > preClipPeakAbs) preClipPeakAbs = a;
                 pushScratch[i] = v;
                 sumSq += v * v;
             }
         }
+        meterPeakAbs = preClipPeakAbs;
         rms = std::sqrt(sumSq / static_cast<float>(samples));
         if (noiseMode == NoiseSuppressionMode::LegacyGate) {
             float targetG = (rms > 0.015f) ? 1.0f : 0.08f;
@@ -124,6 +155,7 @@ inline void processAndTeeWatchMicPcm(const int16_t* pcm, size_t samples, uint32_
                     pushScratch[i] *= gateGain;
                 }
                 rms *= gateGain;
+                meterPeakAbs *= gateGain;
             }
         }
     }
@@ -134,6 +166,10 @@ inline void processAndTeeWatchMicPcm(const int16_t* pcm, size_t samples, uint32_
 
     if (outEffectiveRate) *outEffectiveRate = effectiveRate;
     outMicLevel = std::min(1.0f, rms * 3.5f);
+    if (outMeter) {
+        outMeter->peakDbfs = linearPeakToDbfs(meterPeakAbs);
+        outMeter->clipped = (preClipPeakAbs >= kMicClipThreshold);
+    }
     size_t cap = std::min<size_t>(AudioRingBuffer::kCap - 1024u,
                                   computeMaxLatencySamples(preset, effectiveRate, isWirelessMode));
     if (pushToPrimary) {

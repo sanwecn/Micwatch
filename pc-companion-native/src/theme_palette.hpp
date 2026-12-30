@@ -91,6 +91,11 @@ struct ThemePalette {
     ColorRgb meterTrack = rgb(30, 36, 46);
     ColorRgb micBarActive = rgb(230, 245, 255);
     ColorRgb micBarMuted = rgb(100, 108, 120);
+    ColorRgb micZoneGreen = rgb(74, 214, 138);
+    ColorRgb micZoneYellow = rgb(240, 184, 72);
+    ColorRgb micZoneRed = rgb(255, 98, 98);
+    ColorRgb micPeakMarker = rgb(234, 244, 255);
+    ColorRgb micMeterTick = rgb(72, 82, 98);
     ColorRgb spkBar = rgb(140, 200, 255);
     ColorRgb eyeIdle = rgb(145, 155, 170);
     ColorRgb eyeConnected = rgb(248, 252, 255);
@@ -180,6 +185,11 @@ constexpr ThemePalette resolveThemePalette(bool highContrast,
     p.meterTrack = sys.window;
     p.micBarActive = accentCol;
     p.micBarMuted = sys.grayText;
+    p.micZoneGreen = accentCol;
+    p.micZoneYellow = focusCol;
+    p.micZoneRed = focusCol;
+    p.micPeakMarker = sys.windowText;
+    p.micMeterTick = borderCol;
     p.spkBar = accentCol;
     p.eyeIdle = sys.windowText;
     p.eyeConnected = sys.windowText;

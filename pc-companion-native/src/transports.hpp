@@ -1258,6 +1258,8 @@ public:
     LiveMeters getLiveMeters() const noexcept {
         LiveMeters m;
         m.micLevel = micLevel_.load(std::memory_order_relaxed);
+        m.micPeakDbfs = micPeakDbfs_.load(std::memory_order_relaxed);
+        m.micClipCount = micClipCount_.load(std::memory_order_relaxed);
         m.spkLevel = spkLevel_.load(std::memory_order_relaxed);
         m.connected = !paused_.load(std::memory_order_relaxed) &&
                       (usbConnected_.load(std::memory_order_relaxed) ||
@@ -2667,6 +2669,7 @@ private:
                     finishTelemetrySession(ActiveTransport::Usb, expected);
                 }
                 micLevel_.store(0.0f);
+                micPeakDbfs_.store(kMicMeterFloorDbfs, std::memory_order_relaxed);
                 audio_.setTelemetrySuppressed(true);
                 audio_.clearMicBuffer();
                 audio_.resetDropoutStats();
@@ -3332,6 +3335,7 @@ private:
             audio_.clearMicBuffer();
             audio_.resetDropoutStats();
             micLevel_.store(0.0f);
+            micPeakDbfs_.store(kMicMeterFloorDbfs, std::memory_order_relaxed);
             spkLevel_.store(0.0f);
             resetTelemetryIfDisconnected();
             notifyWifiDiscWake();
@@ -3386,16 +3390,22 @@ private:
             audio_.setTelemetrySuppressed(isMuted);
             uint32_t sr = (srKhz > 0) ? (static_cast<uint32_t>(srKhz) * 1000u) : defaultSampleRate;
             float lvl = 0.0f;
+            MicMeterSample meter{};
             audio_.pushWatchMicPcm(reinterpret_cast<const int16_t*>(payload), payloadBytes / 2, sr, wirelessBuffer,
                                    micGain_.load(std::memory_order_relaxed),
-                                   noiseSuppression_.load(std::memory_order_relaxed), lvl);
+                                   noiseSuppression_.load(std::memory_order_relaxed), lvl, &meter);
             micLevel_.store(lvl, std::memory_order_relaxed);
+            micPeakDbfs_.store(meter.peakDbfs, std::memory_order_relaxed);
+            if (meter.clipped) {
+                micClipCount_.fetch_add(1u, std::memory_order_relaxed);
+            }
             if ((telemetryFrameCounter_.fetch_add(1, std::memory_order_relaxed) % 25u) == 0u) {
                 sampleTelemetryBufferMs(audio_.getBufferMs());
             }
         } else if (type == TYPE_HEARTBEAT) {
             audio_.setTelemetrySuppressed(true);
             micLevel_.store(0.0f, std::memory_order_relaxed);
+            micPeakDbfs_.store(kMicMeterFloorDbfs, std::memory_order_relaxed);
         } else if (type == TYPE_TELEMETRY && payload && payloadBytes >= TELEMETRY_PAYLOAD_LEN) {
             WatchTelemetrySnapshot snap{};
             if (parseWatchTelemetryPayload(payload, payloadBytes, snap)) {
@@ -3764,6 +3774,7 @@ private:
                 if (echoBlocked) {
                     audio_.setTelemetrySuppressed(true);
                     micLevel_.store(0.0f, std::memory_order_relaxed);
+                    micPeakDbfs_.store(kMicMeterFloorDbfs, std::memory_order_relaxed);
                 } else {
                     handleWatchMicPacket(type, dec.payload, dec.payloadLen, srKhz, 16000u, true, isMuted);
                 }
@@ -4162,6 +4173,7 @@ private:
                 finishTelemetrySession(ActiveTransport::Bluetooth, expected);
             }
             micLevel_.store(0.0f);
+            micPeakDbfs_.store(kMicMeterFloorDbfs, std::memory_order_relaxed);
             audio_.setTelemetrySuppressed(true);
             audio_.clearMicBuffer();
             audio_.resetDropoutStats();
@@ -4329,6 +4341,8 @@ private:
     std::atomic<int> battery_{-1};
     std::atomic<bool> muted_{false};
     std::atomic<float> micLevel_{0.0f};
+    std::atomic<float> micPeakDbfs_{kMicMeterFloorDbfs};
+    std::atomic<uint32_t> micClipCount_{0};
     std::atomic<float> spkLevel_{0.0f};
     std::atomic<float> micGain_{1.0f};
     std::atomic<NoiseSuppressionMode> noiseSuppression_{NoiseSuppressionMode::Off};
