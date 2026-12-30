@@ -97,6 +97,7 @@ public class AudioBridgeService extends Service {
     static final float DEFAULT_MIC_GAIN = 24.0f;
     static final float MIC_GAIN_MIN = 6.0f;
     static final float MIC_GAIN_MAX = 50.0f;
+    static final long SPEAKER_VOLUME_CACHE_IDLE_REFRESH_MS = 5000L;
 
     // 2049-entry (4 KiB) PCM16 tanh lookup table covering [-3.0f, 3.0f]
     private static final int TANH_LUT_SIZE = 2049;
@@ -144,6 +145,7 @@ public class AudioBridgeService extends Service {
         default void onWifiPairingChanged(boolean paired, String keyIdHex) {}
         default void onWifiDuplexChanged(boolean duplexActive) {}
         default void onWifiKeyMismatchHint(boolean active) {}
+        default void onSpeakerVolumeChanged(float volume01) {}
     }
 
     public class LocalBinder extends Binder {
@@ -247,6 +249,7 @@ public class AudioBridgeService extends Service {
     long wifiKeyMismatchExpireMs = WIFI_KEY_MISMATCH_EXPIRE_MS;
     long telemetryIntervalMs = TELEMETRY_INTERVAL_MS;
     long telemetryInitialDelayMs = TELEMETRY_INITIAL_DELAY_MS;
+    long speakerVolumeIdleRefreshMs = SPEAKER_VOLUME_CACHE_IDLE_REFRESH_MS;
 
     private final AtomicInteger totalBridgeErrorCount = new AtomicInteger(0);
     private volatile int lastBridgeErrorOrdinal = 0xFF;
@@ -255,6 +258,17 @@ public class AudioBridgeService extends Service {
     private volatile int appVersionCode = 7;
 
     private AudioManager audioManager;
+    private final Object speakerVolumeLock = new Object();
+    private boolean speakerVolumeCacheValid = false;
+    private int cachedSpeakerMaxVolume = 15;
+    private int cachedSpeakerVolume = 7;
+    private int lastAppliedSpeakerVolume = -1;
+    private int pendingSpeakerVolume = -1;
+    private int pendingSpeakerDeltaSinceIdle = 0;
+    private boolean speakerVolumeApplyScheduled = false;
+    private boolean speakerVolumeRefreshNeeded = false;
+    private boolean speakerVolumeHudNotifyPending = false;
+    private long lastSpeakerVolumeActivityMs = 0L;
     private int savedAudioMode = AudioManager.MODE_NORMAL;
     private boolean savedSpeakerphone = false;
     private final Object lockStateMonitor = new Object();
@@ -303,6 +317,7 @@ public class AudioBridgeService extends Service {
     public void onCreate() {
         super.onCreate();
         audioManager = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
+        scheduleSpeakerVolumeCacheRefresh();
         sensorManager = (SensorManager) getSystemService(Context.SENSOR_SERVICE);
         PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
         if (pm != null) {
@@ -562,14 +577,199 @@ public class AudioBridgeService extends Service {
         return setMicGain(micGain + delta);
     }
 
+    /**
+     * Adjusts speaker volume for a rotary crown step without performing AudioManager Binder IPCs
+     * on the calling thread.
+     *
+     * When the in-memory volume cache is fresh, computes the clamped volume immediately for
+     * instant HUD display (returning the current boundary value at min/max while skipping
+     * redundant setStreamVolume calls) and coalesces background writes onto controlExecutor.
+     *
+     * When the cache is cold or stale (after the idle refresh window), defers to controlExecutor
+     * to read the real system volume, apply the accumulated delta, and push the exact resulting
+     * volume to the HUD via BridgeCallback.onSpeakerVolumeChanged(float).
+     *
+     * @return normalized speaker volume [0..1] when immediately available from a fresh cache,
+     *         or Float.NaN while an asynchronous refresh is in flight (or service is destroying).
+     */
     public float adjustSpeakerVolume(int direction) {
         if (audioManager == null) return 0.5f;
-        int stream = AudioManager.STREAM_MUSIC;
-        int max = Math.max(1, audioManager.getStreamMaxVolume(stream));
-        int cur = audioManager.getStreamVolume(stream);
-        int next = Math.max(0, Math.min(max, cur + (direction > 0 ? 1 : -1)));
-        audioManager.setStreamVolume(stream, next, 0);
-        return next / (float) max;
+        if (destroying.get() || controlExecutor.isShutdown()) return Float.NaN;
+        int delta = (direction > 0) ? 1 : -1;
+        long now = clockElapsedMs();
+        boolean shouldSubmit = false;
+        float result;
+
+        synchronized (speakerVolumeLock) {
+            boolean stale = !speakerVolumeCacheValid
+                    || speakerVolumeRefreshNeeded
+                    || (now - lastSpeakerVolumeActivityMs) >= speakerVolumeIdleRefreshMs;
+            lastSpeakerVolumeActivityMs = now;
+
+            if (stale) {
+                speakerVolumeRefreshNeeded = true;
+                pendingSpeakerDeltaSinceIdle += delta;
+                speakerVolumeHudNotifyPending = true;
+                result = Float.NaN;
+                if (!speakerVolumeApplyScheduled) {
+                    speakerVolumeApplyScheduled = true;
+                    shouldSubmit = true;
+                }
+            } else {
+                int max = Math.max(1, cachedSpeakerMaxVolume);
+                int cur = Math.max(0, Math.min(max, cachedSpeakerVolume));
+                int next = Math.max(0, Math.min(max, cur + delta));
+                result = next / (float) max;
+                if (next != cur) {
+                    cachedSpeakerVolume = next;
+                    pendingSpeakerVolume = next;
+                    if (!speakerVolumeApplyScheduled) {
+                        speakerVolumeApplyScheduled = true;
+                        shouldSubmit = true;
+                    }
+                }
+            }
+        }
+
+        if (shouldSubmit) {
+            submitSpeakerVolumeDrain();
+        }
+        return result;
+    }
+
+    public float getCachedSpeakerVolumeNormalized() {
+        synchronized (speakerVolumeLock) {
+            if (!speakerVolumeCacheValid) return Float.NaN;
+            int max = Math.max(1, cachedSpeakerMaxVolume);
+            return Math.max(0, Math.min(max, cachedSpeakerVolume)) / (float) max;
+        }
+    }
+
+    void scheduleSpeakerVolumeCacheRefresh() {
+        if (audioManager == null || destroying.get() || controlExecutor.isShutdown()) return;
+        boolean shouldSubmit = false;
+        synchronized (speakerVolumeLock) {
+            speakerVolumeRefreshNeeded = true;
+            if (!speakerVolumeApplyScheduled) {
+                speakerVolumeApplyScheduled = true;
+                shouldSubmit = true;
+            }
+        }
+        if (shouldSubmit) {
+            submitSpeakerVolumeDrain();
+        }
+    }
+
+    private void submitSpeakerVolumeDrain() {
+        if (destroying.get() || controlExecutor.isShutdown()) {
+            synchronized (speakerVolumeLock) {
+                speakerVolumeApplyScheduled = false;
+                pendingSpeakerVolume = -1;
+                pendingSpeakerDeltaSinceIdle = 0;
+                speakerVolumeRefreshNeeded = false;
+                speakerVolumeHudNotifyPending = false;
+            }
+            return;
+        }
+        try {
+            controlExecutor.execute(this::drainPendingSpeakerVolume);
+        } catch (RejectedExecutionException ignored) {
+            synchronized (speakerVolumeLock) {
+                speakerVolumeApplyScheduled = false;
+                pendingSpeakerVolume = -1;
+                pendingSpeakerDeltaSinceIdle = 0;
+                speakerVolumeRefreshNeeded = false;
+                speakerVolumeHudNotifyPending = false;
+            }
+        }
+    }
+
+    private void drainPendingSpeakerVolume() {
+        while (true) {
+            final boolean doRefresh;
+            final int targetToApply;
+            final boolean hasTarget;
+            synchronized (speakerVolumeLock) {
+                if (destroying.get()) {
+                    speakerVolumeApplyScheduled = false;
+                    pendingSpeakerVolume = -1;
+                    pendingSpeakerDeltaSinceIdle = 0;
+                    speakerVolumeRefreshNeeded = false;
+                    speakerVolumeHudNotifyPending = false;
+                    return;
+                }
+                if (speakerVolumeRefreshNeeded) {
+                    doRefresh = true;
+                    targetToApply = -1;
+                    hasTarget = false;
+                } else if (pendingSpeakerVolume >= 0) {
+                    doRefresh = false;
+                    targetToApply = pendingSpeakerVolume;
+                    pendingSpeakerVolume = -1;
+                    hasTarget = (targetToApply != lastAppliedSpeakerVolume);
+                } else {
+                    speakerVolumeApplyScheduled = false;
+                    return;
+                }
+            }
+
+            AudioManager am = audioManager;
+            if (am == null || destroying.get()) {
+                synchronized (speakerVolumeLock) {
+                    speakerVolumeApplyScheduled = false;
+                    pendingSpeakerVolume = -1;
+                    pendingSpeakerDeltaSinceIdle = 0;
+                    speakerVolumeRefreshNeeded = false;
+                    speakerVolumeHudNotifyPending = false;
+                }
+                return;
+            }
+
+            if (doRefresh) {
+                int stream = AudioManager.STREAM_MUSIC;
+                int max = Math.max(1, am.getStreamMaxVolume(stream));
+                int actualCur = Math.max(0, Math.min(max, am.getStreamVolume(stream)));
+                long now = clockElapsedMs();
+                final boolean notifyHud;
+                final float hudVolume;
+                synchronized (speakerVolumeLock) {
+                    cachedSpeakerMaxVolume = max;
+                    speakerVolumeCacheValid = true;
+                    speakerVolumeRefreshNeeded = false;
+                    lastAppliedSpeakerVolume = actualCur;
+                    int delta = pendingSpeakerDeltaSinceIdle;
+                    pendingSpeakerDeltaSinceIdle = 0;
+                    notifyHud = speakerVolumeHudNotifyPending;
+                    speakerVolumeHudNotifyPending = false;
+                    int target = Math.max(0, Math.min(max, actualCur + delta));
+                    if (delta != 0) {
+                        cachedSpeakerVolume = target;
+                        if (target != actualCur) {
+                            pendingSpeakerVolume = target;
+                        }
+                        lastSpeakerVolumeActivityMs = now;
+                    } else if (pendingSpeakerVolume < 0) {
+                        cachedSpeakerVolume = actualCur;
+                        lastSpeakerVolumeActivityMs = now;
+                    } else {
+                        cachedSpeakerVolume = Math.max(0, Math.min(max, cachedSpeakerVolume));
+                        pendingSpeakerVolume = Math.max(0, Math.min(max, pendingSpeakerVolume));
+                    }
+                    hudVolume = cachedSpeakerVolume / (float) max;
+                }
+                if (notifyHud && !destroying.get()) {
+                    notifySpeakerVolumeChanged(hudVolume);
+                }
+                continue;
+            }
+
+            if (hasTarget) {
+                am.setStreamVolume(AudioManager.STREAM_MUSIC, targetToApply, 0);
+                synchronized (speakerVolumeLock) {
+                    lastAppliedSpeakerVolume = targetToApply;
+                }
+            }
+        }
     }
 
     public void startMode(final Mode mode) {
@@ -643,6 +843,9 @@ public class AudioBridgeService extends Service {
             muted = false;
         }
         wifiDuplexActive = (mode == Mode.WIFI);
+        if (wifiDuplexActive) {
+            scheduleSpeakerVolumeCacheRefresh();
+        }
         running.set(true);
 
         BridgeCallback cb = callback;
@@ -1569,6 +1772,7 @@ public class AudioBridgeService extends Service {
         lastSpkActiveMs = 0L;
         if (allowDuplex && !wifiDuplexActive) {
             wifiDuplexActive = true;
+            scheduleSpeakerVolumeCacheRefresh();
             notifyWifiDuplexChanged(true);
         }
         releaseWifiLock();
@@ -1669,6 +1873,9 @@ public class AudioBridgeService extends Service {
         wifiPeerSnapshot = null;
         if (wifiDuplexActive != allowDuplex) {
             wifiDuplexActive = allowDuplex;
+            if (allowDuplex) {
+                scheduleSpeakerVolumeCacheRefresh();
+            }
             notifyWifiDuplexChanged(allowDuplex);
         }
         notifyLocalIp(resolveLocalIpv4Address());
@@ -2625,7 +2832,9 @@ public class AudioBridgeService extends Service {
             boolean remoteDuplex = (flags & Protocol.FLAG_DUPLEX) != 0;
             if (remoteDuplex != wifiDuplexActive) {
                 wifiDuplexActive = remoteDuplex;
-                if (!remoteDuplex) {
+                if (remoteDuplex) {
+                    scheduleSpeakerVolumeCacheRefresh();
+                } else {
                     lastSpkVis = 0f;
                     lastSpkAudioMs = 0L;
                     lastSpkActiveMs = 0L;
@@ -2827,6 +3036,11 @@ public class AudioBridgeService extends Service {
         this.localWifiIp = normalized;
         BridgeCallback cb = callback;
         if (cb != null) cb.onLocalIpChanged(normalized);
+    }
+
+    private void notifySpeakerVolumeChanged(float volume01) {
+        BridgeCallback cb = callback;
+        if (cb != null) cb.onSpeakerVolumeChanged(volume01);
     }
 
     private void notifyBridgeError(BridgeError error, boolean recoverable) {

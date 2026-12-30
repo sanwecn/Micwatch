@@ -66,8 +66,22 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
     private boolean suppressAutoUsb = false;
 
     private Vibrator vibrator;
+    private boolean hasVibrator = false;
     private float crownAccum = 0f;
     private final Handler uiHandler = new Handler(Looper.getMainLooper());
+    private final MicGainDebouncer micGainDebouncer = new MicGainDebouncer(
+            new MicGainDebouncer.Scheduler() {
+                @Override
+                public void cancel(Runnable task) {
+                    uiHandler.removeCallbacks(task);
+                }
+
+                @Override
+                public void postDelayed(Runnable task, long delayMs) {
+                    uiHandler.postDelayed(task, delayMs);
+                }
+            },
+            this::persistMicGainPreference);
     private final ExecutorService pairingExecutor = Executors.newSingleThreadExecutor(r -> {
         Thread t = new Thread(r, "WifiPairDerive");
         t.setDaemon(true);
@@ -201,6 +215,7 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         vibrator = getSystemService(Vibrator.class);
+        hasVibrator = (vibrator != null && vibrator.hasVibrator());
 
         SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
         WatchStrings.LangPref savedLangPref = WatchStrings.LangPref.fromId(
@@ -470,6 +485,7 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
 
     @Override
     protected void onPause() {
+        micGainDebouncer.flush();
         if (nomiFaceView != null) {
             nomiFaceView.stopAnimation();
         }
@@ -478,6 +494,7 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
 
     @Override
     protected void onStop() {
+        micGainDebouncer.flush();
         if (nomiFaceView != null) {
             nomiFaceView.stopAnimation();
         }
@@ -486,6 +503,8 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
 
     @Override
     protected void onDestroy() {
+        micGainDebouncer.flush();
+        micGainDebouncer.cancel();
         uiHandler.removeCallbacks(delayedUsbCheck);
         pairingExecutor.shutdownNow();
         pairingInFlight = false;
@@ -788,6 +807,13 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
         return super.onGenericMotionEvent(event);
     }
 
+    private void persistMicGainPreference(float gain) {
+        getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+                .edit()
+                .putFloat(PREF_MIC_GAIN, gain)
+                .apply();
+    }
+
     private void onCrownTick(int step) {
         vibrateOneShot(10, 85); // Crisp mechanical ratchet tick
         if (isRecoveryOverlayVisible()) {
@@ -806,13 +832,15 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
 
         if (activeMode == Mode.WIFI && bridgeService.isWifiDuplexActive()) {
             float vol = bridgeService.adjustSpeakerVolume(step);
-            nomiFaceView.showCrownHud(WatchStrings.crownVolumeHud(Math.round(vol * 100)), vol);
+            if (!Float.isNaN(vol)) {
+                nomiFaceView.showCrownHud(WatchStrings.crownVolumeHud(Math.round(vol * 100)), vol);
+            }
         } else {
+            float beforeGain = bridgeService.getMicGain();
             float gain = bridgeService.adjustMicGain(step * 3.0f);
-            getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
-                    .edit()
-                    .putFloat(PREF_MIC_GAIN, gain)
-                    .apply();
+            if (Float.compare(beforeGain, gain) != 0) {
+                micGainDebouncer.schedule(gain);
+            }
             float norm = (gain - AudioBridgeService.MIC_GAIN_MIN)
                     / (AudioBridgeService.MIC_GAIN_MAX - AudioBridgeService.MIC_GAIN_MIN);
             nomiFaceView.showCrownHud(WatchStrings.crownGainHud(Math.round(gain)), norm);
@@ -986,6 +1014,19 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
         });
     }
 
+    @Override
+    public void onSpeakerVolumeChanged(float volume01) {
+        runOnUiThread(() -> {
+            if (isFinishing() || isDestroyed() || nomiFaceView == null) return;
+            if (activeMode != Mode.WIFI || bridgeService == null || !bridgeService.isWifiDuplexActive()) {
+                return;
+            }
+            float latest = bridgeService.getCachedSpeakerVolumeNormalized();
+            float display = Float.isNaN(latest) ? volume01 : latest;
+            nomiFaceView.showCrownHud(WatchStrings.crownVolumeHud(Math.round(display * 100)), display);
+        });
+    }
+
     // ==================== HARDWARE HELPERS ====================
 
     private boolean isUsbPlugged() {
@@ -996,12 +1037,12 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
     }
 
     private void vibrateOneShot(long ms, int amp) {
-        if (vibrator == null || !vibrator.hasVibrator()) return;
+        if (vibrator == null || !hasVibrator) return;
         vibrator.vibrate(VibrationEffect.createOneShot(ms, amp));
     }
 
     private void vibratePattern(long[] timings, int[] amps) {
-        if (vibrator == null || !vibrator.hasVibrator()) return;
+        if (vibrator == null || !hasVibrator) return;
         vibrator.vibrate(VibrationEffect.createWaveform(timings, amps, -1));
     }
 }
