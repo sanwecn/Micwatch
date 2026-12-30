@@ -1060,8 +1060,6 @@ public:
         }
         txCounter_ = 0;
         rxReplay_.reset();
-        watchNonce_ = watchNonce;
-        pcNonce_ = pcNonce;
         active_ = true;
         return true;
     }
@@ -1076,24 +1074,11 @@ public:
         p2wAes_.reset();
         crypto_detail::secureZero(w2pSalt_, sizeof(w2pSalt_));
         crypto_detail::secureZero(p2wSalt_, sizeof(p2wSalt_));
-        crypto_detail::secureZero(watchNonce_.data(), watchNonce_.size());
-        crypto_detail::secureZero(pcNonce_.data(), pcNonce_.size());
     }
 
     bool isActive() const {
         std::lock_guard<std::mutex> txLk(txMtx_);
         return active_;
-    }
-
-    bool matchesWatchNonce(const std::array<uint8_t, WIFI_CRYPTO_HS_NONCE_LEN>& watchNonce,
-                           std::array<uint8_t, WIFI_CRYPTO_HS_NONCE_LEN>& outPcNonce) const {
-        std::lock_guard<std::mutex> txLk(txMtx_);
-        if (!active_) return false;
-        if (!crypto_detail::constantTimeEqual(watchNonce_.data(), watchNonce.data(), WIFI_CRYPTO_HS_NONCE_LEN)) {
-            return false;
-        }
-        outPcNonce = pcNonce_;
-        return true;
     }
 
     void setTxCounterForTest(uint64_t counter) {
@@ -1216,8 +1201,6 @@ private:
     crypto_detail::Aes256GcmKey p2wAes_;
     uint8_t w2pSalt_[WIFI_CRYPTO_SALT_LEN]{};
     uint8_t p2wSalt_[WIFI_CRYPTO_SALT_LEN]{};
-    std::array<uint8_t, WIFI_CRYPTO_HS_NONCE_LEN> watchNonce_{};
-    std::array<uint8_t, WIFI_CRYPTO_HS_NONCE_LEN> pcNonce_{};
 };
 
 #ifdef _WIN32
@@ -1312,17 +1295,6 @@ inline bool deleteWifiPskDpapi(const std::wstring& dir) {
     if (dir.empty()) return false;
     std::wstring path = dir + L"\\wifi_psk.bin";
     return DeleteFileW(path.c_str()) != 0;
-}
-
-inline bool loadOrCreateWifiPskDpapi(const std::wstring& dir, std::array<uint8_t, WIFI_CRYPTO_KEY_LEN>& outPsk) {
-    if (loadWifiPskDpapi(dir, outPsk)) {
-        return true;
-    }
-    if (!crypto_detail::fillRandomBytes(outPsk.data(), outPsk.size())) {
-        return false;
-    }
-    saveWifiPskDpapi(dir, outPsk);
-    return true;
 }
 
 #endif // _WIN32

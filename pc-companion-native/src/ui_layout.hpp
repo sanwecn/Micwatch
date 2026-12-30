@@ -407,7 +407,6 @@ inline std::vector<std::wstring> formatBluetoothDeviceLabels(const std::vector<B
 }
 
 constexpr size_t kWifiPairingCodeLength = 6;
-constexpr size_t kMinWifiPairingCodeLength = kWifiPairingCodeLength;
 
 namespace detail {
 
