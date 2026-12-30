@@ -24,6 +24,7 @@ struct SetupBannerState {
     bool needAdb = false;
     int missingCount = 0;
     bool visible = false;
+    bool collapsed = false;
     int bannerHeight = 0;
     int layoutOffsetY = 0;
 
@@ -34,14 +35,18 @@ inline bool modeRequiresAdb(ModePref mode) {
     return mode == ModePref::Auto || mode == ModePref::Usb;
 }
 
-inline SetupBannerState computeSetupBannerState(ModePref mode, bool vbCableFound, bool adbMissing) {
+inline SetupBannerState computeSetupBannerState(ModePref mode, bool vbCableFound, bool adbMissing,
+                                                bool collapsed = false) {
     SetupBannerState st;
     st.needVbCable = !vbCableFound;
     st.needAdb = adbMissing && modeRequiresAdb(mode);
     st.missingCount = (st.needVbCable ? 1 : 0) + (st.needAdb ? 1 : 0);
     st.visible = (st.missingCount > 0);
     if (st.visible) {
-        st.bannerHeight = kSetupBannerHeaderHeight + st.missingCount * kSetupBannerRowHeight + kSetupBannerBottomPad;
+        st.collapsed = collapsed;
+        st.bannerHeight =
+            st.collapsed ? kSetupBannerHeaderHeight
+                         : (kSetupBannerHeaderHeight + st.missingCount * kSetupBannerRowHeight + kSetupBannerBottomPad);
         st.layoutOffsetY = st.bannerHeight + kSetupBannerGapBelow;
     }
     return st;
