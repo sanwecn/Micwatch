@@ -4,6 +4,17 @@ on:
   push:
     tags:
       - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to validate/publish (e.g. v1.6.0; optional for dry_run on branches)"
+        required: false
+        type: string
+      dry_run:
+        description: "Run preflight and build verification without publishing a GitHub Release or SLSA attestations"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -13,31 +24,130 @@ env:
   LLVM_MINGW_SHA256: "f4f3ad8616c4183ce7b0d72df634400945b41ea9816145fc2430df6003455db7"
 
 jobs:
-  build-watch:
-    name: Build Watch APK
-    runs-on: windows-latest
+  preflight:
+    name: Preflight Release Checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      release_tag: ${{ steps.validate.outputs.release_tag }}
+      dry_run: ${{ steps.validate.outputs.dry_run }}
+      version_name: ${{ steps.validate.outputs.version_name }}
+      version_code: ${{ steps.validate.outputs.version_code }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Validate tag matches AndroidManifest.xml versionName
-        shell: pwsh
+      - name: Validate release tag and signing secrets
+        id: validate
+        shell: bash
         env:
-          RELEASE_TAG: ${{ github.ref_name }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
-          $ErrorActionPreference = "Stop"
-          [xml]$manifest = Get-Content -LiteralPath "watch-app/AndroidManifest.xml" -Raw -Encoding UTF8
-          $androidNs = "http://schemas.android.com/apk/res/android"
-          $versionName = $manifest.manifest.GetAttribute("versionName", $androidNs)
-          $versionCode = $manifest.manifest.GetAttribute("versionCode", $androidNs)
-          if ([string]::IsNullOrWhiteSpace($versionName) -or [string]::IsNullOrWhiteSpace($versionCode)) {
-            throw "watch-app/AndroidManifest.xml must define android:versionCode and android:versionName."
-          }
-          $expectedTag = "v$versionName"
-          if ($env:RELEASE_TAG -ne $expectedTag) {
-            throw "Tag '$($env:RELEASE_TAG)' does not match watch-app/AndroidManifest.xml android:versionName ('$versionName', expected tag '$expectedTag')."
-          }
-          Write-Host "Validated tag $($env:RELEASE_TAG) matches AndroidManifest.xml (versionName=$versionName, versionCode=$versionCode)."
+          set -euo pipefail
+          python3 - <<'PY'
+          import os
+          import sys
+          import xml.etree.ElementTree as ET
+
+          android_ns = "http://schemas.android.com/apk/res/android"
+          tree = ET.parse("watch-app/AndroidManifest.xml")
+          root = tree.getroot()
+          version_name = (root.attrib.get(f"{{{android_ns}}}versionName") or "").strip()
+          version_code = (root.attrib.get(f"{{{android_ns}}}versionCode") or "").strip()
+
+          if not version_name or not version_code:
+              sys.exit("watch-app/AndroidManifest.xml must define android:versionCode and android:versionName.")
+          if not version_code.isdigit():
+              sys.exit(f"watch-app/AndroidManifest.xml android:versionCode must be an integer, got '{version_code}'.")
+          if "\n" in version_name or "\r" in version_name:
+              sys.exit("watch-app/AndroidManifest.xml android:versionName must be a single line.")
+
+          event_name = os.environ.get("EVENT_NAME", "").strip()
+          ref_name = os.environ.get("REF_NAME", "").strip()
+          ref_type = os.environ.get("REF_TYPE", "").strip()
+          input_tag = os.environ.get("INPUT_TAG", "").strip()
+          dry_run = (
+              event_name == "workflow_dispatch"
+              and os.environ.get("INPUT_DRY_RUN", "").strip().lower() == "true"
+          )
+
+          expected_tag = f"v{version_name}"
+          if event_name == "workflow_dispatch":
+              if input_tag:
+                  release_tag = input_tag
+              elif ref_type == "tag":
+                  release_tag = ref_name
+              elif dry_run:
+                  release_tag = expected_tag
+                  print(f"Dry-run dispatch without explicit tag input; using manifest version tag {expected_tag}.")
+              else:
+                  sys.exit(
+                      f"Non-dry-run workflow_dispatch from branch '{ref_name}' requires the 'tag' input "
+                      f"(expected '{expected_tag}'), or set dry_run=true."
+                  )
+          else:
+              release_tag = ref_name
+
+          if release_tag != expected_tag:
+              sys.exit(
+                  f"Tag '{release_tag}' does not match watch-app/AndroidManifest.xml "
+                  f"android:versionName ('{version_name}', expected tag '{expected_tag}')."
+              )
+
+          print(
+              f"Validated tag {release_tag} matches watch-app/AndroidManifest.xml "
+              f"(versionName={version_name}, versionCode={version_code}, dry_run={str(dry_run).lower()})."
+          )
+
+          required_secrets = [
+              "ANDROID_KEYSTORE_BASE64",
+              "ANDROID_KEYSTORE_PASSWORD",
+              "ANDROID_KEY_ALIAS",
+              "ANDROID_KEY_PASSWORD",
+          ]
+          missing = [name for name in required_secrets if not os.environ.get(name, "").strip()]
+          if missing:
+              missing_list = ", ".join(missing)
+              if dry_run:
+                  print(
+                      f"::warning::Dry-run mode: signing secret(s) not configured ({missing_list}). "
+                      "build-watch will compile with a local debug keystore and publish-release will skip release mutation and SLSA attestations."
+                  )
+              else:
+                  print(f"::error::Missing required release signing secret(s): {missing_list}", file=sys.stderr)
+                  print(
+                      "Configure these GitHub Actions repository secrets before releasing. "
+                      "See the 'Release Process' section in AGENTS.md for setup instructions.",
+                      file=sys.stderr,
+                  )
+                  sys.exit(1)
+          else:
+              print("Verified all 4 Android release signing secrets are configured.")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"release_tag={release_tag}\n")
+              fh.write(f"dry_run={'true' if dry_run else 'false'}\n")
+              fh.write(f"version_name={version_name}\n")
+              fh.write(f"version_code={version_code}\n")
+          PY
+
+  build-watch:
+    name: Build Watch APK
+    runs-on: windows-latest
+    timeout-minutes: 20
+    needs:
+      - preflight
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up JDK 17
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
@@ -66,6 +176,7 @@ jobs:
           }
 
       - name: Decode release keystore to runner temp directory
+        if: needs.preflight.outputs.dry_run != 'true'
         shell: pwsh
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
@@ -90,6 +201,7 @@ jobs:
           "ANDROID_KEYSTORE_PATH=$keystorePath" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
       - name: Build and sign Watch APK
+        if: needs.preflight.outputs.dry_run != 'true'
         shell: pwsh
         env:
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
@@ -103,7 +215,20 @@ jobs:
             throw "Unexpected watch-app/debug.keystore created during release build."
           }
 
+      - name: Build Watch APK (dry-run debug signing)
+        if: needs.preflight.outputs.dry_run == 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          powershell -ExecutionPolicy Bypass -File watch-app/build.ps1
+          if ($LASTEXITCODE -ne 0) { throw "watch-app/build.ps1 failed with exit code $LASTEXITCODE" }
+          $outApk = "watch-app/build/NomiWatchMic.apk"
+          if (-not (Test-Path -LiteralPath $outApk -PathType Leaf) -or (Get-Item -LiteralPath $outApk).Length -le 0) {
+            throw "Expected non-empty dry-run APK at $outApk"
+          }
+
       - name: Verify APK signature
+        if: needs.preflight.outputs.dry_run != 'true'
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
@@ -140,23 +265,19 @@ jobs:
   build-pc:
     name: Build PC Companion EXE
     runs-on: windows-latest
+    timeout-minutes: 20
+    needs:
+      - preflight
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Validate tag matches AndroidManifest.xml versionName
-        shell: pwsh
-        env:
-          RELEASE_TAG: ${{ github.ref_name }}
-        run: |
-          $ErrorActionPreference = "Stop"
-          [xml]$manifest = Get-Content -LiteralPath "watch-app/AndroidManifest.xml" -Raw -Encoding UTF8
-          $androidNs = "http://schemas.android.com/apk/res/android"
-          $versionName = $manifest.manifest.GetAttribute("versionName", $androidNs)
-          $expectedTag = "v$versionName"
-          if ($env:RELEASE_TAG -ne $expectedTag) {
-            throw "Tag '$($env:RELEASE_TAG)' does not match watch-app/AndroidManifest.xml android:versionName ('$versionName', expected tag '$expectedTag')."
-          }
+      - name: Cache LLVM-MinGW UCRT toolchain
+        id: cache-llvm-mingw
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: C:\tools\llvm-mingw
+          key: llvm-mingw-ucrt-${{ env.LLVM_MINGW_VERSION }}-x86_64-${{ env.LLVM_MINGW_SHA256 }}
 
       - name: Provision LLVM-MinGW UCRT
         shell: pwsh
@@ -249,7 +370,9 @@ jobs:
   publish-release:
     name: Publish GitHub Release
     runs-on: windows-latest
+    timeout-minutes: 10
     needs:
+      - preflight
       - build-watch
       - build-pc
     permissions:
@@ -290,6 +413,7 @@ jobs:
           Get-Content -LiteralPath $sumsPath
 
       - name: Attest build provenance
+        if: needs.preflight.outputs.dry_run != 'true'
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: |
@@ -298,18 +422,43 @@ jobs:
             release-assets/SHA256SUMS.txt
 
       - name: Publish GitHub Release
+        if: needs.preflight.outputs.dry_run != 'true'
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          RELEASE_TAG: ${{ github.ref_name }}
+          RELEASE_TAG: ${{ needs.preflight.outputs.release_tag }}
         run: |
           $ErrorActionPreference = "Stop"
-          gh release create "$env:RELEASE_TAG" `
-            "release-assets/NomiWatchMic.exe" `
-            "release-assets/NomiWatchMic.apk" `
-            "release-assets/SHA256SUMS.txt" `
-            --title "$env:RELEASE_TAG" `
-            --generate-notes `
-            --verify-tag
-          if ($LASTEXITCODE -ne 0) { throw "gh release create failed with exit code $LASTEXITCODE" }
+          $assets = @(
+            "release-assets/NomiWatchMic.exe",
+            "release-assets/NomiWatchMic.apk",
+            "release-assets/SHA256SUMS.txt"
+          )
+
+          $prevErrorAction = $ErrorActionPreference
+          $ErrorActionPreference = "Continue"
+          $null = & gh release view "$env:RELEASE_TAG" --json url 2>&1
+          $releaseExists = ($LASTEXITCODE -eq 0)
+          $ErrorActionPreference = $prevErrorAction
+
+          if ($releaseExists) {
+            Write-Host "GitHub Release '$($env:RELEASE_TAG)' already exists; uploading assets with --clobber..."
+            & gh release upload "$env:RELEASE_TAG" @assets --clobber
+            if ($LASTEXITCODE -ne 0) { throw "gh release upload failed with exit code $LASTEXITCODE" }
+          } else {
+            Write-Host "Creating GitHub Release '$($env:RELEASE_TAG)'..."
+            & gh release create "$env:RELEASE_TAG" @assets `
+              --title "$env:RELEASE_TAG" `
+              --generate-notes `
+              --verify-tag
+            if ($LASTEXITCODE -ne 0) { throw "gh release create failed with exit code $LASTEXITCODE" }
+          }
+
+      - name: Skip release mutation in dry-run mode
+        if: needs.preflight.outputs.dry_run == 'true'
+        shell: pwsh
+        env:
+          RELEASE_TAG: ${{ needs.preflight.outputs.release_tag }}
+        run: |
+          Write-Host "Dry-run mode enabled for $($env:RELEASE_TAG): skipped SLSA provenance attestation and GitHub Release creation/upload."
