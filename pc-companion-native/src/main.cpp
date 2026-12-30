@@ -5006,7 +5006,8 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     dialog != nullptr) {
                     DWORD options = 0;
                     if (SUCCEEDED(dialog->GetOptions(&options))) {
-                        dialog->SetOptions(options | FOS_FILEMUSTEXIST | FOS_PATHMUSTEXIST | FOS_NOCHANGEDIR);
+                        dialog->SetOptions(options | FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST | FOS_PATHMUSTEXIST |
+                                           FOS_NOCHANGEDIR);
                     }
                     dialog->SetTitle(nomi::tr(nomi::StrId::FileDialogApkTitle));
                     const COMDLG_FILTERSPEC filters[] = {
