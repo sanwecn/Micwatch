@@ -672,11 +672,28 @@ public:
     void refreshDevices(std::vector<AudioDeviceInfo>& outputs, std::vector<AudioDeviceInfo>& loopbacks,
                         std::vector<BtDeviceInfo>& btDevices) {
         bool vbCableFound = false;
-        audio_.enumerateDevices(outputs, loopbacks, vbCableFound);
+        VbCableHealth health;
+        audio_.enumerateDevices(outputs, loopbacks, vbCableFound, &health);
         btDevices = listPairedBluetoothDevices();
-        if (vbCableFound_.exchange(vbCableFound) != vbCableFound) {
+        bool healthChanged = false;
+        {
+            std::lock_guard<std::mutex> lk(statusMtx_);
+            if (vbCableHealth_ != health) {
+                vbCableHealth_ = health;
+                healthChanged = true;
+            }
+        }
+        bool foundChanged = (vbCableFound_.exchange(vbCableFound) != vbCableFound);
+        if (foundChanged || healthChanged) {
             notifyStateChanged();
         }
+    }
+
+    uint64_t requestVbCableRepair() {
+        const uint64_t gen = deviceRefreshGen_.fetch_add(1, std::memory_order_acq_rel) + 1;
+        ensureControlWorkerStarted();
+        controlWorker_.enqueueCoalesced(kCoalesceVbCableRepair, [this]() { runVbCableRepairOnWorker(); });
+        return gen;
     }
 
     uint64_t requestDeviceRefresh(bool startEngine = false) {
@@ -760,7 +777,9 @@ public:
     }
 
     void setMode(ModePref mode) {
-        mode_.store(mode, std::memory_order_release);
+        if (mode_.exchange(mode, std::memory_order_acq_rel) != mode) {
+            audio_.resetNoiseSuppressor();
+        }
         // Kick active sockets immediately so transport loops abort without blocking the UI thread
         if (mode == ModePref::Wifi || mode == ModePref::WifiMic || mode == ModePref::Bluetooth) {
             usbExpectedDisconnect_.store(true, std::memory_order_release);
@@ -898,7 +917,11 @@ public:
 
     void setMicGain(float g) { micGain_.store(std::clamp(g, 0.2f, 4.0f)); }
     void setSpeakerGain(float g) { audio_.speakerGain.store(std::clamp(g, 0.1f, 2.5f)); }
-    void setNoiseGate(bool en) { noiseGate_.store(en); }
+    void setNoiseSuppression(NoiseSuppressionMode mode) {
+        if (noiseSuppression_.exchange(mode, std::memory_order_acq_rel) != mode) {
+            audio_.resetNoiseSuppressor();
+        }
+    }
     void setEchoInterlock(bool en) { echoInterlock_.store(en); }
     void setBufferPreset(BufferPreset preset) { audio_.setBufferPreset(preset); }
 
@@ -1055,6 +1078,10 @@ public:
     EngineStatus getStatus() {
         EngineStatus st;
         st.vbcableFound = vbCableFound_.load();
+        {
+            std::lock_guard<std::mutex> lk(statusMtx_);
+            st.vbCableHealth = vbCableHealth_;
+        }
         st.adbReachable = adbReachable_.load();
         st.adbMissing = adbMissing_.load();
         st.usbHardwarePresent = usbHardwarePresent_.load();
@@ -1137,6 +1164,7 @@ private:
     static constexpr uint32_t kCoalesceLocalMonitor = 2;
     static constexpr uint32_t kCoalesceWifiConfig = 3;
     static constexpr uint32_t kCoalesceDeviceRefresh = 5;
+    static constexpr uint32_t kCoalesceVbCableRepair = 6;
 
     static void disableUdpConnReset(SOCKET s) {
         if (s == INVALID_SOCKET) return;
@@ -1198,7 +1226,10 @@ private:
         int nextBatt = static_cast<int>(battery);
         if (battery_.exchange(nextBatt) != nextBatt) telemetryChanged = true;
         bool isMuted = (flags & FLAG_MUTED) != 0;
-        if (muted_.exchange(isMuted) != isMuted) telemetryChanged = true;
+        if (muted_.exchange(isMuted) != isMuted) {
+            audio_.resetNoiseSuppressor();
+            telemetryChanged = true;
+        }
         if (telemetryChanged) {
             notifyStateChanged();
         }
@@ -1272,6 +1303,20 @@ private:
         if (hwnd && msg != 0) {
             PostMessageW(hwnd, msg, static_cast<WPARAM>(generation), 0);
         }
+    }
+
+    void runVbCableRepairOnWorker() {
+        auto res = audio_.repairVbCableEndpoints();
+        if (res.endpointsRepaired > 0) {
+            diag_.record(DiagSeverity::Info, L"WASAPI_VBCABLE", L"VBCABLE_REPAIRED",
+                         L"Repaired " + std::to_wstring(res.endpointsRepaired) + L" endpoint(s)");
+        } else if (FAILED(res.lastError)) {
+            diag_.record(DiagSeverity::Warn, L"WASAPI_VBCABLE", L"VBCABLE_REPAIR_FAIL",
+                         L"hr=" + formatHresultHex(static_cast<uint32_t>(res.lastError)));
+        }
+        const uint64_t latestGen = deviceRefreshGen_.load(std::memory_order_acquire);
+        const bool shouldStart = pendingDeviceRefreshStartEngine_.exchange(false, std::memory_order_acq_rel);
+        runDeviceRefreshOnWorker(latestGen, shouldStart);
     }
 
     void runDeviceRefreshOnWorker(uint64_t generation, bool startEngine) {
@@ -1407,6 +1452,7 @@ private:
             audio_.setTelemetrySuppressed(true);
         }
         if (muted_.exchange(nextMuted) != nextMuted) {
+            audio_.resetNoiseSuppressor();
             notifyStateChanged();
         }
     }
@@ -2280,10 +2326,8 @@ private:
         constexpr size_t kMaxPendingHandshakes = 8u;
         {
             std::lock_guard<std::mutex> lk(wifiCryptoMtx_);
-            pendingWifiHandshakes_.erase(
-                std::remove_if(pendingWifiHandshakes_.begin(), pendingWifiHandshakes_.end(),
-                               [&](const PendingWifiHandshake& h) { return (nowMs - h.createdMs) > kHandshakeTtlMs; }),
-                pendingWifiHandshakes_.end());
+            std::erase_if(pendingWifiHandshakes_,
+                          [&](const PendingWifiHandshake& h) { return (nowMs - h.createdMs) > kHandshakeTtlMs; });
             for (auto& h : pendingWifiHandshakes_) {
                 if (h.peerAddr == peerAddr && crypto_detail::constantTimeEqual(h.watchNonce.data(), watchNonce.data(),
                                                                                WIFI_CRYPTO_HS_NONCE_LEN)) {
@@ -2766,8 +2810,8 @@ private:
             uint32_t sr = (srKhz > 0) ? (static_cast<uint32_t>(srKhz) * 1000u) : defaultSampleRate;
             float lvl = 0.0f;
             audio_.pushWatchMicPcm(reinterpret_cast<const int16_t*>(payload), payloadBytes / 2, sr, wirelessBuffer,
-                                   micGain_.load(std::memory_order_relaxed), noiseGate_.load(std::memory_order_relaxed),
-                                   lvl);
+                                   micGain_.load(std::memory_order_relaxed),
+                                   noiseSuppression_.load(std::memory_order_relaxed), lvl);
             micLevel_.store(lvl, std::memory_order_relaxed);
         } else if (type == TYPE_HEARTBEAT) {
             audio_.setTelemetrySuppressed(true);
@@ -3057,7 +3101,10 @@ private:
                 int nextBatt = static_cast<int>(batt);
                 if (battery_.exchange(nextBatt) != nextBatt) stateChanged = true;
                 bool isMuted = (flags & FLAG_MUTED) != 0;
-                if (muted_.exchange(isMuted) != isMuted) stateChanged = true;
+                if (muted_.exchange(isMuted) != isMuted) {
+                    audio_.resetNoiseSuppressor();
+                    stateChanged = true;
+                }
                 if (stateChanged) {
                     notifyStateChanged();
                 }
@@ -3549,7 +3596,7 @@ private:
     std::atomic<float> micLevel_{0.0f};
     std::atomic<float> spkLevel_{0.0f};
     std::atomic<float> micGain_{1.0f};
-    std::atomic<bool> noiseGate_{false};
+    std::atomic<NoiseSuppressionMode> noiseSuppression_{NoiseSuppressionMode::Off};
     std::atomic<bool> echoInterlock_{true};
     std::atomic<bool> localMonitorEnabled_{false};
 
@@ -3603,6 +3650,7 @@ private:
     std::string wifiBindIp_;
 
     std::mutex statusMtx_;
+    VbCableHealth vbCableHealth_;
     std::vector<std::string> usbSerials_;
     std::string activeUsbSerial_;
     std::string lastGoodWatchSerial_;

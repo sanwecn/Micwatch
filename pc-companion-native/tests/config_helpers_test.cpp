@@ -122,6 +122,7 @@ void testSerializeAndParseRoundTrip() {
     cfg.wifiBindIp = L"192.168.1.10";
     cfg.micGain = 2.5f;
     cfg.speakerGain = 0.6f;
+    cfg.noiseSuppression = nomi::NoiseSuppressionMode::LegacyGate;
     cfg.noiseGate = true;
     cfg.echoInterlock = false;
     cfg.trayNoticeShown = true;
@@ -135,6 +136,7 @@ void testSerializeAndParseRoundTrip() {
     assert(ini.find(L"wifi_uplink_port=24567\r\n") != std::wstring::npos);
     assert(ini.find(L"mic_gain=2.5\r\n") != std::wstring::npos);
     assert(ini.find(L"speaker_gain=0.6\r\n") != std::wstring::npos);
+    assert(ini.find(L"noise_suppression=legacy_gate\r\n") != std::wstring::npos);
     assert(ini.find(L"noise_gate=1\r\n") != std::wstring::npos);
     assert(ini.find(L"echo_interlock=0\r\n") != std::wstring::npos);
     assert(ini.find(L"tray_notice_shown=1\r\n") != std::wstring::npos);
@@ -152,6 +154,7 @@ void testSerializeAndParseRoundTrip() {
     assert(parsed.wifiBindIp == cfg.wifiBindIp);
     assert(std::fabs(parsed.micGain - cfg.micGain) < 0.001f);
     assert(std::fabs(parsed.speakerGain - cfg.speakerGain) < 0.001f);
+    assert(parsed.noiseSuppression == cfg.noiseSuppression);
     assert(parsed.noiseGate == cfg.noiseGate);
     assert(parsed.echoInterlock == cfg.echoInterlock);
     assert(parsed.trayNoticeShown == cfg.trayNoticeShown);
@@ -164,8 +167,9 @@ void testSerializeAndParseRoundTrip() {
     nomi::AppConfig disabledParsed = nomi::parseAppConfigIni(nomi::serializeAppConfigIni(disabledCfg));
     assert(disabledParsed.muteHotkey.empty());
 
-    // Default config round-trip
+    // Default config round-trip (defaults to Off for lowest latency)
     nomi::AppConfig defCfg;
+    assert(defCfg.noiseSuppression == nomi::NoiseSuppressionMode::Off);
     nomi::AppConfig defParsed = nomi::parseAppConfigIni(nomi::serializeAppConfigIni(defCfg));
     assert(defParsed.mode == nomi::ModePref::Auto);
     assert(defParsed.bufferPreset == nomi::BufferPreset::Balanced);
@@ -177,6 +181,7 @@ void testSerializeAndParseRoundTrip() {
     assert(defParsed.wifiBindIp.empty());
     assert(std::fabs(defParsed.micGain - 1.0f) < 0.001f);
     assert(std::fabs(defParsed.speakerGain - 1.0f) < 0.001f);
+    assert(defParsed.noiseSuppression == nomi::NoiseSuppressionMode::Off);
     assert(defParsed.noiseGate == false);
     assert(defParsed.echoInterlock == true);
     assert(defParsed.trayNoticeShown == false);
@@ -491,6 +496,50 @@ void testMuteHotkeyParsingAndFormatting() {
     std::printf("[PASS] muteHotkeyParsingAndFormatting\n");
 }
 
+void testNoiseSuppressionConfigAndLegacyMigration() {
+    // 1. Fresh install / missing keys -> defaults to Off (preserves ultra-low-latency USB default)
+    nomi::AppConfig fresh = nomi::parseAppConfigIni(L"[Settings]\r\nmode=usb\r\n");
+    assert(fresh.noiseSuppression == nomi::NoiseSuppressionMode::Off);
+    assert(fresh.noiseGate == false);
+
+    // 2. Legacy INI with noise_gate=1 (no noise_suppression) -> migrates to LegacyGate
+    nomi::AppConfig legacyOn = nomi::parseAppConfigIni(L"[Settings]\r\nnoise_gate=1\r\n");
+    assert(legacyOn.noiseSuppression == nomi::NoiseSuppressionMode::LegacyGate);
+    assert(legacyOn.noiseGate == true);
+
+    // 3. Legacy INI with noise_gate=0 (no noise_suppression) -> migrates to Off
+    nomi::AppConfig legacyOff = nomi::parseAppConfigIni(L"[Settings]\r\nnoise_gate=0\r\n");
+    assert(legacyOff.noiseSuppression == nomi::NoiseSuppressionMode::Off);
+    assert(legacyOff.noiseGate == false);
+
+    // 4. Legacy INI with invalid noise_gate -> falls back to default Off
+    nomi::AppConfig legacyBad = nomi::parseAppConfigIni(L"[Settings]\r\nnoise_gate=invalid\r\n");
+    assert(legacyBad.noiseSuppression == nomi::NoiseSuppressionMode::Off);
+    assert(legacyBad.noiseGate == false);
+
+    // 5. Explicit noise_suppression overrides legacy noise_gate
+    nomi::AppConfig explicitRnnoise =
+        nomi::parseAppConfigIni(L"[Settings]\r\nnoise_suppression=rnnoise\r\nnoise_gate=1\r\n");
+    assert(explicitRnnoise.noiseSuppression == nomi::NoiseSuppressionMode::Rnnoise);
+    assert(explicitRnnoise.noiseGate == false);
+
+    nomi::AppConfig explicitOff = nomi::parseAppConfigIni(L"[Settings]\r\nnoise_suppression=off\r\nnoise_gate=1\r\n");
+    assert(explicitOff.noiseSuppression == nomi::NoiseSuppressionMode::Off);
+    assert(explicitOff.noiseGate == false);
+
+    // 6. Round-trip for all 3 modes
+    for (nomi::NoiseSuppressionMode m : {nomi::NoiseSuppressionMode::Off, nomi::NoiseSuppressionMode::LegacyGate,
+                                         nomi::NoiseSuppressionMode::Rnnoise}) {
+        nomi::AppConfig c;
+        c.noiseSuppression = m;
+        nomi::AppConfig rt = nomi::parseAppConfigIni(nomi::serializeAppConfigIni(c));
+        assert(rt.noiseSuppression == m);
+        assert(rt.noiseGate == (m == nomi::NoiseSuppressionMode::LegacyGate));
+    }
+
+    std::printf("[PASS] noiseSuppressionConfigAndLegacyMigration\n");
+}
+
 #ifdef _WIN32
 void testWin32SaveAndLoadAppConfig() {
     wchar_t tempDir[MAX_PATH]{};
@@ -519,6 +568,7 @@ void testWin32SaveAndLoadAppConfig() {
     cfg.wifiBindIp = L"192.168.10.1";
     cfg.micGain = 2.2f;
     cfg.speakerGain = 1.4f;
+    cfg.noiseSuppression = nomi::NoiseSuppressionMode::LegacyGate;
     cfg.noiseGate = true;
     cfg.echoInterlock = false;
     cfg.trayNoticeShown = true;
@@ -538,6 +588,7 @@ void testWin32SaveAndLoadAppConfig() {
     assert(loaded.wifiBindIp == cfg.wifiBindIp);
     assert(std::fabs(loaded.micGain - cfg.micGain) < 0.001f);
     assert(std::fabs(loaded.speakerGain - cfg.speakerGain) < 0.001f);
+    assert(loaded.noiseSuppression == cfg.noiseSuppression);
     assert(loaded.noiseGate == cfg.noiseGate);
     assert(loaded.echoInterlock == cfg.echoInterlock);
     assert(loaded.trayNoticeShown == cfg.trayNoticeShown);
@@ -589,6 +640,7 @@ int main() {
     testParseIniMissingKeysAndInvalidFallbacks();
     testSerializeSanitizesNewlinesAndClampsGains();
     testMuteHotkeyParsingAndFormatting();
+    testNoiseSuppressionConfigAndLegacyMigration();
 #ifdef _WIN32
     testWin32SaveAndLoadAppConfig();
 #endif

@@ -11,7 +11,6 @@ import android.net.LocalServerSocket;
 import android.net.wifi.WifiManager;
 import android.os.PowerManager;
 
-import java.lang.reflect.Field;
 import java.net.DatagramSocket;
 import java.util.ArrayList;
 import java.util.List;
@@ -87,46 +86,42 @@ public class AudioBridgeServiceErrorTest {
         WifiManager.WifiLock wifiLock = new WifiManager().createTestWifiLock();
         wifiLock.acquire();
 
-        setField(service, "audioManager", audioManager);
-        setField(service, "savedAudioMode", 2);
-        setField(service, "savedSpeakerphone", true);
-        setField(service, "wakeLock", wakeLock);
-        setField(service, "wifiLock", wifiLock);
-        ((AtomicBoolean) getField(service, "running")).set(true);
-        ((AtomicInteger) getField(service, "sessionGen")).set(7);
-        setField(service, "currentMode", Mode.WIFI);
+        TestSupport.setField(service, "audioManager", audioManager);
+        TestSupport.setField(service, "savedAudioMode", 2);
+        TestSupport.setField(service, "savedSpeakerphone", true);
+        TestSupport.setField(service, "wakeLock", wakeLock);
+        TestSupport.setField(service, "wifiLock", wifiLock);
+        ((AtomicBoolean) TestSupport.getField(service, "running")).set(true);
+        ((AtomicInteger) TestSupport.getField(service, "sessionGen")).set(7);
+        TestSupport.setField(service, "currentMode", Mode.WIFI);
 
         LocalServerSocket usbServer = new LocalServerSocket(Protocol.USB_SOCKET_NAME);
         DatagramSocket udpUplink = new DatagramSocket(0);
-        setField(service, "usbServerSocket", usbServer);
-        setField(service, "udpUplinkSocket", udpUplink);
+        TestSupport.setField(service, "usbServerSocket", usbServer);
+        TestSupport.setField(service, "udpUplinkSocket", udpUplink);
 
         service.failSession(7, BridgeError.NETWORK_BIND_FAILED);
 
-        assertTrue(!wakeLock.isHeld() && wakeLock.releaseCalls.get() == 1,
-                "failSession must release wakeLock once");
-        assertTrue(!wifiLock.isHeld() && wifiLock.releaseCalls.get() == 1,
-                "failSession must release wifiLock once");
-        assertTrue(service.stopForegroundCalls.get() == 1,
-                "failSession must stop foreground service");
-        assertTrue(usbServer.closed.get() && udpUplink.isClosed(),
-                "failSession must close active sockets");
-        assertTrue(service.getCurrentMode() == Mode.NONE,
-                "failSession must reset currentMode to NONE");
-        assertTrue(service.getLastFailedMode() == Mode.WIFI,
-                "failSession must preserve lastFailedMode=Mode.WIFI for Activity rebind retry");
-        assertTrue(!((AtomicBoolean) getField(service, "running")).get(),
-                "failSession must set running=false");
-        assertTrue(audioManager.mode == 2 && audioManager.speakerphoneOn,
-                "failSession must restore audio routing");
-        assertTrue(service.getActiveError() == BridgeError.NETWORK_BIND_FAILED,
-                "activeError must be exposed for rebinds");
-        assertTrue(service.isActiveErrorRecoverable(),
-                "NETWORK_BIND_FAILED should be recoverable");
-        assertTrue(cb.errors.size() == 1 && cb.errors.get(0) == BridgeError.NETWORK_BIND_FAILED,
-                "BridgeCallback.onBridgeError must be dispatched once with NETWORK_BIND_FAILED");
-        assertTrue(cb.recoverables.get(0), "Callback recoverable flag must be true");
-        assertTrue(!cb.lastConnected, "failSession must notify disconnected");
+        TestSupport.assertTrue("failSession must release wakeLock once",
+                !wakeLock.isHeld() && wakeLock.releaseCalls.get() == 1);
+        TestSupport.assertTrue("failSession must release wifiLock once",
+                !wifiLock.isHeld() && wifiLock.releaseCalls.get() == 1);
+        TestSupport.assertTrue("failSession must stop foreground service", service.stopForegroundCalls.get() == 1);
+        TestSupport.assertTrue("failSession must close active sockets", usbServer.closed.get() && udpUplink.isClosed());
+        TestSupport.assertTrue("failSession must reset currentMode to NONE", service.getCurrentMode() == Mode.NONE);
+        TestSupport.assertTrue("failSession must preserve lastFailedMode=Mode.WIFI for Activity rebind retry",
+                service.getLastFailedMode() == Mode.WIFI);
+        TestSupport.assertTrue("failSession must set running=false",
+                !((AtomicBoolean) TestSupport.getField(service, "running")).get());
+        TestSupport.assertTrue("failSession must restore audio routing",
+                audioManager.mode == 2 && audioManager.speakerphoneOn);
+        TestSupport.assertTrue("activeError must be exposed for rebinds",
+                service.getActiveError() == BridgeError.NETWORK_BIND_FAILED);
+        TestSupport.assertTrue("NETWORK_BIND_FAILED should be recoverable", service.isActiveErrorRecoverable());
+        TestSupport.assertTrue("BridgeCallback.onBridgeError must be dispatched once with NETWORK_BIND_FAILED",
+                cb.errors.size() == 1 && cb.errors.get(0) == BridgeError.NETWORK_BIND_FAILED);
+        TestSupport.assertTrue("Callback recoverable flag must be true", cb.recoverables.get(0));
+        TestSupport.assertTrue("failSession must notify disconnected", !cb.lastConnected);
 
         shutdownControlExecutor(service);
         System.out.println("PASS testFailSessionReleasesLocksStopsForegroundAndDispatchesError");
@@ -143,27 +138,24 @@ public class AudioBridgeServiceErrorTest {
         wifiLock.acquire();
         DatagramSocket udpUplink = new DatagramSocket(0);
 
-        setField(service, "wakeLock", wakeLock);
-        setField(service, "wifiLock", wifiLock);
-        setField(service, "udpUplinkSocket", udpUplink);
-        ((AtomicBoolean) getField(service, "running")).set(true);
-        ((AtomicInteger) getField(service, "sessionGen")).set(10);
-        setField(service, "currentMode", Mode.WIFI);
+        TestSupport.setField(service, "wakeLock", wakeLock);
+        TestSupport.setField(service, "wifiLock", wifiLock);
+        TestSupport.setField(service, "udpUplinkSocket", udpUplink);
+        ((AtomicBoolean) TestSupport.getField(service, "running")).set(true);
+        ((AtomicInteger) TestSupport.getField(service, "sessionGen")).set(10);
+        TestSupport.setField(service, "currentMode", Mode.WIFI);
 
         // Stale generation (9 != 10) must be completely ignored
         service.failSession(9, BridgeError.AUDIO_INIT_FAILED);
 
-        assertTrue(wakeLock.isHeld(), "Stale failSession must not release active wakeLock");
-        assertTrue(wifiLock.isHeld(), "Stale failSession must not release active wifiLock");
-        assertTrue(!udpUplink.isClosed(), "Stale failSession must not close active sockets");
-        assertTrue(service.stopForegroundCalls.get() == 0,
-                "Stale failSession must not stop foreground service");
-        assertTrue(service.getCurrentMode() == Mode.WIFI,
-                "Stale failSession must not reset currentMode");
-        assertTrue(service.getActiveError() == null,
-                "Stale failSession must not set activeError");
-        assertTrue(cb.errors.isEmpty(),
-                "Stale failSession must not dispatch onBridgeError");
+        TestSupport.assertTrue("Stale failSession must not release active wakeLock", wakeLock.isHeld());
+        TestSupport.assertTrue("Stale failSession must not release active wifiLock", wifiLock.isHeld());
+        TestSupport.assertTrue("Stale failSession must not close active sockets", !udpUplink.isClosed());
+        TestSupport.assertTrue("Stale failSession must not stop foreground service",
+                service.stopForegroundCalls.get() == 0);
+        TestSupport.assertTrue("Stale failSession must not reset currentMode", service.getCurrentMode() == Mode.WIFI);
+        TestSupport.assertTrue("Stale failSession must not set activeError", service.getActiveError() == null);
+        TestSupport.assertTrue("Stale failSession must not dispatch onBridgeError", cb.errors.isEmpty());
 
         udpUplink.close();
         shutdownControlExecutor(service);
@@ -177,18 +169,17 @@ public class AudioBridgeServiceErrorTest {
 
         PowerManager.WakeLock wakeLock = new PowerManager().createTestWakeLock();
         wakeLock.acquire();
-        setField(service, "wakeLock", wakeLock);
-        ((AtomicBoolean) getField(service, "running")).set(true);
-        ((AtomicInteger) getField(service, "sessionGen")).set(4);
-        setField(service, "currentMode", Mode.WIFI_MIC);
+        TestSupport.setField(service, "wakeLock", wakeLock);
+        ((AtomicBoolean) TestSupport.getField(service, "running")).set(true);
+        ((AtomicInteger) TestSupport.getField(service, "sessionGen")).set(4);
+        TestSupport.setField(service, "currentMode", Mode.WIFI_MIC);
 
         service.failSession(4, BridgeError.AUDIO_INIT_FAILED);
         service.failSession(4, BridgeError.NETWORK_BIND_FAILED);
 
-        assertTrue(cb.errors.size() == 1 && cb.errors.get(0) == BridgeError.AUDIO_INIT_FAILED,
-                "Only the first failSession for a generation may dispatch");
-        assertTrue(wakeLock.releaseCalls.get() == 1,
-                "wakeLock must only be released once");
+        TestSupport.assertTrue("Only the first failSession for a generation may dispatch",
+                cb.errors.size() == 1 && cb.errors.get(0) == BridgeError.AUDIO_INIT_FAILED);
+        TestSupport.assertTrue("wakeLock must only be released once", wakeLock.releaseCalls.get() == 1);
 
         shutdownControlExecutor(service);
         System.out.println("PASS testFailSessionDeduplicatesSameGeneration");
@@ -216,20 +207,18 @@ public class AudioBridgeServiceErrorTest {
                 return rec;
             }
         };
-        ((AtomicBoolean) getField(fallbackService, "running")).set(true);
-        ((AtomicInteger) getField(fallbackService, "sessionGen")).set(1);
+        ((AtomicBoolean) TestSupport.getField(fallbackService, "running")).set(true);
+        ((AtomicInteger) TestSupport.getField(fallbackService, "sessionGen")).set(1);
 
         AudioRecord chosen = fallbackService.createAudioRecordWithRetry(16000, 640, 1, null);
-        assertTrue(chosen != null && chosen.audioSource == MediaRecorder.AudioSource.DEFAULT,
-                "Should fall back to AudioSource.DEFAULT when MIC is uninitialized");
-        assertTrue(sourcesTried.size() == 2
+        TestSupport.assertTrue("Should fall back to AudioSource.DEFAULT when MIC is uninitialized",
+                chosen != null && chosen.audioSource == MediaRecorder.AudioSource.DEFAULT);
+        TestSupport.assertTrue("Should try MIC then DEFAULT",
+                sourcesTried.size() == 2
                 && sourcesTried.get(0) == MediaRecorder.AudioSource.MIC
-                && sourcesTried.get(1) == MediaRecorder.AudioSource.DEFAULT,
-                "Should try MIC then DEFAULT");
-        assertTrue(createdRecords.get(0).released.get(),
-                "Uninitialized MIC AudioRecord must be released");
-        assertTrue(!chosen.released.get(),
-                "Initialized DEFAULT AudioRecord must remain open");
+                && sourcesTried.get(1) == MediaRecorder.AudioSource.DEFAULT);
+        TestSupport.assertTrue("Uninitialized MIC AudioRecord must be released", createdRecords.get(0).released.get());
+        TestSupport.assertTrue("Initialized DEFAULT AudioRecord must remain open", !chosen.released.get());
         shutdownControlExecutor(fallbackService);
 
         // Case 2: Both MIC and DEFAULT fail across all 3 attempts
@@ -246,13 +235,13 @@ public class AudioBridgeServiceErrorTest {
                 return new AudioRecord(audioSource, AudioRecord.STATE_UNINITIALIZED);
             }
         };
-        ((AtomicBoolean) getField(failingService, "running")).set(true);
-        ((AtomicInteger) getField(failingService, "sessionGen")).set(2);
+        ((AtomicBoolean) TestSupport.getField(failingService, "running")).set(true);
+        ((AtomicInteger) TestSupport.getField(failingService, "sessionGen")).set(2);
 
         AudioRecord none = failingService.createAudioRecordWithRetry(16000, 640, 2, null);
-        assertTrue(none == null, "Should return null when all 3 attempts fail");
-        assertTrue(totalAttempts.get() == 6,
-                "Expected 3 attempts x 2 sources (MIC + DEFAULT) = 6 instantiations, got " + totalAttempts.get());
+        TestSupport.assertTrue("Should return null when all 3 attempts fail", none == null);
+        TestSupport.assertTrue("Expected 3 attempts x 2 sources (MIC + DEFAULT) = 6 instantiations, got " + totalAttempts.get(),
+                totalAttempts.get() == 6);
         shutdownControlExecutor(failingService);
 
         System.out.println("PASS testAudioRecordRetryFallsBackToDefaultAndExhaustsAfterThreeAttempts");
@@ -270,25 +259,24 @@ public class AudioBridgeServiceErrorTest {
 
         PowerManager.WakeLock wakeLock = new PowerManager().createTestWakeLock();
         wakeLock.acquire();
-        setField(service, "wakeLock", wakeLock);
-        ((AtomicBoolean) getField(service, "running")).set(true);
-        ((AtomicInteger) getField(service, "sessionGen")).set(3);
-        setField(service, "currentMode", Mode.BLUETOOTH);
+        TestSupport.setField(service, "wakeLock", wakeLock);
+        ((AtomicBoolean) TestSupport.getField(service, "running")).set(true);
+        ((AtomicInteger) TestSupport.getField(service, "sessionGen")).set(3);
+        TestSupport.setField(service, "currentMode", Mode.BLUETOOTH);
 
         service.runBluetoothLoop(3);
 
-        assertTrue(!wakeLock.isHeld(), "wakeLock must be released when BluetoothAdapter is null");
-        assertTrue(service.stopForegroundCalls.get() == 1, "Foreground service must stop");
-        assertTrue(cb.errors.size() == 1 && cb.errors.get(0) == BridgeError.BLUETOOTH_UNAVAILABLE,
-                "Must dispatch BLUETOOTH_UNAVAILABLE");
-        assertTrue(!cb.recoverables.get(0), "BLUETOOTH_UNAVAILABLE must be non-recoverable");
-        assertTrue(cb.sessionStoppedCalls.get() == 0,
-                "onSessionStopped must not fire after failSession");
-        assertTrue(service.getActiveError() == BridgeError.BLUETOOTH_UNAVAILABLE
-                && !service.isActiveErrorRecoverable(),
-                "Active error state must reflect non-recoverable BLUETOOTH_UNAVAILABLE");
-        assertTrue(service.registeredReceivers.isEmpty(),
-                "Must not register BT receiver when adapter is null");
+        TestSupport.assertTrue("wakeLock must be released when BluetoothAdapter is null", !wakeLock.isHeld());
+        TestSupport.assertTrue("Foreground service must stop", service.stopForegroundCalls.get() == 1);
+        TestSupport.assertTrue("Must dispatch BLUETOOTH_UNAVAILABLE",
+                cb.errors.size() == 1 && cb.errors.get(0) == BridgeError.BLUETOOTH_UNAVAILABLE);
+        TestSupport.assertTrue("BLUETOOTH_UNAVAILABLE must be non-recoverable", !cb.recoverables.get(0));
+        TestSupport.assertTrue("onSessionStopped must not fire after failSession", cb.sessionStoppedCalls.get() == 0);
+        TestSupport.assertTrue("Active error state must reflect non-recoverable BLUETOOTH_UNAVAILABLE",
+                service.getActiveError() == BridgeError.BLUETOOTH_UNAVAILABLE
+                && !service.isActiveErrorRecoverable());
+        TestSupport.assertTrue("Must not register BT receiver when adapter is null",
+                service.registeredReceivers.isEmpty());
 
         shutdownControlExecutor(service);
         System.out.println("PASS testBluetoothUnavailableDispatchesNonRecoverableAndReleasesWakeLock");
@@ -332,32 +320,32 @@ public class AudioBridgeServiceErrorTest {
         };
         service.setCallback(cb);
 
-        setField(service, "wakeLock", wakeLock);
-        ((AtomicBoolean) getField(service, "running")).set(true);
-        ((AtomicInteger) getField(service, "sessionGen")).set(5);
-        setField(service, "currentMode", Mode.BLUETOOTH);
+        TestSupport.setField(service, "wakeLock", wakeLock);
+        ((AtomicBoolean) TestSupport.getField(service, "running")).set(true);
+        ((AtomicInteger) TestSupport.getField(service, "sessionGen")).set(5);
+        TestSupport.setField(service, "currentMode", Mode.BLUETOOTH);
 
         service.runBluetoothLoop(5);
 
-        assertTrue(wakeLockAlreadyReleasedAtRegister.get(),
-                "wakeLock must be released BEFORE registering btStateReceiver");
-        assertTrue(stopForegroundAlreadyCalledAtRegister.get(),
-                "stopForeground must be called BEFORE registering btStateReceiver");
-        assertTrue(errorAlreadyDispatchedAtRegister.get(),
-                "BLUETOOTH_DISABLED error must be dispatched BEFORE registering btStateReceiver");
-        assertTrue(cb.sessionStoppedCalls.get() == 0,
-                "Entering BT waiting state must NOT invoke cleanupOnWorkerExit/onSessionStopped");
-        assertTrue(service.getCurrentMode() == Mode.BLUETOOTH,
-                "currentMode must stay Mode.BLUETOOTH while waiting for BT STATE_ON");
-        assertTrue(service.registerReceiverCalls.get() == 1 && service.registeredReceivers.size() == 1,
-                "Must register ACTION_STATE_CHANGED BroadcastReceiver while waiting");
+        TestSupport.assertTrue("wakeLock must be released BEFORE registering btStateReceiver",
+                wakeLockAlreadyReleasedAtRegister.get());
+        TestSupport.assertTrue("stopForeground must be called BEFORE registering btStateReceiver",
+                stopForegroundAlreadyCalledAtRegister.get());
+        TestSupport.assertTrue("BLUETOOTH_DISABLED error must be dispatched BEFORE registering btStateReceiver",
+                errorAlreadyDispatchedAtRegister.get());
+        TestSupport.assertTrue("Entering BT waiting state must NOT invoke cleanupOnWorkerExit/onSessionStopped",
+                cb.sessionStoppedCalls.get() == 0);
+        TestSupport.assertTrue("currentMode must stay Mode.BLUETOOTH while waiting for BT STATE_ON",
+                service.getCurrentMode() == Mode.BLUETOOTH);
+        TestSupport.assertTrue("Must register ACTION_STATE_CHANGED BroadcastReceiver while waiting",
+                service.registerReceiverCalls.get() == 1 && service.registeredReceivers.size() == 1);
 
         // Non-STATE_ON broadcast should keep waiting
         Intent turningOn = new Intent(BluetoothAdapter.ACTION_STATE_CHANGED)
                 .putExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.STATE_OFF);
         service.handleBluetoothStateIntent(turningOn);
-        assertTrue(restartedModes.isEmpty(), "STATE_OFF must not trigger restart");
-        assertTrue(service.registeredReceivers.size() == 1, "Receiver must stay registered on STATE_OFF");
+        TestSupport.assertTrue("STATE_OFF must not trigger restart", restartedModes.isEmpty());
+        TestSupport.assertTrue("Receiver must stay registered on STATE_OFF", service.registeredReceivers.size() == 1);
 
         // STATE_ON broadcast must unregister receiver, clear error, and restart Mode.BLUETOOTH
         fakeAdapter.enabled = true;
@@ -365,58 +353,22 @@ public class AudioBridgeServiceErrorTest {
                 .putExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.STATE_ON);
         service.handleBluetoothStateIntent(stateOn);
 
-        assertTrue(restartedLatch.await(2, TimeUnit.SECONDS),
-                "STATE_ON must restart Mode.BLUETOOTH");
-        assertTrue(restartedModes.size() == 1 && restartedModes.get(0) == Mode.BLUETOOTH,
-                "Restarted mode must be Mode.BLUETOOTH");
-        assertTrue(service.registeredReceivers.isEmpty() && service.unregisterReceiverCalls.get() == 1,
-                "BT state receiver must be unregistered on STATE_ON");
-        assertTrue(cb.clearedCalls.get() == 1,
-                "BridgeCallback.onBridgeErrorCleared must be called on recovery");
-        assertTrue(service.getActiveError() == null,
-                "Active error must be cleared on recovery");
+        TestSupport.assertTrue("STATE_ON must restart Mode.BLUETOOTH", restartedLatch.await(2, TimeUnit.SECONDS));
+        TestSupport.assertTrue("Restarted mode must be Mode.BLUETOOTH",
+                restartedModes.size() == 1 && restartedModes.get(0) == Mode.BLUETOOTH);
+        TestSupport.assertTrue("BT state receiver must be unregistered on STATE_ON",
+                service.registeredReceivers.isEmpty() && service.unregisterReceiverCalls.get() == 1);
+        TestSupport.assertTrue("BridgeCallback.onBridgeErrorCleared must be called on recovery",
+                cb.clearedCalls.get() == 1);
+        TestSupport.assertTrue("Active error must be cleared on recovery", service.getActiveError() == null);
 
         shutdownControlExecutor(service);
         System.out.println("PASS testBluetoothDisabledReleasesLocksBeforeRegisteringReceiverAndAutoRecoversOnStateOn");
     }
 
     private static void shutdownControlExecutor(AudioBridgeService service) throws Exception {
-        ExecutorService exec = (ExecutorService) getField(service, "controlExecutor");
+        ExecutorService exec = (ExecutorService) TestSupport.getField(service, "controlExecutor");
         exec.shutdownNow();
     }
 
-    private static void setField(Object target, String name, Object value) throws Exception {
-        Class<?> cls = target.getClass();
-        while (cls != null) {
-            try {
-                Field f = cls.getDeclaredField(name);
-                f.setAccessible(true);
-                f.set(target, value);
-                return;
-            } catch (NoSuchFieldException ignored) {
-                cls = cls.getSuperclass();
-            }
-        }
-        throw new NoSuchFieldException(name);
-    }
-
-    private static Object getField(Object target, String name) throws Exception {
-        Class<?> cls = target.getClass();
-        while (cls != null) {
-            try {
-                Field f = cls.getDeclaredField(name);
-                f.setAccessible(true);
-                return f.get(target);
-            } catch (NoSuchFieldException ignored) {
-                cls = cls.getSuperclass();
-            }
-        }
-        throw new NoSuchFieldException(name);
-    }
-
-    private static void assertTrue(boolean cond, String message) {
-        if (!cond) {
-            throw new AssertionError("Assertion failed: " + message);
-        }
-    }
 }

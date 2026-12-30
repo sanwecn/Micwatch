@@ -57,10 +57,11 @@ void verifyLayoutGeometry(nomi::ModePref mode, bool duplexActive,
         {"cbOut", visualCombo(lo.cbOut)},
         {"lblBufferPreset", lo.lblBufferPreset},
         {"cbBufferPreset", visualCombo(lo.cbBufferPreset)},
+        {"lblNoiseSupp", lo.lblNoiseSupp},
+        {"cbNoiseSupp", visualCombo(lo.cbNoiseSupp)},
         {"lblMic", lo.lblMic},
         {"slMic", lo.slMic},
         {"lblMicVal", lo.lblMicVal},
-        {"chkGate", lo.chkGate},
         {"chkAutostart", lo.chkAutostart},
         {"chkMonitor", lo.chkMonitor},
         {"lblMuteHotkey", lo.lblMuteHotkey},
@@ -81,6 +82,12 @@ void verifyLayoutGeometry(nomi::ModePref mode, bool duplexActive,
     }
     if (lo.showBannerVbCable) {
         visible.push_back({"btnSetupVbCable", lo.btnSetupVbCable});
+    }
+    if (lo.showBannerVbRepair) {
+        visible.push_back({"btnSetupVbRepair", lo.btnSetupVbRepair});
+    }
+    if (lo.showBannerSoundSettings) {
+        visible.push_back({"btnSetupSoundSettings", lo.btnSetupSoundSettings});
     }
     if (lo.showBannerAdb) {
         visible.push_back({"btnSetupAdb", lo.btnSetupAdb});
@@ -154,7 +161,7 @@ void testModeVisibilityAndLayout() {
         assert(!lo.showSpeaker);
         assert(!lo.showSpeakerMeter);
         assert(lo.headerHeight == nomi::kHeaderHeightCompact);
-        assert(lo.chkAutostart.x == 142);
+        assert(lo.chkAutostart.x == 18);
         verifyLayoutGeometry(nomi::ModePref::Usb, false);
     }
 
@@ -177,7 +184,7 @@ void testModeVisibilityAndLayout() {
         assert(lo.showSpeaker);
         assert(lo.showSpeakerMeter);
         assert(lo.headerHeight == nomi::kHeaderHeightDuplex);
-        assert(lo.chkAutostart.x == 318);
+        assert(lo.chkAutostart.x == 172);
         assert(lo.clientHeight > nomi::computeWindowLayout(nomi::ModePref::Usb, false).clientHeight);
         verifyLayoutGeometry(nomi::ModePref::Wifi, false);
     }
@@ -212,13 +219,25 @@ void testModeVisibilityAndLayout() {
         auto bVb = nomi::computeSetupBannerState(m, false, false);
         auto bBoth = nomi::computeSetupBannerState(m, false, true);
         auto bCollapsed = nomi::computeSetupBannerState(m, false, true, /*collapsed=*/true);
+        auto bRepair =
+            nomi::computeSetupBannerState(m, true, true, false, nomi::VbCableHealthStatus::InputMutedOrLowVolume);
+        auto bInputDisabled =
+            nomi::computeSetupBannerState(m, false, true, false, nomi::VbCableHealthStatus::InputDisabled);
+        auto bSoundOnly =
+            nomi::computeSetupBannerState(m, true, true, false, nomi::VbCableHealthStatus::OutputDisabledOrMissing);
         for (bool wifiPaired : {false, true}) {
             verifyLayoutGeometry(m, false, bVb, false, wifiPaired);
             verifyLayoutGeometry(m, false, bBoth, false, wifiPaired);
             verifyLayoutGeometry(m, false, bCollapsed, false, wifiPaired);
+            verifyLayoutGeometry(m, false, bRepair, false, wifiPaired);
+            verifyLayoutGeometry(m, false, bInputDisabled, false, wifiPaired);
+            verifyLayoutGeometry(m, false, bSoundOnly, false, wifiPaired);
             if (m == nomi::ModePref::Auto || m == nomi::ModePref::Wifi) {
                 verifyLayoutGeometry(m, true, bBoth, false, wifiPaired);
                 verifyLayoutGeometry(m, true, bCollapsed, false, wifiPaired);
+                verifyLayoutGeometry(m, true, bRepair, false, wifiPaired);
+                verifyLayoutGeometry(m, true, bInputDisabled, false, wifiPaired);
+                verifyLayoutGeometry(m, true, bSoundOnly, false, wifiPaired);
             }
         }
     }

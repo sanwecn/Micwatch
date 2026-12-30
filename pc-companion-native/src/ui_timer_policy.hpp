@@ -168,6 +168,7 @@ inline bool hasHeaderStatusChanged(const EngineStatus& prev, const EngineStatus&
     if (prev.dropouts != next.dropouts) return true;
     if (prev.connected && quantizeBufferTenths(prev.bufferMs) != quantizeBufferTenths(next.bufferMs)) return true;
     if (prev.vbcableFound != next.vbcableFound) return true;
+    if (prev.vbCableHealth.status != next.vbCableHealth.status) return true;
     if (prev.outputPaused != next.outputPaused) return true;
     if (prev.localMonitorActive != next.localMonitorActive) return true;
     if (prev.localMonitorSuppressed != next.localMonitorSuppressed) return true;
