@@ -53,7 +53,10 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.Arrays;
 import java.util.Enumeration;
+import java.util.HashMap;
+import java.util.Iterator;
 import java.util.Locale;
+import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
@@ -90,6 +93,9 @@ public class AudioBridgeService extends Service {
     static final long WIFI_PEER_TIMEOUT_MS = 6500L;
     static final long WIFI_DISCOVERY_INITIAL_INTERVAL_MS = 1000L;
     static final long WIFI_DISCOVERY_MAX_INTERVAL_MS = 15_000L;
+    static final long WIFI_KEY_MISMATCH_WINDOW_MS = 5000L;
+    static final long WIFI_KEY_MISMATCH_EXPIRE_MS = 15_000L;
+    static final int WIFI_KEY_MISMATCH_MAX_PEERS = 16;
     static final long WIFI_IDLE_TIMEOUT_MS = 10L * 60L * 1000L;
     static final long BT_IDLE_TIMEOUT_MS = 10L * 60L * 1000L;
     static final int BT_ACCEPT_TIMEOUT_MS = 1000;
@@ -104,6 +110,7 @@ public class AudioBridgeService extends Service {
         default void onSessionStopped(Mode stoppedMode) {}
         default void onWifiPairingChanged(boolean paired, String keyIdHex) {}
         default void onWifiDuplexChanged(boolean duplexActive) {}
+        default void onWifiKeyMismatchHint(boolean active) {}
     }
 
     public class LocalBinder extends Binder {
@@ -182,6 +189,14 @@ public class AudioBridgeService extends Service {
     private volatile byte[] wifiWatchNonce;
     private volatile byte[] wifiActivePcNonce;
     private volatile WifiCrypto.Session wifiCryptoSession;
+    private final Object wifiMismatchLock = new Object();
+    private final Map<String, MismatchPeerEntry> wifiMismatchPeers = new HashMap<>();
+    private volatile boolean wifiKeyMismatchHintActive = false;
+
+    private static final class MismatchPeerEntry {
+        long lastMismatchMs;
+        long activeUntilMs;
+    }
 
     // Package-private tunable timings for deterministic JVM unit tests
     long wifiIdleTimeoutMs = WIFI_IDLE_TIMEOUT_MS;
@@ -189,6 +204,7 @@ public class AudioBridgeService extends Service {
     long wifiPeerTimeoutMs = WIFI_PEER_TIMEOUT_MS;
     long wifiIdlePollMs = 250L;
     int wifiDiscoverySocketTimeoutMs = 800;
+    long wifiKeyMismatchExpireMs = WIFI_KEY_MISMATCH_EXPIRE_MS;
 
     private AudioManager audioManager;
     private int savedAudioMode = AudioManager.MODE_NORMAL;
@@ -322,6 +338,10 @@ public class AudioBridgeService extends Service {
         return wifiDuplexActive;
     }
 
+    public boolean isWifiKeyMismatchHintActive() {
+        return wifiKeyMismatchHintActive;
+    }
+
     public String getLocalWifiIp() {
         return localWifiIp;
     }
@@ -361,6 +381,7 @@ public class AudioBridgeService extends Service {
             Log.w(TAG, "Wi-Fi PSK active in memory but failed to persist to storage");
         }
         resetWifiCryptoSession(true);
+        resetWifiHmacMismatch();
         synchronized (wifiPeerMonitor) {
             wifiPeerSnapshot = null;
         }
@@ -392,6 +413,7 @@ public class AudioBridgeService extends Service {
             wifiKeyStore.clearPsk();
         }
         resetWifiCryptoSession(true);
+        resetWifiHmacMismatch();
         synchronized (wifiPeerMonitor) {
             wifiPeerSnapshot = null;
             lastWifiPeerSeenMs = 0L;
@@ -1718,18 +1740,100 @@ public class AudioBridgeService extends Service {
         }
     }
 
+    boolean recordWifiHmacMismatch(String sourceIp, long nowMs) {
+        if (sourceIp == null || sourceIp.isEmpty()) {
+            return false;
+        }
+        boolean active;
+        synchronized (wifiMismatchLock) {
+            pruneExpiredWifiMismatchesLocked(nowMs);
+            MismatchPeerEntry entry = wifiMismatchPeers.get(sourceIp);
+            if (entry != null) {
+                if (nowMs >= entry.lastMismatchMs && (nowMs - entry.lastMismatchMs) <= WIFI_KEY_MISMATCH_WINDOW_MS) {
+                    entry.activeUntilMs = nowMs + wifiKeyMismatchExpireMs;
+                }
+                entry.lastMismatchMs = nowMs;
+            } else {
+                if (wifiMismatchPeers.size() >= WIFI_KEY_MISMATCH_MAX_PEERS) {
+                    String oldestKey = null;
+                    long oldestMs = Long.MAX_VALUE;
+                    for (Map.Entry<String, MismatchPeerEntry> e : wifiMismatchPeers.entrySet()) {
+                        if (e.getValue().lastMismatchMs < oldestMs) {
+                            oldestMs = e.getValue().lastMismatchMs;
+                            oldestKey = e.getKey();
+                        }
+                    }
+                    if (oldestKey != null) {
+                        wifiMismatchPeers.remove(oldestKey);
+                    }
+                }
+                MismatchPeerEntry created = new MismatchPeerEntry();
+                created.lastMismatchMs = nowMs;
+                created.activeUntilMs = 0L;
+                wifiMismatchPeers.put(sourceIp, created);
+            }
+            active = hasActiveWifiMismatchLocked(nowMs);
+        }
+        return active;
+    }
+
+    boolean expireWifiHmacMismatchIfNeeded(long nowMs) {
+        boolean stillActive;
+        synchronized (wifiMismatchLock) {
+            pruneExpiredWifiMismatchesLocked(nowMs);
+            stillActive = hasActiveWifiMismatchLocked(nowMs);
+        }
+        if (!stillActive && wifiKeyMismatchHintActive) {
+            notifyWifiKeyMismatchHint(false);
+            return true;
+        }
+        return false;
+    }
+
+    private void pruneExpiredWifiMismatchesLocked(long nowMs) {
+        Iterator<Map.Entry<String, MismatchPeerEntry>> it = wifiMismatchPeers.entrySet().iterator();
+        while (it.hasNext()) {
+            MismatchPeerEntry e = it.next().getValue();
+            boolean active = e.activeUntilMs > nowMs;
+            boolean recent = nowMs >= e.lastMismatchMs && (nowMs - e.lastMismatchMs) <= WIFI_KEY_MISMATCH_WINDOW_MS;
+            if (!active && !recent) {
+                it.remove();
+            }
+        }
+    }
+
+    private boolean hasActiveWifiMismatchLocked(long nowMs) {
+        for (MismatchPeerEntry e : wifiMismatchPeers.values()) {
+            if (e.activeUntilMs > nowMs) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void resetWifiHmacMismatch() {
+        synchronized (wifiMismatchLock) {
+            wifiMismatchPeers.clear();
+        }
+        if (wifiKeyMismatchHintActive) {
+            notifyWifiKeyMismatchHint(false);
+        }
+    }
+
     private void runWifiDiscoveryLoop(final int gen) {
         byte[] rxBuf = new byte[512];
         DatagramPacket rx = new DatagramPacket(rxBuf, rxBuf.length);
         long lastHelloMs = 0L;
         long helloIntervalMs = WIFI_DISCOVERY_INITIAL_INTERVAL_MS;
         boolean hasBroadcastSinceDisconnect = false;
+        resetWifiHmacMismatch();
         while (isSessionActive(gen)) {
+            long loopNow = clockElapsedMs();
+            expireWifiHmacMismatchIfNeeded(loopNow);
             // Stop ALL discovery broadcasts once connected! Only broadcast while disconnected.
             if (wifiPeerSnapshot == null) {
-                long now = clockElapsedMs();
-                if (!hasBroadcastSinceDisconnect || (now - lastHelloMs) >= helloIntervalMs) {
-                    lastHelloMs = now;
+                if (!hasBroadcastSinceDisconnect || (loopNow - lastHelloMs) >= helloIntervalMs) {
+                    lastHelloMs = loopNow;
                     String ip = resolveLocalIpv4Address();
                     if (!ip.equals(localWifiIp)) {
                         notifyLocalIp(ip);
@@ -1763,10 +1867,23 @@ public class AudioBridgeService extends Service {
                     if (psk == null || watchNonce == null) {
                         continue;
                     }
-                    WifiCrypto.PcHelloResult hs = WifiCrypto.parseAndVerifyPcHello(msg, psk, watchNonce);
-                    if (hs == null) {
+                    WifiCrypto.PcHelloVerification ver = WifiCrypto.verifyPcHello(msg, psk, watchNonce);
+                    if (ver.status == WifiCrypto.PcHelloStatus.HMAC_MISMATCH) {
+                        if (lockedPeer == null && rx.getAddress() != null) {
+                            String sourceIp = rx.getAddress().getHostAddress();
+                            if (recordWifiHmacMismatch(sourceIp, clockElapsedMs()) && !wifiKeyMismatchHintActive) {
+                                Log.w(TAG, "Repeated Wi-Fi discovery HMAC mismatch from " + sourceIp
+                                        + " (non-blocking diagnostic hint)");
+                                notifyWifiKeyMismatchHint(true);
+                            }
+                        }
                         continue;
                     }
+                    if (ver.status != WifiCrypto.PcHelloStatus.OK || ver.result == null) {
+                        continue;
+                    }
+                    resetWifiHmacMismatch();
+                    WifiCrypto.PcHelloResult hs = ver.result;
                     if (!hs.hasPairAuth) {
                         if (lockedPeer != null) {
                             continue;
@@ -2326,6 +2443,14 @@ public class AudioBridgeService extends Service {
         BridgeCallback cb = callback;
         if (cb != null) {
             cb.onWifiPairingChanged(paired, keyIdHex != null ? keyIdHex : "");
+        }
+    }
+
+    private void notifyWifiKeyMismatchHint(boolean active) {
+        this.wifiKeyMismatchHintActive = active;
+        BridgeCallback cb = callback;
+        if (cb != null) {
+            cb.onWifiKeyMismatchHint(active);
         }
     }
 

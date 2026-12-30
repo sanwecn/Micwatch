@@ -261,68 +261,98 @@ public final class WifiCrypto {
         }
     }
 
+    public enum PcHelloStatus {
+        OK,
+        MALFORMED,
+        HMAC_MISMATCH
+    }
+
+    public static final class PcHelloVerification {
+        public final PcHelloStatus status;
+        public final PcHelloResult result;
+
+        PcHelloVerification(PcHelloStatus status, PcHelloResult result) {
+            this.status = status;
+            this.result = result;
+        }
+    }
+
     /**
-     * Parses and authenticates a PC discovery message against the paired PSK.
-     * Rejects unauthenticated/legacy messages, invalid ports, or HMAC mismatches.
+     * Parses and authenticates a PC discovery message against the paired PSK, distinguishing
+     * structurally valid v2 packets that fail HMAC verification (key mismatch) from malformed/legacy packets.
      */
-    public static PcHelloResult parseAndVerifyPcHello(String msg, byte[] psk, byte[] expectedWatchNonce) {
+    public static PcHelloVerification verifyPcHello(String msg, byte[] psk, byte[] expectedWatchNonce) {
         if (msg == null || psk == null || psk.length != Protocol.WIFI_CRYPTO_KEY_LEN) {
-            return null;
+            return new PcHelloVerification(PcHelloStatus.MALFORMED, null);
         }
         if (!msg.startsWith(Protocol.DISCOVER_PC_PREFIX)) {
-            return null;
+            return new PcHelloVerification(PcHelloStatus.MALFORMED, null);
         }
         String rest = msg.substring(Protocol.DISCOVER_PC_PREFIX.length()).trim();
         String[] parts = rest.split(":");
         // Expected: [0]=uplinkPort, [1]=downlinkPort, [2]=v2, [3]=pcNonce, [4]=pcAuth
         // Optional: [5]=watchNonce, [6]=pairAuth
         if (parts.length != 5 && parts.length != 7) {
-            return null;
+            return new PcHelloVerification(PcHelloStatus.MALFORMED, null);
         }
         if (!HANDSHAKE_VERSION.equals(parts[2])) {
-            return null;
+            return new PcHelloVerification(PcHelloStatus.MALFORMED, null);
         }
         int uplinkPort;
         try {
             uplinkPort = Integer.parseInt(parts[0].trim());
         } catch (NumberFormatException e) {
-            return null;
+            return new PcHelloVerification(PcHelloStatus.MALFORMED, null);
         }
         if (uplinkPort < 1024 || uplinkPort > 65535) {
-            return null;
+            return new PcHelloVerification(PcHelloStatus.MALFORMED, null);
         }
 
         byte[] pcNonce = fromHex(parts[3], Protocol.WIFI_CRYPTO_HS_NONCE_LEN);
         byte[] pcAuth = fromHex(parts[4], Protocol.WIFI_CRYPTO_HS_AUTH_LEN);
         if (pcNonce == null || pcAuth == null) {
-            return null;
+            return new PcHelloVerification(PcHelloStatus.MALFORMED, null);
         }
+        byte[] echoedWatchNonce = null;
+        byte[] pairAuth = null;
+        if (parts.length == 7) {
+            echoedWatchNonce = fromHex(parts[5], Protocol.WIFI_CRYPTO_HS_NONCE_LEN);
+            pairAuth = fromHex(parts[6], Protocol.WIFI_CRYPTO_HS_AUTH_LEN);
+            if (echoedWatchNonce == null || pairAuth == null) {
+                return new PcHelloVerification(PcHelloStatus.MALFORMED, null);
+            }
+        }
+
         byte[] portBytes = portBe16(uplinkPort);
         byte[] expectedPcAuth = trunc16(hmacSha256(psk, HS_LABEL_P2W, pcNonce, portBytes));
         if (!MessageDigest.isEqual(pcAuth, expectedPcAuth)) {
-            return null;
+            return new PcHelloVerification(PcHelloStatus.HMAC_MISMATCH, null);
         }
 
         if (parts.length == 5) {
-            return new PcHelloResult(uplinkPort, pcNonce, false);
+            return new PcHelloVerification(PcHelloStatus.OK, new PcHelloResult(uplinkPort, pcNonce, false));
         }
 
         if (expectedWatchNonce == null || expectedWatchNonce.length != Protocol.WIFI_CRYPTO_HS_NONCE_LEN) {
-            return null;
-        }
-        byte[] echoedWatchNonce = fromHex(parts[5], Protocol.WIFI_CRYPTO_HS_NONCE_LEN);
-        byte[] pairAuth = fromHex(parts[6], Protocol.WIFI_CRYPTO_HS_AUTH_LEN);
-        if (echoedWatchNonce == null || pairAuth == null) {
-            return null;
+            return new PcHelloVerification(PcHelloStatus.MALFORMED, null);
         }
         if (!MessageDigest.isEqual(echoedWatchNonce, expectedWatchNonce)) {
-            return null;
+            return new PcHelloVerification(PcHelloStatus.MALFORMED, null);
         }
         byte[] expectedPairAuth = trunc16(hmacSha256(psk, HS_LABEL_PAIR, expectedWatchNonce, pcNonce, portBytes));
         if (!MessageDigest.isEqual(pairAuth, expectedPairAuth)) {
-            return null;
+            return new PcHelloVerification(PcHelloStatus.HMAC_MISMATCH, null);
         }
-        return new PcHelloResult(uplinkPort, pcNonce, true);
+        return new PcHelloVerification(PcHelloStatus.OK, new PcHelloResult(uplinkPort, pcNonce, true));
+    }
+
+    /**
+     * Parses and authenticates a PC discovery message against the paired PSK.
+     * Rejects unauthenticated/legacy messages, invalid ports, or HMAC mismatches.
+     */
+    public static PcHelloResult parseAndVerifyPcHello(String msg, byte[] psk, byte[] expectedWatchNonce) {
+        PcHelloVerification ver = verifyPcHello(msg, psk, expectedWatchNonce);
+        return (ver.status == PcHelloStatus.OK) ? ver.result : null;
     }
 
     /**

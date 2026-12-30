@@ -833,11 +833,18 @@ inline std::string buildWifiPcHello(const std::array<uint8_t, WIFI_CRYPTO_KEY_LE
     return msg;
 }
 
-inline bool parseAndVerifyWifiWatchHello(const std::string& msg, const std::array<uint8_t, WIFI_CRYPTO_KEY_LEN>& psk,
-                                         std::array<uint8_t, WIFI_CRYPTO_HS_NONCE_LEN>& outWatchNonce) {
+enum class WifiHelloVerifyStatus : uint8_t {
+    Ok = 0,
+    Malformed = 1,
+    HmacMismatch = 2,
+};
+
+inline WifiHelloVerifyStatus verifyWifiWatchHello(const std::string& msg,
+                                                  const std::array<uint8_t, WIFI_CRYPTO_KEY_LEN>& psk,
+                                                  std::array<uint8_t, WIFI_CRYPTO_HS_NONCE_LEN>& outWatchNonce) {
     const size_t prefixLen = std::strlen(DISCOVER_WATCH_PREFIX);
     if (msg.size() <= prefixLen || msg.compare(0, prefixLen, DISCOVER_WATCH_PREFIX) != 0) {
-        return false;
+        return WifiHelloVerifyStatus::Malformed;
     }
     std::string rest = msg.substr(prefixLen);
     while (!rest.empty() && (rest.back() == '\r' || rest.back() == '\n' || rest.back() == ' ')) {
@@ -855,12 +862,12 @@ inline bool parseAndVerifyWifiWatchHello(const std::string& msg, const std::arra
         pos = colon + 1;
     }
     // Expected: [0]=batt, [1]=srKhz, [2]=v2, [3]=watchNonceHex, [4]=watchAuthHex
-    if (parts.size() != 5 || parts[2] != "v2") return false;
+    if (parts.size() != 5 || parts[2] != "v2") return WifiHelloVerifyStatus::Malformed;
     std::array<uint8_t, WIFI_CRYPTO_HS_NONCE_LEN> nonce{};
     uint8_t auth[WIFI_CRYPTO_HS_AUTH_LEN]{};
     if (!crypto_detail::fromHex(parts[3], nonce.data(), nonce.size()) ||
         !crypto_detail::fromHex(parts[4], auth, sizeof(auth))) {
-        return false;
+        return WifiHelloVerifyStatus::Malformed;
     }
     static constexpr char kLabel[] = "NOMI_HS_W2P_V1";
     uint8_t expectedMac[32]{};
@@ -868,15 +875,93 @@ inline bool parseAndVerifyWifiWatchHello(const std::string& msg, const std::arra
             psk.data(), psk.size(),
             {{reinterpret_cast<const uint8_t*>(kLabel), sizeof(kLabel) - 1}, {nonce.data(), nonce.size()}},
             expectedMac)) {
-        return false;
+        return WifiHelloVerifyStatus::Malformed;
     }
     bool ok = crypto_detail::constantTimeEqual(auth, expectedMac, WIFI_CRYPTO_HS_AUTH_LEN);
     crypto_detail::secureZero(expectedMac, sizeof(expectedMac));
     if (ok) {
         outWatchNonce = nonce;
+        return WifiHelloVerifyStatus::Ok;
     }
-    return ok;
+    return WifiHelloVerifyStatus::HmacMismatch;
 }
+
+inline bool parseAndVerifyWifiWatchHello(const std::string& msg, const std::array<uint8_t, WIFI_CRYPTO_KEY_LEN>& psk,
+                                         std::array<uint8_t, WIFI_CRYPTO_HS_NONCE_LEN>& outWatchNonce) {
+    return verifyWifiWatchHello(msg, psk, outWatchNonce) == WifiHelloVerifyStatus::Ok;
+}
+
+/**
+ * Tracks Wi-Fi discovery HMAC mismatch alerts per source IPv4 address (2 failures from the same
+ * source within 5 seconds) as a non-blocking diagnostic hint that auto-expires after a 15-second
+ * quiet window. Bounded to kMaxTrackedPeers so spoofed-source floods cannot grow memory unboundedly.
+ */
+class WifiKeyMismatchTracker {
+public:
+    static constexpr uint64_t kWindowMs = 5000ULL;
+    static constexpr uint64_t kExpireMs = 15000ULL;
+    static constexpr size_t kMaxTrackedPeers = 16;
+
+    /** Records an HMAC mismatch from sourceIpv4 at nowMs. Returns true if any mismatch hint is active. */
+    bool recordMismatch(uint32_t sourceIpv4, uint64_t nowMs) {
+        pruneExpired(nowMs);
+        auto it = std::find_if(peers_.begin(), peers_.end(),
+                               [sourceIpv4](const PeerEntry& entry) { return entry.sourceIpv4 == sourceIpv4; });
+        if (it != peers_.end()) {
+            if (nowMs >= it->lastMismatchMs && (nowMs - it->lastMismatchMs) <= kWindowMs) {
+                it->activeUntilMs = nowMs + kExpireMs;
+            }
+            it->lastMismatchMs = nowMs;
+        } else {
+            if (peers_.size() >= kMaxTrackedPeers) {
+                auto oldest =
+                    std::min_element(peers_.begin(), peers_.end(), [](const PeerEntry& a, const PeerEntry& b) {
+                        return a.lastMismatchMs < b.lastMismatchMs;
+                    });
+                if (oldest != peers_.end()) {
+                    peers_.erase(oldest);
+                }
+            }
+            peers_.push_back(PeerEntry{sourceIpv4, nowMs, 0ULL});
+        }
+        return isActive(nowMs);
+    }
+
+    /** Prunes expired peer entries. Returns true if active state transitioned from active to inactive. */
+    bool expireIfNeeded(uint64_t nowMs) {
+        bool hadActiveEntry = std::any_of(peers_.begin(), peers_.end(),
+                                          [](const PeerEntry& entry) { return entry.activeUntilMs > 0ULL; });
+        pruneExpired(nowMs);
+        return hadActiveEntry && !isActive(nowMs);
+    }
+
+    void reset() { peers_.clear(); }
+
+    bool isActive(uint64_t nowMs) const {
+        return std::any_of(peers_.begin(), peers_.end(),
+                           [nowMs](const PeerEntry& entry) { return entry.activeUntilMs > nowMs; });
+    }
+
+private:
+    struct PeerEntry {
+        uint32_t sourceIpv4 = 0;
+        uint64_t lastMismatchMs = 0;
+        uint64_t activeUntilMs = 0;
+    };
+
+    void pruneExpired(uint64_t nowMs) {
+        peers_.erase(std::remove_if(peers_.begin(), peers_.end(),
+                                    [nowMs](const PeerEntry& e) {
+                                        bool active = (e.activeUntilMs > nowMs);
+                                        bool recent =
+                                            (nowMs >= e.lastMismatchMs) && ((nowMs - e.lastMismatchMs) <= kWindowMs);
+                                        return !active && !recent;
+                                    }),
+                     peers_.end());
+    }
+
+    std::vector<PeerEntry> peers_;
+};
 
 class ReplayWindow {
 public:

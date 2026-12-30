@@ -216,6 +216,75 @@ void testSessionEncryptDecryptTamperReplayAndCounterGuard() {
     std::cout << "[PASS] Per-packet AES-256-GCM encrypt/decrypt, tamper, replay, and counter guard" << std::endl;
 }
 
+void testDiscoveryHmacMismatchClassificationAndTracker() {
+    std::array<uint8_t, WIFI_CRYPTO_KEY_LEN> pskA{};
+    std::array<uint8_t, WIFI_CRYPTO_KEY_LEN> pskB{};
+    for (size_t i = 0; i < WIFI_CRYPTO_KEY_LEN; ++i) {
+        pskA[i] = static_cast<uint8_t>(0x10 + i);
+        pskB[i] = static_cast<uint8_t>(0xA0 + i);
+    }
+    std::array<uint8_t, WIFI_CRYPTO_HS_NONCE_LEN> watchNonce{};
+    for (size_t i = 0; i < WIFI_CRYPTO_HS_NONCE_LEN; ++i) {
+        watchNonce[i] = static_cast<uint8_t>(0x30 + i);
+    }
+
+    const std::string validHello = buildWifiWatchHello(pskA, 82, watchNonce);
+    std::array<uint8_t, WIFI_CRYPTO_HS_NONCE_LEN> parsedNonce{};
+
+    // Matching PSK -> Ok
+    assert(verifyWifiWatchHello(validHello, pskA, parsedNonce) == WifiHelloVerifyStatus::Ok);
+    assert(parsedNonce == watchNonce);
+
+    // Structurally valid v2 hello signed with a different PSK -> HmacMismatch
+    parsedNonce.fill(0);
+    assert(verifyWifiWatchHello(validHello, pskB, parsedNonce) == WifiHelloVerifyStatus::HmacMismatch);
+    assert(!parseAndVerifyWifiWatchHello(validHello, pskB, parsedNonce));
+
+    // Malformed / legacy v1 / truncated / non-hex packets -> Malformed (never HmacMismatch)
+    assert(verifyWifiWatchHello("NOMI_MIC_WATCH:82:16", pskB, parsedNonce) == WifiHelloVerifyStatus::Malformed);
+    assert(verifyWifiWatchHello("NOMI_MIC_WATCH:82:16:v2:nothex:alsobad", pskB, parsedNonce) ==
+           WifiHelloVerifyStatus::Malformed);
+    assert(verifyWifiWatchHello("GARBAGE_PACKET", pskB, parsedNonce) == WifiHelloVerifyStatus::Malformed);
+
+    // Tracker requires 2 mismatches from the SAME source IP within 5000ms and auto-expires after 15s quiet window
+    WifiKeyMismatchTracker tracker;
+    constexpr uint32_t kPeerA = 0x0A000001u;
+    constexpr uint32_t kPeerB = 0x0A000002u;
+    assert(!tracker.isActive(1000));
+    // Single mismatch from peer A does not trigger
+    assert(!tracker.recordMismatch(kPeerA, 1000));
+    assert(!tracker.isActive(1000));
+    // Mismatch from a DIFFERENT peer B within 5s does NOT aggregate with peer A
+    assert(!tracker.recordMismatch(kPeerB, 2000));
+    assert(!tracker.isActive(2000));
+    // More than 5000ms later from peer A -> still only 1 recent mismatch
+    assert(!tracker.recordMismatch(kPeerA, 6001));
+    assert(!tracker.isActive(6001));
+    // Within 5000ms of previous mismatch from SAME peer A -> becomes active
+    assert(tracker.recordMismatch(kPeerA, 11001));
+    assert(tracker.isActive(11001));
+    // Remains active before quiet expiry (11001 + 15000 = 26001)
+    assert(!tracker.expireIfNeeded(26000));
+    assert(tracker.isActive(26000));
+    // Auto-expires cleanly after 15s quiet window
+    assert(tracker.expireIfNeeded(26001));
+    assert(!tracker.isActive(26001));
+    // Bounded peer capacity under spoofed-source flood does not falsely trigger
+    for (uint32_t i = 0; i < 32; ++i) {
+        assert(!tracker.recordMismatch(0xC0A80100u + i, 30000 + i));
+    }
+    assert(!tracker.isActive(30050));
+    // reset() clears active state immediately
+    assert(!tracker.recordMismatch(kPeerA, 40000));
+    assert(tracker.recordMismatch(kPeerA, 42000));
+    assert(tracker.isActive(42000));
+    tracker.reset();
+    assert(!tracker.isActive(42000));
+
+    std::cout << "[PASS] Discovery HMAC mismatch classification and source-IP-scoped auto-expiring tracker"
+              << std::endl;
+}
+
 #ifdef _WIN32
 void testDpapiRoundtrip() {
     wchar_t tempPath[MAX_PATH]{};
@@ -248,6 +317,7 @@ int main() {
     testPskFingerprint();
     testCrossLanguageWireInteropVector();
     testHandshakeAuth();
+    testDiscoveryHmacMismatchClassificationAndTracker();
     testSessionEncryptDecryptTamperReplayAndCounterGuard();
 #ifdef _WIN32
     testDpapiRoundtrip();
