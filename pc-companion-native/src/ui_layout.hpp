@@ -4,6 +4,8 @@
 #include "setup_logic.hpp"
 
 #include <algorithm>
+#include <cstdint>
+#include <cstdio>
 #include <cwctype>
 #include <map>
 #include <string>
@@ -37,6 +39,8 @@ struct WindowLayout {
     bool showBannerAdb = false;
     bool showBt = false;
     bool showWifi = false;
+    bool showWifiPairedControls = false;
+    bool showWifiUnpairedControls = false;
     bool showSpeaker = false;
     bool showSpeakerMeter = false;
     bool showLoopDevice = false;
@@ -79,6 +83,9 @@ struct WindowLayout {
     UiRect lblWifiPairStatus;
     UiRect btnWifiRotateKey;
     UiRect btnWifiUnpair;
+    UiRect edWifiPairCode;
+    UiRect btnWifiPairRefresh;
+    UiRect btnWifiPairConfirm;
 
     // Audio settings section
     UiRect lblAudioTitle;
@@ -173,7 +180,7 @@ inline ClampedWindowBounds clampWindowRectToWorkArea(int desiredX, int desiredY,
 
 inline WindowLayout computeWindowLayout(ModePref mode, bool duplexActive,
                                         const SetupBannerState& banner = SetupBannerState{},
-                                        bool localMonitorEnabled = false) {
+                                        bool localMonitorEnabled = false, bool wifiPaired = true) {
     WindowLayout lo;
     lo.showBanner = banner.visible;
     lo.bannerCollapsed = banner.visible && banner.collapsed;
@@ -181,6 +188,8 @@ inline WindowLayout computeWindowLayout(ModePref mode, bool duplexActive,
     lo.showBannerAdb = banner.visible && !banner.collapsed && banner.needAdb;
     lo.showBt = shouldShowBluetoothRow(mode);
     lo.showWifi = shouldShowWifiControls(mode);
+    lo.showWifiPairedControls = lo.showWifi && wifiPaired;
+    lo.showWifiUnpairedControls = lo.showWifi && !wifiPaired;
     lo.showSpeaker = shouldShowSpeakerControls(mode, duplexActive);
     lo.showSpeakerMeter = lo.showSpeaker;
     lo.showLoopDevice = shouldShowLoopDeviceRow(mode, duplexActive, localMonitorEnabled);
@@ -241,9 +250,15 @@ inline WindowLayout computeWindowLayout(ModePref mode, bool duplexActive,
         y += 34;
 
         lo.lblWifiPair = {18, y + 4, 96, 20};
-        lo.lblWifiPairStatus = {118, y + 4, 150, 20};
-        lo.btnWifiRotateKey = {274, y, 92, 24};
-        lo.btnWifiUnpair = {374, y, 92, 24};
+        if (lo.showWifiPairedControls) {
+            lo.lblWifiPairStatus = {118, y + 4, 150, 20};
+            lo.btnWifiRotateKey = {274, y, 92, 24};
+            lo.btnWifiUnpair = {374, y, 92, 24};
+        } else {
+            lo.edWifiPairCode = {118, y, 148, 24};
+            lo.btnWifiPairRefresh = {274, y, 92, 24};
+            lo.btnWifiPairConfirm = {374, y, 92, 24};
+        }
         y += 34;
     }
 
@@ -377,11 +392,129 @@ inline std::vector<std::wstring> formatBluetoothDeviceLabels(const std::vector<B
     return labels;
 }
 
+constexpr size_t kWifiPairingCodeLength = 6;
+constexpr size_t kMinWifiPairingCodeLength = kWifiPairingCodeLength;
+
+namespace detail {
+
+inline void wipeVolatile(void* ptr, size_t len) {
+    if (!ptr || len == 0) return;
+    volatile uint8_t* p = static_cast<volatile uint8_t*>(ptr);
+    for (size_t i = 0; i < len; ++i) {
+        p[i] = 0;
+    }
+}
+
+} // namespace detail
+
+inline std::wstring formatWifiPairingCodeDisplay(const std::string& sixDigits) {
+    std::wstring out;
+    out.reserve(sixDigits.size() + 1);
+    for (size_t i = 0; i < sixDigits.size(); ++i) {
+        if (i == 3 && sixDigits.size() == kWifiPairingCodeLength) {
+            out.push_back(L' ');
+        }
+        out.push_back(static_cast<wchar_t>(static_cast<unsigned char>(sixDigits[i])));
+    }
+    return out;
+}
+
+inline bool normalizeWifiPairingCodeInput(const std::wstring& raw, std::string& outNormalized) {
+    outNormalized.clear();
+    outNormalized.reserve(kWifiPairingCodeLength);
+    for (wchar_t wch : raw) {
+        if (std::iswspace(wch) || wch == L'-') {
+            continue;
+        }
+        if (wch < L'0' || wch > L'9') {
+            detail::wipeVolatile(outNormalized.data(), outNormalized.size());
+            outNormalized.clear();
+            return false;
+        }
+        outNormalized.push_back(static_cast<char>(wch));
+    }
+    if (outNormalized.size() != kWifiPairingCodeLength) {
+        detail::wipeVolatile(outNormalized.data(), outNormalized.size());
+        outNormalized.clear();
+        return false;
+    }
+    return true;
+}
+
+template <typename RngFn>
+inline bool generateRandomWifiPairingCodeDisplayWithRng(RngFn&& fillRandom, std::wstring& outDisplay) {
+    outDisplay.clear();
+    constexpr uint32_t kBound = 1000000u;
+    constexpr uint32_t kLimit = (0xFFFFFFFFu / kBound) * kBound;
+    constexpr int kMaxAttempts = 32;
+
+    uint32_t val = 0;
+    bool generated = false;
+    for (int attempt = 0; attempt < kMaxAttempts; ++attempt) {
+        uint8_t bytes[4]{};
+        if (!fillRandom(bytes, sizeof(bytes))) {
+            detail::wipeVolatile(bytes, sizeof(bytes));
+            return false;
+        }
+        uint32_t candidate = (static_cast<uint32_t>(bytes[0]) << 24) | (static_cast<uint32_t>(bytes[1]) << 16) |
+                             (static_cast<uint32_t>(bytes[2]) << 8) | static_cast<uint32_t>(bytes[3]);
+        detail::wipeVolatile(bytes, sizeof(bytes));
+        if (candidate < kLimit) {
+            val = candidate % kBound;
+            generated = true;
+            break;
+        }
+    }
+    if (!generated) {
+        return false;
+    }
+
+    char digits[7]{};
+    std::snprintf(digits, sizeof(digits), "%06u", val);
+    std::string raw(digits, kWifiPairingCodeLength);
+    outDisplay = formatWifiPairingCodeDisplay(raw);
+    detail::wipeVolatile(digits, sizeof(digits));
+    detail::wipeVolatile(raw.data(), raw.size());
+    return outDisplay.size() == kWifiPairingCodeLength + 1;
+}
+
+inline std::wstring formatWifiPairStatusLabel(bool wifiPaired, const std::wstring& wifiKeyIdHex,
+                                              const std::wstring& pendingPairingCodeDisplay = L"") {
+    if (!wifiPaired) {
+        return L"未配对";
+    }
+    if (!pendingPairingCodeDisplay.empty()) {
+        return L"配对码: " + pendingPairingCodeDisplay;
+    }
+    std::wstring shortId = (wifiKeyIdHex.size() > 8) ? wifiKeyIdHex.substr(0, 8) : wifiKeyIdHex;
+    return shortId.empty() ? L"已配对 (加密)" : (L"已配对 (" + shortId + L")");
+}
+
+inline bool shouldClearPendingWifiPairingCode(const EngineStatus& st) {
+    if (!st.wifiPaired) {
+        return true;
+    }
+    return st.connected &&
+           (st.activeTransport == ActiveTransport::WifiDuplex || st.activeTransport == ActiveTransport::WifiMic);
+}
+
+inline void applyPendingWifiPairingOverlay(EngineStatus& st, ModePref mode,
+                                           const std::wstring& pendingPairingCodeDisplay) {
+    if (st.connected || !st.wifiPaired || pendingPairingCodeDisplay.empty()) {
+        return;
+    }
+    if ((mode == ModePref::Wifi || mode == ModePref::WifiMic || mode == ModePref::Auto) && st.wifiError.empty()) {
+        st.transport = L"等待手表配对";
+        st.detail = L"正在等待手表输入配对码: " + pendingPairingCodeDisplay;
+    }
+}
+
 struct StatusCopyInput {
     bool usbConnected = false;
     bool wifiConnected = false;
     bool wifiDuplexActive = false;
     bool btConnected = false;
+    bool wifiPaired = false;
     ModePref mode = ModePref::Auto;
     bool adbReachable = false;
     bool adbMissing = false;
@@ -463,6 +596,10 @@ inline void populatePlainStatusCopy(const StatusCopyInput& in, EngineStatus& st)
     } else if (in.mode == ModePref::Wifi || in.mode == ModePref::WifiMic) {
         if (!in.wifiError.empty()) {
             st.detail = in.wifiError;
+        } else if (!in.wifiPaired) {
+            st.transport = L"Wi-Fi 未配对";
+            st.detail = L"请输入 6 位配对码（或插 USB 自动配对）";
+            st.diagnosticDetail = L"wifi-unpaired";
         } else {
             if (!in.wifiManualIp.empty()) {
                 st.detail =

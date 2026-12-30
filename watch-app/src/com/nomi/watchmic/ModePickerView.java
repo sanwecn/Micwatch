@@ -44,6 +44,8 @@ public class ModePickerView extends LinearLayout {
     private static final int CARD_BG = 0xFF12151A;
     private static final int CARD_STROKE = 0xFF343E4A;
     private static final int CARD_SEL_STROKE = 0xFFEAF4FF;
+    private static final int WARN_AMBER = 0xFFF0B050;
+    private static final int WARN_BADGE_BG = 0xFF2B2112;
     private static final int BLOUB_BLUE = 0xFF1F87FC;
     private static final int BLOUB_CHIP_BG = 0xFF10243E;
 
@@ -57,6 +59,7 @@ public class ModePickerView extends LinearLayout {
     static final int FOCUS_WIFI_UNPAIR = 6;
 
     private final View[] cards = new View[4];
+    private final TextView[] wifiPairBadges = new TextView[2];
     private final Mode[] modes = new Mode[]{Mode.USB, Mode.WIFI, Mode.WIFI_MIC, Mode.BLUETOOTH};
     private final ScrollView scrollView;
     private final LinearLayout contentContainer;
@@ -210,6 +213,7 @@ public class ModePickerView extends LinearLayout {
 
         DisplayMetrics dm = getResources().getDisplayMetrics();
         updateSafePadding(dm.widthPixels, dm.heightPixels);
+        updateWifiPairBadges();
         updateFocusStyles();
     }
 
@@ -306,12 +310,35 @@ public class ModePickerView extends LinearLayout {
         box.setMinimumHeight(dp(32f));
         box.setClickable(true);
 
+        LinearLayout titleRow = new LinearLayout(context);
+        titleRow.setOrientation(HORIZONTAL);
+        titleRow.setGravity(Gravity.CENTER_VERTICAL);
+
         TextView tvMain = new TextView(context);
         tvMain.setText(mode.label);
         tvMain.setTextColor(FG_PRIMARY);
         tvMain.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
         tvMain.setTypeface(Typeface.DEFAULT_BOLD);
-        box.addView(tvMain);
+        titleRow.addView(tvMain, new LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f));
+
+        if (mode == Mode.WIFI || mode == Mode.WIFI_MIC) {
+            TextView badge = new TextView(context);
+            badge.setText("需配对");
+            badge.setTextColor(WARN_AMBER);
+            badge.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9f);
+            badge.setTypeface(Typeface.DEFAULT_BOLD);
+            badge.setSingleLine(true);
+            badge.setGravity(Gravity.CENTER);
+            badge.setPadding(dp(5f), dp(1.5f), dp(5f), dp(1.5f));
+            GradientDrawable badgeBg = new GradientDrawable();
+            badgeBg.setCornerRadius(dpF(6f));
+            badgeBg.setColor(WARN_BADGE_BG);
+            badgeBg.setStroke(Math.max(1, dp(0.75f)), WARN_AMBER);
+            badge.setBackground(badgeBg);
+            titleRow.addView(badge, new LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT));
+            wifiPairBadges[mode == Mode.WIFI ? 0 : 1] = badge;
+        }
+        box.addView(titleRow, new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT));
 
         TextView tvSub = new TextView(context);
         tvSub.setText(subText);
@@ -361,7 +388,27 @@ public class ModePickerView extends LinearLayout {
         } else {
             this.wifiKeyIdShort = "";
         }
+        updateWifiPairBadges();
         updateWifiUnpairStyle();
+    }
+
+    boolean isWifiPairBadgeVisible(Mode mode) {
+        if (mode == Mode.WIFI && wifiPairBadges[0] != null) {
+            return wifiPairBadges[0].getVisibility() == View.VISIBLE;
+        }
+        if (mode == Mode.WIFI_MIC && wifiPairBadges[1] != null) {
+            return wifiPairBadges[1].getVisibility() == View.VISIBLE;
+        }
+        return false;
+    }
+
+    private void updateWifiPairBadges() {
+        int vis = wifiPaired ? View.GONE : View.VISIBLE;
+        for (TextView badge : wifiPairBadges) {
+            if (badge != null) {
+                badge.setVisibility(vis);
+            }
+        }
     }
 
     public void setSkin(Skin skin) {
