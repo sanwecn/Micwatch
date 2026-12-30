@@ -1,15 +1,24 @@
 package com.nomi.watchmic;
 
+import java.nio.ByteBuffer;
+import java.nio.CharBuffer;
+import java.nio.charset.CharacterCodingException;
+import java.nio.charset.CharsetDecoder;
+import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
 import java.security.GeneralSecurityException;
 import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.security.SecureRandom;
 import java.util.Arrays;
 import java.util.Locale;
 
 import javax.crypto.Cipher;
 import javax.crypto.Mac;
+import javax.crypto.SecretKey;
+import javax.crypto.SecretKeyFactory;
 import javax.crypto.spec.GCMParameterSpec;
+import javax.crypto.spec.PBEKeySpec;
 import javax.crypto.spec.SecretKeySpec;
 
 /**
@@ -22,6 +31,7 @@ import javax.crypto.spec.SecretKeySpec;
  */
 public final class WifiCrypto {
     private static final String HMAC_ALG = "HmacSHA256";
+    private static final String PBKDF2_ALG = "PBKDF2WithHmacSHA256";
     private static final String CIPHER_ALG = "AES/GCM/NoPadding";
     private static final String HANDSHAKE_VERSION = "v2";
 
@@ -64,28 +74,88 @@ public final class WifiCrypto {
         if (rawCode == null) {
             throw new IllegalArgumentException("Pairing code must not be null");
         }
-        StringBuilder norm = new StringBuilder();
+        char[] buf = new char[rawCode.length()];
+        int len = 0;
         for (int i = 0; i < rawCode.length(); i++) {
             char c = rawCode.charAt(i);
             if (!Character.isWhitespace(c) && c != '-') {
-                norm.append(Character.toUpperCase(c));
+                buf[len++] = Character.toUpperCase(c);
             }
         }
-        if (norm.length() < 6) {
+        if (len < 6) {
+            Arrays.fill(buf, '\0');
             throw new IllegalArgumentException("Pairing code too short (min 6 chars)");
         }
-        byte[] pass = norm.toString().getBytes(StandardCharsets.UTF_8);
+        char[] passChars = (len == buf.length) ? buf : Arrays.copyOf(buf, len);
         try {
-            return pbkdf2HmacSha256(pass, PAIR_CODE_SALT, PAIR_CODE_ITERATIONS, Protocol.WIFI_CRYPTO_KEY_LEN);
+            return pbkdf2HmacSha256Chars(
+                    passChars, PAIR_CODE_SALT, PAIR_CODE_ITERATIONS, Protocol.WIFI_CRYPTO_KEY_LEN);
         } finally {
-            Arrays.fill(pass, (byte) 0);
+            Arrays.fill(buf, '\0');
+            Arrays.fill(passChars, '\0');
         }
     }
 
     public static byte[] pbkdf2HmacSha256(byte[] password, byte[] salt, int iterations, int keyLen) {
-        if (iterations <= 0 || keyLen <= 0 || keyLen > 255 * 32) {
+        if (password == null || salt == null || iterations <= 0 || keyLen <= 0 || keyLen > 255 * 32) {
             throw new IllegalArgumentException("Invalid PBKDF2 parameters");
         }
+        if (salt.length > 0) {
+            char[] passChars = decodeUtf8IfValid(password);
+            if (passChars != null) {
+                try {
+                    return pbkdf2WithSecretKeyFactory(passChars, salt, iterations, keyLen);
+                } catch (NoSuchAlgorithmException e) {
+                    // Fall back to manual HMAC-SHA256 loop if PBKDF2WithHmacSHA256 provider is absent.
+                } catch (GeneralSecurityException e) {
+                    throw new IllegalStateException("PBKDF2-HMAC-SHA256 unavailable", e);
+                } finally {
+                    Arrays.fill(passChars, '\0');
+                }
+            }
+        }
+        return pbkdf2HmacSha256Mac(password, salt, iterations, keyLen);
+    }
+
+    private static byte[] pbkdf2HmacSha256Chars(char[] password, byte[] salt, int iterations, int keyLen) {
+        if (password == null || salt == null || iterations <= 0 || keyLen <= 0 || keyLen > 255 * 32) {
+            throw new IllegalArgumentException("Invalid PBKDF2 parameters");
+        }
+        if (salt.length > 0) {
+            try {
+                return pbkdf2WithSecretKeyFactory(password, salt, iterations, keyLen);
+            } catch (NoSuchAlgorithmException e) {
+                // Fall back to manual HMAC-SHA256 loop if PBKDF2WithHmacSHA256 provider is absent.
+            } catch (GeneralSecurityException e) {
+                throw new IllegalStateException("PBKDF2-HMAC-SHA256 unavailable", e);
+            }
+        }
+        byte[] passBytes = encodeUtf8(password);
+        try {
+            return pbkdf2HmacSha256Mac(passBytes, salt, iterations, keyLen);
+        } finally {
+            Arrays.fill(passBytes, (byte) 0);
+        }
+    }
+
+    static byte[] pbkdf2WithSecretKeyFactory(char[] password, byte[] salt, int iterations, int keyLen)
+            throws GeneralSecurityException {
+        SecretKeyFactory skf = SecretKeyFactory.getInstance(PBKDF2_ALG);
+        PBEKeySpec spec = new PBEKeySpec(password, salt, iterations, keyLen * 8);
+        try {
+            SecretKey key = skf.generateSecret(spec);
+            return key.getEncoded();
+        } finally {
+            spec.clearPassword();
+        }
+    }
+
+    static byte[] pbkdf2HmacSha256Mac(byte[] password, byte[] salt, int iterations, int keyLen) {
+        if (password == null || salt == null || iterations <= 0 || keyLen <= 0 || keyLen > 255 * 32) {
+            throw new IllegalArgumentException("Invalid PBKDF2 parameters");
+        }
+        byte[] u = new byte[32];
+        byte[] t = new byte[32];
         try {
             Mac mac = Mac.getInstance(HMAC_ALG);
             mac.init(new SecretKeySpec(password, HMAC_ALG));
@@ -98,14 +168,13 @@ public final class WifiCrypto {
                 blockIndex[1] = (byte) ((blk >>> 16) & 0xFF);
                 blockIndex[2] = (byte) ((blk >>> 8) & 0xFF);
                 blockIndex[3] = (byte) (blk & 0xFF);
-                mac.reset();
                 mac.update(salt);
                 mac.update(blockIndex);
-                byte[] u = mac.doFinal();
-                byte[] t = Arrays.copyOf(u, u.length);
+                mac.doFinal(u, 0);
+                System.arraycopy(u, 0, t, 0, u.length);
                 for (int it = 1; it < iterations; it++) {
-                    mac.reset();
-                    u = mac.doFinal(u);
+                    mac.update(u);
+                    mac.doFinal(u, 0);
                     for (int j = 0; j < t.length; j++) {
                         t[j] ^= u[j];
                     }
@@ -117,7 +186,51 @@ public final class WifiCrypto {
             return out;
         } catch (GeneralSecurityException e) {
             throw new IllegalStateException("PBKDF2-HMAC-SHA256 unavailable", e);
+        } finally {
+            Arrays.fill(u, (byte) 0);
+            Arrays.fill(t, (byte) 0);
         }
+    }
+
+    private static char[] decodeUtf8IfValid(byte[] bytes) {
+        boolean asciiOnly = true;
+        for (int i = 0; i < bytes.length; i++) {
+            if ((bytes[i] & 0x80) != 0) {
+                asciiOnly = false;
+                break;
+            }
+        }
+        if (asciiOnly) {
+            char[] chars = new char[bytes.length];
+            for (int i = 0; i < bytes.length; i++) {
+                chars[i] = (char) bytes[i];
+            }
+            return chars;
+        }
+        CharsetDecoder decoder = StandardCharsets.UTF_8.newDecoder()
+                .onMalformedInput(CodingErrorAction.REPORT)
+                .onUnmappableCharacter(CodingErrorAction.REPORT);
+        try {
+            CharBuffer cb = decoder.decode(ByteBuffer.wrap(bytes));
+            char[] chars = new char[cb.remaining()];
+            cb.get(chars);
+            if (cb.hasArray()) {
+                Arrays.fill(cb.array(), '\0');
+            }
+            return chars;
+        } catch (CharacterCodingException e) {
+            return null;
+        }
+    }
+
+    private static byte[] encodeUtf8(char[] chars) {
+        ByteBuffer bb = StandardCharsets.UTF_8.encode(CharBuffer.wrap(chars));
+        byte[] out = new byte[bb.remaining()];
+        bb.get(out);
+        if (bb.hasArray()) {
+            Arrays.fill(bb.array(), (byte) 0);
+        }
+        return out;
     }
 
     public static byte[] hmacSha256(byte[] key, byte[]... parts) {
