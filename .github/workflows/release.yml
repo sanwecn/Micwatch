@@ -159,25 +159,9 @@ jobs:
           distribution: temurin
           java-version: "17"
 
-      - name: Ensure Android SDK platform 28 is installed
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-          $sdkRoot = if ($env:ANDROID_SDK_ROOT) { $env:ANDROID_SDK_ROOT } else { $env:ANDROID_HOME }
-          if (-not $sdkRoot -or -not (Test-Path -LiteralPath $sdkRoot)) {
-            throw "Android SDK not found in ANDROID_SDK_ROOT or ANDROID_HOME."
-          }
-          $platform28Jar = Join-Path $sdkRoot "platforms\android-28\android.jar"
-          if (-not (Test-Path -LiteralPath $platform28Jar)) {
-            $sdkManager = (Get-ChildItem -Path $sdkRoot -Filter "sdkmanager.bat" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1).FullName
-            if (-not $sdkManager) {
-              throw "sdkmanager.bat not found under $sdkRoot"
-            }
-            Write-Host "Installing platforms;android-28 via sdkmanager..."
-            1..20 | ForEach-Object { "y" } | & $sdkManager --licenses | Out-Null
-            1..20 | ForEach-Object { "y" } | & $sdkManager "platforms;android-28"
-            if ($LASTEXITCODE -ne 0) { throw "sdkmanager failed to install platforms;android-28" }
-          }
+      - name: Set up Android SDK
+        id: setup-android-sdk
+        uses: ./.github/actions/setup-android-sdk
 
       - name: Decode release keystore to runner temp directory
         if: needs.preflight.outputs.dry_run != 'true'
@@ -234,13 +218,15 @@ jobs:
       - name: Verify APK signature
         if: needs.preflight.outputs.dry_run != 'true'
         shell: pwsh
+        env:
+          APKSIGNER_PATH: ${{ steps.setup-android-sdk.outputs.apksigner-path }}
         run: |
           $ErrorActionPreference = "Stop"
-          $sdkRoot = if ($env:ANDROID_SDK_ROOT) { $env:ANDROID_SDK_ROOT } else { $env:ANDROID_HOME }
-          $apkSigner = (Get-ChildItem -Path (Join-Path $sdkRoot "build-tools") -Filter "apksigner.bat" -Recurse | Select-Object -First 1).FullName
-          if (-not $apkSigner) {
-            throw "apksigner.bat not found under $sdkRoot"
+          $apkSigner = $env:APKSIGNER_PATH
+          if ([string]::IsNullOrWhiteSpace($apkSigner) -or -not (Test-Path -LiteralPath $apkSigner -PathType Leaf)) {
+            throw "Pinned apksigner.bat not found at: $apkSigner"
           }
+          Write-Host "Verifying APK signature with: $apkSigner"
           $verifyOutput = & $apkSigner verify --verbose --print-certs "watch-app/build/NomiWatchMic.apk" 2>&1
           $verifyOutput | ForEach-Object { Write-Host $_ }
           if ($LASTEXITCODE -ne 0) { throw "apksigner verify failed" }
