@@ -3,6 +3,7 @@
 #include "adb_path.hpp"
 #include "config.hpp"
 #include "diagnostics.hpp"
+#include "i18n.hpp"
 #include "protocol.hpp"
 #include "win32_text_file_utils.hpp"
 
@@ -14,6 +15,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <ctime>
+#include <cwctype>
 #include <deque>
 #include <functional>
 #include <iterator>
@@ -41,7 +43,58 @@ constexpr const char* kTelemetryDataSource = "micwatch-telemetry";
 constexpr const char* kTelemetrySchemaName = "micwatch.telemetry.snapshot.v1";
 constexpr const char* kTelemetryDescription =
     "Micwatch rolling operational telemetry snapshot (Wear OS watch + Windows PC companion, PII-free)";
-constexpr const char* kDefaultStitchWorkspaceId = "99e359e4-4724-4360-bb4c-0edc1726944e";
+
+enum class UploadStatus : uint8_t {
+    Updated = 0,
+    Created = 1,
+    CliMissing = 2,
+    Unauthenticated = 3,
+    MissingWorkspaceId = 4,
+    UploadFailed = 5,
+};
+
+inline std::wstring trimTelemetryWorkspaceId(const std::wstring& workspaceId) {
+    size_t start = 0;
+    while (start < workspaceId.size() && std::iswspace(workspaceId[start])) {
+        ++start;
+    }
+    size_t end = workspaceId.size();
+    while (end > start && std::iswspace(workspaceId[end - 1])) {
+        --end;
+    }
+    return workspaceId.substr(start, end - start);
+}
+
+inline bool shouldShowDevTelemetryUi(bool cliDevFlag, const std::wstring& telemetryWorkspaceId) {
+    return cliDevFlag || !trimTelemetryWorkspaceId(telemetryWorkspaceId).empty();
+}
+
+inline bool hasDevTelemetryCliFlag(const std::vector<std::wstring>& args) {
+    for (size_t i = 1; i < args.size(); ++i) {
+        if (args[i] == L"--dev-telemetry") {
+            return true;
+        }
+    }
+    return false;
+}
+
+inline StrId telemetryUploadStatusStrId(UploadStatus status) {
+    switch (status) {
+    case UploadStatus::Updated:
+        return StrId::TrayTelemetryUpdatedBody;
+    case UploadStatus::Created:
+        return StrId::TrayTelemetryCreatedBody;
+    case UploadStatus::CliMissing:
+        return StrId::TrayTelemetryCliMissingBody;
+    case UploadStatus::Unauthenticated:
+        return StrId::TrayTelemetryUnauthenticatedBody;
+    case UploadStatus::MissingWorkspaceId:
+        return StrId::TrayTelemetryMissingWorkspaceBody;
+    case UploadStatus::UploadFailed:
+    default:
+        return StrId::TrayTelemetryUploadFailedBody;
+    }
+}
 
 inline const char* activeTransportTelemetryName(ActiveTransport t) {
     switch (t) {
@@ -937,7 +990,7 @@ public:
 
     struct UploadResult {
         bool uploaded = false;
-        std::wstring detail;
+        UploadStatus status = UploadStatus::UploadFailed;
     };
 
     StitchTelemetryUploader() = default;
@@ -1091,9 +1144,24 @@ private:
                 continue;
             }
 
+            const std::wstring effectiveWorkspace = trimTelemetryWorkspaceId(workspaceId);
+            if (effectiveWorkspace.empty()) {
+                result.status = UploadStatus::MissingWorkspaceId;
+                if (diag) {
+                    diag->record(DiagSeverity::Warn, L"TELEMETRY", L"STITCH_WORKSPACE_MISSING",
+                                 L"Saved locally; set telemetry_workspace_id in config.ini to push to Loop", 60000ULL);
+                }
+                if (periodicDue && !force) {
+                    std::lock_guard<std::mutex> lk(mtx_);
+                    policy_.onPeriodicTickHandled(GetTickCount64(), false);
+                }
+                if (force && onManualDone) onManualDone(result);
+                continue;
+            }
+
             StitchCliLocation cli = locateStitchCli();
             if (!cli.valid()) {
-                result.detail = L"未检测到本地 Stitch CLI，遥测快照已保存在本地";
+                result.status = UploadStatus::CliMissing;
                 if (diag) {
                     diag->record(DiagSeverity::Warn, L"TELEMETRY", L"STITCH_CLI_MISSING",
                                  L"Saved locally; install @google/stitch to push to Loop", 60000ULL);
@@ -1106,7 +1174,6 @@ private:
                 continue;
             }
 
-            std::wstring effectiveWorkspace = workspaceId.empty() ? utf8ToWide(kDefaultStitchWorkspaceId) : workspaceId;
             std::wstring payloadWide = utf8ToWide(payloadJson);
 
             auto invokeStitch = [&](bool isEdit, const std::wstring& ctxId, DWORD& code, std::string& out) -> bool {
@@ -1157,17 +1224,18 @@ private:
                         onContextIdSaved(returnedIdW);
                     }
                 }
-                result.detail = usedEdit ? L"已刷新 Stitch Loop 遥测快照" : L"已创建并上传 Stitch Loop 遥测快照";
+                result.status = usedEdit ? UploadStatus::Updated : UploadStatus::Created;
                 if (diag) {
                     diag->record(DiagSeverity::Info, L"TELEMETRY",
-                                 usedEdit ? L"LOOP_CONTEXT_UPDATED" : L"LOOP_CONTEXT_CREATED", result.detail);
+                                 usedEdit ? L"LOOP_CONTEXT_UPDATED" : L"LOOP_CONTEXT_CREATED",
+                                 usedEdit ? L"Updated Stitch Loop telemetry snapshot"
+                                          : L"Created and uploaded Stitch Loop telemetry snapshot");
                 }
             } else {
                 bool likelyAuth = (stdoutStr.find("UNAUTHENTICATED") != std::string::npos ||
                                    stdoutStr.find("stitch login") != std::string::npos ||
                                    stdoutStr.find("Not authenticated") != std::string::npos);
-                result.detail = likelyAuth ? L"Stitch CLI 尚未登录（请先运行 stitch login），快照已保存在本地"
-                                           : L"Stitch Loop 上传失败，快照已保存在本地";
+                result.status = likelyAuth ? UploadStatus::Unauthenticated : UploadStatus::UploadFailed;
                 if (diag) {
                     diag->record(DiagSeverity::Warn, L"TELEMETRY",
                                  likelyAuth ? L"STITCH_UNAUTHENTICATED" : L"LOOP_UPLOAD_FAILED",

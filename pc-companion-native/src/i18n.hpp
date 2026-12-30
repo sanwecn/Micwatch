@@ -155,6 +155,12 @@ enum class StrId : size_t {
     TrayMenuPushTelemetry,
     TrayTelemetryUploadedTitle,
     TrayTelemetryHintTitle,
+    TrayTelemetryUpdatedBody,
+    TrayTelemetryCreatedBody,
+    TrayTelemetryCliMissingBody,
+    TrayTelemetryUnauthenticatedBody,
+    TrayTelemetryMissingWorkspaceBody,
+    TrayTelemetryUploadFailedBody,
     TrayMenuExit,
 
     // Diagnostics export
@@ -456,6 +462,15 @@ inline constexpr StrEntry kStrTable[static_cast<size_t>(StrId::Count)] = {
     {L"Push Telemetry to Loop Now", L"立即推送遥测到 Loop"},
     {L"Micwatch Telemetry Uploaded", L"Micwatch 遥测已上传"},
     {L"Micwatch Telemetry Notice", L"Micwatch 遥测提示"},
+    {L"Updated Stitch Loop telemetry snapshot.", L"已刷新 Stitch Loop 遥测快照"},
+    {L"Created and uploaded Stitch Loop telemetry snapshot.", L"已创建并上传 Stitch Loop 遥测快照"},
+    {L"Local Stitch CLI was not found. Telemetry snapshot saved locally.",
+     L"未检测到本地 Stitch CLI，遥测快照已保存在本地"},
+    {L"Stitch CLI is not signed in (run \"stitch login\" first). Snapshot saved locally.",
+     L"Stitch CLI 尚未登录（请先运行 stitch login），快照已保存在本地"},
+    {L"No telemetry_workspace_id configured in config.ini. Snapshot saved locally.",
+     L"未在 config.ini 中配置 telemetry_workspace_id，快照已保存在本地"},
+    {L"Stitch Loop upload failed. Snapshot saved locally.", L"Stitch Loop 上传失败，快照已保存在本地"},
     {L"Exit", L"退出"},
 
     // Diagnostics export
