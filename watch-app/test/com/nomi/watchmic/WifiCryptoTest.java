@@ -31,6 +31,7 @@ public class WifiCryptoTest {
         TestSupport.resetPassed();
         testHkdfRfc5869Vector1();
         testPairingCodeDerivationAndFingerprintParity();
+        testPbkdf2EdgeCasesAndFallbackParity();
         testHandshakeAuthentication();
         testPacketEncryptionTamperAndReplay();
         testCounterExhaustionGuard();
@@ -73,6 +74,81 @@ public class WifiCryptoTest {
             threw = true;
         }
         TestSupport.assertTrue("short pairing code rejected", threw);
+
+        boolean nullThrew = false;
+        try {
+            WifiCrypto.derivePskFromPairingCode(null);
+        } catch (IllegalArgumentException e) {
+            nullThrew = true;
+        }
+        TestSupport.assertTrue("null pairing code rejected", nullThrew);
+    }
+
+    private static void testPbkdf2EdgeCasesAndFallbackParity() throws Exception {
+        // 1. Multi-block output (keyLen > 32) parity between public API, SecretKeyFactory, and Mac fallback
+        byte[] asciiPass = "password".getBytes(StandardCharsets.US_ASCII);
+        byte[] salt = "salt".getBytes(StandardCharsets.US_ASCII);
+        for (int keyLen : new int[]{16, 32, 48, 64, 75}) {
+            byte[] viaPublic = WifiCrypto.pbkdf2HmacSha256(asciiPass, salt, 2048, keyLen);
+            byte[] viaSkf = WifiCrypto.pbkdf2WithSecretKeyFactory("password".toCharArray(), salt, 2048, keyLen);
+            byte[] viaMac = WifiCrypto.pbkdf2HmacSha256Mac(asciiPass, salt, 2048, keyLen);
+            TestSupport.assertTrue("PBKDF2 output length " + keyLen, viaPublic.length == keyLen);
+            TestSupport.assertBytesEquals("PBKDF2 public vs SecretKeyFactory parity (len=" + keyLen + ")",
+                    viaSkf, viaPublic);
+            TestSupport.assertBytesEquals("PBKDF2 SecretKeyFactory vs Mac fallback parity (len=" + keyLen + ")",
+                    viaMac, viaSkf);
+        }
+
+        // 2. Valid multibyte UTF-8 password parity between SecretKeyFactory and Mac fallback
+        String utf8Str = "pass-\u00e9-\u4e2d\u6587-\ud83d\ude80";
+        byte[] utf8Bytes = utf8Str.getBytes(StandardCharsets.UTF_8);
+        byte[] utf8Public = WifiCrypto.pbkdf2HmacSha256(utf8Bytes, salt, 1000, 48);
+        byte[] utf8Skf = WifiCrypto.pbkdf2WithSecretKeyFactory(utf8Str.toCharArray(), salt, 1000, 48);
+        byte[] utf8Mac = WifiCrypto.pbkdf2HmacSha256Mac(utf8Bytes, salt, 1000, 48);
+        TestSupport.assertBytesEquals("PBKDF2 UTF-8 public vs SecretKeyFactory parity", utf8Skf, utf8Public);
+        TestSupport.assertBytesEquals("PBKDF2 UTF-8 SecretKeyFactory vs Mac fallback parity", utf8Mac, utf8Skf);
+
+        // 3. Non-UTF-8 raw byte password must route to Mac fallback without UTF-8 replacement corruption
+        byte[] nonUtf8A = new byte[]{(byte) 0xFF, (byte) 0xFE, (byte) 0x80, 0x01};
+        byte[] nonUtf8B = new byte[]{(byte) 0xFF, (byte) 0xFD, (byte) 0x80, 0x01};
+        byte[] rawPublicA = WifiCrypto.pbkdf2HmacSha256(nonUtf8A, salt, 100, 40);
+        byte[] rawMacA = WifiCrypto.pbkdf2HmacSha256Mac(nonUtf8A, salt, 100, 40);
+        byte[] rawPublicB = WifiCrypto.pbkdf2HmacSha256(nonUtf8B, salt, 100, 40);
+        TestSupport.assertBytesEquals("non-UTF-8 raw password matches Mac fallback", rawMacA, rawPublicA);
+        TestSupport.assertTrue("distinct non-UTF-8 raw passwords do not collide via replacement char",
+                !Arrays.equals(rawPublicA, rawPublicB));
+
+        // 4. Empty salt must route cleanly to Mac fallback (PBEKeySpec rejects empty salt)
+        byte[] emptySalt = new byte[0];
+        byte[] emptySaltPublic = WifiCrypto.pbkdf2HmacSha256(asciiPass, emptySalt, 100, 40);
+        byte[] emptySaltMac = WifiCrypto.pbkdf2HmacSha256Mac(asciiPass, emptySalt, 100, 40);
+        TestSupport.assertBytesEquals("empty salt matches Mac fallback", emptySaltMac, emptySaltPublic);
+
+        // 5. Golden vector parity between derivePskFromPairingCode and Mac fallback
+        byte[] pairSalt = "NomiWatchMic-WiFi-PairCode-v1".getBytes(StandardCharsets.US_ASCII);
+        byte[] goldenViaDerive = WifiCrypto.derivePskFromPairingCode("AB12-CD34");
+        byte[] goldenViaMac = WifiCrypto.pbkdf2HmacSha256Mac(
+                "AB12CD34".getBytes(StandardCharsets.US_ASCII), pairSalt, 100_000, Protocol.WIFI_CRYPTO_KEY_LEN);
+        TestSupport.assertBytesEquals("derivePskFromPairingCode matches Mac fallback", goldenViaMac, goldenViaDerive);
+
+        // 6. Invalid parameter rejection
+        assertPbkdf2Rejects("null password", null, salt, 100, 32);
+        assertPbkdf2Rejects("null salt", asciiPass, null, 100, 32);
+        assertPbkdf2Rejects("zero iterations", asciiPass, salt, 0, 32);
+        assertPbkdf2Rejects("negative iterations", asciiPass, salt, -1, 32);
+        assertPbkdf2Rejects("zero keyLen", asciiPass, salt, 100, 0);
+        assertPbkdf2Rejects("negative keyLen", asciiPass, salt, 100, -16);
+        assertPbkdf2Rejects("oversized keyLen", asciiPass, salt, 100, 255 * 32 + 1);
+    }
+
+    private static void assertPbkdf2Rejects(String label, byte[] password, byte[] salt, int iterations, int keyLen) {
+        boolean threw = false;
+        try {
+            WifiCrypto.pbkdf2HmacSha256(password, salt, iterations, keyLen);
+        } catch (IllegalArgumentException e) {
+            threw = true;
+        }
+        TestSupport.assertTrue("pbkdf2HmacSha256 rejects " + label, threw);
     }
 
     private static void testHandshakeAuthentication() {

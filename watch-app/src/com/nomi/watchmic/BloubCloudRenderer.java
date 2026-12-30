@@ -157,17 +157,14 @@ final class BloubCloudRenderer {
         return local;
     }
 
-    private static float peakPerBaseRadius() {
-        float speakPeak = CLOUD_MAX_EXTENT * SPEAK_PEAK_BODY_SCALE * SPEAK_PEAK_WIDTH_FACTOR * PEAK_RING_EXPAND
-                + SPEAK_MAX_BODY_OFFSET_FRAC;
-        float sleepPeak = CLOUD_MAX_EXTENT * SLEEP_BODY_SCALE * SLEEP_WIDTH_FACTOR
-                + SLEEP_MAX_BODY_OFFSET_FRAC;
-        return Math.max(speakPeak, sleepPeak);
-    }
+    private static final float PEAK_PER_BASE_RADIUS = Math.max(
+            CLOUD_MAX_EXTENT * SPEAK_PEAK_BODY_SCALE * SPEAK_PEAK_WIDTH_FACTOR * PEAK_RING_EXPAND
+                    + SPEAK_MAX_BODY_OFFSET_FRAC,
+            CLOUD_MAX_EXTENT * SLEEP_BODY_SCALE * SLEEP_WIDTH_FACTOR
+                    + SLEEP_MAX_BODY_OFFSET_FRAC);
 
     static float computeBaseRadius(int w, int h, boolean isRound) {
         if (w <= 0 || h <= 0) return 0f;
-        float peakPerBaseR = peakPerBaseRadius();
         float avail;
         if (isRound) {
             float maxShiftY = MAX_OLED_DRIFT_Y_PX + h * CENTER_Y_SHIFT_FRAC;
@@ -180,19 +177,18 @@ final class BloubCloudRenderer {
         }
         if (avail <= 0f) return 0f;
         float desired = Math.min(w, h) * DEFAULT_BASE_RADIUS_FRACTION;
-        float bounded = avail / peakPerBaseR;
+        float bounded = avail / PEAK_PER_BASE_RADIUS;
         return Math.min(desired, bounded);
     }
 
     static float computePeakAuraExtentPx(float baseR, int h, boolean isRound) {
         if (baseR <= 0f || h <= 0) return 0f;
-        float peakPerBaseR = peakPerBaseRadius();
         if (isRound) {
             float maxShiftY = MAX_OLED_DRIFT_Y_PX + h * CENTER_Y_SHIFT_FRAC;
             float radialDrift = (float) Math.hypot(MAX_OLED_DRIFT_X_PX, maxShiftY);
-            return baseR * peakPerBaseR + radialDrift + AURA_STROKE_PAD_PX;
+            return baseR * PEAK_PER_BASE_RADIUS + radialDrift + AURA_STROKE_PAD_PX;
         }
-        return baseR * peakPerBaseR + MAX_OLED_DRIFT_X_PX + AURA_STROKE_PAD_PX;
+        return baseR * PEAK_PER_BASE_RADIUS + MAX_OLED_DRIFT_X_PX + AURA_STROKE_PAD_PX;
     }
 
     // Reusable paints & scratch geometry (0 allocations in render loop)
@@ -218,6 +214,26 @@ final class BloubCloudRenderer {
     private float spriteHalfW = 0f;
     private float spriteHalfH = 0f;
     private float cachedRadius = -1f;
+
+    // Cached display geometry (skip computeBaseRadius & ensureCloudSprites on invariant frames)
+    private int cachedW = -1;
+    private int cachedH = -1;
+    private boolean cachedIsRound = false;
+    private float cachedBaseR = 0f;
+
+    // Cached 3D gaze tangent-plane basis vectors (recomputed only when yaw/pitch/roll change)
+    private float cachedYawDeg = Float.NaN;
+    private float cachedPitchDeg = Float.NaN;
+    private float cachedRollDeg = Float.NaN;
+    private float cachedSy;
+    private float cachedSp;
+    private float cachedCp;
+    private float cachedRightX;
+    private float cachedRightY;
+    private float cachedDownX;
+    private float cachedDownY;
+    private float cachedFaceDx;
+    private float cachedFaceDy;
 
     BloubCloudRenderer() {
         bodySpriteAddPaint.setXfermode(new PorterDuffXfermode(PorterDuff.Mode.ADD));
@@ -318,30 +334,45 @@ final class BloubCloudRenderer {
             float blinkClose,
             float haloPhase) {
 
-        float baseR = computeBaseRadius(w, h, isRound);
-        if (baseR <= 0f) return;
-        ensureCloudSprites(baseR);
+        if (w <= 0 || h <= 0) return;
+        if (w != cachedW || h != cachedH || isRound != cachedIsRound) {
+            float computedR = computeBaseRadius(w, h, isRound);
+            if (computedR <= 0f) return;
+            cachedW = w;
+            cachedH = h;
+            cachedIsRound = isRound;
+            cachedBaseR = computedR;
+            ensureCloudSprites(computedR);
+        }
+        float baseR = cachedBaseR;
 
         float cx = w * 0.5f + driftX;
         float cy = h * 0.485f + driftY;
 
         // ===== 1. Bloub body stance: squash-and-stretch, lean, grounded pivot =====
         float breathe = (float) Math.sin(tSec * 1.65);
-        float slowSway = (float) Math.sin(tSec * 0.95);
+
+        // Sleepy relaxed settle (from sleep.ts: squash +0.11, turn -8.5 deg)
+        float slowSway = 0f;
+        float sleepBreath = 0f;
+        if (sleepBlend > 0f) {
+            slowSway = (float) Math.sin(tSec * 0.95);
+            sleepBreath = (float) Math.sin(tSec * 1.35);
+        }
 
         // Waiting-to-connect "think" motion (gentle upward look & slow sway)
         float thinkFactor = 1f - connectBlend;
-        float thinkSway = (float) Math.sin(tSec * 1.15);
+        float thinkSway = thinkFactor > 0f ? (float) Math.sin(tSec * 1.15) : 0f;
 
         // Active voice "listen/speak" bounce (lively elastic squash & scale lift)
         float voiceLevel = audioBlend * smoothLevel;
-        float voiceBounce = audioBlend * (float) Math.sin(haloPhase * 1.35f) * (0.014f + 0.028f * smoothLevel);
+        float voiceBounce = audioBlend > 0f
+                ? audioBlend * (float) Math.sin(haloPhase * 1.35f) * (0.014f + 0.028f * smoothLevel)
+                : 0f;
 
-        // Wave-hello celebratory hop on connect
-        float hopWave = waveBlend > 0.01f ? (float) Math.abs(Math.sin(tSec * 7.5)) * waveBlend : 0f;
-
-        // Sleepy relaxed settle (from sleep.ts: squash +0.11, turn -8.5 deg)
-        float sleepBreath = (float) Math.sin(tSec * 1.35);
+        // Wave-hello celebratory hop on connect (compute sine once and reuse for turn)
+        float waveSin = waveBlend > 0f ? (float) Math.sin(tSec * 7.5) : 0f;
+        float hopWave = waveBlend > 0.01f ? Math.abs(waveSin) * waveBlend : 0f;
 
         float bodySquash =
                 -0.012f * breathe
@@ -363,7 +394,7 @@ final class BloubCloudRenderer {
                 + (-3.5f - 3.0f * voiceLevel) * audioBlend
                 + (thinkSway * 5.2f) * thinkFactor
                 + (-8.2f + 1.5f * slowSway) * sleepBlend
-                + ((float) Math.sin(tSec * 7.5) * 6.5f) * waveBlend;
+                + (waveSin * 6.5f) * waveBlend;
 
         float bodyOffsetX =
                 baseR * (
@@ -555,22 +586,41 @@ final class BloubCloudRenderer {
         // Blink vertical open factor (Bloub smooth eyelid shut)
         float open = 1.0f - blinkClose * 0.88f;
 
-        // Compute Bloub tangent-plane basis vectors
-        float yr = (float) Math.toRadians(yawDeg);
-        float pr = (float) Math.toRadians(pitchDeg);
-        float rr = (float) Math.toRadians(rollDeg);
-        float sy = (float) Math.sin(yr), cyRad = (float) Math.cos(yr);
-        float sp = (float) Math.sin(pr), cp = (float) Math.cos(pr);
-        float sr = (float) Math.sin(rr), cr = (float) Math.cos(rr);
+        // Compute Bloub tangent-plane basis vectors (cached across invariant gaze frames)
+        if (yawDeg != cachedYawDeg || pitchDeg != cachedPitchDeg || rollDeg != cachedRollDeg) {
+            cachedYawDeg = yawDeg;
+            cachedPitchDeg = pitchDeg;
+            cachedRollDeg = rollDeg;
 
-        float rightX = cyRad * cr + sy * sp * sr;
-        float rightY = cp * sr;
-        float downX = (sy * sp * cr - cyRad * sr) * PROJECTION_WEIGHT;
-        float downY = PROJECTION_WEIGHT * cp * cr + FRONT_WEIGHT;
+            float yr = (float) Math.toRadians(yawDeg);
+            float pr = (float) Math.toRadians(pitchDeg);
+            float rr = (float) Math.toRadians(rollDeg);
+            float sy = (float) Math.sin(yr), cyRad = (float) Math.cos(yr);
+            float sp = (float) Math.sin(pr), cp = (float) Math.cos(pr);
+            float sr = (float) Math.sin(rr), cr = (float) Math.cos(rr);
 
-        // Projected face center displacement along cloud's safe travel envelope
-        float faceDx = sy * cp * CLOUD_TRAVEL_X * 0.62f;
-        float faceDy = -sp * CLOUD_TRAVEL_Y * 0.62f;
+            cachedSy = sy;
+            cachedSp = sp;
+            cachedCp = cp;
+            cachedRightX = cyRad * cr + sy * sp * sr;
+            cachedRightY = cp * sr;
+            cachedDownX = (sy * sp * cr - cyRad * sr) * PROJECTION_WEIGHT;
+            cachedDownY = PROJECTION_WEIGHT * cp * cr + FRONT_WEIGHT;
+
+            // Projected face center displacement along cloud's safe travel envelope
+            cachedFaceDx = sy * cp * CLOUD_TRAVEL_X * 0.62f;
+            cachedFaceDy = -sp * CLOUD_TRAVEL_Y * 0.62f;
+        }
+
+        float sy = cachedSy;
+        float sp = cachedSp;
+        float cp = cachedCp;
+        float rightX = cachedRightX;
+        float rightY = cachedRightY;
+        float downX = cachedDownX;
+        float downY = cachedDownY;
+        float faceDx = cachedFaceDx;
+        float faceDy = cachedFaceDy;
         float halfGap = Math.max(rightX * gap, 0.34f) * 0.5f;
 
         // Fit scale inside cloud silhouette when gazing strongly to the edge

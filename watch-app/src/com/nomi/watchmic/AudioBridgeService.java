@@ -78,7 +78,7 @@ import java.util.concurrent.atomic.AtomicReference;
  *   stop-broadcast-on-connect, reusable DatagramPacket (zero GC), seq ordering, DTX on mute/echo-interlock.
  * - Mode 3 (Bluetooth Pure Mic): Classic BT RFCOMM SPP, 16kHz / 20ms frames, DTX on mute.
  *
- * DSP: Exact sample-rate-calibrated 80Hz HPF + single-pass short[] AGC + fast Pade tanh limiter.
+ * DSP: Exact sample-rate-calibrated 80Hz HPF + single-pass short[] AGC + PCM16 tanh LUT limiter.
  */
 public class AudioBridgeService extends Service {
     private static final String TAG = "NomiAudioBridge";
@@ -97,6 +97,23 @@ public class AudioBridgeService extends Service {
     static final float MIC_GAIN_MIN = 6.0f;
     static final float MIC_GAIN_MAX = 50.0f;
     static final long SPEAKER_VOLUME_CACHE_IDLE_REFRESH_MS = 5000L;
+
+    // 2049-entry (4 KiB) PCM16 tanh lookup table covering [-3.0f, 3.0f]
+    private static final int TANH_LUT_SIZE = 2049;
+    private static final int TANH_LUT_MAX_IDX = TANH_LUT_SIZE - 1;
+    private static final int TANH_LUT_MID = TANH_LUT_MAX_IDX / 2;
+    private static final float TANH_LUT_LIMIT = 3.0f;
+    private static final float TANH_LUT_SCALE = TANH_LUT_MID / TANH_LUT_LIMIT;
+    private static final short[] TANH_LUT = new short[TANH_LUT_SIZE];
+
+    static {
+        TANH_LUT[0] = -32767;
+        TANH_LUT[TANH_LUT_MAX_IDX] = 32767;
+        for (int i = 1; i < TANH_LUT_MAX_IDX; i++) {
+            double x = (i - TANH_LUT_MID) * (TANH_LUT_LIMIT / (double) TANH_LUT_MID);
+            TANH_LUT[i] = (short) Math.round(Math.tanh(x) * 32767.0);
+        }
+    }
 
     static final long WAKE_LOCK_TIMEOUT_MS = 5L * 60L * 1000L;
     static final long WAKE_LOCK_RENEW_INTERVAL_MS = 2L * 60L * 1000L;
@@ -121,6 +138,7 @@ public class AudioBridgeService extends Service {
         default void onWifiPairingChanged(boolean paired, String keyIdHex) {}
         default void onWifiDuplexChanged(boolean duplexActive) {}
         default void onWifiKeyMismatchHint(boolean active) {}
+        default void onSpeakerVolumeChanged(float volume01) {}
     }
 
     public class LocalBinder extends Binder {
@@ -235,6 +253,7 @@ public class AudioBridgeService extends Service {
     private int pendingSpeakerDeltaSinceIdle = 0;
     private boolean speakerVolumeApplyScheduled = false;
     private boolean speakerVolumeRefreshNeeded = false;
+    private boolean speakerVolumeHudNotifyPending = false;
     private long lastSpeakerVolumeActivityMs = 0L;
     private int savedAudioMode = AudioManager.MODE_NORMAL;
     private boolean savedSpeakerphone = false;
@@ -534,60 +553,56 @@ public class AudioBridgeService extends Service {
         return setMicGain(micGain + delta);
     }
 
+    /**
+     * Adjusts speaker volume for a rotary crown step without performing AudioManager Binder IPCs
+     * on the calling thread.
+     *
+     * When the in-memory volume cache is fresh, computes the clamped volume immediately for
+     * instant HUD display (returning the current boundary value at min/max while skipping
+     * redundant setStreamVolume calls) and coalesces background writes onto controlExecutor.
+     *
+     * When the cache is cold or stale (after the idle refresh window), defers to controlExecutor
+     * to read the real system volume, apply the accumulated delta, and push the exact resulting
+     * volume to the HUD via BridgeCallback.onSpeakerVolumeChanged(float).
+     *
+     * @return normalized speaker volume [0..1] when immediately available from a fresh cache,
+     *         or Float.NaN while an asynchronous refresh is in flight (or service is destroying).
+     */
     public float adjustSpeakerVolume(int direction) {
         if (audioManager == null) return 0.5f;
-        float changedVol = adjustSpeakerVolumeIfChanged(direction);
-        if (!Float.isNaN(changedVol)) {
-            return changedVol;
-        }
-        synchronized (speakerVolumeLock) {
-            int max = Math.max(1, cachedSpeakerMaxVolume);
-            return Math.max(0, Math.min(max, cachedSpeakerVolume)) / (float) max;
-        }
-    }
-
-    /**
-     * Computes the next clamped speaker volume in memory for immediate HUD display and
-     * coalesces AudioManager.setStreamVolume calls onto controlExecutor.
-     * Performs zero AudioManager Binder IPCs on the calling thread.
-     *
-     * @return normalized speaker volume [0..1] if changed, or Float.NaN if unchanged/clamped
-     *         or if AudioManager is unavailable.
-     */
-    public float adjustSpeakerVolumeIfChanged(int direction) {
-        if (audioManager == null) return Float.NaN;
+        if (destroying.get() || controlExecutor.isShutdown()) return Float.NaN;
         int delta = (direction > 0) ? 1 : -1;
         long now = clockElapsedMs();
         boolean shouldSubmit = false;
-        float result = Float.NaN;
+        float result;
 
         synchronized (speakerVolumeLock) {
-            int max = Math.max(1, cachedSpeakerMaxVolume);
-            int cur = Math.max(0, Math.min(max, cachedSpeakerVolume));
             boolean stale = !speakerVolumeCacheValid
+                    || speakerVolumeRefreshNeeded
                     || (now - lastSpeakerVolumeActivityMs) >= speakerVolumeIdleRefreshMs;
-            if (stale) {
-                speakerVolumeRefreshNeeded = true;
-            }
             lastSpeakerVolumeActivityMs = now;
 
-            int next = Math.max(0, Math.min(max, cur + delta));
-            if (next != cur) {
-                cachedSpeakerVolume = next;
-                pendingSpeakerVolume = next;
-                if (speakerVolumeRefreshNeeded) {
-                    pendingSpeakerDeltaSinceIdle += delta;
-                }
-                result = next / (float) max;
-                if (!speakerVolumeApplyScheduled) {
-                    speakerVolumeApplyScheduled = true;
-                    shouldSubmit = true;
-                }
-            } else if (speakerVolumeRefreshNeeded) {
+            if (stale) {
+                speakerVolumeRefreshNeeded = true;
                 pendingSpeakerDeltaSinceIdle += delta;
+                speakerVolumeHudNotifyPending = true;
+                result = Float.NaN;
                 if (!speakerVolumeApplyScheduled) {
                     speakerVolumeApplyScheduled = true;
                     shouldSubmit = true;
+                }
+            } else {
+                int max = Math.max(1, cachedSpeakerMaxVolume);
+                int cur = Math.max(0, Math.min(max, cachedSpeakerVolume));
+                int next = Math.max(0, Math.min(max, cur + delta));
+                result = next / (float) max;
+                if (next != cur) {
+                    cachedSpeakerVolume = next;
+                    pendingSpeakerVolume = next;
+                    if (!speakerVolumeApplyScheduled) {
+                        speakerVolumeApplyScheduled = true;
+                        shouldSubmit = true;
+                    }
                 }
             }
         }
@@ -596,6 +611,14 @@ public class AudioBridgeService extends Service {
             submitSpeakerVolumeDrain();
         }
         return result;
+    }
+
+    public float getCachedSpeakerVolumeNormalized() {
+        synchronized (speakerVolumeLock) {
+            if (!speakerVolumeCacheValid) return Float.NaN;
+            int max = Math.max(1, cachedSpeakerMaxVolume);
+            return Math.max(0, Math.min(max, cachedSpeakerVolume)) / (float) max;
+        }
     }
 
     void scheduleSpeakerVolumeCacheRefresh() {
@@ -620,6 +643,7 @@ public class AudioBridgeService extends Service {
                 pendingSpeakerVolume = -1;
                 pendingSpeakerDeltaSinceIdle = 0;
                 speakerVolumeRefreshNeeded = false;
+                speakerVolumeHudNotifyPending = false;
             }
             return;
         }
@@ -631,6 +655,7 @@ public class AudioBridgeService extends Service {
                 pendingSpeakerVolume = -1;
                 pendingSpeakerDeltaSinceIdle = 0;
                 speakerVolumeRefreshNeeded = false;
+                speakerVolumeHudNotifyPending = false;
             }
         }
     }
@@ -646,6 +671,7 @@ public class AudioBridgeService extends Service {
                     pendingSpeakerVolume = -1;
                     pendingSpeakerDeltaSinceIdle = 0;
                     speakerVolumeRefreshNeeded = false;
+                    speakerVolumeHudNotifyPending = false;
                     return;
                 }
                 if (speakerVolumeRefreshNeeded) {
@@ -670,6 +696,7 @@ public class AudioBridgeService extends Service {
                     pendingSpeakerVolume = -1;
                     pendingSpeakerDeltaSinceIdle = 0;
                     speakerVolumeRefreshNeeded = false;
+                    speakerVolumeHudNotifyPending = false;
                 }
                 return;
             }
@@ -679,6 +706,8 @@ public class AudioBridgeService extends Service {
                 int max = Math.max(1, am.getStreamMaxVolume(stream));
                 int actualCur = Math.max(0, Math.min(max, am.getStreamVolume(stream)));
                 long now = clockElapsedMs();
+                final boolean notifyHud;
+                final float hudVolume;
                 synchronized (speakerVolumeLock) {
                     cachedSpeakerMaxVolume = max;
                     speakerVolumeCacheValid = true;
@@ -686,10 +715,14 @@ public class AudioBridgeService extends Service {
                     lastAppliedSpeakerVolume = actualCur;
                     int delta = pendingSpeakerDeltaSinceIdle;
                     pendingSpeakerDeltaSinceIdle = 0;
+                    notifyHud = speakerVolumeHudNotifyPending;
+                    speakerVolumeHudNotifyPending = false;
+                    int target = Math.max(0, Math.min(max, actualCur + delta));
                     if (delta != 0) {
-                        int target = Math.max(0, Math.min(max, actualCur + delta));
                         cachedSpeakerVolume = target;
-                        pendingSpeakerVolume = target;
+                        if (target != actualCur) {
+                            pendingSpeakerVolume = target;
+                        }
                         lastSpeakerVolumeActivityMs = now;
                     } else if (pendingSpeakerVolume < 0) {
                         cachedSpeakerVolume = actualCur;
@@ -698,6 +731,10 @@ public class AudioBridgeService extends Service {
                         cachedSpeakerVolume = Math.max(0, Math.min(max, cachedSpeakerVolume));
                         pendingSpeakerVolume = Math.max(0, Math.min(max, pendingSpeakerVolume));
                     }
+                    hudVolume = cachedSpeakerVolume / (float) max;
+                }
+                if (notifyHud && !destroying.get()) {
+                    notifySpeakerVolumeChanged(hudVolume);
                 }
                 continue;
             }
@@ -2607,7 +2644,7 @@ public class AudioBridgeService extends Service {
     }
 
     /**
-     * Sample-rate-calibrated 80Hz HPF + smooth AGC + fast Pade rational tanh soft-limiter.
+     * Sample-rate-calibrated 80Hz HPF + smooth AGC + PCM16 tanh lookup-table soft-limiter.
      * Writes little-endian PCM16 directly into dst[dstOffset..], zero per-frame allocations.
      */
     float processShortsToLeBytes(short[] src, int samples, byte[] dst, int dstOffset, float baseGain, float postScale) {
@@ -2657,23 +2694,33 @@ public class AudioBridgeService extends Service {
         if (ambientNoiseFloor < 0.0003f) ambientNoiseFloor = 0.0003f;
         else if (ambientNoiseFloor > 0.015f) ambientNoiseFloor = 0.015f;
 
+        final short[] lut = TANH_LUT;
+        final float lutGain = effGain * TANH_LUT_SCALE;
+        final float lutMid = TANH_LUT_MID + 0.5f;
         int o = dstOffset;
-        for (int s = 0; s < samples; s++) {
-            float x = hpBuf[s] * effGain;
-            // Fast Pade approximation of tanh(x): exact within 0.004, ~10x faster than Math.tanh on ARMv7
-            float limited;
-            if (x >= 3.0f) limited = 1.0f;
-            else if (x <= -3.0f) limited = -1.0f;
-            else {
-                float x2 = x * x;
-                limited = x * (27.0f + x2) / (27.0f + 9.0f * x2);
+        if (postScale == 1.0f) {
+            for (int s = 0; s < samples; s++) {
+                int idx = Math.max(0, Math.min(TANH_LUT_MAX_IDX, (int) (hpBuf[s] * lutGain + lutMid)));
+                int outS = lut[idx];
+                dst[o++] = (byte) (outS & 0xFF);
+                dst[o++] = (byte) ((outS >> 8) & 0xFF);
             }
-            limited *= postScale;
-            int outS = (int) (limited * 32767.0f);
-            if (outS > 32767) outS = 32767;
-            else if (outS < -32768) outS = -32768;
-            dst[o++] = (byte) (outS & 0xFF);
-            dst[o++] = (byte) ((outS >> 8) & 0xFF);
+        } else if (postScale >= -1.0f && postScale <= 1.0f) {
+            for (int s = 0; s < samples; s++) {
+                int idx = Math.max(0, Math.min(TANH_LUT_MAX_IDX, (int) (hpBuf[s] * lutGain + lutMid)));
+                int outS = (int) (lut[idx] * postScale);
+                dst[o++] = (byte) (outS & 0xFF);
+                dst[o++] = (byte) ((outS >> 8) & 0xFF);
+            }
+        } else {
+            for (int s = 0; s < samples; s++) {
+                int idx = Math.max(0, Math.min(TANH_LUT_MAX_IDX, (int) (hpBuf[s] * lutGain + lutMid)));
+                int outS = (int) (lut[idx] * postScale);
+                if (outS > 32767) outS = 32767;
+                else if (outS < -32768) outS = -32768;
+                dst[o++] = (byte) (outS & 0xFF);
+                dst[o++] = (byte) ((outS >> 8) & 0xFF);
+            }
         }
 
         // Visual energy derived strictly from pre-AGC SNR excess above ambient noise floor (zero extra DSP)
@@ -2777,6 +2824,11 @@ public class AudioBridgeService extends Service {
         this.localWifiIp = normalized;
         BridgeCallback cb = callback;
         if (cb != null) cb.onLocalIpChanged(normalized);
+    }
+
+    private void notifySpeakerVolumeChanged(float volume01) {
+        BridgeCallback cb = callback;
+        if (cb != null) cb.onSpeakerVolumeChanged(volume01);
     }
 
     private void notifyBridgeError(BridgeError error, boolean recoverable) {

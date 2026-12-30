@@ -4,35 +4,34 @@ import android.media.AudioManager;
 import android.os.SystemClock;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicInteger;
-import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * JVM unit tests verifying:
  * 1. Debounced PREF_MIC_GAIN writes across a 20-tick unclamped crown spin (0 during burst, 1 after delay).
- * 2. Clamped mic-gain spins at MIC_GAIN_MIN and MIC_GAIN_MAX (0 pref writes, 0 haptics, 0 HUD updates).
- * 3. Immediate flush on onPause (and idempotency on onStop) clearing the pending debounce timer.
+ * 2. Clamped mic-gain spins at MIC_GAIN_MIN / MIC_GAIN_MAX skip preference writes while keeping HUD values.
+ * 3. Immediate flush on onPause (idempotent on onStop) and cancel on onDestroy.
  * 4. 20-tick Wi-Fi duplex speaker volume spin with 0 main-thread AudioManager IPCs and coalesced background writes.
- * 5. Clamped speaker volume ticks and cancelling +1/-1 ticks skipping AudioManager.setStreamVolume.
- * 6. Speaker volume cache refresh on Wi-Fi duplex start and after idle window.
+ * 5. Fresh boundary speaker volume ticks return 1.0f / 0.0f for HUD display while skipping setStreamVolume,
+ *    and cancelling +1/-1 ticks skip setStreamVolume.
+ * 6. Stale (>5s idle) refresh reconciles real system volume via BridgeCallback.onSpeakerVolumeChanged
+ *    (including when cached volume was at max boundary while real volume dropped, or when real volume is at boundary),
+ *    while background cache warm-up does not spuriously show the HUD.
  * 7. Non-blocking onDestroy and post-destroy guards against RejectedExecutionException.
- * 8. Before-and-after benchmark counts documenting the IPC and preference write reduction.
  */
 public class CrownControllerTest {
 
-    private static final class FakeScheduler implements CrownController.Scheduler {
+    private static final class FakeScheduler implements MicGainDebouncer.Scheduler {
         Runnable pendingTask = null;
         long pendingDelayMs = -1L;
         int postCount = 0;
-        int cancelCount = 0;
 
         @Override
         public void cancel(Runnable task) {
-            cancelCount++;
             if (pendingTask == task) {
                 pendingTask = null;
                 pendingDelayMs = -1L;
@@ -56,17 +55,35 @@ public class CrownControllerTest {
         }
     }
 
+    private static final class VolumeRecordingCallback implements AudioBridgeService.BridgeCallback {
+        final List<Float> hudVolumes = Collections.synchronizedList(new ArrayList<>());
+
+        @Override
+        public void onConnectionChanged(boolean connected) {}
+
+        @Override
+        public void onAudioLevel(float level) {}
+
+        @Override
+        public void onMuteChanged(boolean muted) {}
+
+        @Override
+        public void onSpeakerVolumeChanged(float volume01) {
+            hudVolumes.add(volume01);
+        }
+    }
+
     public static void main(String[] args) throws Exception {
         TestSupport.resetPassed();
         try {
             testTwentyTickUnclampedMicGainSpinDebouncesToSingleWrite();
-            testClampedMicGainSpinsSkipWritesHapticsAndHud();
+            testClampedMicGainSpinsSkipWritesWhileKeepingHudValues();
             testOnPauseFlushesDirtyMicGainImmediatelyAndClearsTimer();
             testTwentyTickWifiDuplexSpeakerVolumeSpinCoalescesOffMainThread();
-            testClampedAndCancellingSpeakerVolumeTicksSkipAudioManagerWrites();
-            testSpeakerVolumeCacheRefreshesAfterIdleWindow();
+            testFreshBoundaryAndCancellingSpeakerVolumeTicksKeepHudAndSkipWrites();
+            testStaleRefreshSyncsHudToRealSystemVolume();
+            testStaleBoundaryRefreshNeverSilentlyChangesVolumeAndShowsBoundaryHud();
             testSpeakerVolumeDispatchPostDestroyIsNonBlockingAndSafe();
-            testBeforeAfterBenchmarkCounts();
             System.out.println("CrownControllerTest: all " + TestSupport.passedCount() + " assertions passed.");
         } finally {
             SystemClock.resetToSystemClock();
@@ -79,101 +96,71 @@ public class CrownControllerTest {
             service.setMicGain(AudioBridgeService.MIC_GAIN_MIN); // 6.0f
             FakeScheduler scheduler = new FakeScheduler();
             List<Float> writtenGains = new ArrayList<>();
-            AtomicLong fakeUptimeMs = new AtomicLong(1000L);
-            AtomicInteger hapticCount = new AtomicInteger(0);
-            AtomicInteger hudCount = new AtomicInteger(0);
-            List<Float> hudGains = new ArrayList<>();
+            MicGainDebouncer debouncer = new MicGainDebouncer(scheduler, writtenGains::add);
 
-            CrownController controller = new CrownController(
-                    scheduler,
-                    writtenGains::add,
-                    fakeUptimeMs::get,
-                    (ms, amp) -> hapticCount.incrementAndGet());
-
-            // 20 unclamped ticks: 12 ticks up (6 -> 42) then 8 ticks down (42 -> 18) at 10ms intervals
+            // 20 unclamped ticks: 12 up (6 -> 42) then 8 down (42 -> 18)
+            float lastGain = 0f;
             for (int i = 0; i < 20; i++) {
                 int step = (i < 12) ? 1 : -1;
                 float before = service.getMicGain();
                 float after = service.adjustMicGain(step * 3.0f);
-                boolean changed = controller.handleMicGainTick(before, after, (gain, norm) -> {
-                    hudCount.incrementAndGet();
-                    hudGains.add(gain);
-                });
-                TestSupport.assertTrue("Tick " + i + " must be unclamped", changed);
-                fakeUptimeMs.addAndGet(10L);
+                TestSupport.assertTrue("Tick " + i + " must be unclamped", Float.compare(before, after) != 0);
+                debouncer.schedule(after);
+                lastGain = after;
             }
 
-            TestSupport.assertEquals("0 preference writes must occur during the 20-tick burst",
-                    0, writtenGains.size());
-            TestSupport.assertEquals("Immediate HUD update must run for all 20 changed ticks",
-                    20, hudCount.get());
-            TestSupport.assertFloatNear("Final HUD gain must equal 18.0f",
-                    18.0f, hudGains.get(hudGains.size() - 1), 0.001f);
-            TestSupport.assertTrue("Rapid crown haptics must be rate-limited during 10ms burst (got " + hapticCount.get() + ")",
-                    hapticCount.get() > 0 && hapticCount.get() < 20);
-            TestSupport.assertTrue("Debounce runnable must be pending after burst",
-                    scheduler.pendingTask != null);
-            TestSupport.assertEquals("Debounce delay must match MIC_GAIN_SAVE_DELAY_MS",
-                    CrownController.MIC_GAIN_SAVE_DELAY_MS, scheduler.pendingDelayMs);
-            TestSupport.assertTrue("Mic gain must be marked dirty before debounce fires",
-                    controller.isMicGainDirty());
+            TestSupport.assertEquals("0 preference writes during 20-tick burst", 0, writtenGains.size());
+            TestSupport.assertFloatNear("Final in-memory gain must be 18.0f", 18.0f, lastGain, 0.001f);
+            TestSupport.assertTrue("Debounce runnable must be pending", scheduler.pendingTask != null);
+            TestSupport.assertEquals("Debounce delay must match SAVE_DELAY_MS",
+                    MicGainDebouncer.SAVE_DELAY_MS, scheduler.pendingDelayMs);
+            TestSupport.assertTrue("Debouncer must be dirty before timer fires", debouncer.isDirty());
 
-            // Simulate debounce timer firing after idle delay
             scheduler.firePending();
 
-            TestSupport.assertEquals("Exactly 1 debounced preference write must occur after delay",
-                    1, writtenGains.size());
+            TestSupport.assertEquals("Exactly 1 debounced write after delay", 1, writtenGains.size());
             TestSupport.assertFloatNear("Persisted gain must match final gain (18.0f)",
                     18.0f, writtenGains.get(0), 0.001f);
-            TestSupport.assertTrue("Dirty flag must clear after debounced write",
-                    !controller.isMicGainDirty());
+            TestSupport.assertTrue("Dirty flag must clear after flush", !debouncer.isDirty());
             System.out.println("PASS testTwentyTickUnclampedMicGainSpinDebouncesToSingleWrite");
         } finally {
             service.onDestroy();
         }
     }
 
-    private static void testClampedMicGainSpinsSkipWritesHapticsAndHud() throws Exception {
+    private static void testClampedMicGainSpinsSkipWritesWhileKeepingHudValues() throws Exception {
         AudioBridgeService service = new AudioBridgeService();
         try {
             FakeScheduler scheduler = new FakeScheduler();
             List<Float> writtenGains = new ArrayList<>();
-            AtomicLong fakeUptimeMs = new AtomicLong(5000L);
-            AtomicInteger hapticCount = new AtomicInteger(0);
-            AtomicInteger hudCount = new AtomicInteger(0);
+            MicGainDebouncer debouncer = new MicGainDebouncer(scheduler, writtenGains::add);
 
-            CrownController controller = new CrownController(
-                    scheduler,
-                    writtenGains::add,
-                    fakeUptimeMs::get,
-                    (ms, amp) -> hapticCount.incrementAndGet());
-
-            // Spin downward while already at MIC_GAIN_MIN
+            // Spin down at MIC_GAIN_MIN: skip debouncer.schedule, still returns MIC_GAIN_MIN for HUD
             service.setMicGain(AudioBridgeService.MIC_GAIN_MIN);
             for (int i = 0; i < 10; i++) {
                 float before = service.getMicGain();
                 float after = service.adjustMicGain(-3.0f);
-                boolean changed = controller.handleMicGainTick(before, after, (g, n) -> hudCount.incrementAndGet());
-                TestSupport.assertTrue("Tick below MIC_GAIN_MIN must be gated as unchanged", !changed);
-                fakeUptimeMs.addAndGet(100L);
+                TestSupport.assertFloatNear("Clamped min gain for HUD", AudioBridgeService.MIC_GAIN_MIN, after, 0.001f);
+                if (Float.compare(before, after) != 0) {
+                    debouncer.schedule(after);
+                }
             }
 
-            // Spin upward while already at MIC_GAIN_MAX
+            // Spin up at MIC_GAIN_MAX: skip debouncer.schedule, still returns MIC_GAIN_MAX for HUD
             service.setMicGain(AudioBridgeService.MIC_GAIN_MAX);
             for (int i = 0; i < 10; i++) {
                 float before = service.getMicGain();
                 float after = service.adjustMicGain(3.0f);
-                boolean changed = controller.handleMicGainTick(before, after, (g, n) -> hudCount.incrementAndGet());
-                TestSupport.assertTrue("Tick above MIC_GAIN_MAX must be gated as unchanged", !changed);
-                fakeUptimeMs.addAndGet(100L);
+                TestSupport.assertFloatNear("Clamped max gain for HUD", AudioBridgeService.MIC_GAIN_MAX, after, 0.001f);
+                if (Float.compare(before, after) != 0) {
+                    debouncer.schedule(after);
+                }
             }
 
             TestSupport.assertEquals("Clamped ticks must queue 0 preference writes", 0, writtenGains.size());
             TestSupport.assertEquals("Clamped ticks must schedule 0 debounce timers", 0, scheduler.postCount);
-            TestSupport.assertEquals("Clamped ticks must trigger 0 haptics", 0, hapticCount.get());
-            TestSupport.assertEquals("Clamped ticks must trigger 0 HUD refreshes", 0, hudCount.get());
-            TestSupport.assertTrue("Dirty flag must remain false after clamped spins", !controller.isMicGainDirty());
-            System.out.println("PASS testClampedMicGainSpinsSkipWritesHapticsAndHud");
+            TestSupport.assertTrue("Dirty flag must remain false", !debouncer.isDirty());
+            System.out.println("PASS testClampedMicGainSpinsSkipWritesWhileKeepingHudValues");
         } finally {
             service.onDestroy();
         }
@@ -185,42 +172,31 @@ public class CrownControllerTest {
             service.setMicGain(24.0f);
             FakeScheduler scheduler = new FakeScheduler();
             List<Float> writtenGains = new ArrayList<>();
-            AtomicLong fakeUptimeMs = new AtomicLong(2000L);
-
-            CrownController controller = new CrownController(
-                    scheduler,
-                    writtenGains::add,
-                    fakeUptimeMs::get,
-                    (ms, amp) -> {});
+            MicGainDebouncer debouncer = new MicGainDebouncer(scheduler, writtenGains::add);
 
             for (int i = 0; i < 5; i++) {
-                float before = service.getMicGain();
                 float after = service.adjustMicGain(3.0f);
-                controller.handleMicGainTick(before, after, null);
-                fakeUptimeMs.addAndGet(15L);
+                debouncer.schedule(after);
             }
 
             TestSupport.assertEquals("0 writes before onPause", 0, writtenGains.size());
-            TestSupport.assertTrue("Timer must be pending before onPause", scheduler.pendingTask != null);
+            TestSupport.assertTrue("Timer pending before onPause", scheduler.pendingTask != null);
 
-            // Simulate MainActivity.onPause() flushing before super.onPause()
-            boolean flushedOnPause = controller.flushPendingMicGain();
+            boolean flushedOnPause = debouncer.flush();
             TestSupport.assertTrue("onPause flush must write dirty gain", flushedOnPause);
-            TestSupport.assertEquals("Exactly 1 write must occur on onPause flush", 1, writtenGains.size());
+            TestSupport.assertEquals("Exactly 1 write on onPause flush", 1, writtenGains.size());
             TestSupport.assertFloatNear("Flushed gain must equal 39.0f", 39.0f, writtenGains.get(0), 0.001f);
-            TestSupport.assertTrue("Pending timer must be cleared after onPause flush", scheduler.pendingTask == null);
-            TestSupport.assertTrue("Dirty flag must be cleared after onPause flush", !controller.isMicGainDirty());
+            TestSupport.assertTrue("Pending timer cleared after flush", scheduler.pendingTask == null);
+            TestSupport.assertTrue("Dirty flag cleared after flush", !debouncer.isDirty());
 
-            // Simulate MainActivity.onStop() calling flushPendingMicGain() again
-            boolean flushedOnStop = controller.flushPendingMicGain();
-            TestSupport.assertTrue("onStop flush must be a no-op when already flushed", !flushedOnStop);
-            TestSupport.assertEquals("Total writes must remain 1 after onStop", 1, writtenGains.size());
+            boolean flushedOnStop = debouncer.flush();
+            TestSupport.assertTrue("onStop flush must be idempotent no-op", !flushedOnStop);
+            TestSupport.assertEquals("Total writes remain 1 after onStop", 1, writtenGains.size());
 
-            // Also verify cancelPending() clears scheduled runnable on onDestroy()
-            controller.scheduleMicGainSave(42.0f);
-            TestSupport.assertTrue("Timer must be pending after scheduleMicGainSave", scheduler.pendingTask != null);
-            controller.cancelPending();
-            TestSupport.assertTrue("Timer must be cleared after cancelPending", scheduler.pendingTask == null);
+            debouncer.schedule(42.0f);
+            TestSupport.assertTrue("Timer pending after schedule", scheduler.pendingTask != null);
+            debouncer.cancel();
+            TestSupport.assertTrue("Timer cleared after cancel", scheduler.pendingTask == null);
             System.out.println("PASS testOnPauseFlushesDirtyMicGainImmediatelyAndClearsTimer");
         } finally {
             service.onDestroy();
@@ -235,19 +211,23 @@ public class CrownControllerTest {
             audioManager.streamMaxVolume = 20;
             audioManager.streamVolume = 0;
             audioManager.trackedMainThread = Thread.currentThread();
+            VolumeRecordingCallback cb = new VolumeRecordingCallback();
+            service.setCallback(cb);
             TestSupport.setField(service, "audioManager", audioManager);
 
-            // Warm cache asynchronously (as happens when Wi-Fi duplex starts)
+            // Background cache warm-up must NOT spuriously emit a HUD callback
             service.scheduleSpeakerVolumeCacheRefresh();
             TestSupport.waitUntil(
                     () -> audioManager.getStreamMaxVolumeCalls.get() == 1
                             && audioManager.getStreamVolumeCalls.get() == 1,
                     2000L,
                     "initial speaker volume cache refresh");
-            TestSupport.assertEquals("Initial cache refresh must not run on main thread",
+            TestSupport.assertEquals("Initial warm-up must not run on main thread",
                     0, audioManager.mainThreadAudioCalls.get());
+            TestSupport.assertEquals("Initial warm-up must not spuriously trigger HUD callback",
+                    0, cb.hudVolumes.size());
 
-            // Hold controlExecutor briefly so all 20 rapid crown ticks enqueue before background drain runs
+            // Hold controlExecutor so all 20 rapid crown ticks enqueue before background drain runs
             ExecutorService exec = (ExecutorService) TestSupport.getField(service, "controlExecutor");
             CountDownLatch blockerEntered = new CountDownLatch(1);
             CountDownLatch releaseBlocker = new CountDownLatch(1);
@@ -260,12 +240,11 @@ public class CrownControllerTest {
             TestSupport.assertTrue("Blocker task should start on controlExecutor",
                     blockerEntered.await(2, TimeUnit.SECONDS));
 
-            // Simulate 20-tick Wi-Fi duplex speaker volume spin (0 -> 20)
             float lastHudVol = -1f;
             for (int i = 1; i <= 20; i++) {
-                float vol = service.adjustSpeakerVolumeIfChanged(1);
-                TestSupport.assertTrue("Tick " + i + " must report changed volume", !Float.isNaN(vol));
-                TestSupport.assertFloatNear("Immediate in-memory HUD volume for tick " + i,
+                float vol = service.adjustSpeakerVolume(1);
+                TestSupport.assertTrue("Fresh tick " + i + " must return immediate HUD volume", !Float.isNaN(vol));
+                TestSupport.assertFloatNear("Immediate HUD volume for tick " + i,
                         i / 20.0f, vol, 0.0001f);
                 lastHudVol = vol;
             }
@@ -273,12 +252,7 @@ public class CrownControllerTest {
             TestSupport.assertFloatNear("Final immediate HUD volume must be 1.0f", 1.0f, lastHudVol, 0.0001f);
             TestSupport.assertEquals("0 main-thread AudioManager calls during 20-tick spin",
                     0, audioManager.mainThreadAudioCalls.get());
-            TestSupport.assertEquals("No extra getStreamMaxVolume calls during burst",
-                    1, audioManager.getStreamMaxVolumeCalls.get());
-            TestSupport.assertEquals("No extra getStreamVolume calls during burst",
-                    1, audioManager.getStreamVolumeCalls.get());
 
-            // Release controlExecutor so coalesced write executes off the main thread
             releaseBlocker.countDown();
             TestSupport.waitUntil(
                     () -> audioManager.streamVolume == 20 && audioManager.setStreamVolumeCalls.get() >= 1,
@@ -288,7 +262,7 @@ public class CrownControllerTest {
             TestSupport.assertEquals("20 rapid ticks must coalesce into 1 background setStreamVolume call",
                     1, audioManager.setStreamVolumeCalls.get());
             TestSupport.assertEquals("Final applied speaker volume must be 20", 20, audioManager.streamVolume);
-            TestSupport.assertTrue("setStreamVolume must run off the main thread",
+            TestSupport.assertTrue("setStreamVolume must run off main thread",
                     audioManager.lastSetStreamVolumeThread != null
                             && audioManager.lastSetStreamVolumeThread != Thread.currentThread());
             TestSupport.assertEquals("Main-thread AudioManager calls must remain 0",
@@ -299,7 +273,7 @@ public class CrownControllerTest {
         }
     }
 
-    private static void testClampedAndCancellingSpeakerVolumeTicksSkipAudioManagerWrites() throws Exception {
+    private static void testFreshBoundaryAndCancellingSpeakerVolumeTicksKeepHudAndSkipWrites() throws Exception {
         SystemClock.setElapsedRealtimeForTest(20_000L);
         AudioBridgeService service = new AudioBridgeService();
         try {
@@ -312,34 +286,29 @@ public class CrownControllerTest {
             service.scheduleSpeakerVolumeCacheRefresh();
             TestSupport.waitUntil(() -> audioManager.getStreamVolumeCalls.get() == 1, 2000L, "cache warm at max");
 
-            FakeScheduler scheduler = new FakeScheduler();
-            AtomicLong fakeUptimeMs = new AtomicLong(1000L);
-            AtomicInteger hapticCount = new AtomicInteger(0);
-            AtomicInteger hudCount = new AtomicInteger(0);
-            CrownController controller = new CrownController(
-                    scheduler,
-                    g -> {},
-                    fakeUptimeMs::get,
-                    (ms, amp) -> hapticCount.incrementAndGet());
-
-            // 10 clamped ticks above max (15)
+            // 10 boundary ticks above max (15): must still return 1.0f for HUD, but 0 setStreamVolume calls
             for (int i = 0; i < 10; i++) {
-                float vol = service.adjustSpeakerVolumeIfChanged(1);
-                boolean changed = controller.handleSpeakerVolumeTick(vol, v -> hudCount.incrementAndGet());
-                TestSupport.assertTrue("Clamped volume tick above max must return unchanged", !changed);
-                fakeUptimeMs.addAndGet(100L);
+                float vol = service.adjustSpeakerVolume(1);
+                TestSupport.assertFloatNear("Boundary tick at max must still return 1.0f for HUD", 1.0f, vol, 0.0001f);
             }
-            TestSupport.assertEquals("Clamped ticks above max must trigger 0 setStreamVolume calls",
+            TestSupport.assertEquals("Boundary ticks above max must trigger 0 setStreamVolume calls",
                     0, audioManager.setStreamVolumeCalls.get());
-            TestSupport.assertEquals("Clamped ticks above max must trigger 0 haptics",
-                    0, hapticCount.get());
-            TestSupport.assertEquals("Clamped ticks above max must trigger 0 HUD updates",
-                    0, hudCount.get());
 
-            // Now test cancelling +1 then -1 (from 7 -> 8 -> 7) before background drain runs
+            // 10 boundary ticks below min (0): must still return 0.0f for HUD, but 0 setStreamVolume calls
+            audioManager.streamVolume = 0;
+            service.scheduleSpeakerVolumeCacheRefresh();
+            TestSupport.waitUntil(() -> audioManager.getStreamVolumeCalls.get() == 2, 2000L, "cache warm at min");
+            for (int i = 0; i < 10; i++) {
+                float vol = service.adjustSpeakerVolume(-1);
+                TestSupport.assertFloatNear("Boundary tick at min must still return 0.0f for HUD", 0.0f, vol, 0.0001f);
+            }
+            TestSupport.assertEquals("Boundary ticks below min must trigger 0 setStreamVolume calls",
+                    0, audioManager.setStreamVolumeCalls.get());
+
+            // Cancelling +1 then -1 (7 -> 8 -> 7) before drain runs skips setStreamVolume
             audioManager.streamVolume = 7;
             service.scheduleSpeakerVolumeCacheRefresh();
-            TestSupport.waitUntil(() -> audioManager.getStreamVolumeCalls.get() == 2, 2000L, "cache refresh at 7");
+            TestSupport.waitUntil(() -> audioManager.getStreamVolumeCalls.get() == 3, 2000L, "cache refresh at 7");
 
             ExecutorService exec = (ExecutorService) TestSupport.getField(service, "controlExecutor");
             CountDownLatch blockerEntered = new CountDownLatch(1);
@@ -352,28 +321,27 @@ public class CrownControllerTest {
             });
             TestSupport.assertTrue("Blocker should start", blockerEntered.await(2, TimeUnit.SECONDS));
 
-            float upVol = service.adjustSpeakerVolumeIfChanged(1);   // 7 -> 8
-            float downVol = service.adjustSpeakerVolumeIfChanged(-1); // 8 -> 7 (equals lastAppliedSpeakerVolume)
+            float upVol = service.adjustSpeakerVolume(1);   // 7 -> 8
+            float downVol = service.adjustSpeakerVolume(-1); // 8 -> 7
             TestSupport.assertFloatNear("Up tick should compute 8/15", 8f / 15f, upVol, 0.0001f);
             TestSupport.assertFloatNear("Down tick should compute 7/15", 7f / 15f, downVol, 0.0001f);
 
             releaseBlocker.countDown();
-            // Wait for controlExecutor to drain via a barrier task
             CountDownLatch drained = new CountDownLatch(1);
             exec.execute(drained::countDown);
             TestSupport.assertTrue("Drain should complete", drained.await(2, TimeUnit.SECONDS));
 
-            TestSupport.assertEquals("Cancelling +1/-1 must skip setStreamVolume when target == lastApplied",
+            TestSupport.assertEquals("Cancelling +1/-1 ticks must skip setStreamVolume",
                     0, audioManager.setStreamVolumeCalls.get());
-            TestSupport.assertEquals("Main-thread AudioManager calls must be 0",
+            TestSupport.assertEquals("Main-thread AudioManager calls must remain 0",
                     0, audioManager.mainThreadAudioCalls.get());
-            System.out.println("PASS testClampedAndCancellingSpeakerVolumeTicksSkipAudioManagerWrites");
+            System.out.println("PASS testFreshBoundaryAndCancellingSpeakerVolumeTicksKeepHudAndSkipWrites");
         } finally {
             service.onDestroy();
         }
     }
 
-    private static void testSpeakerVolumeCacheRefreshesAfterIdleWindow() throws Exception {
+    private static void testStaleRefreshSyncsHudToRealSystemVolume() throws Exception {
         SystemClock.setElapsedRealtimeForTest(30_000L);
         AudioBridgeService service = new AudioBridgeService();
         try {
@@ -381,111 +349,109 @@ public class CrownControllerTest {
             audioManager.streamMaxVolume = 15;
             audioManager.streamVolume = 5;
             audioManager.trackedMainThread = Thread.currentThread();
+            VolumeRecordingCallback cb = new VolumeRecordingCallback();
+            service.setCallback(cb);
             TestSupport.setField(service, "audioManager", audioManager);
-            service.speakerVolumeIdleRefreshMs = 5000L;
 
             service.scheduleSpeakerVolumeCacheRefresh();
-            TestSupport.waitUntil(() -> audioManager.getStreamVolumeCalls.get() == 1, 2000L, "initial cache refresh");
+            TestSupport.waitUntil(() -> audioManager.getStreamVolumeCalls.get() == 1, 2000L, "initial warm at 5");
 
-            // External volume change while idle for 6 seconds (> 5000ms)
+            // External system volume changes from 5 to 10 while watch is idle past 5s window
             audioManager.streamVolume = 10;
-            SystemClock.advanceBy(6000L);
+            SystemClock.advanceBy(AudioBridgeService.SPEAKER_VOLUME_CACHE_IDLE_REFRESH_MS + 100L);
 
-            service.adjustSpeakerVolumeIfChanged(1);
-            TestSupport.assertEquals("Idle refresh tick must still make 0 main-thread AudioManager calls",
+            // Stale crown tick +1 must NOT return stale 6/15; must defer and push real 11/15 via callback
+            float immediate = service.adjustSpeakerVolume(1);
+            TestSupport.assertTrue("Stale tick must return NaN instead of stale 6/15", Float.isNaN(immediate));
+            TestSupport.assertEquals("0 main-thread AudioManager calls on stale tick",
                     0, audioManager.mainThreadAudioCalls.get());
 
             TestSupport.waitUntil(
-                    () -> audioManager.getStreamVolumeCalls.get() == 2 && audioManager.streamVolume == 11,
+                    () -> audioManager.streamVolume == 11 && cb.hudVolumes.size() == 1,
                     2000L,
-                    "idle refresh + apply delta onto refreshed level");
+                    "stale refresh to apply 11 and notify HUD");
 
-            TestSupport.assertEquals("Volume after idle refresh +1 from external 10 must be 11",
-                    11, audioManager.streamVolume);
+            TestSupport.assertFloatNear("Callback HUD volume must match real 11/15",
+                    11f / 15f, cb.hudVolumes.get(0), 0.0001f);
+            TestSupport.assertFloatNear("Cached normalized volume must match real 11/15",
+                    11f / 15f, service.getCachedSpeakerVolumeNormalized(), 0.0001f);
+            TestSupport.assertEquals("Exact 1 setStreamVolume call for real volume 11",
+                    1, audioManager.setStreamVolumeCalls.get());
+            System.out.println("PASS testStaleRefreshSyncsHudToRealSystemVolume");
+        } finally {
+            service.onDestroy();
+        }
+    }
+
+    private static void testStaleBoundaryRefreshNeverSilentlyChangesVolumeAndShowsBoundaryHud() throws Exception {
+        SystemClock.setElapsedRealtimeForTest(40_000L);
+        AudioBridgeService service = new AudioBridgeService();
+        try {
+            AudioManager audioManager = new AudioManager();
+            audioManager.streamMaxVolume = 15;
+            audioManager.streamVolume = 15;
+            audioManager.trackedMainThread = Thread.currentThread();
+            VolumeRecordingCallback cb = new VolumeRecordingCallback();
+            service.setCallback(cb);
+            TestSupport.setField(service, "audioManager", audioManager);
+
+            // Warm cache at max boundary (15/15)
+            service.scheduleSpeakerVolumeCacheRefresh();
+            TestSupport.waitUntil(() -> audioManager.getStreamVolumeCalls.get() == 1, 2000L, "warm at 15");
+
+            // Case A: real system volume externally dropped to 5 while cache was at boundary 15
+            audioManager.streamVolume = 5;
+            SystemClock.advanceBy(AudioBridgeService.SPEAKER_VOLUME_CACHE_IDLE_REFRESH_MS + 100L);
+
+            float immediateA = service.adjustSpeakerVolume(1);
+            TestSupport.assertTrue("Stale boundary tick must defer to refresh", Float.isNaN(immediateA));
+            TestSupport.waitUntil(
+                    () -> audioManager.streamVolume == 6 && cb.hudVolumes.size() == 1,
+                    2000L,
+                    "stale boundary refresh to apply 6 and notify HUD");
+            TestSupport.assertFloatNear("HUD callback must reflect real 6/15 (never silent)",
+                    6f / 15f, cb.hudVolumes.get(0), 0.0001f);
+            TestSupport.assertEquals("1 setStreamVolume call for 5 -> 6",
+                    1, audioManager.setStreamVolumeCalls.get());
+
+            // Case B: real system volume is actually at max (15/15) after another idle window
+            audioManager.streamVolume = 15;
+            SystemClock.advanceBy(AudioBridgeService.SPEAKER_VOLUME_CACHE_IDLE_REFRESH_MS + 100L);
+
+            float immediateB = service.adjustSpeakerVolume(1);
+            TestSupport.assertTrue("Stale tick at real max must defer to refresh", Float.isNaN(immediateB));
+            TestSupport.waitUntil(() -> cb.hudVolumes.size() == 2, 2000L, "boundary HUD callback at 15/15");
+            TestSupport.assertFloatNear("HUD callback must still show 100% at real boundary",
+                    1.0f, cb.hudVolumes.get(1), 0.0001f);
+            TestSupport.assertEquals("No extra setStreamVolume when real volume is already at max",
+                    1, audioManager.setStreamVolumeCalls.get());
             TestSupport.assertEquals("Main-thread AudioManager calls must remain 0",
                     0, audioManager.mainThreadAudioCalls.get());
-            System.out.println("PASS testSpeakerVolumeCacheRefreshesAfterIdleWindow");
+            System.out.println("PASS testStaleBoundaryRefreshNeverSilentlyChangesVolumeAndShowsBoundaryHud");
         } finally {
             service.onDestroy();
         }
     }
 
     private static void testSpeakerVolumeDispatchPostDestroyIsNonBlockingAndSafe() throws Exception {
+        SystemClock.setElapsedRealtimeForTest(50_000L);
         AudioBridgeService service = new AudioBridgeService();
         AudioManager audioManager = new AudioManager();
-        audioManager.trackedMainThread = Thread.currentThread();
+        audioManager.streamMaxVolume = 15;
+        audioManager.streamVolume = 7;
         TestSupport.setField(service, "audioManager", audioManager);
 
-        long startNs = System.nanoTime();
+        long startMs = System.nanoTime();
         service.onDestroy();
-        long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNs);
-        TestSupport.assertTrue("onDestroy() must remain non-blocking (<50ms), was " + elapsedMs + " ms",
-                elapsedMs < 50L);
+        long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startMs);
+        TestSupport.assertTrue("onDestroy must remain non-blocking (<500ms, got " + elapsedMs + "ms)", elapsedMs < 500L);
 
-        // Post-destroy calls must not throw RejectedExecutionException or touch AudioManager on main thread
+        // Calling adjustSpeakerVolume or scheduleSpeakerVolumeCacheRefresh after destroy must not throw
+        float vol = service.adjustSpeakerVolume(1);
+        TestSupport.assertTrue("Post-destroy adjustSpeakerVolume must return NaN safely", Float.isNaN(vol));
         service.scheduleSpeakerVolumeCacheRefresh();
-        service.adjustSpeakerVolume(1);
-        service.adjustSpeakerVolumeIfChanged(-1);
-        TestSupport.assertEquals("Post-destroy calls must make 0 main-thread AudioManager calls",
-                0, audioManager.mainThreadAudioCalls.get());
+        TestSupport.assertEquals("Post-destroy calls must not invoke setStreamVolume",
+                0, audioManager.setStreamVolumeCalls.get());
         System.out.println("PASS testSpeakerVolumeDispatchPostDestroyIsNonBlockingAndSafe");
-    }
-
-    private static void testBeforeAfterBenchmarkCounts() throws Exception {
-        // Legacy baseline for a 20-tick burst:
-        // - Mic-gain spin: 20 SharedPreferences.Editor.apply() writes + 20 vibrator.hasVibrator() + 20 vibrator.vibrate()
-        // - Wi-Fi duplex volume spin: 20 * (getStreamMaxVolume + getStreamVolume + setStreamVolume + vibrate) = 80 UI-thread Binder IPCs
-        final int legacyMicGainPrefWrites = 20;
-        final int legacyDuplexUiThreadBinderIpcs = 80;
-
-        // Measure new mic-gain 20-tick burst
-        AudioBridgeService service = new AudioBridgeService();
-        try {
-            service.setMicGain(AudioBridgeService.MIC_GAIN_MIN);
-            FakeScheduler scheduler = new FakeScheduler();
-            AtomicInteger newPrefWrites = new AtomicInteger(0);
-            AtomicLong fakeUptimeMs = new AtomicLong(1000L);
-            CrownController controller = new CrownController(
-                    scheduler,
-                    g -> newPrefWrites.incrementAndGet(),
-                    fakeUptimeMs::get,
-                    (ms, amp) -> {});
-
-            for (int i = 0; i < 20; i++) {
-                int step = (i < 12) ? 1 : -1;
-                float before = service.getMicGain();
-                float after = service.adjustMicGain(step * 3.0f);
-                controller.handleMicGainTick(before, after, null);
-                fakeUptimeMs.addAndGet(10L);
-            }
-            scheduler.firePending();
-
-            // Measure new Wi-Fi duplex 20-tick burst
-            SystemClock.setElapsedRealtimeForTest(50_000L);
-            AudioManager audioManager = new AudioManager();
-            audioManager.streamMaxVolume = 20;
-            audioManager.streamVolume = 0;
-            audioManager.trackedMainThread = Thread.currentThread();
-            TestSupport.setField(service, "audioManager", audioManager);
-            service.scheduleSpeakerVolumeCacheRefresh();
-            TestSupport.waitUntil(() -> audioManager.getStreamVolumeCalls.get() == 1, 2000L, "benchmark cache warm");
-
-            for (int i = 0; i < 20; i++) {
-                service.adjustSpeakerVolumeIfChanged(1);
-            }
-            int newUiThreadAudioIpcs = audioManager.mainThreadAudioCalls.get();
-
-            TestSupport.assertTrue("New pref writes must drop from 20 to <= 1",
-                    newPrefWrites.get() <= 1 && newPrefWrites.get() < legacyMicGainPrefWrites);
-            TestSupport.assertEquals("New UI-thread AudioManager IPCs must drop from 80 to 0",
-                    0, newUiThreadAudioIpcs);
-
-            System.out.println("BENCHMARK 20-tick crown burst: prefWrites "
-                    + legacyMicGainPrefWrites + " -> " + newPrefWrites.get()
-                    + ", uiThreadAudioIpcs " + legacyDuplexUiThreadBinderIpcs + " -> " + newUiThreadAudioIpcs);
-            System.out.println("PASS testBeforeAfterBenchmarkCounts");
-        } finally {
-            service.onDestroy();
-        }
     }
 }

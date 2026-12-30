@@ -18,7 +18,6 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
-import android.os.SystemClock;
 import android.os.VibrationEffect;
 import android.os.Vibrator;
 import android.provider.Settings;
@@ -70,13 +69,8 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
     private boolean hasVibrator = false;
     private float crownAccum = 0f;
     private final Handler uiHandler = new Handler(Looper.getMainLooper());
-    private final ExecutorService hapticExecutor = Executors.newSingleThreadExecutor(r -> {
-        Thread t = new Thread(r, "WatchHaptics");
-        t.setDaemon(true);
-        return t;
-    });
-    private final CrownController crownController = new CrownController(
-            new CrownController.Scheduler() {
+    private final MicGainDebouncer micGainDebouncer = new MicGainDebouncer(
+            new MicGainDebouncer.Scheduler() {
                 @Override
                 public void cancel(Runnable task) {
                     uiHandler.removeCallbacks(task);
@@ -87,9 +81,7 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
                     uiHandler.postDelayed(task, delayMs);
                 }
             },
-            this::persistMicGainPreference,
-            SystemClock::uptimeMillis,
-            this::vibrateOneShot);
+            this::persistMicGainPreference);
     private final ExecutorService pairingExecutor = Executors.newSingleThreadExecutor(r -> {
         Thread t = new Thread(r, "WifiPairDerive");
         t.setDaemon(true);
@@ -493,7 +485,7 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
 
     @Override
     protected void onPause() {
-        crownController.flushPendingMicGain();
+        micGainDebouncer.flush();
         if (nomiFaceView != null) {
             nomiFaceView.stopAnimation();
         }
@@ -502,7 +494,7 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
 
     @Override
     protected void onStop() {
-        crownController.flushPendingMicGain();
+        micGainDebouncer.flush();
         if (nomiFaceView != null) {
             nomiFaceView.stopAnimation();
         }
@@ -511,10 +503,9 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
 
     @Override
     protected void onDestroy() {
-        crownController.flushPendingMicGain();
-        crownController.cancelPending();
+        micGainDebouncer.flush();
+        micGainDebouncer.cancel();
         uiHandler.removeCallbacks(delayedUsbCheck);
-        hapticExecutor.shutdownNow();
         pairingExecutor.shutdownNow();
         pairingInFlight = false;
         try { unregisterReceiver(powerReceiver); } catch (Exception ignored) {}
@@ -824,32 +815,35 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
     }
 
     private void onCrownTick(int step) {
+        vibrateOneShot(10, 85); // Crisp mechanical ratchet tick
         if (isRecoveryOverlayVisible()) {
             recoveryOverlayView.moveFocus(step);
-            crownController.triggerCrownHaptic();
             return;
         }
         if (isWifiPairingVisible()) {
             wifiPairingView.moveFocus(step);
-            crownController.triggerCrownHaptic();
             return;
         }
         if (activeMode == Mode.NONE) {
             modePickerView.moveFocus(step);
-            crownController.triggerCrownHaptic();
             return;
         }
         if (bridgeService == null) return;
 
         if (activeMode == Mode.WIFI && bridgeService.isWifiDuplexActive()) {
-            float vol = bridgeService.adjustSpeakerVolumeIfChanged(step);
-            crownController.handleSpeakerVolumeTick(vol, v ->
-                    nomiFaceView.showCrownHud(WatchStrings.crownVolumeHud(Math.round(v * 100)), v));
+            float vol = bridgeService.adjustSpeakerVolume(step);
+            if (!Float.isNaN(vol)) {
+                nomiFaceView.showCrownHud(WatchStrings.crownVolumeHud(Math.round(vol * 100)), vol);
+            }
         } else {
             float beforeGain = bridgeService.getMicGain();
-            float afterGain = bridgeService.adjustMicGain(step * 3.0f);
-            crownController.handleMicGainTick(beforeGain, afterGain, (gain, norm) ->
-                    nomiFaceView.showCrownHud(WatchStrings.crownGainHud(Math.round(gain)), norm));
+            float gain = bridgeService.adjustMicGain(step * 3.0f);
+            if (Float.compare(beforeGain, gain) != 0) {
+                micGainDebouncer.schedule(gain);
+            }
+            float norm = (gain - AudioBridgeService.MIC_GAIN_MIN)
+                    / (AudioBridgeService.MIC_GAIN_MAX - AudioBridgeService.MIC_GAIN_MIN);
+            nomiFaceView.showCrownHud(WatchStrings.crownGainHud(Math.round(gain)), norm);
         }
     }
 
@@ -1020,6 +1014,19 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
         });
     }
 
+    @Override
+    public void onSpeakerVolumeChanged(float volume01) {
+        runOnUiThread(() -> {
+            if (isFinishing() || isDestroyed() || nomiFaceView == null) return;
+            if (activeMode != Mode.WIFI || bridgeService == null || !bridgeService.isWifiDuplexActive()) {
+                return;
+            }
+            float latest = bridgeService.getCachedSpeakerVolumeNormalized();
+            float display = Float.isNaN(latest) ? volume01 : latest;
+            nomiFaceView.showCrownHud(WatchStrings.crownVolumeHud(Math.round(display * 100)), display);
+        });
+    }
+
     // ==================== HARDWARE HELPERS ====================
 
     private boolean isUsbPlugged() {
@@ -1030,30 +1037,12 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
     }
 
     private void vibrateOneShot(long ms, int amp) {
-        if (vibrator == null || !hasVibrator || hapticExecutor.isShutdown()) return;
-        final Vibrator v = vibrator;
-        try {
-            hapticExecutor.execute(() -> {
-                if (isDestroyed()) return;
-                try {
-                    v.vibrate(VibrationEffect.createOneShot(ms, amp));
-                } catch (RuntimeException ignored) {}
-            });
-        } catch (RejectedExecutionException ignored) {}
+        if (vibrator == null || !hasVibrator) return;
+        vibrator.vibrate(VibrationEffect.createOneShot(ms, amp));
     }
 
     private void vibratePattern(long[] timings, int[] amps) {
-        if (vibrator == null || !hasVibrator || hapticExecutor.isShutdown()) return;
-        final Vibrator v = vibrator;
-        final long[] timingsCopy = Arrays.copyOf(timings, timings.length);
-        final int[] ampsCopy = Arrays.copyOf(amps, amps.length);
-        try {
-            hapticExecutor.execute(() -> {
-                if (isDestroyed()) return;
-                try {
-                    v.vibrate(VibrationEffect.createWaveform(timingsCopy, ampsCopy, -1));
-                } catch (RuntimeException ignored) {}
-            });
-        } catch (RejectedExecutionException ignored) {}
+        if (vibrator == null || !hasVibrator) return;
+        vibrator.vibrate(VibrationEffect.createWaveform(timings, amps, -1));
     }
 }

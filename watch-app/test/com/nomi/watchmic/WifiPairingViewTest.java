@@ -1,6 +1,8 @@
 package com.nomi.watchmic;
 
 import android.content.Context;
+import android.graphics.drawable.GradientDrawable;
+import android.widget.ScrollView;
 import android.widget.TextView;
 
 import java.util.ArrayList;
@@ -19,6 +21,7 @@ public class WifiPairingViewTest {
         testCrownNavigationUsbFallbackAndCancel();
         testTouchTargetHeights();
         testEnglishPairingLabelsAndRefresh();
+        testDrawableReuseZeroAllocationsAndBoundaryScrolls();
         System.out.println("WifiPairingViewTest: all " + TestSupport.passedCount() + " assertions passed.");
     }
 
@@ -183,5 +186,89 @@ public class WifiPairingViewTest {
             TestSupport.assertTrue("target " + i + " minHeight >= 36dp", targets[i].getMinHeight() >= 36);
             TestSupport.assertTrue("target " + i + " minimumHeight >= 36dp", targets[i].getMinimumHeight() >= 36);
         }
+    }
+
+    private static void testDrawableReuseZeroAllocationsAndBoundaryScrolls() {
+        Context ctx = new Context();
+        WifiPairingView view = new WifiPairingView(ctx);
+        ScrollView scroll = (ScrollView) view.getChildAt(0);
+        TextView[] targets = view.getFocusTargetsForTest();
+
+        GradientDrawable[] initialDrawables = new GradientDrawable[targets.length];
+        int[] initialBgCounts = new int[targets.length];
+        for (int i = 0; i < targets.length; i++) {
+            initialDrawables[i] = (GradientDrawable) targets[i].getBackground();
+            TestSupport.assertTrue("target " + i + " has GradientDrawable after construction",
+                    initialDrawables[i] != null);
+            initialBgCounts[i] = targets[i].setBackgroundCount;
+        }
+
+        int dmCountBefore = ctx.getResources().getDisplayMetricsCount;
+
+        // Boundary tick at FOCUS_KEY_1 (index 0) must not post scroll runnable
+        int postsBeforeBoundary = scroll.postCount;
+        view.moveFocus(-1);
+        TestSupport.assertEquals("lower boundary tick does not post scroll runnable",
+                postsBeforeBoundary, scroll.postCount);
+
+        // Simulate 100 crown ticks across all 14 targets (including boundary bounces)
+        Runnable firstScrollRunnable = null;
+        int dir = 1;
+        for (int tick = 0; tick < 100; tick++) {
+            int beforeIdx = view.getFocusedIndex();
+            int postsBefore = scroll.postCount;
+            int removesBefore = scroll.removeCallbacksCount;
+            view.moveFocus(dir);
+            int afterIdx = view.getFocusedIndex();
+            if (afterIdx != beforeIdx) {
+                TestSupport.assertEquals("real focus move posts scroll once", postsBefore + 1, scroll.postCount);
+                TestSupport.assertEquals("real focus move removes pending scroll callback first",
+                        removesBefore + 1, scroll.removeCallbacksCount);
+                if (firstScrollRunnable == null) {
+                    firstScrollRunnable = scroll.lastPostedRunnable;
+                } else {
+                    TestSupport.assertTrue("scrollTargetIntoView reuses single Runnable instance",
+                            scroll.lastPostedRunnable == firstScrollRunnable);
+                }
+                // Check previous unfocused and new focused styles updated accurately in place
+                TestSupport.assertEquals("previous target unfocused strokeColor is CARD_STROKE",
+                        WatchOverlayView.CARD_STROKE, initialDrawables[beforeIdx].strokeColor);
+                TestSupport.assertEquals("new target focused strokeColor is CARD_SEL_STROKE",
+                        WatchOverlayView.CARD_SEL_STROKE, initialDrawables[afterIdx].strokeColor);
+                TestSupport.assertEquals("new target focused strokeWidth is 3px",
+                        3, initialDrawables[afterIdx].strokeWidth);
+                TestSupport.assertEquals("new target fillColor is CARD_BG",
+                        WatchOverlayView.CARD_BG, initialDrawables[afterIdx].fillColor);
+                if (afterIdx == WifiPairingView.FOCUS_BTN_USB || afterIdx == WifiPairingView.FOCUS_BTN_BACK) {
+                    TestSupport.assertEquals("focused secondary button uses FG_PRIMARY text color",
+                            WatchOverlayView.FG_PRIMARY, targets[afterIdx].getTextColor());
+                }
+                if (beforeIdx == WifiPairingView.FOCUS_BTN_USB || beforeIdx == WifiPairingView.FOCUS_BTN_BACK) {
+                    TestSupport.assertEquals("unfocused secondary button uses FG_SUB text color",
+                            WatchOverlayView.FG_SUB, targets[beforeIdx].getTextColor());
+                }
+            } else {
+                TestSupport.assertEquals("boundary tick does not post scroll runnable",
+                        postsBefore, scroll.postCount);
+                dir = -dir;
+            }
+        }
+
+        // Verify zero per-tick GradientDrawable replacements and zero DisplayMetrics lookups
+        for (int i = 0; i < targets.length; i++) {
+            TestSupport.assertTrue("target " + i + " preserves exact GradientDrawable identity across 100 ticks",
+                    targets[i].getBackground() == initialDrawables[i]);
+            TestSupport.assertEquals("target " + i + " has zero setBackground calls across 100 ticks",
+                    initialBgCounts[i], targets[i].setBackgroundCount);
+        }
+        TestSupport.assertEquals("zero DisplayMetrics lookups across 100 crown ticks",
+                dmCountBefore, ctx.getResources().getDisplayMetricsCount);
+
+        // Clicking an already-focused key executes action without replacing background
+        int curIdx = view.getFocusedIndex();
+        int bgBeforeClick = targets[curIdx].setBackgroundCount;
+        TestSupport.assertTrue("already-focused target click handled", targets[curIdx].performClick());
+        TestSupport.assertEquals("clicking already-focused target does not call setBackground",
+                bgBeforeClick, targets[curIdx].setBackgroundCount);
     }
 }

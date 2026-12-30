@@ -12,12 +12,16 @@ public class TextView extends View {
     private int minWidth;
     private boolean singleLine;
     private TextUtils.TruncateAt ellipsize;
+    public int setTextCount = 0;
 
     public TextView(Context context) {
         super(context);
     }
 
-    public void setText(CharSequence text) { this.text = text; }
+    public void setText(CharSequence text) {
+        this.text = text;
+        this.setTextCount++;
+    }
     public CharSequence getText() { return text; }
     public void setTextColor(int color) { this.textColor = color; }
     public int getTextColor() { return textColor; }
