@@ -35,11 +35,13 @@ void assertNoForbiddenJargon(const std::wstring& text) {
 
 void verifyLayoutGeometry(nomi::ModePref mode, bool duplexActive,
                           const nomi::SetupBannerState& banner = nomi::SetupBannerState{},
-                          bool localMonitorEnabled = false, bool wifiPaired = true, bool showWifiMismatch = false) {
-    const nomi::WindowLayout lo =
-        nomi::computeWindowLayout(mode, duplexActive, banner, localMonitorEnabled, wifiPaired, showWifiMismatch);
+                          bool localMonitorEnabled = false, bool wifiPaired = true, bool showWifiMismatch = false,
+                          bool showTelemetry = false) {
+    const nomi::WindowLayout lo = nomi::computeWindowLayout(mode, duplexActive, banner, localMonitorEnabled, wifiPaired,
+                                                            showWifiMismatch, nomi::SensorPanelConfig{}, showTelemetry);
     assert(lo.clientWidth == nomi::kClientWidth);
     assert(lo.clientHeight > lo.headerHeight);
+    assert(lo.showTelemetry == showTelemetry);
 
     auto visualCombo = [](const nomi::UiRect& r) { return nomi::UiRect{r.x, r.y, r.w, nomi::kComboVisualHeight}; };
 
@@ -65,7 +67,6 @@ void verifyLayoutGeometry(nomi::ModePref mode, bool duplexActive,
         {"chkAutostart", lo.chkAutostart},
         {"chkMonitor", lo.chkMonitor},
         {"chkPresenceWake", lo.chkPresenceWake},
-        {"chkTelemetry", lo.chkTelemetry},
         {"lblMuteHotkey", lo.lblMuteHotkey},
         {"hkMute", lo.hkMute},
         {"btnMuteHotkeyApply", lo.btnMuteHotkeyApply},
@@ -75,6 +76,14 @@ void verifyLayoutGeometry(nomi::ModePref mode, bool duplexActive,
         {"btnExportDiag", lo.btnExportDiag},
         {"btnTray", lo.btnTray},
     };
+    if (lo.showTelemetry) {
+        visible.push_back({"chkTelemetry", lo.chkTelemetry});
+        assert(lo.chkPresenceWake.w == 214);
+        assert(lo.chkTelemetry.w == 222 && lo.chkTelemetry.h == 22);
+    } else {
+        assert(lo.chkPresenceWake.x == 18 && lo.chkPresenceWake.w == 448 && lo.chkPresenceWake.h == 22);
+        assert(lo.chkTelemetry.w == 0 && lo.chkTelemetry.h == 0);
+    }
     assert(lo.hkMute.y >= lo.chkMonitor.y + lo.chkMonitor.h);
     assert(lo.hkMute.y + lo.hkMute.h <= lo.btnMute.y);
 
@@ -165,9 +174,11 @@ void testModeVisibilityAndLayout() {
         assert(!lo.showWifi);
         assert(!lo.showSpeaker);
         assert(!lo.showSpeakerMeter);
+        assert(!lo.showTelemetry);
         assert(lo.headerHeight == nomi::kHeaderHeightCompact);
         assert(lo.chkAutostart.x == 18);
-        verifyLayoutGeometry(nomi::ModePref::Usb, false);
+        verifyLayoutGeometry(nomi::ModePref::Usb, false, nomi::SetupBannerState{}, false, true, false, false);
+        verifyLayoutGeometry(nomi::ModePref::Usb, false, nomi::SetupBannerState{}, false, true, false, true);
     }
 
     // 2. Wi-Fi Mic-Only mode: Wi-Fi controls visible, no BT, no speaker controls/meter
@@ -191,7 +202,8 @@ void testModeVisibilityAndLayout() {
         assert(lo.headerHeight == nomi::kHeaderHeightDuplex);
         assert(lo.chkAutostart.x == 172);
         assert(lo.clientHeight > nomi::computeWindowLayout(nomi::ModePref::Usb, false).clientHeight);
-        verifyLayoutGeometry(nomi::ModePref::Wifi, false);
+        verifyLayoutGeometry(nomi::ModePref::Wifi, false, nomi::SetupBannerState{}, false, true, false, false);
+        verifyLayoutGeometry(nomi::ModePref::Wifi, false, nomi::SetupBannerState{}, false, true, false, true);
     }
 
     // 4. Bluetooth mode: BT row visible, no Wi-Fi controls, no speaker controls/meter
@@ -872,6 +884,10 @@ void testSensorTelemetryAdaptiveLayout() {
     assert(loBanner.showBanner && loBanner.showSensorPanel);
     assert(loBanner.bannerTop >= loBanner.sensorPanelRect.y + loBanner.sensorPanelRect.h);
     assert(loBanner.lblModeTitle.y > loBanner.bannerTop + loBanner.bannerHeight);
+    assert(!shouldDefaultBannerCollapsed(ModePref::Usb, false, withBanner, loBanner.clientHeight, false, true, false,
+                                         allThree, true));
+    assert(shouldDefaultBannerCollapsed(ModePref::Usb, false, withBanner, loBanner.clientHeight - 1, false, true, false,
+                                        allThree, true));
     std::printf("[PASS] Hardware-driven adaptive sensor telemetry panel layout (0..3 sensors)\n");
 }
 

@@ -435,6 +435,44 @@ void testSelectStitchCliLocation() {
     std::printf("[PASS] selectStitchCliLocation\n");
 }
 
+void testDevTelemetryOptInAndUploadStatus() {
+    // Hidden by default when neither CLI flag nor non-empty workspace ID is set
+    assert(!nomi::shouldShowDevTelemetryUi(false, L""));
+    assert(!nomi::shouldShowDevTelemetryUi(false, L"   \t\r\n "));
+    assert(nomi::trimTelemetryWorkspaceId(L"   \t\r\n ").empty());
+
+    // Shown when explicit CLI flag is set, even if workspace ID is empty
+    assert(nomi::shouldShowDevTelemetryUi(true, L""));
+    assert(nomi::shouldShowDevTelemetryUi(true, L"   "));
+
+    // Shown when workspace ID is non-empty after trimming
+    assert(nomi::shouldShowDevTelemetryUi(false, L"ws-dev-123"));
+    assert(nomi::shouldShowDevTelemetryUi(false, L"  ws-dev-123\t "));
+    assert(nomi::trimTelemetryWorkspaceId(L"  ws-dev-123\t ") == L"ws-dev-123");
+
+    // CLI flag parser matches exact --dev-telemetry argument (ignoring argv[0])
+    assert(!nomi::hasDevTelemetryCliFlag({}));
+    assert(!nomi::hasDevTelemetryCliFlag({L"--dev-telemetry"}));
+    assert(!nomi::hasDevTelemetryCliFlag({L"NomiWatchMic.exe", L"--minimized"}));
+    assert(!nomi::hasDevTelemetryCliFlag({L"NomiWatchMic.exe", L"--dev-telemetry-extra"}));
+    assert(nomi::hasDevTelemetryCliFlag({L"NomiWatchMic.exe", L"--dev-telemetry"}));
+    assert(nomi::hasDevTelemetryCliFlag({L"NomiWatchMic.exe", L"--minimized", L"--dev-telemetry"}));
+
+    // All UploadStatus enum values map to distinct localized StrId entries
+    assert(nomi::telemetryUploadStatusStrId(nomi::UploadStatus::Updated) == nomi::StrId::TrayTelemetryUpdatedBody);
+    assert(nomi::telemetryUploadStatusStrId(nomi::UploadStatus::Created) == nomi::StrId::TrayTelemetryCreatedBody);
+    assert(nomi::telemetryUploadStatusStrId(nomi::UploadStatus::CliMissing) ==
+           nomi::StrId::TrayTelemetryCliMissingBody);
+    assert(nomi::telemetryUploadStatusStrId(nomi::UploadStatus::Unauthenticated) ==
+           nomi::StrId::TrayTelemetryUnauthenticatedBody);
+    assert(nomi::telemetryUploadStatusStrId(nomi::UploadStatus::MissingWorkspaceId) ==
+           nomi::StrId::TrayTelemetryMissingWorkspaceBody);
+    assert(nomi::telemetryUploadStatusStrId(nomi::UploadStatus::UploadFailed) ==
+           nomi::StrId::TrayTelemetryUploadFailedBody);
+
+    std::printf("[PASS] devTelemetryOptInAndUploadStatus\n");
+}
+
 } // namespace
 
 int main() {
@@ -446,6 +484,7 @@ int main() {
     testPeriodicUploadPolicy();
     testStitchCliTrustedPathFiltering();
     testSelectStitchCliLocation();
+    testDevTelemetryOptInAndUploadStatus();
     std::printf("ALL TELEMETRY TESTS PASSED\n");
     return 0;
 }

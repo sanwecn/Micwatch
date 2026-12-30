@@ -61,6 +61,7 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
     private boolean serviceBound = false;
     private Skin activeSkin = Skin.NOMI;
     private Mode activeMode = Mode.NONE;
+    private boolean restoredModeOnly;
     private Mode pendingModeAfterPermission = Mode.NONE;
     private Mode pendingWifiModeAfterPairing = Mode.NONE;
     private boolean keepScreenOnPref = false;
@@ -145,6 +146,12 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
                 showRecoveryOverlay(existingError, bridgeService.isActiveErrorRecoverable());
             } else {
                 Mode svcMode = bridgeService.getCurrentMode();
+                // A saved face can outlive its service. Only a fresh request may start capture.
+                if (restoredModeOnly && svcMode == Mode.NONE) {
+                    activeMode = Mode.NONE;
+                    showModePickerUi();
+                }
+                restoredModeOnly = false;
                 WatchPolicy.ServiceAttachAction attachAction =
                         WatchPolicy.resolveServiceAttachAction(svcMode, activeMode);
                 if (attachAction == WatchPolicy.ServiceAttachAction.REATTACH_RUNNING) {
@@ -158,8 +165,7 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
                     if (modePickerView != null) {
                         modePickerView.setFocusedMode(activeMode);
                     }
-                    reattachNomiFaceFromService(activeMode);
-                    bridgeService.startMode(activeMode);
+                    enterMode(activeMode);
                 } else if (WatchPolicy.shouldAutoEnterUsb(activeMode, isRecoveryOverlayVisible(), suppressAutoUsb)
                         && isUsbPlugged()) {
                     enterMode(Mode.USB);
@@ -260,6 +266,7 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
             suppressAutoUsb = savedInstanceState.getBoolean(STATE_SUPPRESS_AUTO_USB, false);
             activeMode = WatchPolicy.parseSavedMode(
                     savedInstanceState.getString(STATE_ACTIVE_MODE, null), Mode.NONE);
+            restoredModeOnly = activeMode != Mode.NONE;
         }
 
         // Set FLAG_KEEP_SCREEN_ON ONCE at creation before view construction — NEVER mutate
@@ -697,6 +704,7 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
         }
         pendingWifiModeAfterPairing = Mode.NONE;
         suppressAutoUsb = false;
+        restoredModeOnly = false;
         boolean startingFresh = (activeMode == Mode.NONE);
         activeMode = mode;
 

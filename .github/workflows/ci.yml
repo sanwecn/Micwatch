@@ -17,51 +17,7 @@ concurrency:
 jobs:
   native-unit-tests:
     name: Native C++ & Watch JVM Unit Tests (Linux)
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Set up Temurin JDK 17
-        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
-        with:
-          distribution: temurin
-          java-version: "17"
-
-      - name: Set up Node.js 22
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: "22"
-
-      - name: Compile and run native C++20 unit tests
-        shell: bash
-        run: |
-          set -euo pipefail
-          RN_OBJ_DIR="/tmp/rnnoise_objs"
-          mkdir -p "$RN_OBJ_DIR"
-          for csrc in celt_lpc.c denoise.c kiss_fft.c pitch.c rnn.c rnn_data.c; do
-            gcc -std=gnu99 -O2 -D_USE_MATH_DEFINES -Ipc-companion-native/third_party/rnnoise/include -Ipc-companion-native/third_party/rnnoise/src -c "pc-companion-native/third_party/rnnoise/src/$csrc" -o "$RN_OBJ_DIR/${csrc%.c}.o"
-          done
-          ar rcs /tmp/librnnoise.a "$RN_OBJ_DIR"/*.o
-          for src in pc-companion-native/tests/*_test.cpp; do
-            name=$(basename "$src" .cpp)
-            echo "=== Building and running $name ==="
-            g++ -std=c++20 -O2 -Wall -Wextra -Werror -pthread -Ipc-companion-native/third_party/rnnoise/include "$src" /tmp/librnnoise.a -o "/tmp/$name"
-            "/tmp/$name"
-          done
-
-      - name: Run standalone watch-app JVM unit tests
-        shell: bash
-        run: |
-          set -euo pipefail
-          bash watch-app/test.sh
-
-      - name: Run Node.js telemetry script unit tests
-        shell: bash
-        run: |
-          set -euo pipefail
-          node --test scripts/push-telemetry-to-stitch.test.mjs
+    uses: ./.github/workflows/unit-tests.yml
 
   pc-companion-native-build:
     name: PC Companion Native Build (Windows)
