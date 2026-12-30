@@ -17,6 +17,19 @@ constexpr int kClientWidth = 488;
 constexpr int kHeaderHeightCompact = 134;
 constexpr int kHeaderHeightDuplex = 148;
 constexpr int kComboVisualHeight = 24;
+constexpr int kSensorPanelRowHeight = 22;
+constexpr int kSensorPanelRowGap = 4;
+constexpr int kSensorPanelPadV = 8;
+
+struct SensorPanelConfig {
+    bool showLight = false;
+    bool showBaro = false;
+    bool showRoomEq = false;
+
+    int activeCount() const noexcept { return (showLight ? 1 : 0) + (showBaro ? 1 : 0) + (showRoomEq ? 1 : 0); }
+
+    bool operator==(const SensorPanelConfig& other) const = default;
+};
 
 struct UiRect {
     int x = 0;
@@ -49,12 +62,22 @@ struct WindowLayout {
     bool showSpeakerMeter = false;
     bool showLoopDevice = false;
     bool showMonitorAccent = false;
+    bool showSensorPanel = false;
+    SensorPanelConfig sensorPanel{};
 
     int headerHeight = kHeaderHeightCompact;
+    int sensorPanelTop = 0;
+    int sensorPanelHeight = 0;
     int bannerTop = 0;
     int bannerHeight = 0;
     int clientWidth = kClientWidth;
     int clientHeight = 460;
+
+    // Hardware-driven Watch Sensor Telemetry card (dynamically sized to active features)
+    UiRect sensorPanelRect;
+    UiRect sensorRowLight;
+    UiRect sensorRowBaro;
+    UiRect sensorRowRoomEq;
 
     // Setup checklist banner buttons
     UiRect btnSetupToggle;
@@ -201,7 +224,8 @@ inline ClampedWindowBounds clampWindowRectToWorkArea(int desiredX, int desiredY,
 inline WindowLayout computeWindowLayout(ModePref mode, bool duplexActive,
                                         const SetupBannerState& banner = SetupBannerState{},
                                         bool localMonitorEnabled = false, bool wifiPaired = true,
-                                        bool showWifiMismatch = false) {
+                                        bool showWifiMismatch = false,
+                                        const SensorPanelConfig& sensorPanel = SensorPanelConfig{}) {
     WindowLayout lo;
     lo.showBanner = banner.visible;
     lo.bannerCollapsed = banner.visible && banner.collapsed;
@@ -221,12 +245,33 @@ inline WindowLayout computeWindowLayout(ModePref mode, bool duplexActive,
     lo.showMonitorAccent = !lo.showSpeaker && localMonitorEnabled;
     lo.headerHeight = lo.showSpeakerMeter ? kHeaderHeightDuplex : kHeaderHeightCompact;
     lo.clientWidth = kClientWidth;
+    lo.sensorPanel = sensorPanel;
 
-    int y = lo.headerHeight + 12;
+    const int sensorRows = sensorPanel.activeCount();
+    lo.showSensorPanel = (sensorRows > 0);
+    int sectionTop = lo.headerHeight;
+    if (lo.showSensorPanel) {
+        lo.sensorPanelTop = lo.headerHeight + 2;
+        lo.sensorPanelHeight =
+            kSensorPanelPadV * 2 + sensorRows * kSensorPanelRowHeight + (sensorRows - 1) * kSensorPanelRowGap;
+        lo.sensorPanelRect = {14, lo.sensorPanelTop, kClientWidth - 28, lo.sensorPanelHeight};
+        int rowY = lo.sensorPanelTop + kSensorPanelPadV;
+        auto allocRow = [&](bool enabled, UiRect& dst) {
+            if (!enabled) return;
+            dst = {24, rowY, kClientWidth - 48, kSensorPanelRowHeight};
+            rowY += kSensorPanelRowHeight + kSensorPanelRowGap;
+        };
+        allocRow(sensorPanel.showLight, lo.sensorRowLight);
+        allocRow(sensorPanel.showBaro, lo.sensorRowBaro);
+        allocRow(sensorPanel.showRoomEq, lo.sensorRowRoomEq);
+        sectionTop = lo.sensorPanelTop + lo.sensorPanelHeight;
+    }
 
-    // Inline setup banner directly under status header
+    int y = sectionTop + 12;
+
+    // Inline setup banner directly under status header / sensor panel
     if (lo.showBanner) {
-        lo.bannerTop = lo.headerHeight + 6;
+        lo.bannerTop = sectionTop + 6;
         lo.bannerHeight = banner.bannerHeight;
         lo.btnSetupToggle = {318, lo.bannerTop + 5, 66, 24};
         lo.btnSetupRecheck = {390, lo.bannerTop + 5, 74, 24};
@@ -378,15 +423,16 @@ inline WindowLayout computeWindowLayout(ModePref mode, bool duplexActive,
 
 inline bool shouldDefaultBannerCollapsed(ModePref mode, bool duplexActive, const SetupBannerState& banner,
                                          int maxClientHeight, bool localMonitorEnabled = false, bool wifiPaired = true,
-                                         bool showWifiMismatch = false) {
+                                         bool showWifiMismatch = false,
+                                         const SensorPanelConfig& sensorPanel = SensorPanelConfig{}) {
     if (!banner.visible || maxClientHeight <= 0) {
         return false;
     }
     const SetupBannerState expanded = computeSetupBannerState(
         mode, !banner.needVbCable && banner.vbCableHealth != VbCableHealthStatus::InputDisabled, banner.needAdb,
         /*collapsed=*/false, banner.vbCableHealth, banner.needWatchApp);
-    const WindowLayout expandedLayout =
-        computeWindowLayout(mode, duplexActive, expanded, localMonitorEnabled, wifiPaired, showWifiMismatch);
+    const WindowLayout expandedLayout = computeWindowLayout(mode, duplexActive, expanded, localMonitorEnabled,
+                                                            wifiPaired, showWifiMismatch, sensorPanel);
     return expandedLayout.clientHeight > maxClientHeight;
 }
 

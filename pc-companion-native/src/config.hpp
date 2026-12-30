@@ -1,6 +1,8 @@
 #pragma once
 
+#include "door_sentinel.hpp"
 #include "protocol.hpp"
+#include "room_eq.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -74,6 +76,10 @@ struct AppConfig {
     bool flashOnDisconnect = true;
     std::wstring muteHotkey = kDefaultMuteHotkey;
     bool presenceWake = true;
+    bool doorSentinel = false;
+    DoorSentinelAction doorSentinelAction = DoorSentinelAction::NotifyOnly;
+    bool roomEqEnabled = false;
+    std::array<float, RoomEqBank::kNumBands> roomEqGainsDb{0.0f, 0.0f, 0.0f, 0.0f};
     bool telemetryEnabled = false;
     std::wstring telemetryWorkspaceId;
     std::wstring telemetryContextId;
@@ -817,6 +823,10 @@ inline std::wstring serializeAppConfigIni(const AppConfig& cfg) {
     appendLine(L"flash_on_disconnect", cfg.flashOnDisconnect ? L"1" : L"0");
     appendLine(L"mute_hotkey", cfg.muteHotkey);
     appendLine(L"presence_wake", cfg.presenceWake ? L"1" : L"0");
+    appendLine(L"door_sentinel", cfg.doorSentinel ? L"1" : L"0");
+    appendLine(L"door_sentinel_action", doorSentinelActionToString(cfg.doorSentinelAction));
+    appendLine(L"room_eq_enabled", cfg.roomEqEnabled ? L"1" : L"0");
+    appendLine(L"room_eq_gains", RoomEqBank::serializeGains(cfg.roomEqGainsDb));
     appendLine(L"telemetry_enabled", cfg.telemetryEnabled ? L"1" : L"0");
     appendLine(L"telemetry_workspace_id", cfg.telemetryWorkspaceId);
     appendLine(L"telemetry_context_id", cfg.telemetryContextId);
@@ -911,6 +921,14 @@ inline AppConfig parseAppConfigIni(const std::wstring& content) {
             cfg.muteHotkey = parseHotkeyOrDefault(val, kDefaultMuteHotkey);
         } else if (detail::equalsInsensitive(key, L"presence_wake")) {
             cfg.presenceWake = parseBoolOrDefault(val, true);
+        } else if (detail::equalsInsensitive(key, L"door_sentinel")) {
+            cfg.doorSentinel = parseBoolOrDefault(val, false);
+        } else if (detail::equalsInsensitive(key, L"door_sentinel_action")) {
+            cfg.doorSentinelAction = parseDoorSentinelAction(val);
+        } else if (detail::equalsInsensitive(key, L"room_eq_enabled")) {
+            cfg.roomEqEnabled = parseBoolOrDefault(val, false);
+        } else if (detail::equalsInsensitive(key, L"room_eq_gains")) {
+            cfg.roomEqGainsDb = RoomEqBank::parseGains(val);
         } else if (detail::equalsInsensitive(key, L"telemetry_enabled")) {
             cfg.telemetryEnabled = parseBoolOrDefault(val, false);
         } else if (detail::equalsInsensitive(key, L"telemetry_workspace_id")) {

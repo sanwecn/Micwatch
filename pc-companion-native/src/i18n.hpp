@@ -335,6 +335,30 @@ enum class StrId : size_t {
     FooterVbOutputMutedOrLow,
     FooterVirtualMicReady,
 
+    // Watch Lab (Hardware sensors, Acoustic EQ, Desk Alerts)
+    TrayMenuLab,
+    TrayLabDoorSentinel,
+    TrayLabDoorActionNotify,
+    TrayLabDoorActionMedia,
+    TrayLabDoorActionBossKey,
+    TrayLabRoomEqEnabled,
+    TrayLabRoomEqCalibrate,
+    TrayLabTestDeskAlert,
+    BalloonDoorTitle,
+    BalloonDoorBodyFmt,
+    BalloonRoomEqTitle,
+    BalloonRoomEqOkFmt,
+    BalloonRoomEqFail,
+    BalloonRoomEqStart,
+
+    // Hardware Sensor Telemetry Strip
+    SensorLblLight,
+    SensorLblBaro,
+    SensorLblRoomEq,
+    SensorWaiting,
+    HeaderBattSlotFmt,
+    HeaderDropSlotFmt,
+
     Count
 };
 
@@ -641,6 +665,32 @@ inline constexpr StrEntry kStrTable[static_cast<size_t>(StrId::Count)] = {
     {L"Warning: CABLE Output recording device is muted or too quiet. Click Quick Fix below.",
      L"警告: CABLE Output 录音设备已静音或音量过低，请点击下方「一键修复」"},
     {L"Virtual microphone ready", L"虚拟麦克风已就绪"},
+
+    // Watch Lab
+    {L"Watch Lab (Sensors & Alerts)", L"手表实验室 (传感器与桌搭)"},
+    {L"Barometer Door Sentinel", L"气压计推门哨兵 (防社死)"},
+    {L"  Door Action: Notify Only", L"  推门动作: 仅通知"},
+    {L"  Door Action: Media Play/Pause", L"  推门动作: 暂停/恢复媒体"},
+    {L"  Door Action: Boss Key (Win+D)", L"  推门动作: 一键老板键 (Win+D)"},
+    {L"Room Auto-EQ Filter", L"桌面声学自校准 EQ"},
+    {L"Calibrate Room EQ (0.6s Sweep)...", L"一键声学扫频校准 EQ (0.6秒)..."},
+    {L"Send Test Desk Alert to Watch", L"发送测试桌搭提醒到手表"},
+    {L"Door Sentinel Triggered", L"推门哨兵触发"},
+    {L"Barometric pressure pulse detected (%ls)", L"检测到房间气压突变 (%ls)"},
+    {L"Room Auto-EQ Calibration", L"桌面声学 EQ 校准"},
+    {L"Calibrated (SNR %.1f dB) | EQ: %.1f, %.1f, %.1f, %.1f dB",
+     L"校准成功 (信噪比 %.1f dB) | EQ: %.1f, %.1f, %.1f, %.1f dB"},
+    {L"Calibration failed: ensure watch is connected via USB and unmuted.",
+     L"校准失败: 请确保手表已通过 USB 连接且未静音"},
+    {L"Playing 0.6s acoustic sweep on watch...", L"正在手表扬声器播放 0.6 秒校准扫频..."},
+
+    // Hardware Sensor Telemetry Strip
+    {L"Light Sensor", L"环境光感"},
+    {L"Barometer", L"气压 ΔP"},
+    {L"Room Auto-EQ", L"声学 EQ"},
+    {L"Waiting...", L"等待信号..."},
+    {L"Batt %d%%", L"电量 %d%%"},
+    {L"Drop %u", L"丢帧 %u"},
 };
 
 inline const wchar_t* tr(StrId id, ResolvedLanguage lang = getActiveLanguage()) {

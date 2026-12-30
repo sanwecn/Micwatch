@@ -25,11 +25,40 @@ constexpr uint8_t TYPE_HEARTBEAT = 0x04;
 constexpr uint8_t TYPE_KEY_SYNC = 0x05;
 constexpr uint8_t TYPE_TELEMETRY = 0x06;
 constexpr uint8_t TYPE_PRESENCE_WAKE = 0x07;
+constexpr uint8_t TYPE_DOOR_EVENT = 0x08;
+constexpr uint8_t TYPE_DESK_ALERT = 0x09;
+constexpr uint8_t TYPE_ACOUSTIC_CMD = 0x0A;
+constexpr uint8_t TYPE_SENSOR_LIVE = 0x0B;
 
 constexpr uint8_t PRESENCE_WAKE_VERSION = 0x01;
 constexpr size_t PRESENCE_WAKE_PAYLOAD_LEN = 6;
 constexpr uint8_t PRESENCE_REASON_LIGHT_DROP = 0x01;
 constexpr uint8_t PRESENCE_REASON_LIGHT_RISE = 0x02;
+
+constexpr uint8_t DOOR_EVENT_VERSION = 0x01;
+constexpr size_t DOOR_EVENT_PAYLOAD_LEN = 8;
+constexpr uint8_t DOOR_KIND_OPEN_DROP = 0x01;
+constexpr uint8_t DOOR_KIND_CLOSE_RISE = 0x02;
+constexpr uint8_t DOOR_KIND_SURGE = 0x03;
+
+constexpr uint8_t DESK_ALERT_VERSION = 0x01;
+constexpr size_t DESK_ALERT_HEADER_LEN = 3;
+constexpr size_t DESK_ALERT_MAX_LABEL_BYTES = 64;
+constexpr uint8_t DESK_ALERT_SUCCESS = 0x01;
+constexpr uint8_t DESK_ALERT_ERROR = 0x02;
+constexpr uint8_t DESK_ALERT_INFO = 0x03;
+constexpr uint8_t DESK_ALERT_DOOR = 0x04;
+
+constexpr uint8_t ACOUSTIC_CMD_VERSION = 0x01;
+constexpr size_t ACOUSTIC_CMD_PAYLOAD_LEN = 4;
+constexpr uint8_t ACOUSTIC_CMD_START_RIR_SWEEP = 0x01;
+constexpr uint8_t ACOUSTIC_CMD_SET_DOOR_SENTINEL = 0x03;
+constexpr uint8_t ACOUSTIC_CMD_SET_SENSOR_LIVE = 0x04;
+
+constexpr uint8_t SENSOR_LIVE_VERSION = 0x01;
+constexpr size_t SENSOR_LIVE_PAYLOAD_LEN = 12;
+constexpr uint8_t SENSOR_LIVE_HAS_LIGHT = 0x01;
+constexpr uint8_t SENSOR_LIVE_HAS_BARO = 0x02;
 
 constexpr uint8_t TELEMETRY_VERSION = 0x01;
 constexpr size_t TELEMETRY_PAYLOAD_LEN = 24;
@@ -110,6 +139,32 @@ inline size_t computeMaxLatencySamples(BufferPreset preset, uint32_t srcRate, bo
     BufferPresetTuning t = getBufferPresetTuning(preset, isWirelessMode);
     size_t maxLat = (static_cast<size_t>(srcRate) * t.maxLatencyMs) / 1000u;
     return std::max<size_t>(1024u, maxLat);
+}
+
+/**
+ * Computes the effective DriftResampler target fill (ms) for incoming watch mic packets.
+ * Guarantees at least one full packet duration plus preset jitter headroom so 20 ms USB/HAL
+ * frames never starve between 10 ms WASAPI render pulls, while capping safely below the
+ * ring overflow threshold (maxLatencyMs).
+ */
+inline float effectiveTargetBufferMs(BufferPreset preset, bool isWirelessMode, size_t packetSamples, uint32_t srcRate) {
+    const BufferPresetTuning tuning = getBufferPresetTuning(preset, isWirelessMode);
+    if (srcRate == 0u || packetSamples == 0u) {
+        return tuning.targetMs;
+    }
+    const float packetMs = (static_cast<float>(packetSamples) * 1000.0f) / static_cast<float>(srcRate);
+    if (packetMs <= 12.0f) {
+        return tuning.targetMs;
+    }
+    float headroomMs = 10.0f;
+    if (preset == BufferPreset::Low) {
+        headroomMs = 6.0f;
+    } else if (preset == BufferPreset::Stable) {
+        headroomMs = 14.0f;
+    }
+    const float minSafeTargetMs = packetMs + headroomMs;
+    const float maxSafeTargetMs = std::max(tuning.targetMs, static_cast<float>(tuning.maxLatencyMs) * 0.65f);
+    return std::min(maxSafeTargetMs, std::max(tuning.targetMs, minSafeTargetMs));
 }
 
 struct AudioDeviceInfo {
@@ -319,5 +374,142 @@ inline bool parsePresenceWakePayload(const uint8_t* data, size_t len, PresenceWa
     out.currentLux = rdU16BE(data + 4);
     return true;
 }
+
+struct DoorPressureEvent {
+    uint8_t version = 0;
+    uint8_t kind = 0;
+    int16_t deltaDeciPa = 0;
+    uint16_t noiseDeciPa = 0;
+    uint16_t durationMs = 0;
+};
+
+inline bool parseDoorEventPayload(const uint8_t* data, size_t len, DoorPressureEvent& out) {
+    if (!data || len < DOOR_EVENT_PAYLOAD_LEN) {
+        return false;
+    }
+    if (data[0] != DOOR_EVENT_VERSION) {
+        return false;
+    }
+    auto rdU16BE = [](const uint8_t* p) -> uint16_t {
+        return static_cast<uint16_t>((static_cast<uint16_t>(p[0]) << 8) | static_cast<uint16_t>(p[1]));
+    };
+    out.version = data[0];
+    out.kind = data[1];
+    out.deltaDeciPa = static_cast<int16_t>(rdU16BE(data + 2));
+    out.noiseDeciPa = rdU16BE(data + 4);
+    out.durationMs = rdU16BE(data + 6);
+    return (out.kind >= DOOR_KIND_OPEN_DROP && out.kind <= DOOR_KIND_SURGE);
+}
+
+inline size_t encodeDeskAlertPayload(uint8_t kind, const std::string& utf8Label, uint8_t* dst, size_t dstCap) {
+    if (!dst || dstCap < DESK_ALERT_HEADER_LEN) {
+        return 0;
+    }
+    if (kind < DESK_ALERT_SUCCESS || kind > DESK_ALERT_DOOR) {
+        kind = DESK_ALERT_INFO;
+    }
+    // Sanitize control chars and truncate safely on UTF-8 character boundary <= DESK_ALERT_MAX_LABEL_BYTES
+    std::string clean;
+    clean.reserve(std::min<size_t>(utf8Label.size(), DESK_ALERT_MAX_LABEL_BYTES));
+    for (unsigned char c : utf8Label) {
+        if (c >= 0x20u && c != 0x7Fu) {
+            clean.push_back(static_cast<char>(c));
+        } else if (c == '\t' || c == '\n' || c == '\r') {
+            clean.push_back(' ');
+        }
+    }
+    size_t maxBytes = std::min<size_t>(DESK_ALERT_MAX_LABEL_BYTES, dstCap - DESK_ALERT_HEADER_LEN);
+    size_t len = std::min<size_t>(clean.size(), maxBytes);
+    // Avoid splitting a multi-byte UTF-8 sequence at the end
+    while (len > 0 && (static_cast<unsigned char>(clean[len - 1]) & 0xC0u) == 0x80u) {
+        // Walk back to leading byte; if the full sequence didn't fit, drop it
+        size_t start = len - 1;
+        while (start > 0 && (static_cast<unsigned char>(clean[start]) & 0xC0u) == 0x80u) {
+            --start;
+        }
+        unsigned char lead = static_cast<unsigned char>(clean[start]);
+        size_t expectedLen = 1;
+        if ((lead & 0xE0u) == 0xC0u)
+            expectedLen = 2;
+        else if ((lead & 0xF0u) == 0xE0u)
+            expectedLen = 3;
+        else if ((lead & 0xF8u) == 0xF0u)
+            expectedLen = 4;
+        if (start + expectedLen <= len) {
+            break;
+        }
+        len = start;
+    }
+    if (len > 0) {
+        unsigned char lastLead = static_cast<unsigned char>(clean[len - 1]);
+        if ((lastLead & 0x80u) != 0u && (lastLead & 0xC0u) != 0x80u) {
+            // Trailing incomplete lead byte
+            --len;
+        }
+    }
+    dst[0] = DESK_ALERT_VERSION;
+    dst[1] = kind;
+    dst[2] = static_cast<uint8_t>(len);
+    for (size_t i = 0; i < len; ++i) {
+        dst[DESK_ALERT_HEADER_LEN + i] = static_cast<uint8_t>(clean[i]);
+    }
+    return DESK_ALERT_HEADER_LEN + len;
+}
+
+inline size_t encodeAcousticCmdPayload(uint8_t cmd, uint8_t arg0, uint8_t arg1, uint8_t* dst, size_t dstCap) {
+    if (!dst || dstCap < ACOUSTIC_CMD_PAYLOAD_LEN) {
+        return 0;
+    }
+    dst[0] = ACOUSTIC_CMD_VERSION;
+    dst[1] = cmd;
+    dst[2] = arg0;
+    dst[3] = arg1;
+    return ACOUSTIC_CMD_PAYLOAD_LEN;
+}
+
+struct SensorLivePacket {
+    uint8_t version = 0;
+    uint8_t flags = 0;
+    uint16_t currentLux = 0;
+    uint16_t baselineLux = 0;
+    int16_t baroDeltaDeciPa = 0;
+    uint16_t baroThresholdDeciPa = 32;
+    uint16_t baroBaseCentiHpaOffset = 0; // baseHpa = 800.0 + offset / 100.0
+
+    bool hasLight() const { return (flags & SENSOR_LIVE_HAS_LIGHT) != 0u; }
+    bool hasBaro() const { return (flags & SENSOR_LIVE_HAS_BARO) != 0u; }
+    double baroBaseHpa() const { return 800.0 + static_cast<double>(baroBaseCentiHpaOffset) / 100.0; }
+};
+
+inline bool parseSensorLivePayload(const uint8_t* data, size_t len, SensorLivePacket& out) {
+    if (!data || len < SENSOR_LIVE_PAYLOAD_LEN) {
+        return false;
+    }
+    if (data[0] != SENSOR_LIVE_VERSION) {
+        return false;
+    }
+    auto rdU16BE = [](const uint8_t* p) -> uint16_t {
+        return static_cast<uint16_t>((static_cast<uint16_t>(p[0]) << 8) | static_cast<uint16_t>(p[1]));
+    };
+    out.version = data[0];
+    out.flags = data[1];
+    out.currentLux = rdU16BE(data + 2);
+    out.baselineLux = rdU16BE(data + 4);
+    out.baroDeltaDeciPa = static_cast<int16_t>(rdU16BE(data + 6));
+    out.baroThresholdDeciPa = rdU16BE(data + 8);
+    out.baroBaseCentiHpaOffset = rdU16BE(data + 10);
+    return true;
+}
+
+struct SensorLiveSnapshot {
+    bool lightValid = false;
+    uint16_t currentLux = 0;
+    uint16_t baselineLux = 0;
+
+    bool baroValid = false;
+    float baroDeltaPa = 0.0f;
+    float baroThresholdPa = 3.2f;
+    float baroBaseHpa = 0.0f;
+};
 
 } // namespace nomi

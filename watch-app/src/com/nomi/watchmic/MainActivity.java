@@ -1027,6 +1027,25 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
         });
     }
 
+    @Override
+    public void onDeskAlert(int kind, String label) {
+        runOnUiThread(() -> {
+            if (isFinishing() || isDestroyed()) return;
+            if (kind == Protocol.DESK_ALERT_SUCCESS) {
+                vibratePattern(new long[]{0, 22, 55, 38}, new int[]{0, 165, 0, 235});
+            } else if (kind == Protocol.DESK_ALERT_ERROR) {
+                vibratePattern(new long[]{0, 42, 48, 42, 48, 60}, new int[]{0, 240, 0, 240, 0, 255});
+            } else if (kind == Protocol.DESK_ALERT_DOOR) {
+                vibratePattern(new long[]{0, 55, 45, 55}, new int[]{0, 255, 0, 255});
+            } else {
+                vibrateOneShot(26, 180);
+            }
+            if (nomiFaceView != null && activeMode != Mode.NONE) {
+                nomiFaceView.triggerDeskAlert(kind, label);
+            }
+        });
+    }
+
     // ==================== HARDWARE HELPERS ====================
 
     private boolean isUsbPlugged() {

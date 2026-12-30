@@ -37,6 +37,7 @@ public final class PresenceLightDetector {
 
     private boolean initialized = false;
     private float baselineLux = 0f;
+    private float currentLux = 0f;
     private long initTimeMs = 0L;
     private long lastSampleMs = 0L;
     private long cooldownUntilMs = 0L;
@@ -44,9 +45,14 @@ public final class PresenceLightDetector {
     public synchronized void reset() {
         initialized = false;
         baselineLux = 0f;
+        currentLux = 0f;
         initTimeMs = 0L;
         lastSampleMs = 0L;
         cooldownUntilMs = 0L;
+    }
+
+    public synchronized float getCurrentLux() {
+        return currentLux;
     }
 
     public synchronized float getBaselineLux() {
@@ -66,6 +72,7 @@ public final class PresenceLightDetector {
             return null;
         }
         float lux = Math.min(rawLux, MAX_CLAMP_LUX);
+        currentLux = lux;
 
         if (!initialized) {
             initialized = true;

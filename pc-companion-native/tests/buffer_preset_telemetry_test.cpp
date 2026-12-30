@@ -337,6 +337,40 @@ void testAntiAliasDownsamplerChunkedEquivalence() {
     std::printf("[PASS] dsp.hpp AntiAliasDownsampler chunked output equivalence (integer & non-integer ratios)\n");
 }
 
+void testEffectiveTargetBufferFor20msUsbPackets() {
+    // 20ms USB frames (960 samples @ 48 kHz) must raise effective target above 20ms + headroom
+    // while preserving wireless presets and staying below ring overflow limits.
+    const float lowUsb = nomi::effectiveTargetBufferMs(BufferPreset::Low, false, 960u, 48000u);
+    const float balUsb = nomi::effectiveTargetBufferMs(BufferPreset::Balanced, false, 960u, 48000u);
+    const float stbUsb = nomi::effectiveTargetBufferMs(BufferPreset::Stable, false, 960u, 48000u);
+    assert(std::fabs(lowUsb - 26.0f) < 1e-4f);
+    assert(std::fabs(balUsb - 30.0f) < 1e-4f);
+    assert(std::fabs(stbUsb - 34.0f) < 1e-4f);
+
+    // Wireless presets with 20ms frames (320 samples @ 16 kHz)
+    assert(std::fabs(nomi::effectiveTargetBufferMs(BufferPreset::Balanced, true, 320u, 16000u) - 45.0f) < 1e-4f);
+    assert(std::fabs(nomi::effectiveTargetBufferMs(BufferPreset::Stable, true, 320u, 16000u) - 100.0f) < 1e-4f);
+
+    // Simulate 2 seconds of 20ms USB packets with 10ms WASAPI pulls on all 3 presets -> 0 underruns, 0 overflows
+    std::vector<float> pkt(960, 0.25f);
+    std::vector<float> out(480, 0.0f);
+    for (BufferPreset preset : {BufferPreset::Low, BufferPreset::Balanced, BufferPreset::Stable}) {
+        AudioRingBuffer rb;
+        DriftResampler rs;
+        const size_t cap = nomi::computeMaxLatencySamples(preset, 48000u, false);
+        const float targetMs = nomi::effectiveTargetBufferMs(preset, false, pkt.size(), 48000u);
+        for (int frame = 0; frame < 100; ++frame) {
+            rb.push(pkt.data(), pkt.size(), cap);
+            rs.pull(rb, out.data(), out.size(), 48000u, 48000u, targetMs, true);
+            rs.pull(rb, out.data(), out.size(), 48000u, 48000u, targetMs, true);
+        }
+        assert(rb.overflowDrops() == 0u);
+        assert(rs.underruns() == 0u);
+    }
+
+    std::printf("[PASS] protocol.hpp effectiveTargetBufferMs prevents 20ms USB packet underruns\n");
+}
+
 } // namespace
 
 int main() {
@@ -348,6 +382,7 @@ int main() {
     testRingBufferWrapAroundAndZeroCountPush();
     testDriftResamplerUnderrunFadeOut();
     testAntiAliasDownsamplerChunkedEquivalence();
+    testEffectiveTargetBufferFor20msUsbPackets();
 
     std::printf("ALL BUFFER PRESET & DROPOUT TELEMETRY TESTS PASSED\n");
     return 0;

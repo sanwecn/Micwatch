@@ -683,6 +683,92 @@ public:
         presenceWakeCb_ = std::move(cb);
     }
 
+    void setDoorEventCallback(std::function<void(const DoorPressureEvent&)> cb) {
+        std::lock_guard<std::mutex> lk(doorEventMtx_);
+        doorEventCb_ = std::move(cb);
+    }
+
+    void setRoomCalibrationCallback(std::function<void(const RoomCalibrationResult&)> cb) {
+        audio_.setRoomCalibrationCallback(std::move(cb));
+    }
+
+    void setRoomEqConfig(bool enabled, const std::array<float, RoomEqBank::kNumBands>& gainsDb) {
+        audio_.setRoomEqConfig(enabled, gainsDb);
+    }
+
+    void setDoorSentinelEnabled(bool enabled) {
+        doorSentinelEnabled_.store(enabled, std::memory_order_release);
+        sendAcousticCmd(ACOUSTIC_CMD_SET_DOOR_SENTINEL, enabled ? 1u : 0u, 0u);
+    }
+
+    void setSensorLiveStreamEnabled(bool enabled) {
+        bool prev = sensorLiveStreamEnabled_.exchange(enabled, std::memory_order_acq_rel);
+        if (prev != enabled || enabled) {
+            sendAcousticCmd(ACOUSTIC_CMD_SET_SENSOR_LIVE, enabled ? 1u : 0u, 0u);
+        }
+        if (!enabled) {
+            std::lock_guard<std::mutex> lk(sensorLiveMtx_);
+            watchSensorLive_ = SensorLivePacket{};
+        }
+    }
+
+    SensorLiveSnapshot getSensorLiveSnapshot() const {
+        SensorLiveSnapshot snap{};
+        const bool connected = usbConnected_.load(std::memory_order_relaxed) ||
+                               wifiConnected_.load(std::memory_order_relaxed) ||
+                               btConnected_.load(std::memory_order_relaxed);
+        if (!connected) {
+            return snap;
+        }
+        std::lock_guard<std::mutex> lk(sensorLiveMtx_);
+        if (watchSensorLive_.hasLight()) {
+            snap.lightValid = true;
+            snap.currentLux = watchSensorLive_.currentLux;
+            snap.baselineLux = watchSensorLive_.baselineLux;
+        }
+        if (watchSensorLive_.hasBaro()) {
+            snap.baroValid = true;
+            snap.baroDeltaPa = static_cast<float>(watchSensorLive_.baroDeltaDeciPa) / 10.0f;
+            snap.baroThresholdPa = std::max(1.0f, static_cast<float>(watchSensorLive_.baroThresholdDeciPa) / 10.0f);
+            snap.baroBaseHpa = static_cast<float>(watchSensorLive_.baroBaseHpa());
+        }
+        return snap;
+    }
+
+    bool startRoomSweepCalibration() {
+        if (!usbConnected_.load(std::memory_order_acquire)) {
+            return false;
+        }
+        audio_.startRoomSweepCalibration();
+        return sendAcousticCmd(ACOUSTIC_CMD_START_RIR_SWEEP, 1u, 0u);
+    }
+
+    bool sendDeskAlert(uint8_t kind, const std::string& utf8Label) {
+        if (!isAnyTransportConnected()) {
+            return false;
+        }
+        ensureControlWorkerStarted();
+        return controlWorker_.enqueue([this, kind, utf8Label]() {
+            uint8_t payload[DESK_ALERT_HEADER_LEN + DESK_ALERT_MAX_LABEL_BYTES]{};
+            size_t len = encodeDeskAlertPayload(kind, utf8Label, payload, sizeof(payload));
+            if (len == 0) return;
+            sendPayloadToActiveWatchOnWorker(TYPE_DESK_ALERT, payload, static_cast<uint16_t>(len));
+        });
+    }
+
+    bool sendAcousticCmd(uint8_t cmd, uint8_t arg0, uint8_t arg1) {
+        if (!isAnyTransportConnected()) {
+            return false;
+        }
+        ensureControlWorkerStarted();
+        return controlWorker_.enqueue([this, cmd, arg0, arg1]() {
+            uint8_t payload[ACOUSTIC_CMD_PAYLOAD_LEN]{};
+            size_t len = encodeAcousticCmdPayload(cmd, arg0, arg1, payload, sizeof(payload));
+            if (len == 0) return;
+            sendPayloadToActiveWatchOnWorker(TYPE_ACOUSTIC_CMD, payload, static_cast<uint16_t>(len));
+        });
+    }
+
     void setPresenceWakeEnabled(bool enabled) { presenceWakeEnabled_.store(enabled, std::memory_order_release); }
 
     void recordPresenceWakeOutcome(bool wokeDisplay) {
@@ -2509,6 +2595,19 @@ private:
                         notifyWifiWake();
                         notifyStateChanged();
                     }
+                    // Auto-sync Watch Lab hardware modes (Door Sentinel & live sensor telemetry) on USB connect
+                    if (doorSentinelEnabled_.load(std::memory_order_acquire)) {
+                        uint8_t cmdBuf[ACOUSTIC_CMD_PAYLOAD_LEN]{};
+                        encodeAcousticCmdPayload(ACOUSTIC_CMD_SET_DOOR_SENTINEL, 1u, 0u, cmdBuf, sizeof(cmdBuf));
+                        sendStreamPacketWithPayload(s, TYPE_ACOUSTIC_CMD, 0, 0, 48, cmdBuf,
+                                                    static_cast<uint16_t>(sizeof(cmdBuf)));
+                    }
+                    if (sensorLiveStreamEnabled_.load(std::memory_order_acquire)) {
+                        uint8_t cmdBuf[ACOUSTIC_CMD_PAYLOAD_LEN]{};
+                        encodeAcousticCmdPayload(ACOUSTIC_CMD_SET_SENSOR_LIVE, 1u, 0u, cmdBuf, sizeof(cmdBuf));
+                        sendStreamPacketWithPayload(s, TYPE_ACOUSTIC_CMD, 0, 0, 48, cmdBuf,
+                                                    static_cast<uint16_t>(sizeof(cmdBuf)));
+                    }
                 }
 
                 ULONGLONG now = GetTickCount64();
@@ -3282,6 +3381,49 @@ private:
                 if (cb) {
                     cb(ev);
                 }
+            }
+        } else if (type == TYPE_DOOR_EVENT && payload && payloadBytes >= DOOR_EVENT_PAYLOAD_LEN) {
+            DoorPressureEvent ev{};
+            if (parseDoorEventPayload(payload, payloadBytes, ev)) {
+                std::function<void(const DoorPressureEvent&)> cb;
+                {
+                    std::lock_guard<std::mutex> lk(doorEventMtx_);
+                    cb = doorEventCb_;
+                }
+                if (cb) {
+                    cb(ev);
+                }
+            }
+        } else if (type == TYPE_SENSOR_LIVE && payload && payloadBytes >= SENSOR_LIVE_PAYLOAD_LEN) {
+            SensorLivePacket pkt{};
+            if (parseSensorLivePayload(payload, payloadBytes, pkt)) {
+                std::lock_guard<std::mutex> lk(sensorLiveMtx_);
+                watchSensorLive_ = pkt;
+            }
+        }
+    }
+
+    void sendPayloadToActiveWatchOnWorker(uint8_t type, const uint8_t* payload, uint16_t payloadLen) {
+        if (!payload || payloadLen == 0) return;
+        if (usbConnected_.load(std::memory_order_acquire)) {
+            SOCKET s = usbStreamSock_.load(std::memory_order_acquire);
+            if (s != INVALID_SOCKET) {
+                sendStreamPacketWithPayload(s, type, 0, 0, 48, payload, payloadLen);
+                return;
+            }
+        }
+        if (wifiConnected_.load(std::memory_order_acquire)) {
+            SOCKET s = INVALID_SOCKET;
+            sockaddr_in dst{};
+            if (resolveWifiDownlinkTarget(s, dst)) {
+                sendWifiDownlinkPacket(s, dst, type, 0, payload, payloadLen);
+                return;
+            }
+        }
+        if (btConnected_.load(std::memory_order_acquire)) {
+            SOCKET s = btSock_.load(std::memory_order_acquire);
+            if (s != INVALID_SOCKET) {
+                sendStreamPacketWithPayload(s, type, 0, 0, 16, payload, payloadLen);
             }
         }
     }
@@ -4253,6 +4395,12 @@ private:
 
     std::mutex presenceWakeMtx_;
     std::function<void(const PresenceWakeEvent&)> presenceWakeCb_;
+    std::mutex doorEventMtx_;
+    std::function<void(const DoorPressureEvent&)> doorEventCb_;
+    std::atomic<bool> doorSentinelEnabled_{false};
+    std::atomic<bool> sensorLiveStreamEnabled_{false};
+    mutable std::mutex sensorLiveMtx_;
+    SensorLivePacket watchSensorLive_{};
 
     std::thread adbTrackerThread_;
     std::thread adbWatchdogThread_;

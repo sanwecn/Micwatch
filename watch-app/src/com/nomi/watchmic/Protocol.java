@@ -23,11 +23,40 @@ public final class Protocol {
     public static final byte TYPE_KEY_SYNC = 0x05;  // USB loopback-only 256-bit Wi-Fi PSK sync
     public static final byte TYPE_TELEMETRY = 0x06; // Low-frequency compact binary watch telemetry summary
     public static final byte TYPE_PRESENCE_WAKE = 0x07; // Ambient light sudden-change PC display wake event
+    public static final byte TYPE_DOOR_EVENT = 0x08;    // Barometer room door pressure-pulse event (Watch -> PC)
+    public static final byte TYPE_DESK_ALERT = 0x09;    // AI Agent / Build / Door desk alert (PC -> Watch)
+    public static final byte TYPE_ACOUSTIC_CMD = 0x0A;  // Room EQ sweep / Door sentinel / live sensor control (PC -> Watch)
+    public static final byte TYPE_SENSOR_LIVE = 0x0B;   // Visibility-gated 8 Hz live sensor snapshot (Watch -> PC)
 
     public static final byte PRESENCE_WAKE_VERSION = 0x01;
     public static final int PRESENCE_WAKE_PAYLOAD_LEN = 6;
     public static final int PRESENCE_REASON_LIGHT_DROP = 0x01;
     public static final int PRESENCE_REASON_LIGHT_RISE = 0x02;
+
+    public static final byte DOOR_EVENT_VERSION = 0x01;
+    public static final int DOOR_EVENT_PAYLOAD_LEN = 8;
+    public static final int DOOR_KIND_OPEN_DROP = 0x01;
+    public static final int DOOR_KIND_CLOSE_RISE = 0x02;
+    public static final int DOOR_KIND_SURGE = 0x03;
+
+    public static final byte DESK_ALERT_VERSION = 0x01;
+    public static final int DESK_ALERT_HEADER_LEN = 3;
+    public static final int DESK_ALERT_MAX_LABEL_BYTES = 64;
+    public static final int DESK_ALERT_SUCCESS = 0x01;
+    public static final int DESK_ALERT_ERROR = 0x02;
+    public static final int DESK_ALERT_INFO = 0x03;
+    public static final int DESK_ALERT_DOOR = 0x04;
+
+    public static final byte ACOUSTIC_CMD_VERSION = 0x01;
+    public static final int ACOUSTIC_CMD_PAYLOAD_LEN = 4;
+    public static final int ACOUSTIC_CMD_START_RIR_SWEEP = 0x01;
+    public static final int ACOUSTIC_CMD_SET_DOOR_SENTINEL = 0x03;
+    public static final int ACOUSTIC_CMD_SET_SENSOR_LIVE = 0x04;
+
+    public static final byte SENSOR_LIVE_VERSION = 0x01;
+    public static final int SENSOR_LIVE_PAYLOAD_LEN = 12;
+    public static final int SENSOR_LIVE_HAS_LIGHT = 0x01;
+    public static final int SENSOR_LIVE_HAS_BARO = 0x02;
 
     public static final byte TELEMETRY_VERSION = 0x01;
     public static final int TELEMETRY_PAYLOAD_LEN = 24;
@@ -58,7 +87,7 @@ public final class Protocol {
     public static final int SR_WIFI = 16000;
     public static final int SR_BT = 16000;
 
-    // 10ms frames on USB for ultra-low latency; 20ms frames on Wi-Fi/BT for wireless efficiency
+    // 10ms frames for ultra-low-latency USB, 20ms frames for wireless stability
     public static final int USB_FRAME_MS = 10;
     public static final int WIRELESS_FRAME_MS = 20;
 
@@ -152,6 +181,144 @@ public final class Protocol {
         putU16BE(dst, offset + 2, baselineLux);
         putU16BE(dst, offset + 4, currentLux);
         return PRESENCE_WAKE_PAYLOAD_LEN;
+    }
+
+    private static int clampI16(int value) {
+        if (value < -32767) return -32767;
+        if (value > 32767) return 32767;
+        return value;
+    }
+
+    private static void putI16BE(byte[] dst, int offset, int value) {
+        int clamped = clampI16(value);
+        dst[offset] = (byte) ((clamped >>> 8) & 0xFF);
+        dst[offset + 1] = (byte) (clamped & 0xFF);
+    }
+
+    /**
+     * Encodes an 8-byte barometer door pressure-pulse event into dst[offset..offset+7]:
+     *   [0] version (0x01)
+     *   [1] kind (1=OPEN_DROP, 2=CLOSE_RISE, 3=SURGE)
+     *   [2..3] deltaDeciPa (int16 BE, signed peak delta in 0.1 Pa units)
+     *   [4..5] noiseDeciPa (uint16 BE, ambient noise estimate in 0.1 Pa units)
+     *   [6..7] durationMs (uint16 BE, pulse duration in milliseconds)
+     */
+    public static int encodeDoorEventPayload(
+            byte[] dst,
+            int offset,
+            int kind,
+            int deltaDeciPa,
+            int noiseDeciPa,
+            int durationMs) {
+        if (dst == null || offset < 0 || offset + DOOR_EVENT_PAYLOAD_LEN > dst.length) {
+            throw new IllegalArgumentException("Door event buffer too small");
+        }
+        dst[offset] = DOOR_EVENT_VERSION;
+        dst[offset + 1] = (byte) clampU8(kind);
+        putI16BE(dst, offset + 2, deltaDeciPa);
+        putU16BE(dst, offset + 4, noiseDeciPa);
+        putU16BE(dst, offset + 6, durationMs);
+        return DOOR_EVENT_PAYLOAD_LEN;
+    }
+
+    public static final class DeskAlertPayload {
+        public final int kind;
+        public final String label;
+
+        public DeskAlertPayload(int kind, String label) {
+            this.kind = kind;
+            this.label = label;
+        }
+    }
+
+    /**
+     * Parses a PC -> Watch TYPE_DESK_ALERT payload:
+     *   [0] version (0x01), [1] kind (1..4), [2] labelLen (0..64), [3..] UTF-8 text.
+     */
+    public static DeskAlertPayload parseDeskAlertPayload(byte[] data, int offset, int len) {
+        if (data == null || offset < 0 || len < DESK_ALERT_HEADER_LEN || offset + len > data.length) {
+            return null;
+        }
+        if (data[offset] != DESK_ALERT_VERSION) {
+            return null;
+        }
+        int kind = data[offset + 1] & 0xFF;
+        if (kind < DESK_ALERT_SUCCESS || kind > DESK_ALERT_DOOR) {
+            return null;
+        }
+        int labelLen = data[offset + 2] & 0xFF;
+        if (labelLen > DESK_ALERT_MAX_LABEL_BYTES || DESK_ALERT_HEADER_LEN + labelLen > len) {
+            return null;
+        }
+        String raw = new String(
+                data, offset + DESK_ALERT_HEADER_LEN, labelLen, java.nio.charset.StandardCharsets.UTF_8);
+        StringBuilder clean = new StringBuilder(raw.length());
+        for (int i = 0; i < raw.length(); i++) {
+            char c = raw.charAt(i);
+            if (c >= 0x20 && c != 0x7F) {
+                clean.append(c);
+            } else if (c == '\t' || c == '\n' || c == '\r') {
+                clean.append(' ');
+            }
+        }
+        return new DeskAlertPayload(kind, clean.toString().trim());
+    }
+
+    public static final class AcousticCmdPayload {
+        public final int cmd;
+        public final int arg0;
+        public final int arg1;
+
+        public AcousticCmdPayload(int cmd, int arg0, int arg1) {
+            this.cmd = cmd;
+            this.arg0 = arg0;
+            this.arg1 = arg1;
+        }
+    }
+
+    public static AcousticCmdPayload parseAcousticCmdPayload(byte[] data, int offset, int len) {
+        if (data == null || offset < 0 || len < ACOUSTIC_CMD_PAYLOAD_LEN || offset + len > data.length) {
+            return null;
+        }
+        if (data[offset] != ACOUSTIC_CMD_VERSION) {
+            return null;
+        }
+        int cmd = data[offset + 1] & 0xFF;
+        int arg0 = data[offset + 2] & 0xFF;
+        int arg1 = data[offset + 3] & 0xFF;
+        return new AcousticCmdPayload(cmd, arg0, arg1);
+    }
+
+    /**
+     * Encodes a 12-byte visibility-gated live sensor telemetry snapshot into dst[offset..offset+11]:
+     *   [0] version (0x01)
+     *   [1] flags (bit0=HAS_LIGHT, bit1=HAS_BARO)
+     *   [2..3] currentLux (uint16 BE)
+     *   [4..5] baselineLux (uint16 BE)
+     *   [6..7] baroDeltaDeciPa (int16 BE, signed 0.1 Pa)
+     *   [8..9] baroThresholdDeciPa (uint16 BE, 0.1 Pa)
+     *   [10..11] baroBaseCentiHpaOffset (uint16 BE, (baseHpa - 800.0) * 100)
+     */
+    public static int encodeSensorLivePayload(
+            byte[] dst,
+            int offset,
+            int sensorFlags,
+            int currentLux,
+            int baselineLux,
+            int baroDeltaDeciPa,
+            int baroThresholdDeciPa,
+            int baroBaseCentiHpaOffset) {
+        if (dst == null || offset < 0 || offset + SENSOR_LIVE_PAYLOAD_LEN > dst.length) {
+            throw new IllegalArgumentException("Sensor live buffer too small");
+        }
+        dst[offset] = SENSOR_LIVE_VERSION;
+        dst[offset + 1] = (byte) clampU8(sensorFlags);
+        putU16BE(dst, offset + 2, currentLux);
+        putU16BE(dst, offset + 4, baselineLux);
+        putI16BE(dst, offset + 6, baroDeltaDeciPa);
+        putU16BE(dst, offset + 8, baroThresholdDeciPa);
+        putU16BE(dst, offset + 10, baroBaseCentiHpaOffset);
+        return SENSOR_LIVE_PAYLOAD_LEN;
     }
 
     public static final String DISCOVER_WATCH_PREFIX = "NOMI_WATCH_HELLO:";

@@ -146,6 +146,7 @@ public class AudioBridgeService extends Service {
         default void onWifiDuplexChanged(boolean duplexActive) {}
         default void onWifiKeyMismatchHint(boolean active) {}
         default void onSpeakerVolumeChanged(float volume01) {}
+        default void onDeskAlert(int kind, String label) {}
     }
 
     public class LocalBinder extends Binder {
@@ -313,6 +314,33 @@ public class AudioBridgeService extends Service {
         public void onAccuracyChanged(Sensor sensor, int accuracy) {}
     };
 
+    // Barometer Door Sentinel (icp101xx 25 Hz, 0.010 mA)
+    private final Object barometerLock = new Object();
+    private boolean barometerRegistered = false;
+    private volatile boolean doorSentinelEnabled = false;
+    private final BarometerDoorDetector barometerDoorDetector = new BarometerDoorDetector();
+    private final AtomicReference<BarometerDoorDetector.Event> pendingDoorEvent = new AtomicReference<>();
+    private final SensorEventListener barometerListener = new SensorEventListener() {
+        @Override
+        public void onSensorChanged(SensorEvent event) {
+            if (event == null || event.values == null || event.values.length == 0) return;
+            onBarometerSample(event.values[0], clockElapsedMs());
+        }
+
+        @Override
+        public void onAccuracyChanged(Sensor sensor, int accuracy) {}
+    };
+
+    // 0.6s Acoustic RIR Calibration Sweep & 8 Hz visibility-gated sensor telemetry
+    private final Object acousticEmitterLock = new Object();
+    private volatile boolean acousticSweepRunning = false;
+    private volatile boolean sensorLiveStreamEnabled = false;
+    private static final long SENSOR_LIVE_INTERVAL_MS = 125L; // 8 Hz while PC main panel is visible
+    private final AtomicBoolean requestRecorderReopen = new AtomicBoolean(false);
+    private volatile boolean preferUnprocessedMic = false;
+    private volatile Thread sweepTxThread;
+    private volatile AudioTrack sweepTxTrack;
+
     @Override
     public void onCreate() {
         super.onCreate();
@@ -391,6 +419,8 @@ public class AudioBridgeService extends Service {
         waitingForBluetooth.set(false);
         unregisterBluetoothReceiver();
         stopPresenceLightMonitor();
+        stopBarometerMonitor();
+        stopAcousticEmitters();
         if (batteryReceiverRegistered) {
             batteryReceiverRegistered = false;
             try {
@@ -1117,6 +1147,8 @@ public class AudioBridgeService extends Service {
     private synchronized void stopBridgeInternal() {
         unregisterBluetoothReceiver();
         stopPresenceLightMonitor();
+        stopBarometerMonitor();
+        stopAcousticEmitters();
         signalStopNonBlocking();
         clearBridgeError();
 
@@ -1135,6 +1167,8 @@ public class AudioBridgeService extends Service {
 
     private void completeSessionTeardown(boolean clearLocalIp) {
         stopPresenceLightMonitor();
+        stopBarometerMonitor();
+        stopAcousticEmitters();
         resetWifiCryptoSession(true);
         wifiPeerSnapshot = null;
         if (clearLocalIp) {
@@ -1536,6 +1570,14 @@ public class AudioBridgeService extends Service {
                         } finally {
                             Arrays.fill(syncedKey, (byte) 0);
                         }
+                    } else if (type == Protocol.TYPE_DESK_ALERT && len >= Protocol.DESK_ALERT_HEADER_LEN && len <= 128) {
+                        byte[] alertBuf = new byte[len];
+                        dis.readFully(alertBuf);
+                        handleDeskAlertPayload(alertBuf, 0, len);
+                    } else if (type == Protocol.TYPE_ACOUSTIC_CMD && len >= Protocol.ACOUSTIC_CMD_PAYLOAD_LEN && len <= 64) {
+                        byte[] cmdBuf = new byte[len];
+                        dis.readFully(cmdBuf);
+                        handleAcousticCmdPayload(cmdBuf, 0, len, sampleRate == Protocol.SR_USB);
                     } else if (len > 0) {
                         dis.skipBytes(len);
                     }
@@ -1611,18 +1653,51 @@ public class AudioBridgeService extends Service {
             presencePacket[6] = (byte) ((Protocol.PRESENCE_WAKE_PAYLOAD_LEN >> 8) & 0xFF);
             presencePacket[7] = (byte) (Protocol.PRESENCE_WAKE_PAYLOAD_LEN & 0xFF);
 
+            byte[] doorPacket = new byte[8 + Protocol.DOOR_EVENT_PAYLOAD_LEN];
+            doorPacket[0] = Protocol.MAGIC_0;
+            doorPacket[1] = Protocol.MAGIC_1;
+            doorPacket[2] = Protocol.TYPE_DOOR_EVENT;
+            doorPacket[5] = (byte) (sampleRate / 1000);
+            doorPacket[6] = (byte) ((Protocol.DOOR_EVENT_PAYLOAD_LEN >> 8) & 0xFF);
+            doorPacket[7] = (byte) (Protocol.DOOR_EVENT_PAYLOAD_LEN & 0xFF);
+
+            byte[] sensorLivePacket = new byte[8 + Protocol.SENSOR_LIVE_PAYLOAD_LEN];
+            sensorLivePacket[0] = Protocol.MAGIC_0;
+            sensorLivePacket[1] = Protocol.MAGIC_1;
+            sensorLivePacket[2] = Protocol.TYPE_SENSOR_LIVE;
+            sensorLivePacket[5] = (byte) (sampleRate / 1000);
+            sensorLivePacket[6] = (byte) ((Protocol.SENSOR_LIVE_PAYLOAD_LEN >> 8) & 0xFF);
+            sensorLivePacket[7] = (byte) (Protocol.SENSOR_LIVE_PAYLOAD_LEN & 0xFF);
+
             int battCounter = 0;
             int battInterval = Math.max(1, 3000 / frameMs);
             byte battPct = (byte) getBatteryPercent();
             final int startBattPct = battPct & 0xFF;
             final long sessionStartMs = clockElapsedMs();
             long lastTelemetryMs = 0L;
+            long lastSensorLiveMs = 0L;
             long totalFrames = 0L;
             long dtxFrames = 0L;
             int audioReadErrors = 0;
             long lastDtxHbMs = 0L;
+            // LocalSocket.getOutputStream() is unbuffered (writes directly to AF_UNIX via native send).
+            // AOSP LocalSocketImpl.SocketOutputStream.flush() polls TIOCOUTQ with Thread.sleep(10) on
+            // every call, stalling 10ms USB audio frames to >10.7ms and causing AudioFlinger overflows.
+            final boolean shouldFlush = !(sockRef instanceof LocalSocket);
 
             while (isSessionActive(gen) && sessionAlive.get()) {
+                if (requestRecorderReopen.compareAndSet(true, false)) {
+                    // Send a heartbeat so PC suppresses dropout counting during the brief UNPROCESSED switch
+                    hbPacket[3] = muted ? Protocol.FLAG_MUTED : 0;
+                    hbPacket[4] = battPct;
+                    out.write(hbPacket);
+                    if (shouldFlush) out.flush();
+                    stopAndReleaseRecorder(recorder);
+                    recorder = createAudioRecordWithRetry(sampleRate, frameBytes, gen, sessionAlive);
+                    if (recorder == null || !startAndTrackActiveRecorder(recorder, gen, sessionAlive)) {
+                        break;
+                    }
+                }
                 int read = readExactShorts(recorder, pcmShorts, samples, gen, sessionAlive);
                 if (read <= 0) {
                     if (read < 0) audioReadErrors++;
@@ -1652,7 +1727,27 @@ public class AudioBridgeService extends Service {
                     Protocol.encodePresenceWakePayload(
                             presencePacket, 8, wakeEvt.reason, wakeEvt.baselineLux, wakeEvt.currentLux);
                     out.write(presencePacket);
-                    out.flush();
+                    if (shouldFlush) out.flush();
+                }
+                BarometerDoorDetector.Event doorEvt = pendingDoorEvent.getAndSet(null);
+                if (doorEvt != null) {
+                    doorPacket[3] = flags;
+                    doorPacket[4] = battPct;
+                    Protocol.encodeDoorEventPayload(
+                            doorPacket, 8, doorEvt.kind, doorEvt.deltaDeciPa, doorEvt.noiseDeciPa, doorEvt.durationMs);
+                    out.write(doorPacket);
+                    if (shouldFlush) out.flush();
+                }
+                if (sensorLiveStreamEnabled && (now - lastSensorLiveMs) >= SENSOR_LIVE_INTERVAL_MS) {
+                    if (encodeCurrentSensorLivePayload(sensorLivePacket, 8)) {
+                        lastSensorLiveMs = now;
+                        sensorLivePacket[3] = flags;
+                        sensorLivePacket[4] = battPct;
+                        out.write(sensorLivePacket);
+                        if (shouldFlush && muted) {
+                            out.flush();
+                        }
+                    }
                 }
                 if (muted) {
                     dtxFrames++;
@@ -1663,7 +1758,7 @@ public class AudioBridgeService extends Service {
                         hbPacket[3] = flags;
                         hbPacket[4] = battPct;
                         out.write(hbPacket);
-                        out.flush();
+                        if (shouldFlush) out.flush();
                     }
                     if (shouldEmitTelemetry(now, sessionStartMs, lastTelemetryMs)) {
                         lastTelemetryMs = now;
@@ -1674,12 +1769,18 @@ public class AudioBridgeService extends Service {
                                 battPct & 0xFF, startBattPct, sampleRate, now - sessionStartMs,
                                 audioReadErrors, 0, totalFrames, dtxFrames, 0);
                         out.write(telemetryPacket);
-                        out.flush();
+                        if (shouldFlush) out.flush();
                     }
                     continue;
                 }
 
-                float visLevel = processShortsToLeBytes(pcmShorts, samples, audioPacket, 8, micGain, 1.0f);
+                float visLevel;
+                if (acousticSweepRunning) {
+                    // Linear raw gain during 0.6s RIR calibration sweep so AGC does not flatten room resonances
+                    visLevel = processShortsLinearRawToLeBytes(pcmShorts, samples, audioPacket, 8, 8.0f);
+                } else {
+                    visLevel = processShortsToLeBytes(pcmShorts, samples, audioPacket, 8, micGain, 1.0f);
+                }
                 notifyLevel(visLevel);
 
                 audioPacket[3] = flags;
@@ -1695,7 +1796,7 @@ public class AudioBridgeService extends Service {
                             audioReadErrors, 0, totalFrames, dtxFrames, 0);
                     out.write(telemetryPacket);
                 }
-                out.flush();
+                if (shouldFlush) out.flush();
             }
         } catch (Exception e) {
             Log.i(TAG, "Stream socket ended: " + e.getMessage());
@@ -1908,6 +2009,9 @@ public class AudioBridgeService extends Service {
             byte[] pcmScratch = new byte[frameBytes];
             byte[] telemetryPayload = new byte[Protocol.TELEMETRY_PAYLOAD_LEN];
             byte[] presencePayload = new byte[Protocol.PRESENCE_WAKE_PAYLOAD_LEN];
+            byte[] doorPayload = new byte[Protocol.DOOR_EVENT_PAYLOAD_LEN];
+            byte[] sensorLivePayload = new byte[Protocol.SENSOR_LIVE_PAYLOAD_LEN];
+            long lastWifiSensorLiveMs = 0L;
             int maxWireLen = Protocol.WIFI_CRYPTO_HEADER_LEN
                     + Protocol.WIFI_CRYPTO_INNER_HEADER_LEN
                     + frameBytes
@@ -2109,6 +2213,58 @@ public class AudioBridgeService extends Service {
                             DatagramSocket uplink = udpUplinkSocket;
                             if (uplink != null) uplink.send(hbDp);
                         } catch (IOException ignored) {}
+                    }
+                }
+
+                BarometerDoorDetector.Event doorEvt = pendingDoorEvent.getAndSet(null);
+                if (doorEvt != null) {
+                    seq = (seq + 1) & 0xFFFF;
+                    Protocol.encodeDoorEventPayload(
+                            doorPayload, 0, doorEvt.kind, doorEvt.deltaDeciPa, doorEvt.noiseDeciPa, doorEvt.durationMs);
+                    int doorLen = session.encryptUplink(
+                            Protocol.TYPE_DOOR_EVENT,
+                            flags,
+                            battPct,
+                            (byte) (sampleRate / 1000),
+                            seq,
+                            doorPayload,
+                            0,
+                            Protocol.DOOR_EVENT_PAYLOAD_LEN,
+                            wirePkt);
+                    if (doorLen > 0) {
+                        hbDp.setData(wirePkt, 0, doorLen);
+                        hbDp.setAddress(peer.address);
+                        hbDp.setPort(peer.uplinkPort);
+                        try {
+                            DatagramSocket uplink = udpUplinkSocket;
+                            if (uplink != null) uplink.send(hbDp);
+                        } catch (IOException ignored) {}
+                    }
+                }
+
+                if (sensorLiveStreamEnabled && (now - lastWifiSensorLiveMs) >= SENSOR_LIVE_INTERVAL_MS) {
+                    if (encodeCurrentSensorLivePayload(sensorLivePayload, 0)) {
+                        lastWifiSensorLiveMs = now;
+                        seq = (seq + 1) & 0xFFFF;
+                        int liveLen = session.encryptUplink(
+                                Protocol.TYPE_SENSOR_LIVE,
+                                flags,
+                                battPct,
+                                (byte) (sampleRate / 1000),
+                                seq,
+                                sensorLivePayload,
+                                0,
+                                Protocol.SENSOR_LIVE_PAYLOAD_LEN,
+                                wirePkt);
+                        if (liveLen > 0) {
+                            hbDp.setData(wirePkt, 0, liveLen);
+                            hbDp.setAddress(peer.address);
+                            hbDp.setPort(peer.uplinkPort);
+                            try {
+                                DatagramSocket uplink = udpUplinkSocket;
+                                if (uplink != null) uplink.send(hbDp);
+                            } catch (IOException ignored) {}
+                        }
                     }
                 }
 
@@ -2651,6 +2807,10 @@ public class AudioBridgeService extends Service {
                     }
                 } else if (type == Protocol.TYPE_CTRL) {
                     handleControlFlags(flags);
+                } else if (type == Protocol.TYPE_DESK_ALERT && decrypted.payloadLen >= Protocol.DESK_ALERT_HEADER_LEN) {
+                    handleDeskAlertPayload(decrypted.payload, 0, decrypted.payloadLen);
+                } else if (type == Protocol.TYPE_ACOUSTIC_CMD && decrypted.payloadLen >= Protocol.ACOUSTIC_CMD_PAYLOAD_LEN) {
+                    handleAcousticCmdPayload(decrypted.payload, 0, decrypted.payloadLen, false);
                 } else if (type == Protocol.TYPE_HEARTBEAT) {
                     if (nowMs - lastSpkAudioMs > SPK_VIS_STALE_MS) {
                         lastSpkVis = 0f;
@@ -2719,14 +2879,29 @@ public class AudioBridgeService extends Service {
     AudioRecord createAudioRecordWithRetry(
             int sampleRate, int frameBytes, int gen, AtomicBoolean sessionAlive) {
         int minBuf = getMinAudioRecordBufferSize(sampleRate);
-        int bufSize = Math.max(minBuf > 0 ? minBuf * 2 : frameBytes * 4, frameBytes * 4);
+        // Generous kernel overrun cushion (~160 ms USB / ~320 ms wireless) with zero added latency
+        // because readExactShorts() still drains each 10ms/20ms frame immediately as it arrives.
+        int bufSize = Math.max(minBuf > 0 ? minBuf * 4 : frameBytes * 16, frameBytes * 16);
         for (int attempt = 0; attempt < 3 && isSessionActive(gen)
                 && (sessionAlive == null || sessionAlive.get()); attempt++) {
             AudioRecord candidate = null;
-            try {
-                candidate = instantiateAudioRecord(MediaRecorder.AudioSource.MIC, sampleRate, bufSize);
-            } catch (RuntimeException e) {
-                Log.w(TAG, "AudioRecord(MIC) attempt " + (attempt + 1) + " threw: " + e.getMessage());
+            if (preferUnprocessedMic && sampleRate == Protocol.SR_USB) {
+                try {
+                    candidate = instantiateAudioRecord(MediaRecorder.AudioSource.UNPROCESSED, sampleRate, bufSize);
+                } catch (RuntimeException e) {
+                    Log.w(TAG, "AudioRecord(UNPROCESSED) attempt " + (attempt + 1) + " threw: " + e.getMessage());
+                }
+            }
+            if (candidate == null || candidate.getState() != AudioRecord.STATE_INITIALIZED) {
+                if (candidate != null) {
+                    try { candidate.release(); } catch (Exception ignored) {}
+                }
+                candidate = null;
+                try {
+                    candidate = instantiateAudioRecord(MediaRecorder.AudioSource.MIC, sampleRate, bufSize);
+                } catch (RuntimeException e) {
+                    Log.w(TAG, "AudioRecord(MIC) attempt " + (attempt + 1) + " threw: " + e.getMessage());
+                }
             }
             if (candidate == null || candidate.getState() != AudioRecord.STATE_INITIALIZED) {
                 if (candidate != null) {
@@ -3372,6 +3547,255 @@ public class AudioBridgeService extends Service {
 
     PresenceLightDetector.Event takePendingPresenceWakeForTest() {
         return pendingPresenceWake.getAndSet(null);
+    }
+
+    private float processShortsLinearRawToLeBytes(short[] src, int samples, byte[] dst, int dstOffset, float gain) {
+        if (samples <= 0) return 0f;
+        float sumSq = 0f;
+        int o = dstOffset;
+        for (int s = 0; s < samples; s++) {
+            int v = Math.round(src[s] * gain);
+            if (v > 32767) v = 32767;
+            else if (v < -32768) v = -32768;
+            dst[o++] = (byte) (v & 0xFF);
+            dst[o++] = (byte) ((v >> 8) & 0xFF);
+            float f = v / 32768.0f;
+            sumSq += f * f;
+        }
+        return Math.min(1.0f, (float) Math.sqrt(sumSq / samples) * 3.0f);
+    }
+
+    private void handleDeskAlertPayload(byte[] data, int offset, int len) {
+        Protocol.DeskAlertPayload alert = Protocol.parseDeskAlertPayload(data, offset, len);
+        if (alert == null) return;
+        BridgeCallback cb = callback;
+        if (cb != null) {
+            cb.onDeskAlert(alert.kind, alert.label);
+        }
+    }
+
+    private void handleAcousticCmdPayload(byte[] data, int offset, int len, boolean usb48kSession) {
+        Protocol.AcousticCmdPayload cmd = Protocol.parseAcousticCmdPayload(data, offset, len);
+        if (cmd == null) return;
+        if (cmd.cmd == Protocol.ACOUSTIC_CMD_SET_DOOR_SENTINEL) {
+            boolean enable = (cmd.arg0 != 0);
+            doorSentinelEnabled = enable;
+            if (enable && running.get()) {
+                startBarometerMonitor();
+            } else {
+                stopBarometerMonitor();
+            }
+        } else if (cmd.cmd == Protocol.ACOUSTIC_CMD_START_RIR_SWEEP && usb48kSession && running.get()) {
+            startAcousticSweepPlayback();
+        } else if (cmd.cmd == Protocol.ACOUSTIC_CMD_SET_SENSOR_LIVE) {
+            sensorLiveStreamEnabled = (cmd.arg0 != 0);
+        }
+    }
+
+    private boolean encodeCurrentSensorLivePayload(byte[] dst, int offset) {
+        int sFlags = 0;
+        int curLux = 0;
+        int baseLux = 0;
+        if (isPresenceLightActive() && presenceLightDetector.isInitialized()) {
+            sFlags |= Protocol.SENSOR_LIVE_HAS_LIGHT;
+            curLux = Math.round(presenceLightDetector.getCurrentLux());
+            baseLux = Math.round(presenceLightDetector.getBaselineLux());
+        }
+        int baroDeltaDpa = 0;
+        int baroThreshDpa = 32;
+        int baroBaseOffset = 0;
+        if (barometerRegistered && barometerDoorDetector.isInitialized()) {
+            sFlags |= Protocol.SENSOR_LIVE_HAS_BARO;
+            baroDeltaDpa = (int) Math.round(barometerDoorDetector.getCurrentDeltaPa() * 10.0);
+            baroThreshDpa = (int) Math.round(barometerDoorDetector.getCurrentThresholdPa() * 10.0);
+            double baseHpa = barometerDoorDetector.getBaselinePa() / 100.0;
+            baroBaseOffset = (int) Math.max(0L, Math.min(65535L, Math.round((baseHpa - 800.0) * 100.0)));
+        }
+        if (sFlags == 0) {
+            return false;
+        }
+        Protocol.encodeSensorLivePayload(
+                dst, offset, sFlags, curLux, baseLux, baroDeltaDpa, baroThreshDpa, baroBaseOffset);
+        return true;
+    }
+
+    private void startBarometerMonitor() {
+        synchronized (barometerLock) {
+            barometerDoorDetector.reset();
+            pendingDoorEvent.set(null);
+            if (barometerRegistered || sensorManager == null || destroying.get()) {
+                return;
+            }
+            Sensor pressure = sensorManager.getDefaultSensor(Sensor.TYPE_PRESSURE);
+            if (pressure == null) {
+                return;
+            }
+            try {
+                // 40,000 us = 25 Hz (empirically verified icp101xx minDelayUs, 0.010 mA)
+                boolean ok = sensorManager.registerListener(barometerListener, pressure, 40_000);
+                barometerRegistered = ok;
+                if (ok) {
+                    Log.i(TAG, "Barometer door sentinel started (25 Hz)");
+                }
+            } catch (Exception e) {
+                Log.w(TAG, "Barometer register error: " + e.getMessage());
+            }
+        }
+    }
+
+    private void stopBarometerMonitor() {
+        synchronized (barometerLock) {
+            pendingDoorEvent.set(null);
+            barometerDoorDetector.reset();
+            if (!barometerRegistered) {
+                return;
+            }
+            barometerRegistered = false;
+            if (sensorManager != null) {
+                try {
+                    sensorManager.unregisterListener(barometerListener);
+                } catch (Exception ignored) {}
+            }
+        }
+    }
+
+    void onBarometerSample(float pressureHpa, long nowMs) {
+        if (!doorSentinelEnabled || !connected || !running.get()) return;
+        BarometerDoorDetector.Event evt = barometerDoorDetector.onSampleHpa(pressureHpa, nowMs);
+        if (evt != null) {
+            pendingDoorEvent.set(evt);
+            Log.i(TAG, "Barometer door pulse: kind=" + evt.kind + " delta=" + evt.deltaDeciPa + "dPa");
+        }
+    }
+
+    private AudioTrack build48kPlaybackTrack(int bufferBytes) {
+        AudioAttributes attrs = new AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_MEDIA)
+                .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                .build();
+        AudioFormat fmt = new AudioFormat.Builder()
+                .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                .setSampleRate(Protocol.SR_USB)
+                .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                .build();
+        return new AudioTrack.Builder()
+                .setAudioAttributes(attrs)
+                .setAudioFormat(fmt)
+                .setBufferSizeInBytes(bufferBytes)
+                .setTransferMode(AudioTrack.MODE_STREAM)
+                .setSessionId(AudioManager.AUDIO_SESSION_ID_GENERATE)
+                .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_NONE)
+                .build();
+    }
+
+    private void startAcousticSweepPlayback() {
+        synchronized (acousticEmitterLock) {
+            if (acousticSweepRunning) return;
+            acousticSweepRunning = true;
+            if (!preferUnprocessedMic) {
+                preferUnprocessedMic = true;
+                requestRecorderReopen.set(true);
+            }
+            final int gen = sessionGen.get();
+            Thread t = new Thread(() -> {
+                AudioTrack track = null;
+                try {
+                    // Brief settle so UNPROCESSED AudioRecord reopens and PC collects ambient noise floor
+                    sleepQuietly(180);
+                    if (!isSessionActive(gen)) return;
+
+                    final int sr = Protocol.SR_USB;
+                    final int markerN = (int) Math.round(0.060 * sr);
+                    final int gapN = (int) Math.round(0.040 * sr);
+                    final int sweepN = (int) Math.round(0.600 * sr);
+                    final int tailN = (int) Math.round(0.080 * sr);
+                    final int totalN = markerN + gapN + sweepN + tailN;
+                    byte[] pcmBytes = new byte[totalN * 2];
+
+                    final double amp = 0.22 * 32767.0;
+                    final int fadeN = 240; // 5 ms cosine fade-in/out prevents speaker clicks
+                    // 4 kHz start marker
+                    for (int i = 0; i < markerN; i++) {
+                        double env = 1.0;
+                        if (i < fadeN) env = 0.5 - 0.5 * Math.cos(Math.PI * i / fadeN);
+                        else if (i > markerN - fadeN) env = 0.5 - 0.5 * Math.cos(Math.PI * (markerN - i) / fadeN);
+                        int v = (int) Math.round(amp * env * Math.sin(2.0 * Math.PI * 4000.0 * i / sr));
+                        pcmBytes[i * 2] = (byte) (v & 0xFF);
+                        pcmBytes[i * 2 + 1] = (byte) ((v >> 8) & 0xFF);
+                    }
+                    // 600 ms log-sine sweep 250 Hz -> 12,000 Hz
+                    final double f0 = 250.0;
+                    final double f1 = 12000.0;
+                    final double dur = 0.600;
+                    final double kConst = dur * f0 / Math.log(f1 / f0);
+                    final int sweepStart = markerN + gapN;
+                    for (int i = 0; i < sweepN; i++) {
+                        double tt = i / (double) sr;
+                        double phase = 2.0 * Math.PI * kConst * (Math.exp(tt * Math.log(f1 / f0) / dur) - 1.0);
+                        double env = 1.0;
+                        if (i < fadeN) env = 0.5 - 0.5 * Math.cos(Math.PI * i / fadeN);
+                        else if (i > sweepN - fadeN) env = 0.5 - 0.5 * Math.cos(Math.PI * (sweepN - i) / fadeN);
+                        int v = (int) Math.round(amp * env * Math.sin(phase));
+                        int idx = (sweepStart + i) * 2;
+                        pcmBytes[idx] = (byte) (v & 0xFF);
+                        pcmBytes[idx + 1] = (byte) ((v >> 8) & 0xFF);
+                    }
+
+                    int minBuf = AudioTrack.getMinBufferSize(
+                            sr, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT);
+                    track = build48kPlaybackTrack(Math.max(minBuf * 2, 16384));
+                    if (track.getState() != AudioTrack.STATE_INITIALIZED) {
+                        return;
+                    }
+                    sweepTxTrack = track;
+                    track.play();
+                    int off = 0;
+                    while (off < pcmBytes.length && isSessionActive(gen) && !Thread.currentThread().isInterrupted()) {
+                        int chunk = Math.min(4096, pcmBytes.length - off);
+                        int written = track.write(pcmBytes, off, chunk, AudioTrack.WRITE_BLOCKING);
+                        if (written <= 0) break;
+                        off += written;
+                    }
+                    sleepQuietly(150);
+                } catch (Exception e) {
+                    Log.w(TAG, "RIR sweep playback error: " + e.getMessage());
+                } finally {
+                    if (sweepTxTrack == track) {
+                        sweepTxTrack = null;
+                    }
+                    if (track != null) {
+                        try { track.stop(); } catch (Exception ignored) {}
+                        try { track.release(); } catch (Exception ignored) {}
+                    }
+                    acousticSweepRunning = false;
+                    if (preferUnprocessedMic) {
+                        preferUnprocessedMic = false;
+                        requestRecorderReopen.set(true);
+                    }
+                }
+            }, "NomiRirSweepTx");
+            sweepTxThread = t;
+            t.start();
+        }
+    }
+
+    private void stopAcousticEmitters() {
+        sensorLiveStreamEnabled = false;
+        Thread sweepJoin;
+        AudioTrack sweepTrack;
+        synchronized (acousticEmitterLock) {
+            acousticSweepRunning = false;
+            preferUnprocessedMic = false;
+            requestRecorderReopen.set(false);
+            sweepJoin = sweepTxThread;
+            sweepTxThread = null;
+            sweepTrack = sweepTxTrack;
+            sweepTxTrack = null;
+        }
+        if (sweepTrack != null) {
+            try { sweepTrack.stop(); } catch (Exception ignored) {}
+        }
+        interruptAndJoinQuietly(sweepJoin, 250L);
     }
 
     long clockElapsedMs() {

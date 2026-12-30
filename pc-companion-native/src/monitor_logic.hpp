@@ -9,6 +9,7 @@
 #include "dsp.hpp"
 #include "protocol.hpp"
 #include "rnnoise_denoiser.hpp"
+#include "room_eq.hpp"
 
 namespace nomi {
 
@@ -61,7 +62,7 @@ inline void processAndTeeWatchMicPcm(const int16_t* pcm, size_t samples, uint32_
                                      AudioRingBuffer& primaryRing, AudioRingBuffer& monitorRing, bool teeToMonitor,
                                      float& outMicLevel, BufferPreset preset = BufferPreset::Balanced,
                                      bool pushToPrimary = true, RnnoiseDenoiser* denoiser = nullptr,
-                                     uint32_t* outEffectiveRate = nullptr) {
+                                     uint32_t* outEffectiveRate = nullptr, RoomEqBank* roomEq = nullptr) {
     if (!pcm || !pushScratch || samples == 0) {
         if (outEffectiveRate) *outEffectiveRate = srcRate;
         return;
@@ -125,6 +126,10 @@ inline void processAndTeeWatchMicPcm(const int16_t* pcm, size_t samples, uint32_
                 rms *= gateGain;
             }
         }
+    }
+
+    if (roomEq && roomEq->isEnabled()) {
+        roomEq->processInPlace(pushScratch, outSamples, effectiveRate);
     }
 
     if (outEffectiveRate) *outEffectiveRate = effectiveRate;

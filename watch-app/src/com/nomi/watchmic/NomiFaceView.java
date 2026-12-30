@@ -509,6 +509,47 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
         wakeUp();
     }
 
+    public void triggerDeskAlert(int kind, String label) {
+        long now = SystemClock.uptimeMillis();
+        String display = (label != null) ? label.trim() : "";
+        if (display.isEmpty()) {
+            display = (kind == Protocol.DESK_ALERT_ERROR) ? "ERROR"
+                    : (kind == Protocol.DESK_ALERT_DOOR ? "DOOR" : "ALERT");
+        }
+        this.hudLabel = display;
+        this.hudShowBar = false;
+        this.hudStartTime = now;
+        this.hudExpireTime = now + 3600L;
+
+        if (kind == Protocol.DESK_ALERT_SUCCESS) {
+            this.waveHelloEndMs = now + WAVE_HELLO_DURATION_MS;
+            this.activeExpr = EXPR_HAPPY;
+            this.exprStartMs = now;
+            this.exprDurationMs = 3400L;
+            this.nextExprMs = now + 7500L;
+            this.eyeSquashVel = 3.2f;
+        } else if (kind == Protocol.DESK_ALERT_ERROR) {
+            this.activeExpr = EXPR_CURIOUS;
+            this.exprStartMs = now;
+            this.exprDurationMs = 3400L;
+            this.nextExprMs = now + 7500L;
+            this.eyeSquashVel = -2.4f;
+        } else if (kind == Protocol.DESK_ALERT_DOOR) {
+            this.activeExpr = EXPR_CURIOUS;
+            this.exprStartMs = now;
+            this.exprDurationMs = 3600L;
+            this.nextExprMs = now + 7500L;
+            this.eyeSquashVel = 3.6f;
+        } else {
+            this.activeExpr = EXPR_WINK;
+            this.exprStartMs = now;
+            this.exprDurationMs = 2600L;
+            this.nextExprMs = now + 6500L;
+            this.eyeSquashVel = 2.2f;
+        }
+        wakeUp();
+    }
+
     public void scheduleOnboardingGestureHint(long durationMs) {
         if (durationMs <= 0L) return;
         this.pendingOnboardingHintMs = durationMs;
@@ -569,6 +610,7 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
     private void startRenderThreadLocked() {
         lastFrameMs = SystemClock.uptimeMillis();
         Thread t = new Thread(this::renderLoop, "NomiSurfaceRender");
+        t.setPriority(Thread.MIN_PRIORITY);
         renderThread = t;
         t.start();
     }
@@ -686,7 +728,11 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
                     blinking, isGazeMoving, pointerDown, singleTapPending,
                     nowLoop, hudExpireTime, gestureHintExpireTime);
             long spent = SystemClock.uptimeMillis() - frameStart;
-            long sleepMs = targetMs - spent;
+            // Duty-cycle guard: on thermally-throttled Wear 3100 (800 MHz), software Skia frames
+            // can exceed targetMs; never spin with 0ms sleep (which pegs 100% CPU and starves
+            // AudioFlinger RecordThread causing USB/Wi-Fi audio stuttering).
+            long minYieldMs = (spent >= 10L) ? Math.min(80L, spent * 2L) : 0L;
+            long sleepMs = Math.max(targetMs - spent, minYieldMs);
             if (sleepMs > 0L) {
                 try {
                     Thread.sleep(sleepMs);

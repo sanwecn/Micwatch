@@ -20,6 +20,7 @@
 #include "diagnostics.hpp"
 #include "dsp.hpp"
 #include "monitor_logic.hpp"
+#include "room_eq.hpp"
 #include "protocol.hpp"
 
 #ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
@@ -523,12 +524,36 @@ public:
     void setBufferPreset(BufferPreset preset) {
         bufferPreset_.store(preset, std::memory_order_relaxed);
         bool wireless = lastWirelessMode_.load(std::memory_order_relaxed);
-        targetBufferMs_.store(getBufferPresetTuning(preset, wireless).targetMs, std::memory_order_relaxed);
+        size_t pktSamples = lastPacketSamples_.load(std::memory_order_relaxed);
+        uint32_t pktRate = lastPacketSrcRate_.load(std::memory_order_relaxed);
+        targetBufferMs_.store(effectiveTargetBufferMs(preset, wireless, pktSamples, pktRate),
+                              std::memory_order_relaxed);
     }
 
     BufferPreset getBufferPreset() const { return bufferPreset_.load(std::memory_order_relaxed); }
 
     void setTelemetrySuppressed(bool suppressed) { telemetrySuppressed_.store(suppressed, std::memory_order_relaxed); }
+
+    void setRoomEqConfig(bool enabled, const std::array<float, RoomEqBank::kNumBands>& gainsDb) {
+        std::lock_guard<std::mutex> pushLock(pushMtx_);
+        roomEq_.setEnabled(enabled);
+        roomEq_.setGainsDb(gainsDb);
+    }
+
+    void setRoomCalibrationCallback(std::function<void(const RoomCalibrationResult&)> cb) {
+        std::lock_guard<std::mutex> lk(labCbMtx_);
+        roomCalCb_ = std::move(cb);
+    }
+
+    void startRoomSweepCalibration() {
+        std::lock_guard<std::mutex> pushLock(pushMtx_);
+        sweepCalibrator_.start(srcSampleRate_.load(std::memory_order_relaxed));
+    }
+
+    void cancelRoomSweepCalibration() {
+        std::lock_guard<std::mutex> pushLock(pushMtx_);
+        sweepCalibrator_.cancel();
+    }
 
     void resetDropoutStats() {
         std::lock_guard<std::mutex> lk(telemetryMtx_);
@@ -548,38 +573,64 @@ public:
 
         // Serialize producer-side access to denoiser_, scratch buffers, and SPSC ring writes
         // (e.g. during Auto-mode USB preemption of Wi-Fi where two loops may briefly overlap).
-        std::lock_guard<std::mutex> pushLock(pushMtx_);
+        RoomCalibrationResult calRes{};
+        {
+            std::lock_guard<std::mutex> pushLock(pushMtx_);
 
-        if (resetDenoiser_.exchange(false, std::memory_order_acq_rel)) {
-            denoiser_.reset();
-            gateGain_ = 1.0f;
+            if (resetDenoiser_.exchange(false, std::memory_order_acq_rel)) {
+                denoiser_.reset();
+                gateGain_ = 1.0f;
+            }
+
+            bool sweepActive = sweepCalibrator_.isActive();
+            if (sweepActive) {
+                calRes = sweepCalibrator_.feedPcm16(pcm, samples, srcRate);
+                if (calRes.completed && calRes.ok) {
+                    roomEq_.setGainsDb(calRes.gainsDb);
+                    roomEq_.setEnabled(true);
+                }
+            }
+
+            const uint32_t expectedRate = effectiveMicRingSampleRate(srcRate, noiseMode, &denoiser_);
+            if (expectedRate != lastEffectiveRate_) {
+                ring_.clear();
+                resetResampler_.store(true, std::memory_order_relaxed);
+                monitorRing_.clear();
+                resetMonitorResampler_.store(true, std::memory_order_relaxed);
+                denoiser_.reset();
+                roomEq_.resetState();
+                lastEffectiveRate_ = expectedRate;
+            }
+
+            BufferPreset preset = bufferPreset_.load(std::memory_order_relaxed);
+            lastWirelessMode_.store(isWirelessMode, std::memory_order_relaxed);
+            lastPacketSamples_.store(samples, std::memory_order_relaxed);
+            lastPacketSrcRate_.store(srcRate, std::memory_order_relaxed);
+            srcSampleRate_.store(expectedRate, std::memory_order_relaxed);
+            targetBufferMs_.store(effectiveTargetBufferMs(preset, isWirelessMode, samples, srcRate),
+                                  std::memory_order_relaxed);
+
+            // Mute VB-Cable output during the 0.6s calibration sweep so sweep tones never leak into voice calls
+            bool pushToPrimary = !sweepActive && !outputPaused_.load(std::memory_order_relaxed);
+            bool teeToMonitor = !sweepActive && monitorRunning_.load(std::memory_order_acquire) &&
+                                !monitorSuppressed_.load(std::memory_order_acquire);
+            uint32_t effectiveRate = expectedRate;
+            processAndTeeWatchMicPcm(pcm, samples, srcRate, isWirelessMode, boost, noiseMode, gateGain_, pushScratch_,
+                                     ring_, monitorRing_, teeToMonitor, outMicLevel, preset, pushToPrimary, &denoiser_,
+                                     &effectiveRate, &roomEq_);
+            if (effectiveRate != expectedRate) {
+                srcSampleRate_.store(effectiveRate, std::memory_order_relaxed);
+                lastEffectiveRate_ = effectiveRate;
+            }
         }
 
-        const uint32_t expectedRate = effectiveMicRingSampleRate(srcRate, noiseMode, &denoiser_);
-        if (expectedRate != lastEffectiveRate_) {
-            ring_.clear();
-            resetResampler_.store(true, std::memory_order_relaxed);
-            monitorRing_.clear();
-            resetMonitorResampler_.store(true, std::memory_order_relaxed);
-            denoiser_.reset();
-            lastEffectiveRate_ = expectedRate;
-        }
-
-        BufferPreset preset = bufferPreset_.load(std::memory_order_relaxed);
-        lastWirelessMode_.store(isWirelessMode, std::memory_order_relaxed);
-        srcSampleRate_.store(expectedRate, std::memory_order_relaxed);
-        targetBufferMs_.store(getBufferPresetTuning(preset, isWirelessMode).targetMs, std::memory_order_relaxed);
-
-        bool pushToPrimary = !outputPaused_.load(std::memory_order_relaxed);
-        bool teeToMonitor =
-            monitorRunning_.load(std::memory_order_acquire) && !monitorSuppressed_.load(std::memory_order_acquire);
-        uint32_t effectiveRate = expectedRate;
-        processAndTeeWatchMicPcm(pcm, samples, srcRate, isWirelessMode, boost, noiseMode, gateGain_, pushScratch_,
-                                 ring_, monitorRing_, teeToMonitor, outMicLevel, preset, pushToPrimary, &denoiser_,
-                                 &effectiveRate);
-        if (effectiveRate != expectedRate) {
-            srcSampleRate_.store(effectiveRate, std::memory_order_relaxed);
-            lastEffectiveRate_ = effectiveRate;
+        if (calRes.completed) {
+            std::function<void(const RoomCalibrationResult&)> cb;
+            {
+                std::lock_guard<std::mutex> lk(labCbMtx_);
+                cb = roomCalCb_;
+            }
+            if (cb) cb(calRes);
         }
     }
 
@@ -1402,6 +1453,10 @@ private:
     DriftResampler resampler_;
     RollingDropoutTracker dropoutTracker_;
     RnnoiseDenoiser denoiser_;
+    RoomEqBank roomEq_;
+    RoomSweepCalibrator sweepCalibrator_;
+    std::mutex labCbMtx_;
+    std::function<void(const RoomCalibrationResult&)> roomCalCb_;
     float pushScratch_[2048]{};
     float gateGain_ = 1.0f;
     uint32_t lastEffectiveRate_ = 48000;
@@ -1418,6 +1473,8 @@ private:
     std::atomic<bool> loopbackRunning_{false};
     std::atomic<bool> loopbackReopen_{false};
     std::atomic<uint32_t> srcSampleRate_{48000};
+    std::atomic<size_t> lastPacketSamples_{0};
+    std::atomic<uint32_t> lastPacketSrcRate_{48000};
     std::atomic<BufferPreset> bufferPreset_{BufferPreset::Balanced};
     std::atomic<bool> lastWirelessMode_{false};
     std::atomic<bool> telemetrySuppressed_{true};

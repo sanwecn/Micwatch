@@ -197,4 +197,54 @@ private:
     HeaderVisualKey last_{};
 };
 
+struct SensorVisualKey {
+    bool connected = false;
+    bool lightValid = false;
+    uint16_t curLux = 0;
+    uint16_t baseLux = 0;
+    bool baroValid = false;
+    int baroDeltaDeciPa = 0;
+    int baroThreshDeciPa = 0;
+    int baroBaseDeciHpa = 0;
+    int eqTenths[4]{0, 0, 0, 0};
+
+    bool operator==(const SensorVisualKey& other) const = default;
+};
+
+inline SensorVisualKey computeSensorVisualKey(bool connected, const SensorLiveSnapshot& snap, const float eqGains[4],
+                                              uint64_t /*nowMs*/ = 0) noexcept {
+    SensorVisualKey k{};
+    k.connected = connected;
+    k.lightValid = connected && snap.lightValid;
+    k.curLux = k.lightValid ? snap.currentLux : 0;
+    k.baseLux = k.lightValid ? snap.baselineLux : 0;
+    k.baroValid = connected && snap.baroValid;
+    // Quantize barometer delta to 0.2 Pa steps so sub-noise 0.1 Pa flicker does not repaint at 8 Hz
+    k.baroDeltaDeciPa = k.baroValid ? (static_cast<int>(std::lround(snap.baroDeltaPa * 5.0f)) * 2) : 0;
+    k.baroThreshDeciPa = k.baroValid ? static_cast<int>(std::lround(snap.baroThresholdPa * 10.0f)) : 0;
+    k.baroBaseDeciHpa = k.baroValid ? static_cast<int>(std::lround(snap.baroBaseHpa * 10.0f)) : 0;
+    if (eqGains) {
+        for (int i = 0; i < 4; ++i) {
+            k.eqTenths[i] = static_cast<int>(std::lround(eqGains[i] * 10.0f));
+        }
+    }
+    return k;
+}
+
+class SensorDirtyTracker {
+public:
+    bool shouldRepaint(const SensorVisualKey& next) const noexcept { return !hasLast_ || next != last_; }
+
+    void recordPainted(const SensorVisualKey& key) noexcept {
+        last_ = key;
+        hasLast_ = true;
+    }
+
+    void reset() noexcept { hasLast_ = false; }
+
+private:
+    bool hasLast_ = false;
+    SensorVisualKey last_{};
+};
+
 } // namespace nomi

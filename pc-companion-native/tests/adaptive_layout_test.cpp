@@ -840,6 +840,41 @@ void testTrayMuteMenuLabelFormatting() {
     std::printf("[PASS] Tray mute menu label shortcut formatting\n");
 }
 
+void testSensorTelemetryAdaptiveLayout() {
+    using namespace nomi;
+    const SetupBannerState noBanner{};
+    const WindowLayout base = computeWindowLayout(ModePref::Usb, false, noBanner, false, true, false);
+    assert(!base.showSensorPanel);
+    assert(base.sensorPanelHeight == 0);
+
+    SensorPanelConfig oneSensor{};
+    oneSensor.showLight = true;
+    const WindowLayout lo1 = computeWindowLayout(ModePref::Usb, false, noBanner, false, true, false, oneSensor);
+    assert(lo1.showSensorPanel);
+    assert(lo1.sensorPanelTop == lo1.headerHeight + 2);
+    assert(lo1.sensorPanelHeight == kSensorPanelPadV * 2 + kSensorPanelRowHeight);
+    assert(lo1.clientHeight > base.clientHeight);
+    assert(lo1.lblModeTitle.y > lo1.sensorPanelRect.y + lo1.sensorPanelRect.h);
+
+    SensorPanelConfig allThree{true, true, true};
+    const WindowLayout lo3 = computeWindowLayout(ModePref::Usb, false, noBanner, false, true, false, allThree);
+    assert(lo3.showSensorPanel);
+    assert(lo3.clientHeight > lo1.clientHeight);
+    // Rows must be strictly stacked with zero overlap inside sensorPanelRect
+    assert(lo3.sensorRowLight.y + lo3.sensorRowLight.h <= lo3.sensorRowBaro.y);
+    assert(lo3.sensorRowBaro.y + lo3.sensorRowBaro.h <= lo3.sensorRowRoomEq.y);
+    assert(lo3.sensorRowRoomEq.y + lo3.sensorRowRoomEq.h <= lo3.sensorPanelRect.y + lo3.sensorPanelRect.h);
+    assert(lo3.lblModeTitle.y > lo3.sensorPanelRect.y + lo3.sensorPanelRect.h);
+
+    // Setup banner shifts cleanly below sensor panel without overlapping
+    const SetupBannerState withBanner = computeSetupBannerState(ModePref::Usb, false, false, false);
+    const WindowLayout loBanner = computeWindowLayout(ModePref::Usb, false, withBanner, false, true, false, allThree);
+    assert(loBanner.showBanner && loBanner.showSensorPanel);
+    assert(loBanner.bannerTop >= loBanner.sensorPanelRect.y + loBanner.sensorPanelRect.h);
+    assert(loBanner.lblModeTitle.y > loBanner.bannerTop + loBanner.bannerHeight);
+    std::printf("[PASS] Hardware-driven adaptive sensor telemetry panel layout (0..3 sensors)\n");
+}
+
 } // namespace
 
 int main() {
@@ -852,6 +887,7 @@ int main() {
     testInlineMonitorLayoutAndLabels();
     testPlainDiagnosticErrorMappingAndFooterPrecedence();
     testTrayMuteMenuLabelFormatting();
+    testSensorTelemetryAdaptiveLayout();
     std::printf("ALL ADAPTIVE LAYOUT TESTS PASSED\n");
     return 0;
 }

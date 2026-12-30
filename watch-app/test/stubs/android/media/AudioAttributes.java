@@ -3,6 +3,8 @@ package android.media;
 public class AudioAttributes {
     public static final int USAGE_MEDIA = 1;
     public static final int CONTENT_TYPE_SPEECH = 1;
+    public static final int CONTENT_TYPE_MUSIC = 2;
+    public static final int CONTENT_TYPE_SONIFICATION = 4;
 
     public static class Builder {
         public Builder setUsage(int usage) {
