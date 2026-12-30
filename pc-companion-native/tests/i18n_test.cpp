@@ -1,0 +1,209 @@
+// Portable C++20 unit tests for dual-language i18n catalog, locale resolution,
+// INI language persistence, and English/Chinese output formatting.
+
+#include "../src/alert_policy.hpp"
+#include "../src/config.hpp"
+#include "../src/i18n.hpp"
+#include "../src/setup_logic.hpp"
+#include "../src/ui_layout.hpp"
+
+#include <cassert>
+#include <cstdio>
+#include <string>
+#include <vector>
+
+namespace {
+
+bool containsCjk(const std::wstring& s) {
+    for (wchar_t ch : s) {
+        const uint32_t cp = static_cast<uint32_t>(ch);
+        if ((cp >= 0x4E00u && cp <= 0x9FFFu) || (cp >= 0x3000u && cp <= 0x303Fu) || (cp >= 0xFF00u && cp <= 0xFFEFu)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void testLocaleResolution() {
+    // Chinese LANGIDs resolve to Chinese when Auto
+    assert(nomi::isChineseLangId(0x0804u)); // zh-CN
+    assert(nomi::isChineseLangId(0x0404u)); // zh-TW
+    assert(nomi::isChineseLangId(0x1004u)); // zh-SG
+    assert(nomi::isChineseLangId(0x0C04u)); // zh-HK
+    assert(nomi::isChineseLangId(0x0004u)); // zh-Hans
+
+    assert(nomi::resolveAppLanguage(nomi::AppLanguage::Auto, 0x0804u) == nomi::ResolvedLanguage::Chinese);
+    assert(nomi::resolveAppLanguage(nomi::AppLanguage::Auto, 0x0404u) == nomi::ResolvedLanguage::Chinese);
+
+    // Non-Chinese LANGIDs resolve to English when Auto
+    assert(!nomi::isChineseLangId(0x0409u)); // en-US
+    assert(!nomi::isChineseLangId(0x0809u)); // en-GB
+    assert(!nomi::isChineseLangId(0x0411u)); // ja-JP
+    assert(!nomi::isChineseLangId(0x0407u)); // de-DE
+    assert(!nomi::isChineseLangId(0x0000u));
+
+    assert(nomi::resolveAppLanguage(nomi::AppLanguage::Auto, 0x0409u) == nomi::ResolvedLanguage::English);
+    assert(nomi::resolveAppLanguage(nomi::AppLanguage::Auto, 0x0411u) == nomi::ResolvedLanguage::English);
+    assert(nomi::resolveAppLanguage(nomi::AppLanguage::Auto, 0x0407u) == nomi::ResolvedLanguage::English);
+
+    // Manual overrides always win regardless of system LANGID
+    assert(nomi::resolveAppLanguage(nomi::AppLanguage::English, 0x0804u) == nomi::ResolvedLanguage::English);
+    assert(nomi::resolveAppLanguage(nomi::AppLanguage::Chinese, 0x0409u) == nomi::ResolvedLanguage::Chinese);
+
+    // setAppLanguagePref updates active language atomically
+    assert(nomi::setAppLanguagePref(nomi::AppLanguage::Auto, 0x0409u) == nomi::ResolvedLanguage::English);
+    assert(nomi::getActiveLanguage() == nomi::ResolvedLanguage::English);
+    assert(nomi::setAppLanguagePref(nomi::AppLanguage::Auto, 0x0804u) == nomi::ResolvedLanguage::Chinese);
+    assert(nomi::getActiveLanguage() == nomi::ResolvedLanguage::Chinese);
+    assert(nomi::setAppLanguagePref(nomi::AppLanguage::English, 0x0804u) == nomi::ResolvedLanguage::English);
+    assert(nomi::getActiveLanguage() == nomi::ResolvedLanguage::English);
+
+    std::printf("[PASS] locale resolution (auto, en, zh)\n");
+}
+
+void testIniLanguagePersistence() {
+    // Default config has language=auto
+    nomi::AppConfig defCfg;
+    assert(defCfg.language == nomi::AppLanguage::Auto);
+    std::wstring defIni = nomi::serializeAppConfigIni(defCfg);
+    assert(defIni.find(L"language=auto\r\n") != std::wstring::npos);
+    assert(nomi::parseAppConfigIni(defIni).language == nomi::AppLanguage::Auto);
+
+    // Legacy INI without language key defaults cleanly to Auto
+    const std::wstring legacyIni = L"[Settings]\r\nmode=wifi\r\nmic_gain=1.5\r\n";
+    nomi::AppConfig legacyParsed = nomi::parseAppConfigIni(legacyIni);
+    assert(legacyParsed.language == nomi::AppLanguage::Auto);
+    assert(legacyParsed.mode == nomi::ModePref::Wifi);
+
+    // Explicit English round-trip
+    nomi::AppConfig enCfg;
+    enCfg.language = nomi::AppLanguage::English;
+    std::wstring enIni = nomi::serializeAppConfigIni(enCfg);
+    assert(enIni.find(L"language=en\r\n") != std::wstring::npos);
+    assert(nomi::parseAppConfigIni(enIni).language == nomi::AppLanguage::English);
+
+    // Explicit Chinese round-trip
+    nomi::AppConfig zhCfg;
+    zhCfg.language = nomi::AppLanguage::Chinese;
+    std::wstring zhIni = nomi::serializeAppConfigIni(zhCfg);
+    assert(zhIni.find(L"language=zh\r\n") != std::wstring::npos);
+    assert(nomi::parseAppConfigIni(zhIni).language == nomi::AppLanguage::Chinese);
+
+    // Flexible parsing & invalid fallback
+    assert(nomi::parseAppLanguage(L"EN") == nomi::AppLanguage::English);
+    assert(nomi::parseAppLanguage(L"en-US") == nomi::AppLanguage::English);
+    assert(nomi::parseAppLanguage(L"zh-CN") == nomi::AppLanguage::Chinese);
+    assert(nomi::parseAppLanguage(L"AUTO") == nomi::AppLanguage::Auto);
+    assert(nomi::parseAppLanguage(L"fr-FR") == nomi::AppLanguage::Auto);
+
+    std::printf("[PASS] INI language round-trip and backward compatibility\n");
+}
+
+void testCatalogCompletenessAndNoCjkInEnglish() {
+    for (size_t i = 0; i < static_cast<size_t>(nomi::StrId::Count); ++i) {
+        const auto id = static_cast<nomi::StrId>(i);
+        const std::wstring en = nomi::tr(id, nomi::ResolvedLanguage::English);
+        const std::wstring zh = nomi::tr(id, nomi::ResolvedLanguage::Chinese);
+        assert(!en.empty());
+        assert(!zh.empty());
+        // LangChinese ("简体中文") and TrayMenuLanguage ("Language / 语言") intentionally display the native Chinese name
+        if (id != nomi::StrId::LangChinese && id != nomi::StrId::TrayMenuLanguage) {
+            if (containsCjk(en)) {
+                std::fprintf(stderr, "Unexpected CJK in English string at StrId=%zu\n", i);
+                assert(false);
+            }
+        }
+    }
+    std::printf("[PASS] string catalog completeness and zero CJK in English\n");
+}
+
+void testDualLanguageFormatters() {
+    // formatDisconnectedDetail EN vs ZH
+    const std::wstring enUsbNoAdb = nomi::formatDisconnectedDetail(nomi::ModePref::Usb, false, true, true, L"", L"",
+                                                                   nomi::ResolvedLanguage::English);
+    const std::wstring zhUsbNoAdb = nomi::formatDisconnectedDetail(nomi::ModePref::Usb, false, true, true, L"", L"",
+                                                                   nomi::ResolvedLanguage::Chinese);
+    assert(!containsCjk(enUsbNoAdb));
+    assert(enUsbNoAdb.find(L"adb.exe") != std::wstring::npos);
+    assert(zhUsbNoAdb.find(L"USB 底座") != std::wstring::npos);
+
+    const std::wstring enWifi = nomi::formatDisconnectedDetail(nomi::ModePref::Wifi, true, false, false, L"", L"",
+                                                               nomi::ResolvedLanguage::English);
+    const std::wstring zhWifi = nomi::formatDisconnectedDetail(nomi::ModePref::Wifi, true, false, false, L"", L"",
+                                                               nomi::ResolvedLanguage::Chinese);
+    assert(enWifi == L"Searching LAN for watch Wi-Fi...");
+    assert(zhWifi == L"局域网搜索手表 Wi-Fi...");
+
+    // formatTrayTooltip EN vs ZH
+    nomi::EngineStatus st;
+    st.connected = false;
+    assert(nomi::formatTrayTooltip(st, 127, nomi::ResolvedLanguage::English) == L"Micwatch · Disconnected");
+    assert(nomi::formatTrayTooltip(st, 127, nomi::ResolvedLanguage::Chinese) == L"Micwatch · 未连接");
+
+    st.connected = true;
+    st.transport = L"USB Wired";
+    st.muted = true;
+    st.battery = 12;
+    const std::wstring enTip = nomi::formatTrayTooltip(st, 127, nomi::ResolvedLanguage::English);
+    assert(!containsCjk(enTip));
+    assert(enTip.find(L"[Muted]") != std::wstring::npos);
+    assert(enTip.find(L"Low Battery 12%") != std::wstring::npos);
+
+    st.transport = L"USB 有线";
+    const std::wstring zhTip = nomi::formatTrayTooltip(st, 127, nomi::ResolvedLanguage::Chinese);
+    assert(zhTip.find(L"[已静音]") != std::wstring::npos);
+    assert(zhTip.find(L"低电量 12%") != std::wstring::npos);
+
+    // populatePlainStatusCopy EN vs ZH
+    nomi::StatusCopyInput in;
+    in.usbConnected = true;
+    nomi::EngineStatus enStatus;
+    nomi::populatePlainStatusCopy(in, enStatus, nomi::ResolvedLanguage::English);
+    assert(enStatus.transport == L"USB Wired");
+    assert(enStatus.detail == L"Watch connected");
+    assert(!containsCjk(enStatus.transport) && !containsCjk(enStatus.detail));
+
+    nomi::EngineStatus zhStatus;
+    nomi::populatePlainStatusCopy(in, zhStatus, nomi::ResolvedLanguage::Chinese);
+    assert(zhStatus.transport == L"USB 有线");
+    assert(zhStatus.detail == L"已连接手表");
+
+    // loopDeviceLabel, outputPausedPlaceholder, formatWifiPairStatusLabel, WifiKeyConfirmState, resolveStatusFooter
+    assert(std::wstring(nomi::loopDeviceLabel(true, nomi::ResolvedLanguage::English)) == L"PC Loopback:");
+    assert(std::wstring(nomi::loopDeviceLabel(false, nomi::ResolvedLanguage::English)) == L"Monitor Out:");
+    assert(std::wstring(nomi::loopDeviceLabel(true, nomi::ResolvedLanguage::Chinese)) == L"电脑内录源:");
+    assert(!containsCjk(nomi::outputPausedPlaceholder(nomi::ResolvedLanguage::English)));
+    assert(nomi::formatWifiPairStatusLabel(false, L"", L"", false, nomi::ResolvedLanguage::English) == L"Unpaired");
+    assert(nomi::formatWifiPairStatusLabel(true, L"ABCDEF123456", L"", false, nomi::ResolvedLanguage::English) ==
+           L"Paired (ABCDEF12)");
+
+    nomi::WifiKeyConfirmState confirm;
+    assert(confirm.buttonLabel(nomi::WifiKeyConfirmAction::RotateKey, 1000, nomi::ResolvedLanguage::English) ==
+           L"Rotate Key");
+    assert(confirm.buttonLabel(nomi::WifiKeyConfirmAction::Unpair, 1000, nomi::ResolvedLanguage::English) == L"Unpair");
+
+    nomi::EngineStatus readySt;
+    readySt.vbcableFound = true;
+    const auto enFooter = nomi::resolveStatusFooter(readySt, L"", false, nomi::ResolvedLanguage::English);
+    const auto zhFooter = nomi::resolveStatusFooter(readySt, L"", false, nomi::ResolvedLanguage::Chinese);
+    assert(enFooter.text == L"Virtual microphone ready");
+    assert(zhFooter.text == L"虚拟麦克风已就绪");
+
+    assert(nomi::formatTrayMuteMenuLabel(false, L"Ctrl+Shift+M", nomi::ResolvedLanguage::English) ==
+           L"Mute Mic\tCtrl+Shift+M");
+    assert(nomi::formatTrayMuteMenuLabel(true, L"Ctrl+Win+M", nomi::ResolvedLanguage::Chinese) ==
+           L"取消静音\tCtrl+Win+M");
+
+    std::printf("[PASS] dual-language English and Chinese formatters\n");
+}
+
+} // namespace
+
+int main() {
+    testLocaleResolution();
+    testIniLanguagePersistence();
+    testCatalogCompletenessAndNoCjkInEnglish();
+    testDualLanguageFormatters();
+    std::printf("ALL I18N TESTS PASSED\n");
+    return 0;
+}

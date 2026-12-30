@@ -396,6 +396,98 @@ void testMuteHotkeyParsingAndFormatting() {
     assert(nomi::parseHotkeyOrDefault(L"shift+ctrl+m") == L"Ctrl+Shift+M");
     assert(nomi::parseHotkeyOrDefault(L"F8") == L"F8");
 
+    // Custom edit capture classifier (including Win modifier, F1-F12, clear, cancel, pass-through)
+    {
+        nomi::HotkeyBinding cap;
+        assert(nomi::classifyHotkeyCaptureKey(static_cast<uint32_t>(L'M'), nomi::kHotkeyModCtrl | nomi::kHotkeyModWin,
+                                              cap) == nomi::HotkeyCaptureAction::Accept);
+        assert(cap.modifiers == (nomi::kHotkeyModCtrl | nomi::kHotkeyModWin));
+        assert(cap.vk == static_cast<uint32_t>(L'M'));
+        assert(nomi::formatHotkeyBinding(cap) == L"Ctrl+Win+M");
+
+        // Bare F9 accepted; bare M rejected with InvalidNeedsModifier
+        assert(nomi::classifyHotkeyCaptureKey(0x78u, 0u, cap) == nomi::HotkeyCaptureAction::Accept);
+        assert(nomi::formatHotkeyBinding(cap) == L"F9");
+        assert(nomi::classifyHotkeyCaptureKey(static_cast<uint32_t>(L'M'), 0u, cap) ==
+               nomi::HotkeyCaptureAction::InvalidNeedsModifier);
+
+        // Tab / Shift+Tab / Alt+F4 pass through; Esc cancels; bare Backspace/Delete clears
+        assert(nomi::classifyHotkeyCaptureKey(0x09u, 0u, cap) == nomi::HotkeyCaptureAction::PassThrough);
+        assert(nomi::classifyHotkeyCaptureKey(0x09u, nomi::kHotkeyModShift, cap) ==
+               nomi::HotkeyCaptureAction::PassThrough);
+        assert(nomi::classifyHotkeyCaptureKey(0x73u, nomi::kHotkeyModAlt, cap) ==
+               nomi::HotkeyCaptureAction::PassThrough);
+        assert(nomi::classifyHotkeyCaptureKey(0x1Bu, 0u, cap) == nomi::HotkeyCaptureAction::Cancel);
+        assert(nomi::classifyHotkeyCaptureKey(0x08u, 0u, cap) == nomi::HotkeyCaptureAction::Clear);
+        assert(nomi::classifyHotkeyCaptureKey(0x2Eu, 0u, cap) == nomi::HotkeyCaptureAction::Clear);
+        // Ctrl+Delete is a valid shortcut, not clear
+        assert(nomi::classifyHotkeyCaptureKey(0x2Eu, nomi::kHotkeyModCtrl, cap) == nomi::HotkeyCaptureAction::Accept);
+        assert(nomi::formatHotkeyBinding(cap) == L"Ctrl+Delete");
+
+        // Standalone modifiers ignored (including LWin/RWin)
+        assert(nomi::classifyHotkeyCaptureKey(0x10u, nomi::kHotkeyModShift, cap) ==
+               nomi::HotkeyCaptureAction::IgnoreModifier);
+        assert(nomi::classifyHotkeyCaptureKey(0x5Bu, nomi::kHotkeyModWin, cap) ==
+               nomi::HotkeyCaptureAction::IgnoreModifier);
+        assert(nomi::classifyHotkeyCaptureKey(0x5Cu, nomi::kHotkeyModWin, cap) ==
+               nomi::HotkeyCaptureAction::IgnoreModifier);
+    }
+
+    // Transactional registration: invalid input and failed registration must preserve active hotkey
+    {
+        nomi::HotkeyRegistrationState state;
+        nomi::HotkeyBinding active{nomi::kHotkeyModCtrl | nomi::kHotkeyModShift, static_cast<uint32_t>(L'M')};
+        nomi::HotkeyBinding conflict{nomi::kHotkeyModAlt, static_cast<uint32_t>(L'K')};
+        nomi::HotkeyBinding winCombo{nomi::kHotkeyModCtrl | nomi::kHotkeyModWin, static_cast<uint32_t>(L'M')};
+        nomi::HotkeyBinding invalidBare{0u, static_cast<uint32_t>(L'M')};
+
+        int regCalls = 0;
+        int unregCalls = 0;
+        auto regOk = [&](const nomi::HotkeyBinding&) {
+            ++regCalls;
+            return true;
+        };
+        auto unreg = [&]() { ++unregCalls; };
+
+        // Initial register succeeds
+        assert(nomi::applyHotkeyBindingTransaction(state, active, regOk, unreg) == nomi::HotkeyApplyStatus::Registered);
+        assert(state.registered && state.binding == active);
+        assert(regCalls == 1 && unregCalls == 0);
+
+        // Invalid binding does NOT unregister existing hotkey
+        assert(nomi::applyHotkeyBindingTransaction(state, invalidBare, regOk, unreg) ==
+               nomi::HotkeyApplyStatus::InvalidBinding);
+        assert(state.registered && state.binding == active);
+        assert(regCalls == 1 && unregCalls == 0);
+
+        // Re-applying already active binding is a no-op
+        assert(nomi::applyHotkeyBindingTransaction(state, active, regOk, unreg) ==
+               nomi::HotkeyApplyStatus::AlreadyActive);
+        assert(state.registered && state.binding == active);
+        assert(regCalls == 1 && unregCalls == 0);
+
+        // Conflicting new binding fails registration and restores previous active hotkey
+        auto regRejectConflict = [&](const nomi::HotkeyBinding& target) {
+            ++regCalls;
+            return !(target == conflict);
+        };
+        assert(nomi::applyHotkeyBindingTransaction(state, conflict, regRejectConflict, unreg) ==
+               nomi::HotkeyApplyStatus::RegisterFailedRestored);
+        assert(state.registered && state.binding == active);
+        assert(unregCalls == 1);
+        assert(regCalls == 3); // failed conflict + restored active
+
+        // Switching to valid Win combo succeeds
+        assert(nomi::applyHotkeyBindingTransaction(state, winCombo, regOk, unreg) ==
+               nomi::HotkeyApplyStatus::Registered);
+        assert(state.registered && state.binding == winCombo);
+
+        // Disabling unregisters cleanly
+        assert(nomi::applyHotkeyBindingTransaction(state, nomi::HotkeyBinding{}, regOk, unreg) ==
+               nomi::HotkeyApplyStatus::Disabled);
+        assert(!state.registered && state.binding.isDisabled());
+    }
+
     std::printf("[PASS] muteHotkeyParsingAndFormatting\n");
 }
 

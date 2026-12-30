@@ -58,6 +58,7 @@ struct HotkeyBinding {
 struct AppConfig {
     ModePref mode = ModePref::Auto;
     BufferPreset bufferPreset = BufferPreset::Balanced;
+    AppLanguage language = AppLanguage::Auto;
     std::wstring outputDeviceId;
     std::wstring loopbackDeviceId;
     std::wstring btMac;
@@ -163,6 +164,32 @@ inline BufferPreset parseBufferPreset(const std::wstring& raw) {
     return BufferPreset::Balanced;
 }
 
+inline const wchar_t* appLanguageToString(AppLanguage lang) {
+    switch (lang) {
+    case AppLanguage::Auto:
+        return L"auto";
+    case AppLanguage::English:
+        return L"en";
+    case AppLanguage::Chinese:
+        return L"zh";
+    }
+    return L"auto";
+}
+
+inline AppLanguage parseAppLanguage(const std::wstring& raw) {
+    std::wstring s = detail::trimWhitespace(raw);
+    if (detail::equalsInsensitive(s, L"auto") || s == L"0") return AppLanguage::Auto;
+    if (detail::equalsInsensitive(s, L"en") || detail::equalsInsensitive(s, L"en-us") ||
+        detail::equalsInsensitive(s, L"en_us") || detail::equalsInsensitive(s, L"english") || s == L"1") {
+        return AppLanguage::English;
+    }
+    if (detail::equalsInsensitive(s, L"zh") || detail::equalsInsensitive(s, L"zh-cn") ||
+        detail::equalsInsensitive(s, L"zh_cn") || detail::equalsInsensitive(s, L"chinese") || s == L"2") {
+        return AppLanguage::Chinese;
+    }
+    return AppLanguage::Auto;
+}
+
 inline bool parseBoolOrDefault(const std::wstring& raw, bool defaultVal) {
     std::wstring s = detail::trimWhitespace(raw);
     if (s == L"1" || detail::equalsInsensitive(s, L"true") || detail::equalsInsensitive(s, L"yes") ||
@@ -206,12 +233,6 @@ inline std::wstring formatGainValue(float gain) {
     wchar_t buf[32]{};
     std::swprintf(buf, sizeof(buf) / sizeof(buf[0]), L"%.1f", gain);
     return std::wstring(buf);
-}
-
-inline bool isValidIpv4String(const std::string& ip) {
-    if (ip.empty()) return false;
-    in_addr addr{};
-    return inet_pton(AF_INET, ip.c_str(), &addr) == 1;
 }
 
 inline uint32_t parseManualIpv4Addr(const std::string& manualIp) {
@@ -536,6 +557,118 @@ inline std::wstring parseHotkeyOrDefault(const std::wstring& raw,
     return defaultHotkey;
 }
 
+enum class HotkeyCaptureAction : int {
+    PassThrough = 0,
+    IgnoreModifier = 1,
+    Cancel = 2,
+    Clear = 3,
+    UnsupportedKey = 4,
+    InvalidNeedsModifier = 5,
+    Accept = 6
+};
+
+inline HotkeyCaptureAction classifyHotkeyCaptureKey(uint32_t vk, uint32_t modifiers, HotkeyBinding& outBinding) {
+    outBinding = HotkeyBinding{};
+    const uint32_t mods = modifiers & kHotkeyModMask;
+
+    // Preserve Tab / Shift+Tab keyboard focus navigation and Alt+F4 window close.
+    if (vk == 0x09u && (mods & (kHotkeyModCtrl | kHotkeyModAlt | kHotkeyModWin)) == 0u) {
+        return HotkeyCaptureAction::PassThrough;
+    }
+    if (vk == 0x73u && mods == kHotkeyModAlt) {
+        return HotkeyCaptureAction::PassThrough;
+    }
+
+    // Esc cancels editing; bare Backspace / Delete clears the shortcut.
+    if (vk == 0x1Bu && mods == 0u) {
+        return HotkeyCaptureAction::Cancel;
+    }
+    if ((vk == 0x08u || vk == 0x2Eu) && mods == 0u) {
+        return HotkeyCaptureAction::Clear;
+    }
+
+    // Ignore standalone modifier key presses while the user is composing a combo.
+    if (vk == 0x10u || vk == 0x11u || vk == 0x12u || vk == 0x5Bu || vk == 0x5Cu || (vk >= 0xA0u && vk <= 0xA5u)) {
+        return HotkeyCaptureAction::IgnoreModifier;
+    }
+
+    if (formatHotkeyKeyName(vk).empty()) {
+        return HotkeyCaptureAction::UnsupportedKey;
+    }
+
+    const HotkeyBinding candidate{mods, vk};
+    if (!isValidHotkeyBinding(candidate)) {
+        return HotkeyCaptureAction::InvalidNeedsModifier;
+    }
+
+    outBinding = candidate;
+    return HotkeyCaptureAction::Accept;
+}
+
+struct HotkeyRegistrationState {
+    bool registered = false;
+    HotkeyBinding binding{};
+};
+
+enum class HotkeyApplyStatus : int {
+    Disabled = 0,
+    AlreadyActive = 1,
+    Registered = 2,
+    InvalidBinding = 3,
+    RegisterFailed = 4,
+    RegisterFailedRestored = 5,
+    RegisterFailedLost = 6
+};
+
+template <typename RegisterFn, typename UnregisterFn>
+inline HotkeyApplyStatus applyHotkeyBindingTransaction(HotkeyRegistrationState& state, const HotkeyBinding& requested,
+                                                       RegisterFn&& registerFn, UnregisterFn&& unregisterFn) {
+    // Validate before touching any currently registered hotkey.
+    if (!requested.isDisabled() && !isValidHotkeyBinding(requested)) {
+        return HotkeyApplyStatus::InvalidBinding;
+    }
+
+    if (requested.isDisabled()) {
+        if (state.registered) {
+            unregisterFn();
+            state.registered = false;
+            state.binding = HotkeyBinding{};
+        }
+        return HotkeyApplyStatus::Disabled;
+    }
+
+    if (state.registered && state.binding == requested) {
+        return HotkeyApplyStatus::AlreadyActive;
+    }
+
+    const HotkeyRegistrationState prev = state;
+    if (state.registered) {
+        unregisterFn();
+        state.registered = false;
+        state.binding = HotkeyBinding{};
+    }
+
+    if (registerFn(requested)) {
+        state.registered = true;
+        state.binding = requested;
+        return HotkeyApplyStatus::Registered;
+    }
+
+    // Registration failed: attempt to restore the previously active hotkey so state stays consistent.
+    if (prev.registered && !prev.binding.isDisabled()) {
+        if (registerFn(prev.binding)) {
+            state.registered = true;
+            state.binding = prev.binding;
+            return HotkeyApplyStatus::RegisterFailedRestored;
+        }
+        state.registered = false;
+        state.binding = HotkeyBinding{};
+        return HotkeyApplyStatus::RegisterFailedLost;
+    }
+
+    return HotkeyApplyStatus::RegisterFailed;
+}
+
 inline int resolveBindAdapterSelection(const std::vector<NetAdapterInfo>& adapters, const std::wstring& preferredIp) {
     if (preferredIp.empty()) return 0; // Index 0 represents "Auto (0.0.0.0)"
     for (size_t i = 0; i < adapters.size(); ++i) {
@@ -615,6 +748,7 @@ inline std::wstring serializeAppConfigIni(const AppConfig& cfg) {
     out.append(L"[Settings]\r\n");
     appendLine(L"mode", modePrefToString(cfg.mode));
     appendLine(L"buffer_preset", bufferPresetToString(cfg.bufferPreset));
+    appendLine(L"language", appLanguageToString(cfg.language));
     appendLine(L"output_device_id", cfg.outputDeviceId);
     appendLine(L"loopback_device_id", cfg.loopbackDeviceId);
     appendLine(L"bt_mac", cfg.btMac);
@@ -677,6 +811,8 @@ inline AppConfig parseAppConfigIni(const std::wstring& content) {
             cfg.mode = parseModePref(val);
         } else if (detail::equalsInsensitive(key, L"buffer_preset")) {
             cfg.bufferPreset = parseBufferPreset(val);
+        } else if (detail::equalsInsensitive(key, L"language")) {
+            cfg.language = parseAppLanguage(val);
         } else if (detail::equalsInsensitive(key, L"output_device_id")) {
             cfg.outputDeviceId = val;
         } else if (detail::equalsInsensitive(key, L"loopback_device_id")) {

@@ -76,22 +76,6 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
     private boolean pairingInFlight = false;
     private boolean lastUsbDataConnected = false;
 
-    static boolean shouldAutoEnterUsb(Mode mode) {
-        return WatchPolicy.shouldAutoEnterUsb(mode);
-    }
-
-    static boolean shouldKeepScreenOnOnCreate(boolean usbPlugged, boolean keepScreenOnPref) {
-        return WatchPolicy.shouldKeepScreenOnOnCreate(usbPlugged, keepScreenOnPref);
-    }
-
-    static Mode parseSavedMode(String modeName, Mode fallback) {
-        return WatchPolicy.parseSavedMode(modeName, fallback);
-    }
-
-    static float parseSavedMicGain(float savedGain) {
-        return WatchPolicy.parseSavedMicGain(savedGain);
-    }
-
     private final Runnable delayedUsbCheck = () -> {
         boolean usbPlugged = isUsbPlugged();
         if (modePickerView != null) {
@@ -219,6 +203,9 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
         vibrator = getSystemService(Vibrator.class);
 
         SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+        WatchStrings.LangPref savedLangPref = WatchStrings.LangPref.fromId(
+                prefs.getString(WatchStrings.PREF_LANGUAGE, WatchStrings.LangPref.AUTO.id));
+        WatchStrings.setLanguagePref(savedLangPref);
         activeSkin = Skin.fromId(prefs.getString(PREF_SKIN, Skin.NOMI.id));
         Mode savedMode = WatchPolicy.parseSavedMode(prefs.getString(PREF_LAST_MODE, null), Mode.WIFI);
         keepScreenOnPref = prefs.getBoolean(PREF_KEEP_SCREEN_ON, false);
@@ -244,6 +231,7 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
 
         modePickerView = new ModePickerView(this);
         modePickerView.setSkin(activeSkin);
+        modePickerView.setLanguagePref(savedLangPref);
         modePickerView.setKeepScreenOn(keepScreenOnPref);
         modePickerView.setUsbDocked(usbPlugged);
         modePickerView.setOnModeSelectedListener(this::enterMode);
@@ -279,6 +267,25 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
             if (bridgeService != null && bridgeService.isWifiPaired()) {
                 bridgeService.unpairWifi();
                 vibratePattern(new long[]{0, 24, 55, 24}, new int[]{0, 200, 0, 200});
+            }
+        });
+        modePickerView.setOnLanguageChangedListener(langPref -> {
+            getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+                    .edit()
+                    .putString(WatchStrings.PREF_LANGUAGE, langPref.id)
+                    .apply();
+            vibrateOneShot(14, 130);
+            if (wifiPairingView != null) {
+                wifiPairingView.refreshLanguage();
+            }
+            if (recoveryOverlayView != null) {
+                recoveryOverlayView.refreshLanguage();
+            }
+            if (nomiFaceView != null) {
+                nomiFaceView.wakeUp();
+            }
+            if (bridgeService != null) {
+                bridgeService.refreshNotificationLanguage();
             }
         });
         if (restoredFocusIndex >= 0) {
@@ -644,14 +651,14 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
         }
         if (codeDigits == null || codeDigits.length < WifiPairingView.CODE_LENGTH) {
             if (wifiPairingView != null) {
-                wifiPairingView.showValidationError("请输入 6 位配对码");
+                wifiPairingView.showValidationError(WatchStrings.pairingErrSixDigits());
             }
             return;
         }
         final AudioBridgeService svc = bridgeService;
         if (svc == null) {
             if (wifiPairingView != null) {
-                wifiPairingView.showValidationError("服务未就绪，请重试");
+                wifiPairingView.showValidationError(WatchStrings.pairingErrServiceNotReady());
             }
             return;
         }
@@ -684,7 +691,7 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
                             enterMode(enterTarget);
                         }
                     } else if (wifiPairingView != null) {
-                        wifiPairingView.showValidationError("配对码无效，请重试");
+                        wifiPairingView.showValidationError(WatchStrings.pairingErrInvalidCode());
                     }
                 });
             });
@@ -692,7 +699,7 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
             Arrays.fill(codeCopy, '\0');
             pairingInFlight = false;
             if (wifiPairingView != null && !isFinishing() && !isDestroyed()) {
-                wifiPairingView.showValidationError("配对已取消，请重试");
+                wifiPairingView.showValidationError(WatchStrings.pairingErrCanceled());
             }
         }
     }
@@ -799,7 +806,7 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
 
         if (activeMode == Mode.WIFI && bridgeService.isWifiDuplexActive()) {
             float vol = bridgeService.adjustSpeakerVolume(step);
-            nomiFaceView.showCrownHud("音量 " + Math.round(vol * 100) + "%", vol);
+            nomiFaceView.showCrownHud(WatchStrings.crownVolumeHud(Math.round(vol * 100)), vol);
         } else {
             float gain = bridgeService.adjustMicGain(step * 3.0f);
             getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
@@ -808,7 +815,7 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
                     .apply();
             float norm = (gain - AudioBridgeService.MIC_GAIN_MIN)
                     / (AudioBridgeService.MIC_GAIN_MAX - AudioBridgeService.MIC_GAIN_MIN);
-            nomiFaceView.showCrownHud("增益 " + Math.round(gain) + "x", norm);
+            nomiFaceView.showCrownHud(WatchStrings.crownGainHud(Math.round(gain)), norm);
         }
     }
 
@@ -948,8 +955,7 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
                 String shortId = (keyIdHex != null && keyIdHex.length() > 8)
                         ? keyIdHex.substring(0, 8)
                         : (keyIdHex != null ? keyIdHex : "");
-                String banner = shortId.isEmpty() ? "密钥已同步" : ("密钥已同步 " + shortId);
-                nomiFaceView.showStatusBanner(banner);
+                nomiFaceView.showStatusBanner(WatchStrings.keySyncedBanner(shortId));
                 vibrateOneShot(24, 180);
             }
             if (paired && isWifiPairingVisible() && pendingWifiModeAfterPairing != Mode.NONE) {
@@ -975,7 +981,7 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
         runOnUiThread(() -> {
             if (isFinishing() || isDestroyed()) return;
             if (active && (activeMode == Mode.WIFI || activeMode == Mode.WIFI_MIC) && nomiFaceView != null) {
-                nomiFaceView.showStatusBanner("密钥可能不匹配 · 请重新配对");
+                nomiFaceView.showStatusBanner(WatchStrings.keyMismatchBanner());
             }
         });
     }

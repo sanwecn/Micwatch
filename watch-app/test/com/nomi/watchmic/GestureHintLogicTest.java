@@ -29,13 +29,31 @@ public class GestureHintLogicTest {
     }
 
     public static void main(String[] args) {
+        WatchStrings.setActiveLangForTest(WatchStrings.Lang.ZH);
         testModeAdaptiveGestureHintCopy();
         testMuteBannerCopy();
+        testEnglishGestureHintAndMuteBannerCopy();
         testSingleTapHintTiming();
         testOnboardingHintAfterWaveHello();
         testLongPressRingAndLabelThresholds();
         testFadeVisibilityReturnsToZero();
         System.out.println("GestureHintLogicTest: all " + passed + " assertions passed.");
+    }
+
+    private static void testEnglishGestureHintAndMuteBannerCopy() {
+        WatchStrings.setActiveLangForTest(WatchStrings.Lang.EN);
+        try {
+            assertEquals("EN Wi-Fi duplex hint",
+                    "2x tap mute · Hold exit · Crown vol",
+                    NomiFaceView.getGestureHintText(Mode.WIFI, true));
+            assertEquals("EN USB gain hint",
+                    "2x tap mute · Hold exit · Crown gain",
+                    NomiFaceView.getGestureHintText(Mode.USB));
+            assertEquals("EN muted banner", "Muted", NomiFaceView.getMuteBannerText(true));
+            assertEquals("EN unmuted banner", "Unmuted", NomiFaceView.getMuteBannerText(false));
+        } finally {
+            WatchStrings.setActiveLangForTest(WatchStrings.Lang.ZH);
+        }
     }
 
     private static void testModeAdaptiveGestureHintCopy() {

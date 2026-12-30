@@ -51,6 +51,7 @@ constexpr UINT_PTR TIMER_USB_DEBOUNCE = 3;
 constexpr UINT kAudioDeviceDebounceMs = 300;
 constexpr UINT kUsbDeviceDebounceMs = 200;
 constexpr int HOTKEY_ID_MUTE = 1;
+constexpr UINT_PTR kHotkeyEditSubclassId = 1;
 #ifndef MOD_NOREPEAT
 constexpr UINT MOD_NOREPEAT = 0x4000;
 #endif
@@ -92,13 +93,17 @@ enum ControlIds : int {
     ID_BTN_WIFI_PAIR_REFRESH = 134,
     ID_BTN_WIFI_PAIR_CONFIRM = 135,
     ID_BTN_WIFI_MISMATCH_USB = 136,
-    ID_HOTKEY_MUTE = 137,
-    ID_BTN_MUTE_HOTKEY_APPLY = 138,
-    ID_BTN_MUTE_HOTKEY_CLEAR = 139,
+    ID_COMBO_LANGUAGE = 137,
+    ID_HOTKEY_MUTE = 138,
+    ID_BTN_MUTE_HOTKEY_APPLY = 139,
+    ID_BTN_MUTE_HOTKEY_CLEAR = 140,
     ID_TRAY_SHOW = 201,
     ID_TRAY_MUTE = 202,
     ID_TRAY_EXIT = 203,
-    ID_TRAY_EXPORT_DIAG = 204
+    ID_TRAY_EXPORT_DIAG = 204,
+    ID_TRAY_LANG_AUTO = 205,
+    ID_TRAY_LANG_EN = 206,
+    ID_TRAY_LANG_ZH = 207
 };
 
 template <typename Fn> Fn getProcAddressTyped(HMODULE mod, const char* name) {
@@ -896,7 +901,8 @@ struct AppState {
 
     std::wstring validationHint;
     ULONGLONG validationHintUntilMs = 0;
-    bool muteHotkeyRegistered = false;
+    nomi::HotkeyRegistrationState muteHotkeyState;
+    nomi::HotkeyBinding pendingMuteHotkey;
     std::wstring activeMuteHotkey;
 
     float animPhase = 0.0f;
@@ -926,6 +932,7 @@ struct AppState {
 
     // Mode controls
     HWND lblModeTitle = nullptr;
+    HWND lblLanguage = nullptr, cbLanguage = nullptr;
     HWND rbAuto = nullptr, rbUsb = nullptr, rbWifi = nullptr, rbWifiMic = nullptr, rbBt = nullptr;
 
     // Bluetooth controls
@@ -1239,90 +1246,165 @@ void setValidationHint(AppState& app, const std::wstring& hint) {
     invalidateHeaderArea(app);
 }
 
-void syncHotkeyControlFromBinding(HWND hkCtrl, const nomi::HotkeyBinding& binding) {
-    if (!hkCtrl) return;
-    if (binding.isDisabled()) {
-        SendMessageW(hkCtrl, HKM_SETHOTKEY, 0, 0);
-        return;
-    }
-    BYTE flags = 0;
-    if ((binding.modifiers & nomi::kHotkeyModShift) != 0u) flags |= HOTKEYF_SHIFT;
-    if ((binding.modifiers & nomi::kHotkeyModCtrl) != 0u) flags |= HOTKEYF_CONTROL;
-    if ((binding.modifiers & nomi::kHotkeyModAlt) != 0u) flags |= HOTKEYF_ALT;
-    if (nomi::isHotkeyExtendedKey(binding.vk)) flags |= HOTKEYF_EXT;
-    SendMessageW(hkCtrl, HKM_SETHOTKEY, MAKEWORD(static_cast<BYTE>(binding.vk & 0xFFu), flags), 0);
+void syncHotkeyControlFromBinding(AppState& app, const nomi::HotkeyBinding& binding) {
+    app.pendingMuteHotkey = binding;
+    if (!app.hkMute) return;
+    const std::wstring text = binding.isDisabled() ? L"" : nomi::formatHotkeyBinding(binding);
+    SetWindowTextW(app.hkMute, text.c_str());
 }
 
-nomi::HotkeyBinding readHotkeyBindingFromControl(HWND hkCtrl) {
-    nomi::HotkeyBinding binding;
-    if (!hkCtrl) return binding;
-    const WORD raw = static_cast<WORD>(SendMessageW(hkCtrl, HKM_GETHOTKEY, 0, 0));
-    const uint32_t vk = static_cast<uint32_t>(LOBYTE(raw));
-    if (vk == 0u) {
-        return binding;
-    }
-    const BYTE flags = HIBYTE(raw);
+uint32_t readCurrentHotkeyModifiers() {
     uint32_t mods = 0u;
-    if ((flags & HOTKEYF_CONTROL) != 0) mods |= nomi::kHotkeyModCtrl;
-    if ((flags & HOTKEYF_ALT) != 0) mods |= nomi::kHotkeyModAlt;
-    if ((flags & HOTKEYF_SHIFT) != 0) mods |= nomi::kHotkeyModShift;
-    binding.modifiers = mods;
-    binding.vk = vk;
-    return binding;
+    if ((GetKeyState(VK_CONTROL) & 0x8000) != 0) mods |= nomi::kHotkeyModCtrl;
+    if ((GetKeyState(VK_MENU) & 0x8000) != 0) mods |= nomi::kHotkeyModAlt;
+    if ((GetKeyState(VK_SHIFT) & 0x8000) != 0) mods |= nomi::kHotkeyModShift;
+    if ((GetKeyState(VK_LWIN) & 0x8000) != 0 || (GetKeyState(VK_RWIN) & 0x8000) != 0) mods |= nomi::kHotkeyModWin;
+    return mods;
+}
+
+LRESULT CALLBACK hotkeyEditSubclassProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam, UINT_PTR uIdSubclass,
+                                        DWORD_PTR dwRefData) {
+    auto* app = reinterpret_cast<AppState*>(dwRefData);
+
+    switch (msg) {
+    case WM_NCDESTROY:
+        RemoveWindowSubclass(hwnd, hotkeyEditSubclassProc, uIdSubclass);
+        break;
+
+    case WM_GETDLGCODE: {
+        if (lParam != 0) {
+            const auto* keyMsg = reinterpret_cast<const MSG*>(lParam);
+            if ((keyMsg->message == WM_KEYDOWN || keyMsg->message == WM_SYSKEYDOWN) && keyMsg->wParam == VK_TAB) {
+                return 0;
+            }
+        }
+        return DLGC_WANTALLKEYS;
+    }
+
+    case WM_KEYDOWN:
+    case WM_SYSKEYDOWN: {
+        if (!app) break;
+        nomi::HotkeyBinding captured;
+        const auto action =
+            nomi::classifyHotkeyCaptureKey(static_cast<uint32_t>(wParam), readCurrentHotkeyModifiers(), captured);
+        switch (action) {
+        case nomi::HotkeyCaptureAction::PassThrough:
+            break;
+        case nomi::HotkeyCaptureAction::IgnoreModifier:
+        case nomi::HotkeyCaptureAction::UnsupportedKey:
+            return 0;
+        case nomi::HotkeyCaptureAction::Cancel: {
+            nomi::HotkeyBinding currentBinding;
+            nomi::parseHotkeyString(app->config.muteHotkey, currentBinding);
+            syncHotkeyControlFromBinding(*app, currentBinding);
+            return 0;
+        }
+        case nomi::HotkeyCaptureAction::Clear:
+            syncHotkeyControlFromBinding(*app, nomi::HotkeyBinding{});
+            return 0;
+        case nomi::HotkeyCaptureAction::InvalidNeedsModifier:
+            setValidationHint(*app, nomi::tr(nomi::StrId::HintHotkeyNeedModifier));
+            return 0;
+        case nomi::HotkeyCaptureAction::Accept:
+            syncHotkeyControlFromBinding(*app, captured);
+            return 0;
+        }
+        break;
+    }
+
+    case WM_CHAR:
+    case WM_SYSCHAR:
+    case WM_SYSKEYUP:
+    case WM_PASTE:
+    case WM_CUT:
+    case WM_CLEAR:
+    case WM_CONTEXTMENU:
+        return 0;
+    }
+
+    return DefSubclassProc(hwnd, msg, wParam, lParam);
 }
 
 void unregisterMuteHotkey(AppState& app) {
-    if (app.hwnd && app.muteHotkeyRegistered) {
+    if (app.hwnd && app.muteHotkeyState.registered) {
         UnregisterHotKey(app.hwnd, HOTKEY_ID_MUTE);
     }
-    app.muteHotkeyRegistered = false;
+    app.muteHotkeyState = nomi::HotkeyRegistrationState{};
     app.activeMuteHotkey.clear();
 }
 
 bool applyMuteHotkeyBinding(AppState& app, const nomi::HotkeyBinding& binding, bool saveToConfig, bool showFeedback) {
-    unregisterMuteHotkey(app);
-
-    if (binding.isDisabled()) {
-        app.config.muteHotkey.clear();
-        syncHotkeyControlFromBinding(app.hkMute, binding);
-        if (saveToConfig) {
-            saveConfig(app);
+    DWORD registerErr = 0;
+    auto doRegister = [&](const nomi::HotkeyBinding& target) -> bool {
+        const UINT fsModifiers = static_cast<UINT>(target.modifiers) | MOD_NOREPEAT;
+        if (app.hwnd && RegisterHotKey(app.hwnd, HOTKEY_ID_MUTE, fsModifiers, static_cast<UINT>(target.vk))) {
+            return true;
         }
-        if (showFeedback) {
-            setValidationHint(app, L"已禁用全局静音快捷键");
+        if (target == binding) {
+            registerErr = GetLastError();
         }
-        return true;
-    }
+        return false;
+    };
+    auto doUnregister = [&]() {
+        if (app.hwnd) {
+            UnregisterHotKey(app.hwnd, HOTKEY_ID_MUTE);
+        }
+    };
 
-    if (!nomi::isValidHotkeyBinding(binding)) {
+    const nomi::HotkeyApplyStatus status =
+        nomi::applyHotkeyBindingTransaction(app.muteHotkeyState, binding, doRegister, doUnregister);
+
+    if (status == nomi::HotkeyApplyStatus::InvalidBinding) {
         if (showFeedback) {
-            setValidationHint(app, L"提示: 快捷键需包含修饰键（Ctrl/Alt/Shift），或使用 F1-F12");
+            setValidationHint(app, nomi::tr(nomi::StrId::HintHotkeyNeedModifier));
         }
         return false;
     }
 
-    const std::wstring formatted = nomi::formatHotkeyBinding(binding);
-    const UINT fsModifiers = static_cast<UINT>(binding.modifiers) | MOD_NOREPEAT;
-    if (app.hwnd && RegisterHotKey(app.hwnd, HOTKEY_ID_MUTE, fsModifiers, static_cast<UINT>(binding.vk))) {
-        app.muteHotkeyRegistered = true;
-        app.activeMuteHotkey = formatted;
-        app.config.muteHotkey = formatted;
-        syncHotkeyControlFromBinding(app.hkMute, binding);
+    if (status == nomi::HotkeyApplyStatus::Disabled) {
+        app.activeMuteHotkey.clear();
+        app.config.muteHotkey.clear();
+        syncHotkeyControlFromBinding(app, nomi::HotkeyBinding{});
         if (saveToConfig) {
             saveConfig(app);
         }
         if (showFeedback) {
-            setValidationHint(app, L"已启用全局静音快捷键 (" + formatted + L")");
+            setValidationHint(app, nomi::tr(nomi::StrId::HintHotkeyDisabled));
         }
         return true;
     }
 
-    const DWORD err = GetLastError();
-    if (err == ERROR_HOTKEY_ALREADY_REGISTERED) {
-        setValidationHint(app, L"提示: 全局快捷键 " + formatted + L" 已被其他程序占用，请更换或清除");
-    } else {
-        setValidationHint(app, L"提示: 全局快捷键 " + formatted + L" 注册失败，请更换或清除");
+    const std::wstring formatted = nomi::formatHotkeyBinding(binding);
+    if (status == nomi::HotkeyApplyStatus::Registered || status == nomi::HotkeyApplyStatus::AlreadyActive) {
+        app.activeMuteHotkey = formatted;
+        app.config.muteHotkey = formatted;
+        syncHotkeyControlFromBinding(app, binding);
+        if (saveToConfig) {
+            saveConfig(app);
+        }
+        if (showFeedback) {
+            setValidationHint(app, std::wstring(nomi::tr(nomi::StrId::HintHotkeyEnabledPrefix)) + formatted + L")");
+        }
+        return true;
     }
+
+    if (status == nomi::HotkeyApplyStatus::RegisterFailedRestored) {
+        app.activeMuteHotkey = nomi::formatHotkeyBinding(app.muteHotkeyState.binding);
+        syncHotkeyControlFromBinding(app, app.muteHotkeyState.binding);
+    } else {
+        app.activeMuteHotkey.clear();
+        if (saveToConfig) {
+            nomi::HotkeyBinding configured;
+            nomi::parseHotkeyString(app.config.muteHotkey, configured);
+            syncHotkeyControlFromBinding(app, configured);
+        }
+    }
+
+    const nomi::StrId suffixId = (registerErr == ERROR_HOTKEY_ALREADY_REGISTERED)
+                                     ? nomi::StrId::HintHotkeyConflictSuffix
+                                     : nomi::StrId::HintHotkeyRegFailedSuffix;
+    setValidationHint(app,
+                      std::wstring(nomi::tr(nomi::StrId::HintHotkeyConflictPrefix)) + formatted + nomi::tr(suffixId));
     return false;
 }
 
@@ -1332,15 +1414,14 @@ void applyMuteHotkeyFromConfig(AppState& app) {
         nomi::parseHotkeyString(nomi::kDefaultMuteHotkey, binding);
         app.config.muteHotkey = nomi::kDefaultMuteHotkey;
     }
-    syncHotkeyControlFromBinding(app.hkMute, binding);
+    syncHotkeyControlFromBinding(app, binding);
     if (!binding.isDisabled()) {
         applyMuteHotkeyBinding(app, binding, /*saveToConfig=*/false, /*showFeedback=*/false);
     }
 }
 
 void applyMuteHotkeyFromUi(AppState& app) {
-    const nomi::HotkeyBinding binding = readHotkeyBindingFromControl(app.hkMute);
-    applyMuteHotkeyBinding(app, binding, /*saveToConfig=*/true, /*showFeedback=*/true);
+    applyMuteHotkeyBinding(app, app.pendingMuteHotkey, /*saveToConfig=*/true, /*showFeedback=*/true);
 }
 
 void clearMuteHotkeyFromUi(AppState& app) {
@@ -1355,13 +1436,13 @@ void applyManualWifiSettingsFromUi(AppState& app) {
 
     std::wstring parsedIp;
     if (!nomi::parseOptionalIpv4(ipBuf, parsedIp)) {
-        setValidationHint(app, L"提示: 无效 IPv4 地址，请输入如 192.168.1.50 或留空自动搜索");
+        setValidationHint(app, nomi::tr(nomi::StrId::HintInvalidIpv4));
         return;
     }
 
     uint16_t parsedPort = nomi::UDP_UPLINK_PORT;
     if (!nomi::parseWifiPort(portBuf, nomi::UDP_UPLINK_PORT, parsedPort)) {
-        setValidationHint(app, L"提示: 端口无效，请输入 1024-65535（默认 19679）");
+        setValidationHint(app, nomi::tr(nomi::StrId::HintInvalidPort));
         return;
     }
 
@@ -1404,7 +1485,7 @@ bool ensureWifiPairingCodePopulated(AppState& app, bool forceRegenerate) {
         if (forceRegenerate) {
             SetWindowTextW(app.edWifiPairCode, L"");
         }
-        setValidationHint(app, L"提示: 随机配对码生成失败，请重试或手动输入 6 位数字");
+        setValidationHint(app, nomi::tr(nomi::StrId::HintPairCodeGenFailed));
         return false;
     }
     SetWindowTextW(app.edWifiPairCode, codeDisplay.c_str());
@@ -1421,7 +1502,7 @@ void applyWifiPairingCodeFromUi(AppState& app) {
     bool valid = nomi::normalizeWifiPairingCodeInput(codeBuf, normalized);
     nomi::crypto_detail::secureZero(codeBuf, sizeof(codeBuf));
     if (!valid) {
-        setValidationHint(app, L"提示: 请输入 6 位数字配对码（0-9）");
+        setValidationHint(app, nomi::tr(nomi::StrId::HintEnter6Digits));
         SetFocus(app.edWifiPairCode);
         return;
     }
@@ -1429,7 +1510,7 @@ void applyWifiPairingCodeFromUi(AppState& app) {
     bool ok = app.engine.setWifiPairingCode(normalized);
     if (!ok) {
         nomi::crypto_detail::secureZero(normalized.data(), normalized.size());
-        setValidationHint(app, L"提示: Wi-Fi 配对码派生失败，请重试");
+        setValidationHint(app, nomi::tr(nomi::StrId::HintPairDeriveFailed));
         SetFocus(app.edWifiPairCode);
         return;
     }
@@ -1439,7 +1520,8 @@ void applyWifiPairingCodeFromUi(AppState& app) {
     nomi::crypto_detail::secureZero(normalized.data(), normalized.size());
 
     SetWindowTextW(app.edWifiPairCode, L"");
-    setValidationHint(app, L"正在等待手表输入配对码: " + app.pendingWifiPairingCodeDisplay);
+    setValidationHint(app, std::wstring(nomi::tr(nomi::StrId::DetailWaitingPairingCodePrefix)) +
+                               app.pendingWifiPairingCodeDisplay);
 }
 
 void handleGainSliderScroll(AppState& app, HWND slider, HWND valueLabel, UINT scrollCode, float& configGain,
@@ -1462,8 +1544,8 @@ void showFirstTrayNotice(AppState& app) {
     NOTIFYICONDATAW info = app.nid;
     info.uFlags = NIF_INFO;
     info.dwInfoFlags = NIIF_INFO;
-    copyWideTrunc(info.szInfoTitle, L"Micwatch 已最小化到托盘");
-    copyWideTrunc(info.szInfo, L"应用仍在后台运行。单击托盘图标可重新打开窗口，右键托盘图标可选择退出。");
+    copyWideTrunc(info.szInfoTitle, nomi::tr(nomi::StrId::TrayNoticeMinimizedTitle));
+    copyWideTrunc(info.szInfo, nomi::tr(nomi::StrId::TrayNoticeMinimizedBody));
     Shell_NotifyIconW(NIM_MODIFY, &info);
     app.config.trayNoticeShown = true;
     saveConfig(app);
@@ -1584,23 +1666,23 @@ void exportDiagnosticsReport(AppState& app) {
 
     std::wstring msg;
     if (copied && saved) {
-        msg = L"诊断报告已复制到剪贴板，并已保存至:\n" + outPath;
+        msg = std::wstring(nomi::tr(nomi::StrId::DiagCopiedAndSavedPrefix)) + outPath;
     } else if (copied) {
-        msg = L"诊断报告已复制到剪贴板。";
+        msg = nomi::tr(nomi::StrId::DiagCopiedOnly);
     } else if (saved) {
-        msg = L"诊断报告已保存至:\n" + outPath;
+        msg = std::wstring(nomi::tr(nomi::StrId::DiagSavedOnlyPrefix)) + outPath;
     } else {
-        msg = L"导出诊断报告失败，请检查权限或重试。";
+        msg = nomi::tr(nomi::StrId::DiagExportFailed);
     }
 
     if (app.uiVisible) {
-        MessageBoxW(app.hwnd, msg.c_str(), L"Micwatch 诊断报告",
+        MessageBoxW(app.hwnd, msg.c_str(), nomi::tr(nomi::StrId::DiagReportTitle),
                     MB_OK | ((copied || saved) ? MB_ICONINFORMATION : MB_ICONWARNING));
     } else if (app.trayAdded) {
         NOTIFYICONDATAW info = app.nid;
         info.uFlags = NIF_INFO;
         info.dwInfoFlags = (copied || saved) ? NIIF_INFO : NIIF_WARNING;
-        copyWideTrunc(info.szInfoTitle, L"Micwatch 诊断报告");
+        copyWideTrunc(info.szInfoTitle, nomi::tr(nomi::StrId::DiagReportTitle));
         copyWideTrunc(info.szInfo, msg.c_str());
         Shell_NotifyIconW(NIM_MODIFY, &info);
     }
@@ -1764,7 +1846,8 @@ void applyAdaptiveLayout(AppState& app, bool force = false, const RECT* dpiSugge
     }
 
     if (app.btnSetupToggle) {
-        SetWindowTextW(app.btnSetupToggle, layout.bannerCollapsed ? L"展开" : L"收起");
+        SetWindowTextW(app.btnSetupToggle,
+                       nomi::tr(layout.bannerCollapsed ? nomi::StrId::BannerExpand : nomi::StrId::BannerCollapse));
     }
 
     if (app.lblLoop) {
@@ -1859,6 +1942,8 @@ void applyAdaptiveLayout(AppState& app, bool force = false, const RECT* dpiSugge
     place(app.btnSetupWifi, layout.btnSetupWifi, layout.showBannerAdb);
 
     place(app.lblModeTitle, layout.lblModeTitle, true);
+    place(app.lblLanguage, layout.lblLanguage, true);
+    place(app.cbLanguage, layout.cbLanguage, true);
     place(app.rbAuto, layout.rbAuto, true);
     place(app.rbUsb, layout.rbUsb, true);
     place(app.rbWifi, layout.rbWifi, true);
@@ -1987,15 +2072,16 @@ void syncUiFromStatus(AppState& app, bool invalidateIfVisible) {
 
     if (decision.triggerLowBattery) {
         wchar_t body[160]{};
-        swprintf_s(body, L"手表电量仅剩 %d%%，请及时充电以免麦克风中断。", decision.lowBatteryPercent);
-        showTrayWarningBalloon(app, L"Micwatch · 手表电量低", body);
+        swprintf_s(body, nomi::tr(nomi::StrId::TrayLowBatteryBodyFmt), decision.lowBatteryPercent);
+        showTrayWarningBalloon(app, nomi::tr(nomi::StrId::TrayLowBatteryTitle), body);
     }
 
     if (decision.triggerUnexpectedDisconnect) {
-        std::wstring body = app.lastConnectedTransport.empty()
-                                ? L"手表麦克风连接意外中断，正在等待重新连接。"
-                                : (app.lastConnectedTransport + L" 连接意外中断，正在等待重新连接。");
-        showTrayWarningBalloon(app, L"Micwatch · 连接已断开", body.c_str());
+        std::wstring body =
+            app.lastConnectedTransport.empty()
+                ? std::wstring(nomi::tr(nomi::StrId::TrayDisconnectBodyDefault))
+                : (app.lastConnectedTransport + nomi::tr(nomi::StrId::TrayDisconnectBodyTransportSuffix));
+        showTrayWarningBalloon(app, nomi::tr(nomi::StrId::TrayDisconnectTitle), body.c_str());
         flashWindowOnDisconnect(app);
     }
 
@@ -2040,7 +2126,8 @@ void syncUiFromStatus(AppState& app, bool invalidateIfVisible) {
             app.lastBtnMuteEnabled = wantEnabled;
             EnableWindow(app.btnMute, st.connected ? TRUE : FALSE);
         }
-        const std::wstring wantText = (st.connected && st.muted) ? L"取消静音" : L"静音麦克风";
+        const std::wstring wantText =
+            nomi::tr((st.connected && st.muted) ? nomi::StrId::BtnUnmuteMic : nomi::StrId::BtnMuteMic);
         if (app.lastBtnMuteText != wantText) {
             app.lastBtnMuteText = wantText;
             SetWindowTextW(app.btnMute, wantText.c_str());
@@ -2103,7 +2190,7 @@ void applyPopulatedDeviceSnapshot(AppState& app, nomi::DeviceRefreshSnapshot& sn
     std::wstring preferredBindIp = app.config.wifiBindIp;
     SendMessageW(app.cbWifiBind, CB_RESETCONTENT, 0, 0);
     app.bindComboIps.clear();
-    SendMessageW(app.cbWifiBind, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"自动 (全部网卡 · 0.0.0.0)"));
+    SendMessageW(app.cbWifiBind, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(nomi::tr(nomi::StrId::ComboWifiBindAuto)));
     app.bindComboIps.push_back(L"");
     for (const auto& adapter : app.netAdapters) {
         std::wstring label = adapter.name + L"  [" + adapter.ip + L"]";
@@ -2112,7 +2199,8 @@ void applyPopulatedDeviceSnapshot(AppState& app, nomi::DeviceRefreshSnapshot& sn
     }
     int selBind = nomi::resolveBindAdapterSelection(app.netAdapters, preferredBindIp);
     if (selBind < 0 && !preferredBindIp.empty()) {
-        std::wstring offlineLabel = L"已保存网卡  [" + preferredBindIp + L"]";
+        std::wstring offlineLabel =
+            std::wstring(nomi::tr(nomi::StrId::ComboWifiBindSavedPrefix)) + preferredBindIp + L"]";
         SendMessageW(app.cbWifiBind, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(offlineLabel.c_str()));
         app.bindComboIps.push_back(preferredBindIp);
         selBind = static_cast<int>(app.bindComboIps.size()) - 1;
@@ -2125,7 +2213,7 @@ void applyPopulatedDeviceSnapshot(AppState& app, nomi::DeviceRefreshSnapshot& sn
     app.outputHasPlaceholder = !nowVbCableFound;
     SendMessageW(app.cbOut, CB_RESETCONTENT, 0, 0);
     if (app.outputHasPlaceholder) {
-        SendMessageW(app.cbOut, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(nomi::kOutputPausedPlaceholder));
+        SendMessageW(app.cbOut, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(nomi::outputPausedPlaceholder()));
     }
     for (size_t i = 0; i < app.outputs.size(); ++i) {
         SendMessageW(app.cbOut, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(app.outputs[i].name.c_str()));
@@ -2159,7 +2247,7 @@ void applyPopulatedDeviceSnapshot(AppState& app, nomi::DeviceRefreshSnapshot& sn
     if (selBt >= 0) {
         SendMessageW(app.cbBt, CB_SETCURSEL, selBt, 0);
     } else {
-        SendMessageW(app.cbBt, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"(未检测到已配对蓝牙设备)"));
+        SendMessageW(app.cbBt, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(nomi::tr(nomi::StrId::BtNoPairedDevices)));
         SendMessageW(app.cbBt, CB_SETCURSEL, 0, 0);
     }
 
@@ -2496,12 +2584,12 @@ void drawStatusHeader(HDC hdc, const RECT& rc, AppState& app) {
     // Crisp ClearType text info on right side of NOMI face
     SetBkMode(mem, TRANSPARENT);
     HGDIOBJ oldFont = SelectObject(mem, app.hFontBold);
-    const bool wifiAttentionHeader =
-        !st.connected && (st.transport == L"Wi-Fi 未配对" || st.transport == L"等待手表配对");
+    const bool wifiAttentionHeader = !st.connected && (st.transport == nomi::tr(nomi::StrId::StatusWifiUnpaired) ||
+                                                       st.transport == nomi::tr(nomi::StrId::StatusWaitingPairing));
     SetTextColor(mem, static_cast<COLORREF>(st.connected ? theme.ok : (wifiAttentionHeader ? theme.warn : theme.text)));
     RECT rTitle{scaleDpi(132, dpi), scaleDpi(22, dpi), w - scaleDpi(26, dpi), scaleDpi(46, dpi)};
     std::wstring title = st.transport;
-    if (effectiveMuted) title += L"  [已静音]";
+    if (effectiveMuted) title += nomi::tr(nomi::StrId::StatusMutedBadge);
     DrawTextW(mem, title.c_str(), -1, &rTitle, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
     SelectObject(mem, app.hFontSmall);
@@ -2509,10 +2597,10 @@ void drawStatusHeader(HDC hdc, const RECT& rc, AppState& app) {
     wchar_t subBuf[256]{};
     if (st.connected) {
         if (nomi::isValidBatteryPercent(st.battery)) {
-            swprintf_s(subBuf, L"缓冲 %.1f ms · 丢帧 %u | 电量 %d%% | %s", st.bufferMs,
-                       static_cast<unsigned>(st.dropouts), st.battery, st.detail.c_str());
+            swprintf_s(subBuf, nomi::tr(nomi::StrId::HeaderSubBattFmt), st.bufferMs, static_cast<unsigned>(st.dropouts),
+                       st.battery, st.detail.c_str());
         } else {
-            swprintf_s(subBuf, L"缓冲 %.1f ms · 丢帧 %u | 电量 -- | %s", st.bufferMs,
+            swprintf_s(subBuf, nomi::tr(nomi::StrId::HeaderSubNoBattFmt), st.bufferMs,
                        static_cast<unsigned>(st.dropouts), st.detail.c_str());
         }
     } else {
@@ -2524,10 +2612,10 @@ void drawStatusHeader(HDC hdc, const RECT& rc, AppState& app) {
     // Meter labels
     SetTextColor(mem, static_cast<COLORREF>(theme.subText));
     RECT rMicLbl{scaleDpi(132, dpi), scaleDpi(76, dpi), scaleDpi(186, dpi), scaleDpi(92, dpi)};
-    DrawTextW(mem, L"手表麦", -1, &rMicLbl, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    DrawTextW(mem, nomi::tr(nomi::StrId::MeterWatchMic), -1, &rMicLbl, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
     if (showSpeakerMeter) {
         RECT rSpkLbl{scaleDpi(132, dpi), scaleDpi(100, dpi), scaleDpi(186, dpi), scaleDpi(116, dpi)};
-        DrawTextW(mem, L"外放流", -1, &rSpkLbl, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        DrawTextW(mem, nomi::tr(nomi::StrId::MeterSpeakerOut), -1, &rSpkLbl, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
     }
 
     // Footer line inside card (priority: validation hint > plain diagnostic error > Wi-Fi error > monitor suppressed >
@@ -2645,18 +2733,19 @@ void drawSetupBanner(HDC hdc, const RECT& rc, AppState& app) {
     SetBkMode(mem, TRANSPARENT);
     HGDIOBJ oldFont = SelectObject(mem, app.hFontBold);
 
-    RECT rHdrTitle{left + scaleDpi(12, dpi), scaleDpi(6, dpi), right - scaleDpi(150, dpi), scaleDpi(28, dpi)};
+    RECT rHdrTitle{left + scaleDpi(12, dpi), scaleDpi(6, dpi), right - scaleDpi(160, dpi), scaleDpi(28, dpi)};
     SetTextColor(mem, static_cast<COLORREF>(theme.highContrast ? theme.warn : theme.text));
-    DrawTextW(mem, L"环境准备", -1, &rHdrTitle, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    const wchar_t* bannerTitle = nomi::tr(nomi::StrId::BannerTitle);
+    DrawTextW(mem, bannerTitle, -1, &rHdrTitle, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
     RECT rMeasure = rHdrTitle;
-    DrawTextW(mem, L"环境准备", -1, &rMeasure, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_CALCRECT);
+    DrawTextW(mem, bannerTitle, -1, &rMeasure, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_CALCRECT);
 
     SelectObject(mem, app.hFontSmall);
     SetTextColor(mem, static_cast<COLORREF>(theme.subText));
-    wchar_t countBuf[48]{};
-    swprintf_s(countBuf, L"  (%d 项待完成)", app.bannerState.missingCount);
-    RECT rCount{rMeasure.right, scaleDpi(7, dpi), right - scaleDpi(150, dpi), scaleDpi(28, dpi)};
+    wchar_t countBuf[64]{};
+    swprintf_s(countBuf, nomi::tr(nomi::StrId::BannerPendingCountFmt), app.bannerState.missingCount);
+    RECT rCount{rMeasure.right, scaleDpi(7, dpi), right - scaleDpi(160, dpi), scaleDpi(28, dpi)};
     DrawTextW(mem, countBuf, -1, &rCount, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
     if (app.bannerState.collapsed) {
@@ -2686,24 +2775,26 @@ void drawSetupBanner(HDC hdc, const RECT& rc, AppState& app) {
 
     int rowY = hdrH;
     if (app.bannerState.needVbCable) {
-        drawTaggedLine(left + scaleDpi(12, dpi), rowY + scaleDpi(6, dpi), scaleDpi(356, dpi), L"VB-Cable 虚拟声卡 · ",
-                       L"未安装", L" (必需)");
+        drawTaggedLine(left + scaleDpi(12, dpi), rowY + scaleDpi(6, dpi), scaleDpi(346, dpi),
+                       nomi::tr(nomi::StrId::BannerVbCableTitle), nomi::tr(nomi::StrId::BannerVbCableMissing),
+                       nomi::tr(nomi::StrId::BannerVbCableRequired));
         SelectObject(mem, app.hFontSmall);
         SetTextColor(mem, static_cast<COLORREF>(theme.subText));
-        RECT rSub{left + scaleDpi(12, dpi), rowY + scaleDpi(25, dpi), scaleDpi(356, dpi), rowY + scaleDpi(42, dpi)};
-        DrawTextW(mem, L"避免手表音频直通电脑扬声器产生啸叫", -1, &rSub,
+        RECT rSub{left + scaleDpi(12, dpi), rowY + scaleDpi(25, dpi), scaleDpi(346, dpi), rowY + scaleDpi(42, dpi)};
+        DrawTextW(mem, nomi::tr(nomi::StrId::BannerVbCableDesc), -1, &rSub,
                   DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
         rowY += rowH;
     }
 
     if (app.bannerState.needAdb) {
-        drawTaggedLine(left + scaleDpi(12, dpi), rowY + scaleDpi(6, dpi), scaleDpi(304, dpi), L"Android ADB 工具 · ",
-                       L"未找到", L" (仅 USB)");
+        drawTaggedLine(left + scaleDpi(12, dpi), rowY + scaleDpi(6, dpi), scaleDpi(294, dpi),
+                       nomi::tr(nomi::StrId::BannerAdbTitle), nomi::tr(nomi::StrId::BannerAdbMissing),
+                       nomi::tr(nomi::StrId::BannerAdbUsbOnly));
         SelectObject(mem, app.hFontSmall);
         SetTextColor(mem, static_cast<COLORREF>(theme.subText));
-        const wchar_t* adbSub = app.lastStatus.usbHardwarePresent ? L"检测到 USB 底座，安装 Platform-Tools 后即可直连"
-                                                                  : L"USB 模式需要 Platform-Tools，或直接改用 Wi-Fi";
-        RECT rSub{left + scaleDpi(12, dpi), rowY + scaleDpi(25, dpi), scaleDpi(304, dpi), rowY + scaleDpi(42, dpi)};
+        const wchar_t* adbSub = nomi::tr(app.lastStatus.usbHardwarePresent ? nomi::StrId::BannerAdbDescDock
+                                                                           : nomi::StrId::BannerAdbDescNoDock);
+        RECT rSub{left + scaleDpi(12, dpi), rowY + scaleDpi(25, dpi), scaleDpi(294, dpi), rowY + scaleDpi(42, dpi)};
         DrawTextW(mem, adbSub, -1, &rSub, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
     }
 
@@ -2764,81 +2855,91 @@ void createUiControls(HWND hwnd, AppState& app) {
         return registerControl(ctl, FontKind::Normal, false, ControlThemeKind::Explorer);
     };
 
-    auto mkHotkey = [&](int id) {
-        HWND ctl = CreateWindowExW(0, HOTKEY_CLASSW, nullptr, WS_CHILD | WS_VISIBLE | WS_TABSTOP, 0, 0, 10, 10, hwnd,
-                                   reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), app.hInst, nullptr);
-        return registerControl(ctl, FontKind::Normal, false, ControlThemeKind::Explorer);
-    };
-
     // Inline setup banner buttons (initially hidden; shown dynamically by applyAdaptiveLayout)
-    app.btnSetupToggle = mkButton(ID_BTN_SETUP_TOGGLE, L"收起", WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON, FontKind::Small);
-    app.btnSetupRecheck =
-        mkButton(ID_BTN_SETUP_RECHECK, L"重新检测", WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON, FontKind::Small);
-    app.btnSetupVbCable =
-        mkButton(ID_BTN_SETUP_VBCABLE, L"下载 VB-Cable", WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON, FontKind::Small);
-    app.btnSetupAdb = mkButton(ID_BTN_SETUP_ADB, L"获取 ADB", WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON, FontKind::Small);
-    app.btnSetupWifi =
-        mkButton(ID_BTN_SETUP_WIFI, L"改用 Wi-Fi", WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON, FontKind::Small);
+    app.btnSetupToggle = mkButton(ID_BTN_SETUP_TOGGLE, nomi::tr(nomi::StrId::BannerCollapse),
+                                  WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON, FontKind::Small);
+    app.btnSetupRecheck = mkButton(ID_BTN_SETUP_RECHECK, nomi::tr(nomi::StrId::BannerRecheck),
+                                   WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON, FontKind::Small);
+    app.btnSetupVbCable = mkButton(ID_BTN_SETUP_VBCABLE, nomi::tr(nomi::StrId::BannerVbCableBtn),
+                                   WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON, FontKind::Small);
+    app.btnSetupAdb = mkButton(ID_BTN_SETUP_ADB, nomi::tr(nomi::StrId::BannerAdbBtn),
+                               WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON, FontKind::Small);
+    app.btnSetupWifi = mkButton(ID_BTN_SETUP_WIFI, nomi::tr(nomi::StrId::BannerWifiBtn),
+                                WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON, FontKind::Small);
 
-    // Mode Section
-    app.lblModeTitle = mkLabel(L"连接模式", FontKind::Bold);
-    app.rbAuto = mkButton(ID_RADIO_AUTO, L"自动", WS_CHILD | WS_VISIBLE | WS_GROUP | WS_TABSTOP | BS_AUTORADIOBUTTON);
-    app.rbUsb = mkButton(ID_RADIO_USB, L"USB 有线", WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON);
-    app.rbWifi = mkButton(ID_RADIO_WIFI, L"Wi-Fi 项链", WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON);
-    app.rbWifiMic = mkButton(ID_RADIO_WIFI_MIC, L"Wi-Fi 纯麦", WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON);
-    app.rbBt = mkButton(ID_RADIO_BT, L"蓝牙纯麦", WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON);
+    // Mode Section + compact language selector
+    app.lblModeTitle = mkLabel(nomi::tr(nomi::StrId::ModeSectionTitle), FontKind::Bold);
+    app.lblLanguage = mkLabel(nomi::tr(nomi::StrId::LblLanguage));
+    app.cbLanguage = mkCombo(ID_COMBO_LANGUAGE);
+    SendMessageW(app.cbLanguage, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(nomi::tr(nomi::StrId::LangAuto)));
+    SendMessageW(app.cbLanguage, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(nomi::tr(nomi::StrId::LangEnglish)));
+    SendMessageW(app.cbLanguage, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(nomi::tr(nomi::StrId::LangChinese)));
+    int langIdx = static_cast<int>(app.config.language);
+    if (langIdx < 0 || langIdx > 2) langIdx = 0;
+    SendMessageW(app.cbLanguage, CB_SETCURSEL, langIdx, 0);
+
+    app.rbAuto = mkButton(ID_RADIO_AUTO, nomi::tr(nomi::StrId::ModeAuto),
+                          WS_CHILD | WS_VISIBLE | WS_GROUP | WS_TABSTOP | BS_AUTORADIOBUTTON);
+    app.rbUsb = mkButton(ID_RADIO_USB, nomi::tr(nomi::StrId::ModeUsb), WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON);
+    app.rbWifi = mkButton(ID_RADIO_WIFI, nomi::tr(nomi::StrId::ModeWifi), WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON);
+    app.rbWifiMic =
+        mkButton(ID_RADIO_WIFI_MIC, nomi::tr(nomi::StrId::ModeWifiMic), WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON);
+    app.rbBt = mkButton(ID_RADIO_BT, nomi::tr(nomi::StrId::ModeBt), WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON);
 
     SendMessageW(getActiveModeRadio(app), BM_SETCHECK, BST_CHECKED, 0);
 
     // Bluetooth device selector
-    app.lblBt = mkLabel(L"蓝牙手表设备:");
+    app.lblBt = mkLabel(nomi::tr(nomi::StrId::LblBtDevice));
     app.cbBt = mkCombo(ID_COMBO_BT);
 
     // Wi-Fi settings controls (#66, shown in Wifi / WifiMic / Auto)
-    app.lblWifiIp = mkLabel(L"手表 Wi-Fi IP:");
+    app.lblWifiIp = mkLabel(nomi::tr(nomi::StrId::LblWifiIp));
     app.edWifiIp = mkEdit(ID_EDIT_WIFI_IP, app.config.wifiManualIp.c_str(), 0);
-    SendMessageW(app.edWifiIp, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"留空自动搜索"));
+    SendMessageW(app.edWifiIp, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(nomi::tr(nomi::StrId::CueWifiIp)));
 
-    app.lblWifiPort = mkLabel(L"端口:");
+    app.lblWifiPort = mkLabel(nomi::tr(nomi::StrId::LblWifiPort));
     std::wstring portText = std::to_wstring(app.config.wifiUplinkPort);
     app.edWifiPort = mkEdit(ID_EDIT_WIFI_PORT, portText.c_str(), ES_NUMBER);
 
-    app.btnWifiApply = mkButton(ID_BTN_WIFI_APPLY, L"应用", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON);
+    app.btnWifiApply = mkButton(ID_BTN_WIFI_APPLY, nomi::tr(nomi::StrId::BtnWifiApply),
+                                WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON);
 
-    app.lblWifiBind = mkLabel(L"绑定网卡:");
+    app.lblWifiBind = mkLabel(nomi::tr(nomi::StrId::LblWifiBind));
     app.cbWifiBind = mkCombo(ID_COMBO_WIFI_BIND);
 
-    app.lblWifiPair = mkLabel(L"Wi-Fi 加密:");
-    app.lblWifiPairStatus = mkLabel(L"未配对");
-    app.btnWifiRotateKey =
-        mkButton(ID_BTN_WIFI_ROTATE_KEY, L"轮换密钥", WS_CHILD | WS_VISIBLE | WS_DISABLED | WS_TABSTOP | BS_PUSHBUTTON);
-    app.btnWifiUnpair =
-        mkButton(ID_BTN_WIFI_UNPAIR, L"取消配对", WS_CHILD | WS_VISIBLE | WS_DISABLED | WS_TABSTOP | BS_PUSHBUTTON);
-    app.btnWifiMismatchUsb =
-        mkButton(ID_BTN_WIFI_MISMATCH_USB, L"切到自动同步", WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON, FontKind::Small);
+    app.lblWifiPair = mkLabel(nomi::tr(nomi::StrId::LblWifiPair));
+    app.lblWifiPairStatus = mkLabel(nomi::tr(nomi::StrId::WifiPairUnpaired));
+    app.btnWifiRotateKey = mkButton(ID_BTN_WIFI_ROTATE_KEY, nomi::tr(nomi::StrId::BtnWifiRotateKey),
+                                    WS_CHILD | WS_VISIBLE | WS_DISABLED | WS_TABSTOP | BS_PUSHBUTTON);
+    app.btnWifiUnpair = mkButton(ID_BTN_WIFI_UNPAIR, nomi::tr(nomi::StrId::BtnWifiUnpair),
+                                 WS_CHILD | WS_VISIBLE | WS_DISABLED | WS_TABSTOP | BS_PUSHBUTTON);
+    app.btnWifiMismatchUsb = mkButton(ID_BTN_WIFI_MISMATCH_USB, nomi::tr(nomi::StrId::BtnWifiMismatchUsb),
+                                      WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON, FontKind::Small);
     app.edWifiPairCode = mkEdit(ID_EDIT_WIFI_PAIR_CODE, L"", ES_CENTER);
     SendMessageW(app.edWifiPairCode, EM_SETLIMITTEXT, 24, 0);
-    SendMessageW(app.edWifiPairCode, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"6位数字配对码"));
-    app.btnWifiPairRefresh =
-        mkButton(ID_BTN_WIFI_PAIR_REFRESH, L"刷新", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON);
-    app.btnWifiPairConfirm =
-        mkButton(ID_BTN_WIFI_PAIR_CONFIRM, L"配对", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON);
+    SendMessageW(app.edWifiPairCode, EM_SETCUEBANNER, TRUE,
+                 reinterpret_cast<LPARAM>(nomi::tr(nomi::StrId::CueWifiPairCode)));
+    app.btnWifiPairRefresh = mkButton(ID_BTN_WIFI_PAIR_REFRESH, nomi::tr(nomi::StrId::BtnWifiPairRefresh),
+                                      WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON);
+    app.btnWifiPairConfirm = mkButton(ID_BTN_WIFI_PAIR_CONFIRM, nomi::tr(nomi::StrId::BtnWifiPairConfirm),
+                                      WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON);
 
     // Audio settings section
-    app.lblAudioTitle = mkLabel(L"音频设置", FontKind::Bold);
+    app.lblAudioTitle = mkLabel(nomi::tr(nomi::StrId::AudioSectionTitle), FontKind::Bold);
 
-    app.lblOut = mkLabel(L"虚拟麦输出:");
+    app.lblOut = mkLabel(nomi::tr(nomi::StrId::LblOutputDevice));
     app.cbOut = mkCombo(ID_COMBO_OUT);
 
-    app.lblLoop = mkLabel(L"电脑内录源:");
+    app.lblLoop = mkLabel(nomi::tr(nomi::StrId::LblLoopbackSource));
     app.cbLoop = mkCombo(ID_COMBO_LOOP);
 
-    app.lblBufferPreset = mkLabel(L"缓冲预设:");
+    app.lblBufferPreset = mkLabel(nomi::tr(nomi::StrId::LblBufferPreset));
     app.cbBufferPreset = mkCombo(ID_COMBO_BUFFER_PRESET);
-    SendMessageW(app.cbBufferPreset, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"低延迟 Low (USB 10ms / 无线 25ms)"));
+    SendMessageW(app.cbBufferPreset, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(nomi::tr(nomi::StrId::BufferPresetLow)));
     SendMessageW(app.cbBufferPreset, CB_ADDSTRING, 0,
-                 reinterpret_cast<LPARAM>(L"均衡 Balanced (USB 14ms / 无线 45ms · 默认)"));
-    SendMessageW(app.cbBufferPreset, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"稳定 Stable (USB 24ms / 无线 100ms)"));
+                 reinterpret_cast<LPARAM>(nomi::tr(nomi::StrId::BufferPresetBalanced)));
+    SendMessageW(app.cbBufferPreset, CB_ADDSTRING, 0,
+                 reinterpret_cast<LPARAM>(nomi::tr(nomi::StrId::BufferPresetStable)));
     int presetIdx = static_cast<int>(app.config.bufferPreset);
     if (presetIdx < 0 || presetIdx > 2) presetIdx = static_cast<int>(nomi::BufferPreset::Balanced);
     SendMessageW(app.cbBufferPreset, CB_SETCURSEL, presetIdx, 0);
@@ -2849,7 +2950,7 @@ void createUiControls(HWND hwnd, AppState& app) {
     wchar_t micBuf[16]{};
     swprintf_s(micBuf, L"%.1fx", app.config.micGain);
 
-    app.lblMic = mkLabel(L"软件麦增益:");
+    app.lblMic = mkLabel(nomi::tr(nomi::StrId::LblMicGain));
     app.slMic = mkSlider(ID_SLIDER_MIC);
     SendMessageW(app.slMic, TBM_SETRANGE, TRUE, MAKELPARAM(nomi::kMicSliderMin, nomi::kMicSliderMax));
     SendMessageW(app.slMic, TBM_SETPOS, TRUE, micPos);
@@ -2860,19 +2961,21 @@ void createUiControls(HWND hwnd, AppState& app) {
     wchar_t spkBuf[16]{};
     swprintf_s(spkBuf, L"%.1fx", app.config.speakerGain);
 
-    app.lblSpk = mkLabel(L"手表外放音量:");
+    app.lblSpk = mkLabel(nomi::tr(nomi::StrId::LblSpeakerVol));
     app.slSpk = mkSlider(ID_SLIDER_SPK);
     SendMessageW(app.slSpk, TBM_SETRANGE, TRUE, MAKELPARAM(nomi::kSpkSliderMin, nomi::kSpkSliderMax));
     SendMessageW(app.slSpk, TBM_SETPOS, TRUE, spkPos);
     app.lblSpkVal = mkLabel(spkBuf);
 
     // Checkboxes
-    app.chkGate = mkButton(ID_CHK_GATE, L"底噪门限", WS_CHILD | WS_VISIBLE | WS_GROUP | WS_TABSTOP | BS_AUTOCHECKBOX);
-    app.chkEcho = mkButton(ID_CHK_ECHO, L"防回声互锁 (Wi-Fi)", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX);
-    app.chkAutostart =
-        mkButton(ID_CHK_AUTOSTART, L"开机自启(静默托盘)", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX);
-    app.chkMonitor =
-        mkButton(ID_CHK_MONITOR, L"扬声器监听 (本机试音)", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX);
+    app.chkGate = mkButton(ID_CHK_GATE, nomi::tr(nomi::StrId::ChkNoiseGate),
+                           WS_CHILD | WS_VISIBLE | WS_GROUP | WS_TABSTOP | BS_AUTOCHECKBOX);
+    app.chkEcho = mkButton(ID_CHK_ECHO, nomi::tr(nomi::StrId::ChkEchoInterlock),
+                           WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX);
+    app.chkAutostart = mkButton(ID_CHK_AUTOSTART, nomi::tr(nomi::StrId::ChkAutostart),
+                                WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX);
+    app.chkMonitor = mkButton(ID_CHK_MONITOR, nomi::tr(nomi::StrId::ChkLocalMonitor),
+                              WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX);
 
     if (app.config.noiseGate) {
         SendMessageW(app.chkGate, BM_SETCHECK, BST_CHECKED, 0);
@@ -2885,19 +2988,185 @@ void createUiControls(HWND hwnd, AppState& app) {
     }
 
     // Global mute hotkey row
-    app.lblMuteHotkey = mkLabel(L"静音快捷键:");
-    app.hkMute = mkHotkey(ID_HOTKEY_MUTE);
-    app.btnMuteHotkeyApply =
-        mkButton(ID_BTN_MUTE_HOTKEY_APPLY, L"应用", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON);
-    app.btnMuteHotkeyClear =
-        mkButton(ID_BTN_MUTE_HOTKEY_CLEAR, L"清除", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON);
+    app.lblMuteHotkey = mkLabel(nomi::tr(nomi::StrId::LblMuteHotkey));
+    app.hkMute = mkEdit(ID_HOTKEY_MUTE, L"", ES_READONLY | ES_CENTER);
+    SendMessageW(app.hkMute, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(nomi::tr(nomi::StrId::CueMuteHotkey)));
+    SetWindowSubclass(app.hkMute, hotkeyEditSubclassProc, kHotkeyEditSubclassId, reinterpret_cast<DWORD_PTR>(&app));
+    app.btnMuteHotkeyApply = mkButton(ID_BTN_MUTE_HOTKEY_APPLY, nomi::tr(nomi::StrId::BtnMuteHotkeyApply),
+                                      WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON);
+    app.btnMuteHotkeyClear = mkButton(ID_BTN_MUTE_HOTKEY_CLEAR, nomi::tr(nomi::StrId::BtnMuteHotkeyClear),
+                                      WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON);
 
     // Bottom buttons
-    app.btnMute =
-        mkButton(ID_BTN_MUTE, L"静音麦克风", WS_CHILD | WS_VISIBLE | WS_DISABLED | WS_TABSTOP | BS_PUSHBUTTON);
-    app.btnRefresh = mkButton(ID_BTN_REFRESH, L"刷新设备", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON);
-    app.btnExportDiag = mkButton(ID_BTN_EXPORT_DIAG, L"导出诊断", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON);
-    app.btnTray = mkButton(ID_BTN_TRAY, L"隐藏到托盘", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON);
+    app.btnMute = mkButton(ID_BTN_MUTE, nomi::tr(nomi::StrId::BtnMuteMic),
+                           WS_CHILD | WS_VISIBLE | WS_DISABLED | WS_TABSTOP | BS_PUSHBUTTON);
+    app.btnRefresh = mkButton(ID_BTN_REFRESH, nomi::tr(nomi::StrId::BtnRefreshDevices),
+                              WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON);
+    app.btnExportDiag = mkButton(ID_BTN_EXPORT_DIAG, nomi::tr(nomi::StrId::BtnExportDiag),
+                                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON);
+    app.btnTray =
+        mkButton(ID_BTN_TRAY, nomi::tr(nomi::StrId::BtnHideToTray), WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON);
+}
+
+void applyLanguageChange(AppState& app, nomi::AppLanguage newLang) {
+    app.config.language = newLang;
+    nomi::setAppLanguagePref(newLang);
+    saveConfig(app);
+
+    // Clear stale validation hint from previous language
+    setValidationHint(app, L"");
+
+    auto setText = [](HWND ctl, nomi::StrId id) {
+        if (ctl) SetWindowTextW(ctl, nomi::tr(id));
+    };
+
+    // Setup banner buttons
+    if (app.btnSetupToggle) {
+        SetWindowTextW(app.btnSetupToggle, nomi::tr(app.currentLayout.bannerCollapsed ? nomi::StrId::BannerExpand
+                                                                                      : nomi::StrId::BannerCollapse));
+    }
+    setText(app.btnSetupRecheck, nomi::StrId::BannerRecheck);
+    setText(app.btnSetupVbCable, nomi::StrId::BannerVbCableBtn);
+    setText(app.btnSetupAdb, nomi::StrId::BannerAdbBtn);
+    setText(app.btnSetupWifi, nomi::StrId::BannerWifiBtn);
+
+    // Mode section + language selector
+    setText(app.lblModeTitle, nomi::StrId::ModeSectionTitle);
+    setText(app.lblLanguage, nomi::StrId::LblLanguage);
+    if (app.cbLanguage) {
+        SendMessageW(app.cbLanguage, CB_RESETCONTENT, 0, 0);
+        SendMessageW(app.cbLanguage, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(nomi::tr(nomi::StrId::LangAuto)));
+        SendMessageW(app.cbLanguage, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(nomi::tr(nomi::StrId::LangEnglish)));
+        SendMessageW(app.cbLanguage, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(nomi::tr(nomi::StrId::LangChinese)));
+        int langIdx = static_cast<int>(newLang);
+        if (langIdx < 0 || langIdx > 2) langIdx = 0;
+        SendMessageW(app.cbLanguage, CB_SETCURSEL, langIdx, 0);
+    }
+    setText(app.rbAuto, nomi::StrId::ModeAuto);
+    setText(app.rbUsb, nomi::StrId::ModeUsb);
+    setText(app.rbWifi, nomi::StrId::ModeWifi);
+    setText(app.rbWifiMic, nomi::StrId::ModeWifiMic);
+    setText(app.rbBt, nomi::StrId::ModeBt);
+
+    // Bluetooth section
+    setText(app.lblBt, nomi::StrId::LblBtDevice);
+    if (app.cbBt && app.btDevices.empty()) {
+        SendMessageW(app.cbBt, CB_RESETCONTENT, 0, 0);
+        SendMessageW(app.cbBt, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(nomi::tr(nomi::StrId::BtNoPairedDevices)));
+        SendMessageW(app.cbBt, CB_SETCURSEL, 0, 0);
+    } else if (app.cbBt) {
+        int curBt = static_cast<int>(SendMessageW(app.cbBt, CB_GETCURSEL, 0, 0));
+        SendMessageW(app.cbBt, CB_RESETCONTENT, 0, 0);
+        auto btLabels = nomi::formatBluetoothDeviceLabels(app.btDevices);
+        for (const auto& lbl : btLabels) {
+            SendMessageW(app.cbBt, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(lbl.c_str()));
+        }
+        if (curBt >= 0 && static_cast<size_t>(curBt) < btLabels.size()) {
+            SendMessageW(app.cbBt, CB_SETCURSEL, curBt, 0);
+        }
+    }
+
+    // Wi-Fi section
+    setText(app.lblWifiIp, nomi::StrId::LblWifiIp);
+    if (app.edWifiIp) {
+        SendMessageW(app.edWifiIp, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(nomi::tr(nomi::StrId::CueWifiIp)));
+    }
+    setText(app.lblWifiPort, nomi::StrId::LblWifiPort);
+    setText(app.btnWifiApply, nomi::StrId::BtnWifiApply);
+    setText(app.lblWifiBind, nomi::StrId::LblWifiBind);
+    if (app.cbWifiBind) {
+        int curBind = static_cast<int>(SendMessageW(app.cbWifiBind, CB_GETCURSEL, 0, 0));
+        std::wstring preferredBindIp = (curBind >= 0 && static_cast<size_t>(curBind) < app.bindComboIps.size())
+                                           ? app.bindComboIps[curBind]
+                                           : app.config.wifiBindIp;
+        SendMessageW(app.cbWifiBind, CB_RESETCONTENT, 0, 0);
+        app.bindComboIps.clear();
+        SendMessageW(app.cbWifiBind, CB_ADDSTRING, 0,
+                     reinterpret_cast<LPARAM>(nomi::tr(nomi::StrId::ComboWifiBindAuto)));
+        app.bindComboIps.push_back(L"");
+        for (const auto& adapter : app.netAdapters) {
+            std::wstring label = adapter.name + L"  [" + adapter.ip + L"]";
+            SendMessageW(app.cbWifiBind, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(label.c_str()));
+            app.bindComboIps.push_back(adapter.ip);
+        }
+        int selBind = nomi::resolveBindAdapterSelection(app.netAdapters, preferredBindIp);
+        if (selBind < 0 && !preferredBindIp.empty()) {
+            std::wstring offlineLabel =
+                std::wstring(nomi::tr(nomi::StrId::ComboWifiBindSavedPrefix)) + preferredBindIp + L"]";
+            SendMessageW(app.cbWifiBind, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(offlineLabel.c_str()));
+            app.bindComboIps.push_back(preferredBindIp);
+            selBind = static_cast<int>(app.bindComboIps.size()) - 1;
+        }
+        if (selBind < 0) selBind = 0;
+        SendMessageW(app.cbWifiBind, CB_SETCURSEL, selBind, 0);
+    }
+    setText(app.lblWifiPair, nomi::StrId::LblWifiPair);
+    setText(app.btnWifiMismatchUsb, nomi::StrId::BtnWifiMismatchUsb);
+    if (app.edWifiPairCode) {
+        SendMessageW(app.edWifiPairCode, EM_SETCUEBANNER, TRUE,
+                     reinterpret_cast<LPARAM>(nomi::tr(nomi::StrId::CueWifiPairCode)));
+    }
+    setText(app.btnWifiPairRefresh, nomi::StrId::BtnWifiPairRefresh);
+    setText(app.btnWifiPairConfirm, nomi::StrId::BtnWifiPairConfirm);
+
+    // Audio section
+    setText(app.lblAudioTitle, nomi::StrId::AudioSectionTitle);
+    setText(app.lblOut, nomi::StrId::LblOutputDevice);
+    if (app.cbOut && app.outputHasPlaceholder) {
+        int curOut = static_cast<int>(SendMessageW(app.cbOut, CB_GETCURSEL, 0, 0));
+        SendMessageW(app.cbOut, CB_DELETESTRING, 0, 0);
+        SendMessageW(app.cbOut, CB_INSERTSTRING, 0, reinterpret_cast<LPARAM>(nomi::outputPausedPlaceholder()));
+        if (curOut >= 0) {
+            SendMessageW(app.cbOut, CB_SETCURSEL, curOut, 0);
+        }
+    }
+    if (app.lblLoop) {
+        SetWindowTextW(app.lblLoop, nomi::loopDeviceLabel(app.currentLayout.showSpeaker));
+    }
+    setText(app.lblBufferPreset, nomi::StrId::LblBufferPreset);
+    if (app.cbBufferPreset) {
+        int curPreset = static_cast<int>(SendMessageW(app.cbBufferPreset, CB_GETCURSEL, 0, 0));
+        SendMessageW(app.cbBufferPreset, CB_RESETCONTENT, 0, 0);
+        SendMessageW(app.cbBufferPreset, CB_ADDSTRING, 0,
+                     reinterpret_cast<LPARAM>(nomi::tr(nomi::StrId::BufferPresetLow)));
+        SendMessageW(app.cbBufferPreset, CB_ADDSTRING, 0,
+                     reinterpret_cast<LPARAM>(nomi::tr(nomi::StrId::BufferPresetBalanced)));
+        SendMessageW(app.cbBufferPreset, CB_ADDSTRING, 0,
+                     reinterpret_cast<LPARAM>(nomi::tr(nomi::StrId::BufferPresetStable)));
+        if (curPreset < 0 || curPreset > 2) curPreset = static_cast<int>(app.config.bufferPreset);
+        SendMessageW(app.cbBufferPreset, CB_SETCURSEL, curPreset, 0);
+    }
+    setText(app.lblMic, nomi::StrId::LblMicGain);
+    setText(app.lblSpk, nomi::StrId::LblSpeakerVol);
+    setText(app.chkGate, nomi::StrId::ChkNoiseGate);
+    setText(app.chkEcho, nomi::StrId::ChkEchoInterlock);
+    setText(app.chkAutostart, nomi::StrId::ChkAutostart);
+    setText(app.chkMonitor, nomi::StrId::ChkLocalMonitor);
+    setText(app.lblMuteHotkey, nomi::StrId::LblMuteHotkey);
+    if (app.hkMute) {
+        SendMessageW(app.hkMute, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(nomi::tr(nomi::StrId::CueMuteHotkey)));
+    }
+    setText(app.btnMuteHotkeyApply, nomi::StrId::BtnMuteHotkeyApply);
+    setText(app.btnMuteHotkeyClear, nomi::StrId::BtnMuteHotkeyClear);
+
+    // Bottom buttons
+    setText(app.btnRefresh, nomi::StrId::BtnRefreshDevices);
+    setText(app.btnExportDiag, nomi::StrId::BtnExportDiag);
+    setText(app.btnTray, nomi::StrId::BtnHideToTray);
+
+    // Reset cached dynamic labels so syncUiFromStatus refreshes them in the new language
+    app.lastBtnMuteText.clear();
+    app.lastWifiPairStatusText.clear();
+    app.lastBtnWifiRotateText.clear();
+    app.lastBtnWifiUnpairText.clear();
+    app.headerCache.staticState.invalidate();
+    app.headerDirty.reset();
+    app.trayTooltip.clear();
+
+    syncUiFromStatus(app, true);
+    if (app.hwnd) {
+        InvalidateRect(app.hwnd, nullptr, TRUE);
+    }
 }
 
 void drawWifiMismatchStrip(HDC hdc, AppState& app) {
@@ -2946,7 +3215,7 @@ void drawWifiMismatchStrip(HDC hdc, AppState& app) {
     SetBkMode(hdc, TRANSPARENT);
     SetTextColor(hdc, static_cast<COLORREF>(theme.warn));
     HGDIOBJ oldFont = SelectObject(hdc, app.hFontSmall);
-    DrawTextW(hdc, L"检测到手表密钥不匹配，请重新配对或插 USB 同步", -1, &rText,
+    DrawTextW(hdc, nomi::tr(nomi::StrId::WifiMismatchBannerText), -1, &rText,
               DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
     if (oldFont && oldFont != HGDI_ERROR) SelectObject(hdc, oldFont);
 }
@@ -3346,12 +3615,21 @@ void showTrayMenu(AppState& app) {
     const UINT muteFlags = MF_STRING | (connected ? MF_ENABLED : MF_GRAYED);
 
     HMENU menu = CreatePopupMenu();
-    AppendMenuW(menu, MF_STRING, ID_TRAY_SHOW, L"打开 Micwatch");
+    AppendMenuW(menu, MF_STRING, ID_TRAY_SHOW, nomi::tr(nomi::StrId::TrayMenuOpen));
     const std::wstring muteLabel = nomi::formatTrayMuteMenuLabel(muted, app.activeMuteHotkey);
     AppendMenuW(menu, muteFlags, ID_TRAY_MUTE, muteLabel.c_str());
-    AppendMenuW(menu, MF_STRING, ID_TRAY_EXPORT_DIAG, L"导出诊断报告");
+    AppendMenuW(menu, MF_STRING, ID_TRAY_EXPORT_DIAG, nomi::tr(nomi::StrId::TrayMenuExportDiag));
+
+    HMENU langMenu = CreatePopupMenu();
+    AppendMenuW(langMenu, MF_STRING | (app.config.language == nomi::AppLanguage::Auto ? MF_CHECKED : 0),
+                ID_TRAY_LANG_AUTO, nomi::tr(nomi::StrId::LangAuto));
+    AppendMenuW(langMenu, MF_STRING | (app.config.language == nomi::AppLanguage::English ? MF_CHECKED : 0),
+                ID_TRAY_LANG_EN, nomi::tr(nomi::StrId::LangEnglish));
+    AppendMenuW(langMenu, MF_STRING | (app.config.language == nomi::AppLanguage::Chinese ? MF_CHECKED : 0),
+                ID_TRAY_LANG_ZH, nomi::tr(nomi::StrId::LangChinese));
+    AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(langMenu), nomi::tr(nomi::StrId::TrayMenuLanguage));
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, MF_STRING, ID_TRAY_EXIT, L"退出");
+    AppendMenuW(menu, MF_STRING, ID_TRAY_EXIT, nomi::tr(nomi::StrId::TrayMenuExit));
 
     POINT pt{};
     GetCursorPos(&pt);
@@ -3415,6 +3693,11 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             HDC hdc = reinterpret_cast<HDC>(wParam);
             HWND ctl = reinterpret_cast<HWND>(lParam);
             const bool disabled = ctl && (IsWindowEnabled(ctl) == FALSE);
+            if (ctl == app->hkMute && app->hBrControl) {
+                SetTextColor(hdc, static_cast<COLORREF>(disabled ? app->theme.disabledText : app->theme.text));
+                SetBkColor(hdc, static_cast<COLORREF>(disabled ? app->theme.disabledBg : app->theme.control));
+                return reinterpret_cast<LRESULT>(disabled && app->hBrDisabledBg ? app->hBrDisabledBg : app->hBrControl);
+            }
             const bool syncPendingWarn = !disabled && (ctl == app->lblWifiPairStatus) && app->lastStatus.wifiPaired &&
                                          app->lastStatus.wifiKeySyncPending;
             const nomi::ColorRgb txtCol =
@@ -3561,6 +3844,8 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 case ID_BTN_WIFI_APPLY:
                 case ID_BTN_WIFI_PAIR_REFRESH:
                 case ID_BTN_WIFI_PAIR_CONFIRM:
+                case ID_BTN_MUTE_HOTKEY_APPLY:
+                case ID_BTN_MUTE_HOTKEY_CLEAR:
                     if (cd->dwDrawStage == CDDS_PREPAINT) {
                         return drawCustomPushButton(*cd, *app, false, ButtonSurface::Window);
                     }
@@ -3774,6 +4059,20 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             break;
         }
 
+        case ID_COMBO_LANGUAGE:
+            if (code == CBN_SELCHANGE) {
+                int sel = static_cast<int>(SendMessageW(app->cbLanguage, CB_GETCURSEL, 0, 0));
+                nomi::AppLanguage nextLang = nomi::AppLanguage::Auto;
+                if (sel == 1)
+                    nextLang = nomi::AppLanguage::English;
+                else if (sel == 2)
+                    nextLang = nomi::AppLanguage::Chinese;
+                if (nextLang != app->config.language) {
+                    applyLanguageChange(*app, nextLang);
+                }
+            }
+            break;
+
         case ID_COMBO_OUT:
             if (code == CBN_SELCHANGE) {
                 int sel = static_cast<int>(SendMessageW(app->cbOut, CB_GETCURSEL, 0, 0));
@@ -3861,17 +4160,16 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 const ULONGLONG nowMs = GetTickCount64();
                 if (!app->wifiKeyConfirm.onActionClicked(nomi::WifiKeyConfirmAction::RotateKey, nowMs)) {
                     const bool usbConnected = (app->lastStatus.activeTransport == nomi::ActiveTransport::Usb);
-                    setValidationHint(*app, usbConnected
-                                                ? L"再次点击确认轮换 Wi-Fi 密钥（USB 已连接，将自动同步至手表）"
-                                                : L"USB 未连接：轮换后需重新配对或插 USB 同步，再次点击确认");
+                    setValidationHint(*app, nomi::tr(usbConnected ? nomi::StrId::HintConfirmRotateUsb
+                                                                  : nomi::StrId::HintConfirmRotateNoUsb));
                     syncWifiKeyActionButtons(*app, nowMs);
                 } else {
                     clearPendingWifiPairingCode(*app);
                     bool usbSynced = app->engine.rotateWifiKey();
                     if (usbSynced) {
-                        setValidationHint(*app, L"已轮换 Wi-Fi 密钥并通过 USB 自动同步至手表");
+                        setValidationHint(*app, nomi::tr(nomi::StrId::HintRotatedUsbSynced));
                     } else {
-                        setValidationHint(*app, L"已生成新 Wi-Fi 密钥，请通过配对码或插 USB 同步至手表");
+                        setValidationHint(*app, nomi::tr(nomi::StrId::HintRotatedNeedSync));
                     }
                     syncUiFromStatus(*app, true);
                 }
@@ -3883,14 +4181,13 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 const ULONGLONG nowMs = GetTickCount64();
                 if (!app->wifiKeyConfirm.onActionClicked(nomi::WifiKeyConfirmAction::Unpair, nowMs)) {
                     const bool usbConnected = (app->lastStatus.activeTransport == nomi::ActiveTransport::Usb);
-                    setValidationHint(*app, usbConnected
-                                                ? L"再次点击确认取消 Wi-Fi 配对（USB 已连接，重连后可重新配对）"
-                                                : L"USB 未连接：取消配对将清除本地密钥，再次点击确认");
+                    setValidationHint(*app, nomi::tr(usbConnected ? nomi::StrId::HintConfirmUnpairUsb
+                                                                  : nomi::StrId::HintConfirmUnpairNoUsb));
                     syncWifiKeyActionButtons(*app, nowMs);
                 } else {
                     clearPendingWifiPairingCode(*app);
                     app->engine.unpairWifi();
-                    setValidationHint(*app, L"已取消 Wi-Fi 配对并清除密钥，可输入配对码或插 USB 重新配对");
+                    setValidationHint(*app, nomi::tr(nomi::StrId::HintUnpairedCleared));
                     syncUiFromStatus(*app, true);
                 }
             }
@@ -3900,7 +4197,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             if (code == BN_CLICKED) {
                 app->engine.clearWifiKeyMismatch();
                 setModeFromUi(*app, nomi::ModePref::Auto, true);
-                setValidationHint(*app, L"已切换至自动模式，可通过配对码或插 USB 重新同步 Wi-Fi 密钥");
+                setValidationHint(*app, nomi::tr(nomi::StrId::HintSwitchedToAutoSync));
                 syncUiFromStatus(*app, true);
             }
             break;
@@ -4022,6 +4319,18 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             restoreFromTray(*app);
             break;
 
+        case ID_TRAY_LANG_AUTO:
+            applyLanguageChange(*app, nomi::AppLanguage::Auto);
+            break;
+
+        case ID_TRAY_LANG_EN:
+            applyLanguageChange(*app, nomi::AppLanguage::English);
+            break;
+
+        case ID_TRAY_LANG_ZH:
+            applyLanguageChange(*app, nomi::AppLanguage::Chinese);
+            break;
+
         case ID_TRAY_EXIT:
             app->quitting = true;
             DestroyWindow(hwnd);
@@ -4133,7 +4442,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow) 
 
     bool startMinimized = (lpCmdLine && wcsstr(lpCmdLine, L"--minimized") != nullptr);
 
-    INITCOMMONCONTROLSEX icc{sizeof(icc), ICC_BAR_CLASSES | ICC_STANDARD_CLASSES | ICC_HOTKEY_CLASS};
+    INITCOMMONCONTROLSEX icc{sizeof(icc), ICC_BAR_CLASSES | ICC_STANDARD_CLASSES};
     InitCommonControlsEx(&icc);
 
     ULONG_PTR gdiplusToken = 0;
@@ -4171,6 +4480,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow) 
 
     app.configPath = nomi::getConfigDir() + L"\\config.ini";
     app.config = nomi::loadAppConfig(app.configPath);
+    nomi::setAppLanguagePref(app.config.language);
     const nomi::WindowLayout initialLayout = nomi::computeWindowLayout(app.config.mode, false);
 
     DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;

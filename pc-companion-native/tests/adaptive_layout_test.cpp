@@ -45,6 +45,8 @@ void verifyLayoutGeometry(nomi::ModePref mode, bool duplexActive,
 
     std::vector<NamedRect> visible = {
         {"lblModeTitle", lo.lblModeTitle},
+        {"lblLanguage", lo.lblLanguage},
+        {"cbLanguage", visualCombo(lo.cbLanguage)},
         {"rbAuto", lo.rbAuto},
         {"rbUsb", lo.rbUsb},
         {"rbWifi", lo.rbWifi},
@@ -747,16 +749,23 @@ void testCollapsibleBannerAndWorkAreaClamping() {
 }
 
 void testTrayMuteMenuLabelFormatting() {
-    assert(nomi::formatTrayMuteMenuLabel(false, L"Ctrl+Shift+M") == L"静音麦克风\tCtrl+Shift+M");
-    assert(nomi::formatTrayMuteMenuLabel(true, L"F9") == L"取消静音\tF9");
-    assert(nomi::formatTrayMuteMenuLabel(false, L"") == L"静音麦克风");
-    assert(nomi::formatTrayMuteMenuLabel(true, L"") == L"取消静音");
+    assert(nomi::formatTrayMuteMenuLabel(false, L"Ctrl+Shift+M", nomi::ResolvedLanguage::Chinese) ==
+           L"静音麦克风\tCtrl+Shift+M");
+    assert(nomi::formatTrayMuteMenuLabel(true, L"F9", nomi::ResolvedLanguage::Chinese) == L"取消静音\tF9");
+    assert(nomi::formatTrayMuteMenuLabel(false, L"", nomi::ResolvedLanguage::Chinese) == L"静音麦克风");
+    assert(nomi::formatTrayMuteMenuLabel(true, L"", nomi::ResolvedLanguage::Chinese) == L"取消静音");
+    assert(nomi::formatTrayMuteMenuLabel(false, L"Ctrl+Win+M", nomi::ResolvedLanguage::English) ==
+           L"Mute Mic\tCtrl+Win+M");
+    assert(nomi::formatTrayMuteMenuLabel(true, L"F9", nomi::ResolvedLanguage::English) == L"Unmute\tF9");
+    assert(nomi::formatTrayMuteMenuLabel(false, L"", nomi::ResolvedLanguage::English) == L"Mute Mic");
+    assert(nomi::formatTrayMuteMenuLabel(true, L"", nomi::ResolvedLanguage::English) == L"Unmute");
     std::printf("[PASS] Tray mute menu label shortcut formatting\n");
 }
 
 } // namespace
 
 int main() {
+    nomi::setActiveLanguage(nomi::ResolvedLanguage::Chinese);
     testModeVisibilityAndLayout();
     testCollapsibleBannerAndWorkAreaClamping();
     testBluetoothDeviceLabels();
