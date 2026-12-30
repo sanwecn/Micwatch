@@ -5,10 +5,15 @@
 #include "../src/protocol.hpp"
 #include "../src/telemetry.hpp"
 
+#include <atomic>
 #include <cassert>
 #include <cstdio>
 #include <string>
 #include <vector>
+
+#ifdef _WIN32
+#include <fstream>
+#endif
 
 namespace {
 
@@ -435,9 +440,417 @@ void testSelectStitchCliLocation() {
     std::printf("[PASS] selectStitchCliLocation\n");
 }
 
+void testBoundedStdoutAndTimeoutBudget() {
+    std::string out;
+    const std::string chunk(10000, 'x');
+    for (int i = 0; i < 8; ++i) {
+        nomi::appendBoundedStdout(out, chunk.data(), chunk.size());
+    }
+    assert(out.size() == nomi::kMaxTelemetrySubprocessStdoutBytes);
+    assert(out.size() == 65536u);
+
+    // Partial chunk boundary check
+    std::string small;
+    nomi::appendBoundedStdout(small, "abcdef", 6, 4);
+    assert(small == "abcd");
+    nomi::appendBoundedStdout(small, "gh", 2, 4);
+    assert(small == "abcd");
+
+    assert(nomi::computeRemainingTimeoutMs(1000ULL, 1250ULL) == 250ULL);
+    assert(nomi::computeRemainingTimeoutMs(1250ULL, 1250ULL) == 0ULL);
+    assert(nomi::computeRemainingTimeoutMs(2000ULL, 1250ULL) == 0ULL);
+
+    std::printf("[PASS] boundedStdoutAndTimeoutBudget\n");
+}
+
+void testStitchUploadFallbackAndCancellation() {
+    // 1. Successful edit does not invoke create fallback
+    {
+        int editCalls = 0;
+        int createCalls = 0;
+        auto exec = nomi::executeStitchUploadWithFallback(
+            L"ctx-1", []() { return false; },
+            [&](bool isEdit, const std::wstring& ctxId, uint32_t& code, std::string& out, bool& cancelled) -> bool {
+                cancelled = false;
+                if (isEdit) {
+                    ++editCalls;
+                    assert(ctxId == L"ctx-1");
+                    code = 0;
+                    out = "{\"data\":{\"id\":\"ctx-1\"}}";
+                    return true;
+                }
+                ++createCalls;
+                return false;
+            });
+        assert(exec.ran && !exec.cancelled && exec.usedEdit && exec.exitCode == 0);
+        assert(editCalls == 1 && createCalls == 0);
+    }
+
+    // 2. Failed edit (non-cancelled) falls back to create
+    {
+        int editCalls = 0;
+        int createCalls = 0;
+        auto exec = nomi::executeStitchUploadWithFallback(
+            L"ctx-stale", []() { return false; },
+            [&](bool isEdit, const std::wstring& ctxId, uint32_t& code, std::string& out, bool& cancelled) -> bool {
+                cancelled = false;
+                if (isEdit) {
+                    ++editCalls;
+                    assert(ctxId == L"ctx-stale");
+                    code = 1;
+                    out = "NOT_FOUND";
+                    return true;
+                }
+                ++createCalls;
+                assert(ctxId.empty());
+                code = 0;
+                out = "{\"data\":{\"id\":\"ctx-new\"}}";
+                return true;
+            });
+        assert(exec.ran && !exec.cancelled && !exec.usedEdit && exec.exitCode == 0);
+        assert(editCalls == 1 && createCalls == 1);
+        assert(nomi::extractStitchContextIdFromJson(exec.stdoutStr) == "ctx-new");
+    }
+
+    // 3. Cancellation already signalled before edit skips all subprocesses
+    {
+        int calls = 0;
+        auto exec = nomi::executeStitchUploadWithFallback(
+            L"ctx-1", []() { return true; },
+            [&](bool, const std::wstring&, uint32_t&, std::string&, bool&) -> bool {
+                ++calls;
+                return true;
+            });
+        assert(exec.cancelled && !exec.ran && calls == 0);
+    }
+
+    // 4. Cancellation during edit skips fallback create call
+    {
+        int editCalls = 0;
+        int createCalls = 0;
+        bool stopping = false;
+        auto exec = nomi::executeStitchUploadWithFallback(
+            L"ctx-1", [&]() { return stopping; },
+            [&](bool isEdit, const std::wstring&, uint32_t& code, std::string&, bool& cancelled) -> bool {
+                if (isEdit) {
+                    ++editCalls;
+                    stopping = true;
+                    cancelled = true;
+                    code = 1;
+                    return false;
+                }
+                ++createCalls;
+                return true;
+            });
+        assert(exec.cancelled && !exec.ran);
+        assert(editCalls == 1 && createCalls == 0);
+    }
+
+    // 5. Asynchronous stop detected right after edit returns also skips fallback create
+    {
+        int editCalls = 0;
+        int createCalls = 0;
+        bool stopping = false;
+        auto exec = nomi::executeStitchUploadWithFallback(
+            L"ctx-1", [&]() { return stopping; },
+            [&](bool isEdit, const std::wstring&, uint32_t& code, std::string&, bool& cancelled) -> bool {
+                cancelled = false;
+                if (isEdit) {
+                    ++editCalls;
+                    stopping = true;
+                    code = 1;
+                    return true;
+                }
+                ++createCalls;
+                return true;
+            });
+        assert(exec.cancelled && !exec.ran);
+        assert(editCalls == 1 && createCalls == 0);
+    }
+
+    // 6. Cancellation during create when no contextId exists
+    {
+        int createCalls = 0;
+        auto exec = nomi::executeStitchUploadWithFallback(
+            L"", []() { return false; },
+            [&](bool isEdit, const std::wstring&, uint32_t& code, std::string&, bool& cancelled) -> bool {
+                assert(!isEdit);
+                ++createCalls;
+                cancelled = true;
+                code = 1;
+                return false;
+            });
+        assert(exec.cancelled && !exec.ran && createCalls == 1);
+    }
+
+    std::printf("[PASS] stitchUploadFallbackAndCancellation\n");
+}
+
+#ifdef _WIN32
+
+std::wstring getSelfExePathWin32() {
+    std::wstring buf(MAX_PATH, L'\0');
+    while (true) {
+        DWORD n = GetModuleFileNameW(nullptr, buf.data(), static_cast<DWORD>(buf.size()));
+        assert(n > 0);
+        if (n < buf.size()) {
+            buf.resize(n);
+            return buf;
+        }
+        buf.resize(buf.size() * 2u);
+    }
+}
+
+void signalNamedEventWin32(const char* nameUtf8) {
+    if (!nameUtf8 || !nameUtf8[0]) return;
+    std::wstring nameW = nomi::utf8ToWide(nameUtf8);
+    HANDLE hEv = OpenEventW(EVENT_MODIFY_STATE, FALSE, nameW.c_str());
+    if (hEv) {
+        SetEvent(hEv);
+        CloseHandle(hEv);
+    }
+}
+
+int maybeRunWin32ChildMode(int argc, char** argv) {
+    if (argc < 2) return -1;
+    const std::string mode = argv[1];
+    if (mode == "--child-echo") {
+        std::fputs("STDOUT_LINE_1\n", stdout);
+        std::fflush(stdout);
+        std::fputs("STDERR_LINE_2\n", stderr);
+        std::fflush(stderr);
+        return 0;
+    }
+    if (mode == "--child-large") {
+        std::string payload(80000u, 'A');
+        std::fwrite(payload.data(), 1, payload.size(), stdout);
+        std::fflush(stdout);
+        return 0;
+    }
+    if (mode == "--child-sleep") {
+        if (argc >= 3) {
+            signalNamedEventWin32(argv[2]);
+        }
+        Sleep(30000);
+        return 0;
+    }
+    if (mode == "--child-tree" && argc >= 4) {
+        const std::wstring selfExe = getSelfExePathWin32();
+        std::vector<std::wstring> gcArgs = {selfExe, L"--child-sleep"};
+        std::wstring cmdLine = nomi::buildWindowsCommandLine(gcArgs);
+        std::vector<wchar_t> cmdBuf(cmdLine.begin(), cmdLine.end());
+        cmdBuf.push_back(L'\0');
+        STARTUPINFOW si{};
+        si.cb = sizeof(si);
+        si.dwFlags = STARTF_USESHOWWINDOW;
+        si.wShowWindow = SW_HIDE;
+        PROCESS_INFORMATION pi{};
+        if (CreateProcessW(selfExe.c_str(), cmdBuf.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr,
+                           &si, &pi)) {
+            std::ofstream ofs(argv[3], std::ios::binary | std::ios::trunc);
+            ofs << pi.dwProcessId;
+            ofs.close();
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+        }
+        signalNamedEventWin32(argv[2]);
+        Sleep(30000);
+        return 0;
+    }
+    if (mode == "--child-stitch-sleep" && argc >= 5) {
+        // argv: self --child-stitch-sleep edit context <readyEventName> ...
+        signalNamedEventWin32(argv[4]);
+        Sleep(30000);
+        return 0;
+    }
+    return -1;
+}
+
+void testWin32OverlappedStdoutCaptureAndCap() {
+    const std::wstring selfExe = getSelfExePathWin32();
+
+    // Normal stdout + stderr capture over overlapped named pipe
+    {
+        DWORD exitCode = 99;
+        std::string out;
+        bool cancelled = true;
+        const bool ran =
+            nomi::runHiddenProcessCaptureStdout({selfExe, L"--child-echo"}, 5000, exitCode, out, nullptr, &cancelled);
+        assert(ran);
+        assert(!cancelled);
+        assert(exitCode == 0);
+        assert(out.find("STDOUT_LINE_1") != std::string::npos);
+        assert(out.find("STDERR_LINE_2") != std::string::npos);
+    }
+
+    // Output > 65,536 bytes is capped strictly at 65,536 bytes without deadlocking the child
+    {
+        DWORD exitCode = 99;
+        std::string out;
+        bool cancelled = true;
+        const bool ran =
+            nomi::runHiddenProcessCaptureStdout({selfExe, L"--child-large"}, 5000, exitCode, out, nullptr, &cancelled);
+        assert(ran);
+        assert(!cancelled);
+        assert(exitCode == 0);
+        assert(out.size() == nomi::kMaxTelemetrySubprocessStdoutBytes);
+        for (char c : out) {
+            assert(c == 'A');
+        }
+    }
+
+    std::printf("[PASS] win32OverlappedStdoutCaptureAndCap\n");
+}
+
+void testWin32CancelSubprocessAndProcessTree() {
+    const std::wstring selfExe = getSelfExePathWin32();
+
+    // 1. Cancel a 30s child that spawns a 30s grandchild -> returns < 250 ms and kills entire tree
+    {
+        const std::wstring readyName = L"Local\\NomiWatchMicTestTreeReady_" + std::to_wstring(GetCurrentProcessId());
+        wchar_t tempDir[MAX_PATH]{};
+        DWORD tdLen = GetTempPathW(MAX_PATH, tempDir);
+        assert(tdLen > 0 && tdLen < MAX_PATH);
+        const std::wstring pidFile =
+            std::wstring(tempDir) + L"nomi_test_gc_" + std::to_wstring(GetCurrentProcessId()) + L".pid";
+        DeleteFileW(pidFile.c_str());
+
+        HANDLE readyEvent = CreateEventW(nullptr, TRUE, FALSE, readyName.c_str());
+        HANDLE stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        assert(readyEvent != nullptr && stopEvent != nullptr);
+
+        std::atomic<ULONGLONG> cancelStartedAt{0};
+        std::atomic<DWORD> grandchildPid{0};
+        HANDLE hGrandchild = nullptr;
+
+        std::thread canceller([&]() {
+            DWORD wr = WaitForSingleObject(readyEvent, 5000);
+            assert(wr == WAIT_OBJECT_0);
+            std::ifstream ifs(nomi::wideToUtf8(pidFile));
+            DWORD pid = 0;
+            ifs >> pid;
+            ifs.close();
+            grandchildPid.store(pid, std::memory_order_release);
+            if (pid != 0) {
+                hGrandchild = OpenProcess(SYNCHRONIZE, FALSE, pid);
+            }
+            cancelStartedAt.store(GetTickCount64(), std::memory_order_release);
+            SetEvent(stopEvent);
+        });
+
+        DWORD exitCode = 0;
+        std::string out;
+        bool cancelled = false;
+        const bool ran = nomi::runHiddenProcessCaptureStdout({selfExe, L"--child-tree", readyName, pidFile}, 30000,
+                                                             exitCode, out, stopEvent, &cancelled);
+        const ULONGLONG finishedAt = GetTickCount64();
+        canceller.join();
+
+        assert(!ran);
+        assert(cancelled);
+        const ULONGLONG startedAt = cancelStartedAt.load(std::memory_order_acquire);
+        assert(startedAt != 0);
+        const ULONGLONG cancelLatencyMs = (finishedAt >= startedAt) ? (finishedAt - startedAt) : 0ULL;
+        assert(cancelLatencyMs < 250ULL);
+
+        assert(grandchildPid.load(std::memory_order_acquire) != 0);
+        if (hGrandchild) {
+            // Grandchild must also be terminated via Job Object
+            assert(WaitForSingleObject(hGrandchild, 1000) == WAIT_OBJECT_0);
+            CloseHandle(hGrandchild);
+        }
+
+        DeleteFileW(pidFile.c_str());
+        CloseHandle(stopEvent);
+        CloseHandle(readyEvent);
+    }
+
+    // 2. Timeout terminates blocked child promptly without cancellation event
+    {
+        const ULONGLONG t0 = GetTickCount64();
+        DWORD exitCode = 0;
+        std::string out;
+        bool cancelled = true;
+        const bool ran =
+            nomi::runHiddenProcessCaptureStdout({selfExe, L"--child-sleep"}, 150, exitCode, out, nullptr, &cancelled);
+        const ULONGLONG elapsed = GetTickCount64() - t0;
+        assert(!ran);
+        assert(!cancelled);
+        assert(elapsed >= 100ULL && elapsed < 2000ULL);
+    }
+
+    std::printf("[PASS] win32CancelSubprocessAndProcessTree\n");
+}
+
+void testWin32UploaderStopCancelsInFlightUpload() {
+    const std::wstring selfExe = getSelfExePathWin32();
+    const std::wstring readyName = L"Local\\NomiWatchMicTestUploaderReady_" + std::to_wstring(GetCurrentProcessId());
+    HANDLE readyEvent = CreateEventW(nullptr, TRUE, FALSE, readyName.c_str());
+    assert(readyEvent != nullptr);
+
+    std::atomic<int> editCalls{0};
+    std::atomic<int> createCalls{0};
+    std::atomic<bool> contextIdSavedCalled{false};
+    std::atomic<bool> manualDoneCalled{false};
+
+    nomi::StitchTelemetryUploader uploader;
+    uploader.configure(
+        L"", true, L"test-workspace", readyName, nullptr,
+        [&](const std::wstring&) { contextIdSavedCalled.store(true, std::memory_order_release); },
+        [&](const nomi::StitchTelemetryUploader::UploadResult&) {
+            manualDoneCalled.store(true, std::memory_order_release);
+        });
+    uploader.setTestHooks([&]() -> nomi::StitchCliLocation { return {selfExe, L"--child-stitch-sleep"}; },
+                          [&](const std::vector<std::wstring>& args, DWORD timeoutMs, DWORD& exitCodeOut,
+                              std::string& stdoutOut, HANDLE stopEvent, bool* cancelledOut) -> bool {
+                              if (args.size() >= 3) {
+                                  if (args[2] == L"edit") {
+                                      editCalls.fetch_add(1, std::memory_order_relaxed);
+                                  } else if (args[2] == L"create") {
+                                      createCalls.fetch_add(1, std::memory_order_relaxed);
+                                  }
+                              }
+                              return nomi::runHiddenProcessCaptureStdout(args, timeoutMs, exitCodeOut, stdoutOut,
+                                                                         stopEvent, cancelledOut);
+                          });
+
+    uploader.start();
+    nomi::TelemetrySessionSummary summary;
+    summary.transport = nomi::ActiveTransport::Usb;
+    summary.durationSec = 10;
+    uploader.submitSession(summary, true);
+
+    // Wait until the 30-second edit-context child subprocess is actively running
+    assert(WaitForSingleObject(readyEvent, 5000) == WAIT_OBJECT_0);
+
+    const ULONGLONG t0 = GetTickCount64();
+    uploader.stop();
+    const ULONGLONG stopMs = GetTickCount64() - t0;
+
+    assert(stopMs < 250ULL);
+    assert(editCalls.load(std::memory_order_acquire) == 1);
+    assert(createCalls.load(std::memory_order_acquire) == 0);
+    assert(!contextIdSavedCalled.load(std::memory_order_acquire));
+    assert(!manualDoneCalled.load(std::memory_order_acquire));
+
+    CloseHandle(readyEvent);
+    std::printf("[PASS] win32UploaderStopCancelsInFlightUpload (stopMs=%llu)\n",
+                static_cast<unsigned long long>(stopMs));
+}
+
+#endif // _WIN32
+
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
+#ifdef _WIN32
+    if (int childRc = maybeRunWin32ChildMode(argc, argv); childRc >= 0) {
+        return childRc;
+    }
+#else
+    (void)argc;
+    (void)argv;
+#endif
     testParseWatchTelemetryPayload();
     testRollingTelemetryStoreAndPayloadJson();
     testExtractStitchContextId();
@@ -446,6 +859,13 @@ int main() {
     testPeriodicUploadPolicy();
     testStitchCliTrustedPathFiltering();
     testSelectStitchCliLocation();
+    testBoundedStdoutAndTimeoutBudget();
+    testStitchUploadFallbackAndCancellation();
+#ifdef _WIN32
+    testWin32OverlappedStdoutCaptureAndCap();
+    testWin32CancelSubprocessAndProcessTree();
+    testWin32UploaderStopCancelsInFlightUpload();
+#endif
     std::printf("ALL TELEMETRY TESTS PASSED\n");
     return 0;
 }
