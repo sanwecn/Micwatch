@@ -35,8 +35,9 @@ $ServiceTestNames = @(
     "WifiCryptoTest",
     "AudioBridgeNotificationTest"
 )
+$TestSupportFile = Join-Path $Root "test\com\nomi\watchmic\TestSupport.java"
 $ServiceTestFiles = @($ServiceTestNames | ForEach-Object { Join-Path $Root "test\com\nomi\watchmic\$_.java" })
-$ServiceJavaFiles = @($ServiceStubFiles + $ServiceSrcFiles + $ServiceTestFiles)
+$ServiceJavaFiles = @($ServiceStubFiles + $ServiceSrcFiles + $TestSupportFile + $ServiceTestFiles)
 
 Write-Host "[1/17] Compiling watch-app service & policy JVM tests (JDK --release 8)..."
 & javac --release 8 -encoding UTF-8 -d $ServiceOutDir @ServiceJavaFiles
@@ -75,7 +76,7 @@ $UiTestNames = @(
     "AdaptiveFrameRateTest"
 )
 $UiTestFiles = @($UiTestNames | ForEach-Object { Join-Path $Root "test\com\nomi\watchmic\$_.java" })
-$UiJavaFiles = @($UiStubFiles + $UiSrcFiles + $UiTestFiles)
+$UiJavaFiles = @($UiStubFiles + $UiSrcFiles + $TestSupportFile + $UiTestFiles)
 
 Write-Host "[$Step/17] Compiling watch-app UI & geometry JVM tests (JDK --release 8)..."
 & javac --release 8 -encoding UTF-8 -d $UiOutDir @UiJavaFiles

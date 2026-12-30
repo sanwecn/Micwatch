@@ -17,7 +17,6 @@ import java.io.DataInputStream;
 import java.io.IOException;
 import java.io.PipedInputStream;
 import java.io.PipedOutputStream;
-import java.lang.reflect.Field;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
@@ -58,13 +57,13 @@ public class UsbPeerUidAuthTest {
         TestableUsbService service = new TestableUsbService();
         try {
             service.startMode(Mode.USB);
-            waitUntil(() -> service.lastServerSocket.get() != null, 2000,
+            TestSupport.waitUntil(() -> service.lastServerSocket.get() != null, 2000,
                     "USB mode must create LocalServerSocket");
 
             LocalServerSocket server = service.lastServerSocket.get();
-            assertTrue(Protocol.USB_SOCKET_NAME.equals(server.name),
-                    "USB LocalServerSocket must bind Protocol.USB_SOCKET_NAME, got: " + server.name);
-            assertTrue(!server.closed.get(), "USB LocalServerSocket must stay open while active");
+            TestSupport.assertTrue("USB LocalServerSocket must bind Protocol.USB_SOCKET_NAME, got: " + server.name,
+                    Protocol.USB_SOCKET_NAME.equals(server.name));
+            TestSupport.assertTrue("USB LocalServerSocket must stay open while active", !server.closed.get());
 
             // Confirm legacy TCP loopback port 19681 is NOT bound by USB mode
             try (ServerSocket probe = new ServerSocket()) {
@@ -97,7 +96,7 @@ public class UsbPeerUidAuthTest {
 
         try {
             service.startMode(Mode.USB);
-            waitUntil(() -> service.lastServerSocket.get() != null, 2000,
+            TestSupport.waitUntil(() -> service.lastServerSocket.get() != null, 2000,
                     "USB LocalServerSocket should be created");
 
             PipedOutputStream peerToWatch = new PipedOutputStream();
@@ -111,24 +110,24 @@ public class UsbPeerUidAuthTest {
                     watchOut);
             service.lastServerSocket.get().enqueueClientForTest(shellSock);
 
-            assertTrue(connectedLatch.await(2, TimeUnit.SECONDS),
-                    "SHELL_UID peer must be accepted and trigger onConnectionChanged(true)");
-            assertTrue(!shellSock.closed.get(), "Accepted SHELL_UID socket must stay open");
+            TestSupport.assertTrue("SHELL_UID peer must be accepted and trigger onConnectionChanged(true)",
+                    connectedLatch.await(2, TimeUnit.SECONDS));
+            TestSupport.assertTrue("Accepted SHELL_UID socket must stay open", !shellSock.closed.get());
 
             // Verify 48 kHz 10ms (960-byte payload) TYPE_MIC_AUDIO frame arrives
             DataInputStream dis = new DataInputStream(peerFromWatch);
             Frame audioFrame = readNextFrame(dis);
-            assertTrue(audioFrame.type == Protocol.TYPE_MIC_AUDIO,
-                    "Expected TYPE_MIC_AUDIO, got type=" + audioFrame.type);
-            assertTrue(audioFrame.sampleRateKhz == 48,
-                    "Expected 48 kHz USB audio frame, got " + audioFrame.sampleRateKhz);
-            assertTrue(audioFrame.payloadLen == 960,
-                    "Expected 960-byte 10ms 48kHz PCM payload, got " + audioFrame.payloadLen);
+            TestSupport.assertTrue("Expected TYPE_MIC_AUDIO, got type=" + audioFrame.type,
+                    audioFrame.type == Protocol.TYPE_MIC_AUDIO);
+            TestSupport.assertTrue("Expected 48 kHz USB audio frame, got " + audioFrame.sampleRateKhz,
+                    audioFrame.sampleRateKhz == 48);
+            TestSupport.assertTrue("Expected 960-byte 10ms 48kHz PCM payload, got " + audioFrame.payloadLen,
+                    audioFrame.payloadLen == 960);
 
             // Verify authorized SHELL_UID peer can mute via TYPE_CTRL
             peerToWatch.write(buildCtrlFrame(Protocol.FLAG_MUTED));
             peerToWatch.flush();
-            waitUntil(service::isMuted, 2000, "Authorized SHELL_UID TYPE_CTRL mute must take effect");
+            TestSupport.waitUntil(service::isMuted, 2000, "Authorized SHELL_UID TYPE_CTRL mute must take effect");
 
             peerToWatch.close();
             peerFromWatch.close();
@@ -139,10 +138,10 @@ public class UsbPeerUidAuthTest {
     }
 
     private static void testRootUidAcceptedForAdbRoot() throws Exception {
-        assertTrue(AudioBridgeService.isAllowedUsbPeerUid(Process.SHELL_UID), "SHELL_UID must be allowed");
-        assertTrue(AudioBridgeService.isAllowedUsbPeerUid(0), "UID 0 (adb root) must be allowed");
-        assertTrue(!AudioBridgeService.isAllowedUsbPeerUid(UNAUTH_APP_UID), "Unprivileged app UID must be rejected");
-        assertTrue(!AudioBridgeService.isAllowedUsbPeerUid(-1), "Negative UID must be rejected");
+        TestSupport.assertTrue("SHELL_UID must be allowed", AudioBridgeService.isAllowedUsbPeerUid(Process.SHELL_UID));
+        TestSupport.assertTrue("UID 0 (adb root) must be allowed", AudioBridgeService.isAllowedUsbPeerUid(0));
+        TestSupport.assertTrue("Unprivileged app UID must be rejected", !AudioBridgeService.isAllowedUsbPeerUid(UNAUTH_APP_UID));
+        TestSupport.assertTrue("Negative UID must be rejected", !AudioBridgeService.isAllowedUsbPeerUid(-1));
 
         TestableUsbService service = new TestableUsbService();
         CountDownLatch connectedLatch = new CountDownLatch(1);
@@ -163,7 +162,7 @@ public class UsbPeerUidAuthTest {
 
         try {
             service.startMode(Mode.USB);
-            waitUntil(() -> service.lastServerSocket.get() != null, 2000,
+            TestSupport.waitUntil(() -> service.lastServerSocket.get() != null, 2000,
                     "USB LocalServerSocket should be created");
 
             PipedOutputStream peerToWatch = new PipedOutputStream();
@@ -172,9 +171,8 @@ public class UsbPeerUidAuthTest {
             LocalSocket rootSock = new LocalSocket(new Credentials(1, 0, 0), watchIn, watchOut);
             service.lastServerSocket.get().enqueueClientForTest(rootSock);
 
-            assertTrue(connectedLatch.await(2, TimeUnit.SECONDS),
-                    "UID 0 (adb root) peer must be accepted");
-            assertTrue(!rootSock.closed.get(), "Accepted UID 0 socket must stay open");
+            TestSupport.assertTrue("UID 0 (adb root) peer must be accepted", connectedLatch.await(2, TimeUnit.SECONDS));
+            TestSupport.assertTrue("Accepted UID 0 socket must stay open", !rootSock.closed.get());
             peerToWatch.close();
         } finally {
             service.onDestroy();
@@ -202,7 +200,7 @@ public class UsbPeerUidAuthTest {
 
         try {
             service.startMode(Mode.USB);
-            waitUntil(() -> service.lastServerSocket.get() != null, 2000,
+            TestSupport.waitUntil(() -> service.lastServerSocket.get() != null, 2000,
                     "USB LocalServerSocket should be created");
 
             // Establish legitimate SHELL_UID session and mute the watch
@@ -217,11 +215,11 @@ public class UsbPeerUidAuthTest {
                     legitWatchOut);
             service.lastServerSocket.get().enqueueClientForTest(legitSock);
 
-            assertTrue(connectedLatch.await(2, TimeUnit.SECONDS),
-                    "Legitimate SHELL_UID session must connect");
+            TestSupport.assertTrue("Legitimate SHELL_UID session must connect",
+                    connectedLatch.await(2, TimeUnit.SECONDS));
 
             service.setMuted(true);
-            assertTrue(service.isMuted(), "Service must be muted before attack attempt");
+            TestSupport.assertTrue("Service must be muted before attack attempt", service.isMuted());
 
             // Connect unauthorized Android app (UID 10123) attempting to preempt and unmute
             byte[] unmuteCtrl = buildCtrlFrame((byte) 0x00);
@@ -232,19 +230,19 @@ public class UsbPeerUidAuthTest {
                     attackerOut);
             service.lastServerSocket.get().enqueueClientForTest(attackerSock);
 
-            waitUntil(attackerSock.closed::get, 2000,
+            TestSupport.waitUntil(attackerSock.closed::get, 2000,
                     "Unauthorized app UID socket must be rejected and closed immediately");
 
             // Give a brief window to ensure no delayed preemption or unmute occurs
             Thread.sleep(80);
-            assertTrue(attackerOut.size() == 0,
-                    "Unauthorized app UID must receive 0 bytes, got " + attackerOut.size());
-            assertTrue(service.isMuted(),
-                    "Unauthorized app UID TYPE_CTRL unmute must NOT change mute state");
-            assertTrue(!legitSock.closed.get(),
-                    "Unauthorized app UID must NOT preempt active SHELL_UID session");
-            assertTrue(service.isConnected(),
-                    "Service must remain connected to legitimate SHELL_UID session");
+            TestSupport.assertTrue("Unauthorized app UID must receive 0 bytes, got " + attackerOut.size(),
+                    attackerOut.size() == 0);
+            TestSupport.assertTrue("Unauthorized app UID TYPE_CTRL unmute must NOT change mute state",
+                    service.isMuted());
+            TestSupport.assertTrue("Unauthorized app UID must NOT preempt active SHELL_UID session",
+                    !legitSock.closed.get());
+            TestSupport.assertTrue("Service must remain connected to legitimate SHELL_UID session",
+                    service.isConnected());
 
             // Verify legitimate session is still alive and receiving muted DTX heartbeat frames
             DataInputStream dis = new DataInputStream(legitFromWatch);
@@ -256,8 +254,8 @@ public class UsbPeerUidAuthTest {
                     break;
                 }
             }
-            assertTrue(sawMutedHeartbeat,
-                    "Legitimate SHELL_UID session must continue receiving muted DTX heartbeats");
+            TestSupport.assertTrue("Legitimate SHELL_UID session must continue receiving muted DTX heartbeats",
+                    sawMutedHeartbeat);
 
             legitToWatch.close();
             legitFromWatch.close();
@@ -287,7 +285,7 @@ public class UsbPeerUidAuthTest {
 
         try {
             service.startMode(Mode.USB);
-            waitUntil(() -> service.lastServerSocket.get() != null, 2000,
+            TestSupport.waitUntil(() -> service.lastServerSocket.get() != null, 2000,
                     "USB LocalServerSocket should be created");
 
             PipedOutputStream legitToWatch = new PipedOutputStream();
@@ -298,7 +296,7 @@ public class UsbPeerUidAuthTest {
                     legitWatchIn,
                     legitWatchOut);
             service.lastServerSocket.get().enqueueClientForTest(legitSock);
-            assertTrue(connectedLatch.await(2, TimeUnit.SECONDS), "SHELL_UID session must connect");
+            TestSupport.assertTrue("SHELL_UID session must connect", connectedLatch.await(2, TimeUnit.SECONDS));
 
             LocalSocket nullCredsSock = new LocalSocket(
                     (Credentials) null,
@@ -312,11 +310,11 @@ public class UsbPeerUidAuthTest {
             service.lastServerSocket.get().enqueueClientForTest(nullCredsSock);
             service.lastServerSocket.get().enqueueClientForTest(errorCredsSock);
 
-            waitUntil(nullCredsSock.closed::get, 2000, "Null credentials peer must be closed");
-            waitUntil(errorCredsSock.closed::get, 2000, "Peer with getPeerCredentials IOException must be closed");
+            TestSupport.waitUntil(nullCredsSock.closed::get, 2000, "Null credentials peer must be closed");
+            TestSupport.waitUntil(errorCredsSock.closed::get, 2000, "Peer with getPeerCredentials IOException must be closed");
 
-            assertTrue(!legitSock.closed.get(), "Rejected peers must not preempt active SHELL_UID socket");
-            assertTrue(service.isConnected(), "Service must remain connected after rejecting invalid peers");
+            TestSupport.assertTrue("Rejected peers must not preempt active SHELL_UID socket", !legitSock.closed.get());
+            TestSupport.assertTrue("Service must remain connected after rejecting invalid peers", service.isConnected());
 
             legitToWatch.close();
         } finally {
@@ -329,20 +327,20 @@ public class UsbPeerUidAuthTest {
         TestableUsbService service = new TestableUsbService();
         try {
             service.startMode(Mode.USB);
-            waitUntil(() -> service.createdServers.size() == 1, 2000, "First USB server should start");
+            TestSupport.waitUntil(() -> service.createdServers.size() == 1, 2000, "First USB server should start");
             LocalServerSocket first = service.createdServers.get(0);
 
             service.stopBridge();
-            waitUntil(() -> first.closed.get() && service.getCurrentMode() == Mode.NONE, 2000,
+            TestSupport.waitUntil(() -> first.closed.get() && service.getCurrentMode() == Mode.NONE, 2000,
                     "stopBridge must close LocalServerSocket and reset mode");
 
             service.startMode(Mode.USB);
-            waitUntil(() -> service.createdServers.size() == 2, 2000, "Second USB server should start");
+            TestSupport.waitUntil(() -> service.createdServers.size() == 2, 2000, "Second USB server should start");
             LocalServerSocket second = service.createdServers.get(1);
-            assertTrue(!second.closed.get(), "Second USB server must be open");
+            TestSupport.assertTrue("Second USB server must be open", !second.closed.get());
 
             service.onDestroy();
-            waitUntil(second.closed::get, 2000, "onDestroy must close LocalServerSocket");
+            TestSupport.waitUntil(second.closed::get, 2000, "onDestroy must close LocalServerSocket");
         } finally {
             service.onDestroy();
         }
@@ -421,9 +419,9 @@ public class UsbPeerUidAuthTest {
         final List<LocalServerSocket> createdServers = Collections.synchronizedList(new ArrayList<>());
 
         TestableUsbService() throws Exception {
-            setField(this, "wakeLock", testWakeLock);
-            setField(this, "wifiLock", testWifiLock);
-            setField(this, "audioManager", testAudioManager);
+            TestSupport.setField(this, "wakeLock", testWakeLock);
+            TestSupport.setField(this, "wifiLock", testWifiLock);
+            TestSupport.setField(this, "audioManager", testAudioManager);
         }
 
         @Override
@@ -446,38 +444,4 @@ public class UsbPeerUidAuthTest {
         }
     }
 
-    private interface Condition {
-        boolean check();
-    }
-
-    private static void waitUntil(Condition cond, long timeoutMs, String message) throws InterruptedException {
-        long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs);
-        while (!cond.check()) {
-            if (System.nanoTime() >= deadline) {
-                throw new AssertionError("Timed out waiting: " + message);
-            }
-            Thread.sleep(10);
-        }
-    }
-
-    private static void setField(Object target, String name, Object value) throws Exception {
-        Class<?> cls = target.getClass();
-        while (cls != null) {
-            try {
-                Field f = cls.getDeclaredField(name);
-                f.setAccessible(true);
-                f.set(target, value);
-                return;
-            } catch (NoSuchFieldException ignored) {
-                cls = cls.getSuperclass();
-            }
-        }
-        throw new NoSuchFieldException(name);
-    }
-
-    private static void assertTrue(boolean cond, String message) {
-        if (!cond) {
-            throw new AssertionError("Assertion failed: " + message);
-        }
-    }
 }

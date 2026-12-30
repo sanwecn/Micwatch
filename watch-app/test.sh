@@ -24,6 +24,7 @@ SERVICE_FILES+=(
     "$SCRIPT_DIR/src/com/nomi/watchmic/WifiCrypto.java"
     "$SCRIPT_DIR/src/com/nomi/watchmic/WifiKeyStore.java"
     "$SCRIPT_DIR/src/com/nomi/watchmic/AudioBridgeService.java"
+    "$SCRIPT_DIR/test/com/nomi/watchmic/TestSupport.java"
 )
 
 SERVICE_TESTS=(
@@ -67,6 +68,7 @@ UI_FILES+=(
     "$SCRIPT_DIR/src/com/nomi/watchmic/ModePickerView.java"
     "$SCRIPT_DIR/src/com/nomi/watchmic/WifiPairingView.java"
     "$SCRIPT_DIR/src/com/nomi/watchmic/NomiFaceView.java"
+    "$SCRIPT_DIR/test/com/nomi/watchmic/TestSupport.java"
 )
 
 UI_TESTS=(

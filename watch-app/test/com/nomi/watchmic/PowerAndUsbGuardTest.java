@@ -9,7 +9,6 @@ import android.net.wifi.WifiManager;
 import android.os.PowerManager;
 
 import java.io.IOException;
-import java.lang.reflect.Field;
 import java.net.DatagramPacket;
 import java.net.DatagramSocket;
 import java.net.InetAddress;
@@ -55,110 +54,110 @@ public class PowerAndUsbGuardTest {
     }
 
     private static void testUsbAutoSwitchOnlyWhenIdle() {
-        assertTrue(WatchPolicy.shouldAutoEnterUsb(Mode.NONE),
-                "USB auto-switch must be allowed when idle (Mode.NONE)");
-        assertTrue(WatchPolicy.shouldAutoEnterUsb(Mode.NONE, false, false),
-                "USB auto-switch must be allowed when idle and suppressAutoUsb=false");
-        assertTrue(!WatchPolicy.shouldAutoEnterUsb(Mode.NONE, false, true),
-                "USB auto-switch must be blocked when suppressAutoUsb=true");
-        assertTrue(!WatchPolicy.shouldAutoEnterUsb(Mode.NONE, true, false),
-                "USB auto-switch must be blocked while RecoveryOverlayView is visible");
-        assertTrue(!WatchPolicy.shouldAutoEnterUsb(Mode.NONE, true, true),
-                "USB auto-switch must be blocked while RecoveryOverlayView is visible and suppressed");
-        assertTrue(!WatchPolicy.shouldAutoEnterUsb(Mode.NONE, true),
-                "USB auto-switch must be blocked while RecoveryOverlayView is visible");
-        assertTrue(!WatchPolicy.shouldAutoEnterUsb(Mode.WIFI),
-                "USB auto-switch must be blocked during Mode.WIFI");
-        assertTrue(!WatchPolicy.shouldAutoEnterUsb(Mode.WIFI, false, false),
-                "USB auto-switch must be blocked during Mode.WIFI even with suppressAutoUsb=false");
-        assertTrue(!WatchPolicy.shouldAutoEnterUsb(Mode.WIFI_MIC),
-                "USB auto-switch must be blocked during Mode.WIFI_MIC");
-        assertTrue(!WatchPolicy.shouldAutoEnterUsb(Mode.BLUETOOTH),
-                "USB auto-switch must be blocked during Mode.BLUETOOTH");
-        assertTrue(!WatchPolicy.shouldAutoEnterUsb(Mode.USB),
-                "USB auto-switch must not re-enter when already in Mode.USB");
+        TestSupport.assertTrue("USB auto-switch must be allowed when idle (Mode.NONE)",
+                WatchPolicy.shouldAutoEnterUsb(Mode.NONE));
+        TestSupport.assertTrue("USB auto-switch must be allowed when idle and suppressAutoUsb=false",
+                WatchPolicy.shouldAutoEnterUsb(Mode.NONE, false, false));
+        TestSupport.assertTrue("USB auto-switch must be blocked when suppressAutoUsb=true",
+                !WatchPolicy.shouldAutoEnterUsb(Mode.NONE, false, true));
+        TestSupport.assertTrue("USB auto-switch must be blocked while RecoveryOverlayView is visible",
+                !WatchPolicy.shouldAutoEnterUsb(Mode.NONE, true, false));
+        TestSupport.assertTrue("USB auto-switch must be blocked while RecoveryOverlayView is visible and suppressed",
+                !WatchPolicy.shouldAutoEnterUsb(Mode.NONE, true, true));
+        TestSupport.assertTrue("USB auto-switch must be blocked while RecoveryOverlayView is visible",
+                !WatchPolicy.shouldAutoEnterUsb(Mode.NONE, true));
+        TestSupport.assertTrue("USB auto-switch must be blocked during Mode.WIFI",
+                !WatchPolicy.shouldAutoEnterUsb(Mode.WIFI));
+        TestSupport.assertTrue("USB auto-switch must be blocked during Mode.WIFI even with suppressAutoUsb=false",
+                !WatchPolicy.shouldAutoEnterUsb(Mode.WIFI, false, false));
+        TestSupport.assertTrue("USB auto-switch must be blocked during Mode.WIFI_MIC",
+                !WatchPolicy.shouldAutoEnterUsb(Mode.WIFI_MIC));
+        TestSupport.assertTrue("USB auto-switch must be blocked during Mode.BLUETOOTH",
+                !WatchPolicy.shouldAutoEnterUsb(Mode.BLUETOOTH));
+        TestSupport.assertTrue("USB auto-switch must not re-enter when already in Mode.USB",
+                !WatchPolicy.shouldAutoEnterUsb(Mode.USB));
         System.out.println("PASS testUsbAutoSwitchOnlyWhenIdle");
     }
 
     private static void testWifiPairingPromptPolicy() {
-        assertTrue(WatchPolicy.shouldPromptWifiPairing(Mode.WIFI, false),
-                "Unpaired Mode.WIFI must prompt pairing keypad");
-        assertTrue(WatchPolicy.shouldPromptWifiPairing(Mode.WIFI_MIC, false),
-                "Unpaired Mode.WIFI_MIC must prompt pairing keypad");
-        assertTrue(!WatchPolicy.shouldPromptWifiPairing(Mode.WIFI, true),
-                "Paired Mode.WIFI must not prompt pairing keypad");
-        assertTrue(!WatchPolicy.shouldPromptWifiPairing(Mode.WIFI_MIC, true),
-                "Paired Mode.WIFI_MIC must not prompt pairing keypad");
-        assertTrue(!WatchPolicy.shouldPromptWifiPairing(Mode.USB, false),
-                "Mode.USB must not prompt Wi-Fi pairing keypad");
-        assertTrue(!WatchPolicy.shouldPromptWifiPairing(Mode.BLUETOOTH, false),
-                "Mode.BLUETOOTH must not prompt Wi-Fi pairing keypad");
-        assertTrue(!WatchPolicy.shouldPromptWifiPairing(Mode.NONE, false),
-                "Mode.NONE must not prompt Wi-Fi pairing keypad");
+        TestSupport.assertTrue("Unpaired Mode.WIFI must prompt pairing keypad",
+                WatchPolicy.shouldPromptWifiPairing(Mode.WIFI, false));
+        TestSupport.assertTrue("Unpaired Mode.WIFI_MIC must prompt pairing keypad",
+                WatchPolicy.shouldPromptWifiPairing(Mode.WIFI_MIC, false));
+        TestSupport.assertTrue("Paired Mode.WIFI must not prompt pairing keypad",
+                !WatchPolicy.shouldPromptWifiPairing(Mode.WIFI, true));
+        TestSupport.assertTrue("Paired Mode.WIFI_MIC must not prompt pairing keypad",
+                !WatchPolicy.shouldPromptWifiPairing(Mode.WIFI_MIC, true));
+        TestSupport.assertTrue("Mode.USB must not prompt Wi-Fi pairing keypad",
+                !WatchPolicy.shouldPromptWifiPairing(Mode.USB, false));
+        TestSupport.assertTrue("Mode.BLUETOOTH must not prompt Wi-Fi pairing keypad",
+                !WatchPolicy.shouldPromptWifiPairing(Mode.BLUETOOTH, false));
+        TestSupport.assertTrue("Mode.NONE must not prompt Wi-Fi pairing keypad",
+                !WatchPolicy.shouldPromptWifiPairing(Mode.NONE, false));
         System.out.println("PASS testWifiPairingPromptPolicy");
     }
 
     private static void testResumeFaceAnimationPolicy() {
-        assertTrue(!WatchPolicy.shouldResumeFaceAnimation(null, false),
-                "Face animation must not resume when activeMode is null");
-        assertTrue(!WatchPolicy.shouldResumeFaceAnimation(Mode.NONE, false),
-                "Face animation must not resume when activeMode is Mode.NONE");
-        assertTrue(!WatchPolicy.shouldResumeFaceAnimation(Mode.WIFI, true),
-                "Face animation must not resume while RecoveryOverlayView is visible");
-        assertTrue(!WatchPolicy.shouldResumeFaceAnimation(Mode.USB, true),
-                "Face animation must not resume in USB mode while RecoveryOverlayView is visible");
-        assertTrue(WatchPolicy.shouldResumeFaceAnimation(Mode.USB, false),
-                "Face animation must resume in USB mode when recovery overlay is hidden");
-        assertTrue(WatchPolicy.shouldResumeFaceAnimation(Mode.WIFI, false),
-                "Face animation must resume in WIFI mode when recovery overlay is hidden");
-        assertTrue(WatchPolicy.shouldResumeFaceAnimation(Mode.WIFI_MIC, false),
-                "Face animation must resume in WIFI_MIC mode when recovery overlay is hidden");
-        assertTrue(WatchPolicy.shouldResumeFaceAnimation(Mode.BLUETOOTH, false),
-                "Face animation must resume in BLUETOOTH mode when recovery overlay is hidden");
+        TestSupport.assertTrue("Face animation must not resume when activeMode is null",
+                !WatchPolicy.shouldResumeFaceAnimation(null, false));
+        TestSupport.assertTrue("Face animation must not resume when activeMode is Mode.NONE",
+                !WatchPolicy.shouldResumeFaceAnimation(Mode.NONE, false));
+        TestSupport.assertTrue("Face animation must not resume while RecoveryOverlayView is visible",
+                !WatchPolicy.shouldResumeFaceAnimation(Mode.WIFI, true));
+        TestSupport.assertTrue("Face animation must not resume in USB mode while RecoveryOverlayView is visible",
+                !WatchPolicy.shouldResumeFaceAnimation(Mode.USB, true));
+        TestSupport.assertTrue("Face animation must resume in USB mode when recovery overlay is hidden",
+                WatchPolicy.shouldResumeFaceAnimation(Mode.USB, false));
+        TestSupport.assertTrue("Face animation must resume in WIFI mode when recovery overlay is hidden",
+                WatchPolicy.shouldResumeFaceAnimation(Mode.WIFI, false));
+        TestSupport.assertTrue("Face animation must resume in WIFI_MIC mode when recovery overlay is hidden",
+                WatchPolicy.shouldResumeFaceAnimation(Mode.WIFI_MIC, false));
+        TestSupport.assertTrue("Face animation must resume in BLUETOOTH mode when recovery overlay is hidden",
+                WatchPolicy.shouldResumeFaceAnimation(Mode.BLUETOOTH, false));
         System.out.println("PASS testResumeFaceAnimationPolicy");
     }
 
     private static void testKeepScreenOnOnCreatePolicy() {
-        assertTrue(!WatchPolicy.shouldKeepScreenOnOnCreate(false, false),
-                "Wireless startup with pref=false must NOT keep screen on");
-        assertTrue(WatchPolicy.shouldKeepScreenOnOnCreate(true, false),
-                "USB dock startup with pref=false MUST keep screen on");
-        assertTrue(WatchPolicy.shouldKeepScreenOnOnCreate(false, true),
-                "Wireless startup with pref=true MUST keep screen on");
-        assertTrue(WatchPolicy.shouldKeepScreenOnOnCreate(true, true),
-                "USB dock startup with pref=true MUST keep screen on");
+        TestSupport.assertTrue("Wireless startup with pref=false must NOT keep screen on",
+                !WatchPolicy.shouldKeepScreenOnOnCreate(false, false));
+        TestSupport.assertTrue("USB dock startup with pref=false MUST keep screen on",
+                WatchPolicy.shouldKeepScreenOnOnCreate(true, false));
+        TestSupport.assertTrue("Wireless startup with pref=true MUST keep screen on",
+                WatchPolicy.shouldKeepScreenOnOnCreate(false, true));
+        TestSupport.assertTrue("USB dock startup with pref=true MUST keep screen on",
+                WatchPolicy.shouldKeepScreenOnOnCreate(true, true));
         System.out.println("PASS testKeepScreenOnOnCreatePolicy");
     }
 
     private static void testSavedPreferencesAndMicGainClamping() {
         AudioBridgeService service = new AudioBridgeService();
         try {
-            assertFloatEquals(AudioBridgeService.DEFAULT_MIC_GAIN, service.getMicGain(), "Default micGain");
-            assertFloatEquals(AudioBridgeService.MIC_GAIN_MIN, service.setMicGain(0.0f), "Low gain clamps to MIN");
-            assertFloatEquals(AudioBridgeService.MIC_GAIN_MAX, service.setMicGain(99.5f), "High gain clamps to MAX");
-            assertFloatEquals(AudioBridgeService.DEFAULT_MIC_GAIN, service.setMicGain(Float.NaN), "NaN falls back to default");
-            assertFloatEquals(AudioBridgeService.DEFAULT_MIC_GAIN, service.setMicGain(Float.POSITIVE_INFINITY),
-                    "+Inf falls back to default");
-            assertFloatEquals(AudioBridgeService.DEFAULT_MIC_GAIN, service.setMicGain(Float.NEGATIVE_INFINITY),
-                    "-Inf falls back to default");
-            assertFloatEquals(33.0f, service.setMicGain(33.0f), "Valid gain preserved");
-            assertFloatEquals(36.0f, service.adjustMicGain(3.0f), "adjustMicGain steps cleanly");
+            TestSupport.assertFloatNear("Default micGain", AudioBridgeService.DEFAULT_MIC_GAIN, service.getMicGain(), 0.0001f);
+            TestSupport.assertFloatNear("Low gain clamps to MIN", AudioBridgeService.MIC_GAIN_MIN, service.setMicGain(0.0f), 0.0001f);
+            TestSupport.assertFloatNear("High gain clamps to MAX", AudioBridgeService.MIC_GAIN_MAX, service.setMicGain(99.5f), 0.0001f);
+            TestSupport.assertFloatNear("NaN falls back to default", AudioBridgeService.DEFAULT_MIC_GAIN, service.setMicGain(Float.NaN), 0.0001f);
+            TestSupport.assertFloatNear("+Inf falls back to default",
+                    AudioBridgeService.DEFAULT_MIC_GAIN, service.setMicGain(Float.POSITIVE_INFINITY), 0.0001f);
+            TestSupport.assertFloatNear("-Inf falls back to default",
+                    AudioBridgeService.DEFAULT_MIC_GAIN, service.setMicGain(Float.NEGATIVE_INFINITY), 0.0001f);
+            TestSupport.assertFloatNear("Valid gain preserved", 33.0f, service.setMicGain(33.0f), 0.0001f);
+            TestSupport.assertFloatNear("adjustMicGain steps cleanly", 36.0f, service.adjustMicGain(3.0f), 0.0001f);
 
-            assertTrue(WatchPolicy.parseSavedMode(null, Mode.WIFI) == Mode.WIFI, "Null mode falls back");
-            assertTrue(WatchPolicy.parseSavedMode("", Mode.WIFI) == Mode.WIFI, "Empty mode falls back");
-            assertTrue(WatchPolicy.parseSavedMode("CORRUPT_MODE", Mode.WIFI) == Mode.WIFI, "Invalid mode falls back");
-            assertTrue(WatchPolicy.parseSavedMode("NONE", Mode.WIFI) == Mode.WIFI, "NONE mode falls back");
-            assertTrue(WatchPolicy.parseSavedMode("USB", Mode.WIFI) == Mode.USB, "USB mode parses");
-            assertTrue(WatchPolicy.parseSavedMode("WIFI_MIC", Mode.WIFI) == Mode.WIFI_MIC, "WIFI_MIC mode parses");
-            assertTrue(WatchPolicy.parseSavedMode("BLUETOOTH", Mode.WIFI) == Mode.BLUETOOTH, "BLUETOOTH mode parses");
+            TestSupport.assertTrue("Null mode falls back", WatchPolicy.parseSavedMode(null, Mode.WIFI) == Mode.WIFI);
+            TestSupport.assertTrue("Empty mode falls back", WatchPolicy.parseSavedMode("", Mode.WIFI) == Mode.WIFI);
+            TestSupport.assertTrue("Invalid mode falls back", WatchPolicy.parseSavedMode("CORRUPT_MODE", Mode.WIFI) == Mode.WIFI);
+            TestSupport.assertTrue("NONE mode falls back", WatchPolicy.parseSavedMode("NONE", Mode.WIFI) == Mode.WIFI);
+            TestSupport.assertTrue("USB mode parses", WatchPolicy.parseSavedMode("USB", Mode.WIFI) == Mode.USB);
+            TestSupport.assertTrue("WIFI_MIC mode parses", WatchPolicy.parseSavedMode("WIFI_MIC", Mode.WIFI) == Mode.WIFI_MIC);
+            TestSupport.assertTrue("BLUETOOTH mode parses", WatchPolicy.parseSavedMode("BLUETOOTH", Mode.WIFI) == Mode.BLUETOOTH);
 
-            assertFloatEquals(AudioBridgeService.MIC_GAIN_MIN, WatchPolicy.parseSavedMicGain(-10.0f),
-                    "Negative saved gain clamps to MIN");
-            assertFloatEquals(AudioBridgeService.MIC_GAIN_MAX, WatchPolicy.parseSavedMicGain(120.0f),
-                    "Oversized saved gain clamps to MAX");
-            assertFloatEquals(AudioBridgeService.DEFAULT_MIC_GAIN, WatchPolicy.parseSavedMicGain(Float.NaN),
-                    "NaN saved gain falls back to default");
-            assertFloatEquals(18.5f, WatchPolicy.parseSavedMicGain(18.5f), "Valid saved gain preserved");
+            TestSupport.assertFloatNear("Negative saved gain clamps to MIN",
+                    AudioBridgeService.MIC_GAIN_MIN, WatchPolicy.parseSavedMicGain(-10.0f), 0.0001f);
+            TestSupport.assertFloatNear("Oversized saved gain clamps to MAX",
+                    AudioBridgeService.MIC_GAIN_MAX, WatchPolicy.parseSavedMicGain(120.0f), 0.0001f);
+            TestSupport.assertFloatNear("NaN saved gain falls back to default",
+                    AudioBridgeService.DEFAULT_MIC_GAIN, WatchPolicy.parseSavedMicGain(Float.NaN), 0.0001f);
+            TestSupport.assertFloatNear("Valid saved gain preserved", 18.5f, WatchPolicy.parseSavedMicGain(18.5f), 0.0001f);
         } finally {
             service.onDestroy();
         }
@@ -166,12 +165,12 @@ public class PowerAndUsbGuardTest {
     }
 
     private static void testDiscoveryBackoffProgression() {
-        assertEquals("backoff from 0", 1000L, AudioBridgeService.nextDiscoveryBackoffMs(0L));
-        assertEquals("backoff from 1s", 2000L, AudioBridgeService.nextDiscoveryBackoffMs(1000L));
-        assertEquals("backoff from 2s", 4000L, AudioBridgeService.nextDiscoveryBackoffMs(2000L));
-        assertEquals("backoff from 4s", 8000L, AudioBridgeService.nextDiscoveryBackoffMs(4000L));
-        assertEquals("backoff from 8s caps at 15s", 15_000L, AudioBridgeService.nextDiscoveryBackoffMs(8000L));
-        assertEquals("backoff at 15s stays capped", 15_000L, AudioBridgeService.nextDiscoveryBackoffMs(15_000L));
+        TestSupport.assertEquals("backoff from 0", 1000L, AudioBridgeService.nextDiscoveryBackoffMs(0L));
+        TestSupport.assertEquals("backoff from 1s", 2000L, AudioBridgeService.nextDiscoveryBackoffMs(1000L));
+        TestSupport.assertEquals("backoff from 2s", 4000L, AudioBridgeService.nextDiscoveryBackoffMs(2000L));
+        TestSupport.assertEquals("backoff from 4s", 8000L, AudioBridgeService.nextDiscoveryBackoffMs(4000L));
+        TestSupport.assertEquals("backoff from 8s caps at 15s", 15_000L, AudioBridgeService.nextDiscoveryBackoffMs(8000L));
+        TestSupport.assertEquals("backoff at 15s stays capped", 15_000L, AudioBridgeService.nextDiscoveryBackoffMs(15_000L));
         System.out.println("PASS testDiscoveryBackoffProgression");
     }
 
@@ -200,24 +199,24 @@ public class PowerAndUsbGuardTest {
             // 1. Fresh start from Mode.NONE -> muted must be false
             service.setMuted(true);
             service.startMode(Mode.WIFI);
-            waitUntil(() -> service.getCurrentMode() == Mode.WIFI, 2000, "Mode.WIFI should start");
-            assertTrue(!service.isMuted(), "Starting fresh from Mode.NONE must reset muted to false");
+            TestSupport.waitUntil(() -> service.getCurrentMode() == Mode.WIFI, 2000, "Mode.WIFI should start");
+            TestSupport.assertTrue("Starting fresh from Mode.NONE must reset muted to false", !service.isMuted());
 
             // 2. Mute during active session, then switch to Mode.WIFI_MIC -> muted must be preserved
             service.setMuted(true);
-            assertTrue(service.isMuted(), "Service should be muted before mode switch");
+            TestSupport.assertTrue("Service should be muted before mode switch", service.isMuted());
             service.startMode(Mode.WIFI_MIC);
-            waitUntil(() -> service.getCurrentMode() == Mode.WIFI_MIC, 2000, "Mode.WIFI_MIC should start");
-            assertTrue(service.isMuted(), "Switching from active Mode.WIFI to Mode.WIFI_MIC must preserve muted=true");
-            assertTrue(muteEvents.get(muteEvents.size() - 1), "Callback must be synced with muted=true");
+            TestSupport.waitUntil(() -> service.getCurrentMode() == Mode.WIFI_MIC, 2000, "Mode.WIFI_MIC should start");
+            TestSupport.assertTrue("Switching from active Mode.WIFI to Mode.WIFI_MIC must preserve muted=true", service.isMuted());
+            TestSupport.assertTrue("Callback must be synced with muted=true", muteEvents.get(muteEvents.size() - 1));
 
             // 3. Stop session (returns to Mode.NONE), then start fresh -> muted must reset to false
             service.stopBridge();
-            waitUntil(() -> service.getCurrentMode() == Mode.NONE, 2000, "stopBridge should return to Mode.NONE");
+            TestSupport.waitUntil(() -> service.getCurrentMode() == Mode.NONE, 2000, "stopBridge should return to Mode.NONE");
             service.startMode(Mode.WIFI);
-            waitUntil(() -> service.getCurrentMode() == Mode.WIFI, 2000, "Fresh Mode.WIFI should start");
-            assertTrue(!service.isMuted(), "Fresh start after Mode.NONE must reset muted to false");
-            assertTrue(!muteEvents.get(muteEvents.size() - 1), "Callback must be synced with muted=false");
+            TestSupport.waitUntil(() -> service.getCurrentMode() == Mode.WIFI, 2000, "Fresh Mode.WIFI should start");
+            TestSupport.assertTrue("Fresh start after Mode.NONE must reset muted to false", !service.isMuted());
+            TestSupport.assertTrue("Callback must be synced with muted=false", !muteEvents.get(muteEvents.size() - 1));
         } finally {
             service.onDestroy();
         }
@@ -270,27 +269,27 @@ public class PowerAndUsbGuardTest {
 
         try {
             service.startMode(Mode.BLUETOOTH);
-            assertTrue(stoppedLatch.await(3, TimeUnit.SECONDS),
-                    "onSessionStopped must fire after BT idle timeout");
-            assertTrue(stoppedModeRef.get() == Mode.BLUETOOTH,
-                    "onSessionStopped must report Mode.BLUETOOTH, got " + stoppedModeRef.get());
-            assertEquals("unbounded accept() must never be called",
+            TestSupport.assertTrue("onSessionStopped must fire after BT idle timeout",
+                    stoppedLatch.await(3, TimeUnit.SECONDS));
+            TestSupport.assertTrue("onSessionStopped must report Mode.BLUETOOTH, got " + stoppedModeRef.get(),
+                    stoppedModeRef.get() == Mode.BLUETOOTH);
+            TestSupport.assertEquals("unbounded accept() must never be called",
                     0L, serverSocket.acceptWithoutTimeoutCalls.get());
-            assertTrue(serverSocket.acceptWithTimeoutCalls.get() >= 4,
-                    "bounded accept(1000) should iterate until idle timeout, got "
-                            + serverSocket.acceptWithTimeoutCalls.get());
-            assertEquals("BT accept timeout ms",
+            TestSupport.assertTrue("bounded accept(1000) should iterate until idle timeout, got "
+                            + serverSocket.acceptWithTimeoutCalls.get(),
+                    serverSocket.acceptWithTimeoutCalls.get() >= 4);
+            TestSupport.assertEquals("BT accept timeout ms",
                     AudioBridgeService.BT_ACCEPT_TIMEOUT_MS, serverSocket.lastAcceptTimeoutMs.get());
-            assertTrue(service.testWakeLock.acquireCalls.get() >= 2,
-                    "WakeLock must be renewed inside BT accept loop (acquires="
-                            + service.testWakeLock.acquireCalls.get() + ")");
-            assertEquals("renewed BT WakeLock must remain bounded",
+            TestSupport.assertTrue("WakeLock must be renewed inside BT accept loop (acquires="
+                            + service.testWakeLock.acquireCalls.get() + ")",
+                    service.testWakeLock.acquireCalls.get() >= 2);
+            TestSupport.assertEquals("renewed BT WakeLock must remain bounded",
                     AudioBridgeService.WAKE_LOCK_TIMEOUT_MS, service.testWakeLock.lastAcquireTimeoutMs);
-            assertTrue(!service.testWakeLock.isHeld(), "wakeLock must be released on BT idle timeout");
-            assertTrue(service.stopForegroundCalls.get() >= 1,
-                    "stopForeground must be called on BT idle timeout");
-            assertTrue(service.getCurrentMode() == Mode.NONE,
-                    "currentMode must reset to Mode.NONE on BT idle timeout");
+            TestSupport.assertTrue("wakeLock must be released on BT idle timeout", !service.testWakeLock.isHeld());
+            TestSupport.assertTrue("stopForeground must be called on BT idle timeout",
+                    service.stopForegroundCalls.get() >= 1);
+            TestSupport.assertTrue("currentMode must reset to Mode.NONE on BT idle timeout",
+                    service.getCurrentMode() == Mode.NONE);
         } finally {
             service.onDestroy();
         }
@@ -328,24 +327,24 @@ public class PowerAndUsbGuardTest {
 
         try {
             service.startMode(Mode.WIFI);
-            assertTrue(errorLatch.await(3, TimeUnit.SECONDS),
-                    "onBridgeError must fire when runWifiLoop throws bind error");
-            assertTrue(receivedError.get() == BridgeError.NETWORK_BIND_FAILED,
-                    "Expected NETWORK_BIND_FAILED, got " + receivedError.get());
-            assertTrue(service.getLastFailedMode() == Mode.WIFI,
-                    "lastFailedMode must record Mode.WIFI for retry");
-            assertEquals("onSessionStopped must not fire after failSession", 0L, stoppedCount.get());
-            assertEquals("wakeLock acquire count", 1L, service.testWakeLock.acquireCalls.get());
-            assertEquals("wakeLock bounded timeout",
+            TestSupport.assertTrue("onBridgeError must fire when runWifiLoop throws bind error",
+                    errorLatch.await(3, TimeUnit.SECONDS));
+            TestSupport.assertTrue("Expected NETWORK_BIND_FAILED, got " + receivedError.get(),
+                    receivedError.get() == BridgeError.NETWORK_BIND_FAILED);
+            TestSupport.assertTrue("lastFailedMode must record Mode.WIFI for retry",
+                    service.getLastFailedMode() == Mode.WIFI);
+            TestSupport.assertEquals("onSessionStopped must not fire after failSession", 0L, stoppedCount.get());
+            TestSupport.assertEquals("wakeLock acquire count", 1L, service.testWakeLock.acquireCalls.get());
+            TestSupport.assertEquals("wakeLock bounded timeout",
                     AudioBridgeService.WAKE_LOCK_TIMEOUT_MS, service.testWakeLock.lastAcquireTimeoutMs);
-            assertTrue(!service.testWakeLock.isHeld(), "wakeLock must be released on Wi-Fi init error");
-            assertTrue(service.testWakeLock.releaseCalls.get() >= 1, "wakeLock.release() must be called");
-            assertEquals("wifiLock must never be acquired without peer", 0L, service.testWifiLock.acquireCalls.get());
-            assertTrue(!service.testWifiLock.isHeld(), "wifiLock must not be held on Wi-Fi init error");
-            assertTrue(service.stopForegroundCalls.get() >= 1,
-                    "stopForeground must be called on Wi-Fi init error");
-            assertTrue(service.getCurrentMode() == Mode.NONE,
-                    "currentMode must reset to Mode.NONE on Wi-Fi init error");
+            TestSupport.assertTrue("wakeLock must be released on Wi-Fi init error", !service.testWakeLock.isHeld());
+            TestSupport.assertTrue("wakeLock.release() must be called", service.testWakeLock.releaseCalls.get() >= 1);
+            TestSupport.assertEquals("wifiLock must never be acquired without peer", 0L, service.testWifiLock.acquireCalls.get());
+            TestSupport.assertTrue("wifiLock must not be held on Wi-Fi init error", !service.testWifiLock.isHeld());
+            TestSupport.assertTrue("stopForeground must be called on Wi-Fi init error",
+                    service.stopForegroundCalls.get() >= 1);
+            TestSupport.assertTrue("currentMode must reset to Mode.NONE on Wi-Fi init error",
+                    service.getCurrentMode() == Mode.NONE);
         } finally {
             service.onDestroy();
         }
@@ -379,7 +378,7 @@ public class PowerAndUsbGuardTest {
 
         try {
             service.startMode(Mode.WIFI);
-            waitUntil(() -> service.broadcastTimestamps.size() >= 1, 2000,
+            TestSupport.waitUntil(() -> service.broadcastTimestamps.size() >= 1, 2000,
                     "Initial discovery broadcast should be sent immediately");
 
             // Advance synthetic clock step-by-step and verify backoff intervals: 1s, 2s, 4s, 8s, 15s
@@ -389,45 +388,45 @@ public class PowerAndUsbGuardTest {
                 // Just before target: no new broadcast should be sent
                 service.fakeClockMs.set(target - 100L);
                 Thread.sleep(35);
-                assertEquals("no premature broadcast before " + target + "ms",
+                TestSupport.assertEquals("no premature broadcast before " + target + "ms",
                         i + 1, service.broadcastTimestamps.size());
 
                 // At target: next broadcast should be sent
                 service.fakeClockMs.set(target);
                 final int expectedCount = i + 2;
-                waitUntil(() -> service.broadcastTimestamps.size() >= expectedCount, 2000,
+                TestSupport.waitUntil(() -> service.broadcastTimestamps.size() >= expectedCount, 2000,
                         "Broadcast #" + expectedCount + " should fire at " + target + "ms");
             }
 
             // Verify no audio capture, no DSP, and no WifiLock while disconnected
-            assertEquals("AudioRecord must not be created while disconnected",
+            TestSupport.assertEquals("AudioRecord must not be created while disconnected",
                     0L, service.audioRecordCreateCalls.get());
-            assertEquals("processShortsToLeBytes must not be called while disconnected",
+            TestSupport.assertEquals("processShortsToLeBytes must not be called while disconnected",
                     0L, service.dspCalls.get());
-            assertEquals("wifiLock must not be acquired while disconnected",
+            TestSupport.assertEquals("wifiLock must not be acquired while disconnected",
                     0L, service.testWifiLock.acquireCalls.get());
-            assertTrue(!service.testWifiLock.isHeld(), "wifiLock must remain released while disconnected");
-            assertTrue(service.testWakeLock.isHeld(), "wakeLock should remain held while session is active");
+            TestSupport.assertTrue("wifiLock must remain released while disconnected", !service.testWifiLock.isHeld());
+            TestSupport.assertTrue("wakeLock should remain held while session is active", service.testWakeLock.isHeld());
 
             // Advance past WAKE_LOCK_RENEW_INTERVAL_MS (2 min) and verify bounded renewal
             service.fakeClockMs.set(AudioBridgeService.WAKE_LOCK_RENEW_INTERVAL_MS + 100L);
-            waitUntil(() -> service.testWakeLock.acquireCalls.get() >= 2, 2000,
+            TestSupport.waitUntil(() -> service.testWakeLock.acquireCalls.get() >= 2, 2000,
                     "wakeLock should be renewed while session remains active");
-            assertEquals("renewed wakeLock must remain bounded",
+            TestSupport.assertEquals("renewed wakeLock must remain bounded",
                     AudioBridgeService.WAKE_LOCK_TIMEOUT_MS, service.testWakeLock.lastAcquireTimeoutMs);
 
             // Advance past idle timeout -> session must stop cleanly
             service.fakeClockMs.set(130_500L);
-            assertTrue(stoppedLatch.await(3, TimeUnit.SECONDS),
-                    "onSessionStopped must fire after disconnected idle timeout");
-            assertTrue(stoppedModeRef.get() == Mode.WIFI,
-                    "onSessionStopped must report Mode.WIFI, got " + stoppedModeRef.get());
-            assertTrue(service.getCurrentMode() == Mode.NONE,
-                    "currentMode must reset to Mode.NONE after idle timeout");
-            assertTrue(!service.testWakeLock.isHeld(), "wakeLock must be released after idle timeout");
-            assertTrue(!service.testWifiLock.isHeld(), "wifiLock must not be held after idle timeout");
-            assertTrue(service.stopForegroundCalls.get() >= 1,
-                    "stopForeground must be called after idle timeout");
+            TestSupport.assertTrue("onSessionStopped must fire after disconnected idle timeout",
+                    stoppedLatch.await(3, TimeUnit.SECONDS));
+            TestSupport.assertTrue("onSessionStopped must report Mode.WIFI, got " + stoppedModeRef.get(),
+                    stoppedModeRef.get() == Mode.WIFI);
+            TestSupport.assertTrue("currentMode must reset to Mode.NONE after idle timeout",
+                    service.getCurrentMode() == Mode.NONE);
+            TestSupport.assertTrue("wakeLock must be released after idle timeout", !service.testWakeLock.isHeld());
+            TestSupport.assertTrue("wifiLock must not be held after idle timeout", !service.testWifiLock.isHeld());
+            TestSupport.assertTrue("stopForeground must be called after idle timeout",
+                    service.stopForegroundCalls.get() >= 1);
         } finally {
             service.onDestroy();
         }
@@ -437,17 +436,16 @@ public class PowerAndUsbGuardTest {
     private static void testWifiPeerSnapshotLockFreeFastPathAndLifecycle() throws Exception {
         TestableAudioBridgeService service = new TestableAudioBridgeService();
         try {
-            ((AtomicBoolean) getField(service, "running")).set(true);
-            ((AtomicInteger) getField(service, "sessionGen")).set(1);
-            setField(service, "currentMode", Mode.WIFI);
+            ((AtomicBoolean) TestSupport.getField(service, "running")).set(true);
+            ((AtomicInteger) TestSupport.getField(service, "sessionGen")).set(1);
+            TestSupport.setField(service, "currentMode", Mode.WIFI);
 
             InetAddress peer1 = InetAddress.getByAddress(new byte[]{10, 0, 0, 11});
             InetAddress peer1Copy = InetAddress.getByAddress(new byte[]{10, 0, 0, 11});
             InetAddress peer2 = InetAddress.getByAddress(new byte[]{10, 0, 0, 22});
 
-            assertTrue(getField(service, "wifiPeerSnapshot") == null,
-                    "wifiPeerSnapshot must start null");
-            assertEquals("wifiLock must not be acquired before peer connect",
+            TestSupport.assertTrue("wifiPeerSnapshot must start null", TestSupport.getField(service, "wifiPeerSnapshot") == null);
+            TestSupport.assertEquals("wifiLock must not be acquired before peer connect",
                     0L, service.testWifiLock.acquireCalls.get());
 
             // Initial connect enters slow path once, publishes snapshot, and acquires wifiLock once
@@ -455,22 +453,22 @@ public class PowerAndUsbGuardTest {
             service.onWifiPeerSeen(peer1, 20001, 1);
 
             AudioBridgeService.WifiPeerSnapshot snap =
-                    (AudioBridgeService.WifiPeerSnapshot) getField(service, "wifiPeerSnapshot");
-            assertTrue(snap != null && peer1.equals(snap.address) && snap.uplinkPort == 20001,
-                    "Initial connect must publish immutable WifiPeerSnapshot");
-            assertEquals("wifiLock must be acquired once on initial connect",
+                    (AudioBridgeService.WifiPeerSnapshot) TestSupport.getField(service, "wifiPeerSnapshot");
+            TestSupport.assertTrue("Initial connect must publish immutable WifiPeerSnapshot",
+                    snap != null && peer1.equals(snap.address) && snap.uplinkPort == 20001);
+            TestSupport.assertEquals("wifiLock must be acquired once on initial connect",
                     1L, service.testWifiLock.acquireCalls.get());
-            assertTrue(service.isConnected(), "Service must report connected after peer seen");
-            assertTrue(((AtomicBoolean) getField(service, "wifiLockAcquired")).get(),
-                    "wifiLockAcquired flag must be set after initial connect");
+            TestSupport.assertTrue("Service must report connected after peer seen", service.isConnected());
+            TestSupport.assertTrue("wifiLockAcquired flag must be set after initial connect",
+                    ((AtomicBoolean) TestSupport.getField(service, "wifiLockAcquired")).get());
 
             int isHeldBeforeSteadyState = service.testWifiLock.isHeldCalls.get();
 
             // Hold BOTH wifiPeerMonitor and lockStateMonitor on another thread.
             // If onWifiPeerSeen attempts to enter either monitor on the steady-state path,
             // it will block and fail this concurrency check.
-            Object wifiPeerMonitor = getField(service, "wifiPeerMonitor");
-            Object lockStateMonitor = getField(service, "lockStateMonitor");
+            Object wifiPeerMonitor = TestSupport.getField(service, "wifiPeerMonitor");
+            Object lockStateMonitor = TestSupport.getField(service, "lockStateMonitor");
             CountDownLatch monitorsHeld = new CountDownLatch(1);
             CountDownLatch releaseMonitors = new CountDownLatch(1);
             Thread holder = new Thread(() -> {
@@ -485,8 +483,8 @@ public class PowerAndUsbGuardTest {
             }, "test-monitor-holder");
             holder.setDaemon(true);
             holder.start();
-            assertTrue(monitorsHeld.await(2, TimeUnit.SECONDS),
-                    "Monitor holder thread must acquire both monitors");
+            TestSupport.assertTrue("Monitor holder thread must acquire both monitors",
+                    monitorsHeld.await(2, TimeUnit.SECONDS));
 
             try {
                 // Downlink steady-state packet (advertisedUplinkPort = -1) with equal address instance
@@ -498,10 +496,10 @@ public class PowerAndUsbGuardTest {
                 }, "test-fast-downlink");
                 t1.setDaemon(true);
                 t1.start();
-                assertTrue(downlinkDone.await(500, TimeUnit.MILLISECONDS),
-                        "Steady-state onWifiPeerSeen(downlink) must not acquire wifiPeerMonitor or lockStateMonitor");
-                assertEquals("lastWifiPeerSeenMs refreshed on lock-free downlink path",
-                        500L, ((Long) getField(service, "lastWifiPeerSeenMs")).longValue());
+                TestSupport.assertTrue("Steady-state onWifiPeerSeen(downlink) must not acquire wifiPeerMonitor or lockStateMonitor",
+                        downlinkDone.await(500, TimeUnit.MILLISECONDS));
+                TestSupport.assertEquals("lastWifiPeerSeenMs refreshed on lock-free downlink path",
+                        500L, ((Long) TestSupport.getField(service, "lastWifiPeerSeenMs")).longValue());
 
                 // Discovery steady-state packet with identical address and port
                 service.fakeClockMs.set(520L);
@@ -512,14 +510,14 @@ public class PowerAndUsbGuardTest {
                 }, "test-fast-discovery");
                 t2.setDaemon(true);
                 t2.start();
-                assertTrue(discoveryDone.await(500, TimeUnit.MILLISECONDS),
-                        "Steady-state onWifiPeerSeen(same port) must not acquire monitors");
-                assertEquals("lastWifiPeerSeenMs refreshed on lock-free discovery path",
-                        520L, ((Long) getField(service, "lastWifiPeerSeenMs")).longValue());
+                TestSupport.assertTrue("Steady-state onWifiPeerSeen(same port) must not acquire monitors",
+                        discoveryDone.await(500, TimeUnit.MILLISECONDS));
+                TestSupport.assertEquals("lastWifiPeerSeenMs refreshed on lock-free discovery path",
+                        520L, ((Long) TestSupport.getField(service, "lastWifiPeerSeenMs")).longValue());
 
-                assertEquals("Steady-state onWifiPeerSeen must make zero wifiLock.isHeld() calls",
+                TestSupport.assertEquals("Steady-state onWifiPeerSeen must make zero wifiLock.isHeld() calls",
                         isHeldBeforeSteadyState, service.testWifiLock.isHeldCalls.get());
-                assertEquals("Steady-state onWifiPeerSeen must not re-acquire wifiLock",
+                TestSupport.assertEquals("Steady-state onWifiPeerSeen must not re-acquire wifiLock",
                         1L, service.testWifiLock.acquireCalls.get());
             } finally {
                 releaseMonitors.countDown();
@@ -530,25 +528,25 @@ public class PowerAndUsbGuardTest {
             service.fakeClockMs.set(600L);
             service.onWifiPeerSeen(peer1, 20002, 1);
             AudioBridgeService.WifiPeerSnapshot updatedPortSnap =
-                    (AudioBridgeService.WifiPeerSnapshot) getField(service, "wifiPeerSnapshot");
-            assertTrue(updatedPortSnap != null
+                    (AudioBridgeService.WifiPeerSnapshot) TestSupport.getField(service, "wifiPeerSnapshot");
+            TestSupport.assertTrue("Port update must publish new WifiPeerSnapshot with updated port",
+                    updatedPortSnap != null
                             && peer1.equals(updatedPortSnap.address)
-                            && updatedPortSnap.uplinkPort == 20002,
-                    "Port update must publish new WifiPeerSnapshot with updated port");
-            assertEquals("Port update must not call wifiLock.isHeld() when already acquired",
+                            && updatedPortSnap.uplinkPort == 20002);
+            TestSupport.assertEquals("Port update must not call wifiLock.isHeld() when already acquired",
                     isHeldBeforeSteadyState, service.testWifiLock.isHeldCalls.get());
-            assertEquals("Port update must not re-acquire wifiLock",
+            TestSupport.assertEquals("Port update must not re-acquire wifiLock",
                     1L, service.testWifiLock.acquireCalls.get());
 
             // Address change with -1 port preserves previous uplinkPort
             service.fakeClockMs.set(620L);
             service.onWifiPeerSeen(peer2, -1, 1);
             AudioBridgeService.WifiPeerSnapshot updatedAddrSnap =
-                    (AudioBridgeService.WifiPeerSnapshot) getField(service, "wifiPeerSnapshot");
-            assertTrue(updatedAddrSnap != null
+                    (AudioBridgeService.WifiPeerSnapshot) TestSupport.getField(service, "wifiPeerSnapshot");
+            TestSupport.assertTrue("Address change with -1 port must preserve previous uplinkPort",
+                    updatedAddrSnap != null
                             && peer2.equals(updatedAddrSnap.address)
-                            && updatedAddrSnap.uplinkPort == 20002,
-                    "Address change with -1 port must preserve previous uplinkPort");
+                            && updatedAddrSnap.uplinkPort == 20002);
         } finally {
             service.onDestroy();
         }
@@ -567,10 +565,10 @@ public class PowerAndUsbGuardTest {
         pcPeerSocket.setSoTimeout(1000);
         try {
             service.startMode(Mode.WIFI);
-            waitUntil(() -> service.boundDownlinkPort.get() > 0 && service.testWakeLock.acquireCalls.get() == 1,
+            TestSupport.waitUntil(() -> service.boundDownlinkPort.get() > 0 && service.testWakeLock.acquireCalls.get() == 1,
                     2000, "Wi-Fi mode must bind downlink socket and acquire initial wakeLock");
 
-            int gen = ((AtomicInteger) getField(service, "sessionGen")).get();
+            int gen = ((AtomicInteger) TestSupport.getField(service, "sessionGen")).get();
             InetAddress loopback = InetAddress.getLoopbackAddress();
 
             // Connect peer with an active encrypted Wi-Fi session so uplink targets pcPeerSocket
@@ -579,18 +577,18 @@ public class PowerAndUsbGuardTest {
             byte[] pn = WifiCrypto.generateHandshakeNonce();
             WifiCrypto.Session watchSession = new WifiCrypto.Session(psk, wn, pn);
             WifiCrypto.Session pcSession = new WifiCrypto.Session(psk, wn, pn);
-            setField(service, "wifiCryptoSession", watchSession);
+            TestSupport.setField(service, "wifiCryptoSession", watchSession);
             service.fakeClockMs.set(1000L);
             service.onWifiPeerSeen(loopback, pcPeerSocket.getLocalPort(), gen);
-            waitUntil(() -> service.isConnected() && service.testWifiLock.acquireCalls.get() == 1,
+            TestSupport.waitUntil(() -> service.isConnected() && service.testWifiLock.acquireCalls.get() == 1,
                     2000, "Peer connect must acquire wifiLock once");
 
             // Confirm uplink is actively streaming encrypted frames to pcPeerSocket
             byte[] rxBuf = new byte[1024];
             DatagramPacket rxPkt = new DatagramPacket(rxBuf, rxBuf.length);
             pcPeerSocket.receive(rxPkt);
-            assertTrue(rxPkt.getLength() >= Protocol.WIFI_CRYPTO_MIN_PACKET_LEN,
-                    "Initial encrypted uplink packet should be received");
+            TestSupport.assertTrue("Initial encrypted uplink packet should be received",
+                    rxPkt.getLength() >= Protocol.WIFI_CRYPTO_MIN_PACKET_LEN);
 
             int isHeldAfterConnect = service.testWifiLock.isHeldCalls.get();
 
@@ -612,12 +610,12 @@ public class PowerAndUsbGuardTest {
                 long callStartNs = System.nanoTime();
                 service.maybeRenewWakeLock(gen);
                 long callElapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - callStartNs);
-                assertTrue(callElapsedMs < 50,
-                        "maybeRenewWakeLock must return immediately without waiting for wakeLock.acquire, took "
-                                + callElapsedMs + "ms");
+                TestSupport.assertTrue("maybeRenewWakeLock must return immediately without waiting for wakeLock.acquire, took "
+                                + callElapsedMs + "ms",
+                        callElapsedMs < 50);
 
-                assertTrue(acquireEntered.await(2, TimeUnit.SECONDS),
-                        "controlExecutor must enter blocked wakeLock.acquire(WAKE_LOCK_TIMEOUT_MS)");
+                TestSupport.assertTrue("controlExecutor must enter blocked wakeLock.acquire(WAKE_LOCK_TIMEOUT_MS)",
+                        acquireEntered.await(2, TimeUnit.SECONDS));
 
                 // Trigger duplicate calls while renewal is in flight: must be deduplicated by wakeLockRenewPending
                 for (int i = 0; i < 5; i++) {
@@ -634,14 +632,14 @@ public class PowerAndUsbGuardTest {
                     service.fakeClockMs.set(pktTime);
                     int downLen = pcSession.encryptDownlinkForTest(
                             Protocol.TYPE_HEARTBEAT, (byte) 0, (byte) 0, (byte) 16, i, null, 0, 0, downWire);
-                    assertTrue(downLen >= Protocol.WIFI_CRYPTO_MIN_PACKET_LEN,
-                            "Encrypted downlink heartbeat should be built");
+                    TestSupport.assertTrue("Encrypted downlink heartbeat should be built",
+                            downLen >= Protocol.WIFI_CRYPTO_MIN_PACKET_LEN);
                     DatagramPacket downDp = new DatagramPacket(downWire, downLen, loopback, downPort);
                     pcPeerSocket.send(downDp);
                     final long expectedTs = pktTime;
-                    waitUntil(() -> {
+                    TestSupport.waitUntil(() -> {
                         try {
-                            return ((Long) getField(service, "lastWifiPeerSeenMs")).longValue() >= expectedTs;
+                            return ((Long) TestSupport.getField(service, "lastWifiPeerSeenMs")).longValue() >= expectedTs;
                         } catch (Exception e) {
                             return false;
                         }
@@ -652,13 +650,13 @@ public class PowerAndUsbGuardTest {
                 for (int i = 0; i < 3; i++) {
                     rxPkt.setLength(rxBuf.length);
                     pcPeerSocket.receive(rxPkt);
-                    assertTrue(rxPkt.getLength() >= Protocol.WIFI_CRYPTO_MIN_PACKET_LEN,
-                            "runWifiLoop must keep sending uplink frames while wakeLock.acquire is blocked");
+                    TestSupport.assertTrue("runWifiLoop must keep sending uplink frames while wakeLock.acquire is blocked",
+                            rxPkt.getLength() >= Protocol.WIFI_CRYPTO_MIN_PACKET_LEN);
                 }
 
-                assertEquals("Steady-state Wi-Fi audio loops must make zero wifiLock.isHeld() calls",
+                TestSupport.assertEquals("Steady-state Wi-Fi audio loops must make zero wifiLock.isHeld() calls",
                         isHeldAfterConnect, service.testWifiLock.isHeldCalls.get());
-                assertEquals("Blocked wakeLock.acquire must still be in flight",
+                TestSupport.assertEquals("Blocked wakeLock.acquire must still be in flight",
                         1L, service.testWakeLock.acquireCalls.get());
             } finally {
                 service.testWakeLock.onAcquireHook = null;
@@ -666,23 +664,23 @@ public class PowerAndUsbGuardTest {
             }
 
             // Once unblocked, controlExecutor must finish the single bounded renewal
-            waitUntil(() -> service.testWakeLock.acquireCalls.get() == 2, 2000,
+            TestSupport.waitUntil(() -> service.testWakeLock.acquireCalls.get() == 2, 2000,
                     "controlExecutor must complete bounded wakeLock.acquire");
-            assertEquals("Offloaded wakeLock renewal must use bounded timeout",
+            TestSupport.assertEquals("Offloaded wakeLock renewal must use bounded timeout",
                     AudioBridgeService.WAKE_LOCK_TIMEOUT_MS, service.testWakeLock.lastAcquireTimeoutMs);
             Thread.sleep(40);
-            assertEquals("Duplicate maybeRenewWakeLock calls during in-flight renewal must be deduplicated",
+            TestSupport.assertEquals("Duplicate maybeRenewWakeLock calls during in-flight renewal must be deduplicated",
                     2L, service.testWakeLock.acquireCalls.get());
 
             // Peer timeout must release wifiLock and clear wifiLockAcquired; reconnect must re-acquire once
             service.fakeClockMs.addAndGet(service.wifiPeerTimeoutMs + 200L);
-            waitUntil(() -> !service.isConnected() && service.testWifiLock.releaseCalls.get() >= 1,
+            TestSupport.waitUntil(() -> !service.isConnected() && service.testWifiLock.releaseCalls.get() >= 1,
                     2000, "Peer timeout must disconnect and release wifiLock");
-            assertTrue(!((AtomicBoolean) getField(service, "wifiLockAcquired")).get(),
-                    "wifiLockAcquired must be cleared on peer timeout");
+            TestSupport.assertTrue("wifiLockAcquired must be cleared on peer timeout",
+                    !((AtomicBoolean) TestSupport.getField(service, "wifiLockAcquired")).get());
 
             service.onWifiPeerSeen(loopback, pcPeerSocket.getLocalPort(), gen);
-            waitUntil(() -> service.testWifiLock.acquireCalls.get() == 2, 2000,
+            TestSupport.waitUntil(() -> service.testWifiLock.acquireCalls.get() == 2, 2000,
                     "Reconnecting after peer timeout must re-acquire wifiLock once");
         } finally {
             pcPeerSocket.close();
@@ -699,12 +697,12 @@ public class PowerAndUsbGuardTest {
             service.wifiDiscoverySocketTimeoutMs = 20;
 
             service.startMode(Mode.WIFI);
-            waitUntil(() -> service.getCurrentMode() == Mode.WIFI && service.testWakeLock.acquireCalls.get() == 1,
+            TestSupport.waitUntil(() -> service.getCurrentMode() == Mode.WIFI && service.testWakeLock.acquireCalls.get() == 1,
                     2000, "Wi-Fi session should start with initial wakeLock");
-            int gen = ((AtomicInteger) getField(service, "sessionGen")).get();
+            int gen = ((AtomicInteger) TestSupport.getField(service, "sessionGen")).get();
 
             // Hold controlExecutor so queued renewal executes after the session is invalidated
-            ExecutorService exec = (ExecutorService) getField(service, "controlExecutor");
+            ExecutorService exec = (ExecutorService) TestSupport.getField(service, "controlExecutor");
             CountDownLatch blockerEntered = new CountDownLatch(1);
             CountDownLatch releaseBlocker = new CountDownLatch(1);
             exec.execute(() -> {
@@ -713,32 +711,32 @@ public class PowerAndUsbGuardTest {
                     releaseBlocker.await(3, TimeUnit.SECONDS);
                 } catch (InterruptedException ignored) {}
             });
-            assertTrue(blockerEntered.await(2, TimeUnit.SECONDS), "Blocker task should start");
+            TestSupport.assertTrue("Blocker task should start", blockerEntered.await(2, TimeUnit.SECONDS));
 
-            AtomicBoolean wakeLockRenewPending = (AtomicBoolean) getField(service, "wakeLockRenewPending");
+            AtomicBoolean wakeLockRenewPending = (AtomicBoolean) TestSupport.getField(service, "wakeLockRenewPending");
             service.fakeClockMs.set(AudioBridgeService.WAKE_LOCK_RENEW_INTERVAL_MS + 100L);
             service.maybeRenewWakeLock(gen);
-            assertTrue(wakeLockRenewPending.get(),
-                    "wakeLockRenewPending must be true while renewal is queued");
+            TestSupport.assertTrue("wakeLockRenewPending must be true while renewal is queued",
+                    wakeLockRenewPending.get());
 
             // Invalidate session and release wakeLock before queued renewal task runs
             service.failSession(gen, BridgeError.AUDIO_INIT_FAILED);
-            assertTrue(!service.testWakeLock.isHeld(), "wakeLock must be released on failSession");
+            TestSupport.assertTrue("wakeLock must be released on failSession", !service.testWakeLock.isHeld());
 
             releaseBlocker.countDown();
-            waitUntil(() -> !wakeLockRenewPending.get(),
+            TestSupport.waitUntil(() -> !wakeLockRenewPending.get(),
                     2000, "Queued stale renewal task must clear wakeLockRenewPending");
 
-            assertEquals("Stale offloaded renewal must never call wakeLock.acquire",
+            TestSupport.assertEquals("Stale offloaded renewal must never call wakeLock.acquire",
                     1L, service.testWakeLock.acquireCalls.get());
-            assertTrue(!service.testWakeLock.isHeld(),
-                    "Stale offloaded renewal must never re-acquire a released wakeLock");
+            TestSupport.assertTrue("Stale offloaded renewal must never re-acquire a released wakeLock",
+                    !service.testWakeLock.isHeld());
 
             // After onDestroy(), maybeRenewWakeLock must be a safe no-op (no RejectedExecutionException)
             service.onDestroy();
             service.maybeRenewWakeLock(gen);
-            assertTrue(!wakeLockRenewPending.get(),
-                    "Post-destroy maybeRenewWakeLock must leave wakeLockRenewPending=false");
+            TestSupport.assertTrue("Post-destroy maybeRenewWakeLock must leave wakeLockRenewPending=false",
+                    !wakeLockRenewPending.get());
         } finally {
             service.onDestroy();
         }
@@ -759,9 +757,9 @@ public class PowerAndUsbGuardTest {
         volatile boolean allowWifiAudioRecord = false;
 
         TestableAudioBridgeService() throws Exception {
-            setField(this, "wakeLock", testWakeLock);
-            setField(this, "wifiLock", testWifiLock);
-            setField(this, "audioManager", testAudioManager);
+            TestSupport.setField(this, "wakeLock", testWakeLock);
+            TestSupport.setField(this, "wifiLock", testWifiLock);
+            TestSupport.setField(this, "audioManager", testAudioManager);
         }
 
         @Override
@@ -826,64 +824,4 @@ public class PowerAndUsbGuardTest {
         }
     }
 
-    private interface Condition {
-        boolean check();
-    }
-
-    private static void waitUntil(Condition cond, long timeoutMs, String message) throws InterruptedException {
-        long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs);
-        while (!cond.check()) {
-            if (System.nanoTime() >= deadline) {
-                throw new AssertionError("Timed out waiting: " + message);
-            }
-            Thread.sleep(10);
-        }
-    }
-
-    private static void setField(Object target, String name, Object value) throws Exception {
-        Class<?> cls = target.getClass();
-        while (cls != null) {
-            try {
-                Field f = cls.getDeclaredField(name);
-                f.setAccessible(true);
-                f.set(target, value);
-                return;
-            } catch (NoSuchFieldException ignored) {
-                cls = cls.getSuperclass();
-            }
-        }
-        throw new NoSuchFieldException(name);
-    }
-
-    private static Object getField(Object target, String name) throws Exception {
-        Class<?> cls = target.getClass();
-        while (cls != null) {
-            try {
-                Field f = cls.getDeclaredField(name);
-                f.setAccessible(true);
-                return f.get(target);
-            } catch (NoSuchFieldException ignored) {
-                cls = cls.getSuperclass();
-            }
-        }
-        throw new NoSuchFieldException(name);
-    }
-
-    private static void assertTrue(boolean cond, String message) {
-        if (!cond) {
-            throw new AssertionError("Assertion failed: " + message);
-        }
-    }
-
-    private static void assertEquals(String name, long expected, long actual) {
-        if (expected != actual) {
-            throw new AssertionError(name + ": expected " + expected + ", got " + actual);
-        }
-    }
-
-    private static void assertFloatEquals(float expected, float actual, String message) {
-        if (Math.abs(expected - actual) > 0.0001f) {
-            throw new AssertionError(message + ": expected " + expected + ", got " + actual);
-        }
-    }
 }
