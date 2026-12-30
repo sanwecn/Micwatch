@@ -1031,6 +1031,19 @@ public:
         notifyStateChanged();
     }
 
+    /** Clears the non-blocking Wi-Fi discovery key mismatch hint immediately. */
+    void clearWifiKeyMismatch() {
+        bool cleared = false;
+        {
+            std::lock_guard<std::mutex> lk(wifiCryptoMtx_);
+            wifiMismatchTracker_.reset();
+            cleared = wifiKeyMismatch_.exchange(false, std::memory_order_acq_rel);
+        }
+        if (cleared) {
+            notifyStateChanged();
+        }
+    }
+
     bool sendStreamPacket(SOCKET s, uint8_t type, uint8_t flags, uint8_t byte4, uint8_t srKhz) {
         return sendStreamPacketWithPayload(s, type, flags, byte4, srKhz, nullptr, 0);
     }
@@ -1097,11 +1110,17 @@ public:
         st.lastDisconnectExpected = lastDisconnectExpected_.load(std::memory_order_acquire);
         {
             std::lock_guard<std::mutex> lk(wifiCryptoMtx_);
+            const uint64_t nowMs = GetTickCount64();
             bool paired = wifiPskReady_.load(std::memory_order_acquire);
+            if (wifiMismatchTracker_.expireIfNeeded(nowMs)) {
+                wifiKeyMismatch_.store(false, std::memory_order_release);
+            }
+            const bool mismatchActive = paired && wifiMismatchTracker_.isActive(nowMs);
+            wifiKeyMismatch_.store(mismatchActive, std::memory_order_release);
             st.wifiPaired = paired;
             st.wifiKeyIdHex = paired ? wifiPskFingerprint_ : L"";
             st.wifiKeySyncPending = paired && wifiKeySyncPending_.load(std::memory_order_acquire);
-            st.wifiKeyMismatch = paired && wifiKeyMismatch_.load(std::memory_order_acquire);
+            st.wifiKeyMismatch = mismatchActive;
         }
 
         StatusCopyInput in;
@@ -2547,14 +2566,14 @@ private:
                         bool newlyTriggered = false;
                         {
                             std::lock_guard<std::mutex> lk(wifiCryptoMtx_);
-                            mismatchActive = wifiMismatchTracker_.recordMismatch(GetTickCount64());
+                            mismatchActive = wifiMismatchTracker_.recordMismatch(peerAddr, GetTickCount64());
                             if (mismatchActive) {
                                 newlyTriggered = !wifiKeyMismatch_.exchange(true, std::memory_order_acq_rel);
                             }
                         }
                         if (mismatchActive) {
                             diag_.record(DiagSeverity::Warn, L"WIFI", L"WIFI_KEY_MISMATCH",
-                                         L"Watch discovery HMAC mismatch; plug USB to resync Wi-Fi key",
+                                         L"Watch discovery HMAC mismatch; resync Wi-Fi key via pairing code or USB",
                                          DiagRingBuffer::kDefaultRetryCooldownMs);
                             if (newlyTriggered) {
                                 notifyStateChanged();

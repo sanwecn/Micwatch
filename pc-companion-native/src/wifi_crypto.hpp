@@ -892,35 +892,75 @@ inline bool parseAndVerifyWifiWatchHello(const std::string& msg, const std::arra
 }
 
 /**
- * Throttles Wi-Fi discovery HMAC mismatch alerts to 2 failures within 5 seconds so stray or
- * spoofed single UDP packets do not trigger false warnings. Once triggered, stays active until reset().
+ * Tracks Wi-Fi discovery HMAC mismatch alerts per source IPv4 address (2 failures from the same
+ * source within 5 seconds) as a non-blocking diagnostic hint that auto-expires after a 15-second
+ * quiet window. Bounded to kMaxTrackedPeers so spoofed-source floods cannot grow memory unboundedly.
  */
 class WifiKeyMismatchTracker {
 public:
     static constexpr uint64_t kWindowMs = 5000ULL;
+    static constexpr uint64_t kExpireMs = 15000ULL;
+    static constexpr size_t kMaxTrackedPeers = 16;
 
-    /** Records an HMAC mismatch at nowMs. Returns true if mismatch state is now active. */
-    bool recordMismatch(uint64_t nowMs) {
-        if (hasLastMismatch_ && nowMs >= lastMismatchMs_ && (nowMs - lastMismatchMs_) <= kWindowMs) {
-            active_ = true;
+    /** Records an HMAC mismatch from sourceIpv4 at nowMs. Returns true if any mismatch hint is active. */
+    bool recordMismatch(uint32_t sourceIpv4, uint64_t nowMs) {
+        pruneExpired(nowMs);
+        auto it = std::find_if(peers_.begin(), peers_.end(),
+                               [sourceIpv4](const PeerEntry& entry) { return entry.sourceIpv4 == sourceIpv4; });
+        if (it != peers_.end()) {
+            if (nowMs >= it->lastMismatchMs && (nowMs - it->lastMismatchMs) <= kWindowMs) {
+                it->activeUntilMs = nowMs + kExpireMs;
+            }
+            it->lastMismatchMs = nowMs;
+        } else {
+            if (peers_.size() >= kMaxTrackedPeers) {
+                auto oldest =
+                    std::min_element(peers_.begin(), peers_.end(), [](const PeerEntry& a, const PeerEntry& b) {
+                        return a.lastMismatchMs < b.lastMismatchMs;
+                    });
+                if (oldest != peers_.end()) {
+                    peers_.erase(oldest);
+                }
+            }
+            peers_.push_back(PeerEntry{sourceIpv4, nowMs, 0ULL});
         }
-        lastMismatchMs_ = nowMs;
-        hasLastMismatch_ = true;
-        return active_;
+        return isActive(nowMs);
     }
 
-    void reset() {
-        hasLastMismatch_ = false;
-        lastMismatchMs_ = 0;
-        active_ = false;
+    /** Prunes expired peer entries. Returns true if active state transitioned from active to inactive. */
+    bool expireIfNeeded(uint64_t nowMs) {
+        bool hadActiveEntry = std::any_of(peers_.begin(), peers_.end(),
+                                          [](const PeerEntry& entry) { return entry.activeUntilMs > 0ULL; });
+        pruneExpired(nowMs);
+        return hadActiveEntry && !isActive(nowMs);
     }
 
-    bool isActive() const { return active_; }
+    void reset() { peers_.clear(); }
+
+    bool isActive(uint64_t nowMs) const {
+        return std::any_of(peers_.begin(), peers_.end(),
+                           [nowMs](const PeerEntry& entry) { return entry.activeUntilMs > nowMs; });
+    }
 
 private:
-    bool hasLastMismatch_ = false;
-    uint64_t lastMismatchMs_ = 0;
-    bool active_ = false;
+    struct PeerEntry {
+        uint32_t sourceIpv4 = 0;
+        uint64_t lastMismatchMs = 0;
+        uint64_t activeUntilMs = 0;
+    };
+
+    void pruneExpired(uint64_t nowMs) {
+        peers_.erase(std::remove_if(peers_.begin(), peers_.end(),
+                                    [nowMs](const PeerEntry& e) {
+                                        bool active = (e.activeUntilMs > nowMs);
+                                        bool recent =
+                                            (nowMs >= e.lastMismatchMs) && ((nowMs - e.lastMismatchMs) <= kWindowMs);
+                                        return !active && !recent;
+                                    }),
+                     peers_.end());
+    }
+
+    std::vector<PeerEntry> peers_;
 };
 
 class ReplayWindow {

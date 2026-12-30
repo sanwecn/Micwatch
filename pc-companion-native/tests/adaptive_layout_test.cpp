@@ -339,21 +339,21 @@ void testWifiKeyConfirmStateAndMismatchLayout() {
     // 5-second inline two-step confirmation policy
     nomi::WifiKeyConfirmState confirm;
     assert(!confirm.isAnyArmed(1000ULL));
-    assert(confirm.buttonLabel(nomi::WifiKeyConfirmAction::RotateKey, false, 1000ULL) == L"轮换密钥");
-    assert(confirm.buttonLabel(nomi::WifiKeyConfirmAction::Unpair, false, 1000ULL) == L"取消配对");
+    assert(confirm.buttonLabel(nomi::WifiKeyConfirmAction::RotateKey, 1000ULL) == L"轮换密钥");
+    assert(confirm.buttonLabel(nomi::WifiKeyConfirmAction::Unpair, 1000ULL) == L"取消配对");
 
     // First click arms RotateKey without confirming
     assert(!confirm.onActionClicked(nomi::WifiKeyConfirmAction::RotateKey, 1000ULL));
     assert(confirm.isArmed(nomi::WifiKeyConfirmAction::RotateKey, 1000ULL));
     assert(!confirm.isArmed(nomi::WifiKeyConfirmAction::Unpair, 1000ULL));
-    assert(confirm.buttonLabel(nomi::WifiKeyConfirmAction::RotateKey, false, 1000ULL) == L"无USB·确认(5s)");
-    assert(confirm.buttonLabel(nomi::WifiKeyConfirmAction::RotateKey, true, 2500ULL) == L"USB·确认(4s)");
+    assert(confirm.buttonLabel(nomi::WifiKeyConfirmAction::RotateKey, 1000ULL) == L"确认轮换 (5s)");
+    assert(confirm.buttonLabel(nomi::WifiKeyConfirmAction::RotateKey, 2500ULL) == L"确认轮换 (4s)");
 
     // Clicking Unpair while RotateKey is armed switches arming to Unpair without executing
     assert(!confirm.onActionClicked(nomi::WifiKeyConfirmAction::Unpair, 2500ULL));
     assert(confirm.isArmed(nomi::WifiKeyConfirmAction::Unpair, 2500ULL));
     assert(!confirm.isArmed(nomi::WifiKeyConfirmAction::RotateKey, 2500ULL));
-    assert(confirm.buttonLabel(nomi::WifiKeyConfirmAction::Unpair, false, 2500ULL) == L"无USB·取消(5s)");
+    assert(confirm.buttonLabel(nomi::WifiKeyConfirmAction::Unpair, 2500ULL) == L"确认取消 (5s)");
 
     // Second click on Unpair within 5s confirms and disarms
     assert(confirm.onActionClicked(nomi::WifiKeyConfirmAction::Unpair, 6000ULL));

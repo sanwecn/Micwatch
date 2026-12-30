@@ -264,8 +264,9 @@ public class WifiCryptoTest {
         assertTrue("malformed hex returns MALFORMED",
                 badHexVer.status == WifiCrypto.PcHelloStatus.MALFORMED && badHexVer.result == null);
 
-        // Live loopback test: 2 HMAC mismatches within 5s trigger BridgeError.WIFI_KEY_MISMATCH,
-        // while malformed packets and a single mismatch do not.
+        // Live loopback test: 2 HMAC mismatches from same source IP within 5s emit a non-blocking
+        // diagnostic hint that auto-expires after a quiet window, NEVER fails the session, and
+        // still allows the legitimate PC to connect immediately.
         final DatagramSocket watchDownSock = new DatagramSocket(0, InetAddress.getByName("127.0.0.1"));
         watchDownSock.setSoTimeout(100);
         final int watchDownPort = watchDownSock.getLocalPort();
@@ -275,14 +276,26 @@ public class WifiCryptoTest {
         final int watchDiscPort = watchDiscSock.getLocalPort();
 
         final DatagramSocket pcDiscSock = new DatagramSocket(0, InetAddress.getByName("127.0.0.1"));
+        pcDiscSock.setSoTimeout(1000);
         final BridgeError[] observedError = new BridgeError[]{null};
-        final boolean[] errorCleared = new boolean[]{false};
+        final boolean[] hintActive = new boolean[]{false};
+        final int[] hintFalseCount = new int[]{0};
 
         LoopbackToneAudioBridgeService service = new LoopbackToneAudioBridgeService(watchDownSock, watchDiscSock);
         service.wifiIdleTimeoutMs = 30_000L;
         service.wifiIdlePollMs = 20L;
         service.wifiDiscoverySocketTimeoutMs = 50;
+        service.wifiKeyMismatchExpireMs = 250L;
         service.setWifiPsk(pskA);
+
+        // Source-IP scoping: 1 mismatch from peer A + 1 mismatch from peer B must NOT activate hint
+        assertTrue("1st mismatch from peer A does not trigger", !service.recordWifiHmacMismatch("192.168.1.10", 1000L));
+        assertTrue("1st mismatch from different peer B does not aggregate with peer A",
+                !service.recordWifiHmacMismatch("192.168.1.11", 2000L));
+        assertTrue("2nd mismatch from peer A within 5s activates hint",
+                service.recordWifiHmacMismatch("192.168.1.10", 3000L));
+        service.resetWifiHmacMismatch();
+
         service.setCallback(new AudioBridgeService.BridgeCallback() {
             @Override
             public void onConnectionChanged(boolean connected) {}
@@ -295,8 +308,11 @@ public class WifiCryptoTest {
                 observedError[0] = error;
             }
             @Override
-            public void onBridgeErrorCleared() {
-                errorCleared[0] = true;
+            public void onWifiKeyMismatchHint(boolean active) {
+                hintActive[0] = active;
+                if (!active) {
+                    hintFalseCount[0]++;
+                }
             }
         });
 
@@ -305,30 +321,47 @@ public class WifiCryptoTest {
             waitUntil(() -> service.getCurrentMode() == Mode.WIFI, 2000, "Mode.WIFI should start");
 
             InetAddress loopback = InetAddress.getByName("127.0.0.1");
-            // Two malformed packets must NOT trigger WIFI_KEY_MISMATCH
+            // Two malformed packets must NOT trigger mismatch hint or error
             byte[] malformed = "NOMI_PC_HERE:19679:19680:v2:bad:bad".getBytes(StandardCharsets.UTF_8);
             pcDiscSock.send(new DatagramPacket(malformed, malformed.length, loopback, watchDiscPort));
             pcDiscSock.send(new DatagramPacket(malformed, malformed.length, loopback, watchDiscPort));
 
-            // One mismatched packet must NOT trigger WIFI_KEY_MISMATCH
+            // One mismatched packet must NOT trigger mismatch hint
             byte[] wrongHello = WifiCrypto.buildPcHello(pskB, 19679, watchDownPort, pcNonce, null)
                     .getBytes(StandardCharsets.UTF_8);
             pcDiscSock.send(new DatagramPacket(wrongHello, wrongHello.length, loopback, watchDiscPort));
-            Thread.sleep(150);
-            assertTrue("single mismatch must not trigger WIFI_KEY_MISMATCH", observedError[0] == null);
+            Thread.sleep(100);
+            assertTrue("single mismatch must not trigger hint", !hintActive[0]);
+            assertTrue("unauthenticated mismatch must never dispatch BridgeError", observedError[0] == null);
 
-            // Second mismatched packet within 5s MUST trigger BridgeError.WIFI_KEY_MISMATCH
+            // Second mismatched packet from SAME source IP within 5s triggers non-blocking hint WITHOUT failing session
             pcDiscSock.send(new DatagramPacket(wrongHello, wrongHello.length, loopback, watchDiscPort));
-            waitUntil(() -> observedError[0] == BridgeError.WIFI_KEY_MISMATCH, 2000,
-                    "2nd HMAC mismatch within 5s should dispatch WIFI_KEY_MISMATCH");
-            assertTrue("WIFI_KEY_MISMATCH primary action is Switch to USB",
-                    BridgeError.WIFI_KEY_MISMATCH.primaryActionLabel != null
-                            && BridgeError.WIFI_KEY_MISMATCH.primaryActionLabel.contains("USB"));
+            waitUntil(() -> hintActive[0], 2000,
+                    "2nd HMAC mismatch within 5s should emit non-blocking mismatch hint");
+            assertTrue("watch MUST remain in Mode.WIFI (no UDP DoS)", service.getCurrentMode() == Mode.WIFI);
+            assertTrue("unauthenticated mismatch must never call failSession/onBridgeError", observedError[0] == null);
 
-            // Syncing PSK clears WIFI_KEY_MISMATCH
-            service.setWifiPsk(pskB);
-            assertTrue("setWifiPsk clears active WIFI_KEY_MISMATCH", errorCleared[0]);
-            assertTrue("activeError is null after key sync", service.getActiveError() == null);
+            // After quiet window (250ms in test), hint auto-expires cleanly
+            waitUntil(() -> !service.isWifiKeyMismatchHintActive() && hintFalseCount[0] > 0, 2000,
+                    "mismatch hint should auto-expire after quiet window");
+            assertTrue("watch still listening in Mode.WIFI after hint expiry", service.getCurrentMode() == Mode.WIFI);
+
+            // Legitimate PC with matching pskA can still complete handshake immediately even after spoofed mismatches
+            pcDiscSock.send(new DatagramPacket(wrongHello, wrongHello.length, loopback, watchDiscPort));
+            pcDiscSock.send(new DatagramPacket(wrongHello, wrongHello.length, loopback, watchDiscPort));
+            waitUntil(service::isWifiKeyMismatchHintActive, 2000, "mismatch hint should re-activate");
+
+            String legitUnsolicited = WifiCrypto.buildPcHello(pskA, 19679, watchDownPort, pcNonce, null);
+            byte[] legitBytes = legitUnsolicited.getBytes(StandardCharsets.UTF_8);
+            pcDiscSock.send(new DatagramPacket(legitBytes, legitBytes.length, loopback, watchDiscPort));
+
+            byte[] discRxBuf = new byte[512];
+            DatagramPacket discRx = new DatagramPacket(discRxBuf, discRxBuf.length);
+            pcDiscSock.receive(discRx);
+            String watchHello = new String(discRx.getData(), 0, discRx.getLength(), StandardCharsets.UTF_8);
+            byte[] watchNonceReply = WifiCrypto.parseAndVerifyWatchHello(watchHello, pskA);
+            assertTrue("watch still responds to legitimate PC after mismatched broadcasts", watchNonceReply != null);
+            assertTrue("valid authenticated PC hello clears mismatch hint", !service.isWifiKeyMismatchHintActive());
         } finally {
             service.onDestroy();
             pcDiscSock.close();

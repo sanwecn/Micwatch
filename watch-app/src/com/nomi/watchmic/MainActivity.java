@@ -582,8 +582,6 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
             openAppSettings();
         } else if (error == BridgeError.BLUETOOTH_DISABLED) {
             requestEnableBluetooth();
-        } else if (error == BridgeError.WIFI_KEY_MISMATCH) {
-            enterMode(Mode.USB);
         } else if (activeMode != Mode.NONE) {
             enterMode(activeMode);
         } else {
@@ -804,6 +802,16 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
         runOnUiThread(() -> {
             if (nomiFaceView != null) {
                 nomiFaceView.setWifiDuplexActive(duplexActive);
+            }
+        });
+    }
+
+    @Override
+    public void onWifiKeyMismatchHint(boolean active) {
+        runOnUiThread(() -> {
+            if (isFinishing() || isDestroyed()) return;
+            if (active && (activeMode == Mode.WIFI || activeMode == Mode.WIFI_MIC) && nomiFaceView != null) {
+                nomiFaceView.showStatusBanner("密钥可能不匹配 · 请重新配对");
             }
         });
     }

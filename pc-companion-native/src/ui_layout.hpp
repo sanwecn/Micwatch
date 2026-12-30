@@ -501,16 +501,16 @@ public:
         return static_cast<int>((remMs + 999ULL) / 1000ULL);
     }
 
-    std::wstring buttonLabel(WifiKeyConfirmAction action, bool usbConnected, uint64_t nowMs) const {
+    std::wstring buttonLabel(WifiKeyConfirmAction action, uint64_t nowMs) const {
         if (!isArmed(action, nowMs)) {
             return (action == WifiKeyConfirmAction::RotateKey) ? L"轮换密钥" : L"取消配对";
         }
         int sec = remainingSeconds(nowMs);
-        std::wstring secStr = L"(" + std::to_wstring(sec) + L"s)";
+        std::wstring secStr = L" (" + std::to_wstring(sec) + L"s)";
         if (action == WifiKeyConfirmAction::RotateKey) {
-            return usbConnected ? (L"USB·确认" + secStr) : (L"无USB·确认" + secStr);
+            return L"确认轮换" + secStr;
         }
-        return usbConnected ? (L"USB·取消" + secStr) : (L"无USB·取消" + secStr);
+        return L"确认取消" + secStr;
     }
 
 private:
