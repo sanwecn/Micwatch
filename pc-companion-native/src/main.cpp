@@ -894,6 +894,7 @@ struct AppState {
     UINT layoutDpi = 96;
     nomi::ModePref layoutMode = nomi::ModePref::Auto;
     bool layoutDuplexActive = false;
+    bool layoutMonitorEnabled = false;
     nomi::SetupBannerState bannerState;
     bool lastBannerUsbPresent = false;
     nomi::WindowLayout currentLayout;
@@ -1239,7 +1240,7 @@ void applyManualWifiSettingsFromUi(AppState& app) {
 
     SetWindowTextW(app.edWifiIp, parsedIp.c_str());
     SetWindowTextW(app.edWifiPort, std::to_wstring(parsedPort).c_str());
-    setValidationHint(app, L"");
+    setValidationHint(app, nomi::formatWifiAppliedHint(parsedIp, parsedPort));
 
     applyWifiConfigToEngine(app);
     saveConfig(app);
@@ -1481,9 +1482,14 @@ bool isWindowOrChildFocused(HWND target, HWND focused) {
     return target != nullptr && focused != nullptr && (focused == target || IsChild(target, focused));
 }
 
+bool isLocalMonitorChecked(const AppState& app) {
+    return app.chkMonitor != nullptr && (SendMessageW(app.chkMonitor, BM_GETCHECK, 0, 0) == BST_CHECKED);
+}
+
 void applyAdaptiveLayout(AppState& app, bool force = false, const RECT* dpiSuggested = nullptr) {
     if (!app.hwnd) return;
     const bool duplex = app.lastStatus.duplexActive;
+    const bool monitorEnabled = isLocalMonitorChecked(app);
     const nomi::SetupBannerState nextBanner =
         nomi::computeSetupBannerState(app.config.mode, app.lastStatus.vbcableFound, app.lastStatus.adbMissing);
 
@@ -1491,7 +1497,8 @@ void applyAdaptiveLayout(AppState& app, bool force = false, const RECT* dpiSugge
     bool dpiChanged = (app.layoutDpi != app.dpi);
 
     if (!force && app.layoutInitialized && !dpiChanged && app.layoutMode == app.config.mode &&
-        app.layoutDuplexActive == duplex && app.bannerState == nextBanner) {
+        app.layoutDuplexActive == duplex && app.layoutMonitorEnabled == monitorEnabled &&
+        app.bannerState == nextBanner) {
         if (usbPresentChanged && app.uiVisible && !IsIconic(app.hwnd)) {
             app.lastBannerUsbPresent = app.lastStatus.usbHardwarePresent;
             RECT rBanner{scaleDpi(14, app.dpi), scaleDpi(app.currentLayout.bannerTop, app.dpi),
@@ -1502,11 +1509,12 @@ void applyAdaptiveLayout(AppState& app, bool force = false, const RECT* dpiSugge
         return;
     }
 
-    const nomi::WindowLayout layout = nomi::computeWindowLayout(app.config.mode, duplex, nextBanner);
+    const nomi::WindowLayout layout = nomi::computeWindowLayout(app.config.mode, duplex, nextBanner, monitorEnabled);
     app.layoutInitialized = true;
     app.layoutDpi = app.dpi;
     app.layoutMode = app.config.mode;
     app.layoutDuplexActive = duplex;
+    app.layoutMonitorEnabled = monitorEnabled;
     app.bannerState = nextBanner;
     app.lastBannerUsbPresent = app.lastStatus.usbHardwarePresent;
     app.currentLayout = layout;
@@ -1514,6 +1522,10 @@ void applyAdaptiveLayout(AppState& app, bool force = false, const RECT* dpiSugge
 
     if (dpiChanged) {
         updateControlFontsForDpi(app, app.dpi);
+    }
+
+    if (app.lblLoop) {
+        SetWindowTextW(app.lblLoop, nomi::loopDeviceLabel(layout.showSpeaker));
     }
 
     // Move keyboard focus to active mode radio before hiding any focused control
@@ -1542,10 +1554,13 @@ void applyAdaptiveLayout(AppState& app, bool force = false, const RECT* dpiSugge
                             isWindowOrChildFocused(app.btnWifiRotateKey, focused) ||
                             isWindowOrChildFocused(app.btnWifiUnpair, focused);
         }
-        if (!layout.showSpeaker) {
+        if (!layout.showLoopDevice) {
             hidingFocused = hidingFocused || isWindowOrChildFocused(app.cbLoop, focused) ||
-                            isWindowOrChildFocused(app.lblLoop, focused) ||
-                            isWindowOrChildFocused(app.slSpk, focused) || isWindowOrChildFocused(app.lblSpk, focused) ||
+                            isWindowOrChildFocused(app.lblLoop, focused);
+        }
+        if (!layout.showSpeaker) {
+            hidingFocused = hidingFocused || isWindowOrChildFocused(app.slSpk, focused) ||
+                            isWindowOrChildFocused(app.lblSpk, focused) ||
                             isWindowOrChildFocused(app.lblSpkVal, focused) ||
                             isWindowOrChildFocused(app.chkEcho, focused);
         }
@@ -1614,8 +1629,8 @@ void applyAdaptiveLayout(AppState& app, bool force = false, const RECT* dpiSugge
     place(app.lblOut, layout.lblOut, true);
     place(app.cbOut, layout.cbOut, true);
 
-    place(app.lblLoop, layout.lblLoop, layout.showSpeaker);
-    place(app.cbLoop, layout.cbLoop, layout.showSpeaker);
+    place(app.lblLoop, layout.lblLoop, layout.showLoopDevice);
+    place(app.cbLoop, layout.cbLoop, layout.showLoopDevice);
 
     place(app.lblBufferPreset, layout.lblBufferPreset, true);
     place(app.cbBufferPreset, layout.cbBufferPreset, true);
@@ -2207,40 +2222,21 @@ void drawStatusHeader(HDC hdc, const RECT& rc, AppState& app) {
         DrawTextW(mem, L"外放流", -1, &rSpkLbl, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
     }
 
-    // Footer line inside card (priority: error > validation hint > Wi-Fi error > monitor suppressed > output paused > no VB-Cable > plain ready)
+    // Footer line inside card (priority: validation hint > plain diagnostic error > Wi-Fi error > monitor suppressed >
+    // output paused > no VB-Cable > plain ready)
     int footY = showSpeakerMeter ? 123 : 104;
     RECT rFoot{scaleDpi(132, dpi), scaleDpi(footY, dpi), w - scaleDpi(26, dpi), scaleDpi(footY + 17, dpi)};
     bool showValidationHint = !app.validationHint.empty() && GetTickCount64() < app.validationHintUntilMs;
+    const nomi::StatusFooterDisplay footer = nomi::resolveStatusFooter(st, app.validationHint, showValidationHint);
 
-    if (!st.errorCode.empty()) {
-        SetTextColor(mem, static_cast<COLORREF>(theme.err));
-        std::wstring errLine = L"错误: " + st.errorCode;
-        if (!st.errorSummary.empty()) {
-            errLine += L" (" + st.errorSummary + L")";
-        }
-        DrawTextW(mem, errLine.c_str(), -1, &rFoot, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-    } else if (showValidationHint) {
-        SetTextColor(mem, static_cast<COLORREF>(theme.warn));
-        DrawTextW(mem, app.validationHint.c_str(), -1, &rFoot, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-    } else if (!st.wifiError.empty()) {
-        SetTextColor(mem, static_cast<COLORREF>(theme.warn));
-        DrawTextW(mem, st.wifiError.c_str(), -1, &rFoot, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-    } else if (st.localMonitorActive && st.localMonitorSuppressed) {
-        SetTextColor(mem, static_cast<COLORREF>(theme.warn));
-        DrawTextW(mem, L"提示: 监听设备与虚拟麦输出相同，已暂停本机监听", -1, &rFoot,
-                  DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-    } else if (st.outputPaused) {
-        SetTextColor(mem, static_cast<COLORREF>(theme.warn));
-        DrawTextW(mem, L"已暂停扬声器输出以防止啸叫，请先完成下方环境准备", -1, &rFoot,
-                  DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-    } else if (!st.vbcableFound) {
-        SetTextColor(mem, static_cast<COLORREF>(theme.warn));
-        DrawTextW(mem, L"提示: 未安装 VB-Cable，当前已手动输出到物理设备", -1, &rFoot,
-                  DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-    } else {
-        SetTextColor(mem, static_cast<COLORREF>(theme.subText));
-        DrawTextW(mem, L"虚拟麦克风已就绪", -1, &rFoot, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    COLORREF footerColor = static_cast<COLORREF>(theme.subText);
+    if (footer.tone == nomi::StatusFooterTone::Error) {
+        footerColor = static_cast<COLORREF>(theme.err);
+    } else if (footer.tone == nomi::StatusFooterTone::Warning) {
+        footerColor = static_cast<COLORREF>(theme.warn);
     }
+    SetTextColor(mem, footerColor);
+    DrawTextW(mem, footer.text.c_str(), -1, &rFoot, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
     BitBlt(hdc, 0, 0, w, h, mem, 0, 0, SRCCOPY);
     if (oldFont && oldFont != HGDI_ERROR) SelectObject(mem, oldFont);
@@ -2464,7 +2460,7 @@ void createUiControls(HWND hwnd, AppState& app) {
     app.rbAuto = mkButton(ID_RADIO_AUTO, L"自动", WS_CHILD | WS_VISIBLE | WS_GROUP | WS_TABSTOP | BS_AUTORADIOBUTTON);
     app.rbUsb = mkButton(ID_RADIO_USB, L"USB 有线", WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON);
     app.rbWifi = mkButton(ID_RADIO_WIFI, L"Wi-Fi 项链", WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON);
-    app.rbWifiMic = mkButton(ID_RADIO_WIFI_MIC, L"Wi-Fi 无外放", WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON);
+    app.rbWifiMic = mkButton(ID_RADIO_WIFI_MIC, L"Wi-Fi 纯麦", WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON);
     app.rbBt = mkButton(ID_RADIO_BT, L"蓝牙纯麦", WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON);
 
     SendMessageW(getActiveModeRadio(app), BM_SETCHECK, BST_CHECKED, 0);
@@ -3211,6 +3207,15 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             if (app->bannerState.visible && ps.rcPaint.bottom > headerBottom) {
                 drawSetupBanner(hdc, rc, *app);
             }
+            if (app->currentLayout.showMonitorAccent && ps.rcPaint.bottom > headerBottom) {
+                const int barX = scaleDpi(12, app->dpi);
+                const int barW = std::max(2, scaleDpi(2, app->dpi));
+                const int barTop = scaleDpi(app->currentLayout.cbLoop.y + 2, app->dpi);
+                const int barBottom = scaleDpi(app->currentLayout.cbLoop.y + nomi::kComboVisualHeight - 2, app->dpi);
+                RECT rAccent{barX, barTop, barX + barW, barBottom};
+                SetDCBrushColor(hdc, static_cast<COLORREF>(app->theme.accent));
+                FillRect(hdc, &rAccent, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+            }
         }
         EndPaint(hwnd, &ps);
         return 0;
@@ -3326,6 +3331,15 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         }
 
         switch (id) {
+        case IDOK: {
+            HWND focused = GetFocus();
+            if (app->currentLayout.showWifi &&
+                (isWindowOrChildFocused(app->edWifiIp, focused) || isWindowOrChildFocused(app->edWifiPort, focused))) {
+                applyManualWifiSettingsFromUi(*app);
+            }
+            break;
+        }
+
         case ID_COMBO_OUT:
             if (code == CBN_SELCHANGE) {
                 int sel = static_cast<int>(SendMessageW(app->cbOut, CB_GETCURSEL, 0, 0));
@@ -3352,7 +3366,11 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     app->activeLoopbackId = app->loopbacks[sel].id;
                     app->config.loopbackDeviceId = app->loopbacks[sel].id;
                     app->engine.setLoopbackDevice(app->loopbacks[sel].id);
+                    if (isLocalMonitorChecked(*app)) {
+                        app->engine.setLocalMonitor(true, app->activeLoopbackId);
+                    }
                     saveConfig(*app);
+                    syncUiFromStatus(*app, true);
                 }
             }
             break;
@@ -3452,6 +3470,8 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             if (code == BN_CLICKED) {
                 bool en = (SendMessageW(app->chkMonitor, BM_GETCHECK, 0, 0) == BST_CHECKED);
                 app->engine.setLocalMonitor(en, app->activeLoopbackId);
+                applyAdaptiveLayout(*app);
+                syncUiFromStatus(*app, true);
             }
             break;
 

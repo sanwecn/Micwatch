@@ -42,12 +42,21 @@ public class GestureHintLogicTest {
         assertEquals("Wi-Fi duplex mode adapts crown label to volume",
                 "双击静音 · 长按退出 · 表冠调音量",
                 NomiFaceView.getGestureHintText(Mode.WIFI));
+        assertEquals("Wi-Fi mode with active duplex adapts crown label to volume",
+                "双击静音 · 长按退出 · 表冠调音量",
+                NomiFaceView.getGestureHintText(Mode.WIFI, true));
+        assertEquals("Wi-Fi mode with inactive duplex adapts crown label to gain",
+                "双击静音 · 长按退出 · 表冠调增益",
+                NomiFaceView.getGestureHintText(Mode.WIFI, false));
         assertEquals("USB mode adapts crown label to gain",
                 "双击静音 · 长按退出 · 表冠调增益",
                 NomiFaceView.getGestureHintText(Mode.USB));
         assertEquals("Wi-Fi mic-only mode adapts crown label to gain",
                 "双击静音 · 长按退出 · 表冠调增益",
                 NomiFaceView.getGestureHintText(Mode.WIFI_MIC));
+        assertEquals("Wi-Fi mic-only mode ignores duplex flag for hint",
+                "双击静音 · 长按退出 · 表冠调增益",
+                NomiFaceView.getGestureHintText(Mode.WIFI_MIC, true));
         assertEquals("Bluetooth mode adapts crown label to gain",
                 "双击静音 · 长按退出 · 表冠调增益",
                 NomiFaceView.getGestureHintText(Mode.BLUETOOTH));
