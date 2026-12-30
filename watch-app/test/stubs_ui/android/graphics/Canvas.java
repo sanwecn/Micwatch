@@ -34,6 +34,8 @@ public class Canvas {
 
     private final Bitmap targetBitmap;
     public final List<DrawOp> ops = new ArrayList<>();
+    public final List<float[]> concats = new ArrayList<>();
+    public final List<Float> rotations = new ArrayList<>();
     public int width = 368;
     public int height = 448;
 
@@ -56,9 +58,17 @@ public class Canvas {
     public int save() { return 0; }
     public void restore() {}
     public void translate(float dx, float dy) {}
-    public void rotate(float degrees) {}
+    public void rotate(float degrees) {
+        rotations.add(degrees);
+    }
     public void scale(float sx, float sy) {}
-    public void concat(Matrix matrix) {}
+    public void concat(Matrix matrix) {
+        if (matrix != null) {
+            float[] copy = new float[9];
+            System.arraycopy(matrix.values, 0, copy, 0, 9);
+            concats.add(copy);
+        }
+    }
 
     public void drawBitmap(Bitmap bitmap, float left, float top, Paint paint) {
         ops.add(new DrawOp("bitmap", bitmap, paint, null));

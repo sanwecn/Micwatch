@@ -416,6 +416,59 @@ void testUpsampler3xSpectrumAndThd() {
     std::printf("[PASS] Upsampler3x symmetry, uniform 1/3 phase spacing, and 16kHz sine THD+N\n");
 }
 
+void testDeterministicOutput() {
+    constexpr size_t kFrames = 60;
+    constexpr size_t kFrameSize = 480;
+    constexpr size_t kTotalSamples = kFrames * kFrameSize;
+
+    SimpleRng rng;
+    std::vector<int16_t> fixture(kTotalSamples, 0);
+    for (size_t n = 0; n < kTotalSamples; ++n) {
+        const float t = static_cast<float>(n) / 48000.0f;
+        const float speech =
+            (n >= 20 * kFrameSize)
+                ? (0.24f * std::sin(2.0f * kPi * 180.0f * t) + 0.14f * std::sin(2.0f * kPi * 360.0f * t))
+                : 0.0f;
+        const float noise = 0.05f * rng.nextUniform();
+        const float mixed = std::clamp(speech + noise, -0.98f, 0.98f);
+        fixture[n] = static_cast<int16_t>(mixed * 32767.0f);
+    }
+
+    auto runOnce = [&](nomi::RnnoiseDenoiser& denoiser) {
+        std::vector<float> out(kTotalSamples, 0.0f);
+        uint32_t outRate = 0;
+        for (size_t f = 0; f < kFrames; ++f) {
+            const size_t produced = denoiser.processPcm16(fixture.data() + f * kFrameSize, kFrameSize, 48000,
+                                                          out.data() + f * kFrameSize, kFrameSize, outRate);
+            assert(produced == kFrameSize);
+            assert(outRate == 48000);
+        }
+        return out;
+    };
+
+    nomi::RnnoiseDenoiser denoiserA;
+    const std::vector<float> run1 = runOnce(denoiserA);
+    denoiserA.reset();
+    const std::vector<float> run2 = runOnce(denoiserA);
+
+    nomi::RnnoiseDenoiser denoiserB;
+    const std::vector<float> run3 = runOnce(denoiserB);
+
+    for (size_t i = 0; i < kTotalSamples; ++i) {
+        assert(std::isfinite(run1[i]));
+        assert(run1[i] == run2[i]);
+        assert(run1[i] == run3[i]);
+    }
+
+    const float noiseRms = computeRms(run1.data() + 10 * kFrameSize, 10 * kFrameSize);
+    const float speechRms = computeRms(run1.data() + 30 * kFrameSize, 30 * kFrameSize);
+    assert(noiseRms < 0.02f);
+    assert(speechRms > 0.10f);
+
+    std::printf("[INFO] Deterministic output check: noiseRms=%.5f, speechRms=%.5f\n", noiseRms, speechRms);
+    std::printf("[PASS] Deterministic RNNoise output across reset and fresh instances\n");
+}
+
 void testRealTimeCpuOverhead() {
     nomi::RnnoiseDenoiser denoiser;
     int16_t pcm[480]{};
@@ -450,6 +503,7 @@ int main() {
     testUpsampler3xSpectrumAndThd();
     testSpeechPlusNoiseAndClicksAttenuation();
     testSteadyStateRingBufferZeroDrops();
+    testDeterministicOutput();
     testRealTimeCpuOverhead();
     std::printf("ALL RNNOISE DENOISER TESTS PASSED\n");
     return 0;

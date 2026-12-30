@@ -2,14 +2,15 @@ package com.nomi.watchmic;
 
 import android.content.Context;
 import android.graphics.Color;
+import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
 import android.util.DisplayMetrics;
-import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
 import android.view.WindowInsets;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
+import android.widget.TextView;
 
 /**
  * Shared Wear OS monochrome OLED overlay base class handling root container setup,
@@ -34,14 +35,38 @@ abstract class WatchOverlayView extends LinearLayout {
     private final float baseHorizDp;
     private final float baseTopDp;
     private final float baseBottomDp;
+    private final float density;
+    private final int focusStrokeSelectedPx;
+    private final int focusStrokeNormalPx;
     private boolean isScreenRound;
     private int bottomChinInsetPx = 0;
+    private View pendingScrollTarget;
+    private final Runnable scrollToTargetRunnable = new Runnable() {
+        @Override
+        public void run() {
+            View target = pendingScrollTarget;
+            pendingScrollTarget = null;
+            if (scrollView == null || target == null) return;
+            int viewportHeight = scrollView.getHeight()
+                    - scrollView.getPaddingTop()
+                    - scrollView.getPaddingBottom();
+            if (viewportHeight <= 0) return;
+            int itemCenter = (target.getTop() + target.getBottom()) / 2;
+            int targetScrollY = Math.max(0, itemCenter - viewportHeight / 2);
+            scrollView.smoothScrollTo(0, targetScrollY);
+        }
+    };
 
     WatchOverlayView(Context context, float baseHorizDp, float baseTopDp, float baseBottomDp) {
         super(context);
         this.baseHorizDp = baseHorizDp;
         this.baseTopDp = baseTopDp;
         this.baseBottomDp = baseBottomDp;
+
+        DisplayMetrics dm = getResources().getDisplayMetrics();
+        this.density = dm.density;
+        this.focusStrokeSelectedPx = Math.max(2, dp(1.5f));
+        this.focusStrokeNormalPx = Math.max(1, dp(0.75f));
 
         setOrientation(VERTICAL);
         setBackgroundColor(Color.BLACK);
@@ -62,17 +87,15 @@ abstract class WatchOverlayView extends LinearLayout {
                 LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT));
         addView(scrollView, new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
 
-        DisplayMetrics dm = getResources().getDisplayMetrics();
         updateSafePadding(dm.widthPixels, dm.heightPixels);
     }
 
     protected float dpF(float dp) {
-        return TypedValue.applyDimension(
-                TypedValue.COMPLEX_UNIT_DIP, dp, getResources().getDisplayMetrics());
+        return dp * density;
     }
 
     protected int dp(float dp) {
-        return Math.round(dpF(dp));
+        return Math.round(dp * density);
     }
 
     static int[] computeSafePadding(
@@ -151,29 +174,60 @@ abstract class WatchOverlayView extends LinearLayout {
         }
     }
 
+    @Override
+    protected void onDetachedFromWindow() {
+        pendingScrollTarget = null;
+        if (scrollView != null) {
+            scrollView.removeCallbacks(scrollToTargetRunnable);
+        }
+        super.onDetachedFromWindow();
+    }
+
     protected void scrollTargetIntoView(final View target) {
         if (scrollView == null || target == null) return;
-        scrollView.post(new Runnable() {
-            @Override
-            public void run() {
-                int viewportHeight = scrollView.getHeight()
-                        - scrollView.getPaddingTop()
-                        - scrollView.getPaddingBottom();
-                if (viewportHeight <= 0) return;
-                int itemCenter = (target.getTop() + target.getBottom()) / 2;
-                int targetScrollY = Math.max(0, itemCenter - viewportHeight / 2);
-                scrollView.smoothScrollTo(0, targetScrollY);
-            }
-        });
+        pendingScrollTarget = target;
+        scrollView.removeCallbacks(scrollToTargetRunnable);
+        scrollView.post(scrollToTargetRunnable);
+    }
+
+    protected void applyRoundedBackground(
+            View target, float cornerRadiusDp, int fillColor, int strokeWidthPx, int strokeColor) {
+        if (target == null) return;
+        Drawable existing = target.getBackground();
+        GradientDrawable gd;
+        boolean attached;
+        if (existing instanceof GradientDrawable) {
+            gd = (GradientDrawable) existing;
+            attached = true;
+        } else {
+            gd = new GradientDrawable();
+            gd.setCornerRadius(dpF(cornerRadiusDp));
+            attached = false;
+        }
+        gd.setColor(fillColor);
+        gd.setStroke(strokeWidthPx, strokeColor);
+        if (!attached) {
+            target.setBackground(gd);
+        }
     }
 
     protected void applyFocusBackground(View target, float cornerRadiusDp, boolean selected) {
-        if (target == null) return;
-        GradientDrawable gd = new GradientDrawable();
-        gd.setCornerRadius(dpF(cornerRadiusDp));
-        gd.setColor(CARD_BG);
-        int strokeWidthPx = selected ? Math.max(2, dp(1.5f)) : Math.max(1, dp(0.75f));
-        gd.setStroke(strokeWidthPx, selected ? CARD_SEL_STROKE : CARD_STROKE);
-        target.setBackground(gd);
+        applyRoundedBackground(
+                target,
+                cornerRadiusDp,
+                CARD_BG,
+                selected ? focusStrokeSelectedPx : focusStrokeNormalPx,
+                selected ? CARD_SEL_STROKE : CARD_STROKE);
+    }
+
+    protected static void setTextIfChanged(TextView tv, CharSequence text) {
+        if (tv == null) return;
+        CharSequence current = tv.getText();
+        String curStr = current != null ? current.toString() : null;
+        String newStr = text != null ? text.toString() : null;
+        if (curStr == null ? newStr == null : curStr.equals(newStr)) {
+            return;
+        }
+        tv.setText(text);
     }
 }

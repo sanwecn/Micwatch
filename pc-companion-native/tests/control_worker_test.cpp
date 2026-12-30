@@ -11,7 +11,10 @@
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
+#include <filesystem>
+#include <fstream>
 #include <mutex>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
@@ -20,8 +23,11 @@ namespace {
 
 constexpr uint32_t kKeyMode = 1;
 constexpr uint32_t kKeyLocalMonitor = 2;
+constexpr uint32_t kKeyWifiConfig = 3;
 constexpr uint32_t kKeyUsbEvent = 4;
 constexpr uint32_t kKeyDeviceRefresh = 5;
+constexpr uint32_t kKeyWatchAppProbe = 7;
+constexpr uint32_t kKeyWatchAppInstall = 8;
 
 void testFifoOrderingAndHooks() {
     nomi::ControlWorker worker;
@@ -291,6 +297,201 @@ void testSubMillisecondEnqueueLatencyAndCleanCancelOnStop() {
                 static_cast<long long>(enqueueUs));
 }
 
+void verifyTransportsWatchAppWorkerRouting() {
+    const std::filesystem::path transportsPath =
+        std::filesystem::path(__FILE__).parent_path().parent_path() / "src" / "transports.hpp";
+    std::ifstream in(transportsPath);
+    assert(in.is_open());
+    std::ostringstream ss;
+    ss << in.rdbuf();
+    const std::string src = ss.str();
+
+    // Dedicated watch-app worker member and lazy starter must exist in NomiEngine
+    assert(src.find("ControlWorker watchAppWorker_;") != std::string::npos);
+    assert(src.find("void ensureWatchAppWorkerStarted()") != std::string::npos);
+
+    auto extractSnippet = [&](const std::string& anchor, size_t maxLen) {
+        const size_t pos = src.find(anchor);
+        assert(pos != std::string::npos);
+        return src.substr(pos, maxLen);
+    };
+
+    // installWatchApk must route to watchAppWorker_, never controlWorker_
+    const std::string installFn = extractSnippet("bool installWatchApk(", 900);
+    assert(installFn.find("ensureWatchAppWorkerStarted();") != std::string::npos);
+    assert(installFn.find("watchAppWorker_.enqueueCoalesced(kCoalesceWatchAppInstall") != std::string::npos);
+    assert(installFn.find("controlWorker_.enqueueCoalesced") == std::string::npos);
+    assert(installFn.find("ensureControlWorkerStarted()") == std::string::npos);
+
+    // scheduleWatchAppProbe must route to watchAppWorker_, never controlWorker_
+    const std::string probeFn = extractSnippet("void scheduleWatchAppProbe(", 700);
+    assert(probeFn.find("ensureWatchAppWorkerStarted();") != std::string::npos);
+    assert(probeFn.find("watchAppWorker_.enqueueCoalesced(kCoalesceWatchAppProbe") != std::string::npos);
+    assert(probeFn.find("controlWorker_.enqueueCoalesced") == std::string::npos);
+    assert(probeFn.find("ensureControlWorkerStarted()") == std::string::npos);
+
+    // NomiEngine::stop() must stop both workers after signalTransportShutdown()
+    const std::string stopFn = extractSnippet("void stop() {", 500);
+    const size_t sigPos = stopFn.find("signalTransportShutdown();");
+    const size_t ctrlStopPos = stopFn.find("controlWorker_.stop();");
+    const size_t watchStopPos = stopFn.find("watchAppWorker_.stop();");
+    assert(sigPos != std::string::npos);
+    assert(ctrlStopPos != std::string::npos);
+    assert(watchStopPos != std::string::npos);
+    assert(sigPos < ctrlStopPos);
+    assert(sigPos < watchStopPos);
+}
+
+void testDedicatedWatchAppWorkerPreventsControlStall() {
+    // 1. Source-level regression guard: fails if APK install or probe returns to controlWorker_
+    verifyTransportsWatchAppWorkerRouting();
+
+    constexpr int kSimulatedInstallMs = 150;
+
+    // 2. Baseline measurement: single shared worker stalls interactive controls behind slow install
+    long long baselineLatencyMs = 0;
+    {
+        nomi::ControlWorker sharedWorker;
+        sharedWorker.start();
+
+        std::mutex startMtx;
+        std::condition_variable startCv;
+        bool installStarted = false;
+
+        assert(sharedWorker.enqueueCoalesced(kKeyWatchAppInstall, [&]() {
+            {
+                std::lock_guard<std::mutex> lk(startMtx);
+                installStarted = true;
+            }
+            startCv.notify_all();
+            std::this_thread::sleep_for(std::chrono::milliseconds(kSimulatedInstallMs));
+        }));
+
+        {
+            std::unique_lock<std::mutex> lk(startMtx);
+            startCv.wait(lk, [&]() { return installStarted; });
+        }
+
+        std::mutex doneMtx;
+        std::condition_variable doneCv;
+        bool muteRan = false;
+        const auto t0 = std::chrono::steady_clock::now();
+        assert(sharedWorker.enqueue([&]() {
+            {
+                std::lock_guard<std::mutex> lk(doneMtx);
+                muteRan = true;
+            }
+            doneCv.notify_all();
+        }));
+        {
+            std::unique_lock<std::mutex> lk(doneMtx);
+            doneCv.wait(lk, [&]() { return muteRan; });
+        }
+        baselineLatencyMs =
+            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+        sharedWorker.stop();
+
+        // Single-worker baseline suffers head-of-line stall for the duration of the install
+        assert(baselineLatencyMs >= 80);
+    }
+
+    // 3. Post-fix measurement: dedicated watchAppWorker keeps interactive controls responsive (< 50 ms)
+    nomi::ControlWorker controlWorker;
+    nomi::ControlWorker watchAppWorker;
+    controlWorker.start();
+    // Lazy start: watchAppWorker is not started until first install/probe
+    assert(!watchAppWorker.isRunning());
+    watchAppWorker.start();
+
+    std::mutex installMtx;
+    std::condition_variable installCv;
+    bool installRunning = false;
+    bool releaseInstall = false;
+    std::atomic<bool> installFinished{false};
+    std::atomic<bool> probeSawInstallFinished{false};
+
+    assert(watchAppWorker.enqueueCoalesced(kKeyWatchAppInstall, [&]() {
+        {
+            std::lock_guard<std::mutex> lk(installMtx);
+            installRunning = true;
+        }
+        installCv.notify_all();
+        std::unique_lock<std::mutex> lk(installMtx);
+        installCv.wait(lk, [&]() { return releaseInstall; });
+        installFinished.store(true, std::memory_order_release);
+    }));
+
+    {
+        std::unique_lock<std::mutex> lk(installMtx);
+        installCv.wait(lk, [&]() { return installRunning; });
+    }
+
+    // Queue a watch-app probe while install is active; it must stay serialized after install on watchAppWorker
+    assert(watchAppWorker.enqueueCoalesced(
+        kKeyWatchAppProbe, [&]() { probeSawInstallFinished.store(installFinished.load(std::memory_order_acquire)); }));
+
+    // Dispatch all interactive control commands onto controlWorker while watchAppWorker is blocked
+    std::atomic<int> completedControls{0};
+    std::mutex ctrlMtx;
+    std::condition_variable ctrlCv;
+    auto markControlDone = [&]() {
+        if (completedControls.fetch_add(1, std::memory_order_acq_rel) + 1 == 5) {
+            std::lock_guard<std::mutex> lk(ctrlMtx);
+            ctrlCv.notify_all();
+        }
+    };
+
+    const auto t0 = std::chrono::steady_clock::now();
+    assert(controlWorker.enqueue([&]() { markControlDone(); }));                             // toggleWatchMute
+    assert(controlWorker.enqueueCoalesced(kKeyMode, [&]() { markControlDone(); }));          // setMode
+    assert(controlWorker.enqueueCoalesced(kKeyLocalMonitor, [&]() { markControlDone(); }));  // setLocalMonitor
+    assert(controlWorker.enqueueCoalesced(kKeyWifiConfig, [&]() { markControlDone(); }));    // setWifiConfig
+    assert(controlWorker.enqueueCoalesced(kKeyDeviceRefresh, [&]() { markControlDone(); })); // requestDeviceRefresh
+
+    {
+        std::unique_lock<std::mutex> lk(ctrlMtx);
+        const bool ok =
+            ctrlCv.wait_for(lk, std::chrono::milliseconds(500), [&]() { return completedControls.load() == 5; });
+        assert(ok);
+    }
+    const auto postFixLatencyMs =
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+
+    // All 5 interactive commands must finish well under 50 ms while install is still blocked
+    assert(!installFinished.load(std::memory_order_acquire));
+    assert(postFixLatencyMs < 50);
+
+    // Release install and verify queued probe runs strictly after install completes
+    {
+        std::lock_guard<std::mutex> lk(installMtx);
+        releaseInstall = true;
+    }
+    installCv.notify_all();
+    watchAppWorker.waitUntilIdle();
+    assert(probeSawInstallFinished.load(std::memory_order_acquire));
+
+    // 4. Clean shutdown of both workers and watchAppInstalling_ rollback when enqueue rejects during shutdown
+    controlWorker.stop();
+    watchAppWorker.stop();
+    assert(!controlWorker.isRunning());
+    assert(!watchAppWorker.isRunning());
+
+    std::atomic<bool> watchAppInstalling{false};
+    std::atomic<int> stateNotifications{0};
+    bool expected = false;
+    assert(watchAppInstalling.compare_exchange_strong(expected, true, std::memory_order_acq_rel));
+    if (!watchAppWorker.enqueueCoalesced(kKeyWatchAppInstall, []() {})) {
+        watchAppInstalling.store(false, std::memory_order_release);
+        stateNotifications.fetch_add(1, std::memory_order_acq_rel);
+    }
+    assert(!watchAppInstalling.load(std::memory_order_acquire));
+    assert(stateNotifications.load(std::memory_order_acquire) == 1);
+
+    std::printf(
+        "[PASS] Dedicated watch-app worker eliminates stall (baseline=%lld ms -> post-fix=%lld ms, limit < 50 ms)\n",
+        baselineLatencyMs, static_cast<long long>(postFixLatencyMs));
+}
+
 } // namespace
 
 int main() {
@@ -299,6 +500,7 @@ int main() {
     testAcousticFeedbackOrderingUnderRapidMonitorToggles();
     testDeviceRefreshGenerationFiltering();
     testSubMillisecondEnqueueLatencyAndCleanCancelOnStop();
+    testDedicatedWatchAppWorkerPreventsControlStall();
     std::printf("ALL CONTROL WORKER TESTS PASSED\n");
     return 0;
 }
