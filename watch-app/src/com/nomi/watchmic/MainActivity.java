@@ -52,6 +52,7 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
     private ModePickerView modePickerView;
     private NomiFaceView nomiFaceView;
     private WifiPairingView wifiPairingView;
+    private CalibrationOverlayView calibrationOverlayView;
     private RecoveryOverlayView recoveryOverlayView;
 
     private AudioBridgeService bridgeService;
@@ -293,6 +294,9 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
             if (wifiPairingView != null) {
                 wifiPairingView.refreshLanguage();
             }
+            if (calibrationOverlayView != null) {
+                calibrationOverlayView.refreshLanguage();
+            }
             if (recoveryOverlayView != null) {
                 recoveryOverlayView.refreshLanguage();
             }
@@ -333,6 +337,15 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
                 showModePickerUi();
             }
         });
+        calibrationOverlayView = new CalibrationOverlayView(this);
+        calibrationOverlayView.setVisibility(View.GONE);
+        calibrationOverlayView.setListener(() -> {
+            vibrateOneShot(22, 160);
+            if (bridgeService != null) {
+                bridgeService.cancelAcousticSweepCalibration();
+            }
+            hideCalibrationOverlay();
+        });
         recoveryOverlayView = new RecoveryOverlayView(this);
         recoveryOverlayView.setVisibility(View.GONE);
         recoveryOverlayView.setListener(new RecoveryOverlayView.Listener() {
@@ -352,6 +365,7 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
         root.addView(modePickerView);
         root.addView(nomiFaceView);
         root.addView(wifiPairingView);
+        root.addView(calibrationOverlayView);
         root.addView(recoveryOverlayView);
         setContentView(root);
 
@@ -632,10 +646,31 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
 
     private void showModePickerUi() {
         hideRecoveryOverlay();
+        hideCalibrationOverlay();
         hideWifiPairingUi();
         nomiFaceView.stopAnimation();
         nomiFaceView.setVisibility(View.GONE);
         modePickerView.setVisibility(View.VISIBLE);
+    }
+
+    private boolean isCalibrationOverlayVisible() {
+        return calibrationOverlayView != null && calibrationOverlayView.getVisibility() == View.VISIBLE;
+    }
+
+    private void showOrUpdateCalibrationOverlay(float progress01) {
+        if (calibrationOverlayView == null) return;
+        if (calibrationOverlayView.getVisibility() != View.VISIBLE) {
+            calibrationOverlayView.show(progress01);
+            calibrationOverlayView.setVisibility(View.VISIBLE);
+        } else {
+            calibrationOverlayView.setProgress(progress01);
+        }
+    }
+
+    private void hideCalibrationOverlay() {
+        if (calibrationOverlayView != null && calibrationOverlayView.getVisibility() != View.GONE) {
+            calibrationOverlayView.setVisibility(View.GONE);
+        }
     }
 
     private boolean isWifiPairingVisible() {
@@ -644,6 +679,7 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
 
     private void showWifiPairingUi() {
         hideRecoveryOverlay();
+        hideCalibrationOverlay();
         if (nomiFaceView != null) {
             nomiFaceView.stopAnimation();
             nomiFaceView.setVisibility(View.GONE);
@@ -729,6 +765,7 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
 
     private void showRecoveryOverlay(BridgeError error, boolean recoverable) {
         if (error == null) return;
+        hideCalibrationOverlay();
         hideWifiPairingUi();
         if (nomiFaceView != null) {
             nomiFaceView.stopAnimation();
@@ -853,6 +890,8 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
                 || keyCode == KeyEvent.KEYCODE_STEM_3) {
             if (isRecoveryOverlayVisible()) {
                 recoveryOverlayView.triggerFocusedAction();
+            } else if (isCalibrationOverlayVisible()) {
+                calibrationOverlayView.triggerStop();
             } else if (isWifiPairingVisible()) {
                 wifiPairingView.activateFocusedItem();
             } else if (activeMode == Mode.NONE) {
@@ -866,6 +905,10 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
             if (isRecoveryOverlayVisible()) {
                 pendingModeAfterPermission = Mode.NONE;
                 returnToModePicker();
+                return true;
+            }
+            if (isCalibrationOverlayVisible()) {
+                calibrationOverlayView.triggerStop();
                 return true;
             }
             if (isWifiPairingVisible()) {
@@ -886,6 +929,9 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
     @Override
     public void onConnectionChanged(boolean connected) {
         runOnUiThread(() -> {
+            if (!connected) {
+                hideCalibrationOverlay();
+            }
             if (nomiFaceView == null) return;
             nomiFaceView.setConnected(connected);
             if (connected && activeMode != Mode.NONE && !gestureHintShown) {
@@ -1042,6 +1088,18 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
             }
             if (nomiFaceView != null && activeMode != Mode.NONE) {
                 nomiFaceView.triggerDeskAlert(kind, label);
+            }
+        });
+    }
+
+    @Override
+    public void onRoomCalibrationChanged(boolean active, float progress01) {
+        runOnUiThread(() -> {
+            if (isFinishing() || isDestroyed()) return;
+            if (active && activeMode == Mode.USB && !isRecoveryOverlayVisible() && !isWifiPairingVisible()) {
+                showOrUpdateCalibrationOverlay(progress01);
+            } else {
+                hideCalibrationOverlay();
             }
         });
     }

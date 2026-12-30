@@ -548,6 +548,44 @@ public:
     void startRoomSweepCalibration() {
         std::lock_guard<std::mutex> pushLock(pushMtx_);
         sweepCalibrator_.start(srcSampleRate_.load(std::memory_order_relaxed));
+        sweepActive_.store(sweepCalibrator_.isActive(), std::memory_order_release);
+    }
+
+    bool isRoomSweepCalibrationActive() const noexcept { return sweepActive_.load(std::memory_order_acquire); }
+
+    bool cancelRoomSweepCalibration(RoomCalibrationFailure reason = RoomCalibrationFailure::Canceled,
+                                    bool invokeCallback = true) {
+        bool wasActive = false;
+        {
+            std::lock_guard<std::mutex> pushLock(pushMtx_);
+            wasActive = sweepCalibrator_.cancel();
+            sweepActive_.store(false, std::memory_order_release);
+        }
+        if (wasActive && invokeCallback) {
+            RoomCalibrationResult res{};
+            res.completed = true;
+            res.ok = false;
+            res.failure = reason;
+            invokeRoomCalibrationCallback(res);
+        }
+        return wasActive;
+    }
+
+    bool pollRoomSweepTimeout() {
+        if (!sweepActive_.load(std::memory_order_acquire)) {
+            return false;
+        }
+        RoomCalibrationResult res{};
+        {
+            std::lock_guard<std::mutex> pushLock(pushMtx_);
+            res = sweepCalibrator_.checkTimeout();
+            sweepActive_.store(sweepCalibrator_.isActive(), std::memory_order_release);
+        }
+        if (res.completed) {
+            invokeRoomCalibrationCallback(res);
+            return true;
+        }
+        return false;
     }
 
     void resetDropoutStats() {
@@ -580,10 +618,14 @@ public:
             bool sweepActive = sweepCalibrator_.isActive();
             if (sweepActive) {
                 calRes = sweepCalibrator_.feedPcm16(pcm, samples, srcRate);
+                sweepActive = sweepCalibrator_.isActive();
+                sweepActive_.store(sweepActive, std::memory_order_release);
                 if (calRes.completed && calRes.ok) {
                     roomEq_.setGainsDb(calRes.gainsDb);
                     roomEq_.setEnabled(true);
                 }
+            } else {
+                sweepActive_.store(false, std::memory_order_release);
             }
 
             const uint32_t expectedRate = effectiveMicRingSampleRate(srcRate, noiseMode, &denoiser_);
@@ -620,12 +662,7 @@ public:
         }
 
         if (calRes.completed) {
-            std::function<void(const RoomCalibrationResult&)> cb;
-            {
-                std::lock_guard<std::mutex> lk(labCbMtx_);
-                cb = roomCalCb_;
-            }
-            if (cb) cb(calRes);
+            invokeRoomCalibrationCallback(calRes);
         }
     }
 
@@ -1448,8 +1485,18 @@ private:
     DriftResampler resampler_;
     RollingDropoutTracker dropoutTracker_;
     RnnoiseDenoiser denoiser_;
+    void invokeRoomCalibrationCallback(const RoomCalibrationResult& res) {
+        std::function<void(const RoomCalibrationResult&)> cb;
+        {
+            std::lock_guard<std::mutex> lk(labCbMtx_);
+            cb = roomCalCb_;
+        }
+        if (cb) cb(res);
+    }
+
     RoomEqBank roomEq_;
     RoomSweepCalibrator sweepCalibrator_;
+    std::atomic<bool> sweepActive_{false};
     std::mutex labCbMtx_;
     std::function<void(const RoomCalibrationResult&)> roomCalCb_;
     float pushScratch_[2048]{};

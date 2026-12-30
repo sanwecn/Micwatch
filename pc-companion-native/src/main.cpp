@@ -119,6 +119,9 @@ enum ControlIds : int {
     ID_BTN_MUTE_HOTKEY_CLEAR = 143,
     ID_CHK_TELEMETRY = 144,
     ID_CHK_PRESENCE_WAKE = 145,
+    ID_BTN_ROOM_EQ_CAL = 146,
+    ID_BTN_ROOM_EQ_CANCEL = 147,
+    ID_BTN_ROOM_EQ_RESET = 148,
     ID_TRAY_SHOW = 201,
     ID_TRAY_MUTE = 202,
     ID_TRAY_EXIT = 203,
@@ -835,7 +838,7 @@ struct TrackbarRenderCache {
 
 enum class FontKind { Normal, Bold, Small };
 enum class ControlThemeKind { None, Explorer, ComboCfd };
-enum class ButtonSurface { Window, BannerHeader, BannerBody };
+enum class ButtonSurface { Window, Card, BannerHeader, BannerBody };
 
 struct ControlMeta {
     HWND hwnd = nullptr;
@@ -951,6 +954,16 @@ struct AppState {
          btnSetupSoundSettings = nullptr, btnSetupAdb = nullptr, btnSetupWifi = nullptr, btnSetupInstallApk = nullptr;
     int lastBtnSetupInstallEnabled = -1;
     std::wstring lastBtnSetupInstallText;
+
+    // Inline Room Auto-EQ controls (Sensor Telemetry card)
+    HWND btnRoomEqCal = nullptr, btnRoomEqCancel = nullptr, btnRoomEqReset = nullptr;
+    bool roomCalBusy = false;
+    nomi::StrId roomCalStatusId = nomi::StrId::Count;
+    bool roomCalStatusIsError = false;
+    bool roomCalStatusIsSuccess = false;
+    uint32_t roomCalUiRev = 0;
+    int lastBtnRoomEqCalEnabled = -1;
+    int lastBtnRoomEqResetEnabled = -1;
 
     // Mode controls
     HWND lblModeTitle = nullptr;
@@ -1318,11 +1331,40 @@ void invalidateHeaderArea(AppState& app) {
     InvalidateRect(app.hwnd, &rc, FALSE);
 }
 
+nomi::StrId roomCalibrationFailureToStrId(nomi::RoomCalibrationFailure failure) {
+    switch (failure) {
+    case nomi::RoomCalibrationFailure::NotUsb:
+        return nomi::StrId::RoomEqHintUsbRequired;
+    case nomi::RoomCalibrationFailure::WatchMuted:
+        return nomi::StrId::RoomEqErrWatchMuted;
+    case nomi::RoomCalibrationFailure::WatchSpeakerMuted:
+        return nomi::StrId::RoomEqErrWatchSpeakerMuted;
+    case nomi::RoomCalibrationFailure::Timeout:
+        return nomi::StrId::RoomEqErrTimeout;
+    case nomi::RoomCalibrationFailure::LowSnr:
+        return nomi::StrId::RoomEqErrLowSnr;
+    case nomi::RoomCalibrationFailure::Canceled:
+        return nomi::StrId::RoomEqErrCanceled;
+    case nomi::RoomCalibrationFailure::SendFailed:
+        return nomi::StrId::RoomEqErrSendFailed;
+    case nomi::RoomCalibrationFailure::AlreadyRunning:
+        return nomi::StrId::RoomEqErrAlreadyRunning;
+    case nomi::RoomCalibrationFailure::None:
+    default:
+        return nomi::StrId::RoomEqStatusCalibrated;
+    }
+}
+
+bool hasNonFlatRoomEqGains(const std::array<float, nomi::RoomEqBank::kNumBands>& gains) {
+    return std::any_of(gains.begin(), gains.end(), [](float g) { return std::fabs(g) >= 0.05f; });
+}
+
 nomi::SensorPanelConfig currentSensorPanelConfig(const AppState& app) {
     nomi::SensorPanelConfig cfg{};
     cfg.showLight = app.config.presenceWake;
     cfg.showBaro = app.config.doorSentinel;
-    cfg.showRoomEq = app.config.roomEqEnabled;
+    cfg.showRoomEq = app.config.roomEqEnabled || app.roomCalBusy || (app.roomCalStatusId != nomi::StrId::Count) ||
+                     app.lastStatus.connected;
     return cfg;
 }
 
@@ -2053,7 +2095,7 @@ void applyAdaptiveLayout(AppState& app, bool force = false, const RECT* dpiSugge
         SendMessageW(app.hwnd, WM_SETREDRAW, FALSE, 0);
     }
 
-    HDWP hdwp = BeginDeferWindowPos(56);
+    HDWP hdwp = BeginDeferWindowPos(64);
     auto place = [&](HWND ctl, const nomi::UiRect& r, bool show) {
         if (!ctl) return;
         UINT flags =
@@ -2072,6 +2114,10 @@ void applyAdaptiveLayout(AppState& app, bool force = false, const RECT* dpiSugge
         }
         SetWindowPos(ctl, nullptr, sx, sy, sw, sh, flags);
     };
+
+    place(app.btnRoomEqCal, layout.btnRoomEqCal, layout.sensorPanel.showRoomEq && !app.roomCalBusy);
+    place(app.btnRoomEqCancel, layout.btnRoomEqCancel, layout.sensorPanel.showRoomEq && app.roomCalBusy);
+    place(app.btnRoomEqReset, layout.btnRoomEqReset, layout.sensorPanel.showRoomEq);
 
     place(app.btnSetupToggle, layout.btnSetupToggle, layout.showBanner);
     place(app.btnSetupRecheck, layout.btnSetupRecheck, layout.showBanner);
@@ -2356,6 +2402,24 @@ void syncUiFromStatus(AppState& app, bool invalidateIfVisible) {
         if (app.lastBtnSetupInstallText != wantText) {
             app.lastBtnSetupInstallText = wantText;
             SetWindowTextW(app.btnSetupInstallApk, wantText.c_str());
+        }
+    }
+
+    // Inline Room Auto-EQ controls state
+    const bool usbReady = (st.activeTransport == nomi::ActiveTransport::Usb);
+    if (app.btnRoomEqCal) {
+        const int wantCalEnabled = (!app.roomCalBusy && usbReady) ? 1 : 0;
+        if (app.lastBtnRoomEqCalEnabled != wantCalEnabled) {
+            app.lastBtnRoomEqCalEnabled = wantCalEnabled;
+            EnableWindow(app.btnRoomEqCal, wantCalEnabled ? TRUE : FALSE);
+        }
+    }
+    if (app.btnRoomEqReset) {
+        const int wantResetEnabled =
+            (!app.roomCalBusy && (hasNonFlatRoomEqGains(app.config.roomEqGainsDb) || app.config.roomEqEnabled)) ? 1 : 0;
+        if (app.lastBtnRoomEqResetEnabled != wantResetEnabled) {
+            app.lastBtnRoomEqResetEnabled = wantResetEnabled;
+            EnableWindow(app.btnRoomEqReset, wantResetEnabled ? TRUE : FALSE);
         }
     }
 
@@ -2781,41 +2845,162 @@ void drawSensorTelemetryCard(HDC hdc, AppState& app) {
         DrawTextW(mem, readout.c_str(), -1, &rVal, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
     }
 
-    // 3. Room Auto-EQ (4-band parametric visual preview: 350 / 1k / 2.8k / 6.5k Hz)
+    // 3. Room Auto-EQ (expanded interactive card: status, progress bar, 4-band bars, inline Calibrate/Cancel/Reset)
     if (app.currentLayout.sensorPanel.showRoomEq) {
-        const int ry = rowLocalY(app.currentLayout.sensorRowRoomEq);
-        const int ty = ry + (rowH - trackH) / 2;
-        RECT rLbl{lblX, ry, lblX + lblW, ry + rowH};
-        SetTextColor(mem, static_cast<COLORREF>(theme.subText));
-        DrawTextW(mem, nomi::tr(nomi::StrId::SensorLblRoomEq), -1, &rLbl, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        const nomi::UiRect& eqRow = app.currentLayout.sensorRowRoomEq;
+        const int rx = scaleDpi(eqRow.x - pr.x, dpi);
+        const int ry = rowLocalY(eqRow);
+        const int rw = scaleDpi(eqRow.w, dpi);
+        const int rh = scaleDpi(eqRow.h, dpi);
+        const int padX = scaleDpi(8, dpi);
+        const int padY = scaleDpi(6, dpi);
+        const bool usbReady = (app.lastStatus.activeTransport == nomi::ActiveTransport::Usb);
+        const bool watchMuted = app.lastStatus.connected && app.lastStatus.muted;
 
-        const int segGap = scaleDpi(6, dpi);
-        const int segW = (trackW - segGap * 3) / 4;
-        for (size_t b = 0; b < nomi::RoomEqBank::kNumBands; ++b) {
-            int sx = trackX + static_cast<int>(b) * (segW + segGap);
-            drawTrackFill(sx, ty, segW, trackH, theme.meterTrack, true);
-            int segMid = sx + segW / 2;
-            drawTick(segMid, ty - 1, ty + trackH + 1, theme.borderControl, 1);
-            float norm = std::clamp(app.config.roomEqGainsDb[b] / nomi::RoomEqBank::kMaxGainDb, -1.0f, 1.0f);
-            int px = static_cast<int>(std::lround(std::fabs(norm) * static_cast<float>(segW / 2)));
-            if (px > 0) {
-                int bx = (norm >= 0.0f) ? segMid : (segMid - px);
-                drawTrackFill(bx, ty, px, trackH, (norm >= 0.0f) ? theme.accent : theme.warn, false);
+        // Inner sub-card surface matching approved dark theme
+        if (gpGfx) {
+            Gdiplus::GraphicsPath p;
+            addRoundedRectPath(p, static_cast<float>(rx), static_cast<float>(ry), static_cast<float>(rw),
+                               static_cast<float>(rh), scaleDpiF(7.0f, dpi));
+            Gdiplus::SolidBrush subBg(toGpColor(theme.control));
+            Gdiplus::Pen subBorder(toGpColor(theme.border), std::max(1.0f, scaleDpiF(1.0f, dpi)));
+            gpGfx->FillPath(&subBg, &p);
+            gpGfx->DrawPath(&subBorder, &p);
+        } else {
+            RECT rSub{rx, ry, rx + rw, ry + rh};
+            HBRUSH brSub = CreateSolidBrush(static_cast<COLORREF>(theme.control));
+            FillRect(mem, &rSub, brSub);
+            DeleteObject(brSub);
+        }
+
+        const int textLeft = rx + padX;
+        const int btnAreaLeft = scaleDpi(app.currentLayout.btnRoomEqCal.x - pr.x, dpi) - scaleDpi(6, dpi);
+        const int headY = ry + padY;
+        const int headH = scaleDpi(16, dpi);
+
+        // Header title ("Room Auto-EQ") + inline status headline
+        HGDIOBJ prevF = SelectObject(mem, app.hFontBold);
+        RECT rTitle{textLeft, headY, textLeft + scaleDpi(92, dpi), headY + headH};
+        SetTextColor(mem, static_cast<COLORREF>(theme.text));
+        DrawTextW(mem, nomi::tr(nomi::StrId::SensorLblRoomEq), -1, &rTitle, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        if (prevF && prevF != HGDI_ERROR) SelectObject(mem, prevF);
+
+        std::wstring statusHeadline;
+        nomi::ColorRgb statusCol = theme.subText;
+        std::wstring subDetail;
+        nomi::ColorRgb subCol = theme.subText;
+
+        if (app.roomCalBusy) {
+            statusHeadline = nomi::tr(nomi::StrId::RoomEqStatusCalibrating);
+            statusCol = theme.accent;
+            subDetail = nomi::tr(nomi::StrId::RoomEqStatusCalibratingDetail);
+            subCol = theme.subText;
+        } else if (app.roomCalStatusId != nomi::StrId::Count) {
+            statusHeadline = nomi::tr(app.roomCalStatusId);
+            statusCol = app.roomCalStatusIsError ? theme.err : (app.roomCalStatusIsSuccess ? theme.ok : theme.subText);
+            if (!usbReady) {
+                subDetail = nomi::tr(nomi::StrId::RoomEqHintUsbRequired);
+                subCol = theme.warn;
+            } else if (watchMuted) {
+                subDetail = nomi::tr(nomi::StrId::RoomEqErrWatchMuted);
+                subCol = theme.warn;
+            }
+        } else if (!usbReady) {
+            statusHeadline = nomi::tr(nomi::StrId::RoomEqHintUsbRequired);
+            statusCol = theme.warn;
+        } else if (watchMuted) {
+            statusHeadline = nomi::tr(nomi::StrId::RoomEqErrWatchMuted);
+            statusCol = theme.warn;
+        } else if (app.config.roomEqEnabled && hasNonFlatRoomEqGains(app.config.roomEqGainsDb)) {
+            statusHeadline = nomi::tr(nomi::StrId::RoomEqStatusActive);
+            statusCol = theme.ok;
+        } else {
+            statusHeadline = nomi::tr(nomi::StrId::RoomEqStatusIdleFlat);
+            statusCol = theme.subText;
+        }
+
+        RECT rStatus{textLeft + scaleDpi(94, dpi), headY, std::max(textLeft + scaleDpi(94, dpi), btnAreaLeft),
+                     headY + headH};
+        SetTextColor(mem, static_cast<COLORREF>(statusCol));
+        DrawTextW(mem, statusHeadline.c_str(), -1, &rStatus, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+        // Subline (detail hint during sweep or secondary guidance)
+        const int subY = headY + headH + scaleDpi(1, dpi);
+        const int subH = scaleDpi(14, dpi);
+        if (!subDetail.empty()) {
+            RECT rSub{textLeft, subY, std::max(textLeft, btnAreaLeft), subY + subH};
+            SetTextColor(mem, static_cast<COLORREF>(subCol));
+            DrawTextW(mem, subDetail.c_str(), -1, &rSub, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        }
+
+        // Animated sky-blue indeterminate progress bar during calibration
+        const int progY = subY + subH + scaleDpi(4, dpi);
+        const int progH = std::max(4, scaleDpi(5, dpi));
+        const int progW = rw - padX * 2;
+        if (app.roomCalBusy && progW > 8) {
+            drawTrackFill(textLeft, progY, progW, progH, theme.meterTrack, true);
+            const int segW = std::max(scaleDpi(36, dpi), progW * 2 / 5);
+            const float phase = static_cast<float>((nowMs / 45ULL) % 40ULL) / 40.0f;
+            const int travel = progW + segW;
+            const int rawX = textLeft - segW + static_cast<int>(std::lround(phase * static_cast<float>(travel)));
+            const int clampedL = std::max(textLeft, rawX);
+            const int clampedR = std::min(textLeft + progW, rawX + segW);
+            if (clampedR > clampedL) {
+                drawTrackFill(clampedL, progY, clampedR - clampedL, progH, theme.accent, false);
             }
         }
-        wchar_t buf[64]{};
-        swprintf_s(buf, L"%+.1f %+.1f %+.1f %+.1f", app.config.roomEqGainsDb[0], app.config.roomEqGainsDb[1],
-                   app.config.roomEqGainsDb[2], app.config.roomEqGainsDb[3]);
-        RECT rVal{valX, ry, valRight, ry + rowH};
-        SetTextColor(mem, static_cast<COLORREF>(theme.text));
-        DrawTextW(mem, buf, -1, &rVal, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+        // Bottom row: 4 compact band cards (Low / Low-Mid / Presence / Air) to the left of Reset Flat
+        const int resetLeft = scaleDpi(app.currentLayout.btnRoomEqReset.x - pr.x, dpi) - scaleDpi(8, dpi);
+        const int bandsAreaW = std::max(scaleDpi(120, dpi), resetLeft - textLeft);
+        const int cardGap = scaleDpi(6, dpi);
+        const int cardW = (bandsAreaW - cardGap * 3) / 4;
+        const int cardH = scaleDpi(28, dpi);
+        const int cardY = ry + rh - padY - cardH;
+        const nomi::StrId bandNames[nomi::RoomEqBank::kNumBands] = {
+            nomi::StrId::RoomEqBandLow, nomi::StrId::RoomEqBandLowMid, nomi::StrId::RoomEqBandPresence,
+            nomi::StrId::RoomEqBandAir};
+
+        for (size_t b = 0; b < nomi::RoomEqBank::kNumBands; ++b) {
+            const int cx = textLeft + static_cast<int>(b) * (cardW + cardGap);
+            if (gpGfx) {
+                Gdiplus::GraphicsPath p;
+                addRoundedRectPath(p, static_cast<float>(cx), static_cast<float>(cardY), static_cast<float>(cardW),
+                                   static_cast<float>(cardH), scaleDpiF(4.0f, dpi));
+                Gdiplus::SolidBrush bBg(toGpColor(theme.bg));
+                Gdiplus::Pen bPen(toGpColor(theme.border), 1.0f);
+                gpGfx->FillPath(&bBg, &p);
+                gpGfx->DrawPath(&bPen, &p);
+            }
+            const int barPad = scaleDpi(6, dpi);
+            const int barX = cx + barPad;
+            const int barW = std::max(8, cardW - barPad * 2);
+            const int barY = cardY + scaleDpi(5, dpi);
+            const int barH = std::max(3, scaleDpi(4, dpi));
+            drawTrackFill(barX, barY, barW, barH, theme.meterTrack, true);
+
+            const float gain = app.config.roomEqGainsDb[b];
+            const float norm = std::clamp(gain / nomi::RoomEqBank::kMaxGainDb, -1.0f, 1.0f);
+            const int fillW = static_cast<int>(std::lround(((norm + 1.0f) * 0.5f) * static_cast<float>(barW)));
+            const nomi::ColorRgb barCol = (gain < -0.05f) ? theme.warn : theme.accent;
+            if (fillW > 0) {
+                drawTrackFill(barX, barY, fillW, barH, barCol, false);
+            }
+
+            RECT rBand{cx + scaleDpi(2, dpi), barY + barH + scaleDpi(2, dpi), cx + cardW - scaleDpi(2, dpi),
+                       cardY + cardH - scaleDpi(1, dpi)};
+            SetTextColor(mem, static_cast<COLORREF>(theme.subText));
+            DrawTextW(mem, nomi::tr(bandNames[b]), -1, &rBand,
+                      DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        }
     }
 
     if (oldFont && oldFont != HGDI_ERROR) SelectObject(mem, oldFont);
 
     BitBlt(hdc, cardLeft, cardTop, w, h, mem, 0, 0, SRCCOPY);
-    app.sensorDirty.recordPainted(
-        nomi::computeSensorVisualKey(connected, snap, app.config.roomEqGainsDb.data(), nowMs));
+    app.sensorDirty.recordPainted(nomi::computeSensorVisualKey(
+        connected, snap, app.config.roomEqGainsDb.data(), nowMs, app.config.roomEqEnabled, app.roomCalBusy,
+        app.roomCalUiRev, app.lastStatus.activeTransport == nomi::ActiveTransport::Usb, app.lastStatus.muted));
 }
 
 void rebuildHeaderStaticLayer(HDC staticMem, int w, int h, bool showSpeakerMeter, AppState& app) {
@@ -3403,6 +3588,14 @@ void createUiControls(HWND hwnd, AppState& app) {
         return registerControl(ctl, FontKind::Normal, false, ControlThemeKind::Explorer);
     };
 
+    // Inline Room Auto-EQ buttons (initially hidden; shown dynamically inside Sensor Telemetry card)
+    app.btnRoomEqCal = mkButton(ID_BTN_ROOM_EQ_CAL, nomi::tr(nomi::StrId::BtnRoomEqCalibrate),
+                                WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON, FontKind::Small);
+    app.btnRoomEqCancel = mkButton(ID_BTN_ROOM_EQ_CANCEL, nomi::tr(nomi::StrId::BtnRoomEqCancel),
+                                   WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON, FontKind::Small);
+    app.btnRoomEqReset = mkButton(ID_BTN_ROOM_EQ_RESET, nomi::tr(nomi::StrId::BtnRoomEqResetFlat),
+                                  WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON, FontKind::Small);
+
     // Inline setup banner buttons (initially hidden; shown dynamically by applyAdaptiveLayout)
     app.btnSetupToggle = mkButton(ID_BTN_SETUP_TOGGLE, nomi::tr(nomi::StrId::BannerCollapse),
                                   WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON, FontKind::Small);
@@ -3722,7 +3915,10 @@ void applyLanguageChange(AppState& app, nomi::AppLanguage newLang) {
     setText(app.btnMuteHotkeyApply, nomi::StrId::BtnMuteHotkeyApply);
     setText(app.btnMuteHotkeyClear, nomi::StrId::BtnMuteHotkeyClear);
 
-    // Bottom buttons
+    // Bottom buttons & inline Room Auto-EQ buttons
+    setText(app.btnRoomEqCal, nomi::StrId::BtnRoomEqCalibrate);
+    setText(app.btnRoomEqCancel, nomi::StrId::BtnRoomEqCancel);
+    setText(app.btnRoomEqReset, nomi::StrId::BtnRoomEqResetFlat);
     setText(app.btnRefresh, nomi::StrId::BtnRefreshDevices);
     setText(app.btnExportDiag, nomi::StrId::BtnExportDiag);
     setText(app.btnTray, nomi::StrId::BtnHideToTray);
@@ -3824,7 +4020,9 @@ LRESULT drawCustomPushButton(const NMCUSTOMDRAW& cd, AppState& app, bool smallFo
     }
 
     HBRUSH backdropBr = app.hBrBg;
-    if (surface == ButtonSurface::BannerHeader && app.hBrBannerHeader) {
+    if (surface == ButtonSurface::Card && app.hBrCard) {
+        backdropBr = app.hBrCard;
+    } else if (surface == ButtonSurface::BannerHeader && app.hBrBannerHeader) {
         backdropBr = app.hBrBannerHeader;
     } else if (surface == ButtonSurface::BannerBody && app.hBrBannerBg) {
         backdropBr = app.hBrBannerBg;
@@ -4212,9 +4410,11 @@ void showTrayMenu(AppState& app) {
                     (app.config.doorSentinelAction == nomi::DoorSentinelAction::BossKeyMinimizeAll ? MF_CHECKED : 0),
                 ID_TRAY_LAB_DOOR_BOSS, nomi::tr(nomi::StrId::TrayLabDoorActionBossKey));
     AppendMenuW(labMenu, MF_SEPARATOR, 0, nullptr);
+    const bool canCalibrateRoomEq =
+        (app.lastStatus.activeTransport == nomi::ActiveTransport::Usb) && !app.lastStatus.muted && !app.roomCalBusy;
     AppendMenuW(labMenu, MF_STRING | (app.config.roomEqEnabled ? MF_CHECKED : 0), ID_TRAY_LAB_ROOM_EQ,
                 nomi::tr(nomi::StrId::TrayLabRoomEqEnabled));
-    AppendMenuW(labMenu, MF_STRING | (connected ? MF_ENABLED : MF_GRAYED), ID_TRAY_LAB_ROOM_CAL,
+    AppendMenuW(labMenu, MF_STRING | (canCalibrateRoomEq ? MF_ENABLED : MF_GRAYED), ID_TRAY_LAB_ROOM_CAL,
                 nomi::tr(nomi::StrId::TrayLabRoomEqCalibrate));
     AppendMenuW(labMenu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(labMenu, MF_STRING | (connected ? MF_ENABLED : MF_GRAYED), ID_TRAY_LAB_TEST_ALERT,
@@ -4464,6 +4664,17 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                         return drawCustomPushButton(*cd, *app, false, ButtonSurface::Window, armed);
                     }
                     break;
+                case ID_BTN_ROOM_EQ_CAL:
+                case ID_BTN_ROOM_EQ_RESET:
+                    if (cd->dwDrawStage == CDDS_PREPAINT) {
+                        return drawCustomPushButton(*cd, *app, true, ButtonSurface::Card, false);
+                    }
+                    break;
+                case ID_BTN_ROOM_EQ_CANCEL:
+                    if (cd->dwDrawStage == CDDS_PREPAINT) {
+                        return drawCustomPushButton(*cd, *app, true, ButtonSurface::Card, true);
+                    }
+                    break;
                 case ID_BTN_WIFI_MISMATCH_USB:
                 case ID_BTN_SETUP_TOGGLE:
                 case ID_BTN_SETUP_RECHECK:
@@ -4578,6 +4789,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             }
 
             const ULONGLONG nowMs = GetTickCount64();
+            app->engine.pollRoomSweepTimeout();
             syncWifiKeyActionButtons(*app, nowMs);
             const nomi::LiveMeters meters = app->engine.getLiveMeters();
             const bool stateMismatch =
@@ -4606,7 +4818,9 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             if (app->currentLayout.showSensorPanel) {
                 app->lastSensorLive = app->engine.getSensorLiveSnapshot();
                 const nomi::SensorVisualKey sk = nomi::computeSensorVisualKey(
-                    app->lastStatus.connected, app->lastSensorLive, app->config.roomEqGainsDb.data(), nowMs);
+                    app->lastStatus.connected, app->lastSensorLive, app->config.roomEqGainsDb.data(), nowMs,
+                    app->config.roomEqEnabled, app->roomCalBusy, app->roomCalUiRev,
+                    app->lastStatus.activeTransport == nomi::ActiveTransport::Usb, app->lastStatus.muted);
                 if (app->sensorDirty.shouldRepaint(sk)) {
                     invalidateSensorPanelArea(*app);
                 }
@@ -5103,14 +5317,49 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             applyAdaptiveLayout(*app, true);
             break;
 
-        case ID_TRAY_LAB_ROOM_CAL:
-            if (app->engine.startRoomSweepCalibration()) {
-                showTrayBalloon(*app, nomi::tr(nomi::StrId::BalloonRoomEqTitle),
-                                nomi::tr(nomi::StrId::BalloonRoomEqStart), NIIF_INFO);
+        case ID_BTN_ROOM_EQ_CAL:
+        case ID_TRAY_LAB_ROOM_CAL: {
+            const nomi::RoomCalibrationFailure preflight = app->engine.startRoomSweepCalibration();
+            if (preflight == nomi::RoomCalibrationFailure::None) {
+                app->roomCalBusy = true;
+                app->roomCalStatusId = nomi::StrId::RoomEqStatusCalibrating;
+                app->roomCalStatusIsError = false;
+                app->roomCalStatusIsSuccess = false;
+                ++app->roomCalUiRev;
+                applyAdaptiveLayout(*app, true);
+                syncUiFromStatus(*app, false);
+                invalidateSensorPanelArea(*app);
             } else {
-                showTrayBalloon(*app, nomi::tr(nomi::StrId::BalloonRoomEqTitle),
-                                nomi::tr(nomi::StrId::BalloonRoomEqFail), NIIF_WARNING);
+                app->roomCalBusy = false;
+                app->roomCalStatusId = roomCalibrationFailureToStrId(preflight);
+                app->roomCalStatusIsError = true;
+                app->roomCalStatusIsSuccess = false;
+                ++app->roomCalUiRev;
+                applyAdaptiveLayout(*app, true);
+                syncUiFromStatus(*app, false);
+                invalidateSensorPanelArea(*app);
+                if (id == ID_TRAY_LAB_ROOM_CAL) {
+                    showTrayBalloon(*app, nomi::tr(nomi::StrId::BalloonRoomEqTitle), nomi::tr(app->roomCalStatusId),
+                                    NIIF_WARNING);
+                }
             }
+            break;
+        }
+
+        case ID_BTN_ROOM_EQ_CANCEL:
+            app->engine.cancelRoomSweepCalibration(nomi::RoomCalibrationFailure::Canceled, true);
+            break;
+
+        case ID_BTN_ROOM_EQ_RESET:
+            app->config.roomEqGainsDb = {0.0f, 0.0f, 0.0f, 0.0f};
+            app->engine.setRoomEqConfig(app->config.roomEqEnabled, app->config.roomEqGainsDb);
+            saveConfig(*app);
+            app->roomCalStatusId = nomi::StrId::RoomEqStatusResetFlat;
+            app->roomCalStatusIsError = false;
+            app->roomCalStatusIsSuccess = true;
+            ++app->roomCalUiRev;
+            syncUiFromStatus(*app, false);
+            invalidateSensorPanelArea(*app);
             break;
 
         case ID_TRAY_LAB_TEST_ALERT:
@@ -5240,22 +5489,43 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         auto* res = reinterpret_cast<nomi::RoomCalibrationResult*>(lParam);
         if (res) {
             if (app && !app->quitting) {
+                app->roomCalBusy = false;
+                ++app->roomCalUiRev;
                 if (res->ok) {
                     app->config.roomEqGainsDb = res->gainsDb;
                     app->config.roomEqEnabled = true;
                     app->engine.setRoomEqConfig(true, res->gainsDb);
                     saveConfig(*app);
-                    applyAdaptiveLayout(*app, true);
-                    invalidateSensorPanelArea(*app);
-                    wchar_t body[192]{};
-                    swprintf_s(body, nomi::tr(nomi::StrId::BalloonRoomEqOkFmt), res->snrDb, res->gainsDb[0],
+                    app->roomCalStatusId = nomi::StrId::RoomEqStatusCalibrated;
+                    app->roomCalStatusIsError = false;
+                    app->roomCalStatusIsSuccess = true;
+                    wchar_t diagBuf[160]{};
+                    swprintf_s(diagBuf, L"snr=%.1fdB gains=%.1f,%.1f,%.1f,%.1fdB", res->snrDb, res->gainsDb[0],
                                res->gainsDb[1], res->gainsDb[2], res->gainsDb[3]);
-                    showTrayBalloon(*app, nomi::tr(nomi::StrId::BalloonRoomEqTitle), body, NIIF_INFO);
-                    app->engine.sendDeskAlert(nomi::DESK_ALERT_SUCCESS, "EQ Calibrated");
+                    app->engine.diagnosticsPtr()->record(nomi::DiagSeverity::Info, L"ROOM_EQ", L"CALIBRATED", diagBuf);
+                    applyAdaptiveLayout(*app, true);
+                    syncUiFromStatus(*app, false);
+                    invalidateSensorPanelArea(*app);
+                    app->engine.sendDeskAlert(nomi::DESK_ALERT_SUCCESS,
+                                              nomi::wideToUtf8(nomi::tr(nomi::StrId::WatchAlertRoomEqOk)));
                 } else {
-                    showTrayBalloon(*app, nomi::tr(nomi::StrId::BalloonRoomEqTitle),
-                                    nomi::tr(nomi::StrId::BalloonRoomEqFail), NIIF_WARNING);
-                    app->engine.sendDeskAlert(nomi::DESK_ALERT_ERROR, "EQ Cal Failed");
+                    const nomi::RoomCalibrationFailure fail = (res->failure != nomi::RoomCalibrationFailure::None)
+                                                                  ? res->failure
+                                                                  : nomi::RoomCalibrationFailure::LowSnr;
+                    app->roomCalStatusId = roomCalibrationFailureToStrId(fail);
+                    app->roomCalStatusIsError = (fail != nomi::RoomCalibrationFailure::Canceled);
+                    app->roomCalStatusIsSuccess = false;
+                    wchar_t diagBuf[96]{};
+                    swprintf_s(diagBuf, L"failure=%u snr=%.1fdB", static_cast<unsigned>(fail), res->snrDb);
+                    app->engine.diagnosticsPtr()->record(nomi::DiagSeverity::Warn, L"ROOM_EQ", L"CALIBRATION_FAILED",
+                                                         diagBuf);
+                    applyAdaptiveLayout(*app, true);
+                    syncUiFromStatus(*app, false);
+                    invalidateSensorPanelArea(*app);
+                    if (fail != nomi::RoomCalibrationFailure::Canceled) {
+                        app->engine.sendDeskAlert(nomi::DESK_ALERT_ERROR,
+                                                  nomi::wideToUtf8(nomi::tr(nomi::StrId::WatchAlertRoomEqFail)));
+                    }
                 }
             }
             delete res;

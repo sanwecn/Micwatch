@@ -52,8 +52,14 @@ constexpr uint8_t DESK_ALERT_DOOR = 0x04;
 constexpr uint8_t ACOUSTIC_CMD_VERSION = 0x01;
 constexpr size_t ACOUSTIC_CMD_PAYLOAD_LEN = 4;
 constexpr uint8_t ACOUSTIC_CMD_START_RIR_SWEEP = 0x01;
+constexpr uint8_t ACOUSTIC_CMD_CANCEL_RIR_SWEEP = 0x02;
 constexpr uint8_t ACOUSTIC_CMD_SET_DOOR_SENTINEL = 0x03;
 constexpr uint8_t ACOUSTIC_CMD_SET_SENSOR_LIVE = 0x04;
+
+constexpr uint8_t ACOUSTIC_CANCEL_REASON_USER = 0x00;
+constexpr uint8_t ACOUSTIC_CANCEL_REASON_MIC_MUTED = 0x01;
+constexpr uint8_t ACOUSTIC_CANCEL_REASON_SPEAKER_MUTED = 0x02;
+constexpr uint8_t ACOUSTIC_CANCEL_REASON_NOT_USB = 0x03;
 
 constexpr uint8_t SENSOR_LIVE_VERSION = 0x01;
 constexpr size_t SENSOR_LIVE_PAYLOAD_LEN = 12;
@@ -465,6 +471,27 @@ inline size_t encodeAcousticCmdPayload(uint8_t cmd, uint8_t arg0, uint8_t arg1, 
     dst[2] = arg0;
     dst[3] = arg1;
     return ACOUSTIC_CMD_PAYLOAD_LEN;
+}
+
+struct AcousticCmdPacket {
+    uint8_t version = 0;
+    uint8_t cmd = 0;
+    uint8_t arg0 = 0;
+    uint8_t arg1 = 0;
+};
+
+inline bool parseAcousticCmdPayload(const uint8_t* data, size_t len, AcousticCmdPacket& out) {
+    if (!data || len < ACOUSTIC_CMD_PAYLOAD_LEN) {
+        return false;
+    }
+    if (data[0] != ACOUSTIC_CMD_VERSION) {
+        return false;
+    }
+    out.version = data[0];
+    out.cmd = data[1];
+    out.arg0 = data[2];
+    out.arg1 = data[3];
+    return true;
 }
 
 struct SensorLivePacket {
