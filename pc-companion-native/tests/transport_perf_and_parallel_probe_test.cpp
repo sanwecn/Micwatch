@@ -3,7 +3,7 @@
 //  2. Cache-first Bluetooth RFCOMM reconnect and bounded parallel RFCOMM fallback probing
 //  3. Concurrent non-blocking ADB device probing with short per-device timeouts
 
-#include "../src/transport_helpers.hpp"
+#include "socket_test_utils.hpp"
 
 #include <atomic>
 #include <cassert>
@@ -29,10 +29,7 @@ using nomi::transportSetNonBlocking;
 using nomi::TransportSocket;
 using nomi::transportSteadyNowMs;
 using nomi::WifiDiscoveryBackoff;
-
-void sleepMs(int ms) {
-    std::this_thread::sleep_for(std::chrono::milliseconds(ms));
-}
+using nomi::test::sleepMs;
 
 bool recvExactTest(TransportSocket s, void* dst, size_t len) {
     auto* p = static_cast<uint8_t*>(dst);
@@ -808,10 +805,7 @@ void runBeforeAfterBenchmarks(uint64_t measuredParallelAdbMs) {
 } // namespace
 
 int main() {
-#ifdef _WIN32
-    WSADATA wsa{};
-    WSAStartup(MAKEWORD(2, 2), &wsa);
-#endif
+    nomi::test::ScopedWinsock wsaGuard;
 
     testSubnetBroadcastCacheAndInvalidation();
     testWifiDiscoveryProgressiveBackoff();
@@ -820,9 +814,6 @@ int main() {
     uint64_t adbElapsedMs = testConcurrentAdbProbing();
     runBeforeAfterBenchmarks(adbElapsedMs);
 
-#ifdef _WIN32
-    WSACleanup();
-#endif
     std::printf("\nALL TRANSPORT PERF AND PARALLEL PROBE TESTS PASSED\n");
     return 0;
 }
