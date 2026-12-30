@@ -121,6 +121,7 @@ try {
         "-Wall",
         "-Wextra",
         "-Wno-unused-parameter",
+        "-Werror",
         "-I", $RnnoiseInc,
         $SrcMain
     ) + $RnnoiseObjs + @(
