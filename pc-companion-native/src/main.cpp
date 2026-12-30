@@ -83,6 +83,7 @@ enum ControlIds : int {
     ID_BTN_WIFI_ROTATE_KEY = 130,
     ID_BTN_WIFI_UNPAIR = 131,
     ID_BTN_WIFI_MISMATCH_USB = 132,
+    ID_BTN_SETUP_TOGGLE = 133,
     ID_TRAY_SHOW = 201,
     ID_TRAY_MUTE = 202,
     ID_TRAY_EXIT = 203,
@@ -793,6 +794,8 @@ struct AppState {
     bool layoutWifiMismatch = false;
     bool layoutMonitorEnabled = false;
     nomi::SetupBannerState bannerState;
+    bool bannerCollapsed = false;
+    bool bannerCollapseUserOverride = false;
     bool lastBannerUsbPresent = false;
     nomi::WindowLayout currentLayout;
 
@@ -800,7 +803,8 @@ struct AppState {
     std::vector<ControlMeta> controls;
 
     // Setup banner buttons
-    HWND btnSetupRecheck = nullptr, btnSetupVbCable = nullptr, btnSetupAdb = nullptr, btnSetupWifi = nullptr;
+    HWND btnSetupToggle = nullptr, btnSetupRecheck = nullptr, btnSetupVbCable = nullptr, btnSetupAdb = nullptr,
+         btnSetupWifi = nullptr;
 
     // Mode controls
     HWND lblModeTitle = nullptr;
@@ -1301,13 +1305,51 @@ bool isLocalMonitorChecked(const AppState& app) {
     return app.chkMonitor != nullptr && (SendMessageW(app.chkMonitor, BM_GETCHECK, 0, 0) == BST_CHECKED);
 }
 
-void applyAdaptiveLayout(AppState& app, bool force = false, const RECT* dpiSuggested = nullptr) {
+RECT getMonitorWorkArea(HWND hwnd, const RECT* suggestedRect = nullptr) {
+    RECT workArea{0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)};
+    HMONITOR hMon = nullptr;
+    if (suggestedRect) {
+        hMon = MonitorFromRect(suggestedRect, MONITOR_DEFAULTTONEAREST);
+    } else if (hwnd) {
+        hMon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+    }
+    if (!hMon) {
+        hMon = MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
+    }
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    if (hMon && GetMonitorInfoW(hMon, &mi)) {
+        workArea = mi.rcWork;
+    }
+    return workArea;
+}
+
+void applyAdaptiveLayout(AppState& app, bool force = false, const RECT* dpiSuggested = nullptr,
+                         bool centerInWorkArea = false) {
     if (!app.hwnd) return;
     const bool duplex = app.lastStatus.duplexActive;
     const bool wifiMismatch = app.lastStatus.wifiKeyMismatch;
     const bool monitorEnabled = isLocalMonitorChecked(app);
-    const nomi::SetupBannerState nextBanner =
-        nomi::computeSetupBannerState(app.config.mode, app.lastStatus.vbcableFound, app.lastStatus.adbMissing);
+
+    const DWORD style = static_cast<DWORD>(GetWindowLongPtrW(app.hwnd, GWL_STYLE));
+    const DWORD exStyle = static_cast<DWORD>(GetWindowLongPtrW(app.hwnd, GWL_EXSTYLE));
+    const RECT workArea = getMonitorWorkArea(app.hwnd, dpiSuggested);
+    RECT ncProbe{0, 0, 100, 100};
+    adjustWindowRectForDpi(ncProbe, style, exStyle, app.dpi);
+    const int nonClientH = (ncProbe.bottom - ncProbe.top) - 100;
+    const int maxClientH = nomi::computeMaxClientHeightLogical(workArea.bottom - workArea.top, nonClientH, app.dpi);
+
+    const nomi::SetupBannerState expandedBanner =
+        nomi::computeSetupBannerState(app.config.mode, app.lastStatus.vbcableFound, app.lastStatus.adbMissing, false);
+    if (!expandedBanner.visible) {
+        app.bannerCollapseUserOverride = false;
+        app.bannerCollapsed = false;
+    } else if (!app.bannerCollapseUserOverride) {
+        app.bannerCollapsed = nomi::shouldDefaultBannerCollapsed(app.config.mode, duplex, expandedBanner, maxClientH,
+                                                                 monitorEnabled, wifiMismatch);
+    }
+    const nomi::SetupBannerState nextBanner = nomi::computeSetupBannerState(
+        app.config.mode, app.lastStatus.vbcableFound, app.lastStatus.adbMissing, app.bannerCollapsed);
 
     bool usbPresentChanged = nextBanner.needAdb && (app.lastStatus.usbHardwarePresent != app.lastBannerUsbPresent);
     bool dpiChanged = (app.layoutDpi != app.dpi);
@@ -1342,6 +1384,10 @@ void applyAdaptiveLayout(AppState& app, bool force = false, const RECT* dpiSugge
         updateControlFontsForDpi(app, app.dpi);
     }
 
+    if (app.btnSetupToggle) {
+        SetWindowTextW(app.btnSetupToggle, layout.bannerCollapsed ? L"展开" : L"收起");
+    }
+
     if (app.lblLoop) {
         SetWindowTextW(app.lblLoop, nomi::loopDeviceLabel(layout.showSpeaker));
     }
@@ -1351,7 +1397,8 @@ void applyAdaptiveLayout(AppState& app, bool force = false, const RECT* dpiSugge
     if (focused && IsWindowVisible(app.hwnd)) {
         bool hidingFocused = false;
         if (!layout.showBanner) {
-            hidingFocused = hidingFocused || isWindowOrChildFocused(app.btnSetupRecheck, focused);
+            hidingFocused = hidingFocused || isWindowOrChildFocused(app.btnSetupToggle, focused) ||
+                            isWindowOrChildFocused(app.btnSetupRecheck, focused);
         }
         if (!layout.showBannerVbCable) {
             hidingFocused = hidingFocused || isWindowOrChildFocused(app.btnSetupVbCable, focused);
@@ -1419,6 +1466,7 @@ void applyAdaptiveLayout(AppState& app, bool force = false, const RECT* dpiSugge
         SetWindowPos(ctl, nullptr, sx, sy, sw, sh, flags);
     };
 
+    place(app.btnSetupToggle, layout.btnSetupToggle, layout.showBanner);
     place(app.btnSetupRecheck, layout.btnSetupRecheck, layout.showBanner);
     place(app.btnSetupVbCable, layout.btnSetupVbCable, layout.showBannerVbCable);
     place(app.btnSetupAdb, layout.btnSetupAdb, layout.showBannerAdb);
@@ -1480,17 +1528,16 @@ void applyAdaptiveLayout(AppState& app, bool force = false, const RECT* dpiSugge
     }
 
     RECT wr{0, 0, scaleDpi(layout.clientWidth, dpi), scaleDpi(layout.clientHeight, dpi)};
-    DWORD style = static_cast<DWORD>(GetWindowLongPtrW(app.hwnd, GWL_STYLE));
-    DWORD exStyle = static_cast<DWORD>(GetWindowLongPtrW(app.hwnd, GWL_EXSTYLE));
     adjustWindowRectForDpi(wr, style, exStyle, dpi);
     int winW = wr.right - wr.left;
     int winH = wr.bottom - wr.top;
-    if (dpiSuggested) {
-        SetWindowPos(app.hwnd, nullptr, dpiSuggested->left, dpiSuggested->top, winW, winH,
-                     SWP_NOZORDER | SWP_NOACTIVATE);
-    } else {
-        SetWindowPos(app.hwnd, nullptr, 0, 0, winW, winH, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
-    }
+    RECT curRc{};
+    GetWindowRect(app.hwnd, &curRc);
+    const int desiredX = dpiSuggested ? dpiSuggested->left : curRc.left;
+    const int desiredY = dpiSuggested ? dpiSuggested->top : curRc.top;
+    const nomi::ClampedWindowBounds clamped = nomi::clampWindowRectToWorkArea(
+        desiredX, desiredY, winW, winH, workArea.left, workArea.top, workArea.right, workArea.bottom, centerInWorkArea);
+    SetWindowPos(app.hwnd, nullptr, clamped.x, clamped.y, clamped.width, clamped.height, SWP_NOZORDER | SWP_NOACTIVATE);
 
     if (visible) {
         SendMessageW(app.hwnd, WM_SETREDRAW, TRUE, 0);
@@ -2127,11 +2174,13 @@ void drawSetupBanner(HDC hdc, const RECT& rc, AppState& app) {
         gfx.SetClip(&cardPath);
         Gdiplus::SolidBrush hdrBr(toGpColor(kColBannerHeader));
         gfx.FillRectangle(&hdrBr, bx, 0.0f, bw, static_cast<float>(hdrH));
-        Gdiplus::Pen sepPen(toGpColor(kColBannerSep), std::max(1.0f, scaleDpiF(1.0f, dpi)));
-        gfx.DrawLine(&sepPen, bx, static_cast<float>(hdrH), bx + bw, static_cast<float>(hdrH));
-        if (app.bannerState.needVbCable && app.bannerState.needAdb) {
-            float midY = static_cast<float>(hdrH + rowH);
-            gfx.DrawLine(&sepPen, bx + scaleDpiF(10.0f, dpi), midY, bx + bw - scaleDpiF(10.0f, dpi), midY);
+        if (!app.bannerState.collapsed) {
+            Gdiplus::Pen sepPen(toGpColor(kColBannerSep), std::max(1.0f, scaleDpiF(1.0f, dpi)));
+            gfx.DrawLine(&sepPen, bx, static_cast<float>(hdrH), bx + bw, static_cast<float>(hdrH));
+            if (app.bannerState.needVbCable && app.bannerState.needAdb) {
+                float midY = static_cast<float>(hdrH + rowH);
+                gfx.DrawLine(&sepPen, bx + scaleDpiF(10.0f, dpi), midY, bx + bw - scaleDpiF(10.0f, dpi), midY);
+            }
         }
         gfx.ResetClip();
 
@@ -2148,19 +2197,21 @@ void drawSetupBanner(HDC hdc, const RECT& rc, AppState& app) {
         int rad = scaleDpi(10, dpi);
         RoundRect(mem, left, 0, right, h, rad, rad);
 
-        RECT rHdrBg{left + 1, 1, right - 1, hdrH};
+        RECT rHdrBg{left + 1, 1, right - 1, std::min(h - 1, hdrH)};
         FillRect(mem, &rHdrBg, brHdr);
 
         SelectObject(mem, GetStockObject(NULL_BRUSH));
         SelectObject(mem, penBorder);
         RoundRect(mem, left, 0, right, h, rad, rad);
 
-        SelectObject(mem, penSep);
-        MoveToEx(mem, left + 1, hdrH, nullptr);
-        LineTo(mem, right - 1, hdrH);
-        if (app.bannerState.needVbCable && app.bannerState.needAdb) {
-            MoveToEx(mem, left + scaleDpi(10, dpi), hdrH + rowH, nullptr);
-            LineTo(mem, right - scaleDpi(10, dpi), hdrH + rowH);
+        if (!app.bannerState.collapsed) {
+            SelectObject(mem, penSep);
+            MoveToEx(mem, left + 1, hdrH, nullptr);
+            LineTo(mem, right - 1, hdrH);
+            if (app.bannerState.needVbCable && app.bannerState.needAdb) {
+                MoveToEx(mem, left + scaleDpi(10, dpi), hdrH + rowH, nullptr);
+                LineTo(mem, right - scaleDpi(10, dpi), hdrH + rowH);
+            }
         }
 
         SelectObject(mem, oldPen);
@@ -2174,7 +2225,7 @@ void drawSetupBanner(HDC hdc, const RECT& rc, AppState& app) {
     SetBkMode(mem, TRANSPARENT);
     HGDIOBJ oldFont = SelectObject(mem, app.hFontBold);
 
-    RECT rHdrTitle{left + scaleDpi(12, dpi), scaleDpi(6, dpi), right - scaleDpi(92, dpi), scaleDpi(28, dpi)};
+    RECT rHdrTitle{left + scaleDpi(12, dpi), scaleDpi(6, dpi), right - scaleDpi(150, dpi), scaleDpi(28, dpi)};
     SetTextColor(mem, kColText);
     DrawTextW(mem, L"环境准备", -1, &rHdrTitle, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
@@ -2185,8 +2236,14 @@ void drawSetupBanner(HDC hdc, const RECT& rc, AppState& app) {
     SetTextColor(mem, kColSub);
     wchar_t countBuf[48]{};
     swprintf_s(countBuf, L"  (%d 项待完成)", app.bannerState.missingCount);
-    RECT rCount{rMeasure.right, scaleDpi(7, dpi), right - scaleDpi(92, dpi), scaleDpi(28, dpi)};
+    RECT rCount{rMeasure.right, scaleDpi(7, dpi), right - scaleDpi(150, dpi), scaleDpi(28, dpi)};
     DrawTextW(mem, countBuf, -1, &rCount, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+    if (app.bannerState.collapsed) {
+        BitBlt(hdc, 0, top, w, h, mem, 0, 0, SRCCOPY);
+        if (oldFont && oldFont != HGDI_ERROR) SelectObject(mem, oldFont);
+        return;
+    }
 
     auto drawTaggedLine = [&](int x, int y, int maxX, const wchar_t* prefix, const wchar_t* highlight,
                               const wchar_t* suffix) {
@@ -2290,6 +2347,7 @@ void createUiControls(HWND hwnd, AppState& app) {
     };
 
     // Inline setup banner buttons (initially hidden; shown dynamically by applyAdaptiveLayout)
+    app.btnSetupToggle = mkButton(ID_BTN_SETUP_TOGGLE, L"收起", WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON, FontKind::Small);
     app.btnSetupRecheck =
         mkButton(ID_BTN_SETUP_RECHECK, L"重新检测", WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON, FontKind::Small);
     app.btnSetupVbCable =
@@ -2799,6 +2857,13 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         return 0;
     }
 
+    case WM_DISPLAYCHANGE: {
+        if (app) {
+            applyAdaptiveLayout(*app, true);
+        }
+        return 0;
+    }
+
     case WM_ERASEBKGND: {
         if (app && app->hBrBg) {
             RECT rc{};
@@ -2925,6 +2990,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     }
                     break;
                 case ID_BTN_WIFI_MISMATCH_USB:
+                case ID_BTN_SETUP_TOGGLE:
                 case ID_BTN_SETUP_RECHECK:
                 case ID_BTN_SETUP_VBCABLE:
                 case ID_BTN_SETUP_ADB:
@@ -3280,6 +3346,14 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             }
             break;
 
+        case ID_BTN_SETUP_TOGGLE:
+            if (app->bannerState.visible) {
+                app->bannerCollapseUserOverride = true;
+                app->bannerCollapsed = !app->bannerCollapsed;
+                applyAdaptiveLayout(*app, true);
+            }
+            break;
+
         case ID_BTN_REFRESH:
         case ID_BTN_SETUP_RECHECK:
             populateDeviceCombos(*app, false);
@@ -3460,18 +3534,12 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow) 
 
     int winW = wr.right - wr.left;
     int winH = wr.bottom - wr.top;
-    RECT workArea{0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)};
-    HMONITOR hMon = MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
-    MONITORINFO mi{};
-    mi.cbSize = sizeof(mi);
-    if (hMon && GetMonitorInfoW(hMon, &mi)) {
-        workArea = mi.rcWork;
-    }
-    int sx = workArea.left + ((workArea.right - workArea.left) - winW) / 2;
-    int sy = workArea.top + ((workArea.bottom - workArea.top) - winH) / 2;
+    const RECT workArea = getMonitorWorkArea(nullptr);
+    const nomi::ClampedWindowBounds initialBounds = nomi::clampWindowRectToWorkArea(
+        0, 0, winW, winH, workArea.left, workArea.top, workArea.right, workArea.bottom, true);
 
-    app.hwnd =
-        CreateWindowExW(0, kWindowClass, L"Micwatch", style, sx, sy, winW, winH, nullptr, nullptr, hInst, nullptr);
+    app.hwnd = CreateWindowExW(0, kWindowClass, L"Micwatch", style, initialBounds.x, initialBounds.y,
+                               initialBounds.width, initialBounds.height, nullptr, nullptr, hInst, nullptr);
 
     // Sync with actual window DPI in case Windows placed it on a different monitor
     UINT actualDpi = getWindowDpi(app.hwnd);
@@ -3503,18 +3571,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow) 
     app.trayAdded = (Shell_NotifyIconW(NIM_ADD, &app.nid) == TRUE);
 
     syncUiFromStatus(app, false);
-    applyAdaptiveLayout(app, true);
-
-    // Re-center vertically if setup banner expanded the initial window height
-    {
-        RECT wndRc{};
-        GetWindowRect(app.hwnd, &wndRc);
-        int curW = wndRc.right - wndRc.left;
-        int curH = wndRc.bottom - wndRc.top;
-        int cx = workArea.left + ((workArea.right - workArea.left) - curW) / 2;
-        int cy = workArea.top + ((workArea.bottom - workArea.top) - curH) / 2;
-        SetWindowPos(app.hwnd, nullptr, cx, cy, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
-    }
+    applyAdaptiveLayout(app, true, nullptr, /*centerInWorkArea=*/true);
 
     if (startMinimized) {
         hideToTray(app);
