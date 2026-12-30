@@ -348,13 +348,30 @@ enum class StrId : size_t {
     BalloonRoomEqFail,
     BalloonRoomEqStart,
 
-    // Hardware Sensor Telemetry Strip
+    // Hardware Sensor Telemetry Strip & Watch Lab Cards
     SensorLblLight,
     SensorLblBaro,
     SensorLblRoomEq,
     SensorWaiting,
     HeaderBattSlotFmt,
     HeaderDropSlotFmt,
+
+    // Main window tabs & Watch Lab interactive cards
+    TabAudio,
+    TabWatchLab,
+    LabLightReadoutFmt,
+    LabBaroReadoutFmt,
+    LabDoorActionLabel,
+    LabDoorActionNotify,
+    LabDoorActionMedia,
+    LabDoorActionBossKey,
+    LabRoomEqCalibrateBtn,
+    LabDeskAlertsTitle,
+    LabDeskAlertTestBtn,
+    LabDeskAlertSent,
+    LabDeskAlertFailed,
+    BalloonDeskAlertTitle,
+    BalloonDeskAlertFail,
 
     Count
 };
@@ -678,13 +695,30 @@ inline constexpr StrEntry kStrTable[static_cast<size_t>(StrId::Count)] = {
      L"校准失败: 请确保手表已通过 USB 连接且未静音"},
     {L"Playing 0.6s acoustic sweep on watch...", L"正在手表扬声器播放 0.6 秒校准扫频..."},
 
-    // Hardware Sensor Telemetry Strip
+    // Hardware Sensor Telemetry Strip & Watch Lab Cards
     {L"Light Sensor", L"环境光感"},
     {L"Barometer", L"气压 ΔP"},
     {L"Room Auto-EQ", L"声学 EQ"},
     {L"Waiting...", L"等待信号..."},
     {L"Batt %d%%", L"电量 %d%%"},
     {L"Drop %u", L"丢帧 %u"},
+
+    // Main window tabs & Watch Lab interactive cards
+    {L"Audio", L"音频"},
+    {L"Watch Lab", L"手表实验室"},
+    {L"Current %u lux · Baseline %u lux", L"当前 %u lux · 基准 %u lux"},
+    {L"%+.1f Pa · %.1f hPa", L"%+.1f Pa · %.1f hPa"},
+    {L"Action:", L"推门动作:"},
+    {L"Notify Only", L"仅通知"},
+    {L"Media Play/Pause", L"暂停/恢复媒体"},
+    {L"Boss Key (Win+D)", L"一键老板键 (Win+D)"},
+    {L"Calibrate (0.6s Sweep)", L"扫频校准 (0.6s)"},
+    {L"Desk Alerts", L"桌搭提醒"},
+    {L"Send Test Alert", L"发送测试提醒"},
+    {L"Alert sent to watch", L"提醒已发送至手表"},
+    {L"Failed to send alert", L"发送提醒失败"},
+    {L"Desk Alert", L"桌搭提醒"},
+    {L"Failed to send desk alert: ensure watch is connected.", L"发送桌搭提醒失败: 请确保手表已连接"},
 };
 
 inline const wchar_t* tr(StrId id, ResolvedLanguage lang = getActiveLanguage()) {

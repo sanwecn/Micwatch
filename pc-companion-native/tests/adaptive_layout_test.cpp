@@ -44,6 +44,8 @@ void verifyLayoutGeometry(nomi::ModePref mode, bool duplexActive,
     auto visualCombo = [](const nomi::UiRect& r) { return nomi::UiRect{r.x, r.y, r.w, nomi::kComboVisualHeight}; };
 
     std::vector<NamedRect> visible = {
+        {"btnTabAudio", lo.btnTabAudio},
+        {"btnTabWatchLab", lo.btnTabWatchLab},
         {"lblModeTitle", lo.lblModeTitle},
         {"lblLanguage", lo.lblLanguage},
         {"cbLanguage", visualCombo(lo.cbLanguage)},
@@ -64,7 +66,6 @@ void verifyLayoutGeometry(nomi::ModePref mode, bool duplexActive,
         {"lblMicVal", lo.lblMicVal},
         {"chkAutostart", lo.chkAutostart},
         {"chkMonitor", lo.chkMonitor},
-        {"chkPresenceWake", lo.chkPresenceWake},
         {"chkTelemetry", lo.chkTelemetry},
         {"lblMuteHotkey", lo.lblMuteHotkey},
         {"hkMute", lo.hkMute},
@@ -77,6 +78,9 @@ void verifyLayoutGeometry(nomi::ModePref mode, bool duplexActive,
     };
     assert(lo.hkMute.y >= lo.chkMonitor.y + lo.chkMonitor.h);
     assert(lo.hkMute.y + lo.hkMute.h <= lo.btnMute.y);
+    assert(lo.paneRect.y == lo.tabBarRect.y + lo.tabBarRect.h + nomi::kTabBarBottomGap);
+    assert(lo.bottomBarRect.y == lo.paneRect.y + lo.paneRect.h);
+    assert(lo.bottomBarRect.y + lo.bottomBarRect.h == lo.clientHeight);
 
     if (lo.showBanner) {
         visible.push_back({"btnSetupToggle", lo.btnSetupToggle});
@@ -840,39 +844,142 @@ void testTrayMuteMenuLabelFormatting() {
     std::printf("[PASS] Tray mute menu label shortcut formatting\n");
 }
 
-void testSensorTelemetryAdaptiveLayout() {
+void testTabbedWatchLabAndDpiBudgets() {
     using namespace nomi;
+    const int max1080 = computeMaxClientHeightLogical(1032, 48, 144);
+    const int max768 = computeMaxClientHeightLogical(728, 32, 96);
+    assert(max1080 == 656);
+    assert(max768 == 696);
+
+    // 1. Audio tab fits inside 1080p@150% (656) and 768p@100% (696) across all modes + duplex with zero scroll
     const SetupBannerState noBanner{};
-    const WindowLayout base = computeWindowLayout(ModePref::Usb, false, noBanner, false, true, false);
-    assert(!base.showSensorPanel);
-    assert(base.sensorPanelHeight == 0);
+    const SensorPanelConfig noSensors{};
+    for (ModePref m : {ModePref::Auto, ModePref::Usb, ModePref::Wifi, ModePref::WifiMic, ModePref::Bluetooth}) {
+        for (bool duplex : {false, true}) {
+            if (duplex && m != ModePref::Auto && m != ModePref::Wifi) continue;
+            const WindowLayout lo =
+                computeWindowLayout(m, duplex, noBanner, false, true, false, noSensors, MainTab::Audio, max1080);
+            assert(lo.activeTab == MainTab::Audio);
+            assert(lo.clientWidth == kClientWidth);
+            assert(!lo.scrollEnabled);
+            assert(lo.scrollMax == 0);
+            assert(lo.clientHeight <= max1080);
+            assert(lo.clientHeight <= max768);
+            assert(lo.hkMute.y + lo.hkMute.h <= lo.paneRect.y + lo.paneRect.h);
+            assert(lo.btnMute.y >= lo.bottomBarRect.y && lo.btnMute.y + lo.btnMute.h <= lo.clientHeight);
+            assert(lo.btnTray.y >= lo.bottomBarRect.y && lo.btnTray.y + lo.btnTray.h <= lo.clientHeight);
+        }
+    }
 
-    SensorPanelConfig oneSensor{};
-    oneSensor.showLight = true;
-    const WindowLayout lo1 = computeWindowLayout(ModePref::Usb, false, noBanner, false, true, false, oneSensor);
-    assert(lo1.showSensorPanel);
-    assert(lo1.sensorPanelTop == lo1.headerHeight + 2);
-    assert(lo1.sensorPanelHeight == kSensorPanelPadV * 2 + kSensorPanelRowHeight);
-    assert(lo1.clientHeight > base.clientHeight);
-    assert(lo1.lblModeTitle.y > lo1.sensorPanelRect.y + lo1.sensorPanelRect.h);
+    // 2. Watch Lab tab: 4 interactive cards, zero overlap, fixed width 488, fits 1080p@150% with zero scroll
+    for (bool duplex : {false, true}) {
+        const WindowLayout lo = computeWindowLayout(ModePref::Wifi, duplex, noBanner, false, true, false, noSensors,
+                                                    MainTab::WatchLab, max1080);
+        assert(lo.activeTab == MainTab::WatchLab);
+        assert(lo.clientWidth == kClientWidth);
+        assert(!lo.scrollEnabled);
+        assert(lo.scrollMax == 0);
+        assert(lo.clientHeight <= max1080);
+        assert(lo.showWatchLabTab);
+        assert(lo.paneRect.y == lo.tabBarRect.y + lo.tabBarRect.h + kTabBarBottomGap);
+        assert(lo.bottomBarRect.y == lo.paneRect.y + lo.paneRect.h);
+        assert(lo.bottomBarRect.y + lo.bottomBarRect.h == lo.clientHeight);
 
-    SensorPanelConfig allThree{true, true, true};
-    const WindowLayout lo3 = computeWindowLayout(ModePref::Usb, false, noBanner, false, true, false, allThree);
-    assert(lo3.showSensorPanel);
-    assert(lo3.clientHeight > lo1.clientHeight);
-    // Rows must be strictly stacked with zero overlap inside sensorPanelRect
-    assert(lo3.sensorRowLight.y + lo3.sensorRowLight.h <= lo3.sensorRowBaro.y);
-    assert(lo3.sensorRowBaro.y + lo3.sensorRowBaro.h <= lo3.sensorRowRoomEq.y);
-    assert(lo3.sensorRowRoomEq.y + lo3.sensorRowRoomEq.h <= lo3.sensorPanelRect.y + lo3.sensorPanelRect.h);
-    assert(lo3.lblModeTitle.y > lo3.sensorPanelRect.y + lo3.sensorPanelRect.h);
+        // Card stacking with zero overlap
+        assert(lo.labCardLight.y >= lo.paneRect.y);
+        assert(lo.labCardLight.y + lo.labCardLight.h <= lo.labCardBaro.y);
+        assert(lo.labCardBaro.y + lo.labCardBaro.h <= lo.labCardRoomEq.y);
+        assert(lo.labCardRoomEq.y + lo.labCardRoomEq.h <= lo.labCardDeskAlert.y);
+        assert(lo.labCardDeskAlert.y + lo.labCardDeskAlert.h <= lo.paneRect.y + lo.paneRect.h);
 
-    // Setup banner shifts cleanly below sensor panel without overlapping
-    const SetupBannerState withBanner = computeSetupBannerState(ModePref::Usb, false, false, false);
-    const WindowLayout loBanner = computeWindowLayout(ModePref::Usb, false, withBanner, false, true, false, allThree);
-    assert(loBanner.showBanner && loBanner.showSensorPanel);
-    assert(loBanner.bannerTop >= loBanner.sensorPanelRect.y + loBanner.sensorPanelRect.h);
-    assert(loBanner.lblModeTitle.y > loBanner.bannerTop + loBanner.bannerHeight);
-    std::printf("[PASS] Hardware-driven adaptive sensor telemetry panel layout (0..3 sensors)\n");
+        auto visualCombo = [](const UiRect& r) { return UiRect{r.x, r.y, r.w, kComboVisualHeight}; };
+        const std::vector<NamedRect> labControls = {
+            {"btnTabAudio", lo.btnTabAudio},
+            {"btnTabWatchLab", lo.btnTabWatchLab},
+            {"chkPresenceWake", lo.chkPresenceWake},
+            {"labLightMeterRect", lo.labLightMeterRect},
+            {"chkDoorSentinel", lo.chkDoorSentinel},
+            {"labBaroMeterRect", lo.labBaroMeterRect},
+            {"lblDoorAction", lo.lblDoorAction},
+            {"cbDoorAction", visualCombo(lo.cbDoorAction)},
+            {"chkRoomEq", lo.chkRoomEq},
+            {"btnRoomEqCalibrate", lo.btnRoomEqCalibrate},
+            {"labRoomEqBandRect0", lo.labRoomEqBandRect[0]},
+            {"labRoomEqBandRect1", lo.labRoomEqBandRect[1]},
+            {"labRoomEqBandRect2", lo.labRoomEqBandRect[2]},
+            {"labRoomEqBandRect3", lo.labRoomEqBandRect[3]},
+            {"btnDeskAlertTest", lo.btnDeskAlertTest},
+            {"btnMute", lo.btnMute},
+            {"btnRefresh", lo.btnRefresh},
+            {"btnExportDiag", lo.btnExportDiag},
+            {"btnTray", lo.btnTray},
+        };
+        for (const auto& item : labControls) {
+            assert(item.rect.w > 0 && item.rect.h > 0);
+            assert(item.rect.x >= 0 && (item.rect.x + item.rect.w) <= lo.clientWidth);
+            assert(item.rect.y >= lo.headerHeight && (item.rect.y + item.rect.h) <= lo.clientHeight);
+        }
+        for (size_t i = 0; i < labControls.size(); ++i) {
+            for (size_t j = i + 1; j < labControls.size(); ++j) {
+                if (rectsOverlap(labControls[i].rect, labControls[j].rect)) {
+                    std::fprintf(stderr, "OVERLAP in Watch Lab between %s and %s\n", labControls[i].name,
+                                 labControls[j].name);
+                    assert(false);
+                }
+            }
+        }
+    }
+
+    // 3. Automatic vertical scroll fallback when an expanded setup banner exceeds maxClientHeight
+    {
+        const SetupBannerState tallBanner = computeSetupBannerState(ModePref::Wifi, false, true, false);
+        const WindowLayout loNatural =
+            computeWindowLayout(ModePref::Wifi, true, tallBanner, false, true, false, noSensors, MainTab::Audio, 0);
+        assert(loNatural.clientHeight > max1080);
+
+        const WindowLayout loClamped = computeWindowLayout(ModePref::Wifi, true, tallBanner, false, true, false,
+                                                           noSensors, MainTab::Audio, max1080);
+        assert(loClamped.clientHeight == max1080);
+        assert(loClamped.scrollEnabled);
+        assert(loClamped.scrollMax == loNatural.clientHeight - max1080);
+        assert(loClamped.bottomBarRect.y + kBottomBarHeight == max1080);
+        assert(loClamped.btnMute.y >= loClamped.bottomBarRect.y);
+        assert(loClamped.btnTray.y + loClamped.btnTray.h <= max1080);
+
+        // Scroll clamping helper
+        assert(clampTabScrollOffset(-20, loClamped.scrollMax) == 0);
+        assert(clampTabScrollOffset(10, loClamped.scrollMax) == 10);
+        assert(clampTabScrollOffset(9999, loClamped.scrollMax) == loClamped.scrollMax);
+        assert(clampTabScrollOffset(50, 0) == 0);
+    }
+
+    // 4. Live sensor streaming policy
+    assert(!shouldStreamLiveSensors(false, MainTab::WatchLab, true, true));
+    assert(shouldStreamLiveSensors(true, MainTab::WatchLab, false, false));
+    assert(!shouldStreamLiveSensors(true, MainTab::Audio, false, false));
+    assert(shouldStreamLiveSensors(true, MainTab::Audio, true, false));
+    assert(shouldStreamLiveSensors(true, MainTab::Audio, false, true));
+
+    // 5. Watch Lab unit formatters
+    const std::wstring lightEn = formatLightSensorReadout(42, 38, ResolvedLanguage::English);
+    assert(containsSubstring(lightEn, L"Current"));
+    assert(containsSubstring(lightEn, L"Baseline"));
+    assert(containsSubstring(lightEn, L"lux"));
+
+    const std::wstring baroEn = formatBaroSensorReadout(3.2f, 1013.2f, ResolvedLanguage::English);
+    assert(containsSubstring(baroEn, L"Pa"));
+    assert(containsSubstring(baroEn, L"hPa"));
+
+    assert(std::wstring(roomEqBandFreqLabel(0)) == L"350 Hz");
+    assert(std::wstring(roomEqBandFreqLabel(1)) == L"1 kHz");
+    assert(std::wstring(roomEqBandFreqLabel(2)) == L"2.8 kHz");
+    assert(std::wstring(roomEqBandFreqLabel(3)) == L"6.5 kHz");
+    const std::wstring eqBand = formatRoomEqBandReadout(1, -2.5f);
+    assert(containsSubstring(eqBand, L"1 kHz"));
+    assert(containsSubstring(eqBand, L"dB"));
+
+    std::printf("[PASS] Audio & Watch Lab tabbed layout, 1080p@150%%/768p@100%% fit, scroll fallback, and Watch Lab "
+                "formatters\n");
 }
 
 } // namespace
@@ -887,7 +994,7 @@ int main() {
     testInlineMonitorLayoutAndLabels();
     testPlainDiagnosticErrorMappingAndFooterPrecedence();
     testTrayMuteMenuLabelFormatting();
-    testSensorTelemetryAdaptiveLayout();
+    testTabbedWatchLabAndDpiBudgets();
     std::printf("ALL ADAPTIVE LAYOUT TESTS PASSED\n");
     return 0;
 }

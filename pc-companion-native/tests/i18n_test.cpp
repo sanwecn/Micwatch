@@ -223,6 +223,17 @@ void testDualLanguageFormatters() {
     assert(nomi::formatTrayMuteMenuLabel(true, L"Ctrl+Win+M", nomi::ResolvedLanguage::Chinese) ==
            L"取消静音\tCtrl+Win+M");
 
+    const std::wstring enLight = nomi::formatLightSensorReadout(12, 10, nomi::ResolvedLanguage::English);
+    const std::wstring zhLight = nomi::formatLightSensorReadout(12, 10, nomi::ResolvedLanguage::Chinese);
+    assert(!containsCjk(enLight) && enLight.find(L"lux") != std::wstring::npos);
+    assert(zhLight.find(L"lux") != std::wstring::npos && zhLight.find(L"当前") != std::wstring::npos);
+
+    const std::wstring enBaro = nomi::formatBaroSensorReadout(-4.1f, 1012.5f, nomi::ResolvedLanguage::English);
+    const std::wstring zhBaro = nomi::formatBaroSensorReadout(-4.1f, 1012.5f, nomi::ResolvedLanguage::Chinese);
+    assert(!containsCjk(enBaro) && enBaro.find(L"Pa") != std::wstring::npos &&
+           enBaro.find(L"hPa") != std::wstring::npos);
+    assert(zhBaro.find(L"Pa") != std::wstring::npos && zhBaro.find(L"hPa") != std::wstring::npos);
+
     std::printf("[PASS] dual-language English and Chinese formatters\n");
 }
 

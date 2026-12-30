@@ -17,9 +17,23 @@ constexpr int kClientWidth = 488;
 constexpr int kHeaderHeightCompact = 134;
 constexpr int kHeaderHeightDuplex = 148;
 constexpr int kComboVisualHeight = 24;
+constexpr int kTabBarHeight = 26;
+constexpr int kTabBarTopGap = 2;
+constexpr int kTabBarBottomGap = 2;
+constexpr int kBottomBarHeight = 46;
+constexpr int kWatchLabCardGap = 8;
+constexpr int kWatchLabCardLightH = 64;
+constexpr int kWatchLabCardBaroH = 92;
+constexpr int kWatchLabCardRoomEqH = 94;
+constexpr int kWatchLabCardDeskAlertH = 52;
 constexpr int kSensorPanelRowHeight = 22;
 constexpr int kSensorPanelRowGap = 4;
 constexpr int kSensorPanelPadV = 8;
+
+enum class MainTab : uint8_t {
+    Audio = 0,
+    WatchLab = 1,
+};
 
 struct SensorPanelConfig {
     bool showLight = false;
@@ -30,6 +44,44 @@ struct SensorPanelConfig {
 
     bool operator==(const SensorPanelConfig& other) const = default;
 };
+
+inline bool shouldStreamLiveSensors(bool windowVisible, MainTab activeTab, bool presenceWakeEnabled,
+                                    bool doorSentinelEnabled) noexcept {
+    if (!windowVisible) return false;
+    return (activeTab == MainTab::WatchLab) || presenceWakeEnabled || doorSentinelEnabled;
+}
+
+inline int clampTabScrollOffset(int scrollY, int scrollMax) noexcept {
+    if (scrollMax <= 0 || scrollY <= 0) return 0;
+    return std::min(scrollY, scrollMax);
+}
+
+inline std::wstring formatLightSensorReadout(uint16_t currentLux, uint16_t baselineLux,
+                                             ResolvedLanguage lang = getActiveLanguage()) {
+    wchar_t buf[96]{};
+    std::swprintf(buf, sizeof(buf) / sizeof(buf[0]), tr(StrId::LabLightReadoutFmt, lang),
+                  static_cast<unsigned>(currentLux), static_cast<unsigned>(baselineLux));
+    return buf;
+}
+
+inline std::wstring formatBaroSensorReadout(float deltaPa, float baseHpa, ResolvedLanguage lang = getActiveLanguage()) {
+    wchar_t buf[96]{};
+    std::swprintf(buf, sizeof(buf) / sizeof(buf[0]), tr(StrId::LabBaroReadoutFmt, lang), static_cast<double>(deltaPa),
+                  static_cast<double>(baseHpa));
+    return buf;
+}
+
+inline const wchar_t* roomEqBandFreqLabel(size_t bandIndex) noexcept {
+    static constexpr const wchar_t* kLabels[4] = {L"350 Hz", L"1 kHz", L"2.8 kHz", L"6.5 kHz"};
+    return (bandIndex < 4) ? kLabels[bandIndex] : L"";
+}
+
+inline std::wstring formatRoomEqBandReadout(size_t bandIndex, float gainDb) {
+    wchar_t buf[48]{};
+    std::swprintf(buf, sizeof(buf) / sizeof(buf[0]), L"%ls %+.1f dB", roomEqBandFreqLabel(bandIndex),
+                  static_cast<double>(gainDb));
+    return buf;
+}
 
 struct UiRect {
     int x = 0;
@@ -46,6 +98,13 @@ struct ClampedWindowBounds {
 };
 
 struct WindowLayout {
+    MainTab activeTab = MainTab::Audio;
+    bool showAudioTab = true;
+    bool showWatchLabTab = false;
+    bool scrollEnabled = false;
+    int paneContentHeight = 0;
+    int scrollMax = 0;
+
     bool showBanner = false;
     bool bannerCollapsed = false;
     bool showBannerVbCable = false;
@@ -66,6 +125,8 @@ struct WindowLayout {
     SensorPanelConfig sensorPanel{};
 
     int headerHeight = kHeaderHeightCompact;
+    int tabBarTop = 0;
+    int tabBarHeight = kTabBarHeight;
     int sensorPanelTop = 0;
     int sensorPanelHeight = 0;
     int bannerTop = 0;
@@ -73,11 +134,33 @@ struct WindowLayout {
     int clientWidth = kClientWidth;
     int clientHeight = 460;
 
-    // Hardware-driven Watch Sensor Telemetry card (dynamically sized to active features)
-    UiRect sensorPanelRect;
-    UiRect sensorRowLight;
-    UiRect sensorRowBaro;
-    UiRect sensorRowRoomEq;
+    // Two-tab bar directly under status header
+    UiRect tabBarRect;
+    UiRect btnTabAudio;
+    UiRect btnTabWatchLab;
+
+    // Active tab viewport & pinned bottom action bar
+    UiRect paneRect;
+    UiRect bottomBarRect;
+
+    // Watch Lab interactive cards (active when activeTab == MainTab::WatchLab)
+    UiRect labCardLight;
+    UiRect labLightMeterRect;
+    UiRect labLightReadoutRect;
+    UiRect labCardBaro;
+    UiRect chkDoorSentinel;
+    UiRect labBaroMeterRect;
+    UiRect labBaroReadoutRect;
+    UiRect lblDoorAction;
+    UiRect cbDoorAction;
+    UiRect labCardRoomEq;
+    UiRect chkRoomEq;
+    UiRect btnRoomEqCalibrate;
+    UiRect labRoomEqBandRect[4];
+    UiRect labCardDeskAlert;
+    UiRect labDeskAlertTitleRect;
+    UiRect labDeskAlertStatusRect;
+    UiRect btnDeskAlertTest;
 
     // Setup checklist banner buttons
     UiRect btnSetupToggle;
@@ -225,199 +308,250 @@ inline WindowLayout computeWindowLayout(ModePref mode, bool duplexActive,
                                         const SetupBannerState& banner = SetupBannerState{},
                                         bool localMonitorEnabled = false, bool wifiPaired = true,
                                         bool showWifiMismatch = false,
-                                        const SensorPanelConfig& sensorPanel = SensorPanelConfig{}) {
+                                        const SensorPanelConfig& sensorPanel = SensorPanelConfig{},
+                                        MainTab activeTab = MainTab::Audio, int maxClientHeight = 0) {
     WindowLayout lo;
-    lo.showBanner = banner.visible;
-    lo.bannerCollapsed = banner.visible && banner.collapsed;
-    lo.showBannerVbCable = banner.visible && !banner.collapsed && banner.needVbCable;
-    lo.showBannerVbRepair = banner.visible && !banner.collapsed && banner.needVbRepair;
-    lo.showBannerSoundSettings = banner.visible && !banner.collapsed && banner.needSoundSettings;
-    lo.showBannerAdb = banner.visible && !banner.collapsed && banner.needAdb;
-    lo.showBannerWatchApp = banner.visible && !banner.collapsed && banner.needWatchApp;
-    lo.showBt = shouldShowBluetoothRow(mode);
-    lo.showWifi = shouldShowWifiControls(mode);
+    lo.activeTab = activeTab;
+    lo.showAudioTab = (activeTab == MainTab::Audio);
+    lo.showWatchLabTab = (activeTab == MainTab::WatchLab);
+    lo.showBanner = lo.showAudioTab && banner.visible;
+    lo.bannerCollapsed = lo.showBanner && banner.collapsed;
+    lo.showBannerVbCable = lo.showBanner && !banner.collapsed && banner.needVbCable;
+    lo.showBannerVbRepair = lo.showBanner && !banner.collapsed && banner.needVbRepair;
+    lo.showBannerSoundSettings = lo.showBanner && !banner.collapsed && banner.needSoundSettings;
+    lo.showBannerAdb = lo.showBanner && !banner.collapsed && banner.needAdb;
+    lo.showBannerWatchApp = lo.showBanner && !banner.collapsed && banner.needWatchApp;
+    lo.showBt = lo.showAudioTab && shouldShowBluetoothRow(mode);
+    lo.showWifi = lo.showAudioTab && shouldShowWifiControls(mode);
     lo.showWifiPairedControls = lo.showWifi && wifiPaired;
     lo.showWifiUnpairedControls = lo.showWifi && !wifiPaired;
     lo.showWifiMismatch = lo.showWifiPairedControls && showWifiMismatch;
     lo.showSpeaker = shouldShowSpeakerControls(mode, duplexActive);
     lo.showSpeakerMeter = lo.showSpeaker;
     lo.showLoopDevice = shouldShowLoopDeviceRow(mode, duplexActive, localMonitorEnabled);
-    lo.showMonitorAccent = !lo.showSpeaker && localMonitorEnabled;
+    lo.showMonitorAccent = lo.showAudioTab && !lo.showSpeaker && localMonitorEnabled;
     lo.headerHeight = lo.showSpeakerMeter ? kHeaderHeightDuplex : kHeaderHeightCompact;
     lo.clientWidth = kClientWidth;
     lo.sensorPanel = sensorPanel;
+    lo.showSensorPanel = lo.showWatchLabTab;
 
-    const int sensorRows = sensorPanel.activeCount();
-    lo.showSensorPanel = (sensorRows > 0);
-    int sectionTop = lo.headerHeight;
-    if (lo.showSensorPanel) {
-        lo.sensorPanelTop = lo.headerHeight + 2;
-        lo.sensorPanelHeight =
-            kSensorPanelPadV * 2 + sensorRows * kSensorPanelRowHeight + (sensorRows - 1) * kSensorPanelRowGap;
-        lo.sensorPanelRect = {14, lo.sensorPanelTop, kClientWidth - 28, lo.sensorPanelHeight};
-        int rowY = lo.sensorPanelTop + kSensorPanelPadV;
-        auto allocRow = [&](bool enabled, UiRect& dst) {
-            if (!enabled) return;
-            dst = {24, rowY, kClientWidth - 48, kSensorPanelRowHeight};
-            rowY += kSensorPanelRowHeight + kSensorPanelRowGap;
-        };
-        allocRow(sensorPanel.showLight, lo.sensorRowLight);
-        allocRow(sensorPanel.showBaro, lo.sensorRowBaro);
-        allocRow(sensorPanel.showRoomEq, lo.sensorRowRoomEq);
-        sectionTop = lo.sensorPanelTop + lo.sensorPanelHeight;
-    }
+    // Two-tab bar directly under status header
+    lo.tabBarTop = lo.headerHeight + kTabBarTopGap;
+    lo.tabBarHeight = kTabBarHeight;
+    lo.tabBarRect = {14, lo.tabBarTop, kClientWidth - 28, kTabBarHeight};
+    lo.btnTabAudio = {16, lo.tabBarTop, 92, kTabBarHeight};
+    lo.btnTabWatchLab = {114, lo.tabBarTop, 142, kTabBarHeight};
 
-    int y = sectionTop + 12;
+    const int paneTop = lo.tabBarTop + lo.tabBarHeight + kTabBarBottomGap;
+    int y = paneTop + 6;
 
-    // Inline setup banner directly under status header / sensor panel
-    if (lo.showBanner) {
-        lo.bannerTop = sectionTop + 6;
-        lo.bannerHeight = banner.bannerHeight;
-        lo.btnSetupToggle = {318, lo.bannerTop + 5, 66, 24};
-        lo.btnSetupRecheck = {390, lo.bannerTop + 5, 74, 24};
+    if (lo.showAudioTab) {
+        // Inline setup banner inside Audio tab
+        if (lo.showBanner) {
+            lo.bannerTop = paneTop + 4;
+            lo.bannerHeight = banner.bannerHeight;
+            lo.btnSetupToggle = {318, lo.bannerTop + 5, 66, 24};
+            lo.btnSetupRecheck = {390, lo.bannerTop + 5, 74, 24};
 
-        int rowY = lo.bannerTop + kSetupBannerHeaderHeight;
-        if (lo.showBannerVbCable) {
-            lo.btnSetupVbCable = {354, rowY + 10, 110, 26};
-            rowY += kSetupBannerRowHeight;
-        } else if (lo.showBannerVbRepair || lo.showBannerSoundSettings) {
-            if (lo.showBannerVbRepair && lo.showBannerSoundSettings) {
-                lo.btnSetupVbRepair = {296, rowY + 10, 74, 26};
-                lo.btnSetupSoundSettings = {376, rowY + 10, 88, 26};
-            } else if (lo.showBannerVbRepair) {
-                lo.btnSetupVbRepair = {354, rowY + 10, 110, 26};
-            } else {
-                lo.btnSetupSoundSettings = {354, rowY + 10, 110, 26};
+            int rowY = lo.bannerTop + kSetupBannerHeaderHeight;
+            if (lo.showBannerVbCable) {
+                lo.btnSetupVbCable = {354, rowY + 10, 110, 26};
+                rowY += kSetupBannerRowHeight;
+            } else if (lo.showBannerVbRepair || lo.showBannerSoundSettings) {
+                if (lo.showBannerVbRepair && lo.showBannerSoundSettings) {
+                    lo.btnSetupVbRepair = {296, rowY + 10, 74, 26};
+                    lo.btnSetupSoundSettings = {376, rowY + 10, 88, 26};
+                } else if (lo.showBannerVbRepair) {
+                    lo.btnSetupVbRepair = {354, rowY + 10, 110, 26};
+                } else {
+                    lo.btnSetupSoundSettings = {354, rowY + 10, 110, 26};
+                }
+                rowY += kSetupBannerRowHeight;
             }
-            rowY += kSetupBannerRowHeight;
+            if (lo.showBannerAdb) {
+                lo.btnSetupAdb = {302, rowY + 10, 78, 26};
+                lo.btnSetupWifi = {386, rowY + 10, 78, 26};
+                rowY += kSetupBannerRowHeight;
+            }
+            if (lo.showBannerWatchApp) {
+                lo.btnSetupInstallApk = {354, rowY + 10, 110, 26};
+            }
+
+            y = lo.bannerTop + lo.bannerHeight + kSetupBannerGapBelow;
         }
-        if (lo.showBannerAdb) {
-            lo.btnSetupAdb = {302, rowY + 10, 78, 26};
-            lo.btnSetupWifi = {386, rowY + 10, 78, 26};
-            rowY += kSetupBannerRowHeight;
+
+        // Connection mode section + compact language selector
+        lo.lblModeTitle = {18, y + 3, 226, 20};
+        lo.lblLanguage = {250, y + 3, 72, 20};
+        lo.cbLanguage = {326, y, 140, 120};
+        y += 26;
+        lo.rbAuto = {16, y, 56, 22};
+        lo.rbUsb = {74, y, 86, 22};
+        lo.rbWifi = {162, y, 114, 22};
+        lo.rbWifiMic = {278, y, 96, 22};
+        lo.rbBt = {376, y, 94, 22};
+        y += 24;
+
+        // Bluetooth device row (Bluetooth mode only)
+        if (lo.showBt) {
+            lo.lblBt = {18, y + 4, 96, 20};
+            lo.cbBt = {118, y, 348, 200};
+            y += 34;
         }
-        if (lo.showBannerWatchApp) {
-            lo.btnSetupInstallApk = {354, rowY + 10, 110, 26};
+
+        // Wi-Fi settings rows (Wi-Fi / Wi-Fi Mic / Auto)
+        if (lo.showWifi) {
+            lo.lblWifiIp = {18, y + 4, 96, 20};
+            lo.edWifiIp = {118, y, 142, 24};
+            lo.lblWifiPort = {268, y + 4, 36, 20};
+            lo.edWifiPort = {306, y, 68, 24};
+            lo.btnWifiApply = {382, y, 84, 24};
+            y += 28;
+
+            lo.lblWifiBind = {18, y + 4, 96, 20};
+            lo.cbWifiBind = {118, y, 348, 200};
+            y += 28;
+
+            if (lo.showWifiPairedControls) {
+                lo.lblWifiPair = {18, y + 4, 72, 20};
+                lo.lblWifiPairStatus = {94, y + 4, 162, 20};
+                lo.btnWifiRotateKey = {260, y, 100, 24};
+                lo.btnWifiUnpair = {366, y, 100, 24};
+            } else {
+                lo.lblWifiPair = {18, y + 4, 96, 20};
+                lo.edWifiPairCode = {118, y, 148, 24};
+                lo.btnWifiPairRefresh = {274, y, 92, 24};
+                lo.btnWifiPairConfirm = {374, y, 92, 24};
+            }
+            y += 28;
+
+            if (lo.showWifiMismatch) {
+                lo.wifiMismatchStrip = {18, y, 448, 30};
+                lo.btnWifiMismatchUsb = {360, y + 3, 100, 24};
+                y += 34;
+            }
         }
 
-        y = lo.bannerTop + lo.bannerHeight + kSetupBannerGapBelow;
-    }
+        // Audio settings section
+        lo.lblAudioTitle = {18, y, 440, 18};
+        y += 20;
 
-    // Connection mode section + compact language selector
-    lo.lblModeTitle = {18, y + 3, 226, 20};
-    lo.lblLanguage = {250, y + 3, 72, 20};
-    lo.cbLanguage = {326, y, 140, 120};
-    y += 28;
-    lo.rbAuto = {16, y, 56, 22};
-    lo.rbUsb = {74, y, 86, 22};
-    lo.rbWifi = {162, y, 114, 22};
-    lo.rbWifiMic = {278, y, 96, 22};
-    lo.rbBt = {376, y, 94, 22};
-    y += 28;
+        lo.lblOut = {18, y + 4, 96, 20};
+        lo.cbOut = {118, y, 348, 240};
+        y += 28;
 
-    // Bluetooth device row (Bluetooth mode only)
-    if (lo.showBt) {
-        lo.lblBt = {18, y + 4, 96, 20};
-        lo.cbBt = {118, y, 348, 200};
-        y += 38;
-    }
+        if (lo.showLoopDevice) {
+            lo.lblLoop = {18, y + 4, 96, 20};
+            lo.cbLoop = {118, y, 348, 240};
+            y += 34;
+        }
 
-    // Wi-Fi settings rows (Wi-Fi / Wi-Fi Mic / Auto)
-    if (lo.showWifi) {
-        lo.lblWifiIp = {18, y + 4, 96, 20};
-        lo.edWifiIp = {118, y, 142, 24};
-        lo.lblWifiPort = {268, y + 4, 36, 20};
-        lo.edWifiPort = {306, y, 68, 24};
-        lo.btnWifiApply = {382, y, 84, 24};
-        y += 30;
+        lo.lblBufferPreset = {18, y + 4, 96, 20};
+        lo.cbBufferPreset = {118, y, 348, 160};
+        y += 28;
 
-        lo.lblWifiBind = {18, y + 4, 96, 20};
-        lo.cbWifiBind = {118, y, 348, 200};
-        y += 30;
+        lo.lblNoiseSupp = {18, y + 4, 96, 20};
+        lo.cbNoiseSupp = {118, y, 348, 160};
+        y += 28;
 
-        if (lo.showWifiPairedControls) {
-            lo.lblWifiPair = {18, y + 4, 72, 20};
-            lo.lblWifiPairStatus = {94, y + 4, 162, 20};
-            lo.btnWifiRotateKey = {260, y, 100, 24};
-            lo.btnWifiUnpair = {366, y, 100, 24};
+        lo.lblMic = {18, y + 4, 96, 20};
+        lo.slMic = {118, y, 285, 24};
+        lo.lblMicVal = {410, y + 4, 56, 20};
+        y += 26;
+
+        if (lo.showSpeaker) {
+            lo.lblSpk = {18, y + 4, 96, 20};
+            lo.slSpk = {118, y, 285, 24};
+            lo.lblSpkVal = {410, y + 4, 56, 20};
+            y += 26;
+        }
+
+        if (lo.showSpeaker) {
+            lo.chkEcho = {18, y, 150, 22};
+            lo.chkAutostart = {172, y, 146, 22};
+            lo.chkMonitor = {322, y, 152, 22};
         } else {
-            lo.lblWifiPair = {18, y + 4, 96, 20};
-            lo.edWifiPairCode = {118, y, 148, 24};
-            lo.btnWifiPairRefresh = {274, y, 92, 24};
-            lo.btnWifiPairConfirm = {374, y, 92, 24};
+            lo.chkAutostart = {18, y, 152, 22};
+            lo.chkMonitor = {188, y, 210, 22};
         }
-        y += 30;
+        y += 24;
 
-        if (lo.showWifiMismatch) {
-            lo.wifiMismatchStrip = {18, y, 448, 30};
-            lo.btnWifiMismatchUsb = {360, y + 3, 100, 24};
-            y += 38;
-        }
-    }
+        lo.chkTelemetry = {18, y, 222, 22};
+        y += 24;
 
-    // Audio settings section
-    lo.lblAudioTitle = {18, y, 440, 20};
-    y += 24;
-
-    lo.lblOut = {18, y + 4, 96, 20};
-    lo.cbOut = {118, y, 348, 240};
-    y += 30;
-
-    if (lo.showLoopDevice) {
-        lo.lblLoop = {18, y + 4, 96, 20};
-        lo.cbLoop = {118, y, 348, 240};
-        y += 34;
-    }
-
-    lo.lblBufferPreset = {18, y + 4, 96, 20};
-    lo.cbBufferPreset = {118, y, 348, 160};
-    y += 30;
-
-    lo.lblNoiseSupp = {18, y + 4, 96, 20};
-    lo.cbNoiseSupp = {118, y, 348, 160};
-    y += 30;
-
-    lo.lblMic = {18, y + 4, 96, 20};
-    lo.slMic = {118, y, 285, 26};
-    lo.lblMicVal = {410, y + 4, 56, 20};
-    y += 30;
-
-    if (lo.showSpeaker) {
-        lo.lblSpk = {18, y + 4, 96, 20};
-        lo.slSpk = {118, y, 285, 26};
-        lo.lblSpkVal = {410, y + 4, 56, 20};
-        y += 30;
-    }
-
-    y += 2;
-
-    if (lo.showSpeaker) {
-        lo.chkEcho = {18, y, 150, 22};
-        lo.chkAutostart = {172, y, 146, 22};
-        lo.chkMonitor = {322, y, 152, 22};
+        lo.lblMuteHotkey = {18, y + 2, 96, 20};
+        lo.hkMute = {118, y, 186, 24};
+        lo.btnMuteHotkeyApply = {312, y, 74, 24};
+        lo.btnMuteHotkeyClear = {392, y, 74, 24};
+        y += 28;
     } else {
-        lo.chkAutostart = {18, y, 152, 22};
-        lo.chkMonitor = {188, y, 210, 22};
+        // Watch Lab tab: four interactive cards
+        const int cardX = 14;
+        const int cardW = kClientWidth - 28;
+
+        // 1. Ambient Light Presence Wake card
+        lo.labCardLight = {cardX, y, cardW, kWatchLabCardLightH};
+        lo.chkPresenceWake = {cardX + 10, y + 8, 184, 22};
+        lo.labLightReadoutRect = {cardX + 198, y + 8, cardW - 208, 22};
+        lo.labLightMeterRect = {cardX + 10, y + 38, cardW - 20, 14};
+        y += kWatchLabCardLightH + kWatchLabCardGap;
+
+        // 2. Barometer Door Sentinel card
+        lo.labCardBaro = {cardX, y, cardW, kWatchLabCardBaroH};
+        lo.chkDoorSentinel = {cardX + 10, y + 8, 212, 22};
+        lo.labBaroReadoutRect = {cardX + 226, y + 8, cardW - 236, 22};
+        lo.labBaroMeterRect = {cardX + 10, y + 36, cardW - 20, 14};
+        lo.lblDoorAction = {cardX + 10, y + 62, 80, 20};
+        lo.cbDoorAction = {cardX + 94, y + 58, cardW - 104, 140};
+        y += kWatchLabCardBaroH + kWatchLabCardGap;
+
+        // 3. Room Auto-EQ card
+        lo.labCardRoomEq = {cardX, y, cardW, kWatchLabCardRoomEqH};
+        lo.chkRoomEq = {cardX + 10, y + 8, 210, 22};
+        lo.btnRoomEqCalibrate = {cardX + cardW - 178, y + 7, 168, 24};
+        const int bandGap = 8;
+        const int bandW = (cardW - 20 - bandGap * 3) / 4;
+        for (int b = 0; b < 4; ++b) {
+            lo.labRoomEqBandRect[b] = {cardX + 10 + b * (bandW + bandGap), y + 40, bandW, 44};
+        }
+        y += kWatchLabCardRoomEqH + kWatchLabCardGap;
+
+        // 4. Desk Alerts card
+        lo.labCardDeskAlert = {cardX, y, cardW, kWatchLabCardDeskAlertH};
+        lo.labDeskAlertTitleRect = {cardX + 10, y + 14, 92, 24};
+        lo.labDeskAlertStatusRect = {cardX + 106, y + 14, cardW - 252, 24};
+        lo.btnDeskAlertTest = {cardX + cardW - 140, y + 13, 130, 26};
+        y += kWatchLabCardDeskAlertH + kWatchLabCardGap;
+
+        lo.sensorPanelTop = paneTop;
+        lo.sensorPanelHeight = y - paneTop;
     }
-    y += 26;
 
-    lo.chkPresenceWake = {18, y, 214, 22};
-    lo.chkTelemetry = {244, y, 222, 22};
-    y += 26;
+    lo.paneContentHeight = y - paneTop;
 
-    lo.lblMuteHotkey = {18, y + 2, 96, 20};
-    lo.hkMute = {118, y, 186, 24};
-    lo.btnMuteHotkeyApply = {312, y, 74, 24};
-    lo.btnMuteHotkeyClear = {392, y, 74, 24};
-    y += 28;
+    // Automatic vertical scroll fallback only when content exceeds available work area height
+    int paneViewportH = lo.paneContentHeight;
+    if (maxClientHeight > 0 && (paneTop + lo.paneContentHeight + kBottomBarHeight) > maxClientHeight) {
+        paneViewportH = std::max(120, maxClientHeight - paneTop - kBottomBarHeight);
+        lo.scrollEnabled = (lo.paneContentHeight > paneViewportH);
+        lo.scrollMax = std::max(0, lo.paneContentHeight - paneViewportH);
+    } else {
+        lo.scrollEnabled = false;
+        lo.scrollMax = 0;
+    }
 
-    lo.btnMute = {18, y, 104, 32};
-    lo.btnRefresh = {132, y, 104, 32};
-    lo.btnExportDiag = {246, y, 104, 32};
-    lo.btnTray = {360, y, 104, 32};
-    y += 32 + 10;
+    lo.paneRect = {0, paneTop, kClientWidth, paneViewportH};
 
-    lo.clientHeight = y;
+    // Pinned bottom action bar
+    const int bottomTop = paneTop + paneViewportH;
+    lo.bottomBarRect = {0, bottomTop, kClientWidth, kBottomBarHeight};
+    const int btnY = bottomTop + 6;
+    lo.btnMute = {18, btnY, 104, 32};
+    lo.btnRefresh = {132, btnY, 104, 32};
+    lo.btnExportDiag = {246, btnY, 104, 32};
+    lo.btnTray = {360, btnY, 104, 32};
+
+    lo.clientHeight = bottomTop + kBottomBarHeight;
     return lo;
 }
 
@@ -431,8 +565,9 @@ inline bool shouldDefaultBannerCollapsed(ModePref mode, bool duplexActive, const
     const SetupBannerState expanded = computeSetupBannerState(
         mode, !banner.needVbCable && banner.vbCableHealth != VbCableHealthStatus::InputDisabled, banner.needAdb,
         /*collapsed=*/false, banner.vbCableHealth, banner.needWatchApp);
-    const WindowLayout expandedLayout = computeWindowLayout(mode, duplexActive, expanded, localMonitorEnabled,
-                                                            wifiPaired, showWifiMismatch, sensorPanel);
+    const WindowLayout expandedLayout =
+        computeWindowLayout(mode, duplexActive, expanded, localMonitorEnabled, wifiPaired, showWifiMismatch,
+                            sensorPanel, MainTab::Audio, /*maxClientHeight=*/0);
     return expandedLayout.clientHeight > maxClientHeight;
 }
 
