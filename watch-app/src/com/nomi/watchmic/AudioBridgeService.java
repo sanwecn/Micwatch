@@ -57,10 +57,14 @@ import java.net.NetworkInterface;
 import java.net.SocketTimeoutException;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.Enumeration;
 import java.util.HashMap;
 import java.util.Iterator;
+import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.ExecutorService;
@@ -122,6 +126,8 @@ public class AudioBridgeService extends Service {
     static final long WIFI_DISCOVERY_INITIAL_INTERVAL_MS = 1000L;
     static final long WIFI_DISCOVERY_MAX_INTERVAL_MS = 15_000L;
     static final int WIFI_DISCOVERY_MAX_TIMEOUT_MS = 30_000;
+    static final long WIFI_NETWORK_SNAPSHOT_TTL_MS = 2000L;
+    private static final InetAddress GLOBAL_BROADCAST_ADDRESS = createGlobalBroadcastAddress();
     static final long SPK_VIS_STALE_MS = 380L;
     static final long WIFI_KEY_MISMATCH_WINDOW_MS = 5000L;
     static final long WIFI_KEY_MISMATCH_EXPIRE_MS = 15_000L;
@@ -215,9 +221,97 @@ public class AudioBridgeService extends Service {
         }
     }
 
+    static final class WifiNetworkSnapshot {
+        static final WifiNetworkSnapshot EMPTY = new WifiNetworkSnapshot("", Collections.<InetAddress>emptyList());
+
+        final String localIpv4;
+        final List<InetAddress> broadcastAddresses;
+
+        WifiNetworkSnapshot(String localIpv4, List<InetAddress> broadcastAddresses) {
+            this.localIpv4 = (localIpv4 != null) ? localIpv4 : "";
+            if (broadcastAddresses == null || broadcastAddresses.isEmpty()) {
+                this.broadcastAddresses = Collections.emptyList();
+            } else {
+                LinkedHashSet<InetAddress> dedup = new LinkedHashSet<>();
+                for (InetAddress bcast : broadcastAddresses) {
+                    if (bcast != null) {
+                        dedup.add(bcast);
+                    }
+                }
+                this.broadcastAddresses = dedup.isEmpty()
+                        ? Collections.<InetAddress>emptyList()
+                        : Collections.unmodifiableList(new ArrayList<>(dedup));
+            }
+        }
+    }
+
+    static final class WifiNetworkSnapshotBuilder {
+        private String wlanSiteLocal = "";
+        private String wlanGlobal = "";
+        private String anySiteLocal = "";
+        private String anyGlobal = "";
+        private String fallback = "";
+        private final LinkedHashSet<InetAddress> broadcastAddresses = new LinkedHashSet<>();
+
+        void addAddress(String interfaceName, boolean loopback, boolean up, InetAddress address, InetAddress broadcast) {
+            if (loopback || !up) {
+                return;
+            }
+            if (address instanceof Inet4Address && !address.isLoopbackAddress()) {
+                String host = address.getHostAddress();
+                if (host != null && !host.isEmpty()) {
+                    String name = (interfaceName != null) ? interfaceName.toLowerCase(Locale.US) : "";
+                    boolean isWlan = name.startsWith("wlan") || name.startsWith("wifi");
+                    if (address.isLinkLocalAddress()) {
+                        if (fallback.isEmpty()) {
+                            fallback = host;
+                        }
+                    } else if (isWlan && address.isSiteLocalAddress()) {
+                        if (wlanSiteLocal.isEmpty()) {
+                            wlanSiteLocal = host;
+                        }
+                    } else if (isWlan) {
+                        if (wlanGlobal.isEmpty()) {
+                            wlanGlobal = host;
+                        }
+                    } else if (address.isSiteLocalAddress()) {
+                        if (anySiteLocal.isEmpty()) {
+                            anySiteLocal = host;
+                        }
+                    } else if (anyGlobal.isEmpty()) {
+                        anyGlobal = host;
+                    }
+                }
+            }
+            if (broadcast != null
+                    && (GLOBAL_BROADCAST_ADDRESS == null || !GLOBAL_BROADCAST_ADDRESS.equals(broadcast))) {
+                broadcastAddresses.add(broadcast);
+            }
+        }
+
+        WifiNetworkSnapshot build() {
+            String localIpv4;
+            if (!wlanSiteLocal.isEmpty()) {
+                localIpv4 = wlanSiteLocal;
+            } else if (!wlanGlobal.isEmpty()) {
+                localIpv4 = wlanGlobal;
+            } else if (!anySiteLocal.isEmpty()) {
+                localIpv4 = anySiteLocal;
+            } else if (!anyGlobal.isEmpty()) {
+                localIpv4 = anyGlobal;
+            } else {
+                localIpv4 = fallback;
+            }
+            return new WifiNetworkSnapshot(localIpv4, new ArrayList<>(broadcastAddresses));
+        }
+    }
+
     private volatile WifiPeerSnapshot wifiPeerSnapshot;
     private volatile String localWifiIp = "";
     private volatile long lastWifiPeerSeenMs = 0L;
+    private final Object wifiNetworkSnapshotLock = new Object();
+    private WifiNetworkSnapshot cachedWifiNetworkSnapshot;
+    private long cachedWifiNetworkSnapshotAtMs = Long.MIN_VALUE;
 
     private final Object wifiPeerMonitor = new Object();
     private final Object wifiPlayerLock = new Object();
@@ -246,6 +340,7 @@ public class AudioBridgeService extends Service {
     long wifiPeerTimeoutMs = WIFI_PEER_TIMEOUT_MS;
     long wifiIdlePollMs = Long.MAX_VALUE;
     int wifiDiscoverySocketTimeoutMs = WIFI_DISCOVERY_MAX_TIMEOUT_MS;
+    long wifiNetworkSnapshotTtlMs = WIFI_NETWORK_SNAPSHOT_TTL_MS;
     long wifiKeyMismatchExpireMs = WIFI_KEY_MISMATCH_EXPIRE_MS;
     long telemetryIntervalMs = TELEMETRY_INTERVAL_MS;
     long telemetryInitialDelayMs = TELEMETRY_INITIAL_DELAY_MS;
@@ -1961,7 +2056,7 @@ public class AudioBridgeService extends Service {
             }
             notifyWifiDuplexChanged(allowDuplex);
         }
-        notifyLocalIp(resolveLocalIpv4Address());
+        notifyLocalIp(getWifiNetworkSnapshot(true).localIpv4);
 
         AudioRecord recorder = null;
         boolean duplexAudioRoutingActive = false;
@@ -2539,7 +2634,7 @@ public class AudioBridgeService extends Service {
             if (disconnected) {
                 if (!hasBroadcastSinceDisconnect || (loopNow - lastHelloMs) >= helloIntervalMs) {
                     lastHelloMs = loopNow;
-                    String ip = resolveLocalIpv4Address();
+                    String ip = getWifiNetworkSnapshot(false).localIpv4;
                     if (!ip.equals(localWifiIp)) {
                         notifyLocalIp(ip);
                     }
@@ -2633,7 +2728,8 @@ public class AudioBridgeService extends Service {
     }
 
     void sendDiscoveryBroadcast() {
-        if (udpDiscoverySocket == null) return;
+        DatagramSocket sock = udpDiscoverySocket;
+        if (sock == null) return;
         byte[] psk = wifiPsk;
         byte[] watchNonce = wifiWatchNonce;
         if (psk == null || psk.length != Protocol.WIFI_CRYPTO_KEY_LEN
@@ -2642,26 +2738,39 @@ public class AudioBridgeService extends Service {
         }
         String payload = WifiCrypto.buildWatchHello(psk, getBatteryPercent(), watchNonce);
         byte[] data = payload.getBytes(StandardCharsets.UTF_8);
-        try {
-            InetAddress globalBcast = InetAddress.getByName("255.255.255.255");
-            udpDiscoverySocket.send(new DatagramPacket(data, data.length, globalBcast, Protocol.UDP_DISCOVERY_PORT));
-        } catch (Exception ignored) {}
+        DatagramPacket packet = new DatagramPacket(data, data.length);
+        boolean sendFailed = false;
 
-        try {
-            Enumeration<NetworkInterface> ifaces = NetworkInterface.getNetworkInterfaces();
-            while (ifaces != null && ifaces.hasMoreElements()) {
-                NetworkInterface ni = ifaces.nextElement();
-                if (ni.isLoopback() || !ni.isUp()) continue;
-                for (InterfaceAddress ia : ni.getInterfaceAddresses()) {
-                    InetAddress bcast = ia.getBroadcast();
-                    if (bcast != null) {
-                        try {
-                            udpDiscoverySocket.send(new DatagramPacket(data, data.length, bcast, Protocol.UDP_DISCOVERY_PORT));
-                        } catch (Exception ignored) {}
-                    }
-                }
+        InetAddress globalBcast = GLOBAL_BROADCAST_ADDRESS;
+        if (globalBcast != null) {
+            packet.setAddress(globalBcast);
+            packet.setPort(Protocol.UDP_DISCOVERY_PORT);
+            try {
+                sock.send(packet);
+            } catch (IOException e) {
+                sendFailed = true;
+            } catch (Exception ignored) {}
+        }
+
+        WifiNetworkSnapshot snapshot = getWifiNetworkSnapshot(false);
+        List<InetAddress> broadcastAddresses = snapshot.broadcastAddresses;
+        for (int i = 0; i < broadcastAddresses.size(); i++) {
+            InetAddress bcast = broadcastAddresses.get(i);
+            if (bcast == null || (globalBcast != null && globalBcast.equals(bcast))) {
+                continue;
             }
-        } catch (Exception ignored) {}
+            packet.setAddress(bcast);
+            packet.setPort(Protocol.UDP_DISCOVERY_PORT);
+            try {
+                sock.send(packet);
+            } catch (IOException e) {
+                sendFailed = true;
+            } catch (Exception ignored) {}
+        }
+
+        if (sendFailed) {
+            invalidateWifiNetworkSnapshot();
+        }
     }
 
     private void runWifiDownlinkLoop(final int gen) {
@@ -3077,45 +3186,78 @@ public class AudioBridgeService extends Service {
         return cachedBatteryPct;
     }
 
-    public static String resolveLocalIpv4Address() {
-        String wlanSiteLocal = "";
-        String anySiteLocal = "";
-        String anyGlobal = "";
-        String fallback = "";
+    private static InetAddress createGlobalBroadcastAddress() {
+        try {
+            return InetAddress.getByAddress(new byte[] {(byte) 255, (byte) 255, (byte) 255, (byte) 255});
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
+    static WifiNetworkSnapshot collectWifiNetworkSnapshot() {
+        WifiNetworkSnapshotBuilder builder = new WifiNetworkSnapshotBuilder();
         try {
             Enumeration<NetworkInterface> ifaces = NetworkInterface.getNetworkInterfaces();
             while (ifaces != null && ifaces.hasMoreElements()) {
                 NetworkInterface ni = ifaces.nextElement();
-                if (ni.isLoopback() || !ni.isUp()) continue;
-                String name = ni.getName() != null ? ni.getName().toLowerCase(Locale.US) : "";
-                boolean isWlan = name.startsWith("wlan") || name.startsWith("wifi");
-                Enumeration<InetAddress> addrs = ni.getInetAddresses();
-                while (addrs != null && addrs.hasMoreElements()) {
-                    InetAddress addr = addrs.nextElement();
-                    if (!(addr instanceof Inet4Address) || addr.isLoopbackAddress()) continue;
-                    String host = addr.getHostAddress();
-                    if (host == null || host.isEmpty()) continue;
-                    if (addr.isLinkLocalAddress()) {
-                        if (fallback.isEmpty()) fallback = host;
-                        continue;
+                if (ni == null) continue;
+                try {
+                    boolean loopback = ni.isLoopback();
+                    boolean up = ni.isUp();
+                    if (loopback || !up) continue;
+                    String name = ni.getName();
+                    List<InterfaceAddress> ifaceAddrs = ni.getInterfaceAddresses();
+                    if (ifaceAddrs == null || ifaceAddrs.isEmpty()) continue;
+                    for (int i = 0; i < ifaceAddrs.size(); i++) {
+                        InterfaceAddress ia = ifaceAddrs.get(i);
+                        if (ia == null) continue;
+                        builder.addAddress(name, loopback, up, ia.getAddress(), ia.getBroadcast());
                     }
-                    if (isWlan && addr.isSiteLocalAddress()) {
-                        return host;
-                    }
-                    if (isWlan && wlanSiteLocal.isEmpty()) {
-                        wlanSiteLocal = host;
-                    } else if (addr.isSiteLocalAddress() && anySiteLocal.isEmpty()) {
-                        anySiteLocal = host;
-                    } else if (anyGlobal.isEmpty()) {
-                        anyGlobal = host;
-                    }
+                } catch (Exception ignored) {
+                    // Continue scanning remaining interfaces if one interface fails or disappears.
                 }
             }
         } catch (Exception ignored) {}
-        if (!wlanSiteLocal.isEmpty()) return wlanSiteLocal;
-        if (!anySiteLocal.isEmpty()) return anySiteLocal;
-        if (!anyGlobal.isEmpty()) return anyGlobal;
-        return fallback;
+        return builder.build();
+    }
+
+    WifiNetworkSnapshot queryWifiNetworkSnapshot() {
+        return collectWifiNetworkSnapshot();
+    }
+
+    WifiNetworkSnapshot getWifiNetworkSnapshot(boolean forceRefresh) {
+        long nowMs = clockElapsedMs();
+        long ttlMs = wifiNetworkSnapshotTtlMs;
+        if (!forceRefresh && ttlMs > 0L) {
+            synchronized (wifiNetworkSnapshotLock) {
+                if (cachedWifiNetworkSnapshot != null
+                        && nowMs >= cachedWifiNetworkSnapshotAtMs
+                        && (nowMs - cachedWifiNetworkSnapshotAtMs) < ttlMs) {
+                    return cachedWifiNetworkSnapshot;
+                }
+            }
+        }
+        WifiNetworkSnapshot fresh = queryWifiNetworkSnapshot();
+        if (fresh == null) {
+            fresh = WifiNetworkSnapshot.EMPTY;
+        }
+        long fetchedAtMs = clockElapsedMs();
+        synchronized (wifiNetworkSnapshotLock) {
+            cachedWifiNetworkSnapshot = fresh;
+            cachedWifiNetworkSnapshotAtMs = fetchedAtMs;
+        }
+        return fresh;
+    }
+
+    void invalidateWifiNetworkSnapshot() {
+        synchronized (wifiNetworkSnapshotLock) {
+            cachedWifiNetworkSnapshot = null;
+            cachedWifiNetworkSnapshotAtMs = Long.MIN_VALUE;
+        }
+    }
+
+    public static String resolveLocalIpv4Address() {
+        return collectWifiNetworkSnapshot().localIpv4;
     }
 
     private void notifyConnected(boolean conn) {
