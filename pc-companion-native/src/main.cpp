@@ -2374,6 +2374,29 @@ void syncUiFromStatus(AppState& app, bool invalidateIfVisible) {
     }
 }
 
+void populateWifiBindCombo(AppState& app, const std::wstring& preferredBindIp) {
+    if (!app.cbWifiBind) return;
+    SendMessageW(app.cbWifiBind, CB_RESETCONTENT, 0, 0);
+    app.bindComboIps.clear();
+    SendMessageW(app.cbWifiBind, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(nomi::tr(nomi::StrId::ComboWifiBindAuto)));
+    app.bindComboIps.push_back(L"");
+    for (const auto& adapter : app.netAdapters) {
+        std::wstring label = adapter.name + L"  [" + adapter.ip + L"]";
+        SendMessageW(app.cbWifiBind, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(label.c_str()));
+        app.bindComboIps.push_back(adapter.ip);
+    }
+    int selBind = nomi::resolveBindAdapterSelection(app.netAdapters, preferredBindIp);
+    if (selBind < 0 && !preferredBindIp.empty()) {
+        std::wstring offlineLabel =
+            std::wstring(nomi::tr(nomi::StrId::ComboWifiBindSavedPrefix)) + preferredBindIp + L"]";
+        SendMessageW(app.cbWifiBind, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(offlineLabel.c_str()));
+        app.bindComboIps.push_back(preferredBindIp);
+        selBind = static_cast<int>(app.bindComboIps.size()) - 1;
+    }
+    if (selBind < 0) selBind = 0;
+    SendMessageW(app.cbWifiBind, CB_SETCURSEL, selBind, 0);
+}
+
 void applyPopulatedDeviceSnapshot(AppState& app, nomi::DeviceRefreshSnapshot& snap, bool syncUiAfter) {
     const bool startEngine = snap.startEngine || !app.engineStarted;
     const bool wasVbCableFound = app.lastAppliedVbCableFound;
@@ -2420,26 +2443,7 @@ void applyPopulatedDeviceSnapshot(AppState& app, nomi::DeviceRefreshSnapshot& sn
     app.netAdapters = std::move(snap.netAdapters);
 
     // Wi-Fi Bind Adapter combo (#66)
-    std::wstring preferredBindIp = app.config.wifiBindIp;
-    SendMessageW(app.cbWifiBind, CB_RESETCONTENT, 0, 0);
-    app.bindComboIps.clear();
-    SendMessageW(app.cbWifiBind, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(nomi::tr(nomi::StrId::ComboWifiBindAuto)));
-    app.bindComboIps.push_back(L"");
-    for (const auto& adapter : app.netAdapters) {
-        std::wstring label = adapter.name + L"  [" + adapter.ip + L"]";
-        SendMessageW(app.cbWifiBind, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(label.c_str()));
-        app.bindComboIps.push_back(adapter.ip);
-    }
-    int selBind = nomi::resolveBindAdapterSelection(app.netAdapters, preferredBindIp);
-    if (selBind < 0 && !preferredBindIp.empty()) {
-        std::wstring offlineLabel =
-            std::wstring(nomi::tr(nomi::StrId::ComboWifiBindSavedPrefix)) + preferredBindIp + L"]";
-        SendMessageW(app.cbWifiBind, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(offlineLabel.c_str()));
-        app.bindComboIps.push_back(preferredBindIp);
-        selBind = static_cast<int>(app.bindComboIps.size()) - 1;
-    }
-    if (selBind < 0) selBind = 0;
-    SendMessageW(app.cbWifiBind, CB_SETCURSEL, selBind, 0);
+    populateWifiBindCombo(app, app.config.wifiBindIp);
 
     // Output (Virtual Mic) combo: safe paused placeholder when VB-Cable is absent (#67)
     // Auto-selects CABLE Input on hotplug transition from absent -> present (#70 cherry-pick)
@@ -3658,26 +3662,7 @@ void applyLanguageChange(AppState& app, nomi::AppLanguage newLang) {
         std::wstring preferredBindIp = (curBind >= 0 && static_cast<size_t>(curBind) < app.bindComboIps.size())
                                            ? app.bindComboIps[curBind]
                                            : app.config.wifiBindIp;
-        SendMessageW(app.cbWifiBind, CB_RESETCONTENT, 0, 0);
-        app.bindComboIps.clear();
-        SendMessageW(app.cbWifiBind, CB_ADDSTRING, 0,
-                     reinterpret_cast<LPARAM>(nomi::tr(nomi::StrId::ComboWifiBindAuto)));
-        app.bindComboIps.push_back(L"");
-        for (const auto& adapter : app.netAdapters) {
-            std::wstring label = adapter.name + L"  [" + adapter.ip + L"]";
-            SendMessageW(app.cbWifiBind, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(label.c_str()));
-            app.bindComboIps.push_back(adapter.ip);
-        }
-        int selBind = nomi::resolveBindAdapterSelection(app.netAdapters, preferredBindIp);
-        if (selBind < 0 && !preferredBindIp.empty()) {
-            std::wstring offlineLabel =
-                std::wstring(nomi::tr(nomi::StrId::ComboWifiBindSavedPrefix)) + preferredBindIp + L"]";
-            SendMessageW(app.cbWifiBind, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(offlineLabel.c_str()));
-            app.bindComboIps.push_back(preferredBindIp);
-            selBind = static_cast<int>(app.bindComboIps.size()) - 1;
-        }
-        if (selBind < 0) selBind = 0;
-        SendMessageW(app.cbWifiBind, CB_SETCURSEL, selBind, 0);
+        populateWifiBindCombo(app, preferredBindIp);
     }
     setText(app.lblWifiPair, nomi::StrId::LblWifiPair);
     setText(app.btnWifiMismatchUsb, nomi::StrId::BtnWifiMismatchUsb);

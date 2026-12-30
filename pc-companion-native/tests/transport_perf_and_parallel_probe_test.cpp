@@ -19,15 +19,18 @@
 namespace {
 
 using nomi::BtConnectPlanResult;
+using nomi::ConnectWaitStatus;
 using nomi::kInvalidTransportSocket;
 using nomi::probeAdbCandidatesParallel;
 using nomi::probeChannelsParallel;
 using nomi::runBtConnectPlan;
 using nomi::SubnetBroadcastCache;
 using nomi::transportCloseSocket;
+using nomi::transportIsInProgressOrWouldBlock;
 using nomi::transportSetNonBlocking;
 using nomi::TransportSocket;
 using nomi::transportSteadyNowMs;
+using nomi::transportWaitSocketConnectSlice;
 using nomi::WifiDiscoveryBackoff;
 using nomi::test::sleepMs;
 
@@ -126,6 +129,95 @@ bool makeStalledWritableSocket(TransportSocket& outClient, TransportSocket& outP
     outClient = cli;
     outPeer = peer;
     return true;
+}
+
+void testWaitSocketConnectSlice() {
+    // 1. Invalid socket fails immediately
+    assert(transportWaitSocketConnectSlice(kInvalidTransportSocket, 50ULL) == ConnectWaitStatus::Failed);
+
+    // 2. Connected loopback socket reports Connected
+    {
+        TransportSocket srv = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        assert(srv != kInvalidTransportSocket);
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        addr.sin_port = 0;
+        assert(bind(srv, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+        assert(listen(srv, 4) == 0);
+#ifdef _WIN32
+        int len = static_cast<int>(sizeof(addr));
+#else
+        socklen_t len = static_cast<socklen_t>(sizeof(addr));
+#endif
+        assert(getsockname(srv, reinterpret_cast<sockaddr*>(&addr), &len) == 0);
+
+        TransportSocket cli = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        assert(cli != kInvalidTransportSocket);
+        assert(transportSetNonBlocking(cli, true));
+
+        int rc = connect(cli, reinterpret_cast<sockaddr*>(&addr), sizeof(addr));
+        if (rc != 0) {
+            assert(transportIsInProgressOrWouldBlock());
+        }
+        assert(transportWaitSocketConnectSlice(cli, 500ULL) == ConnectWaitStatus::Connected);
+
+        TransportSocket peer = accept(srv, nullptr, nullptr);
+        if (peer != kInvalidTransportSocket) transportCloseSocket(peer);
+        transportCloseSocket(cli);
+        transportCloseSocket(srv);
+    }
+
+    // 3. Stalled non-writable socket reports TimedOut
+    {
+        TransportSocket cli = kInvalidTransportSocket;
+        TransportSocket peer = kInvalidTransportSocket;
+        assert(makeStalledWritableSocket(cli, peer));
+
+        const uint64_t t0 = transportSteadyNowMs();
+        const ConnectWaitStatus status = transportWaitSocketConnectSlice(cli, 40ULL);
+        const uint64_t elapsed = transportSteadyNowMs() - t0;
+        assert(status == ConnectWaitStatus::TimedOut);
+        assert(elapsed >= 20ULL && elapsed < 1000ULL);
+
+        transportCloseSocket(cli);
+        transportCloseSocket(peer);
+    }
+
+    // 4. Connection refused on a closed loopback port reports Failed
+    {
+        TransportSocket tmp = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        assert(tmp != kInvalidTransportSocket);
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        addr.sin_port = 0;
+        assert(bind(tmp, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+#ifdef _WIN32
+        int len = static_cast<int>(sizeof(addr));
+#else
+        socklen_t len = static_cast<socklen_t>(sizeof(addr));
+#endif
+        assert(getsockname(tmp, reinterpret_cast<sockaddr*>(&addr), &len) == 0);
+        transportCloseSocket(tmp);
+
+        TransportSocket cli = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        assert(cli != kInvalidTransportSocket);
+        assert(transportSetNonBlocking(cli, true));
+
+        int rc = connect(cli, reinterpret_cast<sockaddr*>(&addr), sizeof(addr));
+        assert(rc != 0);
+        if (transportIsInProgressOrWouldBlock()) {
+            ConnectWaitStatus status = ConnectWaitStatus::TimedOut;
+            for (int attempt = 0; attempt < 6 && status == ConnectWaitStatus::TimedOut; ++attempt) {
+                status = transportWaitSocketConnectSlice(cli, 500ULL);
+            }
+            assert(status == ConnectWaitStatus::Failed);
+        }
+        transportCloseSocket(cli);
+    }
+
+    std::printf("[PASS] transportWaitSocketConnectSlice connected, timed-out, and refused cases\n");
 }
 
 void testSubnetBroadcastCacheAndInvalidation() {
@@ -807,6 +899,7 @@ void runBeforeAfterBenchmarks(uint64_t measuredParallelAdbMs) {
 int main() {
     nomi::test::ScopedWinsock wsaGuard;
 
+    testWaitSocketConnectSlice();
     testSubnetBroadcastCacheAndInvalidation();
     testWifiDiscoveryProgressiveBackoff();
     testBtCacheFirstAndFallbackPlan();
