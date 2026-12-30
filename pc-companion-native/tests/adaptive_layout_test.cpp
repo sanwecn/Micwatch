@@ -96,6 +96,9 @@ void verifyLayoutGeometry(nomi::ModePref mode, bool duplexActive,
         visible.push_back({"btnSetupWifi", lo.btnSetupWifi});
     }
     if (lo.showBannerWatchApp) {
+        if (lo.showBannerWatchTargetPicker) {
+            visible.push_back({"cbSetupWatchTarget", visualCombo(lo.cbSetupWatchTarget)});
+        }
         visible.push_back({"btnSetupInstallApk", lo.btnSetupInstallApk});
     }
     if (lo.showBt) {
@@ -226,6 +229,9 @@ void testModeVisibilityAndLayout() {
         auto bCollapsed = nomi::computeSetupBannerState(m, false, true, /*collapsed=*/true);
         auto bWatch = nomi::computeSetupBannerState(m, true, false, /*collapsed=*/false,
                                                     nomi::VbCableHealthStatus::Healthy, /*watchAppMissing=*/true);
+        auto bWatchPicker = nomi::computeSetupBannerState(
+            m, true, false, /*collapsed=*/false, nomi::VbCableHealthStatus::Healthy, /*watchAppMissing=*/false,
+            /*watchAppNeedsLaunch=*/false, /*watchAppSelectTarget=*/true, /*showWatchTargetPicker=*/true);
         auto bVbWatch = nomi::computeSetupBannerState(m, false, false, /*collapsed=*/false,
                                                       nomi::VbCableHealthStatus::Healthy, /*watchAppMissing=*/true);
         auto bWatchCollapsed = nomi::computeSetupBannerState(
@@ -240,6 +246,7 @@ void testModeVisibilityAndLayout() {
             nomi::computeSetupBannerState(m, true, true, false, nomi::VbCableHealthStatus::OutputDisabledOrMissing);
         const bool expectWatchRow = (m == nomi::ModePref::Auto || m == nomi::ModePref::Usb);
         assert(nomi::computeWindowLayout(m, false, bWatch).showBannerWatchApp == expectWatchRow);
+        assert(nomi::computeWindowLayout(m, false, bWatchPicker).showBannerWatchTargetPicker == expectWatchRow);
         assert(nomi::computeWindowLayout(m, false, bVbWatch).showBannerWatchApp == expectWatchRow);
         assert(nomi::computeWindowLayout(m, false, bRepairWatch).showBannerWatchApp == expectWatchRow);
         assert(!nomi::computeWindowLayout(m, false, bWatchCollapsed).showBannerWatchApp);
@@ -248,6 +255,7 @@ void testModeVisibilityAndLayout() {
             verifyLayoutGeometry(m, false, bBoth, false, wifiPaired);
             verifyLayoutGeometry(m, false, bCollapsed, false, wifiPaired);
             verifyLayoutGeometry(m, false, bWatch, false, wifiPaired);
+            verifyLayoutGeometry(m, false, bWatchPicker, false, wifiPaired);
             verifyLayoutGeometry(m, false, bVbWatch, false, wifiPaired);
             verifyLayoutGeometry(m, false, bWatchCollapsed, false, wifiPaired);
             verifyLayoutGeometry(m, false, bRepair, false, wifiPaired);

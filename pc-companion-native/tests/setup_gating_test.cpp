@@ -515,6 +515,212 @@ void testSetupBannerAndFooterHealthStates() {
     std::printf("[PASS] setup banner and status footer VB-Cable health states\n");
 }
 
+void testAdbDeviceClassificationAndTargetSelection() {
+    // 1. ro.build.characteristics classification
+    assert(nomi::classifyAdbCharacteristics("watch") == nomi::AdbDeviceKind::Watch);
+    assert(nomi::classifyAdbCharacteristics("nosdcard,watch\r\n") == nomi::AdbDeviceKind::Watch);
+    assert(nomi::classifyAdbCharacteristics("default, WATCH ") == nomi::AdbDeviceKind::Watch);
+    assert(nomi::classifyAdbCharacteristics("default") == nomi::AdbDeviceKind::NonWatch);
+    assert(nomi::classifyAdbCharacteristics("phone,nosdcard") == nomi::AdbDeviceKind::NonWatch);
+    assert(nomi::classifyAdbCharacteristics("") == nomi::AdbDeviceKind::Unknown);
+    assert(nomi::classifyAdbCharacteristics("   \r\n") == nomi::AdbDeviceKind::Unknown);
+
+    // 2. Model sanitization
+    assert(nomi::sanitizeAdbModelString("  Pixel Watch 2\r\n") == L"Pixel Watch 2");
+    assert(nomi::sanitizeAdbModelString("Watch\x01\x02\tPro\n") == L"Watch Pro");
+
+    // 3. Phone listed BEFORE Wear OS watch -> auto-selects watch without touching phone
+    {
+        const std::vector<nomi::UsbAdbDeviceInfo> devices = {
+            {"PHONE01", L"Pixel 8", nomi::AdbDeviceKind::NonWatch, nomi::WatchAppState::Missing},
+            {"WATCH01", L"Pixel Watch 2", nomi::AdbDeviceKind::Watch, nomi::WatchAppState::Missing},
+        };
+        const auto res = nomi::resolveUsbWatchTarget(devices, "", nomi::ResolvedLanguage::English);
+        assert(res.targetSerial == "WATCH01");
+        assert(res.targetModel == L"Pixel Watch 2");
+        assert(res.targetLabel == L"Pixel Watch 2 (WATCH01)");
+        assert(res.targetAppState == nomi::WatchAppState::Missing);
+        assert(!res.selectionRequired);
+        assert(!res.showPicker);
+    }
+
+    // 4. Single confirmed watch -> auto-selects watch
+    {
+        const std::vector<nomi::UsbAdbDeviceInfo> devices = {
+            {"WATCH01", L"Galaxy Watch 6", nomi::AdbDeviceKind::Watch, nomi::WatchAppState::Installed},
+        };
+        const auto res = nomi::resolveUsbWatchTarget(devices, "", nomi::ResolvedLanguage::English);
+        assert(res.targetSerial == "WATCH01");
+        assert(res.targetAppState == nomi::WatchAppState::Installed);
+        assert(!res.selectionRequired);
+        assert(!res.showPicker);
+    }
+
+    // 5. Single confirmed phone or single unknown device -> NEVER auto-select for sideloading
+    {
+        const std::vector<nomi::UsbAdbDeviceInfo> phoneOnly = {
+            {"PHONE01", L"Pixel 8", nomi::AdbDeviceKind::NonWatch, nomi::WatchAppState::Missing},
+        };
+        const auto resPhone = nomi::resolveUsbWatchTarget(phoneOnly, "", nomi::ResolvedLanguage::English);
+        assert(resPhone.targetSerial.empty());
+        assert(!resPhone.selectionRequired);
+        assert(!resPhone.showPicker);
+
+        const std::vector<nomi::UsbAdbDeviceInfo> unknownOnly = {
+            {"DEV01", L"Android", nomi::AdbDeviceKind::Unknown, nomi::WatchAppState::Missing},
+        };
+        const auto resUnknown = nomi::resolveUsbWatchTarget(unknownOnly, "", nomi::ResolvedLanguage::English);
+        assert(resUnknown.targetSerial.empty());
+    }
+
+    // 6. Two watches online -> requires explicit user selection from banner picker
+    {
+        const std::vector<nomi::UsbAdbDeviceInfo> twoWatches = {
+            {"WATCH01", L"Pixel Watch 2", nomi::AdbDeviceKind::Watch, nomi::WatchAppState::Missing},
+            {"WATCH02", L"Galaxy Watch 6", nomi::AdbDeviceKind::Watch, nomi::WatchAppState::Missing},
+        };
+        const auto unresolved = nomi::resolveUsbWatchTarget(twoWatches, "", nomi::ResolvedLanguage::English);
+        assert(unresolved.targetSerial.empty());
+        assert(unresolved.selectionRequired);
+        assert(unresolved.showPicker);
+        assert(unresolved.hasAnyCandidateMissing);
+
+        // Selecting Watch 2 explicitly unlocks target while keeping picker visible
+        const auto selected = nomi::resolveUsbWatchTarget(twoWatches, "WATCH02", nomi::ResolvedLanguage::English);
+        assert(selected.targetSerial == "WATCH02");
+        assert(selected.targetModel == L"Galaxy Watch 6");
+        assert(!selected.selectionRequired);
+        assert(selected.showPicker);
+    }
+
+    // 7. Two ambiguous USB devices (no confirmed watch) -> requires explicit selection
+    {
+        const std::vector<nomi::UsbAdbDeviceInfo> ambiguous = {
+            {"DEV01", L"Android A", nomi::AdbDeviceKind::Unknown, nomi::WatchAppState::Missing},
+            {"DEV02", L"Android B", nomi::AdbDeviceKind::NonWatch, nomi::WatchAppState::Missing},
+        };
+        const auto unresolved = nomi::resolveUsbWatchTarget(ambiguous, "", nomi::ResolvedLanguage::English);
+        assert(unresolved.targetSerial.empty());
+        assert(unresolved.selectionRequired);
+        assert(unresolved.showPicker);
+
+        const auto selected = nomi::resolveUsbWatchTarget(ambiguous, "DEV01", nomi::ResolvedLanguage::English);
+        assert(selected.targetSerial == "DEV01");
+        assert(!selected.selectionRequired);
+        assert(selected.showPicker);
+    }
+
+    std::printf("[PASS] ADB watch classification and multi-device target selection\n");
+}
+
+void testAdbErrorParsingAndDiagnosticSanitization() {
+    assert(nomi::classifyAdbErrorOutput("Failure [INSTALL_FAILED_INSUFFICIENT_STORAGE]") ==
+           nomi::AdbErrorCategory::InsufficientStorage);
+    assert(nomi::classifyAdbErrorOutput("Failure [INSTALL_FAILED_UPDATE_INCOMPATIBLE: signatures do not match]") ==
+           nomi::AdbErrorCategory::SignatureMismatch);
+    assert(nomi::classifyAdbErrorOutput("Failure [INSTALL_FAILED_USER_RESTRICTED: Install canceled by user]") ==
+           nomi::AdbErrorCategory::UserRestricted);
+    assert(
+        nomi::classifyAdbErrorOutput("adb.exe: device unauthorized.\nThis adb server's $ADB_VENDOR_KEYS is not set") ==
+        nomi::AdbErrorCategory::Unauthorized);
+    assert(nomi::classifyAdbErrorOutput("adb.exe: device offline") == nomi::AdbErrorCategory::Offline);
+    assert(nomi::classifyAdbErrorOutput("", /*timedOut=*/true) == nomi::AdbErrorCategory::Timeout);
+    assert(nomi::classifyAdbErrorOutput("some unrecognized failure") == nomi::AdbErrorCategory::Unknown);
+
+    assert(nomi::mapAdbErrorToStrId(nomi::AdbErrorCategory::InsufficientStorage, nomi::AdbInstallStep::Install) ==
+           nomi::StrId::ErrWatchApkInsufficientStorage);
+    assert(nomi::mapAdbErrorToStrId(nomi::AdbErrorCategory::SignatureMismatch, nomi::AdbInstallStep::Install) ==
+           nomi::StrId::ErrWatchApkSignatureMismatch);
+    assert(nomi::mapAdbErrorToStrId(nomi::AdbErrorCategory::Unauthorized, nomi::AdbInstallStep::Grant) ==
+           nomi::StrId::ErrWatchApkUnauthorized);
+    assert(nomi::mapAdbErrorToStrId(nomi::AdbErrorCategory::UserRestricted, nomi::AdbInstallStep::Install) ==
+           nomi::StrId::ErrWatchApkUserRestricted);
+    assert(nomi::mapAdbErrorToStrId(nomi::AdbErrorCategory::Offline, nomi::AdbInstallStep::Start) ==
+           nomi::StrId::ErrWatchApkOffline);
+    assert(nomi::mapAdbErrorToStrId(nomi::AdbErrorCategory::Timeout, nomi::AdbInstallStep::Install) ==
+           nomi::StrId::ErrWatchApkTimeout);
+    assert(nomi::mapAdbErrorToStrId(nomi::AdbErrorCategory::Unknown, nomi::AdbInstallStep::Install) ==
+           nomi::StrId::ErrWatchApkInstallFail);
+    assert(nomi::mapAdbErrorToStrId(nomi::AdbErrorCategory::Unknown, nomi::AdbInstallStep::Grant) ==
+           nomi::StrId::ErrWatchApkGrantFail);
+    assert(nomi::mapAdbErrorToStrId(nomi::AdbErrorCategory::Unknown, nomi::AdbInstallStep::Start) ==
+           nomi::StrId::ErrWatchApkStartFail);
+
+    // Sanitizer strips control chars, redacts Windows local & UNC paths, and caps length
+    const std::string dirty = "adb: failed to install C:\\Users\\alice\\Downloads\\NomiWatchMic.apk\r\n\x07"
+                              "from \\\\fileserver\\share\\watch.apk: Failure [INSTALL_FAILED_INSUFFICIENT_STORAGE]";
+    const std::wstring sanitized = nomi::sanitizeAdbDiagnosticOutput(dirty, 160u);
+    assert(sanitized.find(L"alice") == std::wstring::npos);
+    assert(sanitized.find(L"fileserver") == std::wstring::npos);
+    assert(sanitized.find(L"<path>") != std::wstring::npos);
+    assert(sanitized.find(L"INSTALL_FAILED_INSUFFICIENT_STORAGE") != std::wstring::npos);
+    assert(sanitized.find(L'\r') == std::wstring::npos);
+    assert(sanitized.find(L'\n') == std::wstring::npos);
+    assert(sanitized.find(L'\x07') == std::wstring::npos);
+
+    const std::string huge(10000u, 'A');
+    const std::wstring capped = nomi::sanitizeAdbDiagnosticOutput(huge, 64u);
+    assert(capped.size() == 64u);
+    assert(capped.substr(61u) == L"...");
+
+    std::printf("[PASS] ADB error parsing and diagnostic output sanitization\n");
+}
+
+void testWatchAppRecoveryBannerAndMultiDeviceCopy() {
+    // 1. Installed-but-needs-launch transitions banner into watchAppNeedsLaunch (not Missing)
+    auto needsLaunch = nomi::computeSetupBannerState(nomi::ModePref::Usb, true, false, /*collapsed=*/false,
+                                                     nomi::VbCableHealthStatus::Healthy, /*watchAppMissing=*/false,
+                                                     /*watchAppNeedsLaunch=*/true, /*watchAppSelectTarget=*/false,
+                                                     /*showWatchTargetPicker=*/false);
+    assert(needsLaunch.visible);
+    assert(needsLaunch.needWatchApp);
+    assert(needsLaunch.watchAppNeedsLaunch);
+    assert(!needsLaunch.watchAppSelectTarget);
+    assert(!needsLaunch.showWatchTargetPicker);
+    assert(needsLaunch.missingCount == 1);
+
+    // 2. Multi-device selection required shows target picker in banner
+    auto selectTarget = nomi::computeSetupBannerState(nomi::ModePref::Auto, true, false, /*collapsed=*/false,
+                                                      nomi::VbCableHealthStatus::Healthy, /*watchAppMissing=*/false,
+                                                      /*watchAppNeedsLaunch=*/false, /*watchAppSelectTarget=*/true,
+                                                      /*showWatchTargetPicker=*/true);
+    assert(selectTarget.visible);
+    assert(selectTarget.needWatchApp);
+    assert(selectTarget.watchAppSelectTarget);
+    assert(selectTarget.showWatchTargetPicker);
+    assert(!selectTarget.watchAppNeedsLaunch);
+
+    // 3. formatDisconnectedDetail & populatePlainStatusCopy for NeedsLaunch, multi-device selection, and watch label
+    for (nomi::ModePref m : {nomi::ModePref::Usb, nomi::ModePref::Auto}) {
+        const std::wstring enSelect = nomi::formatDisconnectedDetail(m, true, false, true, L"", L"", false, false,
+                                                                     nomi::ResolvedLanguage::English, false, true);
+        assert(enSelect.find(L"Multiple USB devices") != std::wstring::npos);
+
+        const std::wstring enNeedsLaunch = nomi::formatDisconnectedDetail(
+            m, true, false, true, L"Pixel Watch 2", L"", false, false, nomi::ResolvedLanguage::English, true, false);
+        assert(enNeedsLaunch.find(L"Pixel Watch 2") != std::wstring::npos);
+        assert(enNeedsLaunch.find(L"Retry Launch") != std::wstring::npos);
+
+        nomi::StatusCopyInput in;
+        in.mode = m;
+        in.adbReachable = true;
+        in.hasUsbDevice = true;
+        in.selectedWatchLabel = L"Pixel Watch 2";
+        in.watchAppNeedsLaunch = true;
+        nomi::EngineStatus st;
+        nomi::populatePlainStatusCopy(in, st, nomi::ResolvedLanguage::English);
+        assert(st.detail.find(L"Pixel Watch 2") != std::wstring::npos);
+        assert(st.detail.find(L"Retry Launch") != std::wstring::npos);
+
+        in.watchAppNeedsLaunch = false;
+        in.usbTargetSelectionRequired = true;
+        nomi::populatePlainStatusCopy(in, st, nomi::ResolvedLanguage::English);
+        assert(st.detail.find(L"Multiple USB devices") != std::wstring::npos);
+    }
+
+    std::printf("[PASS] watch app recovery banner and multi-device status copy\n");
+}
+
 } // namespace
 
 int main() {
@@ -526,6 +732,9 @@ int main() {
     testDisconnectedStatusDetails();
     testVbCableHealthClassification();
     testSetupBannerAndFooterHealthStates();
+    testAdbDeviceClassificationAndTargetSelection();
+    testAdbErrorParsingAndDiagnosticSanitization();
+    testWatchAppRecoveryBannerAndMultiDeviceCopy();
     std::printf("ALL SETUP GATING TESTS PASSED\n");
     return 0;
 }

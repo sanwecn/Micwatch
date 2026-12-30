@@ -119,6 +119,7 @@ enum ControlIds : int {
     ID_BTN_MUTE_HOTKEY_CLEAR = 143,
     ID_CHK_TELEMETRY = 144,
     ID_CHK_PRESENCE_WAKE = 145,
+    ID_COMBO_SETUP_WATCH_TARGET = 146,
     ID_TRAY_SHOW = 201,
     ID_TRAY_MUTE = 202,
     ID_TRAY_EXIT = 203,
@@ -940,7 +941,10 @@ struct AppState {
     bool bannerCollapseUserOverride = false;
     bool lastBannerUsbPresent = false;
     bool lastBannerWatchAppInstalling = false;
+    bool lastBannerWatchAppNeedsLaunch = false;
+    bool lastBannerWatchAppSelectTarget = false;
     std::wstring lastBannerWatchAppError;
+    std::wstring lastBannerWatchTargetLabel;
     nomi::WindowLayout currentLayout;
 
     // Controls metadata (for font & DPI updates)
@@ -948,9 +952,12 @@ struct AppState {
 
     // Setup banner buttons
     HWND btnSetupToggle = nullptr, btnSetupRecheck = nullptr, btnSetupVbCable = nullptr, btnSetupVbRepair = nullptr,
-         btnSetupSoundSettings = nullptr, btnSetupAdb = nullptr, btnSetupWifi = nullptr, btnSetupInstallApk = nullptr;
+         btnSetupSoundSettings = nullptr, btnSetupAdb = nullptr, btnSetupWifi = nullptr, cbSetupWatchTarget = nullptr,
+         btnSetupInstallApk = nullptr;
     int lastBtnSetupInstallEnabled = -1;
     std::wstring lastBtnSetupInstallText;
+    std::vector<std::string> setupWatchTargetSerials;
+    std::wstring lastSetupWatchTargetKey;
 
     // Mode controls
     HWND lblModeTitle = nullptr;
@@ -1914,11 +1921,15 @@ void applyAdaptiveLayout(AppState& app, bool force = false, const RECT* dpiSugge
     const int nonClientH = (ncProbe.bottom - ncProbe.top) - 100;
     const int maxClientH = nomi::computeMaxClientHeightLogical(workArea.bottom - workArea.top, nonClientH, app.dpi);
 
-    const bool watchAppMissingForBanner =
-        app.lastStatus.adbReachable && app.lastStatus.hasOnlineUsbDevice && app.lastStatus.watchAppMissing;
-    const nomi::SetupBannerState expandedBanner =
-        nomi::computeSetupBannerState(app.config.mode, app.lastStatus.vbcableFound, app.lastStatus.adbMissing, false,
-                                      app.lastStatus.vbCableHealth.status, watchAppMissingForBanner);
+    const bool usbAppCheckReady = app.lastStatus.adbReachable && app.lastStatus.hasOnlineUsbDevice;
+    const bool watchAppMissingForBanner = usbAppCheckReady && app.lastStatus.watchAppMissing;
+    const bool watchAppNeedsLaunchForBanner = usbAppCheckReady && app.lastStatus.watchAppNeedsLaunch;
+    const bool watchAppSelectTargetForBanner = usbAppCheckReady && app.lastStatus.usbTargetSelectionRequired;
+    const bool watchTargetPickerForBanner = usbAppCheckReady && app.lastStatus.usbTargetPickerVisible;
+    const nomi::SetupBannerState expandedBanner = nomi::computeSetupBannerState(
+        app.config.mode, app.lastStatus.vbcableFound, app.lastStatus.adbMissing, false,
+        app.lastStatus.vbCableHealth.status, watchAppMissingForBanner, watchAppNeedsLaunchForBanner,
+        watchAppSelectTargetForBanner, watchTargetPickerForBanner);
     if (!expandedBanner.visible) {
         app.bannerCollapseUserOverride = false;
         app.bannerCollapsed = false;
@@ -1928,12 +1939,16 @@ void applyAdaptiveLayout(AppState& app, bool force = false, const RECT* dpiSugge
     }
     const nomi::SetupBannerState nextBanner = nomi::computeSetupBannerState(
         app.config.mode, app.lastStatus.vbcableFound, app.lastStatus.adbMissing, app.bannerCollapsed,
-        app.lastStatus.vbCableHealth.status, watchAppMissingForBanner);
+        app.lastStatus.vbCableHealth.status, watchAppMissingForBanner, watchAppNeedsLaunchForBanner,
+        watchAppSelectTargetForBanner, watchTargetPickerForBanner);
 
     bool usbPresentChanged = nextBanner.needAdb && (app.lastStatus.usbHardwarePresent != app.lastBannerUsbPresent);
     bool watchAppBannerTextChanged =
         nextBanner.needWatchApp && (app.lastStatus.watchAppInstalling != app.lastBannerWatchAppInstalling ||
-                                    app.lastStatus.watchAppInstallError != app.lastBannerWatchAppError);
+                                    app.lastStatus.watchAppNeedsLaunch != app.lastBannerWatchAppNeedsLaunch ||
+                                    app.lastStatus.usbTargetSelectionRequired != app.lastBannerWatchAppSelectTarget ||
+                                    app.lastStatus.watchAppInstallError != app.lastBannerWatchAppError ||
+                                    app.lastStatus.selectedUsbTargetLabel != app.lastBannerWatchTargetLabel);
     bool dpiChanged = (app.layoutDpi != app.dpi);
 
     if (!force && app.layoutInitialized && !dpiChanged && app.layoutMode == app.config.mode &&
@@ -1943,7 +1958,10 @@ void applyAdaptiveLayout(AppState& app, bool force = false, const RECT* dpiSugge
         if ((usbPresentChanged || watchAppBannerTextChanged) && app.uiVisible && !IsIconic(app.hwnd)) {
             app.lastBannerUsbPresent = app.lastStatus.usbHardwarePresent;
             app.lastBannerWatchAppInstalling = app.lastStatus.watchAppInstalling;
+            app.lastBannerWatchAppNeedsLaunch = app.lastStatus.watchAppNeedsLaunch;
+            app.lastBannerWatchAppSelectTarget = app.lastStatus.usbTargetSelectionRequired;
             app.lastBannerWatchAppError = app.lastStatus.watchAppInstallError;
+            app.lastBannerWatchTargetLabel = app.lastStatus.selectedUsbTargetLabel;
             RECT rBanner{scaleDpi(14, app.dpi), scaleDpi(app.currentLayout.bannerTop, app.dpi),
                          scaleDpi(nomi::kClientWidth - 14, app.dpi),
                          scaleDpi(app.currentLayout.bannerTop + app.currentLayout.bannerHeight, app.dpi)};
@@ -1965,7 +1983,10 @@ void applyAdaptiveLayout(AppState& app, bool force = false, const RECT* dpiSugge
     app.bannerState = nextBanner;
     app.lastBannerUsbPresent = app.lastStatus.usbHardwarePresent;
     app.lastBannerWatchAppInstalling = app.lastStatus.watchAppInstalling;
+    app.lastBannerWatchAppNeedsLaunch = app.lastStatus.watchAppNeedsLaunch;
+    app.lastBannerWatchAppSelectTarget = app.lastStatus.usbTargetSelectionRequired;
     app.lastBannerWatchAppError = app.lastStatus.watchAppInstallError;
+    app.lastBannerWatchTargetLabel = app.lastStatus.selectedUsbTargetLabel;
     app.currentLayout = layout;
     app.headerDirty.reset();
     app.sensorDirty.reset();
@@ -2006,6 +2027,9 @@ void applyAdaptiveLayout(AppState& app, bool force = false, const RECT* dpiSugge
         }
         if (!layout.showBannerWatchApp) {
             hidingFocused = hidingFocused || isWindowOrChildFocused(app.btnSetupInstallApk, focused);
+        }
+        if (!layout.showBannerWatchTargetPicker) {
+            hidingFocused = hidingFocused || isWindowOrChildFocused(app.cbSetupWatchTarget, focused);
         }
         if (!layout.showBt) {
             hidingFocused = hidingFocused || isWindowOrChildFocused(app.cbBt, focused) ||
@@ -2080,6 +2104,7 @@ void applyAdaptiveLayout(AppState& app, bool force = false, const RECT* dpiSugge
     place(app.btnSetupSoundSettings, layout.btnSetupSoundSettings, layout.showBannerSoundSettings);
     place(app.btnSetupAdb, layout.btnSetupAdb, layout.showBannerAdb);
     place(app.btnSetupWifi, layout.btnSetupWifi, layout.showBannerAdb);
+    place(app.cbSetupWatchTarget, layout.cbSetupWatchTarget, layout.showBannerWatchTargetPicker);
     place(app.btnSetupInstallApk, layout.btnSetupInstallApk, layout.showBannerWatchApp);
 
     place(app.lblModeTitle, layout.lblModeTitle, true);
@@ -2342,17 +2367,49 @@ void syncUiFromStatus(AppState& app, bool invalidateIfVisible) {
         }
     }
 
-    // Watch APK installer button enabled state & label
+    // Watch target picker combobox (shown when multiple watches or ambiguous USB devices are attached)
+    if (app.cbSetupWatchTarget) {
+        std::wstring key = nomi::utf8BytesToWidePortable(st.selectedUsbTargetSerial) + L"|";
+        for (const auto& dev : st.usbDevices) {
+            key += nomi::utf8BytesToWidePortable(dev.serial) + L":" + dev.model + L":" +
+                   std::to_wstring(static_cast<int>(dev.kind)) + L";";
+        }
+        if (app.lastSetupWatchTargetKey != key) {
+            app.lastSetupWatchTargetKey = key;
+            SendMessageW(app.cbSetupWatchTarget, CB_RESETCONTENT, 0, 0);
+            app.setupWatchTargetSerials.clear();
+            SendMessageW(app.cbSetupWatchTarget, CB_ADDSTRING, 0,
+                         reinterpret_cast<LPARAM>(nomi::tr(nomi::StrId::BannerWatchTargetPlaceholder)));
+            int selIdx = 0;
+            for (size_t i = 0; i < st.usbDevices.size(); ++i) {
+                const std::wstring lbl = nomi::formatUsbDeviceDisplayLabel(st.usbDevices[i]);
+                SendMessageW(app.cbSetupWatchTarget, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(lbl.c_str()));
+                app.setupWatchTargetSerials.push_back(st.usbDevices[i].serial);
+                if (!st.selectedUsbTargetSerial.empty() && st.usbDevices[i].serial == st.selectedUsbTargetSerial) {
+                    selIdx = static_cast<int>(i) + 1;
+                }
+            }
+            SendMessageW(app.cbSetupWatchTarget, CB_SETCURSEL, selIdx, 0);
+        }
+        EnableWindow(app.cbSetupWatchTarget, st.watchAppInstalling ? FALSE : TRUE);
+    }
+
+    // Watch APK installer / launch retry button enabled state & label
     if (app.btnSetupInstallApk) {
-        const int wantEnabled = st.watchAppInstalling ? 0 : 1;
+        const int wantEnabled = (st.watchAppInstalling || st.usbTargetSelectionRequired) ? 0 : 1;
         if (app.lastBtnSetupInstallEnabled != wantEnabled) {
             app.lastBtnSetupInstallEnabled = wantEnabled;
-            EnableWindow(app.btnSetupInstallApk, st.watchAppInstalling ? FALSE : TRUE);
+            EnableWindow(app.btnSetupInstallApk, wantEnabled ? TRUE : FALSE);
         }
-        const std::wstring wantText =
-            nomi::tr(st.watchAppInstalling ? nomi::StrId::BannerWatchAppBtnInstalling
-                                           : (!st.watchAppInstallError.empty() ? nomi::StrId::BannerWatchAppBtnRetry
-                                                                               : nomi::StrId::BannerWatchAppBtn));
+        nomi::StrId btnId = nomi::StrId::BannerWatchAppBtn;
+        if (st.watchAppInstalling) {
+            btnId = nomi::StrId::BannerWatchAppBtnInstalling;
+        } else if (st.watchAppNeedsLaunch) {
+            btnId = nomi::StrId::BannerWatchAppBtnRetryLaunch;
+        } else if (!st.watchAppInstallError.empty()) {
+            btnId = nomi::StrId::BannerWatchAppBtnRetry;
+        }
+        const std::wstring wantText = nomi::tr(btnId);
         if (app.lastBtnSetupInstallText != wantText) {
             app.lastBtnSetupInstallText = wantText;
             SetWindowTextW(app.btnSetupInstallApk, wantText.c_str());
@@ -3330,19 +3387,36 @@ void drawSetupBanner(HDC hdc, const RECT& rc, AppState& app) {
     }
 
     if (app.bannerState.needWatchApp) {
-        drawTaggedLine(left + scaleDpi(12, dpi), rowY + scaleDpi(6, dpi), scaleDpi(346, dpi),
-                       nomi::tr(nomi::StrId::BannerWatchAppTitle),
-                       nomi::tr(app.lastStatus.watchAppInstalling ? nomi::StrId::BannerWatchAppInstalling
-                                                                  : nomi::StrId::BannerWatchAppMissing),
-                       nomi::tr(nomi::StrId::BannerWatchAppUsbOneClick));
+        const int maxWatchTextX =
+            app.currentLayout.showBannerWatchTargetPicker ? scaleDpi(204, dpi) : scaleDpi(346, dpi);
+        nomi::StrId highlightId = nomi::StrId::BannerWatchAppMissing;
+        if (app.lastStatus.watchAppInstalling) {
+            highlightId = nomi::StrId::BannerWatchAppInstalling;
+        } else if (app.bannerState.watchAppSelectTarget) {
+            highlightId = nomi::StrId::BannerWatchAppSelectTarget;
+        } else if (app.bannerState.watchAppNeedsLaunch) {
+            highlightId = nomi::StrId::BannerWatchAppNeedsLaunch;
+        }
+        const wchar_t* watchSuffix =
+            app.currentLayout.showBannerWatchTargetPicker ? L"" : nomi::tr(nomi::StrId::BannerWatchAppUsbOneClick);
+        drawTaggedLine(left + scaleDpi(12, dpi), rowY + scaleDpi(6, dpi), maxWatchTextX,
+                       nomi::tr(nomi::StrId::BannerWatchAppTitle), nomi::tr(highlightId), watchSuffix);
         SelectObject(mem, app.hFontSmall);
         const bool hasInstallErr = !app.lastStatus.watchAppInstalling && !app.lastStatus.watchAppInstallError.empty();
         SetTextColor(mem, static_cast<COLORREF>(hasInstallErr ? theme.err : theme.subText));
-        const wchar_t* watchSub = app.lastStatus.watchAppInstalling
-                                      ? nomi::tr(nomi::StrId::BannerWatchAppDescInstalling)
-                                      : (hasInstallErr ? app.lastStatus.watchAppInstallError.c_str()
-                                                       : nomi::tr(nomi::StrId::BannerWatchAppDesc));
-        RECT rSub{left + scaleDpi(12, dpi), rowY + scaleDpi(25, dpi), scaleDpi(346, dpi), rowY + scaleDpi(42, dpi)};
+        const wchar_t* watchSub = nullptr;
+        if (app.lastStatus.watchAppInstalling) {
+            watchSub = nomi::tr(nomi::StrId::BannerWatchAppDescInstalling);
+        } else if (hasInstallErr) {
+            watchSub = app.lastStatus.watchAppInstallError.c_str();
+        } else if (app.bannerState.watchAppSelectTarget) {
+            watchSub = nomi::tr(nomi::StrId::BannerWatchAppDescSelectTarget);
+        } else if (app.bannerState.watchAppNeedsLaunch) {
+            watchSub = nomi::tr(nomi::StrId::BannerWatchAppDescNeedsLaunch);
+        } else {
+            watchSub = nomi::tr(nomi::StrId::BannerWatchAppDesc);
+        }
+        RECT rSub{left + scaleDpi(12, dpi), rowY + scaleDpi(25, dpi), maxWatchTextX, rowY + scaleDpi(42, dpi)};
         DrawTextW(mem, watchSub, -1, &rSub, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
     }
 
@@ -3418,6 +3492,15 @@ void createUiControls(HWND hwnd, AppState& app) {
                                WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON, FontKind::Small);
     app.btnSetupWifi = mkButton(ID_BTN_SETUP_WIFI, nomi::tr(nomi::StrId::BannerWifiBtn),
                                 WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON, FontKind::Small);
+    {
+        HWND ctl = CreateWindowExW(
+            0, L"COMBOBOX", nullptr,
+            WS_CHILD | WS_TABSTOP | CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS | WS_VSCROLL, 0, 0, 10, 10,
+            hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_COMBO_SETUP_WATCH_TARGET)), app.hInst, nullptr);
+        SendMessageW(ctl, CB_SETITEMHEIGHT, static_cast<WPARAM>(-1), scaleDpi(20, dpi));
+        SendMessageW(ctl, CB_SETITEMHEIGHT, 0, scaleDpi(24, dpi));
+        app.cbSetupWatchTarget = registerControl(ctl, FontKind::Small, true, ControlThemeKind::ComboCfd);
+    }
     app.btnSetupInstallApk = mkButton(ID_BTN_SETUP_INSTALL_APK, nomi::tr(nomi::StrId::BannerWatchAppBtn),
                                       WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON, FontKind::Small);
 
@@ -3731,6 +3814,8 @@ void applyLanguageChange(AppState& app, nomi::AppLanguage newLang) {
     app.lastBtnMuteText.clear();
     app.lastBtnSetupInstallText.clear();
     app.lastBannerWatchAppError.clear();
+    app.lastBannerWatchTargetLabel.clear();
+    app.lastSetupWatchTargetKey.clear();
     app.lastWifiPairStatusText.clear();
     app.lastBtnWifiRotateText.clear();
     app.lastBtnWifiUnpairText.clear();
@@ -4975,8 +5060,32 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             }
             break;
 
+        case ID_COMBO_SETUP_WATCH_TARGET:
+            if (code == CBN_SELCHANGE && app->cbSetupWatchTarget) {
+                int sel = static_cast<int>(SendMessageW(app->cbSetupWatchTarget, CB_GETCURSEL, 0, 0));
+                std::string chosenSerial;
+                if (sel >= 1 && static_cast<size_t>(sel - 1) < app->setupWatchTargetSerials.size()) {
+                    chosenSerial = app->setupWatchTargetSerials[static_cast<size_t>(sel - 1)];
+                }
+                app->engine.selectUsbWatchTarget(chosenSerial);
+                syncUiFromStatus(*app, true);
+            }
+            break;
+
         case ID_BTN_SETUP_INSTALL_APK: {
             if (app->lastStatus.watchAppInstalling) {
+                break;
+            }
+            if (app->lastStatus.usbTargetSelectionRequired) {
+                if (app->cbSetupWatchTarget) {
+                    SetFocus(app->cbSetupWatchTarget);
+                    SendMessageW(app->cbSetupWatchTarget, CB_SHOWDROPDOWN, TRUE, 0);
+                }
+                break;
+            }
+            if (app->lastStatus.watchAppNeedsLaunch) {
+                app->engine.retryLaunchWatchApp();
+                syncUiFromStatus(*app, true);
                 break;
             }
             std::wstring apkPath;

@@ -53,6 +53,7 @@ struct WindowLayout {
     bool showBannerSoundSettings = false;
     bool showBannerAdb = false;
     bool showBannerWatchApp = false;
+    bool showBannerWatchTargetPicker = false;
     bool showBt = false;
     bool showWifi = false;
     bool showWifiPairedControls = false;
@@ -87,6 +88,7 @@ struct WindowLayout {
     UiRect btnSetupSoundSettings;
     UiRect btnSetupAdb;
     UiRect btnSetupWifi;
+    UiRect cbSetupWatchTarget;
     UiRect btnSetupInstallApk;
 
     // Mode section
@@ -234,6 +236,7 @@ inline WindowLayout computeWindowLayout(ModePref mode, bool duplexActive,
     lo.showBannerSoundSettings = banner.visible && !banner.collapsed && banner.needSoundSettings;
     lo.showBannerAdb = banner.visible && !banner.collapsed && banner.needAdb;
     lo.showBannerWatchApp = banner.visible && !banner.collapsed && banner.needWatchApp;
+    lo.showBannerWatchTargetPicker = lo.showBannerWatchApp && banner.showWatchTargetPicker;
     lo.showBt = shouldShowBluetoothRow(mode);
     lo.showWifi = shouldShowWifiControls(mode);
     lo.showWifiPairedControls = lo.showWifi && wifiPaired;
@@ -297,6 +300,9 @@ inline WindowLayout computeWindowLayout(ModePref mode, bool duplexActive,
             rowY += kSetupBannerRowHeight;
         }
         if (lo.showBannerWatchApp) {
+            if (lo.showBannerWatchTargetPicker) {
+                lo.cbSetupWatchTarget = {212, rowY + 10, 136, 120};
+            }
             lo.btnSetupInstallApk = {354, rowY + 10, 110, 26};
         }
 
@@ -639,7 +645,10 @@ struct StatusCopyInput {
     bool usbHardwarePresent = false;
     bool hasUsbDevice = false;
     bool watchAppMissing = false;
+    bool watchAppNeedsLaunch = false;
     bool watchAppInstalling = false;
+    bool usbTargetSelectionRequired = false;
+    std::wstring selectedWatchLabel;
     std::wstring activeUsbSerial;
     std::wstring firstUsbSerial;
     std::wstring usbDiagState;
@@ -707,12 +716,22 @@ inline void populatePlainStatusCopy(const StatusCopyInput& in, EngineStatus& st,
                 st.diagnosticDetail = L"usb-bridge-starting";
             }
         } else if (in.hasUsbDevice) {
-            if (in.watchAppInstalling) {
-                st.detail = tr(StrId::DetailUsbWatchInstalling, lang);
+            auto withWatchLabel = [&](const wchar_t* baseText) -> std::wstring {
+                if (in.selectedWatchLabel.empty()) {
+                    return baseText;
+                }
+                return in.selectedWatchLabel + L" · " + baseText;
+            };
+            if (in.usbTargetSelectionRequired) {
+                st.detail = tr(StrId::DetailUsbSelectWatch, lang);
+            } else if (in.watchAppInstalling) {
+                st.detail = withWatchLabel(tr(StrId::DetailUsbWatchInstalling, lang));
+            } else if (in.watchAppNeedsLaunch) {
+                st.detail = withWatchLabel(tr(StrId::DetailUsbWatchNeedsLaunch, lang));
             } else if (in.watchAppMissing) {
-                st.detail = tr(StrId::DetailUsbWatchDetectedMissing, lang);
+                st.detail = withWatchLabel(tr(StrId::DetailUsbWatchDetectedMissing, lang));
             } else {
-                st.detail = tr(StrId::DetailUsbWatchDetectedWaiting, lang);
+                st.detail = withWatchLabel(tr(StrId::DetailUsbWatchDetectedWaiting, lang));
             }
             st.diagnosticDetail = in.firstUsbSerial;
         } else if (!in.usbDiagState.empty()) {
@@ -746,12 +765,22 @@ inline void populatePlainStatusCopy(const StatusCopyInput& in, EngineStatus& st,
         st.detail = tr(StrId::DetailWaitingBtWatch, lang);
     } else {
         if (in.hasUsbDevice) {
-            if (in.watchAppInstalling) {
-                st.detail = tr(StrId::DetailUsbWatchInstalling, lang);
+            auto withWatchLabel = [&](const wchar_t* baseText) -> std::wstring {
+                if (in.selectedWatchLabel.empty()) {
+                    return baseText;
+                }
+                return in.selectedWatchLabel + L" · " + baseText;
+            };
+            if (in.usbTargetSelectionRequired) {
+                st.detail = tr(StrId::DetailUsbSelectWatchAuto, lang);
+            } else if (in.watchAppInstalling) {
+                st.detail = withWatchLabel(tr(StrId::DetailUsbWatchInstalling, lang));
+            } else if (in.watchAppNeedsLaunch) {
+                st.detail = withWatchLabel(tr(StrId::DetailUsbWatchNeedsLaunchAuto, lang));
             } else if (in.watchAppMissing) {
-                st.detail = tr(StrId::DetailUsbWatchDetectedMissingAuto, lang);
+                st.detail = withWatchLabel(tr(StrId::DetailUsbWatchDetectedMissingAuto, lang));
             } else {
-                st.detail = tr(StrId::DetailUsbWatchDetectedAuto, lang);
+                st.detail = withWatchLabel(tr(StrId::DetailUsbWatchDetectedAuto, lang));
             }
             st.diagnosticDetail = in.firstUsbSerial;
         } else if (!in.adbReachable && in.adbMissing && in.usbHardwarePresent) {

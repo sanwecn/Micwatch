@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace nomi {
 
@@ -265,6 +266,34 @@ struct WifiKeyOpStatus {
     bool operator==(const WifiKeyOpStatus& other) const = default;
 };
 
+enum class AdbDeviceKind : uint8_t { Unknown = 0, Watch = 1, NonWatch = 2 };
+
+enum class WatchAppState : uint8_t { Unknown = 0, Installed = 1, Missing = 2, NeedsLaunch = 3 };
+
+enum class AdbErrorCategory : uint8_t {
+    None = 0,
+    InsufficientStorage = 1,
+    SignatureMismatch = 2,
+    Unauthorized = 3,
+    UserRestricted = 4,
+    Offline = 5,
+    Timeout = 6,
+    Unknown = 7
+};
+
+enum class AdbInstallStep : uint8_t { Install = 0, Grant = 1, Start = 2 };
+
+struct UsbAdbDeviceInfo {
+    std::string serial;
+    std::wstring model;
+    AdbDeviceKind kind = AdbDeviceKind::Unknown;
+    WatchAppState appState = WatchAppState::Unknown;
+
+    bool isWatch() const { return kind == AdbDeviceKind::Watch; }
+
+    bool operator==(const UsbAdbDeviceInfo& other) const = default;
+};
+
 struct EngineStatus {
     bool connected = false;
     ActiveTransport activeTransport = ActiveTransport::None;
@@ -297,7 +326,13 @@ struct EngineStatus {
     bool usbHardwarePresent = false;
     bool hasOnlineUsbDevice = false;
     bool watchAppMissing = false;
+    bool watchAppNeedsLaunch = false;
     bool watchAppInstalling = false;
+    bool usbTargetSelectionRequired = false;
+    bool usbTargetPickerVisible = false;
+    std::string selectedUsbTargetSerial;
+    std::wstring selectedUsbTargetLabel;
+    std::vector<UsbAdbDeviceInfo> usbDevices;
     std::wstring watchAppInstallError;
     bool outputPaused = false;
     bool localMonitorActive = false;

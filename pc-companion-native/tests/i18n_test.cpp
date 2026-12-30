@@ -223,6 +223,47 @@ void testDualLanguageFormatters() {
     assert(nomi::formatTrayMuteMenuLabel(true, L"Ctrl+Win+M", nomi::ResolvedLanguage::Chinese) ==
            L"取消静音\tCtrl+Win+M");
 
+    // Structured ADB error categories map to distinct bilingual English & Chinese strings
+    const nomi::AdbErrorCategory adbCats[] = {
+        nomi::AdbErrorCategory::InsufficientStorage,
+        nomi::AdbErrorCategory::SignatureMismatch,
+        nomi::AdbErrorCategory::Unauthorized,
+        nomi::AdbErrorCategory::UserRestricted,
+        nomi::AdbErrorCategory::Offline,
+        nomi::AdbErrorCategory::Timeout,
+        nomi::AdbErrorCategory::Unknown,
+    };
+    std::vector<std::wstring> seenEn;
+    std::vector<std::wstring> seenZh;
+    for (auto cat : adbCats) {
+        const nomi::StrId id = nomi::mapAdbErrorToStrId(cat, nomi::AdbInstallStep::Install);
+        const std::wstring en = nomi::tr(id, nomi::ResolvedLanguage::English);
+        const std::wstring zh = nomi::tr(id, nomi::ResolvedLanguage::Chinese);
+        assert(!en.empty() && !containsCjk(en));
+        assert(!zh.empty() && containsCjk(zh));
+        for (const auto& prev : seenEn) assert(prev != en);
+        for (const auto& prev : seenZh) assert(prev != zh);
+        seenEn.push_back(en);
+        seenZh.push_back(zh);
+    }
+
+    // Multi-device selection & NeedsLaunch bilingual formatting
+    const std::wstring zhSelect = nomi::formatDisconnectedDetail(
+        nomi::ModePref::Usb, true, false, true, L"", L"", false, false, nomi::ResolvedLanguage::Chinese, false, true);
+    const std::wstring enSelect = nomi::formatDisconnectedDetail(
+        nomi::ModePref::Usb, true, false, true, L"", L"", false, false, nomi::ResolvedLanguage::English, false, true);
+    assert(containsCjk(zhSelect) && zhSelect.find(L"多个 USB") != std::wstring::npos);
+    assert(!containsCjk(enSelect) && enSelect.find(L"Multiple USB") != std::wstring::npos);
+
+    const std::wstring zhLaunch =
+        nomi::formatDisconnectedDetail(nomi::ModePref::Auto, true, false, true, L"Pixel Watch 2", L"", false, false,
+                                       nomi::ResolvedLanguage::Chinese, true, false);
+    const std::wstring enLaunch =
+        nomi::formatDisconnectedDetail(nomi::ModePref::Auto, true, false, true, L"Pixel Watch 2", L"", false, false,
+                                       nomi::ResolvedLanguage::English, true, false);
+    assert(zhLaunch.find(L"重试启动") != std::wstring::npos);
+    assert(!containsCjk(enLaunch) && enLaunch.find(L"Retry Launch") != std::wstring::npos);
+
     std::printf("[PASS] dual-language English and Chinese formatters\n");
 }
 
