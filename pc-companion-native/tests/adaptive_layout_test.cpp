@@ -35,8 +35,9 @@ void assertNoForbiddenJargon(const std::wstring& text) {
 
 void verifyLayoutGeometry(nomi::ModePref mode, bool duplexActive,
                           const nomi::SetupBannerState& banner = nomi::SetupBannerState{},
-                          bool showWifiMismatch = false) {
-    const nomi::WindowLayout lo = nomi::computeWindowLayout(mode, duplexActive, banner, showWifiMismatch);
+                          bool localMonitorEnabled = false, bool showWifiMismatch = false) {
+    const nomi::WindowLayout lo =
+        nomi::computeWindowLayout(mode, duplexActive, banner, localMonitorEnabled, showWifiMismatch);
     assert(lo.clientWidth == nomi::kClientWidth);
     assert(lo.clientHeight > lo.headerHeight);
 
@@ -99,9 +100,11 @@ void verifyLayoutGeometry(nomi::ModePref mode, bool duplexActive,
         assert(lo.wifiMismatchStrip.y >= lo.btnWifiRotateKey.y + lo.btnWifiRotateKey.h);
         assert(lo.wifiMismatchStrip.y + lo.wifiMismatchStrip.h <= lo.lblAudioTitle.y);
     }
-    if (lo.showSpeaker) {
+    if (lo.showLoopDevice) {
         visible.push_back({"lblLoop", lo.lblLoop});
         visible.push_back({"cbLoop", visualCombo(lo.cbLoop)});
+    }
+    if (lo.showSpeaker) {
         visible.push_back({"lblSpk", lo.lblSpk});
         visible.push_back({"slSpk", lo.slSpk});
         visible.push_back({"lblSpkVal", lo.lblSpkVal});
@@ -258,6 +261,7 @@ void testPlainStatusCopyAndStructuredFields() {
         assert(st.connected);
         assert(st.activeTransport == nomi::ActiveTransport::WifiDuplex);
         assert(st.duplexActive);
+        assert(st.transport == L"Wi-Fi 项链");
         assert(st.diagnosticDetail == L"192.168.1.42");
         assertNoForbiddenJargon(st.transport);
         assertNoForbiddenJargon(st.detail);
@@ -273,6 +277,7 @@ void testPlainStatusCopyAndStructuredFields() {
         assert(st.connected);
         assert(st.activeTransport == nomi::ActiveTransport::WifiMic);
         assert(!st.duplexActive);
+        assert(st.transport == L"Wi-Fi 纯麦");
         assertNoForbiddenJargon(st.transport);
         assertNoForbiddenJargon(st.detail);
     }
@@ -317,17 +322,19 @@ void testPlainStatusCopyAndStructuredFields() {
 void testWifiKeyConfirmStateAndMismatchLayout() {
     // Verify non-overlapping layout with persistent Wi-Fi mismatch recovery strip across Wi-Fi modes
     for (nomi::ModePref m : {nomi::ModePref::Auto, nomi::ModePref::Wifi, nomi::ModePref::WifiMic}) {
-        auto loNormal = nomi::computeWindowLayout(m, false, nomi::SetupBannerState{}, false);
-        auto loMismatch = nomi::computeWindowLayout(m, false, nomi::SetupBannerState{}, true);
+        auto loNormal = nomi::computeWindowLayout(m, false, nomi::SetupBannerState{}, false, false);
+        auto loMismatch = nomi::computeWindowLayout(m, false, nomi::SetupBannerState{}, false, true);
         assert(!loNormal.showWifiMismatch);
         assert(loMismatch.showWifiMismatch);
         assert(loMismatch.clientHeight > loNormal.clientHeight);
-        verifyLayoutGeometry(m, false, nomi::SetupBannerState{}, true);
+        verifyLayoutGeometry(m, false, nomi::SetupBannerState{}, false, true);
+        verifyLayoutGeometry(m, false, nomi::SetupBannerState{}, true, true);
     }
     // USB & Bluetooth modes hide Wi-Fi mismatch strip
-    assert(!nomi::computeWindowLayout(nomi::ModePref::Usb, false, nomi::SetupBannerState{}, true).showWifiMismatch);
     assert(
-        !nomi::computeWindowLayout(nomi::ModePref::Bluetooth, false, nomi::SetupBannerState{}, true).showWifiMismatch);
+        !nomi::computeWindowLayout(nomi::ModePref::Usb, false, nomi::SetupBannerState{}, false, true).showWifiMismatch);
+    assert(!nomi::computeWindowLayout(nomi::ModePref::Bluetooth, false, nomi::SetupBannerState{}, false, true)
+                .showWifiMismatch);
 
     // 5-second inline two-step confirmation policy
     nomi::WifiKeyConfirmState confirm;
@@ -362,6 +369,153 @@ void testWifiKeyConfirmStateAndMismatchLayout() {
     std::printf("[PASS] Wi-Fi key 5s inline confirmation policy & persistent mismatch strip layout\n");
 }
 
+void testInlineMonitorLayoutAndLabels() {
+    // Non-duplex modes: compact when monitor unchecked, reveal lblLoop/cbLoop + accent when checked
+    for (nomi::ModePref m :
+         {nomi::ModePref::Usb, nomi::ModePref::WifiMic, nomi::ModePref::Bluetooth, nomi::ModePref::Auto}) {
+        const auto loOff = nomi::computeWindowLayout(m, false, nomi::SetupBannerState{}, false);
+        const auto loOn = nomi::computeWindowLayout(m, false, nomi::SetupBannerState{}, true);
+
+        assert(!loOff.showSpeaker);
+        assert(!loOff.showLoopDevice);
+        assert(!loOff.showMonitorAccent);
+
+        assert(!loOn.showSpeaker);
+        assert(!loOn.showSpeakerMeter);
+        assert(loOn.showLoopDevice);
+        assert(loOn.showMonitorAccent);
+        assert(loOn.headerHeight == nomi::kHeaderHeightCompact);
+        assert(loOn.clientHeight == loOff.clientHeight + 34);
+        assert(std::wstring(nomi::loopDeviceLabel(loOn.showSpeaker)) == L"监听播放设备:");
+
+        verifyLayoutGeometry(m, false, nomi::SetupBannerState{}, false);
+        verifyLayoutGeometry(m, false, nomi::SetupBannerState{}, true);
+
+        const auto bannerBoth = nomi::computeSetupBannerState(m, false, true);
+        verifyLayoutGeometry(m, false, bannerBoth, true);
+    }
+
+    // Duplex modes (Wi-Fi Necklace and duplex Auto): cbLoop always shown, no extra height jump, duplex label
+    for (auto [m, duplex] : std::vector<std::pair<nomi::ModePref, bool>>{
+             {nomi::ModePref::Wifi, false}, {nomi::ModePref::Wifi, true}, {nomi::ModePref::Auto, true}}) {
+        const auto loOff = nomi::computeWindowLayout(m, duplex, nomi::SetupBannerState{}, false);
+        const auto loOn = nomi::computeWindowLayout(m, duplex, nomi::SetupBannerState{}, true);
+
+        assert(loOff.showSpeaker && loOff.showLoopDevice && !loOff.showMonitorAccent);
+        assert(loOn.showSpeaker && loOn.showLoopDevice && !loOn.showMonitorAccent);
+        assert(loOn.clientHeight == loOff.clientHeight);
+        assert(std::wstring(nomi::loopDeviceLabel(loOn.showSpeaker)) == L"电脑内录源:");
+
+        verifyLayoutGeometry(m, duplex, nomi::SetupBannerState{}, true);
+    }
+
+    std::printf("[PASS] Inline monitor device layout, accent state, and dynamic labels\n");
+}
+
+void assertNoRawFooterCodes(const std::wstring& text) {
+    const std::vector<std::wstring> rawTokens = {L"WASAPI_", L"UDP_", L"HRESULT", L"WSA", L"0x"};
+    for (const auto& token : rawTokens) {
+        assert(!containsSubstring(text, token));
+    }
+}
+
+void testPlainDiagnosticErrorMappingAndFooterPrecedence() {
+    const std::vector<std::wstring> allCodes = {
+        L"WASAPI_OPEN_FAIL", L"WASAPI_RENDER_ERR", L"WASAPI_LOOPBACK_OPEN_FAIL", L"WASAPI_LOOPBACK_ERR",
+        L"UDP_BIND_FAIL",    L"UDP_SOCKET_FAIL",   L"UDP_BIND_IP_INVALID",       L"UNKNOWN_DIAG_CODE",
+    };
+    for (const auto& code : allCodes) {
+        const std::wstring plain = nomi::formatPlainDiagnosticError(code);
+        assert(!plain.empty());
+        assertNoRawFooterCodes(plain);
+    }
+    assert(nomi::formatPlainDiagnosticError(L"").empty());
+
+    // Wi-Fi applied confirmation hint formatting
+    assert(nomi::formatWifiAppliedHint(L"192.168.1.50", 19679) == L"已应用 Wi-Fi 配置 (192.168.1.50:19679)");
+    assert(nomi::formatWifiAppliedHint(L"", 20000) == L"已应用 Wi-Fi 配置 (端口 20000)");
+    assert(nomi::formatWifiAppliedHint(L"", nomi::UDP_UPLINK_PORT) == L"已应用 Wi-Fi 配置");
+
+    // 1. Active validationHint takes precedence over persistent st.errorCode and st.wifiError
+    {
+        nomi::EngineStatus st;
+        st.vbcableFound = true;
+        st.errorCode = L"UDP_BIND_FAIL";
+        st.errorSummary = L"port 19679 WSA=10048";
+        st.wifiError = L"Wi-Fi 端口绑定失败";
+
+        const std::wstring hint = nomi::formatWifiAppliedHint(L"192.168.1.50", 19679);
+        const auto activeFooter = nomi::resolveStatusFooter(st, hint, true);
+        assert(activeFooter.tone == nomi::StatusFooterTone::Warning);
+        assert(activeFooter.text == hint);
+        assertNoRawFooterCodes(activeFooter.text);
+
+        // Once the 6-second hint expires, fallback to plain-language error copy (never raw code)
+        const auto expiredFooter = nomi::resolveStatusFooter(st, hint, false);
+        assert(expiredFooter.tone == nomi::StatusFooterTone::Error);
+        assert(expiredFooter.text == nomi::formatPlainDiagnosticError(L"UDP_BIND_FAIL"));
+        assertNoRawFooterCodes(expiredFooter.text);
+    }
+
+    // 2. Rotate key / unpair hints also win over WASAPI_OPEN_FAIL while active
+    {
+        nomi::EngineStatus st;
+        st.vbcableFound = true;
+        st.errorCode = L"WASAPI_OPEN_FAIL";
+        st.errorSummary = L"Initialize hr=0x88890004";
+
+        const std::wstring rotateHint = L"已轮换 Wi-Fi 密钥并通过 USB 自动同步至手表";
+        const auto activeFooter = nomi::resolveStatusFooter(st, rotateHint, true);
+        assert(activeFooter.tone == nomi::StatusFooterTone::Warning);
+        assert(activeFooter.text == rotateHint);
+
+        const auto expiredFooter = nomi::resolveStatusFooter(st, rotateHint, false);
+        assert(expiredFooter.tone == nomi::StatusFooterTone::Error);
+        assert(expiredFooter.text == nomi::formatPlainDiagnosticError(L"WASAPI_OPEN_FAIL"));
+        assertNoRawFooterCodes(expiredFooter.text);
+    }
+
+    // 3. Raw WSA text inside wifiError is sanitized if ever present
+    {
+        nomi::EngineStatus st;
+        st.vbcableFound = true;
+        st.wifiError = L"Wi-Fi 端口绑定失败 (WSA 10048)";
+        const auto f = nomi::resolveStatusFooter(st, L"", false);
+        assert(f.tone == nomi::StatusFooterTone::Warning);
+        assertNoRawFooterCodes(f.text);
+    }
+
+    // 4. Lower-precedence states: monitor suppressed -> output paused -> no VB-Cable -> ready
+    {
+        nomi::EngineStatus st;
+        st.vbcableFound = true;
+        st.localMonitorActive = true;
+        st.localMonitorSuppressed = true;
+        const auto fMon = nomi::resolveStatusFooter(st, L"", false);
+        assert(fMon.tone == nomi::StatusFooterTone::Warning);
+        assert(containsSubstring(fMon.text, L"已暂停本机监听"));
+
+        st.localMonitorSuppressed = false;
+        st.outputPaused = true;
+        const auto fPaused = nomi::resolveStatusFooter(st, L"", false);
+        assert(fPaused.tone == nomi::StatusFooterTone::Warning);
+        assert(containsSubstring(fPaused.text, L"已暂停扬声器输出"));
+
+        st.outputPaused = false;
+        st.vbcableFound = false;
+        const auto fNoVb = nomi::resolveStatusFooter(st, L"", false);
+        assert(fNoVb.tone == nomi::StatusFooterTone::Warning);
+        assert(containsSubstring(fNoVb.text, L"未安装 VB-Cable"));
+
+        st.vbcableFound = true;
+        const auto fReady = nomi::resolveStatusFooter(st, L"", false);
+        assert(fReady.tone == nomi::StatusFooterTone::Subtle);
+        assert(fReady.text == L"虚拟麦克风已就绪");
+    }
+
+    std::printf("[PASS] Plain diagnostic error mapping and status footer precedence\n");
+}
+
 } // namespace
 
 int main() {
@@ -369,6 +523,8 @@ int main() {
     testBluetoothDeviceLabels();
     testPlainStatusCopyAndStructuredFields();
     testWifiKeyConfirmStateAndMismatchLayout();
+    testInlineMonitorLayoutAndLabels();
+    testPlainDiagnosticErrorMappingAndFooterPrecedence();
     std::printf("ALL ADAPTIVE LAYOUT TESTS PASSED\n");
     return 0;
 }

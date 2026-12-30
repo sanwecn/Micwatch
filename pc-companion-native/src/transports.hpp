@@ -1253,15 +1253,29 @@ private:
         const ModePref mode = mode_.load(std::memory_order_acquire);
         if (mode == ModePref::Usb || mode == ModePref::Bluetooth) {
             disconnectWifi(true);
-        } else if (mode == ModePref::WifiMic && wifiConnected_.load(std::memory_order_acquire)) {
-            // Immediately stop PC speaker loopback when switching to Wi-Fi no-speaker mode
-            if (wifiDuplexActive_.exchange(false)) {
-                {
-                    std::lock_guard<std::mutex> lbLk(wifiLoopbackMtx_);
-                    syncWifiLoopbackLocked();
+        } else if (wifiConnected_.load(std::memory_order_acquire)) {
+            const bool isMuted = muted_.load(std::memory_order_acquire);
+            if (mode == ModePref::WifiMic) {
+                // Immediately stop PC speaker loopback and instruct watch to exit duplex mode
+                if (wifiDuplexActive_.exchange(false)) {
+                    {
+                        std::lock_guard<std::mutex> lbLk(wifiLoopbackMtx_);
+                        syncWifiLoopbackLocked();
+                    }
+                    spkLevel_.store(0.0f);
+                    notifyStateChanged();
                 }
-                spkLevel_.store(0.0f);
-                notifyStateChanged();
+                const ULONGLONG now = GetTickCount64();
+                if (sendWifiControl(buildWifiControlFlags(isMuted, false))) {
+                    lastWifiDuplexCtrlMs_.store(now, std::memory_order_relaxed);
+                    lastDownlinkSentMs_.store(now, std::memory_order_relaxed);
+                }
+            } else if (mode == ModePref::Wifi || mode == ModePref::Auto) {
+                // Allow watch in Mode.WIFI to re-enter duplex (Mode.WIFI_MIC ignores FLAG_DUPLEX)
+                lastWifiDuplexCtrlMs_.store(0, std::memory_order_relaxed);
+                if (sendWifiControl(buildWifiControlFlags(isMuted, true))) {
+                    lastDownlinkSentMs_.store(GetTickCount64(), std::memory_order_relaxed);
+                }
             }
         }
     }
@@ -1336,7 +1350,9 @@ private:
             if (btConnected_.load() && sBt != INVALID_SOCKET) {
                 sent = sendStreamPacket(sBt, TYPE_CTRL, flags, 0, 16);
             } else if (wifiConnected_.load()) {
-                sent = sendWifiControl(flags);
+                const bool keepDuplex = shouldKeepWifiDuplexOnMuteToggle(
+                    mode_.load(std::memory_order_acquire), wifiDuplexActive_.load(std::memory_order_acquire));
+                sent = sendWifiControl(buildWifiControlFlags(nextMuted, keepDuplex));
             }
         }
 
@@ -2688,6 +2704,7 @@ private:
             crypto_detail::fillRandomBytes(wifiPcNonce_.data(), wifiPcNonce_.size());
         }
         wifiDownSeq_.store(0, std::memory_order_release);
+        lastWifiDuplexCtrlMs_.store(0, std::memory_order_relaxed);
         bool duplexWasActive = wifiDuplexActive_.exchange(false);
         if (wifiConnected_.exchange(false)) {
             lastDisconnectExpected_.store(expected, std::memory_order_release);
@@ -2865,7 +2882,7 @@ private:
                 hadBindError = true;
                 activeWifiUplinkPort_.store(0, std::memory_order_release);
                 wifiPortFallbackActive_.store(false, std::memory_order_release);
-                setWifiError(L"Wi-Fi 上行 Socket 创建失败 (WSA " + std::to_wstring(err) + L")");
+                setWifiError(L"Wi-Fi 网络通道创建失败，请检查网络或防火墙设置");
                 diag_.record(DiagSeverity::Error, L"WIFI", L"UDP_SOCKET_FAIL",
                              L"uplink socket WSA=" + std::to_wstring(err), DiagRingBuffer::kDefaultRetryCooldownMs);
                 waitWifiRetry(1000, bindSeq, wifiUplinkWakeEvent_);
@@ -2903,7 +2920,7 @@ private:
                     hadBindError = true;
                     activeWifiUplinkPort_.store(0, std::memory_order_release);
                     wifiPortFallbackActive_.store(false, std::memory_order_release);
-                    setWifiError(L"Wi-Fi 端口绑定失败 (WSA " + std::to_wstring(err) + L")，请检查网卡或防火墙");
+                    setWifiError(L"Wi-Fi 端口绑定失败，请更换端口、切换绑定网卡或检查防火墙");
                     diag_.record(DiagSeverity::Error, L"WIFI", L"UDP_BIND_FAIL",
                                  L"port " + std::to_wstring(desiredPort) + L" WSA=" + std::to_wstring(err),
                                  DiagRingBuffer::kDefaultRetryCooldownMs);
@@ -2995,7 +3012,13 @@ private:
                 uint8_t flags = dec.flags;
                 uint8_t batt = dec.battery;
                 uint8_t srKhz = dec.srKhz;
-                bool wantDuplex = (m != ModePref::WifiMic) && ((flags & FLAG_DUPLEX) != 0);
+                bool wantDuplex = shouldWantWifiDuplex(m, flags);
+                if (shouldResendWifiDuplexCtrl(m, flags, now, lastWifiDuplexCtrlMs_.load(std::memory_order_relaxed))) {
+                    if (sendWifiControl(buildWifiControlFlags((flags & FLAG_MUTED) != 0, false))) {
+                        lastWifiDuplexCtrlMs_.store(now, std::memory_order_relaxed);
+                        lastDownlinkSentMs_.store(now, std::memory_order_relaxed);
+                    }
+                }
 
                 bool stateChanged = false;
                 if (!wifiConnected_.exchange(true)) {
@@ -3592,6 +3615,7 @@ private:
     SubnetBroadcastCache subnetCache_;
     std::atomic<uint64_t> lastDownlinkActiveMs_{0};
     std::atomic<uint64_t> lastDownlinkSentMs_{0};
+    std::atomic<uint64_t> lastWifiDuplexCtrlMs_{0};
     WifiDownlinkQueue<16> wifiDownlinkQueue_;
     std::mutex ctrlWriteMtx_;
 

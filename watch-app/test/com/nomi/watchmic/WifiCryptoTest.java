@@ -39,6 +39,7 @@ public class WifiCryptoTest {
         testServicePairingPersistenceAndUnpair();
         testVerifyPcHelloClassificationAndDiscoveryMismatchRecovery();
         testLoopbackAudioBridgeEncryptionAndControlAuth();
+        testWifiDuplexControlSyncAndModeIsolation();
         System.out.println("WifiCryptoTest: all " + passed + " assertions passed.");
     }
 
@@ -460,6 +461,281 @@ public class WifiCryptoTest {
             watchDownSock.close();
             watchDiscSock.close();
         }
+    }
+
+    private static void testWifiDuplexControlSyncAndModeIsolation() throws Exception {
+        byte[] psk = WifiCrypto.derivePskFromPairingCode("DPLX-9988");
+        InetAddress loopback = InetAddress.getByName("127.0.0.1");
+
+        // Part 1: Mode.WIFI dynamically toggles duplex via TYPE_CTRL while preserving mute state
+        {
+            final DatagramSocket pcUplinkRx = new DatagramSocket(0, loopback);
+            pcUplinkRx.setSoTimeout(300);
+            final int pcUplinkPort = pcUplinkRx.getLocalPort();
+
+            final DatagramSocket watchDownSock = new DatagramSocket(0, loopback);
+            watchDownSock.setSoTimeout(100);
+            final int watchDownPort = watchDownSock.getLocalPort();
+
+            final DatagramSocket watchDiscSock = new DatagramSocket(0, loopback);
+            watchDiscSock.setSoTimeout(50);
+            final int watchDiscPort = watchDiscSock.getLocalPort();
+
+            final DatagramSocket pcDiscSock = new DatagramSocket(0, loopback);
+            pcDiscSock.setSoTimeout(500);
+
+            LoopbackToneAudioBridgeService service = new LoopbackToneAudioBridgeService(watchDownSock, watchDiscSock);
+            service.wifiIdleTimeoutMs = 30_000L;
+            service.wifiIdlePollMs = 20L;
+            service.wifiDiscoverySocketTimeoutMs = 50;
+            service.setWifiPsk(psk);
+
+            final java.util.List<Boolean> duplexCallbacks =
+                    java.util.Collections.synchronizedList(new java.util.ArrayList<>());
+            service.setCallback(new AudioBridgeService.BridgeCallback() {
+                @Override
+                public void onConnectionChanged(boolean connected) {}
+
+                @Override
+                public void onAudioLevel(float level) {}
+
+                @Override
+                public void onMuteChanged(boolean muted) {}
+
+                @Override
+                public void onWifiDuplexChanged(boolean duplexActive) {
+                    duplexCallbacks.add(duplexActive);
+                }
+            });
+
+            try {
+                service.startMode(Mode.WIFI);
+                waitUntil(() -> service.getCurrentMode() == Mode.WIFI, 2000, "Mode.WIFI should start");
+                assertTrue("Mode.WIFI starts with wifiDuplexActive=true", service.isWifiDuplexActive());
+
+                WifiCrypto.Session pcSession = completeLoopbackHandshake(
+                        psk, loopback, pcDiscSock, watchDiscPort, pcUplinkPort, watchDownPort);
+                waitUntil(service::isConnected, 2000, "Mode.WIFI should connect");
+                waitUntil(() -> getFieldValue(service, "wifiPlayer") != null, 2000,
+                        "Mode.WIFI should allocate wifiPlayer");
+
+                // Verify initial uplink packet sets FLAG_DUPLEX
+                byte[] rxBuf = new byte[2048];
+                DatagramPacket rxDp = new DatagramPacket(rxBuf, rxBuf.length);
+                WifiCrypto.DecryptedPacket dec = new WifiCrypto.DecryptedPacket(2048);
+                waitForUplinkFlagState(pcUplinkRx, rxDp, rxBuf, pcSession, dec, true,
+                        "initial Mode.WIFI uplink should set FLAG_DUPLEX");
+
+                // Mute toggle with FLAG_MUTED | FLAG_DUPLEX must preserve duplex and wifiPlayer
+                byte[] ctrlWire = new byte[128];
+                int seq = 1;
+                int ctrlLen = pcSession.encryptDownlinkForTest(
+                        Protocol.TYPE_CTRL,
+                        (byte) (Protocol.FLAG_MUTED | Protocol.FLAG_DUPLEX),
+                        (byte) 0,
+                        (byte) 16,
+                        seq++,
+                        null,
+                        0,
+                        0,
+                        ctrlWire);
+                pcDiscSock.send(new DatagramPacket(ctrlWire, ctrlLen, loopback, watchDownPort));
+                waitUntil(service::isMuted, 2000, "TYPE_CTRL mute+duplex should mute service");
+                assertTrue("mute toggle with FLAG_DUPLEX preserves wifiDuplexActive", service.isWifiDuplexActive());
+                assertTrue("mute toggle with FLAG_DUPLEX preserves wifiPlayer",
+                        getFieldValue(service, "wifiPlayer") != null);
+
+                // Seed speaker activity fields to confirm clearing on duplex disable
+                setField(service, "lastSpkVis", 0.75f);
+                setField(service, "lastSpkActiveMs", 123456L);
+
+                // Disable duplex via TYPE_CTRL (flags = 0 -> unmute + duplex off)
+                ctrlLen = pcSession.encryptDownlinkForTest(
+                        Protocol.TYPE_CTRL, (byte) 0, (byte) 0, (byte) 16, seq++, null, 0, 0, ctrlWire);
+                pcDiscSock.send(new DatagramPacket(ctrlWire, ctrlLen, loopback, watchDownPort));
+                waitUntil(() -> !service.isWifiDuplexActive(), 2000, "TYPE_CTRL without FLAG_DUPLEX disables duplex");
+                waitUntil(() -> !service.isMuted(), 2000, "TYPE_CTRL without FLAG_MUTED unmutes");
+                waitUntil(() -> getFieldValue(service, "wifiPlayer") == null, 2000,
+                        "disabling duplex releases wifiPlayer");
+                assertTrue("disabling duplex clears lastSpkVis",
+                        ((Float) getFieldValue(service, "lastSpkVis")) == 0f);
+                assertTrue("disabling duplex clears lastSpkActiveMs",
+                        ((Long) getFieldValue(service, "lastSpkActiveMs")) == 0L);
+                assertTrue("onWifiDuplexChanged(false) callback fired", duplexCallbacks.contains(Boolean.FALSE));
+
+                waitForUplinkFlagState(pcUplinkRx, rxDp, rxBuf, pcSession, dec, false,
+                        "uplink packets after duplex disable should clear FLAG_DUPLEX");
+
+                // Re-enable duplex via TYPE_CTRL (flags = FLAG_DUPLEX)
+                duplexCallbacks.clear();
+                ctrlLen = pcSession.encryptDownlinkForTest(
+                        Protocol.TYPE_CTRL, Protocol.FLAG_DUPLEX, (byte) 0, (byte) 16, seq++, null, 0, 0, ctrlWire);
+                pcDiscSock.send(new DatagramPacket(ctrlWire, ctrlLen, loopback, watchDownPort));
+                waitUntil(service::isWifiDuplexActive, 2000, "TYPE_CTRL with FLAG_DUPLEX re-enables duplex");
+                waitUntil(() -> getFieldValue(service, "wifiPlayer") != null, 2000,
+                        "re-enabling duplex recreates wifiPlayer");
+                assertTrue("onWifiDuplexChanged(true) callback fired", duplexCallbacks.contains(Boolean.TRUE));
+
+                waitForUplinkFlagState(pcUplinkRx, rxDp, rxBuf, pcSession, dec, true,
+                        "uplink packets after duplex re-enable should set FLAG_DUPLEX");
+
+                pcSession.close();
+            } finally {
+                service.onDestroy();
+                pcUplinkRx.close();
+                pcDiscSock.close();
+                watchDownSock.close();
+                watchDiscSock.close();
+            }
+        }
+
+        // Part 2: Mode.WIFI_MIC ignores incoming FLAG_DUPLEX bits
+        {
+            final DatagramSocket pcUplinkRx = new DatagramSocket(0, loopback);
+            pcUplinkRx.setSoTimeout(300);
+            final int pcUplinkPort = pcUplinkRx.getLocalPort();
+
+            final DatagramSocket watchDownSock = new DatagramSocket(0, loopback);
+            watchDownSock.setSoTimeout(100);
+            final int watchDownPort = watchDownSock.getLocalPort();
+
+            final DatagramSocket watchDiscSock = new DatagramSocket(0, loopback);
+            watchDiscSock.setSoTimeout(50);
+            final int watchDiscPort = watchDiscSock.getLocalPort();
+
+            final DatagramSocket pcDiscSock = new DatagramSocket(0, loopback);
+            pcDiscSock.setSoTimeout(500);
+
+            LoopbackToneAudioBridgeService service = new LoopbackToneAudioBridgeService(watchDownSock, watchDiscSock);
+            service.wifiIdleTimeoutMs = 30_000L;
+            service.wifiIdlePollMs = 20L;
+            service.wifiDiscoverySocketTimeoutMs = 50;
+            service.setWifiPsk(psk);
+
+            final AtomicInteger duplexEnabledCount = new AtomicInteger(0);
+            service.setCallback(new AudioBridgeService.BridgeCallback() {
+                @Override
+                public void onConnectionChanged(boolean connected) {}
+
+                @Override
+                public void onAudioLevel(float level) {}
+
+                @Override
+                public void onMuteChanged(boolean muted) {}
+
+                @Override
+                public void onWifiDuplexChanged(boolean duplexActive) {
+                    if (duplexActive) {
+                        duplexEnabledCount.incrementAndGet();
+                    }
+                }
+            });
+
+            try {
+                service.startMode(Mode.WIFI_MIC);
+                waitUntil(() -> service.getCurrentMode() == Mode.WIFI_MIC, 2000, "Mode.WIFI_MIC should start");
+                assertTrue("Mode.WIFI_MIC starts with wifiDuplexActive=false", !service.isWifiDuplexActive());
+
+                WifiCrypto.Session pcSession = completeLoopbackHandshake(
+                        psk, loopback, pcDiscSock, watchDiscPort, pcUplinkPort, watchDownPort);
+                waitUntil(service::isConnected, 2000, "Mode.WIFI_MIC should connect");
+
+                byte[] ctrlWire = new byte[128];
+                int ctrlLen = pcSession.encryptDownlinkForTest(
+                        Protocol.TYPE_CTRL,
+                        (byte) (Protocol.FLAG_MUTED | Protocol.FLAG_DUPLEX),
+                        (byte) 0,
+                        (byte) 16,
+                        1,
+                        null,
+                        0,
+                        0,
+                        ctrlWire);
+                pcDiscSock.send(new DatagramPacket(ctrlWire, ctrlLen, loopback, watchDownPort));
+                waitUntil(service::isMuted, 2000, "Mode.WIFI_MIC still honors FLAG_MUTED");
+                Thread.sleep(100);
+                assertTrue("Mode.WIFI_MIC ignores incoming FLAG_DUPLEX", !service.isWifiDuplexActive());
+                assertTrue("Mode.WIFI_MIC never allocates wifiPlayer",
+                        getFieldValue(service, "wifiPlayer") == null);
+                assertTrue("Mode.WIFI_MIC never fires onWifiDuplexChanged(true)", duplexEnabledCount.get() == 0);
+
+                pcSession.close();
+            } finally {
+                service.onDestroy();
+                pcUplinkRx.close();
+                pcDiscSock.close();
+                watchDownSock.close();
+                watchDiscSock.close();
+            }
+        }
+    }
+
+    private static WifiCrypto.Session completeLoopbackHandshake(
+            byte[] psk,
+            InetAddress loopback,
+            DatagramSocket pcDiscSock,
+            int watchDiscPort,
+            int pcUplinkPort,
+            int watchDownPort) throws Exception {
+        byte[] pcNonce = WifiCrypto.generateHandshakeNonce();
+        String unsolicitedPcHello = WifiCrypto.buildPcHello(psk, pcUplinkPort, watchDownPort, pcNonce, null);
+        byte[] pcHelloBytes = unsolicitedPcHello.getBytes(StandardCharsets.UTF_8);
+        pcDiscSock.send(new DatagramPacket(pcHelloBytes, pcHelloBytes.length, loopback, watchDiscPort));
+
+        byte[] discRxBuf = new byte[512];
+        DatagramPacket discRx = new DatagramPacket(discRxBuf, discRxBuf.length);
+        pcDiscSock.receive(discRx);
+        String watchHello = new String(discRx.getData(), 0, discRx.getLength(), StandardCharsets.UTF_8);
+        byte[] watchNonce = WifiCrypto.parseAndVerifyWatchHello(watchHello, psk);
+        assertTrue("watch replied with authenticated NOMI_WATCH_HELLO", watchNonce != null);
+
+        String pairedPcReply = WifiCrypto.buildPcHello(psk, pcUplinkPort, watchDownPort, pcNonce, watchNonce);
+        byte[] pairedReplyBytes = pairedPcReply.getBytes(StandardCharsets.UTF_8);
+        pcDiscSock.send(new DatagramPacket(pairedReplyBytes, pairedReplyBytes.length, loopback, watchDiscPort));
+        return new WifiCrypto.Session(psk, watchNonce, pcNonce);
+    }
+
+    private static void waitForUplinkFlagState(
+            DatagramSocket pcUplinkRx,
+            DatagramPacket rxDp,
+            byte[] rxBuf,
+            WifiCrypto.Session pcSession,
+            WifiCrypto.DecryptedPacket dec,
+            boolean expectDuplex,
+            String msg) throws Exception {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
+        while (System.nanoTime() < deadline) {
+            try {
+                rxDp.setLength(rxBuf.length);
+                pcUplinkRx.receive(rxDp);
+            } catch (SocketTimeoutException e) {
+                continue;
+            }
+            if (pcSession.decryptUplinkForTest(rxBuf, rxDp.getLength(), dec)) {
+                boolean hasDuplex = (dec.flags & Protocol.FLAG_DUPLEX) != 0;
+                if (hasDuplex == expectDuplex) {
+                    passed++;
+                    return;
+                }
+            }
+        }
+        throw new AssertionError("Timed out: " + msg);
+    }
+
+    private static Object getFieldValue(Object target, String name) {
+        Class<?> cls = target.getClass();
+        while (cls != null) {
+            try {
+                Field f = cls.getDeclaredField(name);
+                f.setAccessible(true);
+                return f.get(target);
+            } catch (NoSuchFieldException ignored) {
+                cls = cls.getSuperclass();
+            } catch (IllegalAccessException e) {
+                throw new RuntimeException(e);
+            }
+        }
+        throw new RuntimeException("Field not found: " + name);
     }
 
     private static double toneEnergyRatio(byte[] pcmLe, int offset, int lenBytes, int sampleRate, double targetHz) {
