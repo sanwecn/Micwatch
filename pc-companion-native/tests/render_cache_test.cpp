@@ -136,6 +136,53 @@ void testThemeGenerationCacheInvalidation() {
     std::printf("[PASS] HeaderStaticCacheState and DpiResourceCacheState invalidate on themeGen transitions\n");
 }
 
+void testSensorRenderCacheTransitions() {
+    nomi::DpiResourceCacheState sensorCacheState;
+
+    // Initial state always requires building cached GDI+/GDI sensor resources
+    assert(!sensorCacheState.valid);
+    assert(sensorCacheState.needsRebuild(96, true, 0));
+
+    // Steady-state repaints at identical (dpi, gdiplusOk, themeGen) perform zero rebuilds
+    sensorCacheState.markBuilt(96, true, 0);
+    for (int frame = 0; frame < 100; ++frame) {
+        assert(!sensorCacheState.needsRebuild(96, true, 0));
+    }
+
+    // DPI transition (96 -> 120 -> 144) triggers rebuild once per DPI change
+    assert(sensorCacheState.needsRebuild(120, true, 0));
+    sensorCacheState.markBuilt(120, true, 0);
+    assert(!sensorCacheState.needsRebuild(120, true, 0));
+
+    assert(sensorCacheState.needsRebuild(144, true, 0));
+    sensorCacheState.markBuilt(144, true, 0);
+    assert(!sensorCacheState.needsRebuild(144, true, 0));
+
+    // GDI+ -> GDI fallback -> GDI+ transitions trigger rebuilds
+    assert(sensorCacheState.needsRebuild(144, false, 0));
+    sensorCacheState.markBuilt(144, false, 0);
+    assert(!sensorCacheState.needsRebuild(144, false, 0));
+
+    assert(sensorCacheState.needsRebuild(144, true, 0));
+    sensorCacheState.markBuilt(144, true, 0);
+    assert(!sensorCacheState.needsRebuild(144, true, 0));
+
+    // themeGeneration transitions (e.g. Dark -> High Contrast -> Dark) trigger rebuilds
+    assert(sensorCacheState.needsRebuild(144, true, 1));
+    sensorCacheState.markBuilt(144, true, 1);
+    assert(!sensorCacheState.needsRebuild(144, true, 1));
+    assert(sensorCacheState.needsRebuild(144, true, 2));
+    sensorCacheState.markBuilt(144, true, 2);
+    assert(!sensorCacheState.needsRebuild(144, true, 2));
+
+    // Explicit invalidation (WM_DPICHANGED / refreshTheme / release) forces rebuild
+    sensorCacheState.invalidate();
+    assert(!sensorCacheState.valid);
+    assert(sensorCacheState.needsRebuild(144, true, 2));
+
+    std::printf("[PASS] SensorRenderCache DpiResourceCacheState transitions on DPI, GDI+ fallback, and themeGen\n");
+}
+
 } // namespace
 
 int main() {
@@ -143,6 +190,7 @@ int main() {
     testDpiResourceCacheTransitions();
     testHaloPenCacheTransitions();
     testThemeGenerationCacheInvalidation();
+    testSensorRenderCacheTransitions();
     std::printf("ALL RENDER CACHE TESTS PASSED\n");
     return 0;
 }

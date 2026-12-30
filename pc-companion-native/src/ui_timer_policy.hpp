@@ -249,4 +249,40 @@ private:
     SensorVisualKey last_{};
 };
 
+enum class SensorPollAction {
+    Skip,
+    ClearSnapshot,
+    FetchSnapshot,
+};
+
+class SensorPollGate {
+public:
+    SensorPollAction evaluate(bool streamEnabled, bool connected, uint64_t liveSeq) noexcept {
+        if (!streamEnabled || !connected) {
+            const bool needClear = hasSnapshot_;
+            hasSnapshot_ = false;
+            lastConnected_ = false;
+            return needClear ? SensorPollAction::ClearSnapshot : SensorPollAction::Skip;
+        }
+        if (!hasSnapshot_ || !lastConnected_ || liveSeq != lastSeq_) {
+            hasSnapshot_ = true;
+            lastConnected_ = true;
+            lastSeq_ = liveSeq;
+            return SensorPollAction::FetchSnapshot;
+        }
+        return SensorPollAction::Skip;
+    }
+
+    void reset() noexcept {
+        hasSnapshot_ = false;
+        lastConnected_ = false;
+        lastSeq_ = 0;
+    }
+
+private:
+    bool hasSnapshot_ = false;
+    bool lastConnected_ = false;
+    uint64_t lastSeq_ = 0;
+};
+
 } // namespace nomi

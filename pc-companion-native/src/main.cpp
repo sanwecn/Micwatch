@@ -36,6 +36,7 @@
 #include <cstring>
 #include <iterator>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -432,6 +433,8 @@ struct HeaderRenderCache {
     HBRUSH hBrMicActive = nullptr;
     HBRUSH hBrMicMuted = nullptr;
     HBRUSH hBrSpk = nullptr;
+    HBRUSH hBrBufOk = nullptr;
+    HBRUSH hBrBufWarn = nullptr;
 
     HeaderRenderCache() = default;
     ~HeaderRenderCache() { release(); }
@@ -555,6 +558,8 @@ struct HeaderRenderCache {
             replaceBrush(hBrMicActive, theme.micBarActive);
             replaceBrush(hBrMicMuted, theme.micBarMuted);
             replaceBrush(hBrSpk, theme.spkBar);
+            replaceBrush(hBrBufOk, theme.ok);
+            replaceBrush(hBrBufWarn, theme.warn);
             replaceBrush(hBrEyeIdle, theme.eyeIdle);
             replaceBrush(hBrEyeConnected, theme.eyeConnected);
             replaceBrush(hBrEyeMuted, theme.eyeMuted);
@@ -574,8 +579,9 @@ struct HeaderRenderCache {
             replacePen(hPenEyeMuted, eyeWpx, theme.eyeMuted);
             gdiRingPenState.invalidate();
 
-            if (!hBrFace || !hBrTrack || !hBrMicActive || !hBrMicMuted || !hBrSpk || !hBrEyeIdle || !hBrEyeConnected ||
-                !hBrEyeMuted || !hPenBorder || !hPenEyeIdle || !hPenEyeConnected || !hPenEyeMuted) {
+            if (!hBrFace || !hBrTrack || !hBrMicActive || !hBrMicMuted || !hBrSpk || !hBrBufOk || !hBrBufWarn ||
+                !hBrEyeIdle || !hBrEyeConnected || !hBrEyeMuted || !hPenBorder || !hPenEyeIdle || !hPenEyeConnected ||
+                !hPenEyeMuted) {
                 return false;
             }
         }
@@ -633,6 +639,8 @@ struct HeaderRenderCache {
         delObj(hBrMicActive);
         delObj(hBrMicMuted);
         delObj(hBrSpk);
+        delObj(hBrBufOk);
+        delObj(hBrBufWarn);
         gdiRingPenState.invalidate();
     }
 
@@ -640,6 +648,197 @@ struct HeaderRenderCache {
         releaseGdiplus();
         releaseGdi();
         staticState.invalidate();
+        dpiState.invalidate();
+    }
+};
+
+enum class SensorBrushKind {
+    Track,
+    Accent,
+    Ok,
+    Warn,
+    Text,
+    BorderControl,
+};
+
+struct SensorRenderCache {
+    nomi::DpiResourceCacheState dpiState;
+
+    // Persistent GDI+ resources (explicitly reset before GdiplusShutdown)
+    std::unique_ptr<Gdiplus::SolidBrush> gpCardBrush;
+    std::unique_ptr<Gdiplus::SolidBrush> gpTrackBrush;
+    std::unique_ptr<Gdiplus::SolidBrush> gpAccentBrush;
+    std::unique_ptr<Gdiplus::SolidBrush> gpOkBrush;
+    std::unique_ptr<Gdiplus::SolidBrush> gpWarnBrush;
+    std::unique_ptr<Gdiplus::SolidBrush> gpTextBrush;
+    std::unique_ptr<Gdiplus::SolidBrush> gpBorderControlBrush;
+    std::unique_ptr<Gdiplus::Pen> gpCardPen;
+    std::unique_ptr<Gdiplus::Pen> gpHcOutlinePen;
+    std::unique_ptr<Gdiplus::GraphicsPath> gpScratchPath;
+
+    // Persistent GDI fallback resources
+    HBRUSH hBrCard = nullptr;
+    HBRUSH hBrTrack = nullptr;
+    HBRUSH hBrAccent = nullptr;
+    HBRUSH hBrOk = nullptr;
+    HBRUSH hBrWarn = nullptr;
+    HBRUSH hBrText = nullptr;
+    HBRUSH hBrBorderControl = nullptr;
+    HPEN hPenBorder = nullptr;
+
+    SensorRenderCache() = default;
+    ~SensorRenderCache() { release(); }
+    SensorRenderCache(const SensorRenderCache&) = delete;
+    SensorRenderCache& operator=(const SensorRenderCache&) = delete;
+
+    bool ensureResources(UINT dpi, bool gdiplusOk, uint64_t themeGen, const nomi::ThemePalette& theme) {
+        if (!dpiState.needsRebuild(dpi, gdiplusOk, themeGen)) {
+            return true;
+        }
+        if (gdiplusOk) {
+            releaseGdi();
+            auto ensureBrush = [](std::unique_ptr<Gdiplus::SolidBrush>& dst, nomi::ColorRgb col) {
+                if (!dst) {
+                    dst = std::make_unique<Gdiplus::SolidBrush>(toGpColor(col));
+                } else {
+                    dst->SetColor(toGpColor(col));
+                }
+            };
+            auto ensurePen = [](std::unique_ptr<Gdiplus::Pen>& dst, nomi::ColorRgb col, float width) {
+                if (!dst) {
+                    dst = std::make_unique<Gdiplus::Pen>(toGpColor(col), width);
+                } else {
+                    dst->SetColor(toGpColor(col));
+                    dst->SetWidth(width);
+                }
+            };
+
+            ensureBrush(gpCardBrush, theme.card);
+            ensureBrush(gpTrackBrush, theme.meterTrack);
+            ensureBrush(gpAccentBrush, theme.accent);
+            ensureBrush(gpOkBrush, theme.ok);
+            ensureBrush(gpWarnBrush, theme.warn);
+            ensureBrush(gpTextBrush, theme.text);
+            ensureBrush(gpBorderControlBrush, theme.borderControl);
+            if (!gpScratchPath) {
+                gpScratchPath = std::make_unique<Gdiplus::GraphicsPath>();
+            }
+
+            float borderW = std::max(1.0f, scaleDpiF(1.0f, dpi));
+            ensurePen(gpCardPen, theme.border, borderW);
+            ensurePen(gpHcOutlinePen, theme.border, 1.0f);
+
+            if (!gpCardBrush || !gpTrackBrush || !gpAccentBrush || !gpOkBrush || !gpWarnBrush || !gpTextBrush ||
+                !gpBorderControlBrush || !gpCardPen || !gpHcOutlinePen || !gpScratchPath) {
+                return false;
+            }
+        } else {
+            releaseGdiplus();
+            auto replaceBrush = [](HBRUSH& dst, nomi::ColorRgb col) {
+                HBRUSH next = CreateSolidBrush(static_cast<COLORREF>(col));
+                if (next) {
+                    if (dst) DeleteObject(dst);
+                    dst = next;
+                }
+            };
+            auto replacePen = [](HPEN& dst, int width, nomi::ColorRgb col) {
+                HPEN next = CreatePen(PS_SOLID, width, static_cast<COLORREF>(col));
+                if (next) {
+                    if (dst) DeleteObject(dst);
+                    dst = next;
+                }
+            };
+
+            replaceBrush(hBrCard, theme.card);
+            replaceBrush(hBrTrack, theme.meterTrack);
+            replaceBrush(hBrAccent, theme.accent);
+            replaceBrush(hBrOk, theme.ok);
+            replaceBrush(hBrWarn, theme.warn);
+            replaceBrush(hBrText, theme.text);
+            replaceBrush(hBrBorderControl, theme.borderControl);
+            replacePen(hPenBorder, std::max(1, scaleDpi(1, dpi)), theme.border);
+
+            if (!hBrCard || !hBrTrack || !hBrAccent || !hBrOk || !hBrWarn || !hBrText || !hBrBorderControl ||
+                !hPenBorder) {
+                return false;
+            }
+        }
+
+        dpiState.markBuilt(dpi, gdiplusOk, themeGen);
+        return true;
+    }
+
+    Gdiplus::SolidBrush* gpBrush(SensorBrushKind kind) const {
+        switch (kind) {
+        case SensorBrushKind::Track:
+            return gpTrackBrush.get();
+        case SensorBrushKind::Accent:
+            return gpAccentBrush.get();
+        case SensorBrushKind::Ok:
+            return gpOkBrush.get();
+        case SensorBrushKind::Warn:
+            return gpWarnBrush.get();
+        case SensorBrushKind::Text:
+            return gpTextBrush.get();
+        case SensorBrushKind::BorderControl:
+            return gpBorderControlBrush.get();
+        }
+        return gpTrackBrush.get();
+    }
+
+    HBRUSH gdiBrush(SensorBrushKind kind) const {
+        switch (kind) {
+        case SensorBrushKind::Track:
+            return hBrTrack;
+        case SensorBrushKind::Accent:
+            return hBrAccent;
+        case SensorBrushKind::Ok:
+            return hBrOk;
+        case SensorBrushKind::Warn:
+            return hBrWarn;
+        case SensorBrushKind::Text:
+            return hBrText;
+        case SensorBrushKind::BorderControl:
+            return hBrBorderControl;
+        }
+        return hBrTrack;
+    }
+
+    void invalidateForDpi() { dpiState.invalidate(); }
+
+    void releaseGdiplus() {
+        gpScratchPath.reset();
+        gpHcOutlinePen.reset();
+        gpCardPen.reset();
+        gpBorderControlBrush.reset();
+        gpTextBrush.reset();
+        gpWarnBrush.reset();
+        gpOkBrush.reset();
+        gpAccentBrush.reset();
+        gpTrackBrush.reset();
+        gpCardBrush.reset();
+    }
+
+    void releaseGdi() {
+        auto delObj = [](auto& handle) {
+            if (handle) {
+                DeleteObject(handle);
+                handle = nullptr;
+            }
+        };
+        delObj(hBrCard);
+        delObj(hBrTrack);
+        delObj(hBrAccent);
+        delObj(hBrOk);
+        delObj(hBrWarn);
+        delObj(hBrText);
+        delObj(hBrBorderControl);
+        delObj(hPenBorder);
+    }
+
+    void release() {
+        releaseGdiplus();
+        releaseGdi();
         dpiState.invalidate();
     }
 };
@@ -865,6 +1064,7 @@ struct AppState {
     OffscreenBuffer sensorGdi;
     OffscreenBuffer bannerGdi;
     HeaderRenderCache headerCache;
+    SensorRenderCache sensorCache;
     TrackbarRenderCache trackbarCache;
 
     NOTIFYICONDATAW nid{};
@@ -876,6 +1076,7 @@ struct AppState {
     nomi::SensorDirtyTracker sensorDirty;
     nomi::SensorLiveSnapshot lastSensorLive;
     bool lastSensorStreamSent = false;
+    nomi::SensorPollGate sensorPollGate;
     uint64_t headerStatusRevision = 0;
     bool hasSyncedHeaderStatus = false;
     nomi::EngineStatus lastSyncedHeaderStatus;
@@ -1114,8 +1315,10 @@ void refreshTheme(AppState& app, bool force = false) {
 
     rebuildThemeBrushes(app);
     app.headerCache.invalidateForDpi();
+    app.sensorCache.invalidateForDpi();
     app.trackbarCache.invalidateForDpi();
     app.headerDirty.reset();
+    app.sensorDirty.reset();
 
     if (hcChanged || force) {
         setAppDarkMode(!app.theme.highContrast, false);
@@ -1332,6 +1535,10 @@ void syncSensorLiveStreamState(AppState& app) {
     if (wantLive != app.lastSensorStreamSent) {
         app.lastSensorStreamSent = wantLive;
         app.engine.setSensorLiveStreamEnabled(wantLive);
+        if (!wantLive) {
+            app.lastSensorLive = nomi::SensorLiveSnapshot{};
+            app.sensorPollGate.reset();
+        }
     }
 }
 
@@ -2712,32 +2919,30 @@ void drawSensorTelemetryCard(HDC hdc, AppState& app) {
     HDC mem = app.sensorGdi.ensure(hdc, w, h);
     if (!mem) return;
 
+    auto& cache = app.sensorCache;
+    if (!cache.ensureResources(dpi, app.gdiplusOk, app.themeGeneration, theme)) return;
+
     RECT full{0, 0, w, h};
     FillRect(mem, &full, app.hBrBg);
 
     const float cardRad = scaleDpiF(10.0f, dpi);
-    std::unique_ptr<Gdiplus::Graphics> gpGfx;
+    std::optional<Gdiplus::Graphics> gpGfx;
     if (app.gdiplusOk) {
-        gpGfx = std::make_unique<Gdiplus::Graphics>(mem);
+        gpGfx.emplace(mem);
         gpGfx->SetSmoothingMode(Gdiplus::SmoothingModeHighQuality);
         gpGfx->SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
-        Gdiplus::GraphicsPath path;
-        addRoundedRectPath(path, 0.5f, 0.5f, static_cast<float>(w) - 1.0f, static_cast<float>(h) - 1.0f, cardRad);
-        Gdiplus::SolidBrush bgBr(toGpColor(theme.card));
-        Gdiplus::Pen borderPen(toGpColor(theme.border), std::max(1.0f, scaleDpiF(1.0f, dpi)));
-        gpGfx->FillPath(&bgBr, &path);
-        gpGfx->DrawPath(&borderPen, &path);
+        cache.gpScratchPath->Reset();
+        addRoundedRectPath(*cache.gpScratchPath, 0.5f, 0.5f, static_cast<float>(w) - 1.0f, static_cast<float>(h) - 1.0f,
+                           cardRad);
+        gpGfx->FillPath(cache.gpCardBrush.get(), cache.gpScratchPath.get());
+        gpGfx->DrawPath(cache.gpCardPen.get(), cache.gpScratchPath.get());
     } else {
-        HBRUSH brCard = CreateSolidBrush(static_cast<COLORREF>(theme.card));
-        HPEN penBorder = CreatePen(PS_SOLID, std::max(1, scaleDpi(1, dpi)), static_cast<COLORREF>(theme.border));
-        HGDIOBJ oldBr = SelectObject(mem, brCard);
-        HGDIOBJ oldPen = SelectObject(mem, penBorder);
+        HGDIOBJ oldBr = SelectObject(mem, cache.hBrCard);
+        HGDIOBJ oldPen = SelectObject(mem, cache.hPenBorder);
         int rad = scaleDpi(10, dpi);
         RoundRect(mem, 0, 0, w, h, rad, rad);
         SelectObject(mem, oldPen);
         SelectObject(mem, oldBr);
-        DeleteObject(penBorder);
-        DeleteObject(brCard);
     }
 
     const bool connected = app.lastStatus.connected;
@@ -2755,31 +2960,31 @@ void drawSensorTelemetryCard(HDC hdc, AppState& app) {
     const int valX = scaleDpi(318, dpi);
     const int valRight = w - scaleDpi(10, dpi);
 
-    auto drawTrackFill = [&](int x, int y, int bw, int bh, nomi::ColorRgb col, bool outlineIfHc) {
+    auto drawTrackFill = [&](int x, int y, int bw, int bh, SensorBrushKind kind, bool outlineIfHc) {
         if (bw <= 0 || bh <= 0) return;
         if (gpGfx) {
-            Gdiplus::GraphicsPath p;
-            addRoundedRectPath(p, static_cast<float>(x), static_cast<float>(y), static_cast<float>(bw),
-                               static_cast<float>(bh), static_cast<float>(bh) * 0.5f);
-            Gdiplus::SolidBrush br(toGpColor(col));
-            gpGfx->FillPath(&br, &p);
+            cache.gpScratchPath->Reset();
+            addRoundedRectPath(*cache.gpScratchPath, static_cast<float>(x), static_cast<float>(y),
+                               static_cast<float>(bw), static_cast<float>(bh), static_cast<float>(bh) * 0.5f);
+            gpGfx->FillPath(cache.gpBrush(kind), cache.gpScratchPath.get());
             if (outlineIfHc && theme.highContrast) {
-                Gdiplus::Pen pen(toGpColor(theme.border), 1.0f);
-                gpGfx->DrawPath(&pen, &p);
+                gpGfx->DrawPath(cache.gpHcOutlinePen.get(), cache.gpScratchPath.get());
             }
         } else {
             RECT r{x, y, x + bw, y + bh};
-            HBRUSH br = CreateSolidBrush(static_cast<COLORREF>(col));
-            FillRect(mem, &r, br);
-            DeleteObject(br);
+            FillRect(mem, &r, cache.gdiBrush(kind));
         }
     };
 
-    auto drawTick = [&](int x, int yTop, int yBot, nomi::ColorRgb col, int thickPx) {
-        RECT r{x - thickPx / 2, yTop, x + (thickPx + 1) / 2, yBot};
-        HBRUSH br = CreateSolidBrush(static_cast<COLORREF>(col));
-        FillRect(mem, &r, br);
-        DeleteObject(br);
+    auto drawTick = [&](int x, int yTop, int yBot, SensorBrushKind kind, int thickPx) {
+        if (thickPx <= 0 || yBot <= yTop) return;
+        const int left = x - thickPx / 2;
+        if (gpGfx) {
+            gpGfx->FillRectangle(cache.gpBrush(kind), left, yTop, thickPx, yBot - yTop);
+        } else {
+            RECT r{left, yTop, x + (thickPx + 1) / 2, yBot};
+            FillRect(mem, &r, cache.gdiBrush(kind));
+        }
     };
 
     auto rowLocalY = [&](const nomi::UiRect& row) -> int { return scaleDpi(row.y - pr.y, dpi); };
@@ -2793,7 +2998,7 @@ void drawSensorTelemetryCard(HDC hdc, AppState& app) {
         SetTextColor(mem, static_cast<COLORREF>(theme.subText));
         DrawTextW(mem, nomi::tr(nomi::StrId::SensorLblLight), -1, &rLbl, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
-        drawTrackFill(trackX, ty, trackW, trackH, theme.meterTrack, true);
+        drawTrackFill(trackX, ty, trackW, trackH, SensorBrushKind::Track, true);
 
         std::wstring readout = nomi::tr(nomi::StrId::SensorWaiting);
         nomi::ColorRgb valCol = theme.subText;
@@ -2802,10 +3007,11 @@ void drawSensorTelemetryCard(HDC hdc, AppState& app) {
                 return std::clamp(static_cast<float>(std::log10(1.0 + static_cast<double>(lx)) / 3.0), 0.0f, 1.0f);
             };
             int fillW = static_cast<int>(std::lround(luxToNorm(snap.currentLux) * static_cast<float>(trackW)));
-            drawTrackFill(trackX, ty, std::max(fillW, snap.currentLux > 0 ? 3 : 0), trackH, theme.accent, false);
+            drawTrackFill(trackX, ty, std::max(fillW, snap.currentLux > 0 ? 3 : 0), trackH, SensorBrushKind::Accent,
+                          false);
             int baseX =
                 trackX + static_cast<int>(std::lround(luxToNorm(snap.baselineLux) * static_cast<float>(trackW)));
-            drawTick(baseX, ty - scaleDpi(2, dpi), ty + trackH + scaleDpi(2, dpi), theme.text,
+            drawTick(baseX, ty - scaleDpi(2, dpi), ty + trackH + scaleDpi(2, dpi), SensorBrushKind::Text,
                      std::max(2, scaleDpi(2, dpi)));
             wchar_t buf[48]{};
             swprintf_s(buf, L"%u / %u lux", static_cast<unsigned>(snap.currentLux),
@@ -2826,9 +3032,9 @@ void drawSensorTelemetryCard(HDC hdc, AppState& app) {
         SetTextColor(mem, static_cast<COLORREF>(theme.subText));
         DrawTextW(mem, nomi::tr(nomi::StrId::SensorLblBaro), -1, &rLbl, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
-        drawTrackFill(trackX, ty, trackW, trackH, theme.meterTrack, true);
+        drawTrackFill(trackX, ty, trackW, trackH, SensorBrushKind::Track, true);
         const int midX = trackX + trackW / 2;
-        drawTick(midX, ty - 1, ty + trackH + 1, theme.borderControl, 1);
+        drawTick(midX, ty - 1, ty + trackH + 1, SensorBrushKind::BorderControl, 1);
 
         std::wstring readout = nomi::tr(nomi::StrId::SensorWaiting);
         nomi::ColorRgb valCol = theme.subText;
@@ -2837,17 +3043,17 @@ void drawSensorTelemetryCard(HDC hdc, AppState& app) {
             float norm = std::clamp(snap.baroDeltaPa / kFullScalePa, -1.0f, 1.0f);
             float thNorm = std::clamp(snap.baroThresholdPa / kFullScalePa, 0.05f, 0.95f);
             const bool overThreshold = std::fabs(snap.baroDeltaPa) >= snap.baroThresholdPa;
-            nomi::ColorRgb barCol = overThreshold ? theme.warn : theme.ok;
+            SensorBrushKind barKind = overThreshold ? SensorBrushKind::Warn : SensorBrushKind::Ok;
             int halfW = trackW / 2;
             int deltaPx = static_cast<int>(std::lround(std::fabs(norm) * static_cast<float>(halfW)));
             if (deltaPx > 0) {
                 int bx = (norm >= 0.0f) ? midX : (midX - deltaPx);
-                drawTrackFill(bx, ty, deltaPx, trackH, barCol, false);
+                drawTrackFill(bx, ty, deltaPx, trackH, barKind, false);
             }
             int thPx = static_cast<int>(std::lround(thNorm * static_cast<float>(halfW)));
-            drawTick(midX - thPx, ty - scaleDpi(2, dpi), ty + trackH + scaleDpi(2, dpi), theme.warn,
+            drawTick(midX - thPx, ty - scaleDpi(2, dpi), ty + trackH + scaleDpi(2, dpi), SensorBrushKind::Warn,
                      std::max(1, scaleDpi(1, dpi)));
-            drawTick(midX + thPx, ty - scaleDpi(2, dpi), ty + trackH + scaleDpi(2, dpi), theme.warn,
+            drawTick(midX + thPx, ty - scaleDpi(2, dpi), ty + trackH + scaleDpi(2, dpi), SensorBrushKind::Warn,
                      std::max(1, scaleDpi(1, dpi)));
 
             wchar_t buf[64]{};
@@ -2872,14 +3078,15 @@ void drawSensorTelemetryCard(HDC hdc, AppState& app) {
         const int segW = (trackW - segGap * 3) / 4;
         for (size_t b = 0; b < nomi::RoomEqBank::kNumBands; ++b) {
             int sx = trackX + static_cast<int>(b) * (segW + segGap);
-            drawTrackFill(sx, ty, segW, trackH, theme.meterTrack, true);
+            drawTrackFill(sx, ty, segW, trackH, SensorBrushKind::Track, true);
             int segMid = sx + segW / 2;
-            drawTick(segMid, ty - 1, ty + trackH + 1, theme.borderControl, 1);
+            drawTick(segMid, ty - 1, ty + trackH + 1, SensorBrushKind::BorderControl, 1);
             float norm = std::clamp(app.config.roomEqGainsDb[b] / nomi::RoomEqBank::kMaxGainDb, -1.0f, 1.0f);
             int px = static_cast<int>(std::lround(std::fabs(norm) * static_cast<float>(segW / 2)));
             if (px > 0) {
                 int bx = (norm >= 0.0f) ? segMid : (segMid - px);
-                drawTrackFill(bx, ty, px, trackH, (norm >= 0.0f) ? theme.accent : theme.warn, false);
+                drawTrackFill(bx, ty, px, trackH, (norm >= 0.0f) ? SensorBrushKind::Accent : SensorBrushKind::Warn,
+                              false);
             }
         }
         wchar_t buf[64]{};
@@ -2998,6 +3205,32 @@ void drawStatusHeader(HDC hdc, const RECT& rc, AppState& app) {
     nomi::ColorRgb micBarCol = effectiveMuted ? theme.micBarMuted : theme.micBarActive;
     nomi::ColorRgb spkBarCol = theme.spkBar;
 
+    const int subY0 = scaleDpi(48, dpi);
+    const int subY1 = scaleDpi(68, dpi);
+    bool bufHealthy = false;
+    nomi::ColorRgb bufCol = theme.micBarMuted;
+    int bufBarX = 0;
+    int bufBarY = 0;
+    int bufBarW = 0;
+    int bufBarH = 0;
+    int bufFillW = 0;
+    if (st.connected) {
+        // Fixed-column visual buffer pill + tabular-anchored slots so buffer fluctuations NEVER jitter the row!
+        const bool isWireless = (st.activeTransport == nomi::ActiveTransport::WifiDuplex ||
+                                 st.activeTransport == nomi::ActiveTransport::WifiMic ||
+                                 st.activeTransport == nomi::ActiveTransport::Bluetooth);
+        const float targetMs = nomi::getBufferPresetTuning(st.bufferPreset, isWireless).targetMs;
+        const float fullScaleMs = std::max(30.0f, targetMs * 2.5f);
+        const float fillFrac = effectiveMuted ? 0.0f : std::clamp(st.bufferMs / fullScaleMs, 0.0f, 1.0f);
+        bufHealthy = !effectiveMuted && st.bufferMs >= (targetMs * 0.35f) && st.bufferMs <= (targetMs * 2.0f);
+        bufCol = effectiveMuted ? theme.micBarMuted : (bufHealthy ? theme.ok : theme.warn);
+        bufBarX = scaleDpi(132, dpi);
+        bufBarW = scaleDpi(38, dpi);
+        bufBarH = std::max(5, scaleDpi(6, dpi));
+        bufBarY = subY0 + (subY1 - subY0 - bufBarH) / 2;
+        bufFillW = static_cast<int>(std::lround(fillFrac * static_cast<float>(bufBarW)));
+    }
+
     if (app.gdiplusOk) {
         Gdiplus::Graphics gfx(mem);
         gfx.SetSmoothingMode(Gdiplus::SmoothingModeHighQuality);
@@ -3047,6 +3280,24 @@ void drawStatusHeader(HDC hdc, const RECT& rc, AppState& app) {
         if (showSpeakerMeter) {
             drawMeterFill(cache.spkMeterBy, app.smoothSpk, spkBarCol);
         }
+
+        // Connected buffer pill (reusing the single Gdiplus::Graphics instance)
+        if (st.connected) {
+            float rad = static_cast<float>(bufBarH) * 0.5f;
+            cache.gpScratchPath->Reset();
+            addRoundedRectPath(*cache.gpScratchPath, static_cast<float>(bufBarX), static_cast<float>(bufBarY),
+                               static_cast<float>(bufBarW), static_cast<float>(bufBarH), rad);
+            gfx.FillPath(cache.gpTrackBrush.get(), cache.gpScratchPath.get());
+            if (bufFillW > 0) {
+                float drawW = std::min(static_cast<float>(bufBarW),
+                                       std::max(static_cast<float>(bufFillW), static_cast<float>(bufBarH)));
+                cache.gpScratchPath->Reset();
+                addRoundedRectPath(*cache.gpScratchPath, static_cast<float>(bufBarX), static_cast<float>(bufBarY),
+                                   drawW, static_cast<float>(bufBarH), rad);
+                cache.gpMeterFillBrush->SetColor(toGpColor(bufCol));
+                gfx.FillPath(cache.gpMeterFillBrush.get(), cache.gpScratchPath.get());
+            }
+        }
     } else {
         // Clean GDI fallback when GDI+ is unavailable (reusing cached handles)
         HPEN penRing = cache.ensureGdiRingPen(ringCol, st.connected ? cache.gdiRingWConnected : cache.gdiRingWIdle);
@@ -3088,6 +3339,17 @@ void drawStatusHeader(HDC hdc, const RECT& rc, AppState& app) {
             drawGdiMeterFill(cache.gdiSpkTop, cache.gdiSpkBottom, app.smoothSpk, cache.hBrSpk);
         }
 
+        // Connected buffer pill (reusing cached GDI brushes)
+        if (st.connected) {
+            RECT rTr{bufBarX, bufBarY, bufBarX + bufBarW, bufBarY + bufBarH};
+            FillRect(mem, &rTr, cache.hBrTrack);
+            if (bufFillW > 0) {
+                RECT rFl{bufBarX, bufBarY, bufBarX + bufFillW, bufBarY + bufBarH};
+                HBRUSH hFl = effectiveMuted ? cache.hBrMicMuted : (bufHealthy ? cache.hBrBufOk : cache.hBrBufWarn);
+                FillRect(mem, &rFl, hFl);
+            }
+        }
+
         SelectObject(mem, oldPen);
         SelectObject(mem, oldBr);
     }
@@ -3104,56 +3366,7 @@ void drawStatusHeader(HDC hdc, const RECT& rc, AppState& app) {
     DrawTextW(mem, title.c_str(), -1, &rTitle, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
     SelectObject(mem, app.hFontSmall);
-    const int subY0 = scaleDpi(48, dpi);
-    const int subY1 = scaleDpi(68, dpi);
     if (st.connected) {
-        // Fixed-column visual buffer pill + tabular-anchored slots so buffer fluctuations NEVER jitter the row!
-        const bool isWireless = (st.activeTransport == nomi::ActiveTransport::WifiDuplex ||
-                                 st.activeTransport == nomi::ActiveTransport::WifiMic ||
-                                 st.activeTransport == nomi::ActiveTransport::Bluetooth);
-        const float targetMs = nomi::getBufferPresetTuning(st.bufferPreset, isWireless).targetMs;
-        const float fullScaleMs = std::max(30.0f, targetMs * 2.5f);
-        const float fillFrac = effectiveMuted ? 0.0f : std::clamp(st.bufferMs / fullScaleMs, 0.0f, 1.0f);
-        const bool bufHealthy =
-            !effectiveMuted && st.bufferMs >= (targetMs * 0.35f) && st.bufferMs <= (targetMs * 2.0f);
-        const nomi::ColorRgb bufCol = effectiveMuted ? theme.micBarMuted : (bufHealthy ? theme.ok : theme.warn);
-
-        const int barX = scaleDpi(132, dpi);
-        const int barW = scaleDpi(38, dpi);
-        const int barH = std::max(5, scaleDpi(6, dpi));
-        const int barY = subY0 + (subY1 - subY0 - barH) / 2;
-        const int fillW = static_cast<int>(std::lround(fillFrac * static_cast<float>(barW)));
-
-        if (app.gdiplusOk) {
-            Gdiplus::Graphics gfx(mem);
-            gfx.SetSmoothingMode(Gdiplus::SmoothingModeHighQuality);
-            float rad = static_cast<float>(barH) * 0.5f;
-            cache.gpScratchPath->Reset();
-            addRoundedRectPath(*cache.gpScratchPath, static_cast<float>(barX), static_cast<float>(barY),
-                               static_cast<float>(barW), static_cast<float>(barH), rad);
-            gfx.FillPath(cache.gpTrackBrush.get(), cache.gpScratchPath.get());
-            if (fillW > 0) {
-                float drawW =
-                    std::min(static_cast<float>(barW), std::max(static_cast<float>(fillW), static_cast<float>(barH)));
-                cache.gpScratchPath->Reset();
-                addRoundedRectPath(*cache.gpScratchPath, static_cast<float>(barX), static_cast<float>(barY), drawW,
-                                   static_cast<float>(barH), rad);
-                cache.gpMeterFillBrush->SetColor(toGpColor(bufCol));
-                gfx.FillPath(cache.gpMeterFillBrush.get(), cache.gpScratchPath.get());
-            }
-        } else {
-            RECT rTr{barX, barY, barX + barW, barY + barH};
-            HBRUSH hTr = CreateSolidBrush(static_cast<COLORREF>(theme.meterTrack));
-            FillRect(mem, &rTr, hTr);
-            DeleteObject(hTr);
-            if (fillW > 0) {
-                RECT rFl{barX, barY, barX + fillW, barY + barH};
-                HBRUSH hFl = CreateSolidBrush(static_cast<COLORREF>(bufCol));
-                FillRect(mem, &rFl, hFl);
-                DeleteObject(hFl);
-            }
-        }
-
         // Fixed Slot 1 numeric ms (right-aligned inside 172..224 -> zero shift on 0.0 vs 14.2 vs 100.0)
         wchar_t msBuf[24]{};
         swprintf_s(msBuf, L"%.1fms", st.bufferMs);
@@ -4353,6 +4566,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             if (newDpi >= 96) {
                 app->dpi = newDpi;
                 app->headerCache.invalidateForDpi();
+                app->sensorCache.invalidateForDpi();
                 app->trackbarCache.invalidateForDpi();
                 const RECT* suggested = reinterpret_cast<const RECT*>(lParam);
                 applyAdaptiveLayout(*app, true, suggested);
@@ -4693,7 +4907,13 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 invalidateHeaderArea(*app);
             }
             if (app->currentLayout.showSensorPanel) {
-                app->lastSensorLive = app->engine.getSensorLiveSnapshot();
+                const nomi::SensorPollAction pollAction = app->sensorPollGate.evaluate(
+                    app->lastSensorStreamSent, app->lastStatus.connected, app->engine.sensorLiveSequence());
+                if (pollAction == nomi::SensorPollAction::FetchSnapshot) {
+                    app->lastSensorLive = app->engine.getSensorLiveSnapshot();
+                } else if (pollAction == nomi::SensorPollAction::ClearSnapshot) {
+                    app->lastSensorLive = nomi::SensorLiveSnapshot{};
+                }
                 const nomi::SensorVisualKey sk = nomi::computeSensorVisualKey(
                     app->lastStatus.connected, app->lastSensorLive, app->config.roomEqGainsDb.data(), nowMs);
                 if (app->sensorDirty.shouldRepaint(sk)) {
@@ -5541,6 +5761,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow) 
     if (actualDpi != app.dpi) {
         app.dpi = actualDpi;
         app.headerCache.invalidateForDpi();
+        app.sensorCache.invalidateForDpi();
         app.trackbarCache.invalidateForDpi();
         updateControlFontsForDpi(app, app.dpi);
         app.layoutDpi = app.dpi;
@@ -5633,6 +5854,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow) 
 
     g_app = nullptr;
     app.headerCache.release();
+    app.sensorCache.release();
     app.trackbarCache.release();
     app.headerStaticGdi.release();
     app.headerGdi.release();
