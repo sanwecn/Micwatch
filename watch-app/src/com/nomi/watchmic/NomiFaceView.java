@@ -146,6 +146,7 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
     private volatile boolean hudShowBar = false;
     private volatile long hudStartTime = 0L;
     private volatile long hudExpireTime = 0L;
+    private volatile long deskAlertUntilMs;
 
     // Contextual bottom gesture hint (single-tap or one-time onboarding after wave-hello)
     private volatile long gestureHintStartTime = 0L;
@@ -525,28 +526,26 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
             this.waveHelloEndMs = now + WAVE_HELLO_DURATION_MS;
             this.activeExpr = EXPR_HAPPY;
             this.exprStartMs = now;
-            this.exprDurationMs = 3400L;
             this.nextExprMs = now + 7500L;
             this.eyeSquashVel = 3.2f;
         } else if (kind == Protocol.DESK_ALERT_ERROR) {
             this.activeExpr = EXPR_CURIOUS;
             this.exprStartMs = now;
-            this.exprDurationMs = 3400L;
             this.nextExprMs = now + 7500L;
             this.eyeSquashVel = -2.4f;
         } else if (kind == Protocol.DESK_ALERT_DOOR) {
             this.activeExpr = EXPR_CURIOUS;
             this.exprStartMs = now;
-            this.exprDurationMs = 3600L;
             this.nextExprMs = now + 7500L;
             this.eyeSquashVel = 3.6f;
         } else {
             this.activeExpr = EXPR_WINK;
             this.exprStartMs = now;
-            this.exprDurationMs = 2600L;
             this.nextExprMs = now + 6500L;
             this.eyeSquashVel = 2.2f;
         }
+        this.exprDurationMs = 3600L;
+        this.deskAlertUntilMs = now + exprDurationMs;
         wakeUp();
     }
 
@@ -805,7 +804,10 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
     }
 
     private void stepAnimation() {
-        long now = SystemClock.uptimeMillis();
+        stepAnimationAt(SystemClock.uptimeMillis());
+    }
+
+    void stepAnimationAt(long now) {
         float dt = Math.min(0.10f, Math.max(0.004f, (now - lastFrameMs) / 1000f));
         lastFrameMs = now;
 
@@ -866,11 +868,12 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
         sleepBlend = approach(sleepBlend, shouldSleep ? 1f : 0f, dt, shouldSleep ? 1.1f : 6.5f);
 
         // Idle micro-expression scheduler (only in calm connected idle)
-        boolean canExpress = connected && !muted && !isAudioActive && !isWaving
-                && !shouldSleep && now > hudExpireTime;
+        boolean deskAlertActive = now < deskAlertUntilMs && hudExpireTime == deskAlertUntilMs;
+        boolean canExpress = deskAlertActive || (connected && !muted && !isAudioActive && !isWaving
+                && !shouldSleep && now > hudExpireTime);
         if (!canExpress) {
             activeExpr = EXPR_NONE;
-        } else if (activeExpr == EXPR_NONE && now >= nextExprMs) {
+        } else if (!deskAlertActive && activeExpr == EXPR_NONE && now >= nextExprMs) {
             // Cycle cleanly through NIO NOMI's signature micro-expressions
             int[] pool = new int[]{EXPR_HAPPY, EXPR_CURIOUS, EXPR_WINK, EXPR_YAWN};
             activeExpr = pool[exprCounter % pool.length];
