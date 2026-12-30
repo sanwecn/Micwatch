@@ -50,7 +50,7 @@
 > 2. **USB 一次插线自动同步**：将手表插一次 USB 底座连接，即可通过安全通道自动同步随机 256-bit Wi-Fi 密钥，后续切至 Wi-Fi 无需手动输入配对码。
 
 - **`NomiWatchMic.exe`**（`593 KB`）：Windows 原生 C++20 单文件绿软，无需 Python / 运行库，双击即用（支持 `--minimized` 静默托盘自启、PerMonitorV2 高分屏深色界面、WASAPI 设备热插拔、Wi-Fi AES-256-GCM 加密与 DPAPI 密钥管理、三档缓冲预设与丢帧统计、本机试音监听、防啸叫门控与一键导出诊断报告）。
-- **`NomiWatchMic.apk`**（`84.5 KB`）：小米手表 / Wear OS (API 26+) 安装包，内置 **NOMI** 与 **Bloub 云朵** 双皮肤、圆/方表盘适配、手势提示与错误恢复覆盖层、USB 抽象套接字鉴权、Wi-Fi AES-256-GCM 加密与 Keystore 密钥存储、无线省电门控及「仅 USB 底座 / 用户设置常亮」策略，通过 `adb install -r NomiWatchMic.apk` 一键装入。
+- **`NomiWatchMic.apk`**（`84.5 KB`）：小米手表 / Wear OS (API 26+) 安装包，内置 **NOMI** 与 **Bloub 云朵** 双皮肤、圆/方表盘适配、手势提示与错误恢复覆盖层、USB 抽象套接字鉴权、Wi-Fi AES-256-GCM 加密与 Keystore 密钥存储、无线省电门控及「仅 USB 底座 / 用户设置常亮」策略。将 `NomiWatchMic.apk` 放在 `NomiWatchMic.exe` 同目录（或点击弹窗选择 APK）后，插上 USB 底座即可在 Windows 伴侣顶部引导栏点击 **「安装手表端」** 一键完成安装、授予录音权限并启动，也支持手动执行 `adb install -r NomiWatchMic.apk`。
 
 ### 首次运行前置条件（Windows）
 - **虚拟声卡 VB-Cable（必需）**：下载并安装免费的 [VB-Cable](https://vb-audio.com/Cable/)（解压后以管理员身份运行 `VBCABLE_Setup_x64.exe`），用于将手表拾音安全路由为系统虚拟麦克风 **`CABLE Output (VB-Audio Virtual Cable)`**。未安装时，`NomiWatchMic.exe` 会自动暂停扬声器输出以防止啸叫，并在主窗口顶部提供一键下载与重新检测引导。
@@ -190,6 +190,13 @@ Micwatch/
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File watch-app/build.ps1
+```
+
+将手表连接 USB 底座并打开 Windows 伴侣 `NomiWatchMic.exe` 后，若检测到手表尚未安装 `com.nomi.watchmic`，顶部「环境准备」引导栏会自动显示 **「安装手表端」** 按钮：点击即可自动识别同目录 `NomiWatchMic.apk`（或弹窗选择 APK 文件），在后台一键完成安装、授予 `RECORD_AUDIO` 权限并启动手表应用。
+
+如需手动通过命令行安装（备选）：
+
+```powershell
 adb install -r watch-app/build/NomiWatchMic.apk
 adb shell pm grant com.nomi.watchmic android.permission.RECORD_AUDIO
 ```

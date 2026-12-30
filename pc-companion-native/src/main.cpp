@@ -16,6 +16,7 @@
 #include "ui_timer_policy.hpp"
 
 #include <commctrl.h>
+#include <commdlg.h>
 #include <dbt.h>
 #include <dwmapi.h>
 #include <objidl.h>
@@ -88,6 +89,7 @@ enum ControlIds : int {
     ID_BTN_WIFI_PAIR_REFRESH = 134,
     ID_BTN_WIFI_PAIR_CONFIRM = 135,
     ID_BTN_WIFI_MISMATCH_USB = 136,
+    ID_BTN_SETUP_INSTALL_APK = 137,
     ID_TRAY_SHOW = 201,
     ID_TRAY_MUTE = 202,
     ID_TRAY_EXIT = 203,
@@ -906,6 +908,8 @@ struct AppState {
     bool bannerCollapsed = false;
     bool bannerCollapseUserOverride = false;
     bool lastBannerUsbPresent = false;
+    bool lastBannerWatchAppInstalling = false;
+    std::wstring lastBannerWatchAppError;
     nomi::WindowLayout currentLayout;
 
     // Controls metadata (for font & DPI updates)
@@ -913,7 +917,9 @@ struct AppState {
 
     // Setup banner buttons
     HWND btnSetupToggle = nullptr, btnSetupRecheck = nullptr, btnSetupVbCable = nullptr, btnSetupAdb = nullptr,
-         btnSetupWifi = nullptr;
+         btnSetupWifi = nullptr, btnSetupInstallApk = nullptr;
+    int lastBtnSetupInstallEnabled = -1;
+    std::wstring lastBtnSetupInstallText;
 
     // Mode controls
     HWND lblModeTitle = nullptr;
@@ -1599,8 +1605,10 @@ void applyAdaptiveLayout(AppState& app, bool force = false, const RECT* dpiSugge
     const int nonClientH = (ncProbe.bottom - ncProbe.top) - 100;
     const int maxClientH = nomi::computeMaxClientHeightLogical(workArea.bottom - workArea.top, nonClientH, app.dpi);
 
-    const nomi::SetupBannerState expandedBanner =
-        nomi::computeSetupBannerState(app.config.mode, app.lastStatus.vbcableFound, app.lastStatus.adbMissing, false);
+    const bool watchAppMissingForBanner =
+        app.lastStatus.adbReachable && app.lastStatus.hasOnlineUsbDevice && app.lastStatus.watchAppMissing;
+    const nomi::SetupBannerState expandedBanner = nomi::computeSetupBannerState(
+        app.config.mode, app.lastStatus.vbcableFound, app.lastStatus.adbMissing, false, watchAppMissingForBanner);
     if (!expandedBanner.visible) {
         app.bannerCollapseUserOverride = false;
         app.bannerCollapsed = false;
@@ -1608,17 +1616,23 @@ void applyAdaptiveLayout(AppState& app, bool force = false, const RECT* dpiSugge
         app.bannerCollapsed = nomi::shouldDefaultBannerCollapsed(app.config.mode, duplex, expandedBanner, maxClientH,
                                                                  monitorEnabled, wifiPaired, wifiMismatch);
     }
-    const nomi::SetupBannerState nextBanner = nomi::computeSetupBannerState(
-        app.config.mode, app.lastStatus.vbcableFound, app.lastStatus.adbMissing, app.bannerCollapsed);
+    const nomi::SetupBannerState nextBanner =
+        nomi::computeSetupBannerState(app.config.mode, app.lastStatus.vbcableFound, app.lastStatus.adbMissing,
+                                      app.bannerCollapsed, watchAppMissingForBanner);
 
     bool usbPresentChanged = nextBanner.needAdb && (app.lastStatus.usbHardwarePresent != app.lastBannerUsbPresent);
+    bool watchAppBannerTextChanged =
+        nextBanner.needWatchApp && (app.lastStatus.watchAppInstalling != app.lastBannerWatchAppInstalling ||
+                                    app.lastStatus.watchAppInstallError != app.lastBannerWatchAppError);
     bool dpiChanged = (app.layoutDpi != app.dpi);
 
     if (!force && app.layoutInitialized && !dpiChanged && app.layoutMode == app.config.mode &&
         app.layoutDuplexActive == duplex && app.layoutMonitorEnabled == monitorEnabled &&
         app.layoutWifiPaired == wifiPaired && app.layoutWifiMismatch == wifiMismatch && app.bannerState == nextBanner) {
-        if (usbPresentChanged && app.uiVisible && !IsIconic(app.hwnd)) {
+        if ((usbPresentChanged || watchAppBannerTextChanged) && app.uiVisible && !IsIconic(app.hwnd)) {
             app.lastBannerUsbPresent = app.lastStatus.usbHardwarePresent;
+            app.lastBannerWatchAppInstalling = app.lastStatus.watchAppInstalling;
+            app.lastBannerWatchAppError = app.lastStatus.watchAppInstallError;
             RECT rBanner{scaleDpi(14, app.dpi), scaleDpi(app.currentLayout.bannerTop, app.dpi),
                          scaleDpi(nomi::kClientWidth - 14, app.dpi),
                          scaleDpi(app.currentLayout.bannerTop + app.currentLayout.bannerHeight, app.dpi)};
@@ -1638,6 +1652,8 @@ void applyAdaptiveLayout(AppState& app, bool force = false, const RECT* dpiSugge
     app.layoutMonitorEnabled = monitorEnabled;
     app.bannerState = nextBanner;
     app.lastBannerUsbPresent = app.lastStatus.usbHardwarePresent;
+    app.lastBannerWatchAppInstalling = app.lastStatus.watchAppInstalling;
+    app.lastBannerWatchAppError = app.lastStatus.watchAppInstallError;
     app.currentLayout = layout;
     app.headerDirty.reset();
 
@@ -1667,6 +1683,9 @@ void applyAdaptiveLayout(AppState& app, bool force = false, const RECT* dpiSugge
         if (!layout.showBannerAdb) {
             hidingFocused = hidingFocused || isWindowOrChildFocused(app.btnSetupAdb, focused) ||
                             isWindowOrChildFocused(app.btnSetupWifi, focused);
+        }
+        if (!layout.showBannerWatchApp) {
+            hidingFocused = hidingFocused || isWindowOrChildFocused(app.btnSetupInstallApk, focused);
         }
         if (!layout.showBt) {
             hidingFocused = hidingFocused || isWindowOrChildFocused(app.cbBt, focused) ||
@@ -1739,6 +1758,7 @@ void applyAdaptiveLayout(AppState& app, bool force = false, const RECT* dpiSugge
     place(app.btnSetupVbCable, layout.btnSetupVbCable, layout.showBannerVbCable);
     place(app.btnSetupAdb, layout.btnSetupAdb, layout.showBannerAdb);
     place(app.btnSetupWifi, layout.btnSetupWifi, layout.showBannerAdb);
+    place(app.btnSetupInstallApk, layout.btnSetupInstallApk, layout.showBannerWatchApp);
 
     place(app.lblModeTitle, layout.lblModeTitle, true);
     place(app.rbAuto, layout.rbAuto, true);
@@ -1921,6 +1941,21 @@ void syncUiFromStatus(AppState& app, bool invalidateIfVisible) {
         if (app.lastBtnMuteText != wantText) {
             app.lastBtnMuteText = wantText;
             SetWindowTextW(app.btnMute, wantText.c_str());
+        }
+    }
+
+    // Watch APK installer button enabled state & label
+    if (app.btnSetupInstallApk) {
+        const int wantEnabled = st.watchAppInstalling ? 0 : 1;
+        if (app.lastBtnSetupInstallEnabled != wantEnabled) {
+            app.lastBtnSetupInstallEnabled = wantEnabled;
+            EnableWindow(app.btnSetupInstallApk, st.watchAppInstalling ? FALSE : TRUE);
+        }
+        const std::wstring wantText =
+            st.watchAppInstalling ? L"安装中..." : (!st.watchAppInstallError.empty() ? L"重试安装" : L"安装手表端");
+        if (app.lastBtnSetupInstallText != wantText) {
+            app.lastBtnSetupInstallText = wantText;
+            SetWindowTextW(app.btnSetupInstallApk, wantText.c_str());
         }
     }
 
@@ -2505,9 +2540,9 @@ void drawSetupBanner(HDC hdc, const RECT& rc, AppState& app) {
             SelectObject(mem, penSep);
             MoveToEx(mem, left + 1, hdrH, nullptr);
             LineTo(mem, right - 1, hdrH);
-            if (app.bannerState.needVbCable && app.bannerState.needAdb) {
-                MoveToEx(mem, left + scaleDpi(10, dpi), hdrH + rowH, nullptr);
-                LineTo(mem, right - scaleDpi(10, dpi), hdrH + rowH);
+            for (int i = 1; i < app.bannerState.missingCount; ++i) {
+                MoveToEx(mem, left + scaleDpi(10, dpi), hdrH + i * rowH, nullptr);
+                LineTo(mem, right - scaleDpi(10, dpi), hdrH + i * rowH);
             }
         }
 
@@ -2582,6 +2617,21 @@ void drawSetupBanner(HDC hdc, const RECT& rc, AppState& app) {
                                                                   : L"USB 模式需要 Platform-Tools，或直接改用 Wi-Fi";
         RECT rSub{left + scaleDpi(12, dpi), rowY + scaleDpi(25, dpi), scaleDpi(304, dpi), rowY + scaleDpi(42, dpi)};
         DrawTextW(mem, adbSub, -1, &rSub, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        rowY += rowH;
+    }
+
+    if (app.bannerState.needWatchApp) {
+        drawTaggedLine(left + scaleDpi(12, dpi), rowY + scaleDpi(6, dpi), scaleDpi(356, dpi), L"手表端应用 · ",
+                       app.lastStatus.watchAppInstalling ? L"安装中" : L"未安装", L" (USB 一键)");
+        SelectObject(mem, app.hFontSmall);
+        const bool hasInstallErr = !app.lastStatus.watchAppInstalling && !app.lastStatus.watchAppInstallError.empty();
+        SetTextColor(mem, static_cast<COLORREF>(hasInstallErr ? theme.err : theme.subText));
+        const wchar_t* watchSub = app.lastStatus.watchAppInstalling
+                                      ? L"正在安装 APK、授予录音权限并启动手表应用..."
+                                      : (hasInstallErr ? app.lastStatus.watchAppInstallError.c_str()
+                                                       : L"自动安装 NomiWatchMic.apk、授权录音并启动");
+        RECT rSub{left + scaleDpi(12, dpi), rowY + scaleDpi(25, dpi), scaleDpi(356, dpi), rowY + scaleDpi(42, dpi)};
+        DrawTextW(mem, watchSub, -1, &rSub, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
     }
 
     BitBlt(hdc, 0, top, w, h, mem, 0, 0, SRCCOPY);
@@ -2650,6 +2700,8 @@ void createUiControls(HWND hwnd, AppState& app) {
     app.btnSetupAdb = mkButton(ID_BTN_SETUP_ADB, L"获取 ADB", WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON, FontKind::Small);
     app.btnSetupWifi =
         mkButton(ID_BTN_SETUP_WIFI, L"改用 Wi-Fi", WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON, FontKind::Small);
+    app.btnSetupInstallApk =
+        mkButton(ID_BTN_SETUP_INSTALL_APK, L"安装手表端", WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON, FontKind::Small);
 
     // Mode Section
     app.lblModeTitle = mkLabel(L"连接模式", FontKind::Bold);
@@ -3450,6 +3502,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 case ID_BTN_SETUP_VBCABLE:
                 case ID_BTN_SETUP_ADB:
                 case ID_BTN_SETUP_WIFI:
+                case ID_BTN_SETUP_INSTALL_APK:
                     if (cd->dwDrawStage == CDDS_PREPAINT) {
                         return drawCustomPushButton(*cd, *app, true, ButtonSurface::BannerBody);
                     }
@@ -3857,6 +3910,46 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 SendMessageW(app->edWifiPairCode, EM_SETSEL, 0, -1);
             }
             break;
+
+        case ID_BTN_SETUP_INSTALL_APK: {
+            if (app->lastStatus.watchAppInstalling) {
+                break;
+            }
+            std::wstring apkPath;
+            wchar_t exePath[MAX_PATH]{};
+            if (GetModuleFileNameW(nullptr, exePath, MAX_PATH) > 0) {
+                std::wstring dir(exePath);
+                size_t slash = dir.find_last_of(L"\\/");
+                if (slash != std::wstring::npos) {
+                    dir.resize(slash);
+                    const std::wstring siblingApk = dir + L"\\NomiWatchMic.apk";
+                    DWORD attrs = GetFileAttributesW(siblingApk.c_str());
+                    if (attrs != INVALID_FILE_ATTRIBUTES && !(attrs & FILE_ATTRIBUTE_DIRECTORY)) {
+                        apkPath = siblingApk;
+                    }
+                }
+            }
+            if (apkPath.empty()) {
+                wchar_t fileBuf[MAX_PATH * 4]{};
+                OPENFILENAMEW ofn{};
+                ofn.lStructSize = sizeof(ofn);
+                ofn.hwndOwner = hwnd;
+                ofn.lpstrFilter = L"Android APK (*.apk)\0*.apk\0所有文件 (*.*)\0*.*\0";
+                ofn.lpstrFile = fileBuf;
+                ofn.nMaxFile = static_cast<DWORD>(sizeof(fileBuf) / sizeof(fileBuf[0]));
+                ofn.lpstrTitle = L"选择手表端 NomiWatchMic.apk";
+                ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+                if (!GetOpenFileNameW(&ofn)) {
+                    break;
+                }
+                apkPath = fileBuf;
+            }
+            if (!apkPath.empty()) {
+                app->engine.installWatchApk(apkPath);
+                syncUiFromStatus(*app, true);
+            }
+            break;
+        }
 
         case ID_BTN_EXPORT_DIAG:
         case ID_TRAY_EXPORT_DIAG:

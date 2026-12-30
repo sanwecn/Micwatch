@@ -22,6 +22,7 @@ constexpr wchar_t kOutputPausedPlaceholder[] = L"(未安装 VB-Cable，输出已
 struct SetupBannerState {
     bool needVbCable = false;
     bool needAdb = false;
+    bool needWatchApp = false;
     int missingCount = 0;
     bool visible = false;
     bool collapsed = false;
@@ -36,11 +37,12 @@ inline bool modeRequiresAdb(ModePref mode) {
 }
 
 inline SetupBannerState computeSetupBannerState(ModePref mode, bool vbCableFound, bool adbMissing,
-                                                bool collapsed = false) {
+                                                bool collapsed = false, bool watchAppMissing = false) {
     SetupBannerState st;
     st.needVbCable = !vbCableFound;
     st.needAdb = adbMissing && modeRequiresAdb(mode);
-    st.missingCount = (st.needVbCable ? 1 : 0) + (st.needAdb ? 1 : 0);
+    st.needWatchApp = watchAppMissing && !adbMissing && modeRequiresAdb(mode);
+    st.missingCount = (st.needVbCable ? 1 : 0) + (st.needAdb ? 1 : 0) + (st.needWatchApp ? 1 : 0);
     st.visible = (st.missingCount > 0);
     if (st.visible) {
         st.collapsed = collapsed;
@@ -115,7 +117,8 @@ inline int resolveAutoRefreshOutputSelection(const std::vector<AudioDeviceInfo>&
 }
 
 inline std::wstring formatDisconnectedDetail(ModePref mode, bool adbReachable, bool adbMissing, bool usbHardwarePresent,
-                                             const std::wstring& firstOnlineSerial, const std::wstring& usbDiagState) {
+                                             const std::wstring& firstOnlineSerial, const std::wstring& usbDiagState,
+                                             bool watchAppMissing = false, bool watchAppInstalling = false) {
     if (mode == ModePref::Usb) {
         if (!adbReachable) {
             if (adbMissing) {
@@ -127,6 +130,12 @@ inline std::wstring formatDisconnectedDetail(ModePref mode, bool adbReachable, b
             return L"正在拉起 ADB 服务 (127.0.0.1:5037)...";
         }
         if (!firstOnlineSerial.empty()) {
+            if (watchAppInstalling) {
+                return L"正在为 USB 手表 (" + firstOnlineSerial + L") 安装应用...";
+            }
+            if (watchAppMissing) {
+                return L"已识别 USB (" + firstOnlineSerial + L")，未检测到手表应用，请点击上方安装";
+            }
             return L"已识别 USB (" + firstOnlineSerial + L")，等待手表进入 USB 模式...";
         }
         if (!usbDiagState.empty()) {
@@ -146,6 +155,12 @@ inline std::wstring formatDisconnectedDetail(ModePref mode, bool adbReachable, b
 
     // ModePref::Auto
     if (!firstOnlineSerial.empty()) {
+        if (watchAppInstalling) {
+            return L"正在为 USB 手表 (" + firstOnlineSerial + L") 安装应用...";
+        }
+        if (watchAppMissing) {
+            return L"已识别 USB (" + firstOnlineSerial + L")，未检测到手表应用 · 监听 Wi-Fi...";
+        }
         return L"已识别 USB (" + firstOnlineSerial + L") · 监听 USB / Wi-Fi...";
     }
     if (!adbReachable && adbMissing && usbHardwarePresent) {

@@ -37,6 +37,7 @@ struct WindowLayout {
     bool bannerCollapsed = false;
     bool showBannerVbCable = false;
     bool showBannerAdb = false;
+    bool showBannerWatchApp = false;
     bool showBt = false;
     bool showWifi = false;
     bool showWifiPairedControls = false;
@@ -59,6 +60,7 @@ struct WindowLayout {
     UiRect btnSetupVbCable;
     UiRect btnSetupAdb;
     UiRect btnSetupWifi;
+    UiRect btnSetupInstallApk;
 
     // Mode section
     UiRect lblModeTitle;
@@ -190,6 +192,7 @@ inline WindowLayout computeWindowLayout(ModePref mode, bool duplexActive,
     lo.bannerCollapsed = banner.visible && banner.collapsed;
     lo.showBannerVbCable = banner.visible && !banner.collapsed && banner.needVbCable;
     lo.showBannerAdb = banner.visible && !banner.collapsed && banner.needAdb;
+    lo.showBannerWatchApp = banner.visible && !banner.collapsed && banner.needWatchApp;
     lo.showBt = shouldShowBluetoothRow(mode);
     lo.showWifi = shouldShowWifiControls(mode);
     lo.showWifiPairedControls = lo.showWifi && wifiPaired;
@@ -219,6 +222,10 @@ inline WindowLayout computeWindowLayout(ModePref mode, bool duplexActive,
         if (lo.showBannerAdb) {
             lo.btnSetupAdb = {310, rowY + 10, 74, 26};
             lo.btnSetupWifi = {390, rowY + 10, 74, 26};
+            rowY += kSetupBannerRowHeight;
+        }
+        if (lo.showBannerWatchApp) {
+            lo.btnSetupInstallApk = {364, rowY + 10, 100, 26};
         }
 
         y = lo.bannerTop + lo.bannerHeight + kSetupBannerGapBelow;
@@ -335,7 +342,7 @@ inline bool shouldDefaultBannerCollapsed(ModePref mode, bool duplexActive, const
         return false;
     }
     const SetupBannerState expanded =
-        computeSetupBannerState(mode, !banner.needVbCable, banner.needAdb, /*collapsed=*/false);
+        computeSetupBannerState(mode, !banner.needVbCable, banner.needAdb, /*collapsed=*/false, banner.needWatchApp);
     const WindowLayout expandedLayout =
         computeWindowLayout(mode, duplexActive, expanded, localMonitorEnabled, wifiPaired, showWifiMismatch);
     return expandedLayout.clientHeight > maxClientHeight;
@@ -538,6 +545,8 @@ struct StatusCopyInput {
     bool adbMissing = false;
     bool usbHardwarePresent = false;
     bool hasUsbDevice = false;
+    bool watchAppMissing = false;
+    bool watchAppInstalling = false;
     std::wstring activeUsbSerial;
     std::wstring firstUsbSerial;
     std::wstring usbDiagState;
@@ -604,7 +613,13 @@ inline void populatePlainStatusCopy(const StatusCopyInput& in, EngineStatus& st)
                 st.diagnosticDetail = L"usb-bridge-starting";
             }
         } else if (in.hasUsbDevice) {
-            st.detail = L"已检测到 USB 手表，等待进入 USB 模式...";
+            if (in.watchAppInstalling) {
+                st.detail = L"正在向 USB 手表安装应用...";
+            } else if (in.watchAppMissing) {
+                st.detail = L"已检测到 USB 手表，尚未安装手表应用";
+            } else {
+                st.detail = L"已检测到 USB 手表，等待进入 USB 模式...";
+            }
             st.diagnosticDetail = in.firstUsbSerial;
         } else if (!in.usbDiagState.empty()) {
             st.detail = in.usbDiagState;
@@ -634,7 +649,13 @@ inline void populatePlainStatusCopy(const StatusCopyInput& in, EngineStatus& st)
         st.detail = L"等待蓝牙手表连接...";
     } else {
         if (in.hasUsbDevice) {
-            st.detail = L"已检测到 USB 手表 · 监听 USB / Wi-Fi...";
+            if (in.watchAppInstalling) {
+                st.detail = L"正在向 USB 手表安装应用...";
+            } else if (in.watchAppMissing) {
+                st.detail = L"已检测到 USB 手表，尚未安装手表应用 · 监听 Wi-Fi...";
+            } else {
+                st.detail = L"已检测到 USB 手表 · 监听 USB / Wi-Fi...";
+            }
             st.diagnosticDetail = in.firstUsbSerial;
         } else if (!in.adbReachable && in.adbMissing && in.usbHardwarePresent) {
             st.detail = L"检测到 USB 底座，但未找到 adb.exe (可改用 Wi-Fi)";

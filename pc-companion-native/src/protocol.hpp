@@ -145,6 +145,10 @@ struct EngineStatus {
     bool adbReachable = false;
     bool adbMissing = false;
     bool usbHardwarePresent = false;
+    bool hasOnlineUsbDevice = false;
+    bool watchAppMissing = false;
+    bool watchAppInstalling = false;
+    std::wstring watchAppInstallError;
     bool outputPaused = false;
     bool localMonitorActive = false;
     bool localMonitorSuppressed = false;
