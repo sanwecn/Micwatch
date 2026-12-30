@@ -75,6 +75,21 @@ Requires JDK 17+ (`javac --release 8`, `jar`, `keytool`) and Android SDK (`platf
   powershell -ExecutionPolicy Bypass -File watch-app/build.ps1 -Release
   ```
 
+### 5. Lint & Static Analysis
+
+Run all repository hooks (formatting, LF line endings, YAML/XML/TOML validation, GitHub Actions SHA pinning, `clang-format`, and `cppcheck`) with `pre-commit` (requires `cppcheck` installed on your system):
+
+```bash
+pre-commit run --all-files --show-diff-on-failure
+```
+
+To run the C++ formatting or static analysis checks standalone (matching `.pre-commit-config.yaml`):
+
+```bash
+clang-format --dry-run --Werror --style=file pc-companion-native/src/*.cpp pc-companion-native/src/*.hpp pc-companion-native/tests/*.cpp
+cppcheck --enable=warning,style,performance,portability --std=c++20 --error-exitcode=1 pc-companion-native/src/
+```
+
 ## Release Process
 
 `watch-app/AndroidManifest.xml` is the single source of truth for `android:versionCode` and `android:versionName`. Pushing a git tag `vX.Y.Z` matching `android:versionName` triggers `.github/workflows/release.yml`, which runs a fast `ubuntu-latest` `preflight` job before building, signing, generating `SHA256SUMS.txt`, attesting SLSA provenance, and publishing the GitHub Release.

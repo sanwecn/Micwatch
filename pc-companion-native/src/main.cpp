@@ -86,6 +86,7 @@ enum ControlIds : int {
     ID_EDIT_WIFI_PAIR_CODE = 133,
     ID_BTN_WIFI_PAIR_REFRESH = 134,
     ID_BTN_WIFI_PAIR_CONFIRM = 135,
+    ID_BTN_WIFI_MISMATCH_USB = 136,
     ID_TRAY_SHOW = 201,
     ID_TRAY_MUTE = 202,
     ID_TRAY_EXIT = 203,
@@ -794,6 +795,7 @@ struct AppState {
     nomi::ModePref layoutMode = nomi::ModePref::Auto;
     bool layoutDuplexActive = false;
     bool layoutWifiPaired = false;
+    bool layoutWifiMismatch = false;
     bool layoutMonitorEnabled = false;
     nomi::SetupBannerState bannerState;
     bool bannerCollapsed = false;
@@ -822,10 +824,16 @@ struct AppState {
     HWND lblWifiBind = nullptr, cbWifiBind = nullptr;
     HWND lblWifiPair = nullptr, lblWifiPairStatus = nullptr;
     HWND btnWifiRotateKey = nullptr, btnWifiUnpair = nullptr;
+    HWND btnWifiMismatchUsb = nullptr;
     HWND edWifiPairCode = nullptr, btnWifiPairRefresh = nullptr, btnWifiPairConfirm = nullptr;
     std::wstring pendingWifiPairingCodeDisplay;
     std::wstring lastWifiPairStatusText;
+    bool lastWifiPairPendingHighlight = false;
+    int lastBtnWifiRotateEnabled = -1;
     int lastBtnWifiUnpairEnabled = -1;
+    std::wstring lastBtnWifiRotateText;
+    std::wstring lastBtnWifiUnpairText;
+    nomi::WifiKeyConfirmState wifiKeyConfirm;
 
     // Audio controls
     HWND lblAudioTitle = nullptr;
@@ -1387,6 +1395,7 @@ void applyAdaptiveLayout(AppState& app, bool force = false, const RECT* dpiSugge
     if (!app.hwnd) return;
     const bool duplex = app.lastStatus.duplexActive;
     const bool wifiPaired = app.lastStatus.wifiPaired;
+    const bool wifiMismatch = app.lastStatus.wifiKeyMismatch;
     const bool monitorEnabled = isLocalMonitorChecked(app);
 
     const DWORD style = static_cast<DWORD>(GetWindowLongPtrW(app.hwnd, GWL_STYLE));
@@ -1403,8 +1412,8 @@ void applyAdaptiveLayout(AppState& app, bool force = false, const RECT* dpiSugge
         app.bannerCollapseUserOverride = false;
         app.bannerCollapsed = false;
     } else if (!app.bannerCollapseUserOverride) {
-        app.bannerCollapsed =
-            nomi::shouldDefaultBannerCollapsed(app.config.mode, duplex, expandedBanner, maxClientH, monitorEnabled);
+        app.bannerCollapsed = nomi::shouldDefaultBannerCollapsed(app.config.mode, duplex, expandedBanner, maxClientH,
+                                                                 monitorEnabled, wifiPaired, wifiMismatch);
     }
     const nomi::SetupBannerState nextBanner = nomi::computeSetupBannerState(
         app.config.mode, app.lastStatus.vbcableFound, app.lastStatus.adbMissing, app.bannerCollapsed);
@@ -1414,7 +1423,7 @@ void applyAdaptiveLayout(AppState& app, bool force = false, const RECT* dpiSugge
 
     if (!force && app.layoutInitialized && !dpiChanged && app.layoutMode == app.config.mode &&
         app.layoutDuplexActive == duplex && app.layoutMonitorEnabled == monitorEnabled &&
-        app.layoutWifiPaired == wifiPaired && app.bannerState == nextBanner) {
+        app.layoutWifiPaired == wifiPaired && app.layoutWifiMismatch == wifiMismatch && app.bannerState == nextBanner) {
         if (usbPresentChanged && app.uiVisible && !IsIconic(app.hwnd)) {
             app.lastBannerUsbPresent = app.lastStatus.usbHardwarePresent;
             RECT rBanner{scaleDpi(14, app.dpi), scaleDpi(app.currentLayout.bannerTop, app.dpi),
@@ -1426,12 +1435,13 @@ void applyAdaptiveLayout(AppState& app, bool force = false, const RECT* dpiSugge
     }
 
     const nomi::WindowLayout layout =
-        nomi::computeWindowLayout(app.config.mode, duplex, nextBanner, monitorEnabled, wifiPaired);
+        nomi::computeWindowLayout(app.config.mode, duplex, nextBanner, monitorEnabled, wifiPaired, wifiMismatch);
     app.layoutInitialized = true;
     app.layoutDpi = app.dpi;
     app.layoutMode = app.config.mode;
     app.layoutDuplexActive = duplex;
     app.layoutWifiPaired = wifiPaired;
+    app.layoutWifiMismatch = wifiMismatch;
     app.layoutMonitorEnabled = monitorEnabled;
     app.bannerState = nextBanner;
     app.lastBannerUsbPresent = app.lastStatus.usbHardwarePresent;
@@ -1478,6 +1488,9 @@ void applyAdaptiveLayout(AppState& app, bool force = false, const RECT* dpiSugge
         if (!layout.showWifiPairedControls) {
             hidingFocused = hidingFocused || isWindowOrChildFocused(app.btnWifiRotateKey, focused) ||
                             isWindowOrChildFocused(app.btnWifiUnpair, focused);
+        }
+        if (!layout.showWifiMismatch) {
+            hidingFocused = hidingFocused || isWindowOrChildFocused(app.btnWifiMismatchUsb, focused);
         }
         if (!layout.showWifiUnpairedControls) {
             hidingFocused = hidingFocused || isWindowOrChildFocused(app.edWifiPairCode, focused) ||
@@ -1555,6 +1568,7 @@ void applyAdaptiveLayout(AppState& app, bool force = false, const RECT* dpiSugge
     place(app.lblWifiPairStatus, layout.lblWifiPairStatus, layout.showWifiPairedControls);
     place(app.btnWifiRotateKey, layout.btnWifiRotateKey, layout.showWifiPairedControls);
     place(app.btnWifiUnpair, layout.btnWifiUnpair, layout.showWifiPairedControls);
+    place(app.btnWifiMismatchUsb, layout.btnWifiMismatchUsb, layout.showWifiMismatch);
     place(app.edWifiPairCode, layout.edWifiPairCode, layout.showWifiUnpairedControls);
     place(app.btnWifiPairRefresh, layout.btnWifiPairRefresh, layout.showWifiUnpairedControls);
     place(app.btnWifiPairConfirm, layout.btnWifiPairConfirm, layout.showWifiUnpairedControls);
@@ -1614,6 +1628,26 @@ void applyAdaptiveLayout(AppState& app, bool force = false, const RECT* dpiSugge
     }
 }
 
+void syncWifiKeyActionButtons(AppState& app, ULONGLONG nowMs) {
+    app.wifiKeyConfirm.expireIfNeeded(nowMs);
+    if (app.btnWifiRotateKey) {
+        std::wstring want = app.wifiKeyConfirm.buttonLabel(nomi::WifiKeyConfirmAction::RotateKey, nowMs);
+        if (app.lastBtnWifiRotateText != want) {
+            app.lastBtnWifiRotateText = want;
+            SetWindowTextW(app.btnWifiRotateKey, want.c_str());
+            InvalidateRect(app.btnWifiRotateKey, nullptr, FALSE);
+        }
+    }
+    if (app.btnWifiUnpair) {
+        std::wstring want = app.wifiKeyConfirm.buttonLabel(nomi::WifiKeyConfirmAction::Unpair, nowMs);
+        if (app.lastBtnWifiUnpairText != want) {
+            app.lastBtnWifiUnpairText = want;
+            SetWindowTextW(app.btnWifiUnpair, want.c_str());
+            InvalidateRect(app.btnWifiUnpair, nullptr, FALSE);
+        }
+    }
+}
+
 void syncUiFromStatus(AppState& app, bool invalidateIfVisible) {
     nomi::EngineStatus st = app.engine.getStatus();
     if (!app.pendingWifiPairingCodeDisplay.empty() && nomi::shouldClearPendingWifiPairingCode(st)) {
@@ -1649,13 +1683,29 @@ void syncUiFromStatus(AppState& app, bool invalidateIfVisible) {
         flashWindowOnDisconnect(app);
     }
 
-    // Wi-Fi pairing status & unpair button enabled state
+    // Wi-Fi pairing status & rotate/unpair button enabled state
+    if (!st.wifiPaired) {
+        app.wifiKeyConfirm.disarm();
+    }
     if (app.lblWifiPairStatus) {
-        std::wstring pairText =
-            nomi::formatWifiPairStatusLabel(st.wifiPaired, st.wifiKeyIdHex, app.pendingWifiPairingCodeDisplay);
+        std::wstring pairText = nomi::formatWifiPairStatusLabel(
+            st.wifiPaired, st.wifiKeyIdHex, app.pendingWifiPairingCodeDisplay, st.wifiKeySyncPending);
+        const bool pendingHighlight =
+            st.wifiPaired && st.wifiKeySyncPending && app.pendingWifiPairingCodeDisplay.empty();
+        const bool highlightChanged = (app.lastWifiPairPendingHighlight != pendingHighlight);
+        app.lastWifiPairPendingHighlight = pendingHighlight;
         if (app.lastWifiPairStatusText != pairText) {
             app.lastWifiPairStatusText = pairText;
             SetWindowTextW(app.lblWifiPairStatus, pairText.c_str());
+        } else if (highlightChanged) {
+            InvalidateRect(app.lblWifiPairStatus, nullptr, TRUE);
+        }
+    }
+    if (app.btnWifiRotateKey) {
+        const int wantRotateEnabled = st.wifiPaired ? 1 : 0;
+        if (app.lastBtnWifiRotateEnabled != wantRotateEnabled) {
+            app.lastBtnWifiRotateEnabled = wantRotateEnabled;
+            EnableWindow(app.btnWifiRotateKey, st.wifiPaired ? TRUE : FALSE);
         }
     }
     if (app.btnWifiUnpair) {
@@ -1665,6 +1715,7 @@ void syncUiFromStatus(AppState& app, bool invalidateIfVisible) {
             EnableWindow(app.btnWifiUnpair, st.wifiPaired ? TRUE : FALSE);
         }
     }
+    syncWifiKeyActionButtons(app, GetTickCount64());
 
     // Mute button enabled state & label (#60)
     if (app.btnMute) {
@@ -2419,9 +2470,11 @@ void createUiControls(HWND hwnd, AppState& app) {
     app.lblWifiPair = mkLabel(L"Wi-Fi 加密:");
     app.lblWifiPairStatus = mkLabel(L"未配对");
     app.btnWifiRotateKey =
-        mkButton(ID_BTN_WIFI_ROTATE_KEY, L"轮换密钥", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON);
+        mkButton(ID_BTN_WIFI_ROTATE_KEY, L"轮换密钥", WS_CHILD | WS_VISIBLE | WS_DISABLED | WS_TABSTOP | BS_PUSHBUTTON);
     app.btnWifiUnpair =
         mkButton(ID_BTN_WIFI_UNPAIR, L"取消配对", WS_CHILD | WS_VISIBLE | WS_DISABLED | WS_TABSTOP | BS_PUSHBUTTON);
+    app.btnWifiMismatchUsb =
+        mkButton(ID_BTN_WIFI_MISMATCH_USB, L"切到自动同步", WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON, FontKind::Small);
     app.edWifiPairCode = mkEdit(ID_EDIT_WIFI_PAIR_CODE, L"", ES_CENTER);
     SendMessageW(app.edWifiPairCode, EM_SETLIMITTEXT, 24, 0);
     SendMessageW(app.edWifiPairCode, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"6位数字配对码"));
@@ -2498,7 +2551,57 @@ void createUiControls(HWND hwnd, AppState& app) {
     app.btnTray = mkButton(ID_BTN_TRAY, L"隐藏到托盘", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON);
 }
 
-LRESULT drawCustomPushButton(const NMCUSTOMDRAW& cd, AppState& app, bool smallFont = false) {
+void drawWifiMismatchStrip(HDC hdc, AppState& app) {
+    if (!hdc || !app.currentLayout.showWifiMismatch) return;
+    const UINT dpi = app.dpi;
+    const nomi::UiRect& sr = app.currentLayout.wifiMismatchStrip;
+    int left = scaleDpi(sr.x, dpi);
+    int top = scaleDpi(sr.y, dpi);
+    int right = scaleDpi(sr.x + sr.w, dpi);
+    int bottom = scaleDpi(sr.y + sr.h, dpi);
+    if (right <= left || bottom <= top) return;
+
+    if (app.gdiplusOk) {
+        Gdiplus::Graphics gfx(hdc);
+        gfx.SetSmoothingMode(Gdiplus::SmoothingModeHighQuality);
+        gfx.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
+
+        float bx = static_cast<float>(left) + 0.5f;
+        float by = static_cast<float>(top) + 0.5f;
+        float bw = static_cast<float>(right - left) - 1.0f;
+        float bh = static_cast<float>(bottom - top) - 1.0f;
+        float br = scaleDpiF(6.0f, dpi);
+
+        Gdiplus::GraphicsPath path;
+        addRoundedRectPath(path, bx, by, bw, bh, br);
+        Gdiplus::SolidBrush bgBr(toGpColor(kColBannerHeader));
+        Gdiplus::Pen borderPen(toGpColor(kColBannerBorder), std::max(1.0f, scaleDpiF(1.0f, dpi)));
+        gfx.FillPath(&bgBr, &path);
+        gfx.DrawPath(&borderPen, &path);
+    } else {
+        HBRUSH brBg = CreateSolidBrush(kColBannerHeader);
+        HPEN penBorder = CreatePen(PS_SOLID, std::max(1, scaleDpi(1, dpi)), kColBannerBorder);
+        HGDIOBJ oldBr = SelectObject(hdc, brBg);
+        HGDIOBJ oldPen = SelectObject(hdc, penBorder);
+        int rad = scaleDpi(6, dpi);
+        RoundRect(hdc, left, top, right, bottom, rad, rad);
+        SelectObject(hdc, oldPen);
+        SelectObject(hdc, oldBr);
+        DeleteObject(penBorder);
+        DeleteObject(brBg);
+    }
+
+    int textRight = scaleDpi(app.currentLayout.btnWifiMismatchUsb.x - 8, dpi);
+    RECT rText{left + scaleDpi(10, dpi), top, std::max(left + scaleDpi(10, dpi), textRight), bottom};
+    SetBkMode(hdc, TRANSPARENT);
+    SetTextColor(hdc, kColWarn);
+    HGDIOBJ oldFont = SelectObject(hdc, app.hFontSmall);
+    DrawTextW(hdc, L"检测到手表密钥不匹配，请重新配对或插 USB 同步", -1, &rText,
+              DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    if (oldFont && oldFont != HGDI_ERROR) SelectObject(hdc, oldFont);
+}
+
+LRESULT drawCustomPushButton(const NMCUSTOMDRAW& cd, AppState& app, bool smallFont = false, bool dangerArmed = false) {
     HDC hdc = cd.hdc;
     RECT rc = cd.rc;
     const UINT dpi = app.dpi;
@@ -2512,6 +2615,11 @@ LRESULT drawCustomPushButton(const NMCUSTOMDRAW& cd, AppState& app, bool smallFo
     COLORREF borderCol =
         disabled ? kColDisabledBorder : (focused ? kColAccent : (hot ? kColBorderControl : kColBorder));
     COLORREF textCol = disabled ? kColDisabledText : kColText;
+    if (!disabled && dangerArmed) {
+        bgCol = pressed ? kColControlPressed : (hot ? RGB(42, 22, 26) : kColBg);
+        borderCol = kColErr;
+        textCol = kColErr;
+    }
 
     FillRect(hdc, &rc, app.hBrBg);
 
@@ -2859,7 +2967,12 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     case WM_CTLCOLORSTATIC: {
         if (app) {
             HDC hdc = reinterpret_cast<HDC>(wParam);
-            SetTextColor(hdc, kColText);
+            HWND ctl = reinterpret_cast<HWND>(lParam);
+            COLORREF txtCol =
+                (ctl == app->lblWifiPairStatus && app->lastStatus.wifiPaired && app->lastStatus.wifiKeySyncPending)
+                    ? kColWarn
+                    : kColText;
+            SetTextColor(hdc, txtCol);
             SetBkColor(hdc, kColBg);
             return reinterpret_cast<LRESULT>(app->hBrBg);
         }
@@ -2949,14 +3062,26 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 case ID_BTN_EXPORT_DIAG:
                 case ID_BTN_TRAY:
                 case ID_BTN_WIFI_APPLY:
-                case ID_BTN_WIFI_ROTATE_KEY:
-                case ID_BTN_WIFI_UNPAIR:
                 case ID_BTN_WIFI_PAIR_REFRESH:
                 case ID_BTN_WIFI_PAIR_CONFIRM:
                     if (cd->dwDrawStage == CDDS_PREPAINT) {
                         return drawCustomPushButton(*cd, *app, false);
                     }
                     break;
+                case ID_BTN_WIFI_ROTATE_KEY:
+                    if (cd->dwDrawStage == CDDS_PREPAINT) {
+                        bool armed =
+                            app->wifiKeyConfirm.isArmed(nomi::WifiKeyConfirmAction::RotateKey, GetTickCount64());
+                        return drawCustomPushButton(*cd, *app, false, armed);
+                    }
+                    break;
+                case ID_BTN_WIFI_UNPAIR:
+                    if (cd->dwDrawStage == CDDS_PREPAINT) {
+                        bool armed = app->wifiKeyConfirm.isArmed(nomi::WifiKeyConfirmAction::Unpair, GetTickCount64());
+                        return drawCustomPushButton(*cd, *app, false, armed);
+                    }
+                    break;
+                case ID_BTN_WIFI_MISMATCH_USB:
                 case ID_BTN_SETUP_TOGGLE:
                 case ID_BTN_SETUP_RECHECK:
                 case ID_BTN_SETUP_VBCABLE:
@@ -3007,6 +3132,9 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             if (app->bannerState.visible && ps.rcPaint.bottom > headerBottom) {
                 drawSetupBanner(hdc, rc, *app);
             }
+            if (app->currentLayout.showWifiMismatch && ps.rcPaint.bottom > headerBottom) {
+                drawWifiMismatchStrip(hdc, *app);
+            }
             if (app->currentLayout.showMonitorAccent && ps.rcPaint.bottom > headerBottom) {
                 const int barX = scaleDpi(12, app->dpi);
                 const int barW = std::max(2, scaleDpi(2, app->dpi));
@@ -3048,6 +3176,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             }
 
             const ULONGLONG nowMs = GetTickCount64();
+            syncWifiKeyActionButtons(*app, nowMs);
             const nomi::LiveMeters meters = app->engine.getLiveMeters();
             const bool stateMismatch =
                 (meters.connected != app->lastStatus.connected) || (meters.muted != app->lastStatus.muted);
@@ -3227,23 +3356,50 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             break;
 
         case ID_BTN_WIFI_ROTATE_KEY:
-            if (code == BN_CLICKED) {
-                clearPendingWifiPairingCode(*app);
-                bool usbSynced = app->engine.rotateWifiKey();
-                if (usbSynced) {
-                    setValidationHint(*app, L"已轮换 Wi-Fi 密钥并通过 USB 自动同步至手表");
+            if (code == BN_CLICKED && app->lastStatus.wifiPaired) {
+                const ULONGLONG nowMs = GetTickCount64();
+                if (!app->wifiKeyConfirm.onActionClicked(nomi::WifiKeyConfirmAction::RotateKey, nowMs)) {
+                    const bool usbConnected = (app->lastStatus.activeTransport == nomi::ActiveTransport::Usb);
+                    setValidationHint(*app, usbConnected
+                                                ? L"再次点击确认轮换 Wi-Fi 密钥（USB 已连接，将自动同步至手表）"
+                                                : L"USB 未连接：轮换后需重新配对或插 USB 同步，再次点击确认");
+                    syncWifiKeyActionButtons(*app, nowMs);
                 } else {
-                    setValidationHint(*app, L"已生成新 Wi-Fi 密钥，请通过 USB 连接手表完成自动同步");
+                    clearPendingWifiPairingCode(*app);
+                    bool usbSynced = app->engine.rotateWifiKey();
+                    if (usbSynced) {
+                        setValidationHint(*app, L"已轮换 Wi-Fi 密钥并通过 USB 自动同步至手表");
+                    } else {
+                        setValidationHint(*app, L"已生成新 Wi-Fi 密钥，请通过配对码或插 USB 同步至手表");
+                    }
+                    syncUiFromStatus(*app, true);
                 }
-                syncUiFromStatus(*app, true);
             }
             break;
 
         case ID_BTN_WIFI_UNPAIR:
+            if (code == BN_CLICKED && app->lastStatus.wifiPaired) {
+                const ULONGLONG nowMs = GetTickCount64();
+                if (!app->wifiKeyConfirm.onActionClicked(nomi::WifiKeyConfirmAction::Unpair, nowMs)) {
+                    const bool usbConnected = (app->lastStatus.activeTransport == nomi::ActiveTransport::Usb);
+                    setValidationHint(*app, usbConnected
+                                                ? L"再次点击确认取消 Wi-Fi 配对（USB 已连接，重连后可重新配对）"
+                                                : L"USB 未连接：取消配对将清除本地密钥，再次点击确认");
+                    syncWifiKeyActionButtons(*app, nowMs);
+                } else {
+                    clearPendingWifiPairingCode(*app);
+                    app->engine.unpairWifi();
+                    setValidationHint(*app, L"已取消 Wi-Fi 配对并清除密钥，可输入配对码或插 USB 重新配对");
+                    syncUiFromStatus(*app, true);
+                }
+            }
+            break;
+
+        case ID_BTN_WIFI_MISMATCH_USB:
             if (code == BN_CLICKED) {
-                clearPendingWifiPairingCode(*app);
-                app->engine.unpairWifi();
-                setValidationHint(*app, L"已取消 Wi-Fi 配对并清除密钥，可输入配对码或插 USB 重新配对");
+                app->engine.clearWifiKeyMismatch();
+                setModeFromUi(*app, nomi::ModePref::Auto, true);
+                setValidationHint(*app, L"已切换至自动模式，可通过配对码或插 USB 重新同步 Wi-Fi 密钥");
                 syncUiFromStatus(*app, true);
             }
             break;
