@@ -23,8 +23,16 @@ struct UiRect {
     int h = 0;
 };
 
+struct ClampedWindowBounds {
+    int x = 0;
+    int y = 0;
+    int width = 0;
+    int height = 0;
+};
+
 struct WindowLayout {
     bool showBanner = false;
+    bool bannerCollapsed = false;
     bool showBannerVbCable = false;
     bool showBannerAdb = false;
     bool showBt = false;
@@ -41,6 +49,7 @@ struct WindowLayout {
     int clientHeight = 460;
 
     // Setup checklist banner buttons
+    UiRect btnSetupToggle;
     UiRect btnSetupRecheck;
     UiRect btnSetupVbCable;
     UiRect btnSetupAdb;
@@ -121,13 +130,55 @@ inline const wchar_t* loopDeviceLabel(bool showSpeaker) {
     return showSpeaker ? L"电脑内录源:" : L"监听播放设备:";
 }
 
+inline int computeMaxClientHeightLogical(int workAreaHeightPx, int nonClientHeightPx, unsigned int dpi) {
+    if (workAreaHeightPx <= 0 || dpi == 0) return 0;
+    const int maxClientPx = std::max(0, workAreaHeightPx - std::max(0, nonClientHeightPx));
+    return (maxClientPx * 96) / static_cast<int>(dpi);
+}
+
+inline ClampedWindowBounds clampWindowRectToWorkArea(int desiredX, int desiredY, int desiredW, int desiredH,
+                                                     int workLeft, int workTop, int workRight, int workBottom,
+                                                     bool centerInWorkArea = false) {
+    const int workW = std::max(1, workRight - workLeft);
+    const int workH = std::max(1, workBottom - workTop);
+
+    ClampedWindowBounds out;
+    out.width = desiredW;
+    out.height = std::min(desiredH, workH);
+
+    if (centerInWorkArea) {
+        out.x = workLeft + (workW - out.width) / 2;
+        out.y = workTop + (workH - out.height) / 2;
+    } else {
+        out.x = desiredX;
+        out.y = desiredY;
+    }
+
+    if (out.y + out.height > workBottom) {
+        out.y = workBottom - out.height;
+    }
+    if (out.y < workTop) {
+        out.y = workTop;
+    }
+    if (centerInWorkArea) {
+        if (out.x + out.width > workRight) {
+            out.x = workRight - out.width;
+        }
+        if (out.x < workLeft) {
+            out.x = workLeft;
+        }
+    }
+    return out;
+}
+
 inline WindowLayout computeWindowLayout(ModePref mode, bool duplexActive,
                                         const SetupBannerState& banner = SetupBannerState{},
                                         bool localMonitorEnabled = false) {
     WindowLayout lo;
     lo.showBanner = banner.visible;
-    lo.showBannerVbCable = banner.needVbCable;
-    lo.showBannerAdb = banner.needAdb;
+    lo.bannerCollapsed = banner.visible && banner.collapsed;
+    lo.showBannerVbCable = banner.visible && !banner.collapsed && banner.needVbCable;
+    lo.showBannerAdb = banner.visible && !banner.collapsed && banner.needAdb;
     lo.showBt = shouldShowBluetoothRow(mode);
     lo.showWifi = shouldShowWifiControls(mode);
     lo.showSpeaker = shouldShowSpeakerControls(mode, duplexActive);
@@ -143,6 +194,7 @@ inline WindowLayout computeWindowLayout(ModePref mode, bool duplexActive,
     if (lo.showBanner) {
         lo.bannerTop = lo.headerHeight + 6;
         lo.bannerHeight = banner.bannerHeight;
+        lo.btnSetupToggle = {332, lo.bannerTop + 5, 52, 24};
         lo.btnSetupRecheck = {390, lo.bannerTop + 5, 74, 24};
 
         int rowY = lo.bannerTop + kSetupBannerHeaderHeight;
@@ -247,6 +299,17 @@ inline WindowLayout computeWindowLayout(ModePref mode, bool duplexActive,
 
     lo.clientHeight = y;
     return lo;
+}
+
+inline bool shouldDefaultBannerCollapsed(ModePref mode, bool duplexActive, const SetupBannerState& banner,
+                                         int maxClientHeight, bool localMonitorEnabled = false) {
+    if (!banner.visible || maxClientHeight <= 0) {
+        return false;
+    }
+    const SetupBannerState expanded =
+        computeSetupBannerState(mode, !banner.needVbCable, banner.needAdb, /*collapsed=*/false);
+    const WindowLayout expandedLayout = computeWindowLayout(mode, duplexActive, expanded, localMonitorEnabled);
+    return expandedLayout.clientHeight > maxClientHeight;
 }
 
 namespace detail {
