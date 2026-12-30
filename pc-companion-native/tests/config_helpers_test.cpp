@@ -4,6 +4,7 @@
 //   g++ -std=c++20 -O2 -Wall -Wextra -Werror pc-companion-native/tests/config_helpers_test.cpp -o /tmp/config_helpers_test && /tmp/config_helpers_test
 
 #include "../src/config.hpp"
+#include "../src/transport_helpers.hpp"
 
 #include <cassert>
 #include <cstdio>
@@ -116,6 +117,7 @@ void testSerializeAndParseRoundTrip() {
     cfg.bufferPreset = nomi::BufferPreset::Stable;
     cfg.outputDeviceId = L"{0.0.0.00000000}.{11111111-2222-3333-4444-555555555555}";
     cfg.loopbackDeviceId = L"{0.0.0.00000000}.{aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee}";
+    cfg.usbSerial = L"WATCH_SER_01";
     cfg.btMac = L"AA:BB:CC:DD:EE:FF";
     cfg.wifiManualIp = L"192.168.1.42";
     cfg.wifiUplinkPort = 24567;
@@ -137,6 +139,7 @@ void testSerializeAndParseRoundTrip() {
     assert(ini.rfind(L"[Settings]\r\n", 0) == 0);
     assert(ini.find(L"mode=wifi_mic\r\n") != std::wstring::npos);
     assert(ini.find(L"buffer_preset=stable\r\n") != std::wstring::npos);
+    assert(ini.find(L"usb_serial=WATCH_SER_01\r\n") != std::wstring::npos);
     assert(ini.find(L"wifi_uplink_port=24567\r\n") != std::wstring::npos);
     assert(ini.find(L"mic_gain=2.5\r\n") != std::wstring::npos);
     assert(ini.find(L"speaker_gain=0.6\r\n") != std::wstring::npos);
@@ -156,6 +159,7 @@ void testSerializeAndParseRoundTrip() {
     assert(parsed.bufferPreset == cfg.bufferPreset);
     assert(parsed.outputDeviceId == cfg.outputDeviceId);
     assert(parsed.loopbackDeviceId == cfg.loopbackDeviceId);
+    assert(parsed.usbSerial == cfg.usbSerial);
     assert(parsed.btMac == cfg.btMac);
     assert(parsed.wifiManualIp == cfg.wifiManualIp);
     assert(parsed.wifiUplinkPort == cfg.wifiUplinkPort);
@@ -187,6 +191,7 @@ void testSerializeAndParseRoundTrip() {
     assert(defParsed.bufferPreset == nomi::BufferPreset::Balanced);
     assert(defParsed.outputDeviceId.empty());
     assert(defParsed.loopbackDeviceId.empty());
+    assert(defParsed.usbSerial.empty());
     assert(defParsed.btMac.empty());
     assert(defParsed.wifiManualIp.empty());
     assert(defParsed.wifiUplinkPort == nomi::UDP_UPLINK_PORT);
@@ -226,6 +231,7 @@ void testParseIniCaseInsensitiveAndComments() {
            L"  Buffer_Preset = LOW\n"
            L"  OUTPUT_DEVICE_ID = dev=out=1  \r\n"
            L"  Loopback_Device_Id = dev-loop\n"
+           L"  USB_SERIAL = WATCH_CASE_02\r\n"
            L"  BT_MAC = 11:22:33:44:55:66\r\n"
            L"  WIFI_MANUAL_IP = 10.0.0.5\n"
            L"  WIFI_UPLINK_PORT = 20000\r\n"
@@ -246,6 +252,7 @@ void testParseIniCaseInsensitiveAndComments() {
     assert(cfg.bufferPreset == nomi::BufferPreset::Low);
     assert(cfg.outputDeviceId == L"dev=out=1");
     assert(cfg.loopbackDeviceId == L"dev-loop");
+    assert(cfg.usbSerial == L"WATCH_CASE_02");
     assert(cfg.btMac == L"11:22:33:44:55:66");
     assert(cfg.wifiManualIp == L"10.0.0.5");
     assert(cfg.wifiUplinkPort == 20000);
@@ -646,6 +653,98 @@ void testWin32SaveAndLoadAppConfig() {
 }
 #endif
 
+void testWearOsCharacteristicsAndUsbTargetResolution() {
+    // Characteristics parsing: exact comma-separated "watch" token, case-insensitive
+    assert(nomi::isWearOsCharacteristics("watch"));
+    assert(nomi::isWearOsCharacteristics("nosdcard,watch\r\n"));
+    assert(nomi::isWearOsCharacteristics("default, WATCH , emulator"));
+    assert(!nomi::isWearOsCharacteristics(""));
+    assert(!nomi::isWearOsCharacteristics("phone"));
+    assert(!nomi::isWearOsCharacteristics("default,nosdcard"));
+    assert(!nomi::isWearOsCharacteristics("stopwatch,phone"));
+    assert(!nomi::isWearOsCharacteristics("smartwatch_companion"));
+
+    // Model sanitization
+    assert(nomi::sanitizeUsbModelName("  Xiaomi Watch 2 Pro\r\n") == "Xiaomi Watch 2 Pro");
+    assert(nomi::sanitizeUsbModelName("\r\nPixel Watch\nignored") == "Pixel Watch");
+    assert(nomi::sanitizeUsbModelName("   \r\n") == "");
+
+    const std::vector<nomi::UsbDeviceInfo> mixed = {
+        {"PHONE_01", "Pixel 9", false},
+        {"WATCH_01", "Pixel Watch 3", true},
+        {"WATCH_02", "Galaxy Watch 6", true},
+    };
+    const std::vector<nomi::UsbDeviceInfo> phoneOnly = {
+        {"PHONE_01", "Pixel 9", false},
+        {"PHONE_02", "Xiaomi 14", false},
+    };
+
+    // Auto mode prefers first Wear OS watch even when phone is listed first
+    {
+        auto res = nomi::resolveUsbTarget(mixed, "");
+        assert(res.serial == "WATCH_01");
+        assert(!res.matchedSaved);
+        assert(res.isWatch);
+        assert(!res.savedOffline);
+
+        auto cands = nomi::buildUsbStreamCandidates(mixed, "", "");
+        assert(cands.size() == 2u && cands[0] == "WATCH_01" && cands[1] == "WATCH_02");
+
+        // lastGoodSerial promotes matching watch to front
+        auto candsPromoted = nomi::buildUsbStreamCandidates(mixed, "", "WATCH_02");
+        assert(candsPromoted.size() == 2u && candsPromoted[0] == "WATCH_02" && candsPromoted[1] == "WATCH_01");
+    }
+
+    // Auto mode with only non-watch Android phones returns empty target (skips false watchAppMissing / APK sideload)
+    {
+        auto res = nomi::resolveUsbTarget(phoneOnly, "");
+        assert(res.serial.empty());
+        assert(!res.matchedSaved);
+        assert(!res.isWatch);
+        assert(!res.savedOffline);
+    }
+
+    // Explicit saved serial overrides Auto (including selecting a second watch or explicitly selecting a phone)
+    {
+        auto resWatch2 = nomi::resolveUsbTarget(mixed, "WATCH_02");
+        assert(resWatch2.serial == "WATCH_02");
+        assert(resWatch2.matchedSaved);
+        assert(resWatch2.isWatch);
+        assert(!resWatch2.savedOffline);
+
+        auto candsWatch2 = nomi::buildUsbStreamCandidates(mixed, "WATCH_02", "WATCH_01");
+        assert(candsWatch2.size() == 1u && candsWatch2[0] == "WATCH_02");
+
+        auto resPhone = nomi::resolveUsbTarget(phoneOnly, "PHONE_02");
+        assert(resPhone.serial == "PHONE_02");
+        assert(resPhone.matchedSaved);
+        assert(!resPhone.isWatch);
+        assert(!resPhone.savedOffline);
+
+        auto candsPhone = nomi::buildUsbStreamCandidates(phoneOnly, "PHONE_02", "");
+        assert(candsPhone.size() == 1u && candsPhone[0] == "PHONE_02");
+    }
+
+    // Saved serial offline falls back to Auto Wear OS selection without losing savedOffline signal
+    {
+        auto res = nomi::resolveUsbTarget(mixed, "OFFLINE_WATCH");
+        assert(res.serial == "WATCH_01");
+        assert(!res.matchedSaved);
+        assert(res.isWatch);
+        assert(res.savedOffline);
+
+        auto resNoWatch = nomi::resolveUsbTarget(phoneOnly, "OFFLINE_WATCH");
+        assert(resNoWatch.serial.empty());
+        assert(!resNoWatch.matchedSaved);
+        assert(resNoWatch.savedOffline);
+
+        auto cands = nomi::buildUsbStreamCandidates(mixed, "OFFLINE_WATCH", "WATCH_02");
+        assert(cands.size() == 2u && cands[0] == "WATCH_02" && cands[1] == "WATCH_01");
+    }
+
+    std::printf("[PASS] wearOsCharacteristicsAndUsbTargetResolution\n");
+}
+
 } // namespace
 
 int main() {
@@ -660,6 +759,7 @@ int main() {
     testSerializeSanitizesNewlinesAndClampsGains();
     testMuteHotkeyParsingAndFormatting();
     testNoiseSuppressionConfigAndLegacyMigration();
+    testWearOsCharacteristicsAndUsbTargetResolution();
 #ifdef _WIN32
     testWin32SaveAndLoadAppConfig();
 #endif

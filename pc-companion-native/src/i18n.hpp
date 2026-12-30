@@ -218,6 +218,12 @@ enum class StrId : size_t {
     ModeWifiMic,
     ModeBt,
 
+    // USB section
+    LblUsbDevice,
+    ComboUsbAuto,
+    ComboUsbSavedOfflinePrefix,
+    UsbDeviceWatchTag,
+
     // Bluetooth section
     LblBtDevice,
     BtDeviceFallbackName,
@@ -522,6 +528,12 @@ inline constexpr StrEntry kStrTable[static_cast<size_t>(StrId::Count)] = {
     {L"Wi-Fi Duplex", L"Wi-Fi 项链"},
     {L"Wi-Fi Mic", L"Wi-Fi 纯麦"},
     {L"Bluetooth", L"蓝牙纯麦"},
+
+    // USB section
+    {L"USB Watch:", L"USB 手表设备:"},
+    {L"Auto (Wear OS Watch)", L"自动 (Wear OS 手表)"},
+    {L"Saved (Offline)  [", L"已保存 (离线)  ["},
+    {L"Watch", L"手表"},
 
     // Bluetooth section
     {L"Bluetooth Watch:", L"蓝牙手表设备:"},
