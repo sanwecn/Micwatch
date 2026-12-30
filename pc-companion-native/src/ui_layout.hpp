@@ -15,6 +15,12 @@ constexpr int kClientWidth = 488;
 constexpr int kHeaderHeightCompact = 134;
 constexpr int kHeaderHeightDuplex = 148;
 constexpr int kComboVisualHeight = 24;
+constexpr int kDefaultScrollbarWidth = 17;
+constexpr int kBodyBottomPadding = 14;
+constexpr int kFooterTopPadding = 12;
+constexpr int kFooterButtonHeight = 32;
+constexpr int kFooterBottomPadding = 14;
+constexpr int kFooterHeight = kFooterTopPadding + kFooterButtonHeight + kFooterBottomPadding;
 
 struct UiRect {
     int x = 0;
@@ -23,22 +29,39 @@ struct UiRect {
     int h = 0;
 };
 
+struct ClampedWindowBounds {
+    int x = 0;
+    int y = 0;
+    int width = 0;
+    int height = 0;
+};
+
 struct WindowLayout {
     bool showBanner = false;
+    bool bannerCollapsed = false;
     bool showBannerVbCable = false;
     bool showBannerAdb = false;
     bool showBt = false;
     bool showWifi = false;
     bool showSpeaker = false;
     bool showSpeakerMeter = false;
+    bool scrollable = false;
 
     int headerHeight = kHeaderHeightCompact;
+    int bodyTop = kHeaderHeightCompact;
+    int bodyViewportHeight = 0;
+    int bodyContentHeight = 0;
+    int bodyContentWidth = kClientWidth;
+    int maxScrollY = 0;
+    int footerTop = 0;
+    int footerHeight = kFooterHeight;
     int bannerTop = 0;
     int bannerHeight = 0;
     int clientWidth = kClientWidth;
     int clientHeight = 460;
 
     // Setup checklist banner buttons
+    UiRect btnSetupToggle;
     UiRect btnSetupRecheck;
     UiRect btnSetupVbCable;
     UiRect btnSetupAdb;
@@ -111,104 +134,215 @@ inline bool shouldShowSpeakerControls(ModePref mode, bool duplexActive) {
     return mode == ModePref::Wifi || (mode == ModePref::Auto && duplexActive);
 }
 
+inline int computeMaxClientHeightLogical(int workAreaHeightPx, int nonClientHeightPx, unsigned int dpi) {
+    if (workAreaHeightPx <= 0 || dpi == 0) return 0;
+    const int maxClientPx = std::max(0, workAreaHeightPx - std::max(0, nonClientHeightPx));
+    return (maxClientPx * 96) / static_cast<int>(dpi);
+}
+
+inline ClampedWindowBounds clampWindowRectToWorkArea(int desiredX, int desiredY, int desiredW, int desiredH,
+                                                     int workLeft, int workTop, int workRight, int workBottom,
+                                                     bool centerInWorkArea = false) {
+    const int workW = std::max(1, workRight - workLeft);
+    const int workH = std::max(1, workBottom - workTop);
+
+    ClampedWindowBounds out;
+    out.width = desiredW;
+    out.height = std::min(desiredH, workH);
+
+    if (centerInWorkArea) {
+        out.x = workLeft + (workW - out.width) / 2;
+        out.y = workTop + (workH - out.height) / 2;
+    } else {
+        out.x = desiredX;
+        out.y = desiredY;
+    }
+
+    if (out.y + out.height > workBottom) {
+        out.y = workBottom - out.height;
+    }
+    if (out.y < workTop) {
+        out.y = workTop;
+    }
+    if (centerInWorkArea) {
+        if (out.x + out.width > workRight) {
+            out.x = workRight - out.width;
+        }
+        if (out.x < workLeft) {
+            out.x = workLeft;
+        }
+    }
+    return out;
+}
+
+inline int clampScrollOffset(int scrollY, int contentHeight, int viewportHeight) {
+    const int maxScroll = std::max(0, contentHeight - viewportHeight);
+    return std::clamp(scrollY, 0, maxScroll);
+}
+
+inline int computeScrollOffsetForVisibility(int currentScrollY, int viewportHeight, int contentHeight, int itemTop,
+                                            int itemBottom, int margin = 8) {
+    const int maxScroll = std::max(0, contentHeight - viewportHeight);
+    if (maxScroll <= 0 || viewportHeight <= 0) {
+        return 0;
+    }
+    int nextScroll = std::clamp(currentScrollY, 0, maxScroll);
+    const int desiredTop = std::max(0, itemTop - margin);
+    const int desiredBottom = itemBottom + margin;
+    if (desiredTop < nextScroll) {
+        nextScroll = desiredTop;
+    } else if (desiredBottom > nextScroll + viewportHeight) {
+        nextScroll = desiredBottom - viewportHeight;
+    }
+    return std::clamp(nextScroll, 0, maxScroll);
+}
+
 inline WindowLayout computeWindowLayout(ModePref mode, bool duplexActive,
-                                        const SetupBannerState& banner = SetupBannerState{}) {
+                                        const SetupBannerState& banner = SetupBannerState{}, int maxClientHeight = 0,
+                                        int scrollbarWidth = kDefaultScrollbarWidth) {
     WindowLayout lo;
     lo.showBanner = banner.visible;
-    lo.showBannerVbCable = banner.needVbCable;
-    lo.showBannerAdb = banner.needAdb;
+    lo.bannerCollapsed = banner.visible && banner.collapsed;
+    lo.showBannerVbCable = banner.visible && !banner.collapsed && banner.needVbCable;
+    lo.showBannerAdb = banner.visible && !banner.collapsed && banner.needAdb;
     lo.showBt = shouldShowBluetoothRow(mode);
     lo.showWifi = shouldShowWifiControls(mode);
     lo.showSpeaker = shouldShowSpeakerControls(mode, duplexActive);
     lo.showSpeakerMeter = lo.showSpeaker;
     lo.headerHeight = lo.showSpeakerMeter ? kHeaderHeightDuplex : kHeaderHeightCompact;
+    lo.bodyTop = lo.headerHeight;
+    lo.footerHeight = kFooterHeight;
     lo.clientWidth = kClientWidth;
 
-    int y = lo.headerHeight + 12;
+    int y = lo.bodyTop + 12;
 
-    // Inline setup banner directly under status header
+    // Inline setup banner directly under status header (inside scrollable body)
     if (lo.showBanner) {
-        lo.bannerTop = lo.headerHeight + 6;
+        lo.bannerTop = lo.bodyTop + 6;
         lo.bannerHeight = banner.bannerHeight;
-        lo.btnSetupRecheck = {390, lo.bannerTop + 5, 74, 24};
-
-        int rowY = lo.bannerTop + kSetupBannerHeaderHeight;
-        if (lo.showBannerVbCable) {
-            lo.btnSetupVbCable = {364, rowY + 10, 100, 26};
-            rowY += kSetupBannerRowHeight;
-        }
-        if (lo.showBannerAdb) {
-            lo.btnSetupAdb = {310, rowY + 10, 74, 26};
-            lo.btnSetupWifi = {390, rowY + 10, 74, 26};
-        }
-
         y = lo.bannerTop + lo.bannerHeight + kSetupBannerGapBelow;
     }
 
+    // First compute vertical flow to determine natural content height and whether scrolling is needed
+    const int modeSectionY = y;
+    y += 24 + 30;
+    const int btSectionY = y;
+    if (lo.showBt) {
+        y += 38;
+    }
+    const int wifiSectionY = y;
+    if (lo.showWifi) {
+        y += 34 + 34 + 34;
+    }
+    const int audioSectionY = y;
+    y += 26 + 34;
+    if (lo.showSpeaker) {
+        y += 34;
+    }
+    y += 38 + 32;
+    if (lo.showSpeaker) {
+        y += 32;
+    }
+    y += 8 + 28 + 22 + kBodyBottomPadding;
+
+    lo.bodyContentHeight = y - lo.bodyTop;
+    const int naturalClientHeight = lo.headerHeight + lo.bodyContentHeight + lo.footerHeight;
+
+    if (maxClientHeight > 0 && naturalClientHeight > maxClientHeight) {
+        lo.scrollable = true;
+        lo.bodyViewportHeight = std::max(0, maxClientHeight - lo.headerHeight - lo.footerHeight);
+        lo.maxScrollY = std::max(0, lo.bodyContentHeight - lo.bodyViewportHeight);
+    } else {
+        lo.scrollable = false;
+        lo.bodyViewportHeight = lo.bodyContentHeight;
+        lo.maxScrollY = 0;
+    }
+
+    const int effectiveScrollW = lo.scrollable ? std::max(0, scrollbarWidth) : 0;
+    lo.bodyContentWidth = lo.clientWidth - effectiveScrollW;
+    const int scrollInset = effectiveScrollW;
+
+    // Populate banner button rects (inset when scrollbar is active)
+    if (lo.showBanner) {
+        lo.btnSetupToggle = {332 - scrollInset, lo.bannerTop + 5, 52, 24};
+        lo.btnSetupRecheck = {390 - scrollInset, lo.bannerTop + 5, 74, 24};
+
+        int rowY = lo.bannerTop + kSetupBannerHeaderHeight;
+        if (lo.showBannerVbCable) {
+            lo.btnSetupVbCable = {364 - scrollInset, rowY + 10, 100, 26};
+            rowY += kSetupBannerRowHeight;
+        }
+        if (lo.showBannerAdb) {
+            lo.btnSetupAdb = {310 - scrollInset, rowY + 10, 74, 26};
+            lo.btnSetupWifi = {390 - scrollInset, rowY + 10, 74, 26};
+        }
+    }
+
     // Connection mode section
-    lo.lblModeTitle = {18, y, 440, 20};
+    y = modeSectionY;
+    lo.lblModeTitle = {18, y, 440 - scrollInset, 20};
     y += 24;
     lo.rbAuto = {16, y, 54, 22};
     lo.rbUsb = {74, y, 82, 22};
     lo.rbWifi = {160, y, 92, 22};
     lo.rbWifiMic = {256, y, 106, 22};
     lo.rbBt = {366, y, 86, 22};
-    y += 30;
 
     // Bluetooth device row (Bluetooth mode only)
     if (lo.showBt) {
+        y = btSectionY;
         lo.lblBt = {18, y + 4, 96, 20};
-        lo.cbBt = {118, y, 348, 200};
-        y += 38;
+        lo.cbBt = {118, y, 348 - scrollInset, 200};
     }
 
     // Wi-Fi settings rows (Wi-Fi / Wi-Fi Mic / Auto)
     if (lo.showWifi) {
+        y = wifiSectionY;
         lo.lblWifiIp = {18, y + 4, 96, 20};
-        lo.edWifiIp = {118, y, 142, 24};
-        lo.lblWifiPort = {268, y + 4, 36, 20};
-        lo.edWifiPort = {306, y, 68, 24};
-        lo.btnWifiApply = {382, y, 84, 24};
+        lo.edWifiIp = {118, y, 142 - scrollInset, 24};
+        lo.lblWifiPort = {268 - scrollInset, y + 4, 36, 20};
+        lo.edWifiPort = {306 - scrollInset, y, 68, 24};
+        lo.btnWifiApply = {382 - scrollInset, y, 84, 24};
         y += 34;
 
         lo.lblWifiBind = {18, y + 4, 96, 20};
-        lo.cbWifiBind = {118, y, 348, 200};
+        lo.cbWifiBind = {118, y, 348 - scrollInset, 200};
         y += 34;
 
         lo.lblWifiPair = {18, y + 4, 96, 20};
-        lo.lblWifiPairStatus = {118, y + 4, 150, 20};
-        lo.btnWifiRotateKey = {274, y, 92, 24};
-        lo.btnWifiUnpair = {374, y, 92, 24};
-        y += 34;
+        lo.lblWifiPairStatus = {118, y + 4, 150 - scrollInset, 20};
+        lo.btnWifiRotateKey = {274 - scrollInset, y, 92, 24};
+        lo.btnWifiUnpair = {374 - scrollInset, y, 92, 24};
     }
 
     // Audio settings section
-    lo.lblAudioTitle = {18, y, 440, 20};
+    y = audioSectionY;
+    lo.lblAudioTitle = {18, y, 440 - scrollInset, 20};
     y += 26;
 
     lo.lblOut = {18, y + 4, 96, 20};
-    lo.cbOut = {118, y, 348, 240};
+    lo.cbOut = {118, y, 348 - scrollInset, 240};
     y += 34;
 
     if (lo.showSpeaker) {
         lo.lblLoop = {18, y + 4, 96, 20};
-        lo.cbLoop = {118, y, 348, 240};
+        lo.cbLoop = {118, y, 348 - scrollInset, 240};
         y += 34;
     }
 
     lo.lblBufferPreset = {18, y + 4, 96, 20};
-    lo.cbBufferPreset = {118, y, 348, 160};
+    lo.cbBufferPreset = {118, y, 348 - scrollInset, 160};
     y += 38;
 
     lo.lblMic = {18, y + 4, 96, 20};
-    lo.slMic = {118, y, 285, 26};
-    lo.lblMicVal = {410, y + 4, 56, 20};
+    lo.slMic = {118, y, 285 - scrollInset, 26};
+    lo.lblMicVal = {410 - scrollInset, y + 4, 56, 20};
     y += 32;
 
     if (lo.showSpeaker) {
         lo.lblSpk = {18, y + 4, 96, 20};
-        lo.slSpk = {118, y, 285, 26};
-        lo.lblSpkVal = {410, y + 4, 56, 20};
+        lo.slSpk = {118, y, 285 - scrollInset, 26};
+        lo.lblSpkVal = {410 - scrollInset, y + 4, 56, 20};
         y += 32;
     }
 
@@ -216,24 +350,36 @@ inline WindowLayout computeWindowLayout(ModePref mode, bool duplexActive,
 
     lo.chkGate = {18, y, 110, 22};
     if (lo.showSpeaker) {
-        lo.chkEcho = {142, y, 165, 22};
-        lo.chkAutostart = {318, y, 152, 22};
+        lo.chkEcho = {142, y, 165 - scrollInset, 22};
+        lo.chkAutostart = {318 - scrollInset, y, 152, 22};
     } else {
         lo.chkAutostart = {142, y, 152, 22};
     }
     y += 28;
 
     lo.chkMonitor = {18, y, 210, 22};
-    y += 36;
 
-    lo.btnMute = {18, y, 104, 32};
-    lo.btnRefresh = {132, y, 104, 32};
-    lo.btnExportDiag = {246, y, 104, 32};
-    lo.btnTray = {360, y, 104, 32};
-    y += 32 + 20;
+    // Pinned footer strip directly below body viewport
+    lo.footerTop = lo.bodyTop + lo.bodyViewportHeight;
+    const int footerBtnY = lo.footerTop + kFooterTopPadding;
+    lo.btnMute = {18, footerBtnY, 104, kFooterButtonHeight};
+    lo.btnRefresh = {132, footerBtnY, 104, kFooterButtonHeight};
+    lo.btnExportDiag = {246, footerBtnY, 104, kFooterButtonHeight};
+    lo.btnTray = {360, footerBtnY, 104, kFooterButtonHeight};
 
-    lo.clientHeight = y;
+    lo.clientHeight = lo.footerTop + lo.footerHeight;
     return lo;
+}
+
+inline bool shouldDefaultBannerCollapsed(ModePref mode, bool duplexActive, const SetupBannerState& banner,
+                                         int maxClientHeight) {
+    if (!banner.visible || maxClientHeight <= 0) {
+        return false;
+    }
+    const SetupBannerState expanded =
+        computeSetupBannerState(mode, !banner.needVbCable, banner.needAdb, /*collapsed=*/false);
+    const WindowLayout expandedLayout = computeWindowLayout(mode, duplexActive, expanded, 0);
+    return expandedLayout.clientHeight > maxClientHeight;
 }
 
 namespace detail {
