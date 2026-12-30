@@ -34,6 +34,12 @@ public enum BridgeError {
             "Wi-Fi 音频端口初始化失败，请重试",
             "重试",
             true
+    ),
+    PROTOCOL_VERSION_MISMATCH(
+            "协议版本不兼容",
+            "手表与电脑端版本不匹配，请同步更新两端应用",
+            "重试",
+            true
     );
 
     public final String title;

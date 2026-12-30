@@ -1117,10 +1117,20 @@ public:
             }
             const bool mismatchActive = paired && wifiMismatchTracker_.isActive(nowMs);
             wifiKeyMismatch_.store(mismatchActive, std::memory_order_release);
+            if (wifiVersionMismatchTracker_.expireIfNeeded(nowMs)) {
+                wifiVersionMismatch_.store(false, std::memory_order_release);
+                wifiVersionMismatchDetail_.clear();
+            }
+            const bool wifiVerMismatchActive = wifiVersionMismatchTracker_.isActive(nowMs);
+            wifiVersionMismatch_.store(wifiVerMismatchActive, std::memory_order_release);
             st.wifiPaired = paired;
             st.wifiKeyIdHex = paired ? wifiPskFingerprint_ : L"";
             st.wifiKeySyncPending = paired && wifiKeySyncPending_.load(std::memory_order_acquire);
             st.wifiKeyMismatch = mismatchActive;
+            if (wifiVerMismatchActive) {
+                st.protocolMismatch = true;
+                st.protocolMismatchDetail = wifiVersionMismatchDetail_;
+            }
         }
 
         StatusCopyInput in;
@@ -1151,6 +1161,12 @@ public:
             }
             st.wifiError = wifiError_;
             in.wifiError = wifiError_;
+            st.peerAppVersion = peerAppVersion_;
+            st.peerProtocolVersion = peerProtocolVersion_;
+            if (streamVersionMismatch_) {
+                st.protocolMismatch = true;
+                st.protocolMismatchDetail = streamVersionMismatchDetail_;
+            }
         }
         {
             std::lock_guard<std::mutex> lk(cfgMtx_);
@@ -1166,6 +1182,11 @@ public:
     }
 
     std::vector<DiagEvent> getDiagnosticEvents() const { return diag_.snapshot(); }
+
+    void recordDiagnostic(DiagSeverity severity, const std::wstring& subsystem, const std::wstring& code,
+                          const std::wstring& message, uint64_t minIntervalMs = 0ULL) {
+        diag_.record(severity, subsystem, code, message, minIntervalMs);
+    }
 
 private:
     static constexpr uint32_t kCoalesceMode = 1;
@@ -2074,6 +2095,8 @@ private:
                         std::lock_guard<std::mutex> lk(statusMtx_);
                         lastGoodWatchSerial_ = connectedSerial;
                     }
+                    // Send optional backward-compatible TYPE_VERSION_HELLO over USB stream
+                    sendStreamVersionHello(s, 48);
                     // USB verified -> auto-provision 256-bit Wi-Fi PSK over localabstract ADB tunnel
                     // and preempt Wi-Fi if active (expected disconnect)
                     {
@@ -2125,13 +2148,21 @@ private:
                     notifyStateChanged();
                 }
 
-                handleWatchMicPacket(pkt.type, pkt.payload, pkt.payloadLen, pkt.srKhz, 48000u, false, isMuted);
+                if (pkt.type == TYPE_VERSION_HELLO) {
+                    handleStreamVersionHello(L"USB", pkt.payload, pkt.payloadLen);
+                } else {
+                    handleWatchMicPacket(pkt.type, pkt.payload, pkt.payloadLen, pkt.srKhz, 48000u, false, isMuted);
+                }
             }
 
             closeSocketAtomic(usbStreamSock_);
             {
                 std::lock_guard<std::mutex> lk(statusMtx_);
                 activeUsbSerial_.clear();
+                peerAppVersion_.clear();
+                peerProtocolVersion_.clear();
+                streamVersionMismatch_ = false;
+                streamVersionMismatchDetail_.clear();
             }
             if (verified) {
                 ModePref curMode = mode_.load(std::memory_order_acquire);
@@ -2327,15 +2358,25 @@ private:
         return true;
     }
 
-    bool verifyAndDecryptWifiUplink(uint32_t peerAddr, const uint8_t* rxBuf, size_t n, DecryptedWifiPacket& outDec) {
+    WifiDecryptStatus verifyAndDecryptWifiUplinkDetailed(uint32_t peerAddr, const uint8_t* rxBuf, size_t n,
+                                                         DecryptedWifiPacket& outDec, uint8_t* outWireVersion) {
+        if (!rxBuf || n < WIFI_CRYPTO_MIN_PACKET_LEN) {
+            return WifiDecryptStatus::InvalidPacket;
+        }
+        if (rxBuf[0] != WIFI_CRYPTO_VERSION) {
+            if (outWireVersion) {
+                *outWireVersion = rxBuf[0];
+            }
+            return WifiDecryptStatus::VersionMismatch;
+        }
         std::shared_ptr<WifiCryptoSession> activeSess;
         std::vector<std::shared_ptr<WifiCryptoSession>> candidates;
         {
             std::lock_guard<std::mutex> lk(wifiCryptoMtx_);
-            if (!wifiPskReady_.load(std::memory_order_acquire)) return false;
+            if (!wifiPskReady_.load(std::memory_order_acquire)) return WifiDecryptStatus::AuthOrReplayFailed;
             if (activeWifiSession_) {
                 if (activeWifiPeerAddr_ != peerAddr) {
-                    return false;
+                    return WifiDecryptStatus::AuthOrReplayFailed;
                 }
                 activeSess = activeWifiSession_;
             } else {
@@ -2348,23 +2389,28 @@ private:
         }
 
         if (activeSess) {
-            return activeSess->decryptUplink(rxBuf, n, outDec);
+            return activeSess->decryptUplinkDetailed(rxBuf, n, outDec, outWireVersion);
         }
 
+        WifiDecryptStatus lastStatus = WifiDecryptStatus::AuthOrReplayFailed;
         for (const auto& cand : candidates) {
-            if (cand->decryptUplink(rxBuf, n, outDec)) {
+            WifiDecryptStatus st = cand->decryptUplinkDetailed(rxBuf, n, outDec, outWireVersion);
+            if (st == WifiDecryptStatus::Ok) {
                 std::lock_guard<std::mutex> lk(wifiCryptoMtx_);
-                if (!wifiPskReady_.load(std::memory_order_acquire)) return false;
+                if (!wifiPskReady_.load(std::memory_order_acquire)) return WifiDecryptStatus::AuthOrReplayFailed;
                 if (!activeWifiSession_) {
                     activeWifiSession_ = cand;
                     activeWifiPeerAddr_ = peerAddr;
                     pendingWifiHandshakes_.clear();
-                    return true;
+                    return WifiDecryptStatus::Ok;
                 }
-                return activeWifiSession_ == cand && activeWifiPeerAddr_ == peerAddr;
+                return (activeWifiSession_ == cand && activeWifiPeerAddr_ == peerAddr)
+                           ? WifiDecryptStatus::Ok
+                           : WifiDecryptStatus::AuthOrReplayFailed;
             }
+            lastStatus = st;
         }
-        return false;
+        return lastStatus;
     }
 
     void wifiDiscoveryLoop() {
@@ -2540,14 +2586,22 @@ private:
                         return;
                     }
                     std::array<uint8_t, WIFI_CRYPTO_HS_NONCE_LEN> watchNonce{};
+                    std::string peerVer;
                     WifiHelloVerifyStatus verifyStatus =
-                        verifyWifiWatchHello(std::string(rxBuf, static_cast<size_t>(n)), psk, watchNonce);
+                        verifyWifiWatchHello(std::string(rxBuf, static_cast<size_t>(n)), psk, watchNonce, &peerVer);
                     if (verifyStatus == WifiHelloVerifyStatus::Ok) {
                         bool clearedMismatch = false;
                         {
                             std::lock_guard<std::mutex> lk(wifiCryptoMtx_);
                             wifiMismatchTracker_.reset();
-                            clearedMismatch = wifiKeyMismatch_.exchange(false, std::memory_order_acq_rel);
+                            wifiVersionMismatchTracker_.reset();
+                            wifiVersionMismatchDetail_.clear();
+                            clearedMismatch = wifiKeyMismatch_.exchange(false, std::memory_order_acq_rel) ||
+                                              wifiVersionMismatch_.exchange(false, std::memory_order_acq_rel);
+                        }
+                        {
+                            std::lock_guard<std::mutex> lk(statusMtx_);
+                            peerProtocolVersion_ = L"wifi-v2";
                         }
                         if (clearedMismatch) {
                             notifyStateChanged();
@@ -2561,6 +2615,28 @@ private:
                             replyAddr.sin_port = htons(UDP_DISCOVERY_PORT);
                             sendto(s, pairedReply.data(), static_cast<int>(pairedReply.size()), 0,
                                    reinterpret_cast<sockaddr*>(&replyAddr), sizeof(replyAddr));
+                        }
+                    } else if (verifyStatus == WifiHelloVerifyStatus::VersionMismatch) {
+                        bool mismatchActive = false;
+                        bool newlyTriggered = false;
+                        std::wstring peerVerW = peerVer.empty() ? L"legacy" : utf8ToWide(peerVer);
+                        {
+                            std::lock_guard<std::mutex> lk(wifiCryptoMtx_);
+                            mismatchActive = wifiVersionMismatchTracker_.recordMismatch(peerAddr, GetTickCount64());
+                            if (mismatchActive) {
+                                wifiVersionMismatchDetail_ =
+                                    L"手表 Wi-Fi 协议版本不兼容 (对端: " + peerVerW + L"，需要: v2)";
+                                newlyTriggered = !wifiVersionMismatch_.exchange(true, std::memory_order_acq_rel);
+                            }
+                        }
+                        if (mismatchActive) {
+                            diag_.record(DiagSeverity::Warn, L"WIFI", L"WIFI_VERSION_MISMATCH",
+                                         L"Incompatible watch discovery version=" + peerVerW +
+                                             L" (expected v2); update both Watch APK and Windows companion",
+                                         DiagRingBuffer::kDefaultRetryCooldownMs);
+                            if (newlyTriggered) {
+                                notifyStateChanged();
+                            }
                         }
                     } else if (verifyStatus == WifiHelloVerifyStatus::HmacMismatch) {
                         bool mismatchActive = false;
@@ -3016,7 +3092,30 @@ private:
 
                 // Decrypt, authenticate, anti-replay, and enforce locked peer IP BEFORE mutating state or audio
                 DecryptedWifiPacket dec;
-                if (!verifyAndDecryptWifiUplink(peerAddr, rxBuf, static_cast<size_t>(n), dec)) {
+                uint8_t wireVer = 0;
+                WifiDecryptStatus decStatus =
+                    verifyAndDecryptWifiUplinkDetailed(peerAddr, rxBuf, static_cast<size_t>(n), dec, &wireVer);
+                if (decStatus != WifiDecryptStatus::Ok) {
+                    if (decStatus == WifiDecryptStatus::VersionMismatch) {
+                        bool newlyTriggered = false;
+                        {
+                            std::lock_guard<std::mutex> lk(wifiCryptoMtx_);
+                            if (wifiVersionMismatchTracker_.recordMismatch(peerAddr, now)) {
+                                wifiVersionMismatchDetail_ = L"手表 Wi-Fi 加密协议版本不兼容 (对端: 0x" +
+                                                             std::to_wstring(static_cast<unsigned>(wireVer)) +
+                                                             L"，需要: 1)";
+                                newlyTriggered = !wifiVersionMismatch_.exchange(true, std::memory_order_acq_rel);
+                            }
+                        }
+                        diag_.record(DiagSeverity::Warn, L"WIFI", L"WIFI_CRYPTO_VERSION_MISMATCH",
+                                     L"Unsupported Wi-Fi crypto version byte=" +
+                                         std::to_wstring(static_cast<unsigned>(wireVer)) + L" (expected " +
+                                         std::to_wstring(static_cast<unsigned>(WIFI_CRYPTO_VERSION)) + L")",
+                                     DiagRingBuffer::kDefaultRetryCooldownMs);
+                        if (newlyTriggered) {
+                            notifyStateChanged();
+                        }
+                    }
                     if (wifiConnected_.load() && (now - lastRxMs > 6500)) {
                         disconnectWifi(false);
                     }
@@ -3504,6 +3603,7 @@ private:
             btExpectedDisconnect_.store(false, std::memory_order_release);
             lastDisconnectExpected_.store(false, std::memory_order_release);
             bool prevBt = btConnected_.exchange(true, std::memory_order_acq_rel);
+            sendStreamVersionHello(connectedSock, 16);
             audio_.clearMicBuffer();
             audio_.resetDropoutStats();
             audio_.setTelemetrySuppressed(false);
@@ -3527,10 +3627,21 @@ private:
                     notifyStateChanged();
                 }
 
-                handleWatchMicPacket(pkt.type, pkt.payload, pkt.payloadLen, pkt.srKhz, 16000u, true, isMuted);
+                if (pkt.type == TYPE_VERSION_HELLO) {
+                    handleStreamVersionHello(L"BT", pkt.payload, pkt.payloadLen);
+                } else {
+                    handleWatchMicPacket(pkt.type, pkt.payload, pkt.payloadLen, pkt.srKhz, 16000u, true, isMuted);
+                }
             }
 
             closeSocketAtomic(btSock_);
+            {
+                std::lock_guard<std::mutex> lk(statusMtx_);
+                peerAppVersion_.clear();
+                peerProtocolVersion_.clear();
+                streamVersionMismatch_ = false;
+                streamVersionMismatchDetail_.clear();
+            }
             bool expected = btExpectedDisconnect_.exchange(false, std::memory_order_acq_rel) ||
                             !running_.load(std::memory_order_acquire) ||
                             (mode_.load(std::memory_order_acquire) != ModePref::Bluetooth) ||
@@ -3546,6 +3657,59 @@ private:
                 notifyStateChanged();
             }
             sleepBtCancellable(500, true, addr, targetSeq);
+        }
+    }
+
+    void sendStreamVersionHello(SOCKET s, uint8_t srKhz) {
+        if (s == INVALID_SOCKET) return;
+        std::vector<uint8_t> payload = buildVersionHelloPayload();
+        sendStreamPacketWithPayload(s, TYPE_VERSION_HELLO, 0, 0, srKhz, payload.data(),
+                                    static_cast<uint16_t>(payload.size()));
+    }
+
+    void handleStreamVersionHello(const wchar_t* transportTag, const uint8_t* payload, size_t payloadLen) {
+        VersionHelloInfo info;
+        if (!parseVersionHelloPayload(payload, payloadLen, info)) {
+            return;
+        }
+        std::wstring peerAppW = utf8ToWide(info.appVersion);
+        std::wstring peerProtoW = L"stream-v" + std::to_wstring(static_cast<unsigned>(info.protocolVersion));
+        bool compatible = isStreamProtocolCompatible(STREAM_PROTOCOL_VERSION, STREAM_PROTOCOL_MIN_VERSION,
+                                                     info.protocolVersion, info.minProtocolVersion);
+        bool changed = false;
+        {
+            std::lock_guard<std::mutex> lk(statusMtx_);
+            if (peerAppVersion_ != peerAppW || peerProtocolVersion_ != peerProtoW) {
+                peerAppVersion_ = peerAppW;
+                peerProtocolVersion_ = peerProtoW;
+                changed = true;
+            }
+            if (!compatible) {
+                std::wstring detail = L"手表协议版本不兼容 (对端: v" + (peerAppW.empty() ? L"?" : peerAppW) +
+                                      L" / proto v" + std::to_wstring(static_cast<unsigned>(info.protocolVersion)) +
+                                      L"，本机: v" NOMI_VERSION_WSTR L")";
+                if (!streamVersionMismatch_ || streamVersionMismatchDetail_ != detail) {
+                    streamVersionMismatch_ = true;
+                    streamVersionMismatchDetail_ = std::move(detail);
+                    changed = true;
+                }
+            } else if (streamVersionMismatch_) {
+                streamVersionMismatch_ = false;
+                streamVersionMismatchDetail_.clear();
+                changed = true;
+            }
+        }
+        if (!compatible) {
+            diag_.record(DiagSeverity::Warn, transportTag, L"STREAM_VERSION_MISMATCH",
+                         L"peerApp=" + peerAppW + L" peerProto=" +
+                             std::to_wstring(static_cast<unsigned>(info.protocolVersion)) + L" peerMin=" +
+                             std::to_wstring(static_cast<unsigned>(info.minProtocolVersion)),
+                         DiagRingBuffer::kDefaultRetryCooldownMs);
+        } else {
+            diag_.record(DiagSeverity::Info, transportTag, L"PEER_VERSION", L"peerApp=" + peerAppW + L" " + peerProtoW);
+        }
+        if (changed) {
+            notifyStateChanged();
         }
     }
 
@@ -3619,6 +3783,9 @@ private:
     std::atomic<bool> wifiKeySyncPending_{false};
     std::atomic<bool> wifiKeyMismatch_{false};
     WifiKeyMismatchTracker wifiMismatchTracker_;
+    std::atomic<bool> wifiVersionMismatch_{false};
+    WifiKeyMismatchTracker wifiVersionMismatchTracker_;
+    std::wstring wifiVersionMismatchDetail_;
     std::wstring wifiPskFingerprint_;
     std::array<uint8_t, WIFI_CRYPTO_HS_NONCE_LEN> wifiPcNonce_{};
     std::shared_ptr<WifiCryptoSession> activeWifiSession_;
@@ -3664,6 +3831,10 @@ private:
     std::string lastGoodWatchSerial_;
     std::wstring usbDiagState_;
     std::wstring wifiError_;
+    std::wstring peerAppVersion_;
+    std::wstring peerProtocolVersion_;
+    bool streamVersionMismatch_ = false;
+    std::wstring streamVersionMismatchDetail_;
     std::string wifiPeerIp_;
     std::atomic<uint32_t> wifiPeerAddr_{0};
     std::atomic<uint32_t> pendingSavePeerAddr_{0};

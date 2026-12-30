@@ -37,6 +37,9 @@ struct WindowLayout {
     bool bannerCollapsed = false;
     bool showBannerVbCable = false;
     bool showBannerAdb = false;
+    bool showNoticeBanner = false;
+    bool showProtocolMismatchBanner = false;
+    bool showUpdateBanner = false;
     bool showBt = false;
     bool showWifi = false;
     bool showWifiPairedControls = false;
@@ -48,10 +51,17 @@ struct WindowLayout {
     bool showMonitorAccent = false;
 
     int headerHeight = kHeaderHeightCompact;
+    int noticeBannerTop = 0;
+    int noticeBannerHeight = 0;
     int bannerTop = 0;
     int bannerHeight = 0;
     int clientWidth = kClientWidth;
     int clientHeight = 460;
+
+    // Protocol mismatch / update notice banner buttons
+    UiRect btnProtocolMismatchUpdate;
+    UiRect btnUpdateOpen;
+    UiRect btnUpdateDismiss;
 
     // Setup checklist banner buttons
     UiRect btnSetupToggle;
@@ -113,6 +123,8 @@ struct WindowLayout {
     UiRect chkEcho;
     UiRect chkAutostart;
     UiRect chkMonitor;
+    UiRect chkCheckUpdates;
+    UiRect btnCheckUpdates;
 
     UiRect btnMute;
     UiRect btnRefresh;
@@ -184,12 +196,16 @@ inline ClampedWindowBounds clampWindowRectToWorkArea(int desiredX, int desiredY,
 inline WindowLayout computeWindowLayout(ModePref mode, bool duplexActive,
                                         const SetupBannerState& banner = SetupBannerState{},
                                         bool localMonitorEnabled = false, bool wifiPaired = true,
-                                        bool showWifiMismatch = false) {
+                                        bool showWifiMismatch = false,
+                                        const NoticeBannerState& notice = NoticeBannerState{}) {
     WindowLayout lo;
     lo.showBanner = banner.visible;
     lo.bannerCollapsed = banner.visible && banner.collapsed;
     lo.showBannerVbCable = banner.visible && !banner.collapsed && banner.needVbCable;
     lo.showBannerAdb = banner.visible && !banner.collapsed && banner.needAdb;
+    lo.showNoticeBanner = notice.visible;
+    lo.showProtocolMismatchBanner = notice.showProtocolMismatch;
+    lo.showUpdateBanner = notice.showUpdateAvailable;
     lo.showBt = shouldShowBluetoothRow(mode);
     lo.showWifi = shouldShowWifiControls(mode);
     lo.showWifiPairedControls = lo.showWifi && wifiPaired;
@@ -204,9 +220,25 @@ inline WindowLayout computeWindowLayout(ModePref mode, bool duplexActive,
 
     int y = lo.headerHeight + 12;
 
-    // Inline setup banner directly under status header
+    // Inline protocol mismatch / update notice banner directly under status header
+    if (lo.showNoticeBanner) {
+        lo.noticeBannerTop = lo.headerHeight + 6;
+        lo.noticeBannerHeight = notice.bannerHeight;
+        int rowY = lo.noticeBannerTop;
+        if (lo.showProtocolMismatchBanner) {
+            lo.btnProtocolMismatchUpdate = {380, rowY + 10, 84, 26};
+            rowY += kNoticeBannerRowHeight + kNoticeBannerRowGap;
+        }
+        if (lo.showUpdateBanner) {
+            lo.btnUpdateOpen = {314, rowY + 10, 84, 26};
+            lo.btnUpdateDismiss = {404, rowY + 10, 60, 26};
+        }
+        y = lo.noticeBannerTop + lo.noticeBannerHeight + kNoticeBannerGapBelow;
+    }
+
+    // Inline setup banner directly under status header (or notice banner)
     if (lo.showBanner) {
-        lo.bannerTop = lo.headerHeight + 6;
+        lo.bannerTop = lo.showNoticeBanner ? (lo.noticeBannerTop + lo.noticeBannerHeight + 6) : (lo.headerHeight + 6);
         lo.bannerHeight = banner.bannerHeight;
         lo.btnSetupToggle = {332, lo.bannerTop + 5, 52, 24};
         lo.btnSetupRecheck = {390, lo.bannerTop + 5, 74, 24};
@@ -315,7 +347,9 @@ inline WindowLayout computeWindowLayout(ModePref mode, bool duplexActive,
     }
     y += 28;
 
-    lo.chkMonitor = {18, y, 210, 22};
+    lo.chkMonitor = {18, y, 185, 22};
+    lo.chkCheckUpdates = {210, y, 148, 22};
+    lo.btnCheckUpdates = {366, y - 1, 98, 24};
     y += 36;
 
     lo.btnMute = {18, y, 104, 32};
@@ -330,14 +364,15 @@ inline WindowLayout computeWindowLayout(ModePref mode, bool duplexActive,
 
 inline bool shouldDefaultBannerCollapsed(ModePref mode, bool duplexActive, const SetupBannerState& banner,
                                          int maxClientHeight, bool localMonitorEnabled = false, bool wifiPaired = true,
-                                         bool showWifiMismatch = false) {
+                                         bool showWifiMismatch = false,
+                                         const NoticeBannerState& notice = NoticeBannerState{}) {
     if (!banner.visible || maxClientHeight <= 0) {
         return false;
     }
     const SetupBannerState expanded =
         computeSetupBannerState(mode, !banner.needVbCable, banner.needAdb, /*collapsed=*/false);
     const WindowLayout expandedLayout =
-        computeWindowLayout(mode, duplexActive, expanded, localMonitorEnabled, wifiPaired, showWifiMismatch);
+        computeWindowLayout(mode, duplexActive, expanded, localMonitorEnabled, wifiPaired, showWifiMismatch, notice);
     return expandedLayout.clientHeight > maxClientHeight;
 }
 

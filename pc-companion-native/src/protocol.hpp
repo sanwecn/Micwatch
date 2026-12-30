@@ -1,9 +1,12 @@
 #pragma once
 
+#include "version.hpp"
+
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace nomi {
 
@@ -21,6 +24,56 @@ constexpr uint8_t TYPE_SPK_AUDIO = 0x02;
 constexpr uint8_t TYPE_CTRL = 0x03;
 constexpr uint8_t TYPE_HEARTBEAT = 0x04;
 constexpr uint8_t TYPE_KEY_SYNC = 0x05;
+constexpr uint8_t TYPE_VERSION_HELLO = 0x06;
+
+constexpr size_t VERSION_HELLO_MAX_APP_LEN = 32;
+
+struct VersionHelloInfo {
+    uint8_t protocolVersion = 0;
+    uint8_t minProtocolVersion = 0;
+    std::string appVersion;
+};
+
+inline std::vector<uint8_t> buildVersionHelloPayload(uint8_t protocolVersion = STREAM_PROTOCOL_VERSION,
+                                                     uint8_t minProtocolVersion = STREAM_PROTOCOL_MIN_VERSION,
+                                                     const std::string& appVersion = NOMI_VERSION_STR) {
+    size_t verLen = std::min(appVersion.size(), VERSION_HELLO_MAX_APP_LEN);
+    std::vector<uint8_t> payload;
+    payload.reserve(3u + verLen);
+    payload.push_back(protocolVersion);
+    payload.push_back(minProtocolVersion);
+    payload.push_back(static_cast<uint8_t>(verLen));
+    for (size_t i = 0; i < verLen; ++i) {
+        payload.push_back(static_cast<uint8_t>(appVersion[i]));
+    }
+    return payload;
+}
+
+inline bool parseVersionHelloPayload(const uint8_t* data, size_t len, VersionHelloInfo& out) {
+    if (!data || len < 3u) return false;
+    uint8_t protoVer = data[0];
+    uint8_t minProtoVer = data[1];
+    uint8_t appLen = data[2];
+    if (protoVer == 0 || minProtoVer == 0 || minProtoVer > protoVer) return false;
+    if (appLen > VERSION_HELLO_MAX_APP_LEN || len != static_cast<size_t>(3u + appLen)) return false;
+    std::string ver;
+    ver.reserve(appLen);
+    for (size_t i = 0; i < appLen; ++i) {
+        uint8_t c = data[3u + i];
+        if (c < 0x20u || c > 0x7Eu) return false;
+        ver.push_back(static_cast<char>(c));
+    }
+    out.protocolVersion = protoVer;
+    out.minProtocolVersion = minProtoVer;
+    out.appVersion = std::move(ver);
+    return true;
+}
+
+inline bool isStreamProtocolCompatible(uint8_t localProto, uint8_t localMinProto, uint8_t peerProto,
+                                       uint8_t peerMinProto) {
+    if (localProto == 0 || localMinProto == 0 || peerProto == 0 || peerMinProto == 0) return false;
+    return peerProto >= localMinProto && localProto >= peerMinProto;
+}
 
 constexpr uint8_t FLAG_MUTED = 0x01;
 constexpr uint8_t FLAG_DUPLEX = 0x02;
@@ -130,6 +183,10 @@ struct EngineStatus {
     std::wstring wifiKeyIdHex;
     bool wifiKeySyncPending = false;
     bool wifiKeyMismatch = false;
+    bool protocolMismatch = false;
+    std::wstring protocolMismatchDetail;
+    std::wstring peerAppVersion;
+    std::wstring peerProtocolVersion;
     std::wstring errorCode;
     std::wstring errorSummary;
     int battery = -1;

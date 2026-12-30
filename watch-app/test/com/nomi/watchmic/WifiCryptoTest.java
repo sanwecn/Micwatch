@@ -40,6 +40,7 @@ public class WifiCryptoTest {
         testVerifyPcHelloClassificationAndDiscoveryMismatchRecovery();
         testLoopbackAudioBridgeEncryptionAndControlAuth();
         testWifiDuplexControlSyncAndModeIsolation();
+        testProtocolVersionMismatchAndVersionHello();
         System.out.println("WifiCryptoTest: all " + passed + " assertions passed.");
     }
 
@@ -256,8 +257,16 @@ public class WifiCryptoTest {
                 mismatchVer.status == WifiCrypto.PcHelloStatus.HMAC_MISMATCH && mismatchVer.result == null);
 
         WifiCrypto.PcHelloVerification legacyVer = WifiCrypto.verifyPcHello("NOMI_PC_HERE:19679:19680", pskB, watchNonce);
-        assertTrue("legacy packet returns MALFORMED",
-                legacyVer.status == WifiCrypto.PcHelloStatus.MALFORMED && legacyVer.result == null);
+        assertTrue("legacy packet returns VERSION_MISMATCH",
+                legacyVer.status == WifiCrypto.PcHelloStatus.VERSION_MISMATCH && legacyVer.result == null
+                        && "v1".equals(legacyVer.peerVersion));
+
+        WifiCrypto.PcHelloVerification futureVer = WifiCrypto.verifyPcHello(
+                "NOMI_PC_HERE:19679:19680:v3:00112233445566778899aabbccddeeff:00112233445566778899aabbccddeeff",
+                pskB, watchNonce);
+        assertTrue("unknown future version returns VERSION_MISMATCH",
+                futureVer.status == WifiCrypto.PcHelloStatus.VERSION_MISMATCH && futureVer.result == null
+                        && "v3".equals(futureVer.peerVersion));
 
         WifiCrypto.PcHelloVerification badHexVer =
                 WifiCrypto.verifyPcHello("NOMI_PC_HERE:19679:19680:v2:zzzz:yyyy", pskB, watchNonce);
@@ -837,6 +846,115 @@ public class WifiCryptoTest {
         @Override
         AudioRecord createWifiAudioRecord(int sampleRate, int frameBytes, int gen) {
             return new ToneAudioRecord();
+        }
+    }
+
+    private static void testProtocolVersionMismatchAndVersionHello() throws Exception {
+        // 1. TYPE_VERSION_HELLO encode/decode & compatibility
+        byte[] vhPayload = Protocol.buildVersionHelloPayload(2, 1, Protocol.APP_VERSION);
+        Protocol.VersionHelloInfo vh = Protocol.parseVersionHelloPayload(vhPayload, 0, vhPayload.length);
+        assertTrue("VersionHelloInfo parsed", vh != null);
+        assertTrue("VersionHello protocol version", vh.protocolVersion == 2 && vh.minProtocolVersion == 1);
+        assertTrue("VersionHello app version", Protocol.APP_VERSION.equals(vh.appVersion));
+        assertTrue("compatible peer range", Protocol.isStreamProtocolCompatible(2, 1, 3, 2));
+        assertTrue("incompatible peer range", !Protocol.isStreamProtocolCompatible(2, 1, 3, 3));
+        assertTrue("malformed short payload rejected", Protocol.parseVersionHelloPayload(new byte[]{2, 1}, 0, 2) == null);
+
+        // 2. DecryptStatus.VERSION_MISMATCH distinguished from auth failure
+        byte[] psk = WifiCrypto.generatePsk();
+        byte[] wn = WifiCrypto.generateHandshakeNonce();
+        byte[] pn = WifiCrypto.generateHandshakeNonce();
+        WifiCrypto.Session pcSide = new WifiCrypto.Session(psk, wn, pn);
+        WifiCrypto.Session watchSide = new WifiCrypto.Session(psk, wn, pn);
+        byte[] dl = new byte[128];
+        int dlLen = pcSide.encryptDownlinkForTest(
+                Protocol.TYPE_HEARTBEAT, (byte) 0, (byte) 0, (byte) 16, 1, null, 0, 0, dl);
+        assertTrue("downlink encrypted", dlLen >= Protocol.WIFI_CRYPTO_MIN_PACKET_LEN);
+        dl[0] = 0x09; // unsupported wire crypto version
+        WifiCrypto.DecryptedPacket dec = new WifiCrypto.DecryptedPacket(256);
+        assertTrue("unsupported wire version returns VERSION_MISMATCH",
+                watchSide.decryptDownlinkDetailed(dl, dlLen, dec) == WifiCrypto.Session.DecryptStatus.VERSION_MISMATCH);
+
+        // 3. Discovery version-mismatch tracker requires 2 packets from same IP in 5s, dispatches
+        //    PROTOCOL_VERSION_MISMATCH, and clears cleanly once a valid v2 PC handshake arrives.
+        final DatagramSocket watchDownSock = new DatagramSocket(0, InetAddress.getByName("127.0.0.1"));
+        watchDownSock.setSoTimeout(100);
+        final int watchDownPort = watchDownSock.getLocalPort();
+        final DatagramSocket watchDiscSock = new DatagramSocket(0, InetAddress.getByName("127.0.0.1"));
+        watchDiscSock.setSoTimeout(50);
+        final int watchDiscPort = watchDiscSock.getLocalPort();
+        final DatagramSocket pcDiscSock = new DatagramSocket(0, InetAddress.getByName("127.0.0.1"));
+        pcDiscSock.setSoTimeout(1000);
+
+        final BridgeError[] lastError = new BridgeError[]{null};
+        final boolean[] errorCleared = new boolean[]{false};
+        final boolean[] connected = new boolean[]{false};
+
+        LoopbackToneAudioBridgeService service = new LoopbackToneAudioBridgeService(watchDownSock, watchDiscSock);
+        service.wifiIdleTimeoutMs = 30_000L;
+        service.wifiIdlePollMs = 20L;
+        service.wifiDiscoverySocketTimeoutMs = 50;
+        service.setWifiPsk(psk);
+
+        // Source-IP scoping unit check
+        assertTrue("1st version mismatch from peer A does not trigger",
+                !service.recordWifiVersionMismatch("10.0.0.1", 1000L));
+        assertTrue("1st version mismatch from peer B does not aggregate with peer A",
+                !service.recordWifiVersionMismatch("10.0.0.2", 2000L));
+        assertTrue("2nd version mismatch from peer A within 5s triggers",
+                service.recordWifiVersionMismatch("10.0.0.1", 3000L));
+        service.resetWifiVersionMismatch();
+
+        service.setCallback(new AudioBridgeService.BridgeCallback() {
+            @Override
+            public void onConnectionChanged(boolean c) {
+                connected[0] = c;
+            }
+            @Override
+            public void onAudioLevel(float level) {}
+            @Override
+            public void onMuteChanged(boolean muted) {}
+            @Override
+            public void onBridgeError(BridgeError error, boolean recoverable) {
+                lastError[0] = error;
+            }
+            @Override
+            public void onBridgeErrorCleared() {
+                errorCleared[0] = true;
+            }
+        });
+
+        try {
+            service.startMode(Mode.WIFI);
+            waitUntil(() -> service.getCurrentMode() == Mode.WIFI, 2000, "Mode.WIFI should start");
+
+            InetAddress loopback = InetAddress.getByName("127.0.0.1");
+            byte[] legacyHello = ("NOMI_PC_HERE:19679:" + watchDownPort).getBytes(StandardCharsets.UTF_8);
+            pcDiscSock.send(new DatagramPacket(legacyHello, legacyHello.length, loopback, watchDiscPort));
+            Thread.sleep(80);
+            assertTrue("single legacy packet does not trigger error", lastError[0] == null);
+
+            pcDiscSock.send(new DatagramPacket(legacyHello, legacyHello.length, loopback, watchDiscPort));
+            waitUntil(() -> lastError[0] == BridgeError.PROTOCOL_VERSION_MISMATCH, 2000,
+                    "2nd legacy packet within 5s should dispatch PROTOCOL_VERSION_MISMATCH");
+
+            // Now send a valid v2 PC_HERE handshake and verify error clears & watch responds with v2 hello
+            byte[] validPcHello = WifiCrypto.buildPcHello(psk, 19679, watchDownPort, pn, null)
+                    .getBytes(StandardCharsets.UTF_8);
+            pcDiscSock.send(new DatagramPacket(validPcHello, validPcHello.length, loopback, watchDiscPort));
+            byte[] discRxBuf = new byte[512];
+            DatagramPacket discRx = new DatagramPacket(discRxBuf, discRxBuf.length);
+            pcDiscSock.receive(discRx);
+            String watchHello = new String(discRx.getData(), 0, discRx.getLength(), StandardCharsets.UTF_8);
+            byte[] watchNonceReply = WifiCrypto.parseAndVerifyWatchHello(watchHello, psk);
+            assertTrue("watch responds with valid v2 hello after version mismatch", watchNonceReply != null);
+            waitUntil(() -> errorCleared[0], 2000,
+                    "valid v2 handshake should clear PROTOCOL_VERSION_MISMATCH");
+        } finally {
+            service.onDestroy();
+            watchDownSock.close();
+            watchDiscSock.close();
+            pcDiscSock.close();
         }
     }
 

@@ -16,8 +16,35 @@ constexpr int kSetupBannerHeaderHeight = 34;
 constexpr int kSetupBannerRowHeight = 46;
 constexpr int kSetupBannerBottomPad = 4;
 constexpr int kSetupBannerGapBelow = 12;
+constexpr int kNoticeBannerRowHeight = 46;
+constexpr int kNoticeBannerRowGap = 4;
+constexpr int kNoticeBannerGapBelow = 10;
 
 constexpr wchar_t kOutputPausedPlaceholder[] = L"(未安装 VB-Cable，输出已安全暂停)";
+
+struct NoticeBannerState {
+    bool showProtocolMismatch = false;
+    bool showUpdateAvailable = false;
+    int rowCount = 0;
+    bool visible = false;
+    int bannerHeight = 0;
+    int layoutOffsetY = 0;
+
+    bool operator==(const NoticeBannerState& other) const = default;
+};
+
+inline NoticeBannerState computeNoticeBannerState(bool protocolMismatch, bool updateAvailable) {
+    NoticeBannerState st;
+    st.showProtocolMismatch = protocolMismatch;
+    st.showUpdateAvailable = updateAvailable;
+    st.rowCount = (protocolMismatch ? 1 : 0) + (updateAvailable ? 1 : 0);
+    st.visible = (st.rowCount > 0);
+    if (st.visible) {
+        st.bannerHeight = st.rowCount * kNoticeBannerRowHeight + (st.rowCount > 1 ? kNoticeBannerRowGap : 0);
+        st.layoutOffsetY = st.bannerHeight + kNoticeBannerGapBelow;
+    }
+    return st;
+}
 
 struct SetupBannerState {
     bool needVbCable = false;

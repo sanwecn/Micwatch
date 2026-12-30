@@ -837,11 +837,16 @@ enum class WifiHelloVerifyStatus : uint8_t {
     Ok = 0,
     Malformed = 1,
     HmacMismatch = 2,
+    VersionMismatch = 3,
 };
 
 inline WifiHelloVerifyStatus verifyWifiWatchHello(const std::string& msg,
                                                   const std::array<uint8_t, WIFI_CRYPTO_KEY_LEN>& psk,
-                                                  std::array<uint8_t, WIFI_CRYPTO_HS_NONCE_LEN>& outWatchNonce) {
+                                                  std::array<uint8_t, WIFI_CRYPTO_HS_NONCE_LEN>& outWatchNonce,
+                                                  std::string* outPeerVersion = nullptr) {
+    if (outPeerVersion) {
+        outPeerVersion->clear();
+    }
     const size_t prefixLen = std::strlen(DISCOVER_WATCH_PREFIX);
     if (msg.size() <= prefixLen || msg.compare(0, prefixLen, DISCOVER_WATCH_PREFIX) != 0) {
         return WifiHelloVerifyStatus::Malformed;
@@ -861,8 +866,32 @@ inline WifiHelloVerifyStatus verifyWifiWatchHello(const std::string& msg,
         parts.push_back(rest.substr(pos, colon - pos));
         pos = colon + 1;
     }
-    // Expected: [0]=batt, [1]=srKhz, [2]=v2, [3]=watchNonceHex, [4]=watchAuthHex
-    if (parts.size() != 5 || parts[2] != "v2") return WifiHelloVerifyStatus::Malformed;
+    auto isSmallDigits = [](const std::string& s) {
+        if (s.empty() || s.size() > 5) return false;
+        return std::all_of(s.begin(), s.end(), [](unsigned char c) { return c >= '0' && c <= '9'; });
+    };
+    if (parts.size() < 2 || !isSmallDigits(parts[0]) || !isSmallDigits(parts[1])) {
+        return WifiHelloVerifyStatus::Malformed;
+    }
+    // Legacy v1 cleartext hello: NOMI_WATCH_HELLO:<batt>:<srKhz>
+    if (parts.size() == 2) {
+        if (outPeerVersion) {
+            *outPeerVersion = "v1";
+        }
+        return WifiHelloVerifyStatus::VersionMismatch;
+    }
+    // Expected v2: [0]=batt, [1]=srKhz, [2]=v2, [3]=watchNonceHex, [4]=watchAuthHex
+    if (parts[2] != "v2") {
+        if (parts[2].empty() || parts[2].size() > 16 ||
+            !std::all_of(parts[2].begin(), parts[2].end(), [](unsigned char c) { return c > 0x20u && c <= 0x7Eu; })) {
+            return WifiHelloVerifyStatus::Malformed;
+        }
+        if (outPeerVersion) {
+            *outPeerVersion = parts[2];
+        }
+        return WifiHelloVerifyStatus::VersionMismatch;
+    }
+    if (parts.size() != 5) return WifiHelloVerifyStatus::Malformed;
     std::array<uint8_t, WIFI_CRYPTO_HS_NONCE_LEN> nonce{};
     uint8_t auth[WIFI_CRYPTO_HS_AUTH_LEN]{};
     if (!crypto_detail::fromHex(parts[3], nonce.data(), nonce.size()) ||
@@ -1001,6 +1030,13 @@ private:
     uint64_t windowMask_ = 0;
 };
 
+enum class WifiDecryptStatus : uint8_t {
+    Ok = 0,
+    VersionMismatch = 1,
+    InvalidPacket = 2,
+    AuthOrReplayFailed = 3,
+};
+
 struct DecryptedWifiPacket {
     uint8_t type = 0;
     uint8_t flags = 0;
@@ -1113,14 +1149,26 @@ public:
         return encryptDirectional(true, type, flags, battery, srKhz, seq, payload, payloadLen, outWireBuf, outBufCap);
     }
 
+    /** Decrypts and authenticates a Watch -> PC uplink UDP datagram with detailed failure status. */
+    WifiDecryptStatus decryptUplinkDetailed(const uint8_t* wireBuf, size_t wireLen, DecryptedWifiPacket& out,
+                                            uint8_t* outWireVersion = nullptr) {
+        return decryptDirectionalDetailed(true, wireBuf, wireLen, out, outWireVersion);
+    }
+
+    /** Decrypts and authenticates a PC -> Watch downlink UDP datagram with detailed status (for unit tests). */
+    WifiDecryptStatus decryptDownlinkDetailedForTest(const uint8_t* wireBuf, size_t wireLen, DecryptedWifiPacket& out,
+                                                     uint8_t* outWireVersion = nullptr) {
+        return decryptDirectionalDetailed(false, wireBuf, wireLen, out, outWireVersion);
+    }
+
     /** Decrypts and authenticates a Watch -> PC uplink UDP datagram. */
     bool decryptUplink(const uint8_t* wireBuf, size_t wireLen, DecryptedWifiPacket& out) {
-        return decryptDirectional(true, wireBuf, wireLen, out);
+        return decryptDirectionalDetailed(true, wireBuf, wireLen, out, nullptr) == WifiDecryptStatus::Ok;
     }
 
     /** Decrypts and authenticates a PC -> Watch downlink UDP datagram (for symmetric unit tests). */
     bool decryptDownlinkForTest(const uint8_t* wireBuf, size_t wireLen, DecryptedWifiPacket& out) {
-        return decryptDirectional(false, wireBuf, wireLen, out);
+        return decryptDirectionalDetailed(false, wireBuf, wireLen, out, nullptr) == WifiDecryptStatus::Ok;
     }
 
 private:
@@ -1161,21 +1209,27 @@ private:
         return ok ? totalLen : 0;
     }
 
-    bool decryptDirectional(bool watchToPc, const uint8_t* wireBuf, size_t wireLen, DecryptedWifiPacket& out) {
-        if (!wireBuf || wireLen < WIFI_CRYPTO_MIN_PACKET_LEN) return false;
-        if (wireBuf[0] != WIFI_CRYPTO_VERSION) return false;
+    WifiDecryptStatus decryptDirectionalDetailed(bool watchToPc, const uint8_t* wireBuf, size_t wireLen,
+                                                 DecryptedWifiPacket& out, uint8_t* outWireVersion) {
+        if (!wireBuf || wireLen < WIFI_CRYPTO_MIN_PACKET_LEN) return WifiDecryptStatus::InvalidPacket;
+        if (wireBuf[0] != WIFI_CRYPTO_VERSION) {
+            if (outWireVersion) {
+                *outWireVersion = wireBuf[0];
+            }
+            return WifiDecryptStatus::VersionMismatch;
+        }
         const uint8_t type = wireBuf[1];
-        if (!isValidWifiPacketType(type)) return false;
+        if (!isValidWifiPacketType(type)) return WifiDecryptStatus::InvalidPacket;
 
         const size_t ctLen = wireLen - WIFI_CRYPTO_HEADER_LEN - WIFI_CRYPTO_TAG_LEN;
-        if (ctLen < WIFI_CRYPTO_INNER_HEADER_LEN) return false;
+        if (ctLen < WIFI_CRYPTO_INNER_HEADER_LEN) return WifiDecryptStatus::InvalidPacket;
         const size_t payloadLen = ctLen - WIFI_CRYPTO_INNER_HEADER_LEN;
-        if (payloadLen > sizeof(out.payload)) return false;
+        if (payloadLen > sizeof(out.payload)) return WifiDecryptStatus::InvalidPacket;
 
         const uint64_t counter = crypto_detail::readBe64(wireBuf + 2);
 
         std::lock_guard<std::mutex> rxLk(rxMtx_);
-        if (!active_ || !rxReplay_.wouldAccept(counter)) return false;
+        if (!active_ || !rxReplay_.wouldAccept(counter)) return WifiDecryptStatus::AuthOrReplayFailed;
 
         uint8_t nonce[WIFI_CRYPTO_NONCE_LEN];
         const uint8_t* salt = watchToPc ? w2pSalt_ : p2wSalt_;
@@ -1187,7 +1241,7 @@ private:
         const uint8_t* ct = wireBuf + WIFI_CRYPTO_HEADER_LEN;
         const uint8_t* tag = ct + ctLen;
         if (!aes.decrypt(nonce, wireBuf, WIFI_CRYPTO_HEADER_LEN, ct, ctLen, tag, plain)) {
-            return false;
+            return WifiDecryptStatus::AuthOrReplayFailed;
         }
 
         // Advance replay window ONLY after GCM authentication tag succeeded
@@ -1204,7 +1258,7 @@ private:
             std::memcpy(out.payload, plain + WIFI_CRYPTO_INNER_HEADER_LEN, payloadLen);
         }
         crypto_detail::secureZero(plain, ctLen);
-        return true;
+        return WifiDecryptStatus::Ok;
     }
 
     mutable std::mutex txMtx_;

@@ -264,22 +264,30 @@ public final class WifiCrypto {
     public enum PcHelloStatus {
         OK,
         MALFORMED,
-        HMAC_MISMATCH
+        HMAC_MISMATCH,
+        VERSION_MISMATCH
     }
 
     public static final class PcHelloVerification {
         public final PcHelloStatus status;
         public final PcHelloResult result;
+        public final String peerVersion;
 
         PcHelloVerification(PcHelloStatus status, PcHelloResult result) {
+            this(status, result, null);
+        }
+
+        PcHelloVerification(PcHelloStatus status, PcHelloResult result, String peerVersion) {
             this.status = status;
             this.result = result;
+            this.peerVersion = peerVersion;
         }
     }
 
     /**
      * Parses and authenticates a PC discovery message against the paired PSK, distinguishing
-     * structurally valid v2 packets that fail HMAC verification (key mismatch) from malformed/legacy packets.
+     * structurally valid v2 packets that fail HMAC verification (key mismatch) and legacy or
+     * unknown handshake versions (version mismatch) from malformed packets.
      */
     public static PcHelloVerification verifyPcHello(String msg, byte[] psk, byte[] expectedWatchNonce) {
         if (msg == null || psk == null || psk.length != Protocol.WIFI_CRYPTO_KEY_LEN) {
@@ -290,21 +298,40 @@ public final class WifiCrypto {
         }
         String rest = msg.substring(Protocol.DISCOVER_PC_PREFIX.length()).trim();
         String[] parts = rest.split(":");
-        // Expected: [0]=uplinkPort, [1]=downlinkPort, [2]=v2, [3]=pcNonce, [4]=pcAuth
-        // Optional: [5]=watchNonce, [6]=pairAuth
-        if (parts.length != 5 && parts.length != 7) {
-            return new PcHelloVerification(PcHelloStatus.MALFORMED, null);
-        }
-        if (!HANDSHAKE_VERSION.equals(parts[2])) {
+        if (parts.length < 2) {
             return new PcHelloVerification(PcHelloStatus.MALFORMED, null);
         }
         int uplinkPort;
+        int downlinkPort;
         try {
             uplinkPort = Integer.parseInt(parts[0].trim());
+            downlinkPort = Integer.parseInt(parts[1].trim());
         } catch (NumberFormatException e) {
             return new PcHelloVerification(PcHelloStatus.MALFORMED, null);
         }
-        if (uplinkPort < 1024 || uplinkPort > 65535) {
+        if (uplinkPort < 1024 || uplinkPort > 65535 || downlinkPort < 1024 || downlinkPort > 65535) {
+            return new PcHelloVerification(PcHelloStatus.MALFORMED, null);
+        }
+        // Legacy v1 cleartext hello: NOMI_PC_HERE:<uplinkPort>:<downlinkPort>
+        if (parts.length == 2) {
+            return new PcHelloVerification(PcHelloStatus.VERSION_MISMATCH, null, "v1");
+        }
+        // Expected: [0]=uplinkPort, [1]=downlinkPort, [2]=v2, [3]=pcNonce, [4]=pcAuth
+        // Optional: [5]=watchNonce, [6]=pairAuth
+        if (!HANDSHAKE_VERSION.equals(parts[2])) {
+            String ver = parts[2].trim();
+            if (ver.isEmpty() || ver.length() > 16) {
+                return new PcHelloVerification(PcHelloStatus.MALFORMED, null);
+            }
+            for (int i = 0; i < ver.length(); i++) {
+                char c = ver.charAt(i);
+                if (c <= 0x20 || c > 0x7E) {
+                    return new PcHelloVerification(PcHelloStatus.MALFORMED, null);
+                }
+            }
+            return new PcHelloVerification(PcHelloStatus.VERSION_MISMATCH, null, ver);
+        }
+        if (parts.length != 5 && parts.length != 7) {
             return new PcHelloVerification(PcHelloStatus.MALFORMED, null);
         }
 
@@ -630,44 +657,65 @@ public final class WifiCrypto {
             }
         }
 
+        public enum DecryptStatus {
+            OK,
+            VERSION_MISMATCH,
+            INVALID_PACKET,
+            AUTH_OR_REPLAY_FAILED
+        }
+
+        /**
+         * Decrypts and authenticates a PC -> Watch UDP datagram with detailed failure status.
+         */
+        public DecryptStatus decryptDownlinkDetailed(byte[] wireBuf, int wireLen, DecryptedPacket out) {
+            return decryptDirectionalDetailed(false, wireBuf, wireLen, out);
+        }
+
+        /**
+         * Decrypts and authenticates a Watch -> PC UDP datagram with detailed status (for JVM tests).
+         */
+        public DecryptStatus decryptUplinkDetailedForTest(byte[] wireBuf, int wireLen, DecryptedPacket out) {
+            return decryptDirectionalDetailed(true, wireBuf, wireLen, out);
+        }
+
         /**
          * Decrypts and authenticates a PC -> Watch UDP datagram.
          * Drops unencrypted, malformed, tampered, or replayed packets.
          */
         public boolean decryptDownlink(byte[] wireBuf, int wireLen, DecryptedPacket out) {
-            return decryptDirectional(false, wireBuf, wireLen, out);
+            return decryptDirectionalDetailed(false, wireBuf, wireLen, out) == DecryptStatus.OK;
         }
 
         /**
          * Decrypts and authenticates a Watch -> PC UDP datagram (for symmetric testing in JVM).
          */
         public boolean decryptUplinkForTest(byte[] wireBuf, int wireLen, DecryptedPacket out) {
-            return decryptDirectional(true, wireBuf, wireLen, out);
+            return decryptDirectionalDetailed(true, wireBuf, wireLen, out) == DecryptStatus.OK;
         }
 
-        private boolean decryptDirectional(boolean watchToPc, byte[] wireBuf, int wireLen, DecryptedPacket out) {
+        private DecryptStatus decryptDirectionalDetailed(boolean watchToPc, byte[] wireBuf, int wireLen, DecryptedPacket out) {
             if (closed || wireBuf == null || out == null || wireLen < Protocol.WIFI_CRYPTO_MIN_PACKET_LEN
                     || wireLen > wireBuf.length) {
-                return false;
+                return DecryptStatus.INVALID_PACKET;
             }
             if (wireBuf[0] != Protocol.WIFI_CRYPTO_VERSION) {
-                return false;
+                return DecryptStatus.VERSION_MISMATCH;
             }
             byte type = wireBuf[1];
             if (!isValidWifiPacketType(type)) {
-                return false;
+                return DecryptStatus.INVALID_PACKET;
             }
             int ctAndTagLen = wireLen - Protocol.WIFI_CRYPTO_HEADER_LEN;
             int plainLen = ctAndTagLen - Protocol.WIFI_CRYPTO_TAG_LEN;
             int payloadLen = plainLen - Protocol.WIFI_CRYPTO_INNER_HEADER_LEN;
             if (payloadLen < 0 || payloadLen > out.payload.length) {
-                return false;
+                return DecryptStatus.INVALID_PACKET;
             }
             long counter = readBe64(wireBuf, 2);
 
             synchronized (rxLock) {
                 if (closed || !rxReplay.wouldAccept(counter)) {
-                    return false;
+                    return DecryptStatus.AUTH_OR_REPLAY_FAILED;
                 }
 
                 byte[] salt = watchToPc ? w2pSalt : p2wSalt;
@@ -681,10 +729,10 @@ public final class WifiCrypto {
                     rxCipher.updateAAD(wireBuf, 0, Protocol.WIFI_CRYPTO_HEADER_LEN);
                     int decLen = rxCipher.doFinal(wireBuf, Protocol.WIFI_CRYPTO_HEADER_LEN, ctAndTagLen, plainBuf, 0);
                     if (decLen != plainLen) {
-                        return false;
+                        return DecryptStatus.AUTH_OR_REPLAY_FAILED;
                     }
                 } catch (GeneralSecurityException e) {
-                    return false;
+                    return DecryptStatus.AUTH_OR_REPLAY_FAILED;
                 }
 
                 // Advance anti-replay window ONLY after GCM authentication tag succeeded
@@ -700,7 +748,7 @@ public final class WifiCrypto {
                 if (payloadLen > 0) {
                     System.arraycopy(plainBuf, Protocol.WIFI_CRYPTO_INNER_HEADER_LEN, out.payload, 0, payloadLen);
                 }
-                return true;
+                return DecryptStatus.OK;
             }
         }
     }

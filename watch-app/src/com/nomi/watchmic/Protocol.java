@@ -21,6 +21,70 @@ public final class Protocol {
     public static final byte TYPE_CTRL = 0x03;
     public static final byte TYPE_HEARTBEAT = 0x04; // Also used for DTX silence/mute keepalive
     public static final byte TYPE_KEY_SYNC = 0x05;  // USB loopback-only 256-bit Wi-Fi PSK sync
+    public static final byte TYPE_VERSION_HELLO = 0x06; // Optional USB/BT protocol & app version negotiation
+
+    public static final String APP_VERSION = "1.6.0";
+    public static final int STREAM_PROTOCOL_VERSION = 2;
+    public static final int STREAM_PROTOCOL_MIN_VERSION = 1;
+    public static final int VERSION_HELLO_MAX_APP_LEN = 32;
+
+    public static final class VersionHelloInfo {
+        public final int protocolVersion;
+        public final int minProtocolVersion;
+        public final String appVersion;
+
+        public VersionHelloInfo(int protocolVersion, int minProtocolVersion, String appVersion) {
+            this.protocolVersion = protocolVersion;
+            this.minProtocolVersion = minProtocolVersion;
+            this.appVersion = appVersion;
+        }
+    }
+
+    public static byte[] buildVersionHelloPayload(int protocolVersion, int minProtocolVersion, String appVersion) {
+        String ver = (appVersion != null) ? appVersion : "";
+        byte[] verBytes = ver.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        int len = Math.min(verBytes.length, VERSION_HELLO_MAX_APP_LEN);
+        byte[] payload = new byte[3 + len];
+        payload[0] = (byte) (protocolVersion & 0xFF);
+        payload[1] = (byte) (minProtocolVersion & 0xFF);
+        payload[2] = (byte) (len & 0xFF);
+        System.arraycopy(verBytes, 0, payload, 3, len);
+        return payload;
+    }
+
+    public static byte[] buildVersionHelloPayload() {
+        return buildVersionHelloPayload(STREAM_PROTOCOL_VERSION, STREAM_PROTOCOL_MIN_VERSION, APP_VERSION);
+    }
+
+    public static VersionHelloInfo parseVersionHelloPayload(byte[] data, int offset, int length) {
+        if (data == null || offset < 0 || length < 3 || offset + length > data.length) {
+            return null;
+        }
+        int protoVer = data[offset] & 0xFF;
+        int minProtoVer = data[offset + 1] & 0xFF;
+        int appLen = data[offset + 2] & 0xFF;
+        if (protoVer == 0 || minProtoVer == 0 || minProtoVer > protoVer) {
+            return null;
+        }
+        if (appLen > VERSION_HELLO_MAX_APP_LEN || length != 3 + appLen) {
+            return null;
+        }
+        for (int i = 0; i < appLen; i++) {
+            int c = data[offset + 3 + i] & 0xFF;
+            if (c < 0x20 || c > 0x7E) {
+                return null;
+            }
+        }
+        String appVer = new String(data, offset + 3, appLen, java.nio.charset.StandardCharsets.US_ASCII);
+        return new VersionHelloInfo(protoVer, minProtoVer, appVer);
+    }
+
+    public static boolean isStreamProtocolCompatible(int localProto, int localMinProto, int peerProto, int peerMinProto) {
+        if (localProto <= 0 || localMinProto <= 0 || peerProto <= 0 || peerMinProto <= 0) {
+            return false;
+        }
+        return peerProto >= localMinProto && localProto >= peerMinProto;
+    }
 
     public static final byte FLAG_MUTED = 0x01;
     public static final byte FLAG_DUPLEX = 0x02;

@@ -191,7 +191,11 @@ public class AudioBridgeService extends Service {
     private volatile WifiCrypto.Session wifiCryptoSession;
     private final Object wifiMismatchLock = new Object();
     private final Map<String, MismatchPeerEntry> wifiMismatchPeers = new HashMap<>();
+    private final Map<String, MismatchPeerEntry> wifiVersionMismatchPeers = new HashMap<>();
     private volatile boolean wifiKeyMismatchHintActive = false;
+    private volatile boolean wifiVersionMismatchActive = false;
+    private volatile String peerAppVersion = "";
+    private volatile int peerProtocolVersion = 0;
 
     private static final class MismatchPeerEntry {
         long lastMismatchMs;
@@ -1160,6 +1164,7 @@ public class AudioBridgeService extends Service {
             final boolean allowKeySync) {
         resetDspForRate(sampleRate, frameMs);
         final AtomicBoolean sessionAlive = new AtomicBoolean(true);
+        final AtomicBoolean sendVersionHelloReply = new AtomicBoolean(false);
         final long[] lastPeerRxMs = new long[]{0L};
 
         Thread ctrlReader = new Thread(() -> {
@@ -1185,6 +1190,28 @@ public class AudioBridgeService extends Service {
                             setWifiPsk(syncedKey);
                         } finally {
                             Arrays.fill(syncedKey, (byte) 0);
+                        }
+                    } else if (type == Protocol.TYPE_VERSION_HELLO && len > 0 && len <= 64) {
+                        byte[] verPayload = new byte[len];
+                        dis.readFully(verPayload);
+                        Protocol.VersionHelloInfo info = Protocol.parseVersionHelloPayload(verPayload, 0, len);
+                        if (info != null) {
+                            peerAppVersion = info.appVersion;
+                            peerProtocolVersion = info.protocolVersion;
+                            sendVersionHelloReply.set(true);
+                            if (!Protocol.isStreamProtocolCompatible(
+                                    Protocol.STREAM_PROTOCOL_VERSION,
+                                    Protocol.STREAM_PROTOCOL_MIN_VERSION,
+                                    info.protocolVersion,
+                                    info.minProtocolVersion)) {
+                                Log.w(TAG, "Stream protocol version mismatch: peer=" + info.appVersion
+                                        + " (proto v" + info.protocolVersion + ", min v" + info.minProtocolVersion + ")");
+                                wifiVersionMismatchActive = true;
+                                notifyBridgeError(BridgeError.PROTOCOL_VERSION_MISMATCH, true);
+                            } else if (activeError == BridgeError.PROTOCOL_VERSION_MISMATCH) {
+                                wifiVersionMismatchActive = false;
+                                clearBridgeError();
+                            }
                         }
                     } else if (len > 0) {
                         dis.skipBytes(len);
@@ -1249,6 +1276,21 @@ public class AudioBridgeService extends Service {
             long lastDtxHbMs = 0L;
 
             while (isSessionActive(gen) && sessionAlive.get()) {
+                if (sendVersionHelloReply.compareAndSet(true, false)) {
+                    byte[] verPayload = Protocol.buildVersionHelloPayload();
+                    byte[] verPacket = new byte[8 + verPayload.length];
+                    verPacket[0] = Protocol.MAGIC_0;
+                    verPacket[1] = Protocol.MAGIC_1;
+                    verPacket[2] = Protocol.TYPE_VERSION_HELLO;
+                    verPacket[3] = muted ? Protocol.FLAG_MUTED : 0;
+                    verPacket[4] = battPct;
+                    verPacket[5] = (byte) (sampleRate / 1000);
+                    verPacket[6] = (byte) ((verPayload.length >> 8) & 0xFF);
+                    verPacket[7] = (byte) (verPayload.length & 0xFF);
+                    System.arraycopy(verPayload, 0, verPacket, 8, verPayload.length);
+                    out.write(verPacket);
+                    out.flush();
+                }
                 int read = readExactShorts(recorder, pcmShorts, samples, gen, sessionAlive);
                 if (read <= 0) break;
 
@@ -1820,6 +1862,104 @@ public class AudioBridgeService extends Service {
         }
     }
 
+    boolean recordWifiVersionMismatch(String sourceIp, long nowMs) {
+        if (sourceIp == null || sourceIp.isEmpty()) {
+            return false;
+        }
+        boolean active;
+        synchronized (wifiMismatchLock) {
+            pruneExpiredPeerMapLocked(wifiVersionMismatchPeers, nowMs);
+            MismatchPeerEntry entry = wifiVersionMismatchPeers.get(sourceIp);
+            if (entry != null) {
+                if (nowMs >= entry.lastMismatchMs && (nowMs - entry.lastMismatchMs) <= WIFI_KEY_MISMATCH_WINDOW_MS) {
+                    entry.activeUntilMs = nowMs + wifiKeyMismatchExpireMs;
+                }
+                entry.lastMismatchMs = nowMs;
+            } else {
+                if (wifiVersionMismatchPeers.size() >= WIFI_KEY_MISMATCH_MAX_PEERS) {
+                    String oldestKey = null;
+                    long oldestMs = Long.MAX_VALUE;
+                    for (Map.Entry<String, MismatchPeerEntry> e : wifiVersionMismatchPeers.entrySet()) {
+                        if (e.getValue().lastMismatchMs < oldestMs) {
+                            oldestMs = e.getValue().lastMismatchMs;
+                            oldestKey = e.getKey();
+                        }
+                    }
+                    if (oldestKey != null) {
+                        wifiVersionMismatchPeers.remove(oldestKey);
+                    }
+                }
+                MismatchPeerEntry created = new MismatchPeerEntry();
+                created.lastMismatchMs = nowMs;
+                created.activeUntilMs = 0L;
+                wifiVersionMismatchPeers.put(sourceIp, created);
+            }
+            active = hasActivePeerMismatchLocked(wifiVersionMismatchPeers, nowMs);
+        }
+        return active;
+    }
+
+    boolean expireWifiVersionMismatchIfNeeded(long nowMs) {
+        boolean stillActive;
+        synchronized (wifiMismatchLock) {
+            pruneExpiredPeerMapLocked(wifiVersionMismatchPeers, nowMs);
+            stillActive = hasActivePeerMismatchLocked(wifiVersionMismatchPeers, nowMs);
+        }
+        if (!stillActive && wifiVersionMismatchActive) {
+            wifiVersionMismatchActive = false;
+            if (activeError == BridgeError.PROTOCOL_VERSION_MISMATCH) {
+                clearBridgeError();
+            }
+            return true;
+        }
+        return false;
+    }
+
+    void resetWifiVersionMismatch() {
+        synchronized (wifiMismatchLock) {
+            wifiVersionMismatchPeers.clear();
+        }
+        if (wifiVersionMismatchActive) {
+            wifiVersionMismatchActive = false;
+            if (activeError == BridgeError.PROTOCOL_VERSION_MISMATCH) {
+                clearBridgeError();
+            }
+        }
+    }
+
+    private void pruneExpiredPeerMapLocked(Map<String, MismatchPeerEntry> map, long nowMs) {
+        Iterator<Map.Entry<String, MismatchPeerEntry>> it = map.entrySet().iterator();
+        while (it.hasNext()) {
+            MismatchPeerEntry e = it.next().getValue();
+            boolean active = e.activeUntilMs > nowMs;
+            boolean recent = nowMs >= e.lastMismatchMs && (nowMs - e.lastMismatchMs) <= WIFI_KEY_MISMATCH_WINDOW_MS;
+            if (!active && !recent) {
+                it.remove();
+            }
+        }
+    }
+
+    private boolean hasActivePeerMismatchLocked(Map<String, MismatchPeerEntry> map, long nowMs) {
+        for (MismatchPeerEntry e : map.values()) {
+            if (e.activeUntilMs > nowMs) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    public boolean isWifiVersionMismatchActive() {
+        return wifiVersionMismatchActive;
+    }
+
+    public String getPeerAppVersion() {
+        return peerAppVersion;
+    }
+
+    public int getPeerProtocolVersion() {
+        return peerProtocolVersion;
+    }
+
     private void runWifiDiscoveryLoop(final int gen) {
         byte[] rxBuf = new byte[512];
         DatagramPacket rx = new DatagramPacket(rxBuf, rxBuf.length);
@@ -1827,9 +1967,11 @@ public class AudioBridgeService extends Service {
         long helloIntervalMs = WIFI_DISCOVERY_INITIAL_INTERVAL_MS;
         boolean hasBroadcastSinceDisconnect = false;
         resetWifiHmacMismatch();
+        resetWifiVersionMismatch();
         while (isSessionActive(gen)) {
             long loopNow = clockElapsedMs();
             expireWifiHmacMismatchIfNeeded(loopNow);
+            expireWifiVersionMismatchIfNeeded(loopNow);
             // Stop ALL discovery broadcasts once connected! Only broadcast while disconnected.
             if (wifiPeerSnapshot == null) {
                 if (!hasBroadcastSinceDisconnect || (loopNow - lastHelloMs) >= helloIntervalMs) {
@@ -1879,10 +2021,23 @@ public class AudioBridgeService extends Service {
                         }
                         continue;
                     }
+                    if (ver.status == WifiCrypto.PcHelloStatus.VERSION_MISMATCH) {
+                        if (lockedPeer == null && rx.getAddress() != null) {
+                            String sourceIp = rx.getAddress().getHostAddress();
+                            if (recordWifiVersionMismatch(sourceIp, clockElapsedMs()) && !wifiVersionMismatchActive) {
+                                wifiVersionMismatchActive = true;
+                                Log.w(TAG, "Repeated Wi-Fi protocol version mismatch from " + sourceIp
+                                        + " (peerVersion=" + ver.peerVersion + ")");
+                                notifyBridgeError(BridgeError.PROTOCOL_VERSION_MISMATCH, true);
+                            }
+                        }
+                        continue;
+                    }
                     if (ver.status != WifiCrypto.PcHelloStatus.OK || ver.result == null) {
                         continue;
                     }
                     resetWifiHmacMismatch();
+                    resetWifiVersionMismatch();
                     WifiCrypto.PcHelloResult hs = ver.result;
                     if (!hs.hasPairAuth) {
                         if (lockedPeer != null) {
@@ -1980,7 +2135,17 @@ public class AudioBridgeService extends Service {
                 if (session == null || session.isClosed()) {
                     continue;
                 }
-                if (!session.decryptDownlink(rxBuf, len, decrypted)) {
+                WifiCrypto.Session.DecryptStatus decStatus = session.decryptDownlinkDetailed(rxBuf, len, decrypted);
+                if (decStatus != WifiCrypto.Session.DecryptStatus.OK) {
+                    if (decStatus == WifiCrypto.Session.DecryptStatus.VERSION_MISMATCH && rx.getAddress() != null) {
+                        String sourceIp = rx.getAddress().getHostAddress();
+                        Log.w(TAG, "Wi-Fi downlink unsupported crypto version byte="
+                                + (rxBuf[0] & 0xFF) + " from " + sourceIp);
+                        if (recordWifiVersionMismatch(sourceIp, clockElapsedMs()) && !wifiVersionMismatchActive) {
+                            wifiVersionMismatchActive = true;
+                            notifyBridgeError(BridgeError.PROTOCOL_VERSION_MISMATCH, true);
+                        }
+                    }
                     // Reject and drop unencrypted, malformed, replayed, or tag-failing datagrams
                     continue;
                 }

@@ -14,6 +14,8 @@
 #include "theme_palette.hpp"
 #include "ui_layout.hpp"
 #include "ui_timer_policy.hpp"
+#include "update_checker.hpp"
+#include "version.hpp"
 
 #include <commctrl.h>
 #include <dbt.h>
@@ -45,6 +47,7 @@ constexpr UINT WM_WAKE_EXISTING = WM_APP + 2;
 constexpr UINT WM_APP_STATE_CHANGED = WM_APP + 3;
 constexpr UINT WM_APP_AUDIO_DEVICES_CHANGED = WM_APP + 4;
 constexpr UINT WM_APP_DEVICES_REFRESHED = WM_APP + 5;
+constexpr UINT WM_APP_UPDATE_RESULT = WM_APP + 6;
 constexpr UINT_PTR TIMER_UI = 1;
 constexpr UINT_PTR TIMER_AUDIO_DEBOUNCE = 2;
 constexpr UINT_PTR TIMER_USB_DEBOUNCE = 3;
@@ -88,6 +91,11 @@ enum ControlIds : int {
     ID_BTN_WIFI_PAIR_REFRESH = 134,
     ID_BTN_WIFI_PAIR_CONFIRM = 135,
     ID_BTN_WIFI_MISMATCH_USB = 136,
+    ID_BTN_PROTO_MISMATCH_UPDATE = 137,
+    ID_BTN_UPDATE_OPEN = 138,
+    ID_BTN_UPDATE_DISMISS = 139,
+    ID_CHK_CHECK_UPDATES = 140,
+    ID_BTN_CHECK_UPDATES = 141,
     ID_TRAY_SHOW = 201,
     ID_TRAY_MUTE = 202,
     ID_TRAY_EXIT = 203,
@@ -846,6 +854,7 @@ struct AppState {
     OffscreenBuffer headerGdi;
     OffscreenBuffer headerStaticGdi;
     OffscreenBuffer bannerGdi;
+    OffscreenBuffer noticeBannerGdi;
     HeaderRenderCache headerCache;
     TrackbarRenderCache trackbarCache;
 
@@ -860,6 +869,7 @@ struct AppState {
     nomi::EngineStatus lastSyncedHeaderStatus;
 
     nomi::NomiEngine engine;
+    nomi::UpdateChecker updateChecker;
     std::wstring configPath;
     nomi::AppConfig config;
     bool configDirty = false;
@@ -903,6 +913,13 @@ struct AppState {
     bool layoutWifiMismatch = false;
     bool layoutMonitorEnabled = false;
     nomi::SetupBannerState bannerState;
+    nomi::NoticeBannerState noticeBannerState;
+    bool updateBannerVisible = false;
+    std::wstring updateLatestTag;
+    std::wstring updateReleaseUrl;
+    std::wstring updateMinWatchVersion;
+    std::wstring dismissedUpdateTag;
+    std::wstring lastProtocolMismatchDetail;
     bool bannerCollapsed = false;
     bool bannerCollapseUserOverride = false;
     bool lastBannerUsbPresent = false;
@@ -910,6 +927,9 @@ struct AppState {
 
     // Controls metadata (for font & DPI updates)
     std::vector<ControlMeta> controls;
+
+    // Notice banner buttons (protocol mismatch / update available)
+    HWND btnProtocolMismatchUpdate = nullptr, btnUpdateOpen = nullptr, btnUpdateDismiss = nullptr;
 
     // Setup banner buttons
     HWND btnSetupToggle = nullptr, btnSetupRecheck = nullptr, btnSetupVbCable = nullptr, btnSetupAdb = nullptr,
@@ -948,6 +968,7 @@ struct AppState {
     HWND lblMic = nullptr, slMic = nullptr, lblMicVal = nullptr;
     HWND lblSpk = nullptr, slSpk = nullptr, lblSpkVal = nullptr;
     HWND chkGate = nullptr, chkEcho = nullptr, chkAutostart = nullptr, chkMonitor = nullptr;
+    HWND chkCheckUpdates = nullptr, btnCheckUpdates = nullptr;
     HWND btnMute = nullptr, btnRefresh = nullptr, btnExportDiag = nullptr, btnTray = nullptr;
 };
 
@@ -1437,6 +1458,9 @@ std::wstring findDeviceNameById(const std::vector<nomi::AudioDeviceInfo>& device
 void exportDiagnosticsReport(AppState& app) {
     nomi::EngineStatus st = app.engine.getStatus();
     nomi::DiagReportContext ctx;
+    ctx.appVersion = NOMI_VERSION_WSTR;
+    ctx.peerAppVersion = st.peerAppVersion;
+    ctx.peerProtocolVersion = st.peerProtocolVersion;
     ctx.mode = app.config.mode;
     ctx.vbcableFound = st.vbcableFound;
     ctx.outputDeviceName = findDeviceNameById(app.outputs, app.activeOutputId);
@@ -1599,6 +1623,8 @@ void applyAdaptiveLayout(AppState& app, bool force = false, const RECT* dpiSugge
     const int nonClientH = (ncProbe.bottom - ncProbe.top) - 100;
     const int maxClientH = nomi::computeMaxClientHeightLogical(workArea.bottom - workArea.top, nonClientH, app.dpi);
 
+    const nomi::NoticeBannerState nextNotice =
+        nomi::computeNoticeBannerState(app.lastStatus.protocolMismatch, app.updateBannerVisible);
     const nomi::SetupBannerState expandedBanner =
         nomi::computeSetupBannerState(app.config.mode, app.lastStatus.vbcableFound, app.lastStatus.adbMissing, false);
     if (!expandedBanner.visible) {
@@ -1606,17 +1632,20 @@ void applyAdaptiveLayout(AppState& app, bool force = false, const RECT* dpiSugge
         app.bannerCollapsed = false;
     } else if (!app.bannerCollapseUserOverride) {
         app.bannerCollapsed = nomi::shouldDefaultBannerCollapsed(app.config.mode, duplex, expandedBanner, maxClientH,
-                                                                 monitorEnabled, wifiPaired, wifiMismatch);
+                                                                 monitorEnabled, wifiPaired, wifiMismatch, nextNotice);
     }
     const nomi::SetupBannerState nextBanner = nomi::computeSetupBannerState(
         app.config.mode, app.lastStatus.vbcableFound, app.lastStatus.adbMissing, app.bannerCollapsed);
 
     bool usbPresentChanged = nextBanner.needAdb && (app.lastStatus.usbHardwarePresent != app.lastBannerUsbPresent);
+    bool mismatchDetailChanged =
+        nextNotice.showProtocolMismatch && (app.lastStatus.protocolMismatchDetail != app.lastProtocolMismatchDetail);
     bool dpiChanged = (app.layoutDpi != app.dpi);
 
     if (!force && app.layoutInitialized && !dpiChanged && app.layoutMode == app.config.mode &&
         app.layoutDuplexActive == duplex && app.layoutMonitorEnabled == monitorEnabled &&
-        app.layoutWifiPaired == wifiPaired && app.layoutWifiMismatch == wifiMismatch && app.bannerState == nextBanner) {
+        app.layoutWifiPaired == wifiPaired && app.layoutWifiMismatch == wifiMismatch && app.bannerState == nextBanner &&
+        app.noticeBannerState == nextNotice) {
         if (usbPresentChanged && app.uiVisible && !IsIconic(app.hwnd)) {
             app.lastBannerUsbPresent = app.lastStatus.usbHardwarePresent;
             RECT rBanner{scaleDpi(14, app.dpi), scaleDpi(app.currentLayout.bannerTop, app.dpi),
@@ -1624,11 +1653,18 @@ void applyAdaptiveLayout(AppState& app, bool force = false, const RECT* dpiSugge
                          scaleDpi(app.currentLayout.bannerTop + app.currentLayout.bannerHeight, app.dpi)};
             InvalidateRect(app.hwnd, &rBanner, FALSE);
         }
+        if (mismatchDetailChanged && app.uiVisible && !IsIconic(app.hwnd)) {
+            app.lastProtocolMismatchDetail = app.lastStatus.protocolMismatchDetail;
+            RECT rNotice{scaleDpi(14, app.dpi), scaleDpi(app.currentLayout.noticeBannerTop, app.dpi),
+                         scaleDpi(nomi::kClientWidth - 14, app.dpi),
+                         scaleDpi(app.currentLayout.noticeBannerTop + app.currentLayout.noticeBannerHeight, app.dpi)};
+            InvalidateRect(app.hwnd, &rNotice, FALSE);
+        }
         return;
     }
 
-    const nomi::WindowLayout layout =
-        nomi::computeWindowLayout(app.config.mode, duplex, nextBanner, monitorEnabled, wifiPaired, wifiMismatch);
+    const nomi::WindowLayout layout = nomi::computeWindowLayout(app.config.mode, duplex, nextBanner, monitorEnabled,
+                                                                wifiPaired, wifiMismatch, nextNotice);
     app.layoutInitialized = true;
     app.layoutDpi = app.dpi;
     app.layoutMode = app.config.mode;
@@ -1637,7 +1673,9 @@ void applyAdaptiveLayout(AppState& app, bool force = false, const RECT* dpiSugge
     app.layoutWifiMismatch = wifiMismatch;
     app.layoutMonitorEnabled = monitorEnabled;
     app.bannerState = nextBanner;
+    app.noticeBannerState = nextNotice;
     app.lastBannerUsbPresent = app.lastStatus.usbHardwarePresent;
+    app.lastProtocolMismatchDetail = app.lastStatus.protocolMismatchDetail;
     app.currentLayout = layout;
     app.headerDirty.reset();
 
@@ -1657,6 +1695,13 @@ void applyAdaptiveLayout(AppState& app, bool force = false, const RECT* dpiSugge
     HWND focused = GetFocus();
     if (focused && IsWindowVisible(app.hwnd)) {
         bool hidingFocused = false;
+        if (!layout.showProtocolMismatchBanner) {
+            hidingFocused = hidingFocused || isWindowOrChildFocused(app.btnProtocolMismatchUpdate, focused);
+        }
+        if (!layout.showUpdateBanner) {
+            hidingFocused = hidingFocused || isWindowOrChildFocused(app.btnUpdateOpen, focused) ||
+                            isWindowOrChildFocused(app.btnUpdateDismiss, focused);
+        }
         if (!layout.showBanner) {
             hidingFocused = hidingFocused || isWindowOrChildFocused(app.btnSetupToggle, focused) ||
                             isWindowOrChildFocused(app.btnSetupRecheck, focused);
@@ -1714,7 +1759,7 @@ void applyAdaptiveLayout(AppState& app, bool force = false, const RECT* dpiSugge
         SendMessageW(app.hwnd, WM_SETREDRAW, FALSE, 0);
     }
 
-    HDWP hdwp = BeginDeferWindowPos(48);
+    HDWP hdwp = BeginDeferWindowPos(56);
     auto place = [&](HWND ctl, const nomi::UiRect& r, bool show) {
         if (!ctl) return;
         UINT flags =
@@ -1733,6 +1778,10 @@ void applyAdaptiveLayout(AppState& app, bool force = false, const RECT* dpiSugge
         }
         SetWindowPos(ctl, nullptr, sx, sy, sw, sh, flags);
     };
+
+    place(app.btnProtocolMismatchUpdate, layout.btnProtocolMismatchUpdate, layout.showProtocolMismatchBanner);
+    place(app.btnUpdateOpen, layout.btnUpdateOpen, layout.showUpdateBanner);
+    place(app.btnUpdateDismiss, layout.btnUpdateDismiss, layout.showUpdateBanner);
 
     place(app.btnSetupToggle, layout.btnSetupToggle, layout.showBanner);
     place(app.btnSetupRecheck, layout.btnSetupRecheck, layout.showBanner);
@@ -1793,6 +1842,8 @@ void applyAdaptiveLayout(AppState& app, bool force = false, const RECT* dpiSugge
     place(app.chkEcho, layout.chkEcho, layout.showSpeaker);
     place(app.chkAutostart, layout.chkAutostart, true);
     place(app.chkMonitor, layout.chkMonitor, true);
+    place(app.chkCheckUpdates, layout.chkCheckUpdates, true);
+    place(app.btnCheckUpdates, layout.btnCheckUpdates, true);
 
     place(app.btnMute, layout.btnMute, true);
     place(app.btnRefresh, layout.btnRefresh, true);
@@ -2376,12 +2427,15 @@ void drawStatusHeader(HDC hdc, const RECT& rc, AppState& app) {
     const bool wifiAttentionHeader =
         !st.connected && (st.transport == L"Wi-Fi 未配对" || st.transport == L"等待手表配对");
     SetTextColor(mem, static_cast<COLORREF>(st.connected ? theme.ok : (wifiAttentionHeader ? theme.warn : theme.text)));
-    RECT rTitle{scaleDpi(132, dpi), scaleDpi(22, dpi), w - scaleDpi(26, dpi), scaleDpi(46, dpi)};
+    RECT rTitle{scaleDpi(132, dpi), scaleDpi(22, dpi), w - scaleDpi(92, dpi), scaleDpi(46, dpi)};
     std::wstring title = st.transport;
     if (effectiveMuted) title += L"  [已静音]";
     DrawTextW(mem, title.c_str(), -1, &rTitle, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
     SelectObject(mem, app.hFontSmall);
+    SetTextColor(mem, static_cast<COLORREF>(theme.subText));
+    RECT rVer{w - scaleDpi(90, dpi), scaleDpi(23, dpi), w - scaleDpi(26, dpi), scaleDpi(45, dpi)};
+    DrawTextW(mem, L"v" NOMI_VERSION_WSTR, -1, &rVer, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
     SetTextColor(mem, static_cast<COLORREF>((st.connected && st.dropouts > 0) ? theme.warn : theme.subText));
     wchar_t subBuf[256]{};
     if (st.connected) {
@@ -2424,6 +2478,102 @@ void drawStatusHeader(HDC hdc, const RECT& rc, AppState& app) {
     DrawTextW(mem, footer.text.c_str(), -1, &rFoot, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
     BitBlt(hdc, 0, 0, w, h, mem, 0, 0, SRCCOPY);
+    if (oldFont && oldFont != HGDI_ERROR) SelectObject(mem, oldFont);
+}
+
+void drawNoticeBanner(HDC hdc, const RECT& rc, AppState& app) {
+    if (!hdc || !app.noticeBannerState.visible) return;
+    const UINT dpi = app.dpi;
+    const auto& theme = app.theme;
+    int w = rc.right - rc.left;
+    int top = scaleDpi(app.currentLayout.noticeBannerTop, dpi);
+    int h = scaleDpi(app.currentLayout.noticeBannerHeight, dpi);
+    if (w <= scaleDpi(32, dpi) || h <= 0) return;
+
+    HDC mem = app.noticeBannerGdi.ensure(hdc, w, h);
+    if (!mem) return;
+
+    RECT full{0, 0, w, h};
+    FillRect(mem, &full, app.hBrBg);
+
+    int left = scaleDpi(14, dpi);
+    int right = w - scaleDpi(14, dpi);
+    int rowH = scaleDpi(nomi::kNoticeBannerRowHeight, dpi);
+    int rowGap = scaleDpi(nomi::kNoticeBannerRowGap, dpi);
+
+    auto drawRowCard = [&](int rowTop, nomi::ColorRgb borderCol, nomi::ColorRgb fillCol) {
+        if (app.gdiplusOk) {
+            Gdiplus::Graphics gfx(mem);
+            gfx.SetSmoothingMode(Gdiplus::SmoothingModeHighQuality);
+            gfx.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
+
+            float borderW = std::max(1.0f, scaleDpiF(theme.highContrast ? 2.0f : 1.0f, dpi));
+            float bx = static_cast<float>(left);
+            float by = static_cast<float>(rowTop) + borderW * 0.5f;
+            float bw = static_cast<float>(right - left);
+            float bh = static_cast<float>(rowH) - borderW;
+            float br = scaleDpiF(8.0f, dpi);
+
+            Gdiplus::GraphicsPath cardPath;
+            addRoundedRectPath(cardPath, bx, by, bw, bh, br);
+            Gdiplus::SolidBrush bgBr(toGpColor(fillCol));
+            gfx.FillPath(&bgBr, &cardPath);
+            Gdiplus::Pen borderPen(toGpColor(borderCol), borderW);
+            gfx.DrawPath(&borderPen, &cardPath);
+        } else {
+            HBRUSH brBg = CreateSolidBrush(static_cast<COLORREF>(fillCol));
+            HPEN penBorder = CreatePen(PS_SOLID, std::max(1, scaleDpi(theme.highContrast ? 2 : 1, dpi)),
+                                       static_cast<COLORREF>(borderCol));
+            HGDIOBJ oldBr = SelectObject(mem, brBg);
+            HGDIOBJ oldPen = SelectObject(mem, penBorder);
+            int rad = scaleDpi(10, dpi);
+            RoundRect(mem, left, rowTop, right, rowTop + rowH, rad, rad);
+            SelectObject(mem, oldPen);
+            SelectObject(mem, oldBr);
+            DeleteObject(brBg);
+            DeleteObject(penBorder);
+        }
+    };
+
+    SetBkMode(mem, TRANSPARENT);
+    HGDIOBJ oldFont = SelectObject(mem, app.hFontBold);
+
+    int rowY = 0;
+    if (app.noticeBannerState.showProtocolMismatch) {
+        drawRowCard(rowY, theme.err, theme.bannerBg);
+        SelectObject(mem, app.hFontBold);
+        SetTextColor(mem, static_cast<COLORREF>(theme.err));
+        RECT rTitle{left + scaleDpi(12, dpi), rowY + scaleDpi(5, dpi), scaleDpi(372, dpi), rowY + scaleDpi(23, dpi)};
+        DrawTextW(mem, L"协议版本不兼容 · 请同步更新", -1, &rTitle,
+                  DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+        SelectObject(mem, app.hFontSmall);
+        SetTextColor(mem, static_cast<COLORREF>(theme.subText));
+        const std::wstring& detail = app.lastStatus.protocolMismatchDetail;
+        const wchar_t* subText = detail.empty() ? L"手表端与电脑端版本不匹配，请将两端更新至最新版本" : detail.c_str();
+        RECT rSub{left + scaleDpi(12, dpi), rowY + scaleDpi(24, dpi), scaleDpi(372, dpi), rowY + scaleDpi(41, dpi)};
+        DrawTextW(mem, subText, -1, &rSub, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        rowY += rowH + rowGap;
+    }
+
+    if (app.noticeBannerState.showUpdateAvailable) {
+        drawRowCard(rowY, theme.accent, theme.bannerBg);
+        SelectObject(mem, app.hFontBold);
+        SetTextColor(mem, static_cast<COLORREF>(theme.text));
+        std::wstring updTitle = L"发现新版本 " + app.updateLatestTag + L"  (当前 v" NOMI_VERSION_WSTR L")";
+        RECT rTitle{left + scaleDpi(12, dpi), rowY + scaleDpi(5, dpi), scaleDpi(306, dpi), rowY + scaleDpi(23, dpi)};
+        DrawTextW(mem, updTitle.c_str(), -1, &rTitle, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+        SelectObject(mem, app.hFontSmall);
+        SetTextColor(mem, static_cast<COLORREF>(theme.subText));
+        std::wstring updSub = app.updateMinWatchVersion.empty()
+                                  ? L"点击前往 GitHub Release 页面手动下载更新"
+                                  : (L"需手表端 >= v" + app.updateMinWatchVersion + L"，前往 Release 页面下载");
+        RECT rSub{left + scaleDpi(12, dpi), rowY + scaleDpi(24, dpi), scaleDpi(306, dpi), rowY + scaleDpi(41, dpi)};
+        DrawTextW(mem, updSub.c_str(), -1, &rSub, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    }
+
+    BitBlt(hdc, 0, top, w, h, mem, 0, 0, SRCCOPY);
     if (oldFont && oldFont != HGDI_ERROR) SelectObject(mem, oldFont);
 }
 
@@ -2641,6 +2791,14 @@ void createUiControls(HWND hwnd, AppState& app) {
         return registerControl(ctl, FontKind::Normal, false, ControlThemeKind::Explorer);
     };
 
+    // Inline notice banner buttons (protocol mismatch / update available; shown dynamically by applyAdaptiveLayout)
+    app.btnProtocolMismatchUpdate =
+        mkButton(ID_BTN_PROTO_MISMATCH_UPDATE, L"前往更新", WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON, FontKind::Small);
+    app.btnUpdateOpen =
+        mkButton(ID_BTN_UPDATE_OPEN, L"前往下载", WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON, FontKind::Small);
+    app.btnUpdateDismiss =
+        mkButton(ID_BTN_UPDATE_DISMISS, L"忽略", WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON, FontKind::Small);
+
     // Inline setup banner buttons (initially hidden; shown dynamically by applyAdaptiveLayout)
     app.btnSetupToggle = mkButton(ID_BTN_SETUP_TOGGLE, L"收起", WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON, FontKind::Small);
     app.btnSetupRecheck =
@@ -2744,6 +2902,10 @@ void createUiControls(HWND hwnd, AppState& app) {
         mkButton(ID_CHK_AUTOSTART, L"开机自启(静默托盘)", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX);
     app.chkMonitor =
         mkButton(ID_CHK_MONITOR, L"扬声器监听 (本机试音)", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX);
+    app.chkCheckUpdates =
+        mkButton(ID_CHK_CHECK_UPDATES, L"启动时检查更新", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX);
+    app.btnCheckUpdates = mkButton(ID_BTN_CHECK_UPDATES, L"检查更新",
+                                   WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON, FontKind::Small);
 
     if (app.config.noiseGate) {
         SendMessageW(app.chkGate, BM_SETCHECK, BST_CHECKED, 0);
@@ -2753,6 +2915,9 @@ void createUiControls(HWND hwnd, AppState& app) {
     }
     if (isAutostartEnabled()) {
         SendMessageW(app.chkAutostart, BM_SETCHECK, BST_CHECKED, 0);
+    }
+    if (app.config.checkUpdates) {
+        SendMessageW(app.chkCheckUpdates, BM_SETCHECK, BST_CHECKED, 0);
     }
 
     // Bottom buttons
@@ -3447,6 +3612,14 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                         return drawCustomPushButton(*cd, *app, true, ButtonSurface::BannerHeader);
                     }
                     break;
+                case ID_BTN_CHECK_UPDATES:
+                    if (cd->dwDrawStage == CDDS_PREPAINT) {
+                        return drawCustomPushButton(*cd, *app, true, ButtonSurface::Window);
+                    }
+                    break;
+                case ID_BTN_PROTO_MISMATCH_UPDATE:
+                case ID_BTN_UPDATE_OPEN:
+                case ID_BTN_UPDATE_DISMISS:
                 case ID_BTN_SETUP_VBCABLE:
                 case ID_BTN_SETUP_ADB:
                 case ID_BTN_SETUP_WIFI:
@@ -3467,6 +3640,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 case ID_CHK_ECHO:
                 case ID_CHK_AUTOSTART:
                 case ID_CHK_MONITOR:
+                case ID_CHK_CHECK_UPDATES:
                     if (cd->dwDrawStage == CDDS_PREPAINT) {
                         return drawCustomRadioOrCheck(*cd, *app, false);
                     }
@@ -3491,6 +3665,9 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             int headerBottom = scaleDpi(app->currentLayout.headerHeight, app->dpi);
             if (ps.rcPaint.top < headerBottom) {
                 drawStatusHeader(hdc, rc, *app);
+            }
+            if (app->noticeBannerState.visible && ps.rcPaint.bottom > headerBottom) {
+                drawNoticeBanner(hdc, rc, *app);
             }
             if (app->bannerState.visible && ps.rcPaint.bottom > headerBottom) {
                 drawSetupBanner(hdc, rc, *app);
@@ -3595,6 +3772,45 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     case WM_APP_DEVICES_REFRESHED: {
         if (app && !app->quitting) {
             applyDeviceRefreshSnapshot(*app, static_cast<uint64_t>(wParam));
+        }
+        return 0;
+    }
+
+    case WM_APP_UPDATE_RESULT: {
+        if (app && !app->quitting) {
+            nomi::ReleaseCheckResult res;
+            if (app->updateChecker.takeLatestResult(res)) {
+                if (app->btnCheckUpdates) {
+                    EnableWindow(app->btnCheckUpdates, TRUE);
+                    SetWindowTextW(app->btnCheckUpdates, L"检查更新");
+                }
+                if (res.success) {
+                    app->config.lastUpdateCheckEpochSec = nomi::currentUnixEpochSeconds();
+                    app->configDirty = true;
+                    flushDirtyConfig(*app);
+                    app->engine.recordDiagnostic(nomi::DiagSeverity::Info, L"UPDATE", L"UPDATE_CHECK",
+                                                 res.updateAvailable ? (L"Update available: " + res.latestTag)
+                                                                     : (L"Up to date (latest " + res.latestTag + L")"));
+                    if (res.updateAvailable && (res.manual || res.latestTag != app->dismissedUpdateTag)) {
+                        if (res.manual) {
+                            app->dismissedUpdateTag.clear();
+                        }
+                        app->updateLatestTag = res.latestTag;
+                        app->updateReleaseUrl = res.releaseUrl.empty() ? NOMI_RELEASES_URL : res.releaseUrl;
+                        app->updateMinWatchVersion = res.minWatchVersion;
+                        app->updateBannerVisible = true;
+                        applyAdaptiveLayout(*app, true);
+                    } else if (res.manual) {
+                        setValidationHint(*app, L"当前已是最新版本 (v" NOMI_VERSION_WSTR L")");
+                    }
+                } else {
+                    app->engine.recordDiagnostic(nomi::DiagSeverity::Warn, L"UPDATE", L"UPDATE_CHECK_FAILED",
+                                                 res.errorDetail);
+                    if (res.manual) {
+                        setValidationHint(*app, L"检查更新失败，请稍后重试或访问 GitHub Releases");
+                    }
+                }
+            }
         }
         return 0;
     }
@@ -3819,6 +4035,45 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             }
             break;
 
+        case ID_CHK_CHECK_UPDATES:
+            if (code == BN_CLICKED) {
+                app->config.checkUpdates = (SendMessageW(app->chkCheckUpdates, BM_GETCHECK, 0, 0) == BST_CHECKED);
+                app->configDirty = true;
+                flushDirtyConfig(*app);
+            }
+            break;
+
+        case ID_BTN_CHECK_UPDATES:
+            if (!app->updateChecker.isInFlight()) {
+                if (app->btnCheckUpdates) {
+                    EnableWindow(app->btnCheckUpdates, FALSE);
+                    SetWindowTextW(app->btnCheckUpdates, L"检查中...");
+                }
+                if (!app->updateChecker.startCheckAsync(hwnd, WM_APP_UPDATE_RESULT, true)) {
+                    if (app->btnCheckUpdates) {
+                        EnableWindow(app->btnCheckUpdates, TRUE);
+                        SetWindowTextW(app->btnCheckUpdates, L"检查更新");
+                    }
+                }
+            }
+            break;
+
+        case ID_BTN_PROTO_MISMATCH_UPDATE:
+            ShellExecuteW(hwnd, L"open", NOMI_RELEASES_URL, nullptr, nullptr, SW_SHOWNORMAL);
+            break;
+
+        case ID_BTN_UPDATE_OPEN: {
+            const wchar_t* url = app->updateReleaseUrl.empty() ? NOMI_RELEASES_URL : app->updateReleaseUrl.c_str();
+            ShellExecuteW(hwnd, L"open", url, nullptr, nullptr, SW_SHOWNORMAL);
+            break;
+        }
+
+        case ID_BTN_UPDATE_DISMISS:
+            app->dismissedUpdateTag = app->updateLatestTag;
+            app->updateBannerVisible = false;
+            applyAdaptiveLayout(*app, true);
+            break;
+
         case ID_BTN_MUTE:
         case ID_TRAY_MUTE:
             if (!app->engine.toggleWatchMute()) {
@@ -3935,6 +4190,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             KillTimer(hwnd, TIMER_AUDIO_DEBOUNCE);
             KillTimer(hwnd, TIMER_USB_DEBOUNCE);
             app->engine.setNotificationWindow(nullptr, 0, 0, 0);
+            app->updateChecker.cancelAndJoin();
             if (app->trayAdded) {
                 Shell_NotifyIconW(NIM_DELETE, &app->nid);
                 app->trayAdded = false;
@@ -4023,8 +4279,9 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow) 
     const nomi::ClampedWindowBounds initialBounds = nomi::clampWindowRectToWorkArea(
         0, 0, winW, winH, workArea.left, workArea.top, workArea.right, workArea.bottom, true);
 
-    app.hwnd = CreateWindowExW(0, kWindowClass, L"Micwatch", style, initialBounds.x, initialBounds.y,
-                               initialBounds.width, initialBounds.height, nullptr, nullptr, hInst, nullptr);
+    app.hwnd =
+        CreateWindowExW(0, kWindowClass, L"Micwatch v" NOMI_VERSION_WSTR, style, initialBounds.x, initialBounds.y,
+                        initialBounds.width, initialBounds.height, nullptr, nullptr, hInst, nullptr);
 
     // Sync with actual window DPI in case Windows placed it on a different monitor
     UINT actualDpi = getWindowDpi(app.hwnd);
@@ -4068,6 +4325,11 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow) 
         applyUiTimerAction(app, action);
     }
 
+    if (nomi::shouldRunAutoUpdateCheck(app.config.checkUpdates, app.config.lastUpdateCheckEpochSec,
+                                       nomi::currentUnixEpochSeconds())) {
+        app.updateChecker.startCheckAsync(app.hwnd, WM_APP_UPDATE_RESULT, false);
+    }
+
     MSG msg{};
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
         if (!IsDialogMessageW(app.hwnd, &msg)) {
@@ -4077,11 +4339,13 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow) 
     }
 
     g_app = nullptr;
+    app.updateChecker.cancelAndJoin();
     app.headerCache.release();
     app.trackbarCache.release();
     app.headerStaticGdi.release();
     app.headerGdi.release();
     app.bannerGdi.release();
+    app.noticeBannerGdi.release();
     DeleteObject(app.hFont);
     DeleteObject(app.hFontBold);
     DeleteObject(app.hFontSmall);

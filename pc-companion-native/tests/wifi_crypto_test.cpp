@@ -213,7 +213,38 @@ void testSessionEncryptDecryptTamperReplayAndCounterGuard() {
     pcSession.setTxCounterForTest(WIFI_CRYPTO_MAX_COUNTER);
     assert(pcSession.encryptDownlink(TYPE_HEARTBEAT, 0, 0, 16, 8, nullptr, 0, dlWire, sizeof(dlWire)) == 0);
 
-    std::cout << "[PASS] Per-packet AES-256-GCM encrypt/decrypt, tamper, replay, and counter guard" << std::endl;
+    // Detailed decrypt distinguishes unsupported WIFI_CRYPTO_VERSION byte from auth/replay failure
+    std::vector<uint8_t> badVerPkt(wire, wire + wireLen);
+    badVerPkt[0] = 0x09;
+    assert(pcSession.decryptUplinkDetailed(badVerPkt.data(), badVerPkt.size(), dec) ==
+           WifiDecryptStatus::VersionMismatch);
+    uint8_t shortPkt[4]{};
+    assert(pcSession.decryptUplinkDetailed(shortPkt, sizeof(shortPkt), dec) == WifiDecryptStatus::InvalidPacket);
+
+    std::cout << "[PASS] Per-packet AES-256-GCM encrypt/decrypt, tamper, replay, version mismatch, and counter guard"
+              << std::endl;
+}
+
+void testStreamVersionHelloNegotiation() {
+    auto payload = buildVersionHelloPayload(2, 1, "1.6.0");
+    assert(payload.size() == 3 + 5);
+    VersionHelloInfo info;
+    assert(parseVersionHelloPayload(payload.data(), payload.size(), info));
+    assert(info.protocolVersion == 2);
+    assert(info.minProtocolVersion == 1);
+    assert(info.appVersion == "1.6.0");
+    assert(isStreamProtocolCompatible(2, 1, info.protocolVersion, info.minProtocolVersion));
+
+    // Incompatible future peer requiring min v3 when local supports max v2
+    assert(!isStreamProtocolCompatible(2, 1, 3, 3));
+    // Backward-compatible future peer supporting min v2 when local supports max v2
+    assert(isStreamProtocolCompatible(2, 1, 3, 2));
+    // Invalid payloads rejected
+    assert(!parseVersionHelloPayload(payload.data(), 2, info));
+    uint8_t badRange[3] = {1, 2, 0};
+    assert(!parseVersionHelloPayload(badRange, sizeof(badRange), info));
+
+    std::cout << "[PASS] TYPE_VERSION_HELLO encode/decode and compatibility check" << std::endl;
 }
 
 void testDiscoveryHmacMismatchClassificationAndTracker() {
@@ -240,9 +271,19 @@ void testDiscoveryHmacMismatchClassificationAndTracker() {
     assert(verifyWifiWatchHello(validHello, pskB, parsedNonce) == WifiHelloVerifyStatus::HmacMismatch);
     assert(!parseAndVerifyWifiWatchHello(validHello, pskB, parsedNonce));
 
-    // Malformed / legacy v1 / truncated / non-hex packets -> Malformed (never HmacMismatch)
+    // Legacy v1 and unknown protocol version tokens -> VersionMismatch (distinct from Malformed and HmacMismatch)
+    std::string peerVer;
+    assert(verifyWifiWatchHello("NOMI_WATCH_HELLO:82:16", pskB, parsedNonce, &peerVer) ==
+           WifiHelloVerifyStatus::VersionMismatch);
+    assert(peerVer == "v1");
+    assert(verifyWifiWatchHello(
+               "NOMI_WATCH_HELLO:82:16:v3:00112233445566778899aabbccddeeff:00112233445566778899aabbccddeeff", pskB,
+               parsedNonce, &peerVer) == WifiHelloVerifyStatus::VersionMismatch);
+    assert(peerVer == "v3");
+
+    // Malformed / wrong prefix / truncated / non-hex packets -> Malformed (never HmacMismatch or VersionMismatch)
     assert(verifyWifiWatchHello("NOMI_MIC_WATCH:82:16", pskB, parsedNonce) == WifiHelloVerifyStatus::Malformed);
-    assert(verifyWifiWatchHello("NOMI_MIC_WATCH:82:16:v2:nothex:alsobad", pskB, parsedNonce) ==
+    assert(verifyWifiWatchHello("NOMI_WATCH_HELLO:82:16:v2:nothex:alsobad", pskB, parsedNonce) ==
            WifiHelloVerifyStatus::Malformed);
     assert(verifyWifiWatchHello("GARBAGE_PACKET", pskB, parsedNonce) == WifiHelloVerifyStatus::Malformed);
 
@@ -319,6 +360,7 @@ int main() {
     testHandshakeAuth();
     testDiscoveryHmacMismatchClassificationAndTracker();
     testSessionEncryptDecryptTamperReplayAndCounterGuard();
+    testStreamVersionHelloNegotiation();
 #ifdef _WIN32
     testDpapiRoundtrip();
 #endif

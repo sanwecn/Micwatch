@@ -1,6 +1,7 @@
 #pragma once
 
 #include "protocol.hpp"
+#include "version.hpp"
 
 #include <array>
 #include <chrono>
@@ -227,6 +228,9 @@ private:
 };
 
 struct DiagReportContext {
+    std::wstring appVersion = NOMI_VERSION_WSTR;
+    std::wstring peerAppVersion;
+    std::wstring peerProtocolVersion;
     ModePref mode = ModePref::Auto;
     bool vbcableFound = false;
     std::wstring outputDeviceName;
@@ -250,6 +254,16 @@ inline std::wstring formatDiagnosticReport(const DiagReportContext& ctx, const s
 
     line(L"=== Micwatch Diagnostics Report ===");
     line(L"Generated: " + formatLocalTimestampNow());
+    line(L"App Version: " + (ctx.appVersion.empty() ? std::wstring(NOMI_VERSION_WSTR) : ctx.appVersion));
+    if (!ctx.peerAppVersion.empty() || !ctx.peerProtocolVersion.empty()) {
+        std::wstring peerLine = ctx.peerAppVersion.empty() ? L"(Unknown)" : ctx.peerAppVersion;
+        if (!ctx.peerProtocolVersion.empty()) {
+            peerLine += L" (" + ctx.peerProtocolVersion + L")";
+        }
+        line(L"Peer Version: " + peerLine);
+    } else {
+        line(L"Peer Version: (Unknown)");
+    }
     line(L"App Mode: " + std::wstring(diagModePrefLabel(ctx.mode)));
     line(L"VB-Cable Detected: " + std::wstring(ctx.vbcableFound ? L"Yes" : L"No"));
     line(L"Selected Output Device: " + (ctx.outputDeviceName.empty() ? L"(None)" : ctx.outputDeviceName));

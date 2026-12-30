@@ -55,6 +55,8 @@ struct AppConfig {
     bool echoInterlock = true;
     bool trayNoticeShown = false;
     bool flashOnDisconnect = true;
+    bool checkUpdates = true;
+    int64_t lastUpdateCheckEpochSec = 0;
 };
 
 namespace detail {
@@ -392,6 +394,8 @@ inline std::wstring serializeAppConfigIni(const AppConfig& cfg) {
     appendLine(L"echo_interlock", cfg.echoInterlock ? L"1" : L"0");
     appendLine(L"tray_notice_shown", cfg.trayNoticeShown ? L"1" : L"0");
     appendLine(L"flash_on_disconnect", cfg.flashOnDisconnect ? L"1" : L"0");
+    appendLine(L"check_updates", cfg.checkUpdates ? L"1" : L"0");
+    appendLine(L"last_update_check", std::to_wstring(cfg.lastUpdateCheckEpochSec));
     return out;
 }
 
@@ -465,6 +469,24 @@ inline AppConfig parseAppConfigIni(const std::wstring& content) {
             cfg.trayNoticeShown = parseBoolOrDefault(val, false);
         } else if (detail::equalsInsensitive(key, L"flash_on_disconnect")) {
             cfg.flashOnDisconnect = parseBoolOrDefault(val, true);
+        } else if (detail::equalsInsensitive(key, L"check_updates")) {
+            cfg.checkUpdates = parseBoolOrDefault(val, true);
+        } else if (detail::equalsInsensitive(key, L"last_update_check")) {
+            wchar_t* endPtr = nullptr;
+            long long parsed = std::wcstoll(val.c_str(), &endPtr, 10);
+            if (endPtr != val.c_str() && parsed >= 0) {
+                bool trailingOk = true;
+                while (*endPtr != L'\0') {
+                    if (!std::iswspace(*endPtr)) {
+                        trailingOk = false;
+                        break;
+                    }
+                    ++endPtr;
+                }
+                if (trailingOk) {
+                    cfg.lastUpdateCheckEpochSec = static_cast<int64_t>(parsed);
+                }
+            }
         }
     }
 
