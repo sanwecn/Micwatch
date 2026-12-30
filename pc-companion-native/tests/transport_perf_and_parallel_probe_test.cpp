@@ -43,15 +43,11 @@ bool recvExactTest(TransportSocket s, void* dst, size_t len) {
 }
 
 bool sendAllTest(TransportSocket s, const void* src, size_t len) {
-#ifdef _WIN32
-    constexpr int kFlags = 0;
-#else
-    constexpr int kFlags = MSG_NOSIGNAL;
-#endif
     const auto* p = static_cast<const uint8_t*>(src);
     size_t sent = 0;
     while (sent < len) {
-        int r = send(s, reinterpret_cast<const char*>(p + sent), static_cast<int>(len - sent), kFlags);
+        int r = send(s, reinterpret_cast<const char*>(p + sent), static_cast<int>(len - sent),
+                     nomi::test::kSendNoSignalFlag);
         if (r <= 0) return false;
         sent += static_cast<size_t>(r);
     }
@@ -64,26 +60,9 @@ bool makeStalledWritableSocket(TransportSocket& outClient, TransportSocket& outP
     outClient = kInvalidTransportSocket;
     outPeer = kInvalidTransportSocket;
 
-    TransportSocket srv = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    if (srv == kInvalidTransportSocket) return false;
-
     sockaddr_in addr{};
-    addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    addr.sin_port = 0;
-    if (bind(srv, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0 || listen(srv, 4) != 0) {
-        transportCloseSocket(srv);
-        return false;
-    }
-#ifdef _WIN32
-    int len = static_cast<int>(sizeof(addr));
-#else
-    socklen_t len = static_cast<socklen_t>(sizeof(addr));
-#endif
-    if (getsockname(srv, reinterpret_cast<sockaddr*>(&addr), &len) != 0) {
-        transportCloseSocket(srv);
-        return false;
-    }
+    TransportSocket srv = nomi::test::bindLoopbackTcpListener(addr, 4);
+    if (srv == kInvalidTransportSocket) return false;
 
     TransportSocket cli = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     if (cli == kInvalidTransportSocket) {
@@ -112,14 +91,9 @@ bool makeStalledWritableSocket(TransportSocket& outClient, TransportSocket& outP
     }
 
     // Fill send buffer until non-blocking send returns EAGAIN/WSAEWOULDBLOCK
-#ifdef _WIN32
-    constexpr int kFlags = 0;
-#else
-    constexpr int kFlags = MSG_NOSIGNAL;
-#endif
     std::vector<char> chunk(8192, 'X');
     for (int i = 0; i < 512; ++i) {
-        int n = send(cli, chunk.data(), static_cast<int>(chunk.size()), kFlags);
+        int n = send(cli, chunk.data(), static_cast<int>(chunk.size()), nomi::test::kSendNoSignalFlag);
         if (n <= 0) break;
     }
 
@@ -363,20 +337,9 @@ void testBtCacheFirstAndFallbackPlan() {
 void testParallelRfcommDiscoveryAndAbortLatency() {
     // Subtest A: Parallel discovery across channels 1..12 with bounded concurrency <= 4
     {
-        TransportSocket srv = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-        assert(srv != kInvalidTransportSocket);
         sockaddr_in addr{};
-        addr.sin_family = AF_INET;
-        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-        addr.sin_port = 0;
-        assert(bind(srv, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
-        assert(listen(srv, 8) == 0);
-#ifdef _WIN32
-        int len = static_cast<int>(sizeof(addr));
-#else
-        socklen_t len = static_cast<socklen_t>(sizeof(addr));
-#endif
-        assert(getsockname(srv, reinterpret_cast<sockaddr*>(&addr), &len) == 0);
+        TransportSocket srv = nomi::test::bindLoopbackTcpListener(addr, 8);
+        assert(srv != kInvalidTransportSocket);
         uint16_t listenPort = ntohs(addr.sin_port);
 
         std::vector<TransportSocket> peers;
@@ -511,20 +474,9 @@ class MockAdbServer {
 public:
     explicit MockAdbServer(std::string goodSerial, int stallMs = 2500)
         : goodSerial_(std::move(goodSerial)), stallMs_(stallMs) {
-        listenSock_ = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-        assert(listenSock_ != kInvalidTransportSocket);
         sockaddr_in addr{};
-        addr.sin_family = AF_INET;
-        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-        addr.sin_port = 0;
-        assert(bind(listenSock_, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
-        assert(listen(listenSock_, 16) == 0);
-#ifdef _WIN32
-        int len = static_cast<int>(sizeof(addr));
-#else
-        socklen_t len = static_cast<socklen_t>(sizeof(addr));
-#endif
-        assert(getsockname(listenSock_, reinterpret_cast<sockaddr*>(&addr), &len) == 0);
+        listenSock_ = nomi::test::bindLoopbackTcpListener(addr, 16);
+        assert(listenSock_ != kInvalidTransportSocket);
         port_ = ntohs(addr.sin_port);
 
         running_.store(true);
