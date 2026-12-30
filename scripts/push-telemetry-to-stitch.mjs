@@ -26,6 +26,18 @@ const DEFAULT_DATA_SOURCE = 'micwatch-telemetry';
 const DEFAULT_SCHEMA = 'micwatch.telemetry.snapshot.v1';
 const DEFAULT_DESCRIPTION =
   'Micwatch rolling operational telemetry snapshot (Wear OS watch + Windows PC companion, PII-free)';
+const SAFE_IDENTIFIER_RE = /^[A-Za-z0-9._-]+$/;
+const STITCH_REL_PARTS = ['node_modules', '@google', 'stitch', 'dist', 'stitch.js'];
+const MAX_SHIM_BYTES = 65536;
+
+function validateIdentifier(value, label) {
+  if (typeof value !== 'string' || !value || value.startsWith('-') || !SAFE_IDENTIFIER_RE.test(value)) {
+    throw new Error(
+      `Invalid ${label}: ${JSON.stringify(value)}. Expected only letters, digits, ".", "_", or "-" (and must not start with "-").`,
+    );
+  }
+  return value;
+}
 
 function parseArgs(argv) {
   const opts = {
@@ -61,42 +73,153 @@ function getAppConfigDir() {
   return path.join(os.homedir(), '.config', 'NomiWatchMic');
 }
 
-function resolveWorkspaceId(cliWorkspace) {
-  if (cliWorkspace) return cliWorkspace;
-  const repoStitchJson = path.join(repoRoot, '.stitch.json');
-  if (fs.existsSync(repoStitchJson)) {
+function resolveWorkspaceId(cliWorkspace, options = {}) {
+  if (cliWorkspace) {
+    return validateIdentifier(cliWorkspace, 'workspaceId');
+  }
+  const rootDir = options.repoRoot || repoRoot;
+  const fsImpl = options.fsImpl || fs;
+  const repoStitchJson = path.join(rootDir, '.stitch.json');
+  let configuredWorkspace = '';
+  if (fsImpl.existsSync(repoStitchJson)) {
     try {
-      const cfg = JSON.parse(fs.readFileSync(repoStitchJson, 'utf8'));
+      const cfg = JSON.parse(fsImpl.readFileSync(repoStitchJson, 'utf8'));
       if (typeof cfg.workspace === 'string' && cfg.workspace.trim()) {
-        return cfg.workspace.trim();
+        configuredWorkspace = cfg.workspace.trim();
       }
     } catch {
       // ignore malformed local file
     }
   }
+  if (configuredWorkspace) {
+    return validateIdentifier(configuredWorkspace, 'workspaceId');
+  }
   return DEFAULT_WORKSPACE_ID;
 }
 
-function locateStitchJs() {
-  const candidates = [];
-  const nodeDir = path.dirname(process.execPath);
-  candidates.push(path.join(nodeDir, 'node_modules', '@google', 'stitch', 'dist', 'stitch.js'));
-  if (process.env.APPDATA) {
-    candidates.push(path.join(process.env.APPDATA, 'npm', 'node_modules', '@google', 'stitch', 'dist', 'stitch.js'));
+function isRegularFile(filePath, fsImpl) {
+  try {
+    return fsImpl.statSync(filePath).isFile();
+  } catch {
+    return false;
   }
-  if (process.env.LOCALAPPDATA) {
-    const hermesDir = path.join(process.env.LOCALAPPDATA, 'hermes', 'tools');
-    if (fs.existsSync(hermesDir)) {
-      for (const entry of fs.readdirSync(hermesDir).sort().reverse()) {
-        if (entry.startsWith('node-')) {
-          candidates.push(path.join(hermesDir, entry, 'node_modules', '@google', 'stitch', 'dist', 'stitch.js'));
+}
+
+function resolveShimTarget(shimPath, shimDir, fsImpl) {
+  try {
+    const stat = fsImpl.statSync(shimPath);
+    if (!stat.isFile() || stat.size > MAX_SHIM_BYTES) return null;
+    const content = fsImpl.readFileSync(shimPath, 'utf8');
+    const re = /"([^"\r\n]*?stitch\.js)"|(?:^|\s)([^\s"\r\n]*?stitch\.js)(?=\s|$)/gi;
+    let match;
+    while ((match = re.exec(content)) !== null) {
+      const rawTarget = (match[1] || match[2] || '').trim();
+      if (!rawTarget) continue;
+      let candidate;
+      if (/^%~?dp0%?[\\/]?/i.test(rawTarget)) {
+        const rel = rawTarget.replace(/^%~?dp0%?[\\/]?/i, '').replace(/\\/g, path.sep);
+        candidate = path.resolve(shimDir, rel);
+      } else if (/^\$\{?basedir\}?[\\/]?/i.test(rawTarget)) {
+        const rel = rawTarget.replace(/^\$\{?basedir\}?[\\/]?/i, '').replace(/\\/g, path.sep);
+        candidate = path.resolve(shimDir, rel);
+      } else {
+        const normalized = path.sep === '/' ? rawTarget.replace(/\\/g, '/') : rawTarget;
+        candidate = path.isAbsolute(normalized) ? normalized : path.resolve(shimDir, normalized);
+      }
+      if (isRegularFile(candidate, fsImpl)) {
+        return candidate;
+      }
+    }
+  } catch {
+    // ignore unreadable shims
+  }
+  return null;
+}
+
+function locateStitchJs(options = {}) {
+  const platform = options.platform ?? process.platform;
+  const env = options.env ?? process.env;
+  const execPath = options.execPath ?? process.execPath;
+  const fsImpl = options.fsImpl ?? fs;
+  const pathDelimiter = options.pathDelimiter ?? (platform === 'win32' ? ';' : path.delimiter);
+
+  const candidates = [];
+  const nodeDir = path.dirname(execPath);
+  candidates.push(path.join(nodeDir, ...STITCH_REL_PARTS));
+  candidates.push(path.join(nodeDir, '..', 'lib', ...STITCH_REL_PARTS));
+
+  if (env.npm_config_prefix) {
+    candidates.push(path.join(env.npm_config_prefix, ...STITCH_REL_PARTS));
+    candidates.push(path.join(env.npm_config_prefix, 'lib', ...STITCH_REL_PARTS));
+  }
+  if (env.APPDATA) {
+    candidates.push(path.join(env.APPDATA, 'npm', ...STITCH_REL_PARTS));
+  }
+  if (env.VOLTA_HOME) {
+    candidates.push(
+      path.join(env.VOLTA_HOME, 'tools', 'image', 'packages', '@google', 'stitch', ...STITCH_REL_PARTS),
+    );
+    candidates.push(
+      path.join(env.VOLTA_HOME, 'tools', 'image', 'packages', '@google', 'stitch', 'lib', ...STITCH_REL_PARTS),
+    );
+  }
+  if (env.LOCALAPPDATA) {
+    const hermesDir = path.join(env.LOCALAPPDATA, 'hermes', 'tools');
+    if (fsImpl.existsSync(hermesDir)) {
+      try {
+        for (const entry of fsImpl.readdirSync(hermesDir).sort().reverse()) {
+          if (entry.startsWith('node-')) {
+            candidates.push(path.join(hermesDir, entry, ...STITCH_REL_PARTS));
+          }
         }
+      } catch {
+        // ignore unreadable directory
       }
     }
   }
+
   for (const p of candidates) {
-    if (fs.existsSync(p)) return p;
+    if (isRegularFile(p, fsImpl)) return p;
   }
+
+  const rawPath = env.PATH || env.Path || env.path || '';
+  const pathDirs = rawPath
+    .split(pathDelimiter)
+    .map((entry) => entry.trim().replace(/^"(.*)"$/, '$1'))
+    .filter(Boolean);
+
+  for (const dir of pathDirs) {
+    const directCandidates = [
+      path.join(dir, ...STITCH_REL_PARTS),
+      path.join(dir, '..', 'lib', ...STITCH_REL_PARTS),
+      path.join(dir, '..', 'tools', 'image', 'packages', '@google', 'stitch', ...STITCH_REL_PARTS),
+      path.join(dir, '..', 'tools', 'image', 'packages', '@google', 'stitch', 'lib', ...STITCH_REL_PARTS),
+    ];
+    for (const p of directCandidates) {
+      if (isRegularFile(p, fsImpl)) return p;
+    }
+
+    const cmdShim = path.join(dir, 'stitch.cmd');
+    if (fsImpl.existsSync(cmdShim)) {
+      const resolved = resolveShimTarget(cmdShim, dir, fsImpl);
+      if (resolved) return resolved;
+    }
+
+    const unixShim = path.join(dir, 'stitch');
+    if (fsImpl.existsSync(unixShim)) {
+      try {
+        const realPath = fsImpl.realpathSync(unixShim);
+        if (realPath.toLowerCase().endsWith('stitch.js') && isRegularFile(realPath, fsImpl)) {
+          return realPath;
+        }
+      } catch {
+        // ignore broken symlink
+      }
+      const resolved = resolveShimTarget(unixShim, dir, fsImpl);
+      if (resolved) return resolved;
+    }
+  }
+
   return null;
 }
 
@@ -200,16 +323,29 @@ function extractContextId(stdout) {
   return '';
 }
 
-function runStitch(stitchJs, args) {
+function runStitch(stitchJs, args, options = {}) {
+  const platform = options.platform ?? process.platform;
+  const execPath = options.execPath ?? process.execPath;
+  const spawnFn = options.spawn ?? spawnSync;
+
+  if (!stitchJs && platform === 'win32') {
+    throw new Error(
+      'Unable to locate @google/stitch/dist/stitch.js on Windows. ' +
+        'Refusing to invoke stitch through cmd.exe. ' +
+        'Install @google/stitch globally (e.g., `npm install -g @google/stitch`) and ensure its bin directory is on PATH.',
+    );
+  }
+
   const res = stitchJs
-    ? spawnSync(process.execPath, [stitchJs, ...args], {
+    ? spawnFn(execPath, [stitchJs, ...args], {
         encoding: 'utf8',
         stdio: ['ignore', 'pipe', 'pipe'],
+        shell: false,
       })
-    : spawnSync('stitch', args, {
+    : spawnFn('stitch', args, {
         encoding: 'utf8',
         stdio: ['ignore', 'pipe', 'pipe'],
-        shell: process.platform === 'win32',
+        shell: false,
       });
   if (res.error) {
     throw res.error;
@@ -225,7 +361,6 @@ function main() {
   const statePath = path.join(telemetryDir, 'stitch_state.json');
 
   const workspaceId = resolveWorkspaceId(opts.workspace);
-  const stitchJs = locateStitchJs();
 
   let savedContextId = '';
   if (!opts.resetContext) {
@@ -239,6 +374,11 @@ function main() {
       }
     }
   }
+  if (savedContextId) {
+    validateIdentifier(savedContextId, 'savedContextId');
+  }
+
+  const stitchJs = locateStitchJs();
 
   const payload = loadPayload(snapshotPath, appDir, opts.expireHours);
   const payloadJson = JSON.stringify(payload);
@@ -267,6 +407,7 @@ function main() {
   if (!opts.dryRun) {
     const newId = extractContextId(res.stdout || '');
     if (newId) {
+      validateIdentifier(newId, 'contextId');
       fs.mkdirSync(telemetryDir, { recursive: true });
       fs.writeFileSync(
         statePath,
@@ -277,4 +418,31 @@ function main() {
   }
 }
 
-main();
+function isDirectExecution() {
+  if (!process.argv[1]) return false;
+  try {
+    return fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+  }
+}
+
+export {
+  SAFE_IDENTIFIER_RE,
+  extractContextId,
+  locateStitchJs,
+  main,
+  parseArgs,
+  resolveWorkspaceId,
+  runStitch,
+  validateIdentifier,
+};
+
+if (isDirectExecution()) {
+  try {
+    main();
+  } catch (err) {
+    process.stderr.write(`${err instanceof Error ? err.message : String(err)}\n`);
+    process.exit(1);
+  }
+}
