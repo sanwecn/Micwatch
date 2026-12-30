@@ -1,7 +1,11 @@
 package android.hardware;
 
+import android.os.Handler;
+
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 
 public class SensorManager {
     public static final int SENSOR_DELAY_FASTEST = 0;
@@ -11,22 +15,42 @@ public class SensorManager {
 
     public Sensor lightWakeSensor;
     public Sensor lightNonWakeSensor;
+    public Sensor pressureSensor;
     public final List<SensorEventListener> registeredListeners = new ArrayList<>();
+    public final Map<SensorEventListener, Handler> registeredHandlers = new HashMap<>();
     public int registerCalls = 0;
+    public int registerWithHandlerCalls = 0;
     public int unregisterCalls = 0;
 
     public Sensor getDefaultSensor(int type) {
-        return (type == Sensor.TYPE_LIGHT) ? lightNonWakeSensor : null;
+        if (type == Sensor.TYPE_LIGHT) return lightNonWakeSensor;
+        if (type == Sensor.TYPE_PRESSURE) return pressureSensor;
+        return null;
     }
 
     public Sensor getDefaultSensor(int type, boolean wakeUp) {
-        if (type != Sensor.TYPE_LIGHT) return null;
-        return wakeUp ? lightWakeSensor : lightNonWakeSensor;
+        if (type == Sensor.TYPE_LIGHT) {
+            return wakeUp ? lightWakeSensor : lightNonWakeSensor;
+        }
+        if (type == Sensor.TYPE_PRESSURE) {
+            return wakeUp ? null : pressureSensor;
+        }
+        return null;
     }
 
     public boolean registerListener(SensorEventListener listener, Sensor sensor, int samplingPeriodUs) {
+        return registerListener(listener, sensor, samplingPeriodUs, null);
+    }
+
+    public boolean registerListener(SensorEventListener listener, Sensor sensor, int samplingPeriodUs, Handler handler) {
         if (listener == null || sensor == null) return false;
         registerCalls++;
+        if (handler != null) {
+            registerWithHandlerCalls++;
+            registeredHandlers.put(listener, handler);
+        } else {
+            registeredHandlers.remove(listener);
+        }
         if (!registeredListeners.contains(listener)) {
             registeredListeners.add(listener);
         }
@@ -37,5 +61,6 @@ public class SensorManager {
         if (listener == null) return;
         unregisterCalls++;
         registeredListeners.remove(listener);
+        registeredHandlers.remove(listener);
     }
 }

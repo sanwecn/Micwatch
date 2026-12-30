@@ -88,6 +88,13 @@ inline bool hasPresentAdbUsbDevice() {
     return !listPresentAdbUsbDevicePaths().empty();
 }
 
+template <typename Fn> inline Fn getProcAddressTyped(HMODULE mod, const char* name) {
+    if (!mod) return nullptr;
+    FARPROC raw = GetProcAddress(mod, name);
+    if (!raw) return nullptr;
+    return reinterpret_cast<Fn>(reinterpret_cast<void*>(raw));
+}
+
 /**
  * Resets and drains the WinUSB Bulk IN/OUT pipes on all present Android ADB USB interfaces.
  * Fixes the Windows xHCI + adb 37.x (LIBADBUSB) DATA0/DATA1 toggle desync & stale-FIFO bug
@@ -133,16 +140,16 @@ inline int resetAllAdbWinUsbPipes() {
     using FnReadPipe = BOOL(WINAPI*)(void*, uint8_t, uint8_t*, ULONG, ULONG*, LPOVERLAPPED);
     using FnGetOvl = BOOL(WINAPI*)(void*, LPOVERLAPPED, ULONG*, BOOL);
 
-    auto pInit = reinterpret_cast<FnInit>(GetProcAddress(hWinUsb, "WinUsb_Initialize"));
-    auto pFree = reinterpret_cast<FnFree>(GetProcAddress(hWinUsb, "WinUsb_Free"));
-    auto pQueryIf = reinterpret_cast<FnQueryIf>(GetProcAddress(hWinUsb, "WinUsb_QueryInterfaceSettings"));
-    auto pQueryPipe = reinterpret_cast<FnQueryPipe>(GetProcAddress(hWinUsb, "WinUsb_QueryPipe"));
-    auto pSetPolicy = reinterpret_cast<FnSetPolicy>(GetProcAddress(hWinUsb, "WinUsb_SetPipePolicy"));
-    auto pResetPipe = reinterpret_cast<FnResetPipe>(GetProcAddress(hWinUsb, "WinUsb_ResetPipe"));
-    auto pAbortPipe = reinterpret_cast<FnAbortPipe>(GetProcAddress(hWinUsb, "WinUsb_AbortPipe"));
-    auto pWritePipe = reinterpret_cast<FnWritePipe>(GetProcAddress(hWinUsb, "WinUsb_WritePipe"));
-    auto pReadPipe = reinterpret_cast<FnReadPipe>(GetProcAddress(hWinUsb, "WinUsb_ReadPipe"));
-    auto pGetOvl = reinterpret_cast<FnGetOvl>(GetProcAddress(hWinUsb, "WinUsb_GetOverlappedResult"));
+    auto pInit = getProcAddressTyped<FnInit>(hWinUsb, "WinUsb_Initialize");
+    auto pFree = getProcAddressTyped<FnFree>(hWinUsb, "WinUsb_Free");
+    auto pQueryIf = getProcAddressTyped<FnQueryIf>(hWinUsb, "WinUsb_QueryInterfaceSettings");
+    auto pQueryPipe = getProcAddressTyped<FnQueryPipe>(hWinUsb, "WinUsb_QueryPipe");
+    auto pSetPolicy = getProcAddressTyped<FnSetPolicy>(hWinUsb, "WinUsb_SetPipePolicy");
+    auto pResetPipe = getProcAddressTyped<FnResetPipe>(hWinUsb, "WinUsb_ResetPipe");
+    auto pAbortPipe = getProcAddressTyped<FnAbortPipe>(hWinUsb, "WinUsb_AbortPipe");
+    auto pWritePipe = getProcAddressTyped<FnWritePipe>(hWinUsb, "WinUsb_WritePipe");
+    auto pReadPipe = getProcAddressTyped<FnReadPipe>(hWinUsb, "WinUsb_ReadPipe");
+    auto pGetOvl = getProcAddressTyped<FnGetOvl>(hWinUsb, "WinUsb_GetOverlappedResult");
 
     int resetCount = 0;
     if (pInit && pFree && pResetPipe) {
@@ -595,6 +602,9 @@ struct DeviceRefreshSnapshot {
     bool startEngine = false;
     bool wasVbCableFound = false;
     bool nowVbCableFound = false;
+    bool vbCableRepairAttempted = false;
+    int vbCableEndpointsRepaired = 0;
+    HRESULT vbCableRepairError = S_OK;
     std::vector<AudioDeviceInfo> outputs;
     std::vector<AudioDeviceInfo> loopbacks;
     std::vector<BtDeviceInfo> btDevices;
@@ -699,10 +709,15 @@ public:
             sendAcousticCmd(ACOUSTIC_CMD_SET_SENSOR_LIVE, enabled ? 1u : 0u, 0u);
         }
         if (!enabled) {
-            std::lock_guard<std::mutex> lk(sensorLiveMtx_);
-            watchSensorLive_ = SensorLivePacket{};
+            {
+                std::lock_guard<std::mutex> lk(sensorLiveMtx_);
+                watchSensorLive_ = SensorLivePacket{};
+            }
+            sensorLiveSeq_.fetch_add(1, std::memory_order_release);
         }
     }
+
+    uint64_t sensorLiveSequence() const noexcept { return sensorLiveSeq_.load(std::memory_order_acquire); }
 
     SensorLiveSnapshot getSensorLiveSnapshot() const {
         SensorLiveSnapshot snap{};
@@ -1470,22 +1485,35 @@ private:
             diag_.record(DiagSeverity::Warn, L"WASAPI_VBCABLE", L"VBCABLE_REPAIR_FAIL",
                          L"hr=" + formatHresultHex(static_cast<uint32_t>(res.lastError)));
         }
-        const uint64_t latestGen = deviceRefreshGen_.load(std::memory_order_acquire);
+        // An earlier queued refresh may already have published the request generation.
+        // Give repair completion its own generation so the UI cannot drop it as a duplicate.
+        const uint64_t latestGen = deviceRefreshGen_.fetch_add(1, std::memory_order_acq_rel) + 1;
         const bool shouldStart = pendingDeviceRefreshStartEngine_.exchange(false, std::memory_order_acq_rel);
-        runDeviceRefreshOnWorker(latestGen, shouldStart);
+        runDeviceRefreshOnWorker(latestGen, shouldStart, /*vbCableRepairAttempted=*/true, res.endpointsRepaired,
+                                 res.lastError);
     }
 
-    void runDeviceRefreshOnWorker(uint64_t generation, bool startEngine) {
+    void runDeviceRefreshOnWorker(uint64_t generation, bool startEngine, bool vbCableRepairAttempted = false,
+                                  int vbCableEndpointsRepaired = 0, HRESULT vbCableRepairError = S_OK) {
         DeviceRefreshSnapshot snap;
         snap.generation = generation;
         snap.startEngine = startEngine;
         snap.wasVbCableFound = vbCableFound_.load(std::memory_order_acquire);
+        snap.vbCableRepairAttempted = vbCableRepairAttempted;
+        snap.vbCableEndpointsRepaired = vbCableEndpointsRepaired;
+        snap.vbCableRepairError = vbCableRepairError;
         refreshDevices(snap.outputs, snap.loopbacks, snap.btDevices);
         snap.nowVbCableFound = vbCableFound_.load(std::memory_order_acquire);
         snap.netAdapters = listLocalIpv4Adapters();
         {
             std::lock_guard<std::mutex> lk(deviceSnapshotMtx_);
             if (generation >= latestDeviceSnapshot_.generation) {
+                if (hasDeviceSnapshot_ && latestDeviceSnapshot_.vbCableRepairAttempted &&
+                    !snap.vbCableRepairAttempted) {
+                    snap.vbCableRepairAttempted = true;
+                    snap.vbCableEndpointsRepaired = latestDeviceSnapshot_.vbCableEndpointsRepaired;
+                    snap.vbCableRepairError = latestDeviceSnapshot_.vbCableRepairError;
+                }
                 latestDeviceSnapshot_ = std::move(snap);
                 hasDeviceSnapshot_ = true;
             }
@@ -3355,8 +3383,11 @@ private:
         } else if (type == TYPE_SENSOR_LIVE && payload && payloadBytes >= SENSOR_LIVE_PAYLOAD_LEN) {
             SensorLivePacket pkt{};
             if (parseSensorLivePayload(payload, payloadBytes, pkt)) {
-                std::lock_guard<std::mutex> lk(sensorLiveMtx_);
-                watchSensorLive_ = pkt;
+                {
+                    std::lock_guard<std::mutex> lk(sensorLiveMtx_);
+                    watchSensorLive_ = pkt;
+                }
+                sensorLiveSeq_.fetch_add(1, std::memory_order_release);
             }
         }
     }
@@ -4339,6 +4370,7 @@ private:
     std::atomic<bool> sensorLiveStreamEnabled_{false};
     mutable std::mutex sensorLiveMtx_;
     SensorLivePacket watchSensorLive_{};
+    std::atomic<uint64_t> sensorLiveSeq_{0};
 
     std::thread adbTrackerThread_;
     std::thread adbWatchdogThread_;

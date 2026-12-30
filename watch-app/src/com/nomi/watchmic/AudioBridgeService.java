@@ -31,7 +31,10 @@ import android.net.LocalSocket;
 import android.net.wifi.WifiManager;
 import android.os.BatteryManager;
 import android.os.Binder;
+import android.os.Handler;
+import android.os.HandlerThread;
 import android.os.IBinder;
+import android.os.Looper;
 import android.os.PowerManager;
 import android.os.Process;
 import android.os.SystemClock;
@@ -41,6 +44,7 @@ import android.system.OsConstants;
 import android.system.StructPollfd;
 import android.util.Log;
 
+import java.io.BufferedInputStream;
 import java.io.Closeable;
 import java.io.DataInputStream;
 import java.io.FileDescriptor;
@@ -57,10 +61,14 @@ import java.net.NetworkInterface;
 import java.net.SocketTimeoutException;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.Enumeration;
 import java.util.HashMap;
 import java.util.Iterator;
+import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.ExecutorService;
@@ -98,6 +106,8 @@ public class AudioBridgeService extends Service {
     static final float MIC_GAIN_MIN = 6.0f;
     static final float MIC_GAIN_MAX = 50.0f;
     static final long SPEAKER_VOLUME_CACHE_IDLE_REFRESH_MS = 5000L;
+    static final int CTRL_STREAM_BUFFER_BYTES = 1024;
+    static final int CTRL_PAYLOAD_SCRATCH_BYTES = 128;
 
     // 2049-entry (4 KiB) PCM16 tanh lookup table covering [-3.0f, 3.0f]
     private static final int TANH_LUT_SIZE = 2049;
@@ -122,6 +132,8 @@ public class AudioBridgeService extends Service {
     static final long WIFI_DISCOVERY_INITIAL_INTERVAL_MS = 1000L;
     static final long WIFI_DISCOVERY_MAX_INTERVAL_MS = 15_000L;
     static final int WIFI_DISCOVERY_MAX_TIMEOUT_MS = 30_000;
+    static final long WIFI_NETWORK_SNAPSHOT_TTL_MS = 2000L;
+    private static final InetAddress GLOBAL_BROADCAST_ADDRESS = createGlobalBroadcastAddress();
     static final long SPK_VIS_STALE_MS = 380L;
     static final long WIFI_KEY_MISMATCH_WINDOW_MS = 5000L;
     static final long WIFI_KEY_MISMATCH_EXPIRE_MS = 15_000L;
@@ -215,9 +227,97 @@ public class AudioBridgeService extends Service {
         }
     }
 
+    static final class WifiNetworkSnapshot {
+        static final WifiNetworkSnapshot EMPTY = new WifiNetworkSnapshot("", Collections.<InetAddress>emptyList());
+
+        final String localIpv4;
+        final List<InetAddress> broadcastAddresses;
+
+        WifiNetworkSnapshot(String localIpv4, List<InetAddress> broadcastAddresses) {
+            this.localIpv4 = (localIpv4 != null) ? localIpv4 : "";
+            if (broadcastAddresses == null || broadcastAddresses.isEmpty()) {
+                this.broadcastAddresses = Collections.emptyList();
+            } else {
+                LinkedHashSet<InetAddress> dedup = new LinkedHashSet<>();
+                for (InetAddress bcast : broadcastAddresses) {
+                    if (bcast != null) {
+                        dedup.add(bcast);
+                    }
+                }
+                this.broadcastAddresses = dedup.isEmpty()
+                        ? Collections.<InetAddress>emptyList()
+                        : Collections.unmodifiableList(new ArrayList<>(dedup));
+            }
+        }
+    }
+
+    static final class WifiNetworkSnapshotBuilder {
+        private String wlanSiteLocal = "";
+        private String wlanGlobal = "";
+        private String anySiteLocal = "";
+        private String anyGlobal = "";
+        private String fallback = "";
+        private final LinkedHashSet<InetAddress> broadcastAddresses = new LinkedHashSet<>();
+
+        void addAddress(String interfaceName, boolean loopback, boolean up, InetAddress address, InetAddress broadcast) {
+            if (loopback || !up) {
+                return;
+            }
+            if (address instanceof Inet4Address && !address.isLoopbackAddress()) {
+                String host = address.getHostAddress();
+                if (host != null && !host.isEmpty()) {
+                    String name = (interfaceName != null) ? interfaceName.toLowerCase(Locale.US) : "";
+                    boolean isWlan = name.startsWith("wlan") || name.startsWith("wifi");
+                    if (address.isLinkLocalAddress()) {
+                        if (fallback.isEmpty()) {
+                            fallback = host;
+                        }
+                    } else if (isWlan && address.isSiteLocalAddress()) {
+                        if (wlanSiteLocal.isEmpty()) {
+                            wlanSiteLocal = host;
+                        }
+                    } else if (isWlan) {
+                        if (wlanGlobal.isEmpty()) {
+                            wlanGlobal = host;
+                        }
+                    } else if (address.isSiteLocalAddress()) {
+                        if (anySiteLocal.isEmpty()) {
+                            anySiteLocal = host;
+                        }
+                    } else if (anyGlobal.isEmpty()) {
+                        anyGlobal = host;
+                    }
+                }
+            }
+            if (broadcast != null
+                    && (GLOBAL_BROADCAST_ADDRESS == null || !GLOBAL_BROADCAST_ADDRESS.equals(broadcast))) {
+                broadcastAddresses.add(broadcast);
+            }
+        }
+
+        WifiNetworkSnapshot build() {
+            String localIpv4;
+            if (!wlanSiteLocal.isEmpty()) {
+                localIpv4 = wlanSiteLocal;
+            } else if (!wlanGlobal.isEmpty()) {
+                localIpv4 = wlanGlobal;
+            } else if (!anySiteLocal.isEmpty()) {
+                localIpv4 = anySiteLocal;
+            } else if (!anyGlobal.isEmpty()) {
+                localIpv4 = anyGlobal;
+            } else {
+                localIpv4 = fallback;
+            }
+            return new WifiNetworkSnapshot(localIpv4, new ArrayList<>(broadcastAddresses));
+        }
+    }
+
     private volatile WifiPeerSnapshot wifiPeerSnapshot;
     private volatile String localWifiIp = "";
     private volatile long lastWifiPeerSeenMs = 0L;
+    private final Object wifiNetworkSnapshotLock = new Object();
+    private WifiNetworkSnapshot cachedWifiNetworkSnapshot;
+    private long cachedWifiNetworkSnapshotAtMs = Long.MIN_VALUE;
 
     private final Object wifiPeerMonitor = new Object();
     private final Object wifiPlayerLock = new Object();
@@ -246,6 +346,7 @@ public class AudioBridgeService extends Service {
     long wifiPeerTimeoutMs = WIFI_PEER_TIMEOUT_MS;
     long wifiIdlePollMs = Long.MAX_VALUE;
     int wifiDiscoverySocketTimeoutMs = WIFI_DISCOVERY_MAX_TIMEOUT_MS;
+    long wifiNetworkSnapshotTtlMs = WIFI_NETWORK_SNAPSHOT_TTL_MS;
     long wifiKeyMismatchExpireMs = WIFI_KEY_MISMATCH_EXPIRE_MS;
     long telemetryIntervalMs = TELEMETRY_INTERVAL_MS;
     long telemetryInitialDelayMs = TELEMETRY_INITIAL_DELAY_MS;
@@ -298,8 +399,15 @@ public class AudioBridgeService extends Service {
     };
 
     private SensorManager sensorManager;
+    private final Object sensorThreadLock = new Object();
+    private HandlerThread sensorHandlerThread;
+    private Handler sensorHandler;
+    private final Object sensorSnapshotPublishLock = new Object();
+    // Immutable 12-byte TYPE_SENSOR_LIVE payload published by sensor/lifecycle threads and read wait-free on audio loops
+    private final AtomicReference<byte[]> latestSensorLiveSnapshot = new AtomicReference<>();
+
     private final Object presenceSensorLock = new Object();
-    private boolean presenceSensorRegistered = false;
+    private volatile boolean presenceSensorRegistered = false;
     private final PresenceLightDetector presenceLightDetector = new PresenceLightDetector();
     private final AtomicReference<PresenceLightDetector.Event> pendingPresenceWake = new AtomicReference<>();
     private final SensorEventListener presenceLightListener = new SensorEventListener() {
@@ -315,7 +423,7 @@ public class AudioBridgeService extends Service {
 
     // Barometer Door Sentinel (icp101xx 25 Hz, 0.010 mA)
     private final Object barometerLock = new Object();
-    private boolean barometerRegistered = false;
+    private volatile boolean barometerRegistered = false;
     private volatile boolean doorSentinelEnabled = false;
     private final BarometerDoorDetector barometerDoorDetector = new BarometerDoorDetector();
     private final AtomicReference<BarometerDoorDetector.Event> pendingDoorEvent = new AtomicReference<>();
@@ -415,11 +523,8 @@ public class AudioBridgeService extends Service {
     @Override
     public void onDestroy() {
         destroying.set(true);
-        waitingForBluetooth.set(false);
+        signalStopNonBlocking();
         unregisterBluetoothReceiver();
-        stopPresenceLightMonitor();
-        stopBarometerMonitor();
-        stopAcousticEmitters();
         if (batteryReceiverRegistered) {
             batteryReceiverRegistered = false;
             try {
@@ -427,7 +532,6 @@ public class AudioBridgeService extends Service {
             } catch (IllegalArgumentException ignored) {}
         }
         stopForeground(STOP_FOREGROUND_REMOVE);
-        signalStopNonBlocking();
         enqueueStopBridge();
         controlExecutor.shutdown();
         super.onDestroy();
@@ -1118,8 +1222,8 @@ public class AudioBridgeService extends Service {
 
     /**
      * Non-blocking stop signal safe for the Android main thread: invalidates the current session,
-     * stops any tracked AudioRecord, closes active sockets to unblock I/O, and interrupts worker
-     * threads without acquiring the service monitor lock or calling Thread.join().
+     * stops any tracked AudioRecord and acoustic emitters, closes active sockets to unblock I/O,
+     * and interrupts worker threads without acquiring the service monitor lock or calling Thread.join().
      */
     private void signalStopNonBlocking() {
         sessionGen.incrementAndGet();
@@ -1134,23 +1238,23 @@ public class AudioBridgeService extends Service {
 
         stopActiveAudioRecord();
         closeActiveSockets();
+        signalAcousticEmittersStopNonBlocking();
         interruptAllWorkers();
     }
 
     private synchronized void stopBridgeInternal() {
-        unregisterBluetoothReceiver();
-        stopPresenceLightMonitor();
-        stopBarometerMonitor();
-        stopAcousticEmitters();
         signalStopNonBlocking();
+        unregisterBluetoothReceiver();
         clearBridgeError();
 
+        Thread sweepJoin = detachSweepTxThread();
         interruptAndJoinAllUntilDeadline(
                 TEARDOWN_JOIN_DEADLINE_MS,
                 usbSessionThread,
                 workerThread,
                 downlinkThread,
-                discoveryThread);
+                discoveryThread,
+                sweepJoin);
         usbSessionThread = null;
         workerThread = null;
         downlinkThread = null;
@@ -1161,6 +1265,9 @@ public class AudioBridgeService extends Service {
     private void completeSessionTeardown(boolean clearLocalIp) {
         stopPresenceLightMonitor();
         stopBarometerMonitor();
+        if (destroying.get()) {
+            stopSensorHandlerThread();
+        }
         stopAcousticEmitters();
         resetWifiCryptoSession(true);
         wifiPeerSnapshot = null;
@@ -1527,6 +1634,64 @@ public class AudioBridgeService extends Service {
         }
     }
 
+    void runStreamControlReaderLoop(
+            Closeable sockRef,
+            InputStream in,
+            int sampleRate,
+            int gen,
+            boolean allowKeySync,
+            AtomicBoolean sessionAlive,
+            long[] lastPeerRxMs) {
+        DataInputStream dis = new DataInputStream(new BufferedInputStream(in, CTRL_STREAM_BUFFER_BYTES));
+        byte[] payloadBuf = new byte[CTRL_PAYLOAD_SCRATCH_BYTES];
+        try {
+            while (isSessionActive(gen) && sessionAlive.get()) {
+                int b0 = dis.read();
+                if (b0 < 0) break;
+                if (b0 != Protocol.MAGIC_0) continue;
+                int b1 = dis.read();
+                if (b1 < 0) break;
+                if (b1 != Protocol.MAGIC_1) continue;
+                int type = dis.readUnsignedByte();
+                int flags = dis.readUnsignedByte();
+                dis.readUnsignedByte();
+                dis.readUnsignedByte();
+                int len = dis.readUnsignedShort();
+                if (len > 4096) break;
+                if (allowKeySync && type == Protocol.TYPE_KEY_SYNC && len == Protocol.WIFI_CRYPTO_KEY_LEN) {
+                    byte[] syncedKey = new byte[Protocol.WIFI_CRYPTO_KEY_LEN];
+                    dis.readFully(syncedKey);
+                    try {
+                        setWifiPsk(syncedKey);
+                    } finally {
+                        Arrays.fill(syncedKey, (byte) 0);
+                    }
+                } else if (type == Protocol.TYPE_DESK_ALERT
+                        && len >= Protocol.DESK_ALERT_HEADER_LEN
+                        && len <= payloadBuf.length) {
+                    dis.readFully(payloadBuf, 0, len);
+                    handleDeskAlertPayload(payloadBuf, 0, len);
+                } else if (type == Protocol.TYPE_ACOUSTIC_CMD
+                        && len >= Protocol.ACOUSTIC_CMD_PAYLOAD_LEN
+                        && len <= 64) {
+                    dis.readFully(payloadBuf, 0, len);
+                    handleAcousticCmdPayload(payloadBuf, 0, len, sampleRate == Protocol.SR_USB);
+                } else if (len > 0) {
+                    dis.skipBytes(len);
+                }
+                lastPeerRxMs[0] = clockElapsedMs();
+                if (type == Protocol.TYPE_CTRL) {
+                    handleControlFlags(flags);
+                }
+            }
+        } catch (IOException ignored) {
+        } finally {
+            // Peer closed or stream failed -> immediately terminate writer loop & close socket!
+            sessionAlive.set(false);
+            closeQuietly(sockRef);
+        }
+    }
+
     private void streamMicOverStreamSocket(
             final Closeable sockRef,
             InputStream in,
@@ -1539,53 +1704,10 @@ public class AudioBridgeService extends Service {
         final AtomicBoolean sessionAlive = new AtomicBoolean(true);
         final long[] lastPeerRxMs = new long[]{0L};
 
-        Thread ctrlReader = new Thread(() -> {
-            DataInputStream dis = new DataInputStream(in);
-            try {
-                while (isSessionActive(gen) && sessionAlive.get()) {
-                    int b0 = dis.read();
-                    if (b0 < 0) break;
-                    if (b0 != Protocol.MAGIC_0) continue;
-                    int b1 = dis.read();
-                    if (b1 < 0) break;
-                    if (b1 != Protocol.MAGIC_1) continue;
-                    int type = dis.readUnsignedByte();
-                    int flags = dis.readUnsignedByte();
-                    dis.readUnsignedByte();
-                    dis.readUnsignedByte();
-                    int len = dis.readUnsignedShort();
-                    if (len > 4096) break;
-                    if (allowKeySync && type == Protocol.TYPE_KEY_SYNC && len == Protocol.WIFI_CRYPTO_KEY_LEN) {
-                        byte[] syncedKey = new byte[Protocol.WIFI_CRYPTO_KEY_LEN];
-                        dis.readFully(syncedKey);
-                        try {
-                            setWifiPsk(syncedKey);
-                        } finally {
-                            Arrays.fill(syncedKey, (byte) 0);
-                        }
-                    } else if (type == Protocol.TYPE_DESK_ALERT && len >= Protocol.DESK_ALERT_HEADER_LEN && len <= 128) {
-                        byte[] alertBuf = new byte[len];
-                        dis.readFully(alertBuf);
-                        handleDeskAlertPayload(alertBuf, 0, len);
-                    } else if (type == Protocol.TYPE_ACOUSTIC_CMD && len >= Protocol.ACOUSTIC_CMD_PAYLOAD_LEN && len <= 64) {
-                        byte[] cmdBuf = new byte[len];
-                        dis.readFully(cmdBuf);
-                        handleAcousticCmdPayload(cmdBuf, 0, len, sampleRate == Protocol.SR_USB);
-                    } else if (len > 0) {
-                        dis.skipBytes(len);
-                    }
-                    lastPeerRxMs[0] = clockElapsedMs();
-                    if (type == Protocol.TYPE_CTRL) {
-                        handleControlFlags(flags);
-                    }
-                }
-            } catch (IOException ignored) {
-            } finally {
-                // Peer closed or stream failed -> immediately terminate writer loop & close socket!
-                sessionAlive.set(false);
-                closeQuietly(sockRef);
-            }
-        }, "NomiCtrlRead");
+        Thread ctrlReader = new Thread(
+                () -> runStreamControlReaderLoop(
+                        sockRef, in, sampleRate, gen, allowKeySync, sessionAlive, lastPeerRxMs),
+                "NomiCtrlRead");
         ctrlReader.start();
 
         int samples = Protocol.frameSamples(sampleRate, frameMs);
@@ -1961,7 +2083,7 @@ public class AudioBridgeService extends Service {
             }
             notifyWifiDuplexChanged(allowDuplex);
         }
-        notifyLocalIp(resolveLocalIpv4Address());
+        notifyLocalIp(getWifiNetworkSnapshot(true).localIpv4);
 
         AudioRecord recorder = null;
         boolean duplexAudioRoutingActive = false;
@@ -2539,7 +2661,7 @@ public class AudioBridgeService extends Service {
             if (disconnected) {
                 if (!hasBroadcastSinceDisconnect || (loopNow - lastHelloMs) >= helloIntervalMs) {
                     lastHelloMs = loopNow;
-                    String ip = resolveLocalIpv4Address();
+                    String ip = getWifiNetworkSnapshot(false).localIpv4;
                     if (!ip.equals(localWifiIp)) {
                         notifyLocalIp(ip);
                     }
@@ -2633,7 +2755,8 @@ public class AudioBridgeService extends Service {
     }
 
     void sendDiscoveryBroadcast() {
-        if (udpDiscoverySocket == null) return;
+        DatagramSocket sock = udpDiscoverySocket;
+        if (sock == null) return;
         byte[] psk = wifiPsk;
         byte[] watchNonce = wifiWatchNonce;
         if (psk == null || psk.length != Protocol.WIFI_CRYPTO_KEY_LEN
@@ -2642,26 +2765,39 @@ public class AudioBridgeService extends Service {
         }
         String payload = WifiCrypto.buildWatchHello(psk, getBatteryPercent(), watchNonce);
         byte[] data = payload.getBytes(StandardCharsets.UTF_8);
-        try {
-            InetAddress globalBcast = InetAddress.getByName("255.255.255.255");
-            udpDiscoverySocket.send(new DatagramPacket(data, data.length, globalBcast, Protocol.UDP_DISCOVERY_PORT));
-        } catch (Exception ignored) {}
+        DatagramPacket packet = new DatagramPacket(data, data.length);
+        boolean sendFailed = false;
 
-        try {
-            Enumeration<NetworkInterface> ifaces = NetworkInterface.getNetworkInterfaces();
-            while (ifaces != null && ifaces.hasMoreElements()) {
-                NetworkInterface ni = ifaces.nextElement();
-                if (ni.isLoopback() || !ni.isUp()) continue;
-                for (InterfaceAddress ia : ni.getInterfaceAddresses()) {
-                    InetAddress bcast = ia.getBroadcast();
-                    if (bcast != null) {
-                        try {
-                            udpDiscoverySocket.send(new DatagramPacket(data, data.length, bcast, Protocol.UDP_DISCOVERY_PORT));
-                        } catch (Exception ignored) {}
-                    }
-                }
+        InetAddress globalBcast = GLOBAL_BROADCAST_ADDRESS;
+        if (globalBcast != null) {
+            packet.setAddress(globalBcast);
+            packet.setPort(Protocol.UDP_DISCOVERY_PORT);
+            try {
+                sock.send(packet);
+            } catch (IOException e) {
+                sendFailed = true;
+            } catch (Exception ignored) {}
+        }
+
+        WifiNetworkSnapshot snapshot = getWifiNetworkSnapshot(false);
+        List<InetAddress> broadcastAddresses = snapshot.broadcastAddresses;
+        for (int i = 0; i < broadcastAddresses.size(); i++) {
+            InetAddress bcast = broadcastAddresses.get(i);
+            if (bcast == null || (globalBcast != null && globalBcast.equals(bcast))) {
+                continue;
             }
-        } catch (Exception ignored) {}
+            packet.setAddress(bcast);
+            packet.setPort(Protocol.UDP_DISCOVERY_PORT);
+            try {
+                sock.send(packet);
+            } catch (IOException e) {
+                sendFailed = true;
+            } catch (Exception ignored) {}
+        }
+
+        if (sendFailed) {
+            invalidateWifiNetworkSnapshot();
+        }
     }
 
     private void runWifiDownlinkLoop(final int gen) {
@@ -2971,7 +3107,7 @@ public class AudioBridgeService extends Service {
         final float inv32768 = 1.0f / 32768.0f;
 
         for (int s = 0; s < samples; s++) {
-            float raw = src[s] * inv32768;
+            float raw = src[s];
             float hp = alpha * (prevOut + raw - prevIn);
             prevIn = raw;
             prevOut = hp;
@@ -2981,7 +3117,7 @@ public class AudioBridgeService extends Service {
         hpPrevIn = prevIn;
         hpPrevOut = prevOut;
 
-        float rawRms = (float) Math.sqrt(rawSumSq / samples);
+        float rawRms = (float) Math.sqrt(rawSumSq / samples) * inv32768;
         if (rawRms > agcEnv) {
             agcEnv += (rawRms - agcEnv) * 0.45f;
         } else if (rawRms > 0.0008f) {
@@ -3006,7 +3142,7 @@ public class AudioBridgeService extends Service {
         else if (ambientNoiseFloor > 0.015f) ambientNoiseFloor = 0.015f;
 
         final short[] lut = TANH_LUT;
-        final float lutGain = effGain * TANH_LUT_SCALE;
+        final float lutGain = effGain * (TANH_LUT_SCALE * inv32768);
         final float lutMid = TANH_LUT_MID + 0.5f;
         int o = dstOffset;
         if (postScale == 1.0f) {
@@ -3042,17 +3178,16 @@ public class AudioBridgeService extends Service {
         return Math.min(1.0f, (float) Math.sqrt(excess / span));
     }
 
-    private float computeSpkRms(byte[] buf, int offset, int len) {
-        float sumSq = 0f;
+    float computeSpkRms(byte[] buf, int offset, int len) {
+        long sumSq = 0L;
         int samples = Math.max(1, len / 2);
-        final float inv32768 = 1.0f / 32768.0f;
         for (int i = offset; i < offset + len - 1; i += 2) {
             int lo = buf[i] & 0xFF;
             int hi = buf[i + 1];
-            float v = ((hi << 8) | lo) * inv32768;
-            sumSq += v * v;
+            int s = (hi << 8) | lo;
+            sumSq += (long) s * s;
         }
-        return (float) Math.sqrt(sumSq / samples);
+        return (float) (Math.sqrt((double) sumSq / samples) * (1.0 / 32768.0));
     }
 
     static int parseBatteryPercent(int level, int scale, int fallback) {
@@ -3077,45 +3212,78 @@ public class AudioBridgeService extends Service {
         return cachedBatteryPct;
     }
 
-    public static String resolveLocalIpv4Address() {
-        String wlanSiteLocal = "";
-        String anySiteLocal = "";
-        String anyGlobal = "";
-        String fallback = "";
+    private static InetAddress createGlobalBroadcastAddress() {
+        try {
+            return InetAddress.getByAddress(new byte[] {(byte) 255, (byte) 255, (byte) 255, (byte) 255});
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
+    static WifiNetworkSnapshot collectWifiNetworkSnapshot() {
+        WifiNetworkSnapshotBuilder builder = new WifiNetworkSnapshotBuilder();
         try {
             Enumeration<NetworkInterface> ifaces = NetworkInterface.getNetworkInterfaces();
             while (ifaces != null && ifaces.hasMoreElements()) {
                 NetworkInterface ni = ifaces.nextElement();
-                if (ni.isLoopback() || !ni.isUp()) continue;
-                String name = ni.getName() != null ? ni.getName().toLowerCase(Locale.US) : "";
-                boolean isWlan = name.startsWith("wlan") || name.startsWith("wifi");
-                Enumeration<InetAddress> addrs = ni.getInetAddresses();
-                while (addrs != null && addrs.hasMoreElements()) {
-                    InetAddress addr = addrs.nextElement();
-                    if (!(addr instanceof Inet4Address) || addr.isLoopbackAddress()) continue;
-                    String host = addr.getHostAddress();
-                    if (host == null || host.isEmpty()) continue;
-                    if (addr.isLinkLocalAddress()) {
-                        if (fallback.isEmpty()) fallback = host;
-                        continue;
+                if (ni == null) continue;
+                try {
+                    boolean loopback = ni.isLoopback();
+                    boolean up = ni.isUp();
+                    if (loopback || !up) continue;
+                    String name = ni.getName();
+                    List<InterfaceAddress> ifaceAddrs = ni.getInterfaceAddresses();
+                    if (ifaceAddrs == null || ifaceAddrs.isEmpty()) continue;
+                    for (int i = 0; i < ifaceAddrs.size(); i++) {
+                        InterfaceAddress ia = ifaceAddrs.get(i);
+                        if (ia == null) continue;
+                        builder.addAddress(name, loopback, up, ia.getAddress(), ia.getBroadcast());
                     }
-                    if (isWlan && addr.isSiteLocalAddress()) {
-                        return host;
-                    }
-                    if (isWlan && wlanSiteLocal.isEmpty()) {
-                        wlanSiteLocal = host;
-                    } else if (addr.isSiteLocalAddress() && anySiteLocal.isEmpty()) {
-                        anySiteLocal = host;
-                    } else if (anyGlobal.isEmpty()) {
-                        anyGlobal = host;
-                    }
+                } catch (Exception ignored) {
+                    // Continue scanning remaining interfaces if one interface fails or disappears.
                 }
             }
         } catch (Exception ignored) {}
-        if (!wlanSiteLocal.isEmpty()) return wlanSiteLocal;
-        if (!anySiteLocal.isEmpty()) return anySiteLocal;
-        if (!anyGlobal.isEmpty()) return anyGlobal;
-        return fallback;
+        return builder.build();
+    }
+
+    WifiNetworkSnapshot queryWifiNetworkSnapshot() {
+        return collectWifiNetworkSnapshot();
+    }
+
+    WifiNetworkSnapshot getWifiNetworkSnapshot(boolean forceRefresh) {
+        long nowMs = clockElapsedMs();
+        long ttlMs = wifiNetworkSnapshotTtlMs;
+        if (!forceRefresh && ttlMs > 0L) {
+            synchronized (wifiNetworkSnapshotLock) {
+                if (cachedWifiNetworkSnapshot != null
+                        && nowMs >= cachedWifiNetworkSnapshotAtMs
+                        && (nowMs - cachedWifiNetworkSnapshotAtMs) < ttlMs) {
+                    return cachedWifiNetworkSnapshot;
+                }
+            }
+        }
+        WifiNetworkSnapshot fresh = queryWifiNetworkSnapshot();
+        if (fresh == null) {
+            fresh = WifiNetworkSnapshot.EMPTY;
+        }
+        long fetchedAtMs = clockElapsedMs();
+        synchronized (wifiNetworkSnapshotLock) {
+            cachedWifiNetworkSnapshot = fresh;
+            cachedWifiNetworkSnapshotAtMs = fetchedAtMs;
+        }
+        return fresh;
+    }
+
+    void invalidateWifiNetworkSnapshot() {
+        synchronized (wifiNetworkSnapshotLock) {
+            cachedWifiNetworkSnapshot = null;
+            cachedWifiNetworkSnapshotAtMs = Long.MIN_VALUE;
+        }
+    }
+
+    public static String resolveLocalIpv4Address() {
+        return collectWifiNetworkSnapshot().localIpv4;
     }
 
     private void notifyConnected(boolean conn) {
@@ -3411,57 +3579,90 @@ public class AudioBridgeService extends Service {
         }
     }
 
-    private void startPresenceLightMonitor() {
-        synchronized (presenceSensorLock) {
-            presenceLightDetector.reset();
-            pendingPresenceWake.set(null);
-            if (presenceSensorRegistered || sensorManager == null || destroying.get()) {
-                return;
+    private Handler ensureSensorHandler() {
+        synchronized (sensorThreadLock) {
+            if (destroying.get()) {
+                return null;
             }
-            Sensor light = sensorManager.getDefaultSensor(Sensor.TYPE_LIGHT, true);
-            if (light == null) {
-                light = sensorManager.getDefaultSensor(Sensor.TYPE_LIGHT);
+            if (sensorHandler != null && sensorHandlerThread != null && sensorHandlerThread.isAlive()) {
+                return sensorHandler;
             }
-            if (light == null) {
-                return;
+            HandlerThread thread = new HandlerThread("NomiSensorThread", Process.THREAD_PRIORITY_BACKGROUND);
+            thread.start();
+            Looper looper = thread.getLooper();
+            if (looper == null) {
+                return null;
             }
-            try {
-                boolean ok = sensorManager.registerListener(
-                        presenceLightListener, light, SensorManager.SENSOR_DELAY_NORMAL);
-                presenceSensorRegistered = ok;
-                if (ok) {
-                    Log.i(TAG, "Presence light monitor started (wakeUp=" + light.isWakeUpSensor() + ")");
-                }
-            } catch (Exception e) {
-                Log.w(TAG, "Presence light monitor register error: " + e.getMessage());
-            }
+            sensorHandlerThread = thread;
+            sensorHandler = new Handler(looper);
+            return sensorHandler;
         }
     }
 
-    private void stopPresenceLightMonitor() {
+    private void stopSensorHandlerThread() {
+        HandlerThread thread;
+        synchronized (sensorThreadLock) {
+            thread = sensorHandlerThread;
+            sensorHandlerThread = null;
+            sensorHandler = null;
+        }
+        if (thread != null) {
+            thread.quitSafely();
+        }
+    }
+
+    void startPresenceLightMonitor() {
+        synchronized (presenceSensorLock) {
+            presenceLightDetector.reset();
+            pendingPresenceWake.set(null);
+            if (!presenceSensorRegistered && sensorManager != null && !destroying.get()) {
+                Sensor light = sensorManager.getDefaultSensor(Sensor.TYPE_LIGHT, true);
+                if (light == null) {
+                    light = sensorManager.getDefaultSensor(Sensor.TYPE_LIGHT);
+                }
+                if (light != null) {
+                    Handler handler = ensureSensorHandler();
+                    if (handler != null) {
+                        try {
+                            boolean ok = sensorManager.registerListener(
+                                    presenceLightListener, light, SensorManager.SENSOR_DELAY_NORMAL, handler);
+                            presenceSensorRegistered = ok;
+                            if (ok) {
+                                Log.i(TAG, "Presence light monitor started (wakeUp=" + light.isWakeUpSensor() + ")");
+                            }
+                        } catch (Exception e) {
+                            Log.w(TAG, "Presence light monitor register error: " + e.getMessage());
+                        }
+                    }
+                }
+            }
+        }
+        refreshSensorLiveSnapshot();
+    }
+
+    void stopPresenceLightMonitor() {
         synchronized (presenceSensorLock) {
             pendingPresenceWake.set(null);
             presenceLightDetector.reset();
-            if (!presenceSensorRegistered) {
-                return;
-            }
-            presenceSensorRegistered = false;
-            if (sensorManager != null) {
-                try {
-                    sensorManager.unregisterListener(presenceLightListener);
-                } catch (Exception ignored) {}
+            if (presenceSensorRegistered) {
+                presenceSensorRegistered = false;
+                if (sensorManager != null) {
+                    try {
+                        sensorManager.unregisterListener(presenceLightListener);
+                    } catch (Exception ignored) {}
+                }
             }
         }
+        refreshSensorLiveSnapshot();
     }
 
     private boolean isPresenceLightActive() {
-        synchronized (presenceSensorLock) {
-            return presenceSensorRegistered;
-        }
+        return presenceSensorRegistered;
     }
 
     void onAmbientLightSample(float lux, long nowMs) {
         PresenceLightDetector.Event evt = presenceLightDetector.onSample(lux, nowMs);
+        refreshSensorLiveSnapshot();
         if (evt != null && connected && running.get()) {
             pendingPresenceWake.set(evt);
             Log.i(TAG, "Presence light event: reason=" + evt.reason
@@ -3516,76 +3717,96 @@ public class AudioBridgeService extends Service {
         }
     }
 
-    private boolean encodeCurrentSensorLivePayload(byte[] dst, int offset) {
-        int sFlags = 0;
-        int curLux = 0;
-        int baseLux = 0;
-        if (isPresenceLightActive() && presenceLightDetector.isInitialized()) {
-            sFlags |= Protocol.SENSOR_LIVE_HAS_LIGHT;
-            curLux = Math.round(presenceLightDetector.getCurrentLux());
-            baseLux = Math.round(presenceLightDetector.getBaselineLux());
+    private void refreshSensorLiveSnapshot() {
+        synchronized (sensorSnapshotPublishLock) {
+            int sFlags = 0;
+            int curLux = 0;
+            int baseLux = 0;
+            if (presenceSensorRegistered && presenceLightDetector.isInitialized()) {
+                sFlags |= Protocol.SENSOR_LIVE_HAS_LIGHT;
+                curLux = Math.round(presenceLightDetector.getCurrentLux());
+                baseLux = Math.round(presenceLightDetector.getBaselineLux());
+            }
+            int baroDeltaDpa = 0;
+            int baroThreshDpa = 32;
+            int baroBaseOffset = 0;
+            if (barometerRegistered && barometerDoorDetector.isInitialized()) {
+                sFlags |= Protocol.SENSOR_LIVE_HAS_BARO;
+                baroDeltaDpa = (int) Math.round(barometerDoorDetector.getCurrentDeltaPa() * 10.0);
+                baroThreshDpa = (int) Math.round(barometerDoorDetector.getCurrentThresholdPa() * 10.0);
+                double baseHpa = barometerDoorDetector.getBaselinePa() / 100.0;
+                baroBaseOffset = (int) Math.max(0L, Math.min(65535L, Math.round((baseHpa - 800.0) * 100.0)));
+            }
+            if (sFlags == 0) {
+                latestSensorLiveSnapshot.set(null);
+                return;
+            }
+            byte[] encoded = new byte[Protocol.SENSOR_LIVE_PAYLOAD_LEN];
+            Protocol.encodeSensorLivePayload(
+                    encoded, 0, sFlags, curLux, baseLux, baroDeltaDpa, baroThreshDpa, baroBaseOffset);
+            latestSensorLiveSnapshot.set(encoded);
         }
-        int baroDeltaDpa = 0;
-        int baroThreshDpa = 32;
-        int baroBaseOffset = 0;
-        if (barometerRegistered && barometerDoorDetector.isInitialized()) {
-            sFlags |= Protocol.SENSOR_LIVE_HAS_BARO;
-            baroDeltaDpa = (int) Math.round(barometerDoorDetector.getCurrentDeltaPa() * 10.0);
-            baroThreshDpa = (int) Math.round(barometerDoorDetector.getCurrentThresholdPa() * 10.0);
-            double baseHpa = barometerDoorDetector.getBaselinePa() / 100.0;
-            baroBaseOffset = (int) Math.max(0L, Math.min(65535L, Math.round((baseHpa - 800.0) * 100.0)));
-        }
-        if (sFlags == 0) {
+    }
+
+    boolean encodeCurrentSensorLivePayload(byte[] dst, int offset) {
+        byte[] snapshot = latestSensorLiveSnapshot.get();
+        if (snapshot == null) {
             return false;
         }
-        Protocol.encodeSensorLivePayload(
-                dst, offset, sFlags, curLux, baseLux, baroDeltaDpa, baroThreshDpa, baroBaseOffset);
+        if (dst == null || offset < 0 || offset + Protocol.SENSOR_LIVE_PAYLOAD_LEN > dst.length) {
+            throw new IllegalArgumentException("Sensor live buffer too small");
+        }
+        System.arraycopy(snapshot, 0, dst, offset, Protocol.SENSOR_LIVE_PAYLOAD_LEN);
         return true;
     }
 
-    private void startBarometerMonitor() {
+    void startBarometerMonitor() {
         synchronized (barometerLock) {
             barometerDoorDetector.reset();
             pendingDoorEvent.set(null);
-            if (barometerRegistered || sensorManager == null || destroying.get()) {
-                return;
-            }
-            Sensor pressure = sensorManager.getDefaultSensor(Sensor.TYPE_PRESSURE);
-            if (pressure == null) {
-                return;
-            }
-            try {
-                // 40,000 us = 25 Hz (empirically verified icp101xx minDelayUs, 0.010 mA)
-                boolean ok = sensorManager.registerListener(barometerListener, pressure, 40_000);
-                barometerRegistered = ok;
-                if (ok) {
-                    Log.i(TAG, "Barometer door sentinel started (25 Hz)");
+            if (!barometerRegistered && sensorManager != null && !destroying.get()) {
+                Sensor pressure = sensorManager.getDefaultSensor(Sensor.TYPE_PRESSURE);
+                if (pressure != null) {
+                    Handler handler = ensureSensorHandler();
+                    if (handler != null) {
+                        try {
+                            // 40,000 us = 25 Hz (empirically verified icp101xx minDelayUs, 0.010 mA)
+                            boolean ok = sensorManager.registerListener(
+                                    barometerListener, pressure, 40_000, handler);
+                            barometerRegistered = ok;
+                            if (ok) {
+                                Log.i(TAG, "Barometer door sentinel started (25 Hz)");
+                            }
+                        } catch (Exception e) {
+                            Log.w(TAG, "Barometer register error: " + e.getMessage());
+                        }
+                    }
                 }
-            } catch (Exception e) {
-                Log.w(TAG, "Barometer register error: " + e.getMessage());
             }
         }
+        refreshSensorLiveSnapshot();
     }
 
-    private void stopBarometerMonitor() {
+    void stopBarometerMonitor() {
         synchronized (barometerLock) {
             pendingDoorEvent.set(null);
             barometerDoorDetector.reset();
-            if (!barometerRegistered) {
-                return;
-            }
-            barometerRegistered = false;
-            if (sensorManager != null) {
-                try {
-                    sensorManager.unregisterListener(barometerListener);
-                } catch (Exception ignored) {}
+            if (barometerRegistered) {
+                barometerRegistered = false;
+                if (sensorManager != null) {
+                    try {
+                        sensorManager.unregisterListener(barometerListener);
+                    } catch (Exception ignored) {}
+                }
             }
         }
+        refreshSensorLiveSnapshot();
     }
 
     void onBarometerSample(float pressureHpa, long nowMs) {
         if (!doorSentinelEnabled || !connected || !running.get()) return;
         BarometerDoorDetector.Event evt = barometerDoorDetector.onSampleHpa(pressureHpa, nowMs);
+        refreshSensorLiveSnapshot();
         if (evt != null) {
             pendingDoorEvent.set(evt);
             Log.i(TAG, "Barometer door pulse: kind=" + evt.kind + " delta=" + evt.deltaDeciPa + "dPa");
@@ -3703,23 +3924,35 @@ public class AudioBridgeService extends Service {
         }
     }
 
-    private void stopAcousticEmitters() {
+    private void signalAcousticEmittersStopNonBlocking() {
         sensorLiveStreamEnabled = false;
-        Thread sweepJoin;
+        Thread sweepThread;
         AudioTrack sweepTrack;
         synchronized (acousticEmitterLock) {
             acousticSweepRunning = false;
             preferUnprocessedMic = false;
             requestRecorderReopen.set(false);
-            sweepJoin = sweepTxThread;
-            sweepTxThread = null;
+            sweepThread = sweepTxThread;
             sweepTrack = sweepTxTrack;
             sweepTxTrack = null;
         }
         if (sweepTrack != null) {
             try { sweepTrack.stop(); } catch (Exception ignored) {}
         }
-        interruptAndJoinQuietly(sweepJoin, 250L);
+        interruptQuietly(sweepThread);
+    }
+
+    private Thread detachSweepTxThread() {
+        synchronized (acousticEmitterLock) {
+            Thread sweepThread = sweepTxThread;
+            sweepTxThread = null;
+            return sweepThread;
+        }
+    }
+
+    private void stopAcousticEmitters() {
+        signalAcousticEmittersStopNonBlocking();
+        detachSweepTxThread();
     }
 
     long clockElapsedMs() {
