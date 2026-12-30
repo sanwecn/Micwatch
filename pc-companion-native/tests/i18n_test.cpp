@@ -234,6 +234,19 @@ void testDualLanguageFormatters() {
     assert(std::wstring(nomi::tr(nomi::StrId::UsbDeviceWatchTag, nomi::ResolvedLanguage::English)) == L"Watch");
     assert(std::wstring(nomi::tr(nomi::StrId::UsbDeviceWatchTag, nomi::ResolvedLanguage::Chinese)) == L"手表");
 
+    // Developer telemetry upload status messages must be CJK-free in English and localized in Chinese
+    for (nomi::StrId id :
+         {nomi::StrId::TrayTelemetryUpdatedBody, nomi::StrId::TrayTelemetryCreatedBody,
+          nomi::StrId::TrayTelemetryCliMissingBody, nomi::StrId::TrayTelemetryUnauthenticatedBody,
+          nomi::StrId::TrayTelemetryMissingWorkspaceBody, nomi::StrId::TrayTelemetryUploadFailedBody}) {
+        const std::wstring enMsg = nomi::tr(id, nomi::ResolvedLanguage::English);
+        const std::wstring zhMsg = nomi::tr(id, nomi::ResolvedLanguage::Chinese);
+        assert(!enMsg.empty() && !containsCjk(enMsg));
+        assert(!zhMsg.empty() && containsCjk(zhMsg));
+    }
+    assert(std::wstring(nomi::tr(nomi::StrId::TrayTelemetryMissingWorkspaceBody, nomi::ResolvedLanguage::English))
+               .find(L"telemetry_workspace_id") != std::wstring::npos);
+
     std::printf("[PASS] dual-language English and Chinese formatters\n");
 }
 
