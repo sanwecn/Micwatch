@@ -2971,7 +2971,7 @@ public class AudioBridgeService extends Service {
         final float inv32768 = 1.0f / 32768.0f;
 
         for (int s = 0; s < samples; s++) {
-            float raw = src[s] * inv32768;
+            float raw = src[s];
             float hp = alpha * (prevOut + raw - prevIn);
             prevIn = raw;
             prevOut = hp;
@@ -2981,7 +2981,7 @@ public class AudioBridgeService extends Service {
         hpPrevIn = prevIn;
         hpPrevOut = prevOut;
 
-        float rawRms = (float) Math.sqrt(rawSumSq / samples);
+        float rawRms = (float) Math.sqrt(rawSumSq / samples) * inv32768;
         if (rawRms > agcEnv) {
             agcEnv += (rawRms - agcEnv) * 0.45f;
         } else if (rawRms > 0.0008f) {
@@ -3006,7 +3006,7 @@ public class AudioBridgeService extends Service {
         else if (ambientNoiseFloor > 0.015f) ambientNoiseFloor = 0.015f;
 
         final short[] lut = TANH_LUT;
-        final float lutGain = effGain * TANH_LUT_SCALE;
+        final float lutGain = effGain * (TANH_LUT_SCALE * inv32768);
         final float lutMid = TANH_LUT_MID + 0.5f;
         int o = dstOffset;
         if (postScale == 1.0f) {
@@ -3042,17 +3042,16 @@ public class AudioBridgeService extends Service {
         return Math.min(1.0f, (float) Math.sqrt(excess / span));
     }
 
-    private float computeSpkRms(byte[] buf, int offset, int len) {
-        float sumSq = 0f;
+    float computeSpkRms(byte[] buf, int offset, int len) {
+        long sumSq = 0L;
         int samples = Math.max(1, len / 2);
-        final float inv32768 = 1.0f / 32768.0f;
         for (int i = offset; i < offset + len - 1; i += 2) {
             int lo = buf[i] & 0xFF;
             int hi = buf[i + 1];
-            float v = ((hi << 8) | lo) * inv32768;
-            sumSq += v * v;
+            int s = (hi << 8) | lo;
+            sumSq += (long) s * s;
         }
-        return (float) Math.sqrt(sumSq / samples);
+        return (float) (Math.sqrt((double) sumSq / samples) * (1.0 / 32768.0));
     }
 
     static int parseBatteryPercent(int level, int scale, int fallback) {
