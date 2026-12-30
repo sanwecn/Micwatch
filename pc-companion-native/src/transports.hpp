@@ -45,6 +45,7 @@
 #include "wasapi_audio.hpp"
 #include "wifi_crypto.hpp"
 #include "wifi_downlink.hpp"
+#include "wifi_key_ops.hpp"
 
 #ifndef SIO_UDP_CONNRESET
 #define SIO_UDP_CONNRESET _WSAIOW(IOC_VENDOR, 12)
@@ -838,7 +839,9 @@ public:
         signalTransportShutdown();
 
         // Stop and join the control worker after closing sockets so any blocked control write unblocks immediately
+        // and any in-flight DPAPI key persistence completes cleanly without truncation.
         controlWorker_.stop();
+        wifiKeyOps_.cancelIfInFlight();
 
         stopTransportsAndAudio(false);
 
@@ -1007,95 +1010,48 @@ public:
     bool isWifiPaired() const { return wifiPskReady_.load(std::memory_order_acquire); }
 
     bool setWifiPsk(const std::array<uint8_t, WIFI_CRYPTO_KEY_LEN>& psk) {
-        {
-            std::lock_guard<std::mutex> lk(wifiCryptoMtx_);
-            wifiPsk_ = psk;
-            wifiPskReady_.store(true, std::memory_order_release);
-            wifiPskFingerprint_ = wifiPskFingerprintWide(wifiPsk_);
-            saveWifiPskDpapi(getConfigDir(), wifiPsk_);
-            resetWifiCryptoSessionLocked();
-            wifiKeySyncPending_.store(false, std::memory_order_release);
-            crypto_detail::fillRandomBytes(wifiPcNonce_.data(), wifiPcNonce_.size());
-        }
-        disconnectWifi(true);
-        wifiProbeSeq_.fetch_add(1, std::memory_order_acq_rel);
-        notifyWifiDiscWake();
-        notifyStateChanged();
+        applyWifiPskWithPersistence(psk, /*notifyState=*/true);
         return true;
     }
 
-    bool setWifiPairingCode(const std::string& pairingCode) {
-        std::array<uint8_t, WIFI_CRYPTO_KEY_LEN> derived{};
-        if (!derivePskFromPairingCode(pairingCode, derived)) {
-            return false;
-        }
-        bool ok = setWifiPsk(derived);
-        crypto_detail::secureZero(derived.data(), derived.size());
-        return ok;
+    /**
+     * Derives a 256-bit Wi-Fi PSK from a validated 6-digit pairing code and persists it
+     * asynchronously on controlWorker_. Returns a monotonic request ID (> 0) on acceptance,
+     * or 0 if another Wi-Fi key operation is already in-flight or the worker cannot accept work.
+     */
+    uint64_t setWifiPairingCode(const std::string& pairingCode) {
+        auto secretCode = std::make_shared<SensitiveString>(pairingCode);
+        return dispatchWifiKeyOpOnWorker(
+            controlWorker_, wifiKeyOps_, WifiKeyOpKind::SetPairingCode, [this]() { ensureControlWorkerStarted(); },
+            [this]() { notifyStateChanged(); },
+            [this, secretCode](bool& /*outUsbSynced*/) { return runSetWifiPairingCodeOnWorker(*secretCode); });
     }
 
     /**
-     * Generates a fresh 256-bit Wi-Fi PSK, persists it via Windows DPAPI,
-     * disconnects any existing Wi-Fi session, and syncs immediately over USB if connected.
+     * Generates a fresh 256-bit Wi-Fi PSK, persists it via Windows DPAPI, disconnects any
+     * existing Wi-Fi session, and syncs immediately over USB if connected — asynchronously
+     * on controlWorker_. Returns a monotonic request ID (> 0) on acceptance, or 0 if busy.
      */
-    bool rotateWifiKey() {
-        std::array<uint8_t, WIFI_CRYPTO_KEY_LEN> nextPsk{};
-        if (!crypto_detail::fillRandomBytes(nextPsk.data(), nextPsk.size())) {
-            return false;
-        }
-        std::wstring fp = wifiPskFingerprintWide(nextPsk);
-        saveWifiPskDpapi(getConfigDir(), nextPsk);
-        {
-            std::lock_guard<std::mutex> lk(wifiCryptoMtx_);
-            wifiPsk_ = nextPsk;
-            wifiPskReady_.store(true, std::memory_order_release);
-            wifiPskFingerprint_ = fp;
-            resetWifiCryptoSessionLocked();
-            crypto_detail::fillRandomBytes(wifiPcNonce_.data(), wifiPcNonce_.size());
-        }
-        disconnectWifi(true);
-        wifiProbeSeq_.fetch_add(1, std::memory_order_acq_rel);
-        notifyWifiDiscWake();
-
-        bool usbSynced = false;
-        SOCKET sUsb = usbStreamSock_.load(std::memory_order_acquire);
-        if (usbConnected_.load(std::memory_order_acquire) && sUsb != INVALID_SOCKET) {
-            usbSynced = sendStreamPacketWithPayload(sUsb, TYPE_KEY_SYNC, 0, 0, 48, nextPsk.data(),
-                                                    static_cast<uint16_t>(nextPsk.size()));
-        }
-        wifiKeySyncPending_.store(!usbSynced, std::memory_order_release);
-        crypto_detail::secureZero(nextPsk.data(), nextPsk.size());
-        diag_.record(DiagSeverity::Info, L"WIFI", L"WIFI_KEY_ROTATED",
-                     L"fp=" + fp + (usbSynced ? L" usbSynced=1" : L" usbSynced=0"));
-        notifyStateChanged();
-        return usbSynced;
+    uint64_t rotateWifiKey() {
+        return dispatchWifiKeyOpOnWorker(
+            controlWorker_, wifiKeyOps_, WifiKeyOpKind::RotateKey, [this]() { ensureControlWorkerStarted(); },
+            [this]() { notifyStateChanged(); },
+            [this](bool& outUsbSynced) { return runRotateWifiKeyOnWorker(outUsbSynced); });
     }
 
     /**
      * Unpairs Wi-Fi by erasing DPAPI PSK storage, clearing in-memory key material and peer cache,
-     * and disconnecting any active Wi-Fi session.
+     * and disconnecting any active Wi-Fi session — asynchronously on controlWorker_.
+     * Returns a monotonic request ID (> 0) on acceptance, or 0 if busy.
      */
-    void unpairWifi() {
-        deleteWifiPskDpapi(getConfigDir());
-        deleteLastWatchIp();
-        {
-            std::lock_guard<std::mutex> lk(wifiCryptoMtx_);
-            resetWifiCryptoSessionLocked();
-            wifiKeySyncPending_.store(false, std::memory_order_release);
-            crypto_detail::secureZero(wifiPsk_.data(), wifiPsk_.size());
-            wifiPskReady_.store(false, std::memory_order_release);
-            wifiPskFingerprint_.clear();
-        }
-        {
-            std::lock_guard<std::mutex> lk(statusMtx_);
-            wifiPeerAddr_.store(0u, std::memory_order_release);
-            pendingSavePeerAddr_.store(0u, std::memory_order_release);
-            wifiPeerIp_.clear();
-            lastWatchIp_.clear();
-        }
-        disconnectWifi(true);
-        diag_.record(DiagSeverity::Info, L"WIFI", L"WIFI_UNPAIRED", L"Wi-Fi PSK cleared");
-        notifyStateChanged();
+    uint64_t unpairWifi() {
+        return dispatchWifiKeyOpOnWorker(
+            controlWorker_, wifiKeyOps_, WifiKeyOpKind::Unpair, [this]() { ensureControlWorkerStarted(); },
+            [this]() { notifyStateChanged(); },
+            [this](bool& /*outUsbSynced*/) {
+                runUnpairWifiOnWorker();
+                return true;
+            });
     }
 
     /** Clears the non-blocking Wi-Fi discovery key mismatch hint immediately. */
@@ -1217,6 +1173,7 @@ public:
             st.wifiKeySyncPending = paired && wifiKeySyncPending_.load(std::memory_order_acquire);
             st.wifiKeyMismatch = mismatchActive;
         }
+        st.wifiKeyOp = wifiKeyOps_.getStatus();
 
         StatusCopyInput in;
         in.usbConnected = usbConnected_.load();
@@ -2671,23 +2628,129 @@ private:
         std::shared_ptr<WifiCryptoSession> session;
     };
 
+    void applyWifiPskWithPersistence(const std::array<uint8_t, WIFI_CRYPTO_KEY_LEN>& psk, bool notifyState) {
+        std::wstring fp = wifiPskFingerprintWide(psk);
+        std::array<uint8_t, WIFI_CRYPTO_HS_NONCE_LEN> nextPcNonce{};
+        crypto_detail::fillRandomBytes(nextPcNonce.data(), nextPcNonce.size());
+        persistAndSwapWifiKey(
+            wifiKeyPersistMtx_, wifiCryptoMtx_, [&]() { saveWifiPskDpapi(getConfigDir(), psk); },
+            [&]() {
+                wifiPsk_ = psk;
+                wifiPskReady_.store(true, std::memory_order_release);
+                wifiPskFingerprint_ = std::move(fp);
+                resetWifiCryptoSessionLocked();
+                wifiKeySyncPending_.store(false, std::memory_order_release);
+                wifiPcNonce_ = nextPcNonce;
+            });
+        crypto_detail::secureZero(nextPcNonce.data(), nextPcNonce.size());
+        disconnectWifi(true);
+        wifiProbeSeq_.fetch_add(1, std::memory_order_acq_rel);
+        notifyWifiDiscWake();
+        if (notifyState) {
+            notifyStateChanged();
+        }
+    }
+
+    bool runSetWifiPairingCodeOnWorker(SensitiveString& secretCode) {
+        SensitiveKey derived;
+        const bool derivedOk = derivePskFromPairingCode(secretCode.value, derived.bytes);
+        secretCode.zeroNow();
+        if (!derivedOk) {
+            return false;
+        }
+        applyWifiPskWithPersistence(derived.bytes, /*notifyState=*/false);
+        derived.zeroNow();
+        return true;
+    }
+
+    bool runRotateWifiKeyOnWorker(bool& outUsbSynced) {
+        outUsbSynced = false;
+        SensitiveKey nextPsk;
+        if (!crypto_detail::fillRandomBytes(nextPsk.bytes.data(), nextPsk.bytes.size())) {
+            return false;
+        }
+        std::array<uint8_t, WIFI_CRYPTO_HS_NONCE_LEN> nextPcNonce{};
+        crypto_detail::fillRandomBytes(nextPcNonce.data(), nextPcNonce.size());
+        std::wstring fp = wifiPskFingerprintWide(nextPsk.bytes);
+        persistAndSwapWifiKey(
+            wifiKeyPersistMtx_, wifiCryptoMtx_, [&]() { saveWifiPskDpapi(getConfigDir(), nextPsk.bytes); },
+            [&]() {
+                wifiPsk_ = nextPsk.bytes;
+                wifiPskReady_.store(true, std::memory_order_release);
+                wifiPskFingerprint_ = fp;
+                resetWifiCryptoSessionLocked();
+                wifiPcNonce_ = nextPcNonce;
+            });
+        crypto_detail::secureZero(nextPcNonce.data(), nextPcNonce.size());
+        disconnectWifi(true);
+        wifiProbeSeq_.fetch_add(1, std::memory_order_acq_rel);
+        notifyWifiDiscWake();
+
+        bool usbSynced = false;
+        SOCKET sUsb = usbStreamSock_.load(std::memory_order_acquire);
+        if (usbConnected_.load(std::memory_order_acquire) && sUsb != INVALID_SOCKET) {
+            usbSynced = sendStreamPacketWithPayload(sUsb, TYPE_KEY_SYNC, 0, 0, 48, nextPsk.bytes.data(),
+                                                    static_cast<uint16_t>(nextPsk.bytes.size()));
+        }
+        wifiKeySyncPending_.store(!usbSynced, std::memory_order_release);
+        nextPsk.zeroNow();
+        diag_.record(DiagSeverity::Info, L"WIFI", L"WIFI_KEY_ROTATED",
+                     L"fp=" + fp + (usbSynced ? L" usbSynced=1" : L" usbSynced=0"));
+        outUsbSynced = usbSynced;
+        return true;
+    }
+
+    void runUnpairWifiOnWorker() {
+        persistAndSwapWifiKey(
+            wifiKeyPersistMtx_, wifiCryptoMtx_,
+            [&]() {
+                deleteWifiPskDpapi(getConfigDir());
+                deleteLastWatchIp();
+            },
+            [&]() {
+                resetWifiCryptoSessionLocked();
+                wifiKeySyncPending_.store(false, std::memory_order_release);
+                crypto_detail::secureZero(wifiPsk_.data(), wifiPsk_.size());
+                wifiPskReady_.store(false, std::memory_order_release);
+                wifiPskFingerprint_.clear();
+            });
+        {
+            std::lock_guard<std::mutex> lk(statusMtx_);
+            wifiPeerAddr_.store(0u, std::memory_order_release);
+            pendingSavePeerAddr_.store(0u, std::memory_order_release);
+            wifiPeerIp_.clear();
+            lastWatchIp_.clear();
+        }
+        disconnectWifi(true);
+        diag_.record(DiagSeverity::Info, L"WIFI", L"WIFI_UNPAIRED", L"Wi-Fi PSK cleared");
+    }
+
     bool ensureOrGetWifiPsk(std::array<uint8_t, WIFI_CRYPTO_KEY_LEN>& outPsk) {
+        std::array<uint8_t, WIFI_CRYPTO_HS_NONCE_LEN> nextPcNonce{};
         bool newlyGenerated = false;
         std::wstring fp;
-        {
-            std::lock_guard<std::mutex> lk(wifiCryptoMtx_);
-            if (!wifiPskReady_.load(std::memory_order_acquire)) {
-                if (!crypto_detail::fillRandomBytes(wifiPsk_.data(), wifiPsk_.size())) {
+        const bool ok = ensureOrGetWifiKeySplitLocked(
+            wifiKeyPersistMtx_, wifiCryptoMtx_, wifiPskReady_, wifiPsk_, outPsk, newlyGenerated, fp,
+            [&](std::array<uint8_t, WIFI_CRYPTO_KEY_LEN>& candidate) {
+                if (!crypto_detail::fillRandomBytes(candidate.data(), candidate.size())) {
                     return false;
                 }
+                crypto_detail::fillRandomBytes(nextPcNonce.data(), nextPcNonce.size());
+                return true;
+            },
+            [](const std::array<uint8_t, WIFI_CRYPTO_KEY_LEN>& candidate) { return wifiPskFingerprintWide(candidate); },
+            [&](const std::array<uint8_t, WIFI_CRYPTO_KEY_LEN>& candidate) {
+                saveWifiPskDpapi(getConfigDir(), candidate);
+            },
+            [&](const std::array<uint8_t, WIFI_CRYPTO_KEY_LEN>& candidate, const std::wstring& candidateFp) {
+                wifiPsk_ = candidate;
                 wifiPskReady_.store(true, std::memory_order_release);
-                wifiPskFingerprint_ = wifiPskFingerprintWide(wifiPsk_);
-                saveWifiPskDpapi(getConfigDir(), wifiPsk_);
-                crypto_detail::fillRandomBytes(wifiPcNonce_.data(), wifiPcNonce_.size());
-                newlyGenerated = true;
-                fp = wifiPskFingerprint_;
-            }
-            outPsk = wifiPsk_;
+                wifiPskFingerprint_ = candidateFp;
+                wifiPcNonce_ = nextPcNonce;
+            });
+        crypto_detail::secureZero(nextPcNonce.data(), nextPcNonce.size());
+        if (!ok) {
+            return false;
         }
         if (newlyGenerated) {
             diag_.record(DiagSeverity::Info, L"WIFI", L"WIFI_KEY_PROVISIONED", L"fp=" + fp);
@@ -4111,6 +4174,11 @@ private:
     std::mutex wifiLoopbackMtx_;
     bool wifiLoopbackRunning_ = false;
 
+    // Lock order: wifiKeyPersistMtx_ MUST always be acquired strictly outside wifiCryptoMtx_.
+    // Audio/status paths (verifyAndDecryptWifiUplink, sendWifiDownlinkPacket, getStatus)
+    // acquire ONLY wifiCryptoMtx_ and never acquire wifiKeyPersistMtx_.
+    std::mutex wifiKeyPersistMtx_;
+    WifiKeyOpTracker wifiKeyOps_;
     mutable std::mutex wifiCryptoMtx_;
     std::array<uint8_t, WIFI_CRYPTO_KEY_LEN> wifiPsk_{};
     std::atomic<bool> wifiPskReady_{false};
