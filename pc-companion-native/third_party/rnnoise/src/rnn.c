@@ -81,17 +81,21 @@ static void compute_dense(const DenseLayer *layer, float *output, const float *i
    int i, j;
    int N, M;
    int stride;
+   float sum[MAX_NEURONS];
    M = layer->nb_inputs;
    N = layer->nb_neurons;
    stride = N;
    for (i=0;i<N;i++)
+      sum[i] = layer->bias[i];
+   for (j=0;j<M;j++)
    {
-      /* Compute update gate. */
-      float sum = layer->bias[i];
-      for (j=0;j<M;j++)
-         sum += layer->input_weights[j*stride + i]*input[j];
-      output[i] = WEIGHTS_SCALE*sum;
+      const rnn_weight *row = &layer->input_weights[j*stride];
+      const float in_j = input[j];
+      for (i=0;i<N;i++)
+         sum[i] += row[i]*in_j;
    }
+   for (i=0;i<N;i++)
+      output[i] = WEIGHTS_SCALE*sum[i];
    if (layer->activation == ACTIVATION_SIGMOID) {
       for (i=0;i<N;i++)
          output[i] = sigmoid_approx(output[i]);
@@ -119,40 +123,51 @@ static void compute_gru(const GRULayer *gru, float *state, const float *input)
    stride = 3*N;
    for (i=0;i<N;i++)
    {
-      /* Compute update gate. */
-      float sum = gru->bias[i];
-      for (j=0;j<M;j++)
-         sum += gru->input_weights[j*stride + i]*input[j];
-      for (j=0;j<N;j++)
-         sum += gru->recurrent_weights[j*stride + i]*state[j];
-      z[i] = sigmoid_approx(WEIGHTS_SCALE*sum);
+      z[i] = gru->bias[i];
+      r[i] = gru->bias[N + i];
+      h[i] = gru->bias[2*N + i];
+   }
+   for (j=0;j<M;j++)
+   {
+      const rnn_weight *row = &gru->input_weights[j*stride];
+      const float in_j = input[j];
+      for (i=0;i<N;i++)
+         z[i] += row[i]*in_j;
+      for (i=0;i<N;i++)
+         r[i] += row[N + i]*in_j;
+      for (i=0;i<N;i++)
+         h[i] += row[2*N + i]*in_j;
+   }
+   for (j=0;j<N;j++)
+   {
+      const rnn_weight *row = &gru->recurrent_weights[j*stride];
+      const float st_j = state[j];
+      for (i=0;i<N;i++)
+         z[i] += row[i]*st_j;
+      for (i=0;i<N;i++)
+         r[i] += row[N + i]*st_j;
    }
    for (i=0;i<N;i++)
    {
-      /* Compute reset gate. */
-      float sum = gru->bias[N + i];
-      for (j=0;j<M;j++)
-         sum += gru->input_weights[N + j*stride + i]*input[j];
-      for (j=0;j<N;j++)
-         sum += gru->recurrent_weights[N + j*stride + i]*state[j];
-      r[i] = sigmoid_approx(WEIGHTS_SCALE*sum);
+      z[i] = sigmoid_approx(WEIGHTS_SCALE*z[i]);
+      r[i] = sigmoid_approx(WEIGHTS_SCALE*r[i]);
+   }
+   for (j=0;j<N;j++)
+   {
+      const rnn_weight *row = &gru->recurrent_weights[2*N + j*stride];
+      const float sr_j = state[j]*r[j];
+      for (i=0;i<N;i++)
+         h[i] += row[i]*sr_j;
    }
    for (i=0;i<N;i++)
    {
-      /* Compute output. */
-      float sum = gru->bias[2*N + i];
-      for (j=0;j<M;j++)
-         sum += gru->input_weights[2*N + j*stride + i]*input[j];
-      for (j=0;j<N;j++)
-         sum += gru->recurrent_weights[2*N + j*stride + i]*state[j]*r[j];
-      if (gru->activation == ACTIVATION_SIGMOID) sum = sigmoid_approx(WEIGHTS_SCALE*sum);
-      else if (gru->activation == ACTIVATION_TANH) sum = tansig_approx(WEIGHTS_SCALE*sum);
-      else if (gru->activation == ACTIVATION_RELU) sum = relu(WEIGHTS_SCALE*sum);
+      float sum;
+      if (gru->activation == ACTIVATION_SIGMOID) sum = sigmoid_approx(WEIGHTS_SCALE*h[i]);
+      else if (gru->activation == ACTIVATION_TANH) sum = tansig_approx(WEIGHTS_SCALE*h[i]);
+      else if (gru->activation == ACTIVATION_RELU) sum = relu(WEIGHTS_SCALE*h[i]);
       else abort();
-      h[i] = z[i]*state[i] + (1-z[i])*sum;
+      state[i] = z[i]*state[i] + (1-z[i])*sum;
    }
-   for (i=0;i<N;i++)
-      state[i] = h[i];
 }
 
 #define INPUT_SIZE 42
