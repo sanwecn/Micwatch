@@ -128,9 +128,12 @@ public class ModePickerView extends WatchOverlayView {
             @Override
             public void onClick(View v) {
                 disarmWifiUnpair();
+                int prev = focusedIndex;
                 focusedIndex = FOCUS_SKIN;
+                if (prev != focusedIndex) {
+                    updateFocusStyle(prev);
+                }
                 toggleSkin();
-                updateFocusStyles();
             }
         });
         headerRow.addView(skinChipView, new LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT));
@@ -163,9 +166,12 @@ public class ModePickerView extends WatchOverlayView {
             @Override
             public void onClick(View v) {
                 disarmWifiUnpair();
+                int prev = focusedIndex;
                 focusedIndex = FOCUS_KEEP_SCREEN_ON;
+                if (prev != focusedIndex) {
+                    updateFocusStyle(prev);
+                }
                 toggleKeepScreenOn();
-                updateFocusStyles();
             }
         });
         LayoutParams keepLp = new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT);
@@ -186,9 +192,12 @@ public class ModePickerView extends WatchOverlayView {
             @Override
             public void onClick(View v) {
                 if (wifiPaired && wifiUnpairListener != null) {
+                    int prev = focusedIndex;
                     focusedIndex = FOCUS_WIFI_UNPAIR;
+                    if (prev != focusedIndex) {
+                        updateFocusStyle(prev);
+                    }
                     handleWifiUnpairActivation();
-                    updateFocusStyles();
                 }
             }
         });
@@ -209,9 +218,12 @@ public class ModePickerView extends WatchOverlayView {
             @Override
             public void onClick(View v) {
                 disarmWifiUnpair();
+                int prev = focusedIndex;
                 focusedIndex = FOCUS_LANGUAGE;
+                if (prev != focusedIndex) {
+                    updateFocusStyle(prev);
+                }
                 toggleLanguage();
-                updateFocusStyles();
             }
         });
         LayoutParams langLp = new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT);
@@ -283,8 +295,13 @@ public class ModePickerView extends WatchOverlayView {
             @Override
             public void onClick(View v) {
                 disarmWifiUnpair();
-                focusedIndex = FOCUS_FIRST_MODE + idx;
-                updateFocusStyles();
+                int next = FOCUS_FIRST_MODE + idx;
+                if (next != focusedIndex) {
+                    int prev = focusedIndex;
+                    focusedIndex = next;
+                    updateFocusStyle(prev);
+                    updateFocusStyle(next);
+                }
                 if (listener != null) {
                     listener.onModeSelected(mode);
                 }
@@ -367,8 +384,10 @@ public class ModePickerView extends WatchOverlayView {
             wifiUnpairView.setClickable(paired);
         }
         if (!paired && focusedIndex == FOCUS_WIFI_UNPAIR) {
+            int prev = focusedIndex;
             focusedIndex = FOCUS_KEEP_SCREEN_ON;
-            updateFocusStyles();
+            updateFocusStyle(prev);
+            updateFocusStyle(focusedIndex);
         } else {
             updateWifiUnpairStyle();
         }
@@ -487,22 +506,22 @@ public class ModePickerView extends WatchOverlayView {
         if (skinChipView == null) return;
         boolean isCloud = currentSkin == Skin.BLOUB_CLOUD;
         boolean isFocused = focusedIndex == FOCUS_SKIN;
-        skinChipView.setText("⇄ " + currentSkin.getLabel());
+        setTextIfChanged(skinChipView, "⇄ " + currentSkin.getLabel());
         skinChipView.setTextColor(isCloud ? Color.WHITE : FG_PRIMARY);
-        GradientDrawable gd = new GradientDrawable();
-        gd.setCornerRadius(dpF(99f));
-        gd.setColor(isCloud ? BLOUB_CHIP_BG : CARD_BG);
         int selectedStroke = Math.max(2, dp(1.5f));
         int normalStroke = Math.max(1, dp(1f));
-        gd.setStroke(isFocused ? selectedStroke : normalStroke,
+        applyRoundedBackground(
+                skinChipView,
+                99f,
+                isCloud ? BLOUB_CHIP_BG : CARD_BG,
+                isFocused ? selectedStroke : normalStroke,
                 isFocused ? CARD_SEL_STROKE : (isCloud ? BLOUB_BLUE : CARD_STROKE));
-        skinChipView.setBackground(gd);
     }
 
     private void updateKeepScreenOnStyle() {
         if (keepScreenOnView == null) return;
         boolean isFocused = focusedIndex == FOCUS_KEEP_SCREEN_ON;
-        keepScreenOnView.setText(WatchStrings.keepScreenOnLabel(keepScreenOn, usbDocked));
+        setTextIfChanged(keepScreenOnView, WatchStrings.keepScreenOnLabel(keepScreenOn, usbDocked));
         if (keepScreenOn) {
             keepScreenOnView.setTextColor(Color.WHITE);
         } else if (usbDocked) {
@@ -516,7 +535,7 @@ public class ModePickerView extends WatchOverlayView {
     private void updateLangChipStyle() {
         if (langChipView == null) return;
         boolean isFocused = focusedIndex == FOCUS_LANGUAGE;
-        langChipView.setText(WatchStrings.langChipLabel(currentLangPref));
+        setTextIfChanged(langChipView, WatchStrings.langChipLabel(currentLangPref));
         langChipView.setTextColor(isFocused ? Color.WHITE : FG_PRIMARY);
         applyFocusBackground(langChipView, 10f, isFocused);
     }
@@ -533,19 +552,16 @@ public class ModePickerView extends WatchOverlayView {
         boolean armed = wifiPaired && wifiUnpairArmed;
         if (armed) {
             int remainSec = Math.max(1, (int) ((wifiUnpairArmExpireMs - now + 999L) / 1000L));
-            wifiUnpairView.setText(WatchStrings.wifiUnpairConfirm(remainSec));
+            setTextIfChanged(wifiUnpairView, WatchStrings.wifiUnpairConfirm(remainSec));
             wifiUnpairView.setTextColor(UNPAIR_ARMED_COLOR);
-            GradientDrawable gd = new GradientDrawable();
-            gd.setCornerRadius(dpF(19f));
-            gd.setColor(UNPAIR_ARMED_BG);
-            gd.setStroke(Math.max(2, dp(1.5f)), UNPAIR_ARMED_COLOR);
-            wifiUnpairView.setBackground(gd);
+            applyRoundedBackground(
+                    wifiUnpairView, 19f, UNPAIR_ARMED_BG, Math.max(2, dp(1.5f)), UNPAIR_ARMED_COLOR);
         } else if (wifiPaired) {
-            wifiUnpairView.setText(WatchStrings.wifiKeyPaired(wifiKeyIdShort));
+            setTextIfChanged(wifiUnpairView, WatchStrings.wifiKeyPaired(wifiKeyIdShort));
             wifiUnpairView.setTextColor(FG_PRIMARY);
             applyFocusBackground(wifiUnpairView, 19f, isFocused);
         } else {
-            wifiUnpairView.setText(WatchStrings.wifiUnpairedHint());
+            setTextIfChanged(wifiUnpairView, WatchStrings.wifiUnpairedHint());
             wifiUnpairView.setTextColor(FG_SUB);
             applyFocusBackground(wifiUnpairView, 19f, false);
         }
@@ -569,17 +585,18 @@ public class ModePickerView extends WatchOverlayView {
             next += dir;
         }
         if (next < FOCUS_SKIN || next > FOCUS_LANGUAGE) {
-            scrollFocusedItemIntoView();
             return;
         }
         if (next != focusedIndex) {
-            if (focusedIndex == FOCUS_WIFI_UNPAIR) {
+            int prev = focusedIndex;
+            focusedIndex = next;
+            if (prev == FOCUS_WIFI_UNPAIR) {
                 disarmWifiUnpair();
             }
-            focusedIndex = next;
-            updateFocusStyles();
+            updateFocusStyle(prev);
+            updateFocusStyle(next);
+            scrollFocusedItemIntoView();
         }
-        scrollFocusedItemIntoView();
     }
 
     public int getFocusedIndex() {
@@ -600,9 +617,11 @@ public class ModePickerView extends WatchOverlayView {
             clamped = FOCUS_KEEP_SCREEN_ON;
         }
         if (focusedIndex != clamped) {
-            disarmWifiUnpair();
+            int prev = focusedIndex;
             focusedIndex = clamped;
-            updateFocusStyles();
+            disarmWifiUnpair();
+            updateFocusStyle(prev);
+            updateFocusStyle(clamped);
         }
         scrollFocusedItemIntoView();
     }
@@ -656,6 +675,23 @@ public class ModePickerView extends WatchOverlayView {
 
     private void scrollFocusedItemIntoView() {
         scrollTargetIntoView(getFocusedTargetView());
+    }
+
+    private void updateFocusStyle(int index) {
+        if (index == FOCUS_SKIN) {
+            updateSkinChipStyle();
+        } else if (index == FOCUS_KEEP_SCREEN_ON) {
+            updateKeepScreenOnStyle();
+        } else if (index == FOCUS_WIFI_UNPAIR) {
+            updateWifiUnpairStyle();
+        } else if (index == FOCUS_LANGUAGE) {
+            updateLangChipStyle();
+        } else {
+            int cardIdx = index - FOCUS_FIRST_MODE;
+            if (cardIdx >= 0 && cardIdx < cards.length) {
+                applyFocusBackground(cards[cardIdx], 10f, index == focusedIndex);
+            }
+        }
     }
 
     private void updateFocusStyles() {
