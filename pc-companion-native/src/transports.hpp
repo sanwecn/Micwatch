@@ -1778,10 +1778,10 @@ private:
                             foundUsb.push_back(serial);
                         } else if (state == "unauthorized") {
                             hasUnauthorizedUsb = true;
-                            if (diag.empty()) diag = L"USB 设备未授权，请在手表上允许 USB 调试";
+                            if (diag.empty()) diag = tr(StrId::DiagUsbUnauthorized);
                         } else if (state == "offline") {
                             hasOfflineUsb = true;
-                            if (diag.empty()) diag = L"USB 连接已断开，正在自动重连...";
+                            if (diag.empty()) diag = tr(StrId::DiagUsbDisconnectedReconnecting);
                         }
                     }
 
@@ -1903,7 +1903,7 @@ private:
                         (adbReachable_.load(std::memory_order_acquire) || !findAdbExecutable().empty())) {
                         {
                             std::lock_guard<std::mutex> lk(statusMtx_);
-                            usbDiagState_ = L"正在重置 USB 连接通道...";
+                            usbDiagState_ = tr(StrId::DiagUsbResettingChannel);
                         }
                         restartAdbServerCleanly();
                     }
@@ -1944,9 +1944,8 @@ private:
                     }
                     {
                         std::lock_guard<std::mutex> lk(statusMtx_);
-                        usbDiagState_ = decision.setErrorDiag
-                                            ? L"手表 USB 连接异常，请重插底座或在手表重新开启 USB 调试"
-                                            : L"USB 连接已断开，正在自动重连...";
+                        usbDiagState_ = tr(decision.setErrorDiag ? StrId::DiagUsbErrorReplug
+                                                                 : StrId::DiagUsbDisconnectedReconnecting);
                     }
                     restartAdbServerCleanly();
                     timedWake = false;
@@ -1954,7 +1953,7 @@ private:
                 }
                 if (decision.setErrorDiag) {
                     std::lock_guard<std::mutex> lk(statusMtx_);
-                    usbDiagState_ = L"手表 USB 连接异常，请重插底座或在手表重新开启 USB 调试";
+                    usbDiagState_ = tr(StrId::DiagUsbErrorReplug);
                 }
                 nextWaitMs = decision.nextWaitMs;
             } else if (usbPresent) {
@@ -1971,7 +1970,7 @@ private:
                     adbRecoveryAttempts_.store(attempts + 1, std::memory_order_release);
                     {
                         std::lock_guard<std::mutex> lk(statusMtx_);
-                        usbDiagState_ = L"检测到 USB 底座但未就绪，正在自动重连...";
+                        usbDiagState_ = tr(StrId::DiagUsbDockNotReady);
                     }
                     restartAdbServerCleanly();
                     timedWake = false;
@@ -1979,7 +1978,7 @@ private:
                 }
                 if (decision.setErrorDiag) {
                     std::lock_guard<std::mutex> lk(statusMtx_);
-                    usbDiagState_ = L"手表 USB 无响应，请重插底座或在手表重新开启 USB 调试";
+                    usbDiagState_ = tr(StrId::DiagUsbUnresponsive);
                 }
                 nextWaitMs = decision.nextWaitMs;
             } else {
@@ -2902,7 +2901,7 @@ private:
                 hadBindError = true;
                 activeWifiUplinkPort_.store(0, std::memory_order_release);
                 wifiPortFallbackActive_.store(false, std::memory_order_release);
-                setWifiError(L"Wi-Fi 网络通道创建失败，请检查网络或防火墙设置");
+                setWifiError(tr(StrId::DiagWifiSocketFailed));
                 diag_.record(DiagSeverity::Error, L"WIFI", L"UDP_SOCKET_FAIL",
                              L"uplink socket WSA=" + std::to_wstring(err), DiagRingBuffer::kDefaultRetryCooldownMs);
                 waitWifiRetry(1000, bindSeq, wifiUplinkWakeEvent_);
@@ -2918,7 +2917,7 @@ private:
                 hadBindError = true;
                 activeWifiUplinkPort_.store(0, std::memory_order_release);
                 wifiPortFallbackActive_.store(false, std::memory_order_release);
-                setWifiError(L"Wi-Fi 绑定网卡 IP 无效: " + utf8ToWide(bindIp));
+                setWifiError(std::wstring(tr(StrId::DiagWifiBindIpInvalidPrefix)) + utf8ToWide(bindIp));
                 diag_.record(DiagSeverity::Error, L"WIFI", L"UDP_BIND_IP_INVALID", L"bindIp=" + utf8ToWide(bindIp),
                              DiagRingBuffer::kDefaultRetryCooldownMs);
                 waitWifiRetry(1000, bindSeq, wifiUplinkWakeEvent_);
@@ -2940,7 +2939,7 @@ private:
                     hadBindError = true;
                     activeWifiUplinkPort_.store(0, std::memory_order_release);
                     wifiPortFallbackActive_.store(false, std::memory_order_release);
-                    setWifiError(L"Wi-Fi 端口绑定失败，请更换端口、切换绑定网卡或检查防火墙");
+                    setWifiError(tr(StrId::DiagWifiPortBindFailed));
                     diag_.record(DiagSeverity::Error, L"WIFI", L"UDP_BIND_FAIL",
                                  L"port " + std::to_wstring(desiredPort) + L" WSA=" + std::to_wstring(err),
                                  DiagRingBuffer::kDefaultRetryCooldownMs);

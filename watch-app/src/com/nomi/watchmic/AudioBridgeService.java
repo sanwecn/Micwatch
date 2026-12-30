@@ -13,6 +13,7 @@ import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
+import android.content.SharedPreferences;
 import android.media.AudioAttributes;
 import android.media.AudioFormat;
 import android.media.AudioManager;
@@ -261,6 +262,11 @@ public class AudioBridgeService extends Service {
         byte[] savedPsk = wifiKeyStore.loadPsk();
         if (savedPsk != null) {
             wifiPsk = savedPsk;
+        }
+        SharedPreferences prefs = getSharedPreferences(WatchStrings.PREFS_NAME, MODE_PRIVATE);
+        if (prefs != null) {
+            WatchStrings.applyStoredPref(
+                    prefs.getString(WatchStrings.PREF_LANGUAGE, WatchStrings.LangPref.AUTO.id));
         }
         createNotificationChannel();
     }
@@ -2456,19 +2462,32 @@ public class AudioBridgeService extends Service {
 
     private void createNotificationChannel() {
         NotificationChannel ch = new NotificationChannel(
-                CHANNEL_ID, "NOMI 音频通道", NotificationManager.IMPORTANCE_LOW);
+                CHANNEL_ID, WatchStrings.notifChannelName(), NotificationManager.IMPORTANCE_LOW);
         NotificationManager nm = getSystemService(NotificationManager.class);
         if (nm != null) nm.createNotificationChannel(ch);
     }
 
+    public void refreshNotificationLanguage() {
+        createNotificationChannel();
+        refreshForegroundNotification();
+    }
+
     static String formatNotificationText(Mode mode, boolean isConnected, boolean isMuted) {
+        return formatNotificationText(mode, isConnected, isMuted, WatchStrings.getActiveLang());
+    }
+
+    static String formatNotificationText(
+            Mode mode, boolean isConnected, boolean isMuted, WatchStrings.Lang lang) {
         if (mode == null || mode == Mode.NONE) {
-            return Mode.NONE.label;
+            return Mode.NONE.getLabel(lang);
         }
         if (isConnected) {
-            return isMuted ? (mode.label + " · 已静音") : (mode.label + " · 采集中");
+            return isMuted
+                    ? (mode.getLabel(lang) + WatchStrings.notifMutedSuffix(lang))
+                    : (mode.getLabel(lang) + WatchStrings.notifLiveSuffix(lang));
         }
-        return isMuted ? (mode.waitingLabel + " (已静音)") : mode.waitingLabel;
+        String waiting = mode.getWaitingLabel(lang);
+        return isMuted ? (waiting + WatchStrings.notifMutedParen(lang)) : waiting;
     }
 
     private void refreshForegroundNotification() {
@@ -2510,16 +2529,16 @@ public class AudioBridgeService extends Service {
         Intent muteIntent = new Intent(this, AudioBridgeService.class).setAction(ACTION_TOGGLE_MUTE);
         PendingIntent mutePi = PendingIntent.getService(
                 this, NOTIF_REQ_TOGGLE_MUTE, muteIntent, PendingIntent.FLAG_UPDATE_CURRENT);
-        String muteLabel = isMuted ? "取消静音" : "静音";
+        String muteLabel = WatchStrings.notifActionMute(isMuted);
         Notification.Action muteAction = new Notification.Action.Builder(0, muteLabel, mutePi).build();
 
         Intent stopIntent = new Intent(this, AudioBridgeService.class).setAction(ACTION_STOP_BRIDGE);
         PendingIntent stopPi = PendingIntent.getService(
                 this, NOTIF_REQ_STOP_BRIDGE, stopIntent, PendingIntent.FLAG_UPDATE_CURRENT);
-        Notification.Action stopAction = new Notification.Action.Builder(0, "停止", stopPi).build();
+        Notification.Action stopAction = new Notification.Action.Builder(0, WatchStrings.notifActionStop(), stopPi).build();
 
         return new Notification.Builder(this, CHANNEL_ID)
-                .setContentTitle("NOMI 麦克风")
+                .setContentTitle(WatchStrings.appName())
                 .setContentText(text)
                 .setSmallIcon(R.drawable.ic_launcher)
                 .setContentIntent(pi)
