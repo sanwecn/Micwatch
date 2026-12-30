@@ -672,11 +672,28 @@ public:
     void refreshDevices(std::vector<AudioDeviceInfo>& outputs, std::vector<AudioDeviceInfo>& loopbacks,
                         std::vector<BtDeviceInfo>& btDevices) {
         bool vbCableFound = false;
-        audio_.enumerateDevices(outputs, loopbacks, vbCableFound);
+        VbCableHealth health;
+        audio_.enumerateDevices(outputs, loopbacks, vbCableFound, &health);
         btDevices = listPairedBluetoothDevices();
-        if (vbCableFound_.exchange(vbCableFound) != vbCableFound) {
+        bool healthChanged = false;
+        {
+            std::lock_guard<std::mutex> lk(statusMtx_);
+            if (vbCableHealth_ != health) {
+                vbCableHealth_ = health;
+                healthChanged = true;
+            }
+        }
+        bool foundChanged = (vbCableFound_.exchange(vbCableFound) != vbCableFound);
+        if (foundChanged || healthChanged) {
             notifyStateChanged();
         }
+    }
+
+    uint64_t requestVbCableRepair() {
+        const uint64_t gen = deviceRefreshGen_.fetch_add(1, std::memory_order_acq_rel) + 1;
+        ensureControlWorkerStarted();
+        controlWorker_.enqueueCoalesced(kCoalesceVbCableRepair, [this]() { runVbCableRepairOnWorker(); });
+        return gen;
     }
 
     uint64_t requestDeviceRefresh(bool startEngine = false) {
@@ -1061,6 +1078,10 @@ public:
     EngineStatus getStatus() {
         EngineStatus st;
         st.vbcableFound = vbCableFound_.load();
+        {
+            std::lock_guard<std::mutex> lk(statusMtx_);
+            st.vbCableHealth = vbCableHealth_;
+        }
         st.adbReachable = adbReachable_.load();
         st.adbMissing = adbMissing_.load();
         st.usbHardwarePresent = usbHardwarePresent_.load();
@@ -1143,6 +1164,7 @@ private:
     static constexpr uint32_t kCoalesceLocalMonitor = 2;
     static constexpr uint32_t kCoalesceWifiConfig = 3;
     static constexpr uint32_t kCoalesceDeviceRefresh = 5;
+    static constexpr uint32_t kCoalesceVbCableRepair = 6;
 
     static void disableUdpConnReset(SOCKET s) {
         if (s == INVALID_SOCKET) return;
@@ -1281,6 +1303,20 @@ private:
         if (hwnd && msg != 0) {
             PostMessageW(hwnd, msg, static_cast<WPARAM>(generation), 0);
         }
+    }
+
+    void runVbCableRepairOnWorker() {
+        auto res = audio_.repairVbCableEndpoints();
+        if (res.endpointsRepaired > 0) {
+            diag_.record(DiagSeverity::Info, L"WASAPI_VBCABLE", L"VBCABLE_REPAIRED",
+                         L"Repaired " + std::to_wstring(res.endpointsRepaired) + L" endpoint(s)");
+        } else if (FAILED(res.lastError)) {
+            diag_.record(DiagSeverity::Warn, L"WASAPI_VBCABLE", L"VBCABLE_REPAIR_FAIL",
+                         L"hr=" + formatHresultHex(static_cast<uint32_t>(res.lastError)));
+        }
+        const uint64_t latestGen = deviceRefreshGen_.load(std::memory_order_acquire);
+        const bool shouldStart = pendingDeviceRefreshStartEngine_.exchange(false, std::memory_order_acq_rel);
+        runDeviceRefreshOnWorker(latestGen, shouldStart);
     }
 
     void runDeviceRefreshOnWorker(uint64_t generation, bool startEngine) {
@@ -3616,6 +3652,7 @@ private:
     std::string wifiBindIp_;
 
     std::mutex statusMtx_;
+    VbCableHealth vbCableHealth_;
     std::vector<std::string> usbSerials_;
     std::string activeUsbSerial_;
     std::string lastGoodWatchSerial_;

@@ -89,6 +89,8 @@ enum ControlIds : int {
     ID_BTN_WIFI_PAIR_CONFIRM = 135,
     ID_BTN_WIFI_MISMATCH_USB = 136,
     ID_COMBO_LANGUAGE = 137,
+    ID_BTN_SETUP_VB_REPAIR = 138,
+    ID_BTN_SETUP_SOUND_SETTINGS = 139,
     ID_TRAY_SHOW = 201,
     ID_TRAY_MUTE = 202,
     ID_TRAY_EXIT = 203,
@@ -916,8 +918,8 @@ struct AppState {
     std::vector<ControlMeta> controls;
 
     // Setup banner buttons
-    HWND btnSetupToggle = nullptr, btnSetupRecheck = nullptr, btnSetupVbCable = nullptr, btnSetupAdb = nullptr,
-         btnSetupWifi = nullptr;
+    HWND btnSetupToggle = nullptr, btnSetupRecheck = nullptr, btnSetupVbCable = nullptr, btnSetupVbRepair = nullptr,
+         btnSetupSoundSettings = nullptr, btnSetupAdb = nullptr, btnSetupWifi = nullptr;
 
     // Mode controls
     HWND lblModeTitle = nullptr;
@@ -1446,6 +1448,7 @@ void exportDiagnosticsReport(AppState& app) {
     nomi::DiagReportContext ctx;
     ctx.mode = app.config.mode;
     ctx.vbcableFound = st.vbcableFound;
+    ctx.vbCableHealth = st.vbCableHealth;
     ctx.outputDeviceName = findDeviceNameById(app.outputs, app.activeOutputId);
     ctx.loopbackDeviceName =
         app.activeLoopbackId.empty() ? L"(System Default)" : findDeviceNameById(app.loopbacks, app.activeLoopbackId);
@@ -1607,7 +1610,8 @@ void applyAdaptiveLayout(AppState& app, bool force = false, const RECT* dpiSugge
     const int maxClientH = nomi::computeMaxClientHeightLogical(workArea.bottom - workArea.top, nonClientH, app.dpi);
 
     const nomi::SetupBannerState expandedBanner =
-        nomi::computeSetupBannerState(app.config.mode, app.lastStatus.vbcableFound, app.lastStatus.adbMissing, false);
+        nomi::computeSetupBannerState(app.config.mode, app.lastStatus.vbcableFound, app.lastStatus.adbMissing, false,
+                                      app.lastStatus.vbCableHealth.status);
     if (!expandedBanner.visible) {
         app.bannerCollapseUserOverride = false;
         app.bannerCollapsed = false;
@@ -1615,8 +1619,9 @@ void applyAdaptiveLayout(AppState& app, bool force = false, const RECT* dpiSugge
         app.bannerCollapsed = nomi::shouldDefaultBannerCollapsed(app.config.mode, duplex, expandedBanner, maxClientH,
                                                                  monitorEnabled, wifiPaired, wifiMismatch);
     }
-    const nomi::SetupBannerState nextBanner = nomi::computeSetupBannerState(
-        app.config.mode, app.lastStatus.vbcableFound, app.lastStatus.adbMissing, app.bannerCollapsed);
+    const nomi::SetupBannerState nextBanner =
+        nomi::computeSetupBannerState(app.config.mode, app.lastStatus.vbcableFound, app.lastStatus.adbMissing,
+                                      app.bannerCollapsed, app.lastStatus.vbCableHealth.status);
 
     bool usbPresentChanged = nextBanner.needAdb && (app.lastStatus.usbHardwarePresent != app.lastBannerUsbPresent);
     bool dpiChanged = (app.layoutDpi != app.dpi);
@@ -1671,6 +1676,12 @@ void applyAdaptiveLayout(AppState& app, bool force = false, const RECT* dpiSugge
         }
         if (!layout.showBannerVbCable) {
             hidingFocused = hidingFocused || isWindowOrChildFocused(app.btnSetupVbCable, focused);
+        }
+        if (!layout.showBannerVbRepair) {
+            hidingFocused = hidingFocused || isWindowOrChildFocused(app.btnSetupVbRepair, focused);
+        }
+        if (!layout.showBannerSoundSettings) {
+            hidingFocused = hidingFocused || isWindowOrChildFocused(app.btnSetupSoundSettings, focused);
         }
         if (!layout.showBannerAdb) {
             hidingFocused = hidingFocused || isWindowOrChildFocused(app.btnSetupAdb, focused) ||
@@ -1745,6 +1756,8 @@ void applyAdaptiveLayout(AppState& app, bool force = false, const RECT* dpiSugge
     place(app.btnSetupToggle, layout.btnSetupToggle, layout.showBanner);
     place(app.btnSetupRecheck, layout.btnSetupRecheck, layout.showBanner);
     place(app.btnSetupVbCable, layout.btnSetupVbCable, layout.showBannerVbCable);
+    place(app.btnSetupVbRepair, layout.btnSetupVbRepair, layout.showBannerVbRepair);
+    place(app.btnSetupSoundSettings, layout.btnSetupSoundSettings, layout.showBannerSoundSettings);
     place(app.btnSetupAdb, layout.btnSetupAdb, layout.showBannerAdb);
     place(app.btnSetupWifi, layout.btnSetupWifi, layout.showBannerAdb);
 
@@ -2186,6 +2199,7 @@ void restoreFromTray(AppState& app) {
     ShowWindow(app.hwnd, SW_RESTORE);
     SetForegroundWindow(app.hwnd);
     applyUiTimerAction(app, action);
+    populateDeviceCombos(app, false);
     app.headerDirty.reset();
     InvalidateRect(app.hwnd, nullptr, FALSE);
 }
@@ -2578,15 +2592,46 @@ void drawSetupBanner(HDC hdc, const RECT& rc, AppState& app) {
     };
 
     int rowY = hdrH;
-    if (app.bannerState.needVbCable) {
-        drawTaggedLine(left + scaleDpi(12, dpi), rowY + scaleDpi(6, dpi), scaleDpi(346, dpi),
-                       nomi::tr(nomi::StrId::BannerVbCableTitle), nomi::tr(nomi::StrId::BannerVbCableMissing),
-                       nomi::tr(nomi::StrId::BannerVbCableRequired));
+    if (app.bannerState.hasVbCableRow()) {
+        const bool twoButtons = app.bannerState.needVbRepair && app.bannerState.needSoundSettings;
+        const int maxTextX = scaleDpi(twoButtons ? 290 : 346, dpi);
+        const wchar_t* prefix = nomi::tr(nomi::StrId::BannerVbVirtualMicTitle);
+        const wchar_t* highlight = nomi::tr(nomi::StrId::BannerVbCableMissing);
+        const wchar_t* suffix = L"";
+        const wchar_t* subText = nomi::tr(nomi::StrId::BannerVbCableDesc);
+
+        switch (app.bannerState.vbCableHealth) {
+        case nomi::VbCableHealthStatus::MissingDriver:
+            prefix = nomi::tr(nomi::StrId::BannerVbCableTitle);
+            highlight = nomi::tr(nomi::StrId::BannerVbCableMissing);
+            suffix = nomi::tr(nomi::StrId::BannerVbCableRequired);
+            subText = nomi::tr(nomi::StrId::BannerVbCableDesc);
+            break;
+        case nomi::VbCableHealthStatus::InputDisabled:
+            highlight = nomi::tr(nomi::StrId::BannerVbInputDisabled);
+            subText = nomi::tr(nomi::StrId::BannerVbInputDisabledDesc);
+            break;
+        case nomi::VbCableHealthStatus::InputMutedOrLowVolume:
+            highlight = nomi::tr(nomi::StrId::BannerVbInputMuted);
+            subText = nomi::tr(nomi::StrId::BannerVbInputMutedDesc);
+            break;
+        case nomi::VbCableHealthStatus::OutputDisabledOrMissing:
+            highlight = nomi::tr(nomi::StrId::BannerVbOutputDisabled);
+            subText = nomi::tr(nomi::StrId::BannerVbOutputDisabledDesc);
+            break;
+        case nomi::VbCableHealthStatus::OutputMutedOrLowVolume:
+            highlight = nomi::tr(nomi::StrId::BannerVbOutputMuted);
+            subText = nomi::tr(nomi::StrId::BannerVbOutputMutedDesc);
+            break;
+        case nomi::VbCableHealthStatus::Healthy:
+            break;
+        }
+
+        drawTaggedLine(left + scaleDpi(12, dpi), rowY + scaleDpi(6, dpi), maxTextX, prefix, highlight, suffix);
         SelectObject(mem, app.hFontSmall);
         SetTextColor(mem, static_cast<COLORREF>(theme.subText));
-        RECT rSub{left + scaleDpi(12, dpi), rowY + scaleDpi(25, dpi), scaleDpi(346, dpi), rowY + scaleDpi(42, dpi)};
-        DrawTextW(mem, nomi::tr(nomi::StrId::BannerVbCableDesc), -1, &rSub,
-                  DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        RECT rSub{left + scaleDpi(12, dpi), rowY + scaleDpi(25, dpi), maxTextX, rowY + scaleDpi(42, dpi)};
+        DrawTextW(mem, subText, -1, &rSub, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
         rowY += rowH;
     }
 
@@ -2666,6 +2711,10 @@ void createUiControls(HWND hwnd, AppState& app) {
                                    WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON, FontKind::Small);
     app.btnSetupVbCable = mkButton(ID_BTN_SETUP_VBCABLE, nomi::tr(nomi::StrId::BannerVbCableBtn),
                                    WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON, FontKind::Small);
+    app.btnSetupVbRepair = mkButton(ID_BTN_SETUP_VB_REPAIR, nomi::tr(nomi::StrId::BannerVbRepairBtn),
+                                    WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON, FontKind::Small);
+    app.btnSetupSoundSettings = mkButton(ID_BTN_SETUP_SOUND_SETTINGS, nomi::tr(nomi::StrId::BannerSoundSettingsBtn),
+                                         WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON, FontKind::Small);
     app.btnSetupAdb = mkButton(ID_BTN_SETUP_ADB, nomi::tr(nomi::StrId::BannerAdbBtn),
                                WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON, FontKind::Small);
     app.btnSetupWifi = mkButton(ID_BTN_SETUP_WIFI, nomi::tr(nomi::StrId::BannerWifiBtn),
@@ -2830,6 +2879,8 @@ void applyLanguageChange(AppState& app, nomi::AppLanguage newLang) {
     }
     setText(app.btnSetupRecheck, nomi::StrId::BannerRecheck);
     setText(app.btnSetupVbCable, nomi::StrId::BannerVbCableBtn);
+    setText(app.btnSetupVbRepair, nomi::StrId::BannerVbRepairBtn);
+    setText(app.btnSetupSoundSettings, nomi::StrId::BannerSoundSettingsBtn);
     setText(app.btnSetupAdb, nomi::StrId::BannerAdbBtn);
     setText(app.btnSetupWifi, nomi::StrId::BannerWifiBtn);
 
@@ -3677,6 +3728,8 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     }
                     break;
                 case ID_BTN_SETUP_VBCABLE:
+                case ID_BTN_SETUP_VB_REPAIR:
+                case ID_BTN_SETUP_SOUND_SETTINGS:
                 case ID_BTN_SETUP_ADB:
                 case ID_BTN_SETUP_WIFI:
                     if (cd->dwDrawStage == CDDS_PREPAINT) {
@@ -3748,6 +3801,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 const nomi::UiTimerAction action = app->uiTimer.onSizeRestoredOrMaximized();
                 if (action.syncFullUi) {
                     syncUiFromStatus(*app, true);
+                    populateDeviceCombos(*app, false);
                 }
                 applyUiTimerAction(*app, action);
             }
@@ -4091,6 +4145,19 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         case ID_BTN_SETUP_VBCABLE:
             ShellExecuteW(hwnd, L"open", kVbCableDownloadUrl, nullptr, nullptr, SW_SHOWNORMAL);
             break;
+
+        case ID_BTN_SETUP_VB_REPAIR: {
+            app->latestRequestedDeviceGen = app->engine.requestVbCableRepair();
+            break;
+        }
+
+        case ID_BTN_SETUP_SOUND_SETTINGS: {
+            HINSTANCE res = ShellExecuteW(hwnd, L"open", L"ms-settings:sound", nullptr, nullptr, SW_SHOWNORMAL);
+            if (reinterpret_cast<INT_PTR>(res) <= 32) {
+                ShellExecuteW(hwnd, L"open", L"mmsys.cpl", nullptr, nullptr, SW_SHOWNORMAL);
+            }
+            break;
+        }
 
         case ID_BTN_SETUP_ADB:
             ShellExecuteW(hwnd, L"open", kAdbDownloadUrl, nullptr, nullptr, SW_SHOWNORMAL);

@@ -116,6 +116,61 @@ struct NetAdapterInfo {
 
 enum class ActiveTransport : int { None = 0, Usb = 1, WifiDuplex = 2, WifiMic = 3, Bluetooth = 4 };
 
+constexpr float kVbCableLowVolumeThreshold = 0.05f;
+
+enum class VbCableHealthStatus : uint8_t {
+    Healthy = 0,
+    MissingDriver = 1,
+    InputDisabled = 2,
+    InputMutedOrLowVolume = 3,
+    OutputDisabledOrMissing = 4,
+    OutputMutedOrLowVolume = 5
+};
+
+struct VbCableHealth {
+    bool probed = false;
+    bool inputFound = false;
+    bool inputActive = false;
+    bool inputMuteKnown = false;
+    bool inputMuted = false;
+    bool inputVolumeKnown = false;
+    float inputVolumeScalar = 1.0f;
+    bool outputFound = false;
+    bool outputActive = false;
+    bool outputMuteKnown = false;
+    bool outputMuted = false;
+    bool outputVolumeKnown = false;
+    float outputVolumeScalar = 1.0f;
+    bool outputIsDefaultConsole = false;
+    bool outputIsDefaultComm = false;
+    VbCableHealthStatus status = VbCableHealthStatus::Healthy;
+
+    bool isDefaultCapture() const { return outputIsDefaultConsole || outputIsDefaultComm; }
+
+    bool operator==(const VbCableHealth& other) const = default;
+};
+
+inline VbCableHealthStatus classifyVbCableHealth(const VbCableHealth& h) {
+    if (!h.inputFound) {
+        return VbCableHealthStatus::MissingDriver;
+    }
+    if (!h.inputActive) {
+        return VbCableHealthStatus::InputDisabled;
+    }
+    if ((h.inputMuteKnown && h.inputMuted) ||
+        (h.inputVolumeKnown && h.inputVolumeScalar < kVbCableLowVolumeThreshold)) {
+        return VbCableHealthStatus::InputMutedOrLowVolume;
+    }
+    if (!h.outputFound || !h.outputActive) {
+        return VbCableHealthStatus::OutputDisabledOrMissing;
+    }
+    if ((h.outputMuteKnown && h.outputMuted) ||
+        (h.outputVolumeKnown && h.outputVolumeScalar < kVbCableLowVolumeThreshold)) {
+        return VbCableHealthStatus::OutputMutedOrLowVolume;
+    }
+    return VbCableHealthStatus::Healthy;
+}
+
 struct LiveMeters {
     float micLevel = 0.0f;
     float spkLevel = 0.0f;
@@ -150,6 +205,7 @@ struct EngineStatus {
     uint32_t underruns = 0;
     uint32_t dropouts = 0;
     bool vbcableFound = false;
+    VbCableHealth vbCableHealth;
     bool adbReachable = false;
     bool adbMissing = false;
     bool usbHardwarePresent = false;
