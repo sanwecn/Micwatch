@@ -169,6 +169,9 @@ enum class StrId : size_t {
     DiagCopiedOnly,
     DiagSavedOnlyPrefix,
     DiagExportFailed,
+    DiagDevicePausedNone,
+    DiagDeviceUnknown,
+    DiagDeviceSystemDefault,
 
     // Header & meters
     MeterWatchMic,
@@ -382,8 +385,10 @@ enum class StrId : size_t {
     RoomEqErrCanceled,
     RoomEqErrSendFailed,
     RoomEqErrAlreadyRunning,
-    WatchAlertRoomEqOk,
-    WatchAlertRoomEqFail,
+    WatchAlertTestOk,
+    WatchAlertEqCalibrated,
+    WatchAlertEqFailed,
+    WatchAlertDoorPrefix,
 
     // Hardware Sensor Telemetry Strip
     SensorLblLight,
@@ -414,7 +419,7 @@ inline constexpr StrEntry kStrTable[static_cast<size_t>(StrId::Count)] = {
     {L"Waiting for watch...", L"等待手表连接..."},
     {L"Watch connected", L"已连接手表"},
     {L"USB Wired", L"USB 有线"},
-    {L"Wi-Fi Duplex", L"Wi-Fi 项链"},
+    {L"Wi-Fi Duplex", L"Wi-Fi 双工"},
     {L"Wi-Fi Mic", L"Wi-Fi 纯麦"},
     {L"Bluetooth Mic", L"蓝牙纯麦"},
     {L"Two-way audio connected", L"双向音频已连接"},
@@ -510,6 +515,9 @@ inline constexpr StrEntry kStrTable[static_cast<size_t>(StrId::Count)] = {
     {L"Diagnostic report copied to clipboard.", L"诊断报告已复制到剪贴板。"},
     {L"Diagnostic report saved to:\n", L"诊断报告已保存至:\n"},
     {L"Failed to export diagnostic report. Check permissions and retry.", L"导出诊断报告失败，请检查权限或重试。"},
+    {L"(Paused / None)", L"(已暂停 / 无)"},
+    {L"(Unknown Device)", L"(未知设备)"},
+    {L"(System Default)", L"(系统默认)"},
 
     // Header & meters
     {L"Watch", L"手表麦"},
@@ -569,7 +577,7 @@ inline constexpr StrEntry kStrTable[static_cast<size_t>(StrId::Count)] = {
     {L"Connection Mode", L"连接模式"},
     {L"Auto", L"自动"},
     {L"USB Wired", L"USB 有线"},
-    {L"Wi-Fi Duplex", L"Wi-Fi 项链"},
+    {L"Wi-Fi Duplex", L"Wi-Fi 双工"},
     {L"Wi-Fi Mic", L"Wi-Fi 纯麦"},
     {L"Bluetooth", L"蓝牙纯麦"},
 
@@ -719,7 +727,7 @@ inline constexpr StrEntry kStrTable[static_cast<size_t>(StrId::Count)] = {
 
     // Watch Lab
     {L"Watch Lab (Sensors & Alerts)", L"手表实验室 (传感器与桌搭)"},
-    {L"Barometer Door Sentinel", L"气压计推门哨兵 (防社死)"},
+    {L"Barometer Door Sentinel", L"气压计推门哨兵"},
     {L"  Door Action: Notify Only", L"  推门动作: 仅通知"},
     {L"  Door Action: Media Play/Pause", L"  推门动作: 暂停/恢复媒体"},
     {L"  Door Action: Boss Key (Win+D)", L"  推门动作: 一键老板键 (Win+D)"},
@@ -752,8 +760,10 @@ inline constexpr StrEntry kStrTable[static_cast<size_t>(StrId::Count)] = {
     {L"Calibration canceled", L"已取消声学校准"},
     {L"Could not reach watch — check USB and retry", L"无法发送到手表，请检查 USB 后重试"},
     {L"Calibration already in progress", L"校准正在进行中"},
-    {L"EQ Calibrated", L"EQ 已校准"},
+    {L"Micwatch OK", L"Micwatch 正常"},
+    {L"EQ Calibrated", L"EQ 校准完成"},
     {L"EQ Cal Failed", L"EQ 校准失败"},
+    {L"DOOR", L"推门"},
 
     // Hardware Sensor Telemetry Strip
     {L"Light Sensor", L"环境光感"},
@@ -770,6 +780,44 @@ inline const wchar_t* tr(StrId id, ResolvedLanguage lang = getActiveLanguage()) 
         return L"";
     }
     return (lang == ResolvedLanguage::Chinese) ? kStrTable[idx].zh : kStrTable[idx].en;
+}
+
+inline std::string trUtf8(StrId id, ResolvedLanguage lang = getActiveLanguage()) {
+    const wchar_t* wstr = tr(id, lang);
+    if (!wstr || !*wstr) {
+        return {};
+    }
+#ifdef _WIN32
+    const int srcLen = static_cast<int>(std::char_traits<wchar_t>::length(wstr));
+    const int needed = WideCharToMultiByte(CP_UTF8, 0, wstr, srcLen, nullptr, 0, nullptr, nullptr);
+    if (needed <= 0) {
+        return {};
+    }
+    std::string out(static_cast<size_t>(needed), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, wstr, srcLen, out.data(), needed, nullptr, nullptr);
+    return out;
+#else
+    std::string out;
+    for (const wchar_t* p = wstr; *p != L'\0'; ++p) {
+        const uint32_t cp = static_cast<uint32_t>(*p);
+        if (cp < 0x80u) {
+            out.push_back(static_cast<char>(cp));
+        } else if (cp < 0x800u) {
+            out.push_back(static_cast<char>(0xC0u | (cp >> 6)));
+            out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+        } else if (cp < 0x10000u) {
+            out.push_back(static_cast<char>(0xE0u | (cp >> 12)));
+            out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+            out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+        } else if (cp <= 0x10FFFFu) {
+            out.push_back(static_cast<char>(0xF0u | (cp >> 18)));
+            out.push_back(static_cast<char>(0x80u | ((cp >> 12) & 0x3Fu)));
+            out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+            out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+        }
+    }
+    return out;
+#endif
 }
 
 } // namespace nomi
