@@ -211,41 +211,55 @@ public class AdaptiveFrameRateTest {
     }
 
     private static void testCachedWaitingLabelsZeroAllocation() {
-        for (Mode m : Mode.values()) {
-            assertEquals("Mode." + m.name() + ".waitingLabel", m.label + " · 等待连接", m.waitingLabel);
+        WatchStrings.setActiveLangForTest(WatchStrings.Lang.ZH);
+        try {
+            for (Mode m : Mode.values()) {
+                assertEquals("Mode." + m.name() + ".waitingLabel", m.label + " · 等待连接", m.waitingLabel);
+                assertEquals("Mode." + m.name() + ".waitingLabelEn", m.labelEn + " · Waiting", m.waitingLabelEn);
+            }
+
+            NomiFaceView view = new NomiFaceView(new Context());
+            view.setConnected(false);
+
+            // Case 1: USB disconnected (single-line waiting status text)
+            view.setMode(Mode.USB);
+            view.setLocalIp("");
+            Canvas canvas1 = new Canvas();
+            view.renderFrame(canvas1, 368, 448);
+            List<String> usbTexts = collectDrawnTexts(canvas1);
+            assertEquals("USB disconnected draws 1 waiting text", 1L, usbTexts.size());
+            assertSame("USB disconnected uses exact cached Mode.USB.waitingLabel reference (zero alloc)",
+                    Mode.USB.waitingLabel, usbTexts.get(0));
+
+            // Case 2: Wi-Fi disconnected with local IP (two-line waiting status + IP)
+            view.setMode(Mode.WIFI);
+            String ip = "192.168.1.42";
+            view.setLocalIp(ip);
+            Canvas canvas2 = new Canvas();
+            view.renderFrame(canvas2, 368, 448);
+            List<String> wifiTexts = collectDrawnTexts(canvas2);
+            assertEquals("Wi-Fi disconnected with IP draws 2 texts", 2L, wifiTexts.size());
+            assertSame("Wi-Fi disconnected uses exact cached Mode.WIFI.waitingLabel reference (zero alloc)",
+                    Mode.WIFI.waitingLabel, wifiTexts.get(0));
+            assertSame("Wi-Fi disconnected draws localIp reference", ip, wifiTexts.get(1));
+
+            // Case 3: Second consecutive frame reuses identical reference
+            Canvas canvas3 = new Canvas();
+            view.renderFrame(canvas3, 368, 448);
+            List<String> wifiTexts2 = collectDrawnTexts(canvas3);
+            assertSame("Consecutive disconnected frame reuses identical cached String reference",
+                    wifiTexts.get(0), wifiTexts2.get(0));
+
+            // Case 4: English active language reuses exact cached waitingLabelEn reference (zero alloc)
+            WatchStrings.setActiveLangForTest(WatchStrings.Lang.EN);
+            Canvas canvas4 = new Canvas();
+            view.renderFrame(canvas4, 368, 448);
+            List<String> wifiTextsEn = collectDrawnTexts(canvas4);
+            assertSame("English Wi-Fi disconnected uses exact cached Mode.WIFI.waitingLabelEn reference",
+                    Mode.WIFI.waitingLabelEn, wifiTextsEn.get(0));
+        } finally {
+            WatchStrings.setLanguagePref(WatchStrings.LangPref.AUTO);
         }
-
-        NomiFaceView view = new NomiFaceView(new Context());
-        view.setConnected(false);
-
-        // Case 1: USB disconnected (single-line waiting status text)
-        view.setMode(Mode.USB);
-        view.setLocalIp("");
-        Canvas canvas1 = new Canvas();
-        view.renderFrame(canvas1, 368, 448);
-        List<String> usbTexts = collectDrawnTexts(canvas1);
-        assertEquals("USB disconnected draws 1 waiting text", 1L, usbTexts.size());
-        assertSame("USB disconnected uses exact cached Mode.USB.waitingLabel reference (zero alloc)",
-                Mode.USB.waitingLabel, usbTexts.get(0));
-
-        // Case 2: Wi-Fi disconnected with local IP (two-line waiting status + IP)
-        view.setMode(Mode.WIFI);
-        String ip = "192.168.1.42";
-        view.setLocalIp(ip);
-        Canvas canvas2 = new Canvas();
-        view.renderFrame(canvas2, 368, 448);
-        List<String> wifiTexts = collectDrawnTexts(canvas2);
-        assertEquals("Wi-Fi disconnected with IP draws 2 texts", 2L, wifiTexts.size());
-        assertSame("Wi-Fi disconnected uses exact cached Mode.WIFI.waitingLabel reference (zero alloc)",
-                Mode.WIFI.waitingLabel, wifiTexts.get(0));
-        assertSame("Wi-Fi disconnected draws localIp reference", ip, wifiTexts.get(1));
-
-        // Case 3: Second consecutive frame reuses identical reference
-        Canvas canvas3 = new Canvas();
-        view.renderFrame(canvas3, 368, 448);
-        List<String> wifiTexts2 = collectDrawnTexts(canvas3);
-        assertSame("Consecutive disconnected frame reuses identical cached String reference",
-                wifiTexts.get(0), wifiTexts2.get(0));
     }
 
     private static List<String> collectDrawnTexts(Canvas canvas) {
