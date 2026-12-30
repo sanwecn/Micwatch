@@ -72,9 +72,13 @@ bool makeStalledWritableSocket(TransportSocket& outClient, TransportSocket& outP
         transportCloseSocket(srv);
         return false;
     }
-    int smallBuf = 4096;
-    setsockopt(cli, SOL_SOCKET, SO_SNDBUF, reinterpret_cast<const char*>(&smallBuf), sizeof(smallBuf));
-    if (connect(cli, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+    // Limit the receive window before the handshake. A delayed ACK can otherwise drain
+    // the entire first send and make a "stalled" channel writable during the probe.
+    const int receiveBuf = 4096;
+    const int sendBuf = 64 * 1024;
+    if (setsockopt(srv, SOL_SOCKET, SO_RCVBUF, reinterpret_cast<const char*>(&receiveBuf), sizeof(receiveBuf)) != 0 ||
+        setsockopt(cli, SOL_SOCKET, SO_SNDBUF, reinterpret_cast<const char*>(&sendBuf), sizeof(sendBuf)) != 0 ||
+        connect(cli, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
         transportCloseSocket(cli);
         transportCloseSocket(srv);
         return false;
@@ -85,9 +89,8 @@ bool makeStalledWritableSocket(TransportSocket& outClient, TransportSocket& outP
         transportCloseSocket(cli);
         return false;
     }
-    setsockopt(peer, SOL_SOCKET, SO_RCVBUF, reinterpret_cast<const char*>(&smallBuf), sizeof(smallBuf));
-
-    if (!transportSetNonBlocking(cli, true)) {
+    if (setsockopt(peer, SOL_SOCKET, SO_RCVBUF, reinterpret_cast<const char*>(&receiveBuf), sizeof(receiveBuf)) != 0 ||
+        !transportSetNonBlocking(cli, true)) {
         transportCloseSocket(cli);
         transportCloseSocket(peer);
         return false;
@@ -95,14 +98,29 @@ bool makeStalledWritableSocket(TransportSocket& outClient, TransportSocket& outP
 
     // Fill send buffer until non-blocking send returns EAGAIN/WSAEWOULDBLOCK
     std::vector<char> chunk(8192, 'X');
+    bool sent = false;
     for (int i = 0; i < 512; ++i) {
         int n = send(cli, chunk.data(), static_cast<int>(chunk.size()), nomi::test::kSendNoSignalFlag);
-        if (n <= 0) break;
+        if (n > 0) {
+            sent = true;
+            continue;
+        }
+#ifdef _WIN32
+        const bool blocked = n < 0 && WSAGetLastError() == WSAEWOULDBLOCK;
+#else
+        if (n < 0 && errno == EINTR) continue;
+        const bool blocked = n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK);
+#endif
+        if (blocked && sent) {
+            outClient = cli;
+            outPeer = peer;
+            return true;
+        }
+        break;
     }
-
-    outClient = cli;
-    outPeer = peer;
-    return true;
+    transportCloseSocket(cli);
+    transportCloseSocket(peer);
+    return false;
 }
 
 void testWaitSocketConnectSlice() {
@@ -490,6 +508,7 @@ void testParallelRfcommDiscoveryAndAbortLatency() {
 
         assert(winSock != kInvalidTransportSocket);
         assert(winCh == 10);
+        assert(openCount.load() >= 9); // Two batches of stalled channels precede channel 10.
         assert(peakActive.load() <= 4);
         assert(elapsed < 1000ULL);
         // All non-winning sockets must already be closed

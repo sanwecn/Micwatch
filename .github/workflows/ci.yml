@@ -30,6 +30,15 @@ jobs:
       - name: Set up LLVM-MinGW UCRT toolchain
         uses: ./.github/actions/setup-llvm-mingw
 
+      - name: Set up Node.js 22
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+
+      - name: Run Node.js telemetry script unit tests on Windows
+        shell: pwsh
+        run: node --test scripts/push-telemetry-to-stitch.test.mjs
+
       - name: Build NomiWatchMic.exe via pc-companion-native/build.ps1
         shell: pwsh
         run: |
