@@ -951,6 +951,9 @@ struct AppState {
          btnSetupSoundSettings = nullptr, btnSetupAdb = nullptr, btnSetupWifi = nullptr, btnSetupInstallApk = nullptr;
     int lastBtnSetupInstallEnabled = -1;
     std::wstring lastBtnSetupInstallText;
+    bool vbCableRepairInProgress = false;
+    int lastBtnSetupVbRepairEnabled = -1;
+    std::wstring lastBtnSetupVbRepairText;
 
     // Mode controls
     HWND lblModeTitle = nullptr;
@@ -995,6 +998,8 @@ struct AppState {
     HWND chkEcho = nullptr, chkAutostart = nullptr, chkMonitor = nullptr, chkPresenceWake = nullptr,
          chkTelemetry = nullptr;
     HWND lblMuteHotkey = nullptr, hkMute = nullptr, btnMuteHotkeyApply = nullptr, btnMuteHotkeyClear = nullptr;
+    int lastBtnMuteHotkeyApplyEnabled = -1;
+    int lastBtnMuteHotkeyClearEnabled = -1;
     HWND btnMute = nullptr, btnRefresh = nullptr, btnExportDiag = nullptr, btnTray = nullptr;
     HPOWERNOTIFY hDisplayPowerNotify = nullptr;
     nomi::PresenceWakePolicy presenceWakePolicy;
@@ -1353,11 +1358,56 @@ void setValidationHint(AppState& app, const std::wstring& hint) {
     invalidateHeaderArea(app);
 }
 
+void applyMuteHotkeyFromUi(AppState& app);
+void clearMuteHotkeyFromUi(AppState& app);
+
+nomi::HotkeyBinding activeMuteHotkeyBinding(const AppState& app) {
+    return app.muteHotkeyState.registered ? app.muteHotkeyState.binding : nomi::HotkeyBinding{};
+}
+
+void syncHotkeyActionButtons(AppState& app) {
+    const nomi::HotkeyBinding active = activeMuteHotkeyBinding(app);
+    const bool isDirty = (app.pendingMuteHotkey != active);
+    if (app.btnMuteHotkeyApply) {
+        const int wantApplyEnabled = isDirty ? 1 : 0;
+        if (app.lastBtnMuteHotkeyApplyEnabled != wantApplyEnabled) {
+            app.lastBtnMuteHotkeyApplyEnabled = wantApplyEnabled;
+            EnableWindow(app.btnMuteHotkeyApply, isDirty ? TRUE : FALSE);
+        }
+    }
+    if (app.btnMuteHotkeyClear) {
+        const bool canClear =
+            !active.isDisabled() || !app.pendingMuteHotkey.isDisabled() || !app.config.muteHotkey.empty();
+        const int wantClearEnabled = canClear ? 1 : 0;
+        if (app.lastBtnMuteHotkeyClearEnabled != wantClearEnabled) {
+            app.lastBtnMuteHotkeyClearEnabled = wantClearEnabled;
+            EnableWindow(app.btnMuteHotkeyClear, canClear ? TRUE : FALSE);
+        }
+    }
+}
+
+void syncVbCableRepairButton(AppState& app) {
+    if (!app.btnSetupVbRepair) return;
+    const int wantEnabled = app.vbCableRepairInProgress ? 0 : 1;
+    if (app.lastBtnSetupVbRepairEnabled != wantEnabled) {
+        app.lastBtnSetupVbRepairEnabled = wantEnabled;
+        EnableWindow(app.btnSetupVbRepair, app.vbCableRepairInProgress ? FALSE : TRUE);
+    }
+    const std::wstring wantText = nomi::tr(app.vbCableRepairInProgress ? nomi::StrId::BannerVbRepairBtnRepairing
+                                                                       : nomi::StrId::BannerVbRepairBtn);
+    if (app.lastBtnSetupVbRepairText != wantText) {
+        app.lastBtnSetupVbRepairText = wantText;
+        SetWindowTextW(app.btnSetupVbRepair, wantText.c_str());
+    }
+}
+
 void syncHotkeyControlFromBinding(AppState& app, const nomi::HotkeyBinding& binding) {
     app.pendingMuteHotkey = binding;
-    if (!app.hkMute) return;
-    const std::wstring text = binding.isDisabled() ? L"" : nomi::formatHotkeyBinding(binding);
-    SetWindowTextW(app.hkMute, text.c_str());
+    if (app.hkMute) {
+        const std::wstring text = binding.isDisabled() ? L"" : nomi::formatHotkeyBinding(binding);
+        SetWindowTextW(app.hkMute, text.c_str());
+    }
+    syncHotkeyActionButtons(app);
 }
 
 uint32_t readCurrentHotkeyModifiers() {
@@ -1404,16 +1454,25 @@ LRESULT CALLBACK hotkeyEditSubclassProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
             nomi::HotkeyBinding currentBinding;
             nomi::parseHotkeyString(app->config.muteHotkey, currentBinding);
             syncHotkeyControlFromBinding(*app, currentBinding);
+            setValidationHint(*app, L"");
             return 0;
         }
         case nomi::HotkeyCaptureAction::Clear:
-            syncHotkeyControlFromBinding(*app, nomi::HotkeyBinding{});
+            clearMuteHotkeyFromUi(*app);
+            return 0;
+        case nomi::HotkeyCaptureAction::Commit:
+            applyMuteHotkeyFromUi(*app);
             return 0;
         case nomi::HotkeyCaptureAction::InvalidNeedsModifier:
             setValidationHint(*app, nomi::tr(nomi::StrId::HintHotkeyNeedModifier));
             return 0;
         case nomi::HotkeyCaptureAction::Accept:
             syncHotkeyControlFromBinding(*app, captured);
+            if (captured != activeMuteHotkeyBinding(*app)) {
+                setValidationHint(*app, nomi::tr(nomi::StrId::HintHotkeyPendingApply));
+            } else {
+                setValidationHint(*app, L"");
+            }
             return 0;
         }
         break;
@@ -1462,6 +1521,7 @@ bool applyMuteHotkeyBinding(AppState& app, const nomi::HotkeyBinding& binding, b
         nomi::applyHotkeyBindingTransaction(app.muteHotkeyState, binding, doRegister, doUnregister);
 
     if (status == nomi::HotkeyApplyStatus::InvalidBinding) {
+        syncHotkeyActionButtons(app);
         if (showFeedback) {
             setValidationHint(app, nomi::tr(nomi::StrId::HintHotkeyNeedModifier));
         }
@@ -1510,6 +1570,7 @@ bool applyMuteHotkeyBinding(AppState& app, const nomi::HotkeyBinding& binding, b
     const nomi::StrId suffixId = (registerErr == ERROR_HOTKEY_ALREADY_REGISTERED)
                                      ? nomi::StrId::HintHotkeyConflictSuffix
                                      : nomi::StrId::HintHotkeyRegFailedSuffix;
+    syncHotkeyActionButtons(app);
     setValidationHint(app,
                       std::wstring(nomi::tr(nomi::StrId::HintHotkeyConflictPrefix)) + formatted + nomi::tr(suffixId));
     return false;
@@ -2359,6 +2420,8 @@ void syncUiFromStatus(AppState& app, bool invalidateIfVisible) {
         }
     }
 
+    syncVbCableRepairButton(app);
+
     applyAdaptiveLayout(app);
 
     if (invalidateIfVisible && app.uiVisible && app.hwnd) {
@@ -2548,6 +2611,20 @@ void applyDeviceRefreshSnapshot(AppState& app, uint64_t postedGen) {
 
     app.lastAppliedDeviceGen = snap.generation;
     applyPopulatedDeviceSnapshot(app, snap, true);
+    if (snap.vbCableRepairAttempted) {
+        app.vbCableRepairInProgress = false;
+        syncVbCableRepairButton(app);
+        if (snap.vbCableEndpointsRepaired > 0) {
+            setValidationHint(app, std::wstring(nomi::tr(nomi::StrId::HintVbRepairRepairedPrefix)) +
+                                       std::to_wstring(snap.vbCableEndpointsRepaired) +
+                                       nomi::tr(nomi::StrId::HintVbRepairRepairedSuffix));
+        } else if (FAILED(snap.vbCableRepairError)) {
+            setValidationHint(app, std::wstring(nomi::tr(nomi::StrId::HintVbRepairFailedPrefix)) +
+                                       nomi::formatHresultHex(static_cast<uint32_t>(snap.vbCableRepairError)) + L")");
+        } else {
+            setValidationHint(app, nomi::tr(nomi::StrId::HintVbRepairAlreadyHealthy));
+        }
+    }
 }
 
 void setModeFromUi(AppState& app, nomi::ModePref mode, bool updateRadios) {
@@ -3600,7 +3677,6 @@ void applyLanguageChange(AppState& app, nomi::AppLanguage newLang) {
     }
     setText(app.btnSetupRecheck, nomi::StrId::BannerRecheck);
     setText(app.btnSetupVbCable, nomi::StrId::BannerVbCableBtn);
-    setText(app.btnSetupVbRepair, nomi::StrId::BannerVbRepairBtn);
     setText(app.btnSetupSoundSettings, nomi::StrId::BannerSoundSettingsBtn);
     setText(app.btnSetupAdb, nomi::StrId::BannerAdbBtn);
     setText(app.btnSetupWifi, nomi::StrId::BannerWifiBtn);
@@ -3730,6 +3806,7 @@ void applyLanguageChange(AppState& app, nomi::AppLanguage newLang) {
     // Reset cached dynamic labels so syncUiFromStatus refreshes them in the new language
     app.lastBtnMuteText.clear();
     app.lastBtnSetupInstallText.clear();
+    app.lastBtnSetupVbRepairText.clear();
     app.lastBannerWatchAppError.clear();
     app.lastWifiPairStatusText.clear();
     app.lastBtnWifiRotateText.clear();
@@ -3739,6 +3816,7 @@ void applyLanguageChange(AppState& app, nomi::AppLanguage newLang) {
     app.sensorDirty.reset();
     app.trayTooltip.clear();
 
+    syncHotkeyActionButtons(app);
     syncUiFromStatus(app, true);
     if (app.hwnd) {
         InvalidateRect(app.hwnd, nullptr, TRUE);
@@ -4679,6 +4757,8 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                        isWindowOrChildFocused(app->edWifiPairCode, focused)) {
                 applyWifiPairingCodeFromUi(*app);
                 syncUiFromStatus(*app, true);
+            } else if (isWindowOrChildFocused(app->hkMute, focused)) {
+                applyMuteHotkeyFromUi(*app);
             }
             break;
         }
@@ -4950,6 +5030,11 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             break;
 
         case ID_BTN_SETUP_VB_REPAIR: {
+            if (app->vbCableRepairInProgress) {
+                break;
+            }
+            app->vbCableRepairInProgress = true;
+            syncVbCableRepairButton(*app);
             app->latestRequestedDeviceGen = app->engine.requestVbCableRepair();
             break;
         }

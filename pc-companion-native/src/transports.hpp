@@ -595,6 +595,9 @@ struct DeviceRefreshSnapshot {
     bool startEngine = false;
     bool wasVbCableFound = false;
     bool nowVbCableFound = false;
+    bool vbCableRepairAttempted = false;
+    int vbCableEndpointsRepaired = 0;
+    HRESULT vbCableRepairError = S_OK;
     std::vector<AudioDeviceInfo> outputs;
     std::vector<AudioDeviceInfo> loopbacks;
     std::vector<BtDeviceInfo> btDevices;
@@ -1470,20 +1473,31 @@ private:
         }
         const uint64_t latestGen = deviceRefreshGen_.load(std::memory_order_acquire);
         const bool shouldStart = pendingDeviceRefreshStartEngine_.exchange(false, std::memory_order_acq_rel);
-        runDeviceRefreshOnWorker(latestGen, shouldStart);
+        runDeviceRefreshOnWorker(latestGen, shouldStart, /*vbCableRepairAttempted=*/true, res.endpointsRepaired,
+                                 res.lastError);
     }
 
-    void runDeviceRefreshOnWorker(uint64_t generation, bool startEngine) {
+    void runDeviceRefreshOnWorker(uint64_t generation, bool startEngine, bool vbCableRepairAttempted = false,
+                                  int vbCableEndpointsRepaired = 0, HRESULT vbCableRepairError = S_OK) {
         DeviceRefreshSnapshot snap;
         snap.generation = generation;
         snap.startEngine = startEngine;
         snap.wasVbCableFound = vbCableFound_.load(std::memory_order_acquire);
+        snap.vbCableRepairAttempted = vbCableRepairAttempted;
+        snap.vbCableEndpointsRepaired = vbCableEndpointsRepaired;
+        snap.vbCableRepairError = vbCableRepairError;
         refreshDevices(snap.outputs, snap.loopbacks, snap.btDevices);
         snap.nowVbCableFound = vbCableFound_.load(std::memory_order_acquire);
         snap.netAdapters = listLocalIpv4Adapters();
         {
             std::lock_guard<std::mutex> lk(deviceSnapshotMtx_);
             if (generation >= latestDeviceSnapshot_.generation) {
+                if (hasDeviceSnapshot_ && latestDeviceSnapshot_.vbCableRepairAttempted &&
+                    !snap.vbCableRepairAttempted) {
+                    snap.vbCableRepairAttempted = true;
+                    snap.vbCableEndpointsRepaired = latestDeviceSnapshot_.vbCableEndpointsRepaired;
+                    snap.vbCableRepairError = latestDeviceSnapshot_.vbCableRepairError;
+                }
                 latestDeviceSnapshot_ = std::move(snap);
                 hasDeviceSnapshot_ = true;
             }

@@ -625,7 +625,8 @@ enum class HotkeyCaptureAction : int {
     Clear = 3,
     UnsupportedKey = 4,
     InvalidNeedsModifier = 5,
-    Accept = 6
+    Accept = 6,
+    Commit = 7
 };
 
 inline HotkeyCaptureAction classifyHotkeyCaptureKey(uint32_t vk, uint32_t modifiers, HotkeyBinding& outBinding) {
@@ -640,7 +641,10 @@ inline HotkeyCaptureAction classifyHotkeyCaptureKey(uint32_t vk, uint32_t modifi
         return HotkeyCaptureAction::PassThrough;
     }
 
-    // Esc cancels editing; bare Backspace / Delete clears the shortcut.
+    // Bare Enter commits the staged shortcut; Esc cancels; bare Backspace / Delete clears.
+    if (vk == 0x0Du && mods == 0u) {
+        return HotkeyCaptureAction::Commit;
+    }
     if (vk == 0x1Bu && mods == 0u) {
         return HotkeyCaptureAction::Cancel;
     }
