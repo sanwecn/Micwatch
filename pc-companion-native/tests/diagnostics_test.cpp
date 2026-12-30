@@ -126,6 +126,81 @@ void testHresultAndReportFormatting() {
     std::printf("[PASS] testHresultAndReportFormatting\n");
 }
 
+void testVbCableHealthReportFormatting() {
+    // 1. Healthy VB-Cable with both Console and Communications default capture
+    {
+        nomi::DiagReportContext ctx;
+        ctx.mode = nomi::ModePref::Usb;
+        ctx.vbcableFound = true;
+        ctx.vbCableHealth.probed = true;
+        ctx.vbCableHealth.inputFound = true;
+        ctx.vbCableHealth.inputActive = true;
+        ctx.vbCableHealth.inputMuted = false;
+        ctx.vbCableHealth.inputVolumeKnown = true;
+        ctx.vbCableHealth.inputVolumeScalar = 1.0f;
+        ctx.vbCableHealth.outputFound = true;
+        ctx.vbCableHealth.outputActive = true;
+        ctx.vbCableHealth.outputMuted = false;
+        ctx.vbCableHealth.outputVolumeKnown = true;
+        ctx.vbCableHealth.outputVolumeScalar = 0.85f;
+        ctx.vbCableHealth.outputIsDefaultConsole = true;
+        ctx.vbCableHealth.outputIsDefaultComm = true;
+        ctx.vbCableHealth.status = nomi::classifyVbCableHealth(ctx.vbCableHealth);
+
+        std::wstring report = nomi::formatDiagnosticReport(ctx, {});
+        assert(report.find(L"Virtual Mic Health: Healthy") != std::wstring::npos);
+        assert(report.find(L"CABLE Input: Active, Muted=No, Volume=100%") != std::wstring::npos);
+        assert(report.find(L"CABLE Output: Active, Muted=No, Volume=85%, DefaultCapture=Console+Communications") !=
+               std::wstring::npos);
+    }
+
+    // 2. CABLE Input muted at 0% and CABLE Output disabled
+    {
+        nomi::DiagReportContext ctx;
+        ctx.vbcableFound = true;
+        ctx.vbCableHealth.probed = true;
+        ctx.vbCableHealth.inputFound = true;
+        ctx.vbCableHealth.inputActive = true;
+        ctx.vbCableHealth.inputMuted = true;
+        ctx.vbCableHealth.inputVolumeKnown = true;
+        ctx.vbCableHealth.inputVolumeScalar = 0.0f;
+        ctx.vbCableHealth.outputFound = true;
+        ctx.vbCableHealth.outputActive = false;
+        ctx.vbCableHealth.status = nomi::classifyVbCableHealth(ctx.vbCableHealth);
+
+        std::wstring report = nomi::formatDiagnosticReport(ctx, {});
+        assert(report.find(L"Virtual Mic Health: CABLE Input Muted or Low Volume") != std::wstring::npos);
+        assert(report.find(L"CABLE Input: Active, Muted=Yes, Volume=0%") != std::wstring::npos);
+        assert(report.find(L"CABLE Output: Disabled, Muted=Unknown, Volume=Unknown, DefaultCapture=No") !=
+               std::wstring::npos);
+    }
+
+    // 3. CABLE Output active and audible, but not default capture device
+    {
+        nomi::DiagReportContext ctx;
+        ctx.vbcableFound = true;
+        ctx.vbCableHealth.probed = true;
+        ctx.vbCableHealth.inputFound = true;
+        ctx.vbCableHealth.inputActive = true;
+        ctx.vbCableHealth.inputVolumeKnown = true;
+        ctx.vbCableHealth.inputVolumeScalar = 0.9f;
+        ctx.vbCableHealth.outputFound = true;
+        ctx.vbCableHealth.outputActive = true;
+        ctx.vbCableHealth.outputVolumeKnown = true;
+        ctx.vbCableHealth.outputVolumeScalar = 0.75f;
+        ctx.vbCableHealth.outputIsDefaultConsole = false;
+        ctx.vbCableHealth.outputIsDefaultComm = false;
+        ctx.vbCableHealth.status = nomi::classifyVbCableHealth(ctx.vbCableHealth);
+
+        std::wstring report = nomi::formatDiagnosticReport(ctx, {});
+        assert(report.find(L"Virtual Mic Health: CABLE Output Not Default Capture Device") != std::wstring::npos);
+        assert(report.find(L"CABLE Input: Active, Muted=No, Volume=90%") != std::wstring::npos);
+        assert(report.find(L"CABLE Output: Active, Muted=No, Volume=75%, DefaultCapture=No") != std::wstring::npos);
+    }
+
+    std::printf("[PASS] testVbCableHealthReportFormatting\n");
+}
+
 } // namespace
 
 int main() {
@@ -134,6 +209,7 @@ int main() {
     testActiveErrorSetAndClear();
     testThreadSafety();
     testHresultAndReportFormatting();
+    testVbCableHealthReportFormatting();
     std::printf("ALL DIAGNOSTICS TESTS PASSED\n");
     return 0;
 }

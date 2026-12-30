@@ -3,6 +3,7 @@
 #include <windows.h>
 #include <mmdeviceapi.h>
 #include <audioclient.h>
+#include <endpointvolume.h>
 #include <avrt.h>
 #include <functiondiscoverykeys_devpkey.h>
 #include <ksmedia.h>
@@ -100,8 +101,8 @@ public:
 
     HRESULT STDMETHODCALLTYPE OnDefaultDeviceChanged(EDataFlow flow, ERole /*role*/,
                                                      LPCWSTR /*pwstrDefaultDeviceId*/) override {
-        if (flow == eRender) {
-            notify();
+        if (flow == eRender || flow == eCapture) {
+            notify(flow == eRender);
         }
         return S_OK;
     }
@@ -111,14 +112,16 @@ public:
     }
 
 private:
-    void notify() {
+    void notify(bool wakeMonitor = true) {
         HWND target = hwnd_.load(std::memory_order_acquire);
         if (target && msg_ != 0) {
             PostMessageW(target, msg_, 0, 0);
         }
-        HANDLE monEvt = monitorWakeEvent_.load(std::memory_order_acquire);
-        if (monEvt) {
-            SetEvent(monEvt);
+        if (wakeMonitor) {
+            HANDLE monEvt = monitorWakeEvent_.load(std::memory_order_acquire);
+            if (monEvt) {
+                SetEvent(monEvt);
+            }
         }
     }
 
@@ -164,11 +167,44 @@ public:
 
     void setDiagnostics(DiagRingBuffer* diag) { diag_.store(diag, std::memory_order_release); }
 
+    struct VbCableRepairResult {
+        int endpointsInspected = 0;
+        int endpointsRepaired = 0;
+        HRESULT lastError = S_OK;
+    };
+
+    static void probeEndpointVolume(IMMDevice* dev, bool& outMuted, bool& outVolumeKnown, float& outVolumeScalar) {
+        outMuted = false;
+        outVolumeKnown = false;
+        outVolumeScalar = 1.0f;
+        if (!dev) return;
+
+        IAudioEndpointVolume* epVol = nullptr;
+        if (SUCCEEDED(
+                dev->Activate(__uuidof(IAudioEndpointVolume), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(&epVol))) &&
+            epVol) {
+            BOOL muted = FALSE;
+            float scalar = 1.0f;
+            bool gotMute = SUCCEEDED(epVol->GetMute(&muted));
+            bool gotVol = SUCCEEDED(epVol->GetMasterVolumeLevelScalar(&scalar));
+            if (gotMute) {
+                outMuted = (muted != FALSE);
+            }
+            if (gotVol) {
+                outVolumeScalar = std::clamp(scalar, 0.0f, 1.0f);
+            }
+            outVolumeKnown = gotMute || gotVol;
+            epVol->Release();
+        }
+    }
+
     void enumerateDevices(std::vector<AudioDeviceInfo>& outOutputs, std::vector<AudioDeviceInfo>& outLoopbacks,
-                          bool& outVbCableFound) {
+                          bool& outVbCableFound, VbCableHealth* outHealth = nullptr) {
         outOutputs.clear();
         outLoopbacks.clear();
         outVbCableFound = false;
+        VbCableHealth health;
+        health.probed = true;
 
         HRESULT hrCo = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
         bool didInit = SUCCEEDED(hrCo);
@@ -178,6 +214,8 @@ public:
                                     reinterpret_cast<void**>(&enumerator))) ||
             !enumerator) {
             if (didInit) CoUninitialize();
+            health.status = classifyVbCableHealth(health);
+            if (outHealth) *outHealth = health;
             return;
         }
 
@@ -186,6 +224,20 @@ public:
         if (SUCCEEDED(enumerator->GetDefaultAudioEndpoint(eRender, eConsole, &defDev)) && defDev) {
             defaultRenderId = getDeviceIdString(defDev);
             defDev->Release();
+        }
+
+        std::wstring defaultCaptureConsoleId;
+        IMMDevice* defCapConsole = nullptr;
+        if (SUCCEEDED(enumerator->GetDefaultAudioEndpoint(eCapture, eConsole, &defCapConsole)) && defCapConsole) {
+            defaultCaptureConsoleId = getDeviceIdString(defCapConsole);
+            defCapConsole->Release();
+        }
+
+        std::wstring defaultCaptureCommId;
+        IMMDevice* defCapComm = nullptr;
+        if (SUCCEEDED(enumerator->GetDefaultAudioEndpoint(eCapture, eCommunications, &defCapComm)) && defCapComm) {
+            defaultCaptureCommId = getDeviceIdString(defCapComm);
+            defCapComm->Release();
         }
 
         IMMDeviceCollection* col = nullptr;
@@ -205,6 +257,11 @@ public:
                     containsInsensitive(info.name, L"cable input") || containsInsensitive(info.name, L"vb-audio");
                 if (containsInsensitive(info.name, L"cable input")) {
                     outVbCableFound = true;
+                    if (!health.inputActive) {
+                        health.inputFound = true;
+                        health.inputActive = true;
+                        probeEndpointVolume(dev, health.inputMuted, health.inputVolumeKnown, health.inputVolumeScalar);
+                    }
                 }
 
                 outOutputs.push_back(info);
@@ -217,8 +274,145 @@ public:
             col->Release();
         }
 
+        if (!health.inputActive) {
+            IMMDeviceCollection* disabledRenderCol = nullptr;
+            if (SUCCEEDED(enumerator->EnumAudioEndpoints(eRender, DEVICE_STATE_DISABLED, &disabledRenderCol)) &&
+                disabledRenderCol) {
+                UINT count = 0;
+                disabledRenderCol->GetCount(&count);
+                for (UINT i = 0; i < count; ++i) {
+                    IMMDevice* dev = nullptr;
+                    if (FAILED(disabledRenderCol->Item(i, &dev)) || !dev) continue;
+                    std::wstring name = getDeviceFriendlyName(dev);
+                    dev->Release();
+                    if (containsInsensitive(name, L"cable input")) {
+                        health.inputFound = true;
+                        health.inputActive = false;
+                        break;
+                    }
+                }
+                disabledRenderCol->Release();
+            }
+        }
+
+        IMMDeviceCollection* capCol = nullptr;
+        if (SUCCEEDED(enumerator->EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE | DEVICE_STATE_DISABLED, &capCol)) &&
+            capCol) {
+            UINT count = 0;
+            capCol->GetCount(&count);
+            for (UINT i = 0; i < count; ++i) {
+                IMMDevice* dev = nullptr;
+                if (FAILED(capCol->Item(i, &dev)) || !dev) continue;
+
+                std::wstring name = getDeviceFriendlyName(dev);
+                if (containsInsensitive(name, L"cable output")) {
+                    DWORD devState = 0;
+                    bool isActive = SUCCEEDED(dev->GetState(&devState)) && (devState == DEVICE_STATE_ACTIVE);
+                    if (!health.outputFound || (!health.outputActive && isActive)) {
+                        std::wstring id = getDeviceIdString(dev);
+                        health.outputFound = true;
+                        health.outputActive = isActive;
+                        health.outputIsDefaultConsole =
+                            isActive && !defaultCaptureConsoleId.empty() && (id == defaultCaptureConsoleId);
+                        health.outputIsDefaultComm =
+                            isActive && !defaultCaptureCommId.empty() && (id == defaultCaptureCommId);
+                        if (isActive) {
+                            probeEndpointVolume(dev, health.outputMuted, health.outputVolumeKnown,
+                                                health.outputVolumeScalar);
+                        } else {
+                            health.outputMuted = false;
+                            health.outputVolumeKnown = false;
+                            health.outputVolumeScalar = 1.0f;
+                        }
+                    }
+                }
+                dev->Release();
+            }
+            capCol->Release();
+        }
+
         enumerator->Release();
         if (didInit) CoUninitialize();
+
+        health.status = classifyVbCableHealth(health);
+        if (outHealth) *outHealth = health;
+    }
+
+    // Explicit user-triggered repair: unmutes VB-Cable endpoints and restores near-zero volume to 100%.
+    // Never called automatically in the background and isolated from the real-time WASAPI render thread.
+    VbCableRepairResult repairVbCableEndpoints() {
+        VbCableRepairResult result;
+
+        HRESULT hrCo = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        bool didInit = SUCCEEDED(hrCo);
+
+        IMMDeviceEnumerator* enumerator = nullptr;
+        HRESULT hrEnum = CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
+                                          __uuidof(IMMDeviceEnumerator), reinterpret_cast<void**>(&enumerator));
+        if (FAILED(hrEnum) || !enumerator) {
+            result.lastError = FAILED(hrEnum) ? hrEnum : E_FAIL;
+            if (didInit) CoUninitialize();
+            return result;
+        }
+
+        auto repairFlow = [&](EDataFlow flow, const wchar_t* needle) {
+            IMMDeviceCollection* col = nullptr;
+            HRESULT hrCol = enumerator->EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE, &col);
+            if (FAILED(hrCol) || !col) {
+                if (FAILED(hrCol)) result.lastError = hrCol;
+                return;
+            }
+            UINT count = 0;
+            col->GetCount(&count);
+            for (UINT i = 0; i < count; ++i) {
+                IMMDevice* dev = nullptr;
+                if (FAILED(col->Item(i, &dev)) || !dev) continue;
+                std::wstring name = getDeviceFriendlyName(dev);
+                if (containsInsensitive(name, needle)) {
+                    ++result.endpointsInspected;
+                    IAudioEndpointVolume* epVol = nullptr;
+                    HRESULT hrAct = dev->Activate(__uuidof(IAudioEndpointVolume), CLSCTX_ALL, nullptr,
+                                                  reinterpret_cast<void**>(&epVol));
+                    if (SUCCEEDED(hrAct) && epVol) {
+                        bool modified = false;
+                        BOOL muted = FALSE;
+                        if (SUCCEEDED(epVol->GetMute(&muted)) && muted != FALSE) {
+                            HRESULT hrMute = epVol->SetMute(FALSE, nullptr);
+                            if (SUCCEEDED(hrMute)) {
+                                modified = true;
+                            } else {
+                                result.lastError = hrMute;
+                            }
+                        }
+                        float scalar = 1.0f;
+                        if (SUCCEEDED(epVol->GetMasterVolumeLevelScalar(&scalar)) &&
+                            scalar < kVbCableLowVolumeThreshold) {
+                            HRESULT hrVol = epVol->SetMasterVolumeLevelScalar(1.0f, nullptr);
+                            if (SUCCEEDED(hrVol)) {
+                                modified = true;
+                            } else {
+                                result.lastError = hrVol;
+                            }
+                        }
+                        if (modified) {
+                            ++result.endpointsRepaired;
+                        }
+                        epVol->Release();
+                    } else if (FAILED(hrAct)) {
+                        result.lastError = hrAct;
+                    }
+                }
+                dev->Release();
+            }
+            col->Release();
+        };
+
+        repairFlow(eRender, L"cable input");
+        repairFlow(eCapture, L"cable output");
+
+        enumerator->Release();
+        if (didInit) CoUninitialize();
+        return result;
     }
 
     void start(const std::wstring& outputDeviceId) {

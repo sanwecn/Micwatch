@@ -36,6 +36,8 @@ struct WindowLayout {
     bool showBanner = false;
     bool bannerCollapsed = false;
     bool showBannerVbCable = false;
+    bool showBannerVbRepair = false;
+    bool showBannerSoundSettings = false;
     bool showBannerAdb = false;
     bool showBt = false;
     bool showWifi = false;
@@ -57,6 +59,8 @@ struct WindowLayout {
     UiRect btnSetupToggle;
     UiRect btnSetupRecheck;
     UiRect btnSetupVbCable;
+    UiRect btnSetupVbRepair;
+    UiRect btnSetupSoundSettings;
     UiRect btnSetupAdb;
     UiRect btnSetupWifi;
 
@@ -189,6 +193,8 @@ inline WindowLayout computeWindowLayout(ModePref mode, bool duplexActive,
     lo.showBanner = banner.visible;
     lo.bannerCollapsed = banner.visible && banner.collapsed;
     lo.showBannerVbCable = banner.visible && !banner.collapsed && banner.needVbCable;
+    lo.showBannerVbRepair = banner.visible && !banner.collapsed && banner.needVbRepair;
+    lo.showBannerSoundSettings = banner.visible && !banner.collapsed && banner.needSoundSettings;
     lo.showBannerAdb = banner.visible && !banner.collapsed && banner.needAdb;
     lo.showBt = shouldShowBluetoothRow(mode);
     lo.showWifi = shouldShowWifiControls(mode);
@@ -214,6 +220,16 @@ inline WindowLayout computeWindowLayout(ModePref mode, bool duplexActive,
         int rowY = lo.bannerTop + kSetupBannerHeaderHeight;
         if (lo.showBannerVbCable) {
             lo.btnSetupVbCable = {364, rowY + 10, 100, 26};
+            rowY += kSetupBannerRowHeight;
+        } else if (lo.showBannerVbRepair || lo.showBannerSoundSettings) {
+            if (lo.showBannerVbRepair && lo.showBannerSoundSettings) {
+                lo.btnSetupVbRepair = {310, rowY + 10, 74, 26};
+                lo.btnSetupSoundSettings = {390, rowY + 10, 74, 26};
+            } else if (lo.showBannerVbRepair) {
+                lo.btnSetupVbRepair = {364, rowY + 10, 100, 26};
+            } else {
+                lo.btnSetupSoundSettings = {364, rowY + 10, 100, 26};
+            }
             rowY += kSetupBannerRowHeight;
         }
         if (lo.showBannerAdb) {
@@ -335,7 +351,7 @@ inline bool shouldDefaultBannerCollapsed(ModePref mode, bool duplexActive, const
         return false;
     }
     const SetupBannerState expanded =
-        computeSetupBannerState(mode, !banner.needVbCable, banner.needAdb, /*collapsed=*/false);
+        computeSetupBannerState(mode, !banner.needVbCable, banner.needAdb, /*collapsed=*/false, banner.vbCableHealth);
     const WindowLayout expandedLayout =
         computeWindowLayout(mode, duplexActive, expanded, localMonitorEnabled, wifiPaired, showWifiMismatch);
     return expandedLayout.clientHeight > maxClientHeight;
@@ -801,6 +817,20 @@ inline StatusFooterDisplay resolveStatusFooter(const EngineStatus& st, const std
     }
     if (!st.vbcableFound) {
         return {StatusFooterTone::Warning, L"提示: 未安装 VB-Cable，当前已手动输出到物理设备"};
+    }
+    switch (st.vbCableHealth.status) {
+    case VbCableHealthStatus::MissingDriver:
+        return {StatusFooterTone::Warning, L"提示: 未检测到可用的 VB-Cable 虚拟声卡"};
+    case VbCableHealthStatus::InputMutedOrLowVolume:
+        return {StatusFooterTone::Warning, L"警告: CABLE Input 已静音或音量过低，请点击下方「一键修复」"};
+    case VbCableHealthStatus::OutputDisabledOrMissing:
+        return {StatusFooterTone::Warning, L"警告: CABLE Output 录音设备已禁用或缺失，请在声音设置中启用"};
+    case VbCableHealthStatus::OutputMutedOrLowVolume:
+        return {StatusFooterTone::Warning, L"警告: CABLE Output 录音设备已静音或音量过低，请点击下方「一键修复」"};
+    case VbCableHealthStatus::OutputNotDefault:
+        return {StatusFooterTone::Warning, L"提示: CABLE Output 非系统默认麦克风，可在语音软件单独选择或设为默认"};
+    case VbCableHealthStatus::Healthy:
+        break;
     }
     return {StatusFooterTone::Subtle, L"虚拟麦克风已就绪"};
 }

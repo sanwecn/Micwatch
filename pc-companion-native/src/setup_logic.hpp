@@ -21,12 +21,17 @@ constexpr wchar_t kOutputPausedPlaceholder[] = L"(未安装 VB-Cable，输出已
 
 struct SetupBannerState {
     bool needVbCable = false;
+    bool needVbRepair = false;
+    bool needSoundSettings = false;
+    VbCableHealthStatus vbCableHealth = VbCableHealthStatus::Healthy;
     bool needAdb = false;
     int missingCount = 0;
     bool visible = false;
     bool collapsed = false;
     int bannerHeight = 0;
     int layoutOffsetY = 0;
+
+    bool hasVbCableRow() const { return needVbCable || needVbRepair || needSoundSettings; }
 
     bool operator==(const SetupBannerState& other) const = default;
 };
@@ -36,11 +41,31 @@ inline bool modeRequiresAdb(ModePref mode) {
 }
 
 inline SetupBannerState computeSetupBannerState(ModePref mode, bool vbCableFound, bool adbMissing,
-                                                bool collapsed = false) {
+                                                bool collapsed = false,
+                                                VbCableHealthStatus vbHealth = VbCableHealthStatus::Healthy) {
     SetupBannerState st;
-    st.needVbCable = !vbCableFound;
+    if (!vbCableFound || vbHealth == VbCableHealthStatus::MissingDriver) {
+        st.needVbCable = true;
+        st.vbCableHealth = VbCableHealthStatus::MissingDriver;
+    } else {
+        st.vbCableHealth = vbHealth;
+        switch (vbHealth) {
+        case VbCableHealthStatus::InputMutedOrLowVolume:
+        case VbCableHealthStatus::OutputMutedOrLowVolume:
+            st.needVbRepair = true;
+            st.needSoundSettings = true;
+            break;
+        case VbCableHealthStatus::OutputDisabledOrMissing:
+        case VbCableHealthStatus::OutputNotDefault:
+            st.needSoundSettings = true;
+            break;
+        case VbCableHealthStatus::Healthy:
+        case VbCableHealthStatus::MissingDriver:
+            break;
+        }
+    }
     st.needAdb = adbMissing && modeRequiresAdb(mode);
-    st.missingCount = (st.needVbCable ? 1 : 0) + (st.needAdb ? 1 : 0);
+    st.missingCount = (st.hasVbCableRow() ? 1 : 0) + (st.needAdb ? 1 : 0);
     st.visible = (st.missingCount > 0);
     if (st.visible) {
         st.collapsed = collapsed;

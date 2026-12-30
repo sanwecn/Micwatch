@@ -226,9 +226,42 @@ private:
     std::vector<RateLimitEntry> rateLimits_;
 };
 
+inline const wchar_t* vbCableHealthStatusLabel(VbCableHealthStatus status) {
+    switch (status) {
+    case VbCableHealthStatus::Healthy:
+        return L"Healthy";
+    case VbCableHealthStatus::MissingDriver:
+        return L"Missing Driver";
+    case VbCableHealthStatus::InputMutedOrLowVolume:
+        return L"CABLE Input Muted or Low Volume";
+    case VbCableHealthStatus::OutputDisabledOrMissing:
+        return L"CABLE Output Disabled or Missing";
+    case VbCableHealthStatus::OutputMutedOrLowVolume:
+        return L"CABLE Output Muted or Low Volume";
+    case VbCableHealthStatus::OutputNotDefault:
+        return L"CABLE Output Not Default Capture Device";
+    }
+    return L"Unknown";
+}
+
+inline std::wstring formatEndpointVolumePct(bool known, float scalar) {
+    if (!known) return L"Unknown";
+    float clamped = std::clamp(scalar, 0.0f, 1.0f);
+    int pct = static_cast<int>(clamped * 100.0f + 0.5f);
+    return std::to_wstring(pct) + L"%";
+}
+
+inline const wchar_t* formatDefaultCaptureRole(bool isConsole, bool isComm) {
+    if (isConsole && isComm) return L"Console+Communications";
+    if (isConsole) return L"Console";
+    if (isComm) return L"Communications";
+    return L"No";
+}
+
 struct DiagReportContext {
     ModePref mode = ModePref::Auto;
     bool vbcableFound = false;
+    VbCableHealth vbCableHealth;
     std::wstring outputDeviceName;
     std::wstring loopbackDeviceName;
     bool connected = false;
@@ -252,6 +285,21 @@ inline std::wstring formatDiagnosticReport(const DiagReportContext& ctx, const s
     line(L"Generated: " + formatLocalTimestampNow());
     line(L"App Mode: " + std::wstring(diagModePrefLabel(ctx.mode)));
     line(L"VB-Cable Detected: " + std::wstring(ctx.vbcableFound ? L"Yes" : L"No"));
+    if (ctx.vbCableHealth.probed) {
+        const auto& h = ctx.vbCableHealth;
+        const wchar_t* inState = h.inputActive ? L"Active" : (h.inputFound ? L"Disabled" : L"Missing");
+        const wchar_t* outState = h.outputActive ? L"Active" : (h.outputFound ? L"Disabled" : L"Missing");
+        const wchar_t* inMuted = h.inputVolumeKnown ? (h.inputMuted ? L"Yes" : L"No") : L"Unknown";
+        const wchar_t* outMuted = h.outputVolumeKnown ? (h.outputMuted ? L"Yes" : L"No") : L"Unknown";
+        line(L"Virtual Mic Health: " + std::wstring(vbCableHealthStatusLabel(h.status)));
+        line(L"CABLE Input: " + std::wstring(inState) + L", Muted=" + inMuted + L", Volume=" +
+             formatEndpointVolumePct(h.inputVolumeKnown, h.inputVolumeScalar));
+        line(L"CABLE Output: " + std::wstring(outState) + L", Muted=" + outMuted + L", Volume=" +
+             formatEndpointVolumePct(h.outputVolumeKnown, h.outputVolumeScalar) + L", DefaultCapture=" +
+             formatDefaultCaptureRole(h.outputIsDefaultConsole, h.outputIsDefaultComm));
+    } else {
+        line(L"Virtual Mic Health: Not Probed");
+    }
     line(L"Selected Output Device: " + (ctx.outputDeviceName.empty() ? L"(None)" : ctx.outputDeviceName));
     line(L"Selected Loopback Device: " + (ctx.loopbackDeviceName.empty() ? L"(None)" : ctx.loopbackDeviceName));
     line(L"Transport State: " + std::wstring(ctx.connected ? L"Connected" : L"Disconnected") + L" (" +

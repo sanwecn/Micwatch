@@ -88,6 +88,8 @@ enum ControlIds : int {
     ID_BTN_WIFI_PAIR_REFRESH = 134,
     ID_BTN_WIFI_PAIR_CONFIRM = 135,
     ID_BTN_WIFI_MISMATCH_USB = 136,
+    ID_BTN_SETUP_VB_REPAIR = 137,
+    ID_BTN_SETUP_SOUND_SETTINGS = 138,
     ID_TRAY_SHOW = 201,
     ID_TRAY_MUTE = 202,
     ID_TRAY_EXIT = 203,
@@ -912,8 +914,8 @@ struct AppState {
     std::vector<ControlMeta> controls;
 
     // Setup banner buttons
-    HWND btnSetupToggle = nullptr, btnSetupRecheck = nullptr, btnSetupVbCable = nullptr, btnSetupAdb = nullptr,
-         btnSetupWifi = nullptr;
+    HWND btnSetupToggle = nullptr, btnSetupRecheck = nullptr, btnSetupVbCable = nullptr, btnSetupVbRepair = nullptr,
+         btnSetupSoundSettings = nullptr, btnSetupAdb = nullptr, btnSetupWifi = nullptr;
 
     // Mode controls
     HWND lblModeTitle = nullptr;
@@ -1439,6 +1441,7 @@ void exportDiagnosticsReport(AppState& app) {
     nomi::DiagReportContext ctx;
     ctx.mode = app.config.mode;
     ctx.vbcableFound = st.vbcableFound;
+    ctx.vbCableHealth = st.vbCableHealth;
     ctx.outputDeviceName = findDeviceNameById(app.outputs, app.activeOutputId);
     ctx.loopbackDeviceName =
         app.activeLoopbackId.empty() ? L"(System Default)" : findDeviceNameById(app.loopbacks, app.activeLoopbackId);
@@ -1600,7 +1603,8 @@ void applyAdaptiveLayout(AppState& app, bool force = false, const RECT* dpiSugge
     const int maxClientH = nomi::computeMaxClientHeightLogical(workArea.bottom - workArea.top, nonClientH, app.dpi);
 
     const nomi::SetupBannerState expandedBanner =
-        nomi::computeSetupBannerState(app.config.mode, app.lastStatus.vbcableFound, app.lastStatus.adbMissing, false);
+        nomi::computeSetupBannerState(app.config.mode, app.lastStatus.vbcableFound, app.lastStatus.adbMissing, false,
+                                      app.lastStatus.vbCableHealth.status);
     if (!expandedBanner.visible) {
         app.bannerCollapseUserOverride = false;
         app.bannerCollapsed = false;
@@ -1608,8 +1612,9 @@ void applyAdaptiveLayout(AppState& app, bool force = false, const RECT* dpiSugge
         app.bannerCollapsed = nomi::shouldDefaultBannerCollapsed(app.config.mode, duplex, expandedBanner, maxClientH,
                                                                  monitorEnabled, wifiPaired, wifiMismatch);
     }
-    const nomi::SetupBannerState nextBanner = nomi::computeSetupBannerState(
-        app.config.mode, app.lastStatus.vbcableFound, app.lastStatus.adbMissing, app.bannerCollapsed);
+    const nomi::SetupBannerState nextBanner =
+        nomi::computeSetupBannerState(app.config.mode, app.lastStatus.vbcableFound, app.lastStatus.adbMissing,
+                                      app.bannerCollapsed, app.lastStatus.vbCableHealth.status);
 
     bool usbPresentChanged = nextBanner.needAdb && (app.lastStatus.usbHardwarePresent != app.lastBannerUsbPresent);
     bool dpiChanged = (app.layoutDpi != app.dpi);
@@ -1663,6 +1668,12 @@ void applyAdaptiveLayout(AppState& app, bool force = false, const RECT* dpiSugge
         }
         if (!layout.showBannerVbCable) {
             hidingFocused = hidingFocused || isWindowOrChildFocused(app.btnSetupVbCable, focused);
+        }
+        if (!layout.showBannerVbRepair) {
+            hidingFocused = hidingFocused || isWindowOrChildFocused(app.btnSetupVbRepair, focused);
+        }
+        if (!layout.showBannerSoundSettings) {
+            hidingFocused = hidingFocused || isWindowOrChildFocused(app.btnSetupSoundSettings, focused);
         }
         if (!layout.showBannerAdb) {
             hidingFocused = hidingFocused || isWindowOrChildFocused(app.btnSetupAdb, focused) ||
@@ -1737,6 +1748,8 @@ void applyAdaptiveLayout(AppState& app, bool force = false, const RECT* dpiSugge
     place(app.btnSetupToggle, layout.btnSetupToggle, layout.showBanner);
     place(app.btnSetupRecheck, layout.btnSetupRecheck, layout.showBanner);
     place(app.btnSetupVbCable, layout.btnSetupVbCable, layout.showBannerVbCable);
+    place(app.btnSetupVbRepair, layout.btnSetupVbRepair, layout.showBannerVbRepair);
+    place(app.btnSetupSoundSettings, layout.btnSetupSoundSettings, layout.showBannerSoundSettings);
     place(app.btnSetupAdb, layout.btnSetupAdb, layout.showBannerAdb);
     place(app.btnSetupWifi, layout.btnSetupWifi, layout.showBannerAdb);
 
@@ -2171,6 +2184,7 @@ void restoreFromTray(AppState& app) {
     ShowWindow(app.hwnd, SW_RESTORE);
     SetForegroundWindow(app.hwnd);
     applyUiTimerAction(app, action);
+    populateDeviceCombos(app, false);
     app.headerDirty.reset();
     InvalidateRect(app.hwnd, nullptr, FALSE);
 }
@@ -2562,14 +2576,47 @@ void drawSetupBanner(HDC hdc, const RECT& rc, AppState& app) {
     };
 
     int rowY = hdrH;
-    if (app.bannerState.needVbCable) {
-        drawTaggedLine(left + scaleDpi(12, dpi), rowY + scaleDpi(6, dpi), scaleDpi(356, dpi), L"VB-Cable 虚拟声卡 · ",
-                       L"未安装", L" (必需)");
+    if (app.bannerState.hasVbCableRow()) {
+        const bool twoButtons = app.bannerState.needVbRepair && app.bannerState.needSoundSettings;
+        const int maxTextX = scaleDpi(twoButtons ? 304 : 356, dpi);
+        const wchar_t* prefix = L"VB-Cable 虚拟麦 · ";
+        const wchar_t* highlight = L"未安装";
+        const wchar_t* suffix = L"";
+        const wchar_t* subText = L"避免手表音频直通电脑扬声器产生啸叫";
+
+        switch (app.bannerState.vbCableHealth) {
+        case nomi::VbCableHealthStatus::MissingDriver:
+            prefix = L"VB-Cable 虚拟声卡 · ";
+            highlight = L"未安装";
+            suffix = L" (必需)";
+            subText = L"避免手表音频直通电脑扬声器产生啸叫";
+            break;
+        case nomi::VbCableHealthStatus::InputMutedOrLowVolume:
+            highlight = L"CABLE Input 静音/音量过低";
+            subText = L"当前静音或音量接近 0%，点击一键修复恢复至 100%";
+            break;
+        case nomi::VbCableHealthStatus::OutputDisabledOrMissing:
+            highlight = L"CABLE Output 已禁用或缺失";
+            subText = L"请在 Windows 声音设置 -> 录制中启用 CABLE Output";
+            break;
+        case nomi::VbCableHealthStatus::OutputMutedOrLowVolume:
+            highlight = L"CABLE Output 静音/音量过低";
+            subText = L"录音端点静音或音量接近 0%，点击一键修复恢复至 100%";
+            break;
+        case nomi::VbCableHealthStatus::OutputNotDefault:
+            highlight = L"未设为默认麦克风";
+            suffix = L" (提示)";
+            subText = L"若语音软件未单独选择 CABLE Output，请在声音设置中设为默认";
+            break;
+        case nomi::VbCableHealthStatus::Healthy:
+            break;
+        }
+
+        drawTaggedLine(left + scaleDpi(12, dpi), rowY + scaleDpi(6, dpi), maxTextX, prefix, highlight, suffix);
         SelectObject(mem, app.hFontSmall);
         SetTextColor(mem, static_cast<COLORREF>(theme.subText));
-        RECT rSub{left + scaleDpi(12, dpi), rowY + scaleDpi(25, dpi), scaleDpi(356, dpi), rowY + scaleDpi(42, dpi)};
-        DrawTextW(mem, L"避免手表音频直通电脑扬声器产生啸叫", -1, &rSub,
-                  DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        RECT rSub{left + scaleDpi(12, dpi), rowY + scaleDpi(25, dpi), maxTextX, rowY + scaleDpi(42, dpi)};
+        DrawTextW(mem, subText, -1, &rSub, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
         rowY += rowH;
     }
 
@@ -2647,6 +2694,10 @@ void createUiControls(HWND hwnd, AppState& app) {
         mkButton(ID_BTN_SETUP_RECHECK, L"重新检测", WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON, FontKind::Small);
     app.btnSetupVbCable =
         mkButton(ID_BTN_SETUP_VBCABLE, L"下载 VB-Cable", WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON, FontKind::Small);
+    app.btnSetupVbRepair =
+        mkButton(ID_BTN_SETUP_VB_REPAIR, L"一键修复", WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON, FontKind::Small);
+    app.btnSetupSoundSettings =
+        mkButton(ID_BTN_SETUP_SOUND_SETTINGS, L"声音设置", WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON, FontKind::Small);
     app.btnSetupAdb = mkButton(ID_BTN_SETUP_ADB, L"获取 ADB", WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON, FontKind::Small);
     app.btnSetupWifi =
         mkButton(ID_BTN_SETUP_WIFI, L"改用 Wi-Fi", WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON, FontKind::Small);
@@ -3448,6 +3499,8 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     }
                     break;
                 case ID_BTN_SETUP_VBCABLE:
+                case ID_BTN_SETUP_VB_REPAIR:
+                case ID_BTN_SETUP_SOUND_SETTINGS:
                 case ID_BTN_SETUP_ADB:
                 case ID_BTN_SETUP_WIFI:
                     if (cd->dwDrawStage == CDDS_PREPAINT) {
@@ -3520,6 +3573,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 const nomi::UiTimerAction action = app->uiTimer.onSizeRestoredOrMaximized();
                 if (action.syncFullUi) {
                     syncUiFromStatus(*app, true);
+                    populateDeviceCombos(*app, false);
                 }
                 applyUiTimerAction(*app, action);
             }
@@ -3844,6 +3898,21 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         case ID_BTN_SETUP_VBCABLE:
             ShellExecuteW(hwnd, L"open", kVbCableDownloadUrl, nullptr, nullptr, SW_SHOWNORMAL);
             break;
+
+        case ID_BTN_SETUP_VB_REPAIR: {
+            app->engine.repairVbCableEndpoints();
+            populateDeviceCombos(*app, false);
+            syncUiFromStatus(*app, true);
+            break;
+        }
+
+        case ID_BTN_SETUP_SOUND_SETTINGS: {
+            HINSTANCE res = ShellExecuteW(hwnd, L"open", L"ms-settings:sound", nullptr, nullptr, SW_SHOWNORMAL);
+            if (reinterpret_cast<INT_PTR>(res) <= 32) {
+                ShellExecuteW(hwnd, L"open", L"mmsys.cpl", nullptr, nullptr, SW_SHOWNORMAL);
+            }
+            break;
+        }
 
         case ID_BTN_SETUP_ADB:
             ShellExecuteW(hwnd, L"open", kAdbDownloadUrl, nullptr, nullptr, SW_SHOWNORMAL);

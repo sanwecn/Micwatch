@@ -74,6 +74,12 @@ void verifyLayoutGeometry(nomi::ModePref mode, bool duplexActive,
     if (lo.showBannerVbCable) {
         visible.push_back({"btnSetupVbCable", lo.btnSetupVbCable});
     }
+    if (lo.showBannerVbRepair) {
+        visible.push_back({"btnSetupVbRepair", lo.btnSetupVbRepair});
+    }
+    if (lo.showBannerSoundSettings) {
+        visible.push_back({"btnSetupSoundSettings", lo.btnSetupSoundSettings});
+    }
     if (lo.showBannerAdb) {
         visible.push_back({"btnSetupAdb", lo.btnSetupAdb});
         visible.push_back({"btnSetupWifi", lo.btnSetupWifi});
@@ -204,13 +210,21 @@ void testModeVisibilityAndLayout() {
         auto bVb = nomi::computeSetupBannerState(m, false, false);
         auto bBoth = nomi::computeSetupBannerState(m, false, true);
         auto bCollapsed = nomi::computeSetupBannerState(m, false, true, /*collapsed=*/true);
+        auto bRepair =
+            nomi::computeSetupBannerState(m, true, true, false, nomi::VbCableHealthStatus::InputMutedOrLowVolume);
+        auto bSoundOnly =
+            nomi::computeSetupBannerState(m, true, true, false, nomi::VbCableHealthStatus::OutputDisabledOrMissing);
         for (bool wifiPaired : {false, true}) {
             verifyLayoutGeometry(m, false, bVb, false, wifiPaired);
             verifyLayoutGeometry(m, false, bBoth, false, wifiPaired);
             verifyLayoutGeometry(m, false, bCollapsed, false, wifiPaired);
+            verifyLayoutGeometry(m, false, bRepair, false, wifiPaired);
+            verifyLayoutGeometry(m, false, bSoundOnly, false, wifiPaired);
             if (m == nomi::ModePref::Auto || m == nomi::ModePref::Wifi) {
                 verifyLayoutGeometry(m, true, bBoth, false, wifiPaired);
                 verifyLayoutGeometry(m, true, bCollapsed, false, wifiPaired);
+                verifyLayoutGeometry(m, true, bRepair, false, wifiPaired);
+                verifyLayoutGeometry(m, true, bSoundOnly, false, wifiPaired);
             }
         }
     }

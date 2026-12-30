@@ -660,11 +660,33 @@ public:
     void refreshDevices(std::vector<AudioDeviceInfo>& outputs, std::vector<AudioDeviceInfo>& loopbacks,
                         std::vector<BtDeviceInfo>& btDevices) {
         bool vbCableFound = false;
-        audio_.enumerateDevices(outputs, loopbacks, vbCableFound);
+        VbCableHealth health;
+        audio_.enumerateDevices(outputs, loopbacks, vbCableFound, &health);
         btDevices = listPairedBluetoothDevices();
-        if (vbCableFound_.exchange(vbCableFound) != vbCableFound) {
+        bool healthChanged = false;
+        {
+            std::lock_guard<std::mutex> lk(statusMtx_);
+            if (vbCableHealth_ != health) {
+                vbCableHealth_ = health;
+                healthChanged = true;
+            }
+        }
+        bool foundChanged = (vbCableFound_.exchange(vbCableFound) != vbCableFound);
+        if (foundChanged || healthChanged) {
             notifyStateChanged();
         }
+    }
+
+    WasapiAudioSystem::VbCableRepairResult repairVbCableEndpoints() {
+        auto res = audio_.repairVbCableEndpoints();
+        if (res.endpointsRepaired > 0) {
+            diag_.record(DiagSeverity::Info, L"WASAPI_VBCABLE", L"VBCABLE_REPAIRED",
+                         L"Repaired " + std::to_wstring(res.endpointsRepaired) + L" endpoint(s)");
+        } else if (FAILED(res.lastError)) {
+            diag_.record(DiagSeverity::Warn, L"WASAPI_VBCABLE", L"VBCABLE_REPAIR_FAIL",
+                         L"hr=" + formatHresultHex(static_cast<uint32_t>(res.lastError)));
+        }
+        return res;
     }
 
     uint64_t requestDeviceRefresh(bool startEngine = false) {
@@ -1090,6 +1112,10 @@ public:
     EngineStatus getStatus() {
         EngineStatus st;
         st.vbcableFound = vbCableFound_.load();
+        {
+            std::lock_guard<std::mutex> lk(statusMtx_);
+            st.vbCableHealth = vbCableHealth_;
+        }
         st.adbReachable = adbReachable_.load();
         st.adbMissing = adbMissing_.load();
         st.usbHardwarePresent = usbHardwarePresent_.load();
@@ -3659,6 +3685,7 @@ private:
     std::string wifiBindIp_;
 
     std::mutex statusMtx_;
+    VbCableHealth vbCableHealth_;
     std::vector<std::string> usbSerials_;
     std::string activeUsbSerial_;
     std::string lastGoodWatchSerial_;
