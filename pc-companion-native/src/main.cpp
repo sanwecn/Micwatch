@@ -139,13 +139,6 @@ enum ControlIds : int {
     ID_TRAY_LAB_TEST_ALERT = 216
 };
 
-template <typename Fn> Fn getProcAddressTyped(HMODULE mod, const char* name) {
-    if (!mod) return nullptr;
-    FARPROC raw = GetProcAddress(mod, name);
-    if (!raw) return nullptr;
-    return reinterpret_cast<Fn>(reinterpret_cast<void*>(raw));
-}
-
 template <size_t N> void copyWideTrunc(wchar_t (&dst)[N], const wchar_t* src) {
     if (!src) {
         dst[0] = L'\0';
@@ -200,7 +193,7 @@ bool isWindows10Build1903OrLater() {
     HMODULE hNtdll = GetModuleHandleW(L"ntdll.dll");
     if (!hNtdll) return false;
     using FnRtlGetVersion = LONG(WINAPI*)(OSVERSIONINFOW*);
-    auto pRtlGetVersion = getProcAddressTyped<FnRtlGetVersion>(hNtdll, "RtlGetVersion");
+    auto pRtlGetVersion = nomi::getProcAddressTyped<FnRtlGetVersion>(hNtdll, "RtlGetVersion");
     if (!pRtlGetVersion) return false;
     OSVERSIONINFOW osvi{};
     osvi.dwOSVersionInfoSize = sizeof(osvi);
@@ -243,8 +236,8 @@ void setAppDarkMode(bool enableDark, bool isStartup) {
 
     using FnSetPreferredAppMode = int(WINAPI*)(int);
     using FnFlushMenuThemes = void(WINAPI*)();
-    auto pSetPreferredAppMode = getProcAddressTyped<FnSetPreferredAppMode>(hUxTheme, MAKEINTRESOURCEA(135));
-    auto pFlushMenuThemes = getProcAddressTyped<FnFlushMenuThemes>(hUxTheme, MAKEINTRESOURCEA(136));
+    auto pSetPreferredAppMode = nomi::getProcAddressTyped<FnSetPreferredAppMode>(hUxTheme, MAKEINTRESOURCEA(135));
+    auto pFlushMenuThemes = nomi::getProcAddressTyped<FnFlushMenuThemes>(hUxTheme, MAKEINTRESOURCEA(136));
     if (pSetPreferredAppMode) {
         pSetPreferredAppMode(enableDark ? 2 : 0); // 2 = ForceDark, 0 = Default
     }
@@ -265,7 +258,7 @@ void applyWindowDarkMode(HWND hwnd, bool enableDark) {
     HMODULE hUxTheme = GetModuleHandleW(L"uxtheme.dll");
     if (!hUxTheme) return;
     using FnAllowDarkModeForWindow = BOOL(WINAPI*)(HWND, BOOL);
-    auto pAllow = getProcAddressTyped<FnAllowDarkModeForWindow>(hUxTheme, MAKEINTRESOURCEA(133));
+    auto pAllow = nomi::getProcAddressTyped<FnAllowDarkModeForWindow>(hUxTheme, MAKEINTRESOURCEA(133));
     if (pAllow) {
         pAllow(hwnd, dark);
     }

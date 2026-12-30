@@ -16,6 +16,8 @@ public class AudioBridgeDspTest {
         testPostScaleEdgeCases();
         testZeroAndNegativeSamples();
         testLittleEndianPackingAndOffset();
+        testMultiFrameContinuityNormalizedEquivalence();
+        testComputeSpkRms();
         System.out.println("AudioBridgeDspTest: all " + TestSupport.passedCount() + " assertions passed.");
     }
 
@@ -230,5 +232,221 @@ public class AudioBridgeDspTest {
         // Second sample saturates to -32767 = 0x8001 -> LE bytes [0x01, 0x80]
         TestSupport.assertEquals("sample 1 lo byte", 0x01, dst[offset + 2] & 0xFF);
         TestSupport.assertEquals("sample 1 hi byte", 0x80, dst[offset + 3] & 0xFF);
+    }
+
+    private static final class NormalizedDspReference {
+        private final float hpAlpha;
+        private final float noiseFloorDownAlpha;
+        private final float noiseFloorUpAlpha;
+        private final short[] tanhLut;
+        private float hpPrevIn = 0f;
+        private float hpPrevOut = 0f;
+        private float agcEnv = 0.005f;
+        private float ambientNoiseFloor = 0.0008f;
+
+        NormalizedDspReference(AudioBridgeService svc) {
+            this.hpAlpha = ((Float) TestSupport.getField(svc, "hpAlpha")).floatValue();
+            this.noiseFloorDownAlpha = ((Float) TestSupport.getField(svc, "noiseFloorDownAlpha")).floatValue();
+            this.noiseFloorUpAlpha = ((Float) TestSupport.getField(svc, "noiseFloorUpAlpha")).floatValue();
+            this.tanhLut = (short[]) TestSupport.getField(svc, "TANH_LUT");
+        }
+
+        float process(short[] src, int samples, byte[] dst, int dstOffset, float baseGain, float postScale) {
+            if (samples <= 0) return 0f;
+            float[] hpBuf = new float[samples];
+            float prevIn = hpPrevIn;
+            float prevOut = hpPrevOut;
+            float rawSumSq = 0f;
+            final float inv32768 = 1.0f / 32768.0f;
+
+            for (int s = 0; s < samples; s++) {
+                float raw = src[s] * inv32768;
+                float hp = hpAlpha * (prevOut + raw - prevIn);
+                prevIn = raw;
+                prevOut = hp;
+                hpBuf[s] = hp;
+                rawSumSq += hp * hp;
+            }
+            hpPrevIn = prevIn;
+            hpPrevOut = prevOut;
+
+            float rawRms = (float) Math.sqrt(rawSumSq / samples);
+            if (rawRms > agcEnv) {
+                agcEnv += (rawRms - agcEnv) * 0.45f;
+            } else if (rawRms > 0.0008f) {
+                agcEnv += (rawRms - agcEnv) * 0.03f;
+            }
+
+            float targetGain = 0.18f / Math.max(0.0022f, agcEnv);
+            float maxAllowed = Math.min(55.0f, baseGain * 1.8f);
+            float minAllowed = Math.max(2.0f, baseGain * 0.25f);
+            float effGain = Math.max(minAllowed, Math.min(maxAllowed, targetGain));
+            if (rawRms < 0.0005f) {
+                effGain = Math.min(effGain, baseGain * 0.5f);
+            }
+
+            if (rawRms < ambientNoiseFloor) {
+                ambientNoiseFloor += (rawRms - ambientNoiseFloor) * noiseFloorDownAlpha;
+            } else {
+                ambientNoiseFloor += (rawRms - ambientNoiseFloor) * noiseFloorUpAlpha;
+            }
+            if (ambientNoiseFloor < 0.0003f) ambientNoiseFloor = 0.0003f;
+            else if (ambientNoiseFloor > 0.015f) ambientNoiseFloor = 0.015f;
+
+            final float lutGain = effGain * (1024.0f / 3.0f);
+            final float lutMid = 1024.5f;
+            int o = dstOffset;
+            for (int s = 0; s < samples; s++) {
+                int idx = Math.max(0, Math.min(2048, (int) (hpBuf[s] * lutGain + lutMid)));
+                int outS;
+                if (postScale == 1.0f) {
+                    outS = tanhLut[idx];
+                } else {
+                    outS = (int) (tanhLut[idx] * postScale);
+                    if (outS > 32767) outS = 32767;
+                    else if (outS < -32768) outS = -32768;
+                }
+                dst[o++] = (byte) (outS & 0xFF);
+                dst[o++] = (byte) ((outS >> 8) & 0xFF);
+            }
+
+            float snrGate = Math.max(0.0016f, ambientNoiseFloor * 2.3f + 0.0008f);
+            float excess = rawRms - snrGate;
+            if (excess <= 0f) return 0f;
+            float span = Math.max(0.012f, ambientNoiseFloor * 8.0f);
+            return Math.min(1.0f, (float) Math.sqrt(excess / span));
+        }
+    }
+
+    private static void verifyMultiFrameEquivalence(int sampleRate, int frameMs, int samples) throws Exception {
+        AudioBridgeService svc = newResetService(sampleRate, frameMs);
+        NormalizedDspReference ref = new NormalizedDspReference(svc);
+
+        short[] src = new short[samples];
+        byte[] actualDst = new byte[samples * 2];
+        byte[] refDst = new byte[samples * 2];
+        int maxDiff = 0;
+
+        final int totalFrames = 12;
+        for (int frame = 0; frame < totalFrames; frame++) {
+            float postScale = 1.0f;
+            if (frame == 7 || frame == 8) postScale = 0.5f;
+            else if (frame == 9) postScale = 1.25f;
+
+            for (int i = 0; i < samples; i++) {
+                int globalIdx = frame * samples + i;
+                double t = (double) globalIdx / sampleRate;
+                double val;
+                if (frame == 0) {
+                    val = 0.0;
+                } else if (frame <= 3) {
+                    // Quiet multi-tone with DC bias to exercise HPF state continuity
+                    val = 1200.0 + 900.0 * Math.sin(2.0 * Math.PI * 300.0 * t)
+                            + 450.0 * Math.sin(2.0 * Math.PI * 1100.0 * t);
+                } else if (frame <= 6) {
+                    // Loud saturating signal including full-scale extremes
+                    val = 30000.0 * Math.sin(2.0 * Math.PI * 800.0 * t)
+                            + 4000.0 * Math.cos(2.0 * Math.PI * 2400.0 * t);
+                } else if (frame <= 9) {
+                    val = 12000.0 * Math.sin(2.0 * Math.PI * 500.0 * t) - 600.0;
+                } else {
+                    // Decaying tail
+                    double decay = Math.exp(-3.0 * (frame - 9));
+                    val = 2000.0 * decay * Math.sin(2.0 * Math.PI * 440.0 * t);
+                }
+                long rounded = Math.round(val);
+                if (rounded > 32767) rounded = 32767;
+                else if (rounded < -32768) rounded = -32768;
+                src[i] = (short) rounded;
+            }
+
+            float actualVis = svc.processShortsToLeBytes(
+                    src, samples, actualDst, 0, AudioBridgeService.DEFAULT_MIC_GAIN, postScale);
+            float refVis = ref.process(
+                    src, samples, refDst, 0, AudioBridgeService.DEFAULT_MIC_GAIN, postScale);
+
+            TestSupport.assertFloatNear(
+                    "multi-frame visual energy (" + samples + " samples, frame " + frame + ")",
+                    refVis, actualVis, 1e-6f);
+
+            for (int i = 0; i < samples; i++) {
+                short actual = readLeShort(actualDst, i * 2);
+                short expected = readLeShort(refDst, i * 2);
+                int diff = Math.abs(actual - expected);
+                if (diff > maxDiff) maxDiff = diff;
+            }
+        }
+        TestSupport.assertEquals(
+                "multi-frame max PCM16 LSB diff (" + samples + " samples)", 0, maxDiff);
+    }
+
+    private static void testMultiFrameContinuityNormalizedEquivalence() throws Exception {
+        verifyMultiFrameEquivalence(Protocol.SR_WIFI, Protocol.WIRELESS_FRAME_MS, 320);
+        verifyMultiFrameEquivalence(Protocol.SR_USB, Protocol.USB_FRAME_MS, 480);
+    }
+
+    private static void writeLeShort(byte[] buf, int offset, short value) {
+        buf[offset] = (byte) (value & 0xFF);
+        buf[offset + 1] = (byte) ((value >> 8) & 0xFF);
+    }
+
+    private static void testComputeSpkRms() {
+        AudioBridgeService svc = new AudioBridgeService();
+
+        // Silence
+        byte[] silence = new byte[640];
+        TestSupport.assertFloatNear("computeSpkRms silence", 0.0f, svc.computeSpkRms(silence, 0, silence.length), 0.0f);
+
+        // Full-scale -32768 (320 samples)
+        byte[] fullNeg = new byte[640];
+        for (int i = 0; i < 320; i++) {
+            writeLeShort(fullNeg, i * 2, Short.MIN_VALUE);
+        }
+        TestSupport.assertFloatNear("computeSpkRms full-scale -32768", 1.0f,
+                svc.computeSpkRms(fullNeg, 0, fullNeg.length), 1e-6f);
+
+        // Full-scale +32767 (320 samples)
+        byte[] fullPos = new byte[640];
+        for (int i = 0; i < 320; i++) {
+            writeLeShort(fullPos, i * 2, Short.MAX_VALUE);
+        }
+        TestSupport.assertFloatNear("computeSpkRms full-scale +32767", 32767.0f / 32768.0f,
+                svc.computeSpkRms(fullPos, 0, fullPos.length), 1e-6f);
+
+        // Non-zero offset with loud guard bytes before and after
+        byte[] sliced = new byte[24];
+        Arrays.fill(sliced, (byte) 0x7F);
+        writeLeShort(sliced, 6, (short) 16384);
+        writeLeShort(sliced, 8, (short) -16384);
+        TestSupport.assertFloatNear("computeSpkRms non-zero offset", 0.5f,
+                svc.computeSpkRms(sliced, 6, 4), 1e-6f);
+
+        // len <= 1 returns 0f without reading out of bounds
+        TestSupport.assertFloatNear("computeSpkRms len=0", 0.0f, svc.computeSpkRms(fullNeg, 0, 0), 0.0f);
+        TestSupport.assertFloatNear("computeSpkRms len=1", 0.0f, svc.computeSpkRms(fullNeg, 0, 1), 0.0f);
+        TestSupport.assertFloatNear("computeSpkRms len=-4", 0.0f, svc.computeSpkRms(fullNeg, 0, -4), 0.0f);
+
+        // Odd byte length ignores trailing single byte
+        byte[] oddBuf = new byte[5];
+        writeLeShort(oddBuf, 0, (short) 16384);
+        writeLeShort(oddBuf, 2, (short) -16384);
+        oddBuf[4] = (byte) 0x7F;
+        TestSupport.assertFloatNear("computeSpkRms odd len=5", 0.5f,
+                svc.computeSpkRms(oddBuf, 0, oddBuf.length), 1e-6f);
+
+        // Mixed 320-sample waveform vs double normalized reference
+        byte[] mixed = new byte[640];
+        double refSumSq = 0.0;
+        for (int i = 0; i < 320; i++) {
+            short sample = (short) Math.round(
+                    Math.sin(2.0 * Math.PI * 650.0 * i / 16000.0) * 24000.0
+                            + Math.cos(2.0 * Math.PI * 1900.0 * i / 16000.0) * 6000.0);
+            writeLeShort(mixed, i * 2, sample);
+            double norm = sample / 32768.0;
+            refSumSq += norm * norm;
+        }
+        float expectedMixed = (float) Math.sqrt(refSumSq / 320.0);
+        TestSupport.assertFloatNear("computeSpkRms mixed 320-sample waveform", expectedMixed,
+                svc.computeSpkRms(mixed, 0, mixed.length), 1e-6f);
     }
 }
