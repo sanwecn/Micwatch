@@ -4650,7 +4650,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     const nomi::DisplayPowerState nextState = nomi::displayPowerStateFromWindowsDword(rawState);
                     const nomi::DisplayPowerState prevState = app->presenceWakePolicy.displayState();
                     app->presenceWakePolicy.onDisplayStateChanged(nextState, GetTickCount64());
-                    if (nextState != prevState && app->engine.diagnosticsPtr()) {
+                    if (nextState != prevState) {
                         app->engine.diagnosticsPtr()->record(nomi::DiagSeverity::Info, L"POWER", L"DISPLAY_STATE",
                                                              L"state=" + std::to_wstring(rawState));
                     }
@@ -4669,12 +4669,10 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             const nomi::PresenceWakeDecision decision = app->presenceWakePolicy.evaluate(GetTickCount64());
             const bool wokeDisplay = (decision == nomi::PresenceWakeDecision::WakeDisplay);
             app->engine.recordPresenceWakeOutcome(wokeDisplay);
-            if (app->engine.diagnosticsPtr()) {
-                std::wstring detail = L"reason=" + std::wstring(nomi::presenceReasonToWide(reason)) + L" base=" +
-                                      std::to_wstring(baseLux) + L"lux cur=" + std::to_wstring(curLux) +
-                                      L"lux action=" + std::wstring(nomi::presenceDecisionToWide(decision));
-                app->engine.diagnosticsPtr()->record(nomi::DiagSeverity::Info, L"PRESENCE", L"PRESENCE_WAKE", detail);
-            }
+            std::wstring detail = L"reason=" + std::wstring(nomi::presenceReasonToWide(reason)) + L" base=" +
+                                  std::to_wstring(baseLux) + L"lux cur=" + std::to_wstring(curLux) + L"lux action=" +
+                                  std::wstring(nomi::presenceDecisionToWide(decision));
+            app->engine.diagnosticsPtr()->record(nomi::DiagSeverity::Info, L"PRESENCE", L"PRESENCE_WAKE", detail);
             if (wokeDisplay) {
                 wakeWindowsDisplay();
             }

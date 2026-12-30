@@ -190,7 +190,7 @@ inline std::string formatUtcTimestampNow() {
 #else
     gmtime_r(&tt, &tmUtc);
 #endif
-    char buf[32]{};
+    char buf[80]{};
     std::snprintf(buf, sizeof(buf), "%04d-%02d-%02dT%02d:%02d:%02dZ", tmUtc.tm_year + 1900, tmUtc.tm_mon + 1,
                   tmUtc.tm_mday, tmUtc.tm_hour, tmUtc.tm_min, tmUtc.tm_sec);
     return std::string(buf);
@@ -198,8 +198,8 @@ inline std::string formatUtcTimestampNow() {
 
 inline std::string formatFixed1(float value) {
     if (!std::isfinite(value)) value = 0.0f;
-    char buf[32]{};
-    std::snprintf(buf, sizeof(buf), "%.1f", static_cast<double>(value));
+    char buf[48]{};
+    std::snprintf(buf, sizeof(buf), "%.1f", static_cast<double>(std::clamp(value, -1e9f, 1e9f)));
     return std::string(buf);
 }
 
