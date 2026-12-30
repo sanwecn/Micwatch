@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace nomi {
 
@@ -197,6 +198,14 @@ struct BtDeviceInfo {
     uint64_t btAddr = 0;
 };
 
+struct UsbDeviceInfo {
+    std::string serial;
+    std::string model;
+    bool isWatch = false;
+
+    bool operator==(const UsbDeviceInfo& other) const = default;
+};
+
 struct NetAdapterInfo {
     std::wstring name;
     std::wstring ip;
@@ -324,6 +333,7 @@ struct EngineStatus {
     bool adbMissing = false;
     bool usbHardwarePresent = false;
     bool hasOnlineUsbDevice = false;
+    std::vector<UsbDeviceInfo> usbDevices;
     bool watchAppMissing = false;
     bool watchAppInstalling = false;
     std::wstring watchAppInstallError;

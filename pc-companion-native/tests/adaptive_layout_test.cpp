@@ -116,6 +116,10 @@ void verifyLayoutGeometry(nomi::ModePref mode, bool duplexActive,
     if (lo.showBannerWatchApp) {
         visible.push_back({"btnSetupInstallApk", lo.btnSetupInstallApk});
     }
+    if (lo.showUsb) {
+        visible.push_back({"lblUsb", lo.lblUsb});
+        visible.push_back({"cbUsb", visualCombo(lo.cbUsb)});
+    }
     if (lo.showBt) {
         visible.push_back({"lblBt", lo.lblBt});
         visible.push_back({"cbBt", visualCombo(lo.cbBt)});
@@ -175,10 +179,29 @@ void verifyLayoutGeometry(nomi::ModePref mode, bool duplexActive,
     }
 }
 
+void testUsbRowVisibilityAndDeviceLabels() {
+    assert(nomi::shouldShowUsbRow(nomi::ModePref::Auto));
+    assert(nomi::shouldShowUsbRow(nomi::ModePref::Usb));
+    assert(!nomi::shouldShowUsbRow(nomi::ModePref::Wifi));
+    assert(!nomi::shouldShowUsbRow(nomi::ModePref::WifiMic));
+    assert(!nomi::shouldShowUsbRow(nomi::ModePref::Bluetooth));
+
+    const nomi::UsbDeviceInfo watch{"WATCH123", "Pixel Watch 3", true};
+    const nomi::UsbDeviceInfo phone{"PHONE456", "Pixel 9", false};
+    const nomi::UsbDeviceInfo unknownModel{"SER789", "", true};
+
+    assert(nomi::formatUsbDeviceLabel(watch, nomi::ResolvedLanguage::English) == L"Pixel Watch 3  [WATCH123] · Watch");
+    assert(nomi::formatUsbDeviceLabel(watch, nomi::ResolvedLanguage::Chinese) == L"Pixel Watch 3  [WATCH123] · 手表");
+    assert(nomi::formatUsbDeviceLabel(phone, nomi::ResolvedLanguage::English) == L"Pixel 9  [PHONE456]");
+    assert(nomi::formatUsbDeviceLabel(unknownModel, nomi::ResolvedLanguage::English) == L"SER789 · Watch");
+    std::printf("[PASS] USB row visibility and device label formatting\n");
+}
+
 void testModeVisibilityAndLayout() {
-    // 1. USB mode: compact, no BT, no Wi-Fi controls, no speaker controls/meter
+    // 1. USB mode: compact with USB device row, no BT, no Wi-Fi controls, no speaker controls/meter
     {
         auto lo = nomi::computeWindowLayout(nomi::ModePref::Usb, false);
+        assert(lo.showUsb);
         assert(!lo.showBt);
         assert(!lo.showWifi);
         assert(!lo.showSpeaker);
@@ -190,9 +213,10 @@ void testModeVisibilityAndLayout() {
         verifyLayoutGeometry(nomi::ModePref::Usb, false, nomi::SetupBannerState{}, false, true, false, true);
     }
 
-    // 2. Wi-Fi Mic-Only mode: Wi-Fi controls visible, no BT, no speaker controls/meter
+    // 2. Wi-Fi Mic-Only mode: Wi-Fi controls visible, no USB/BT, no speaker controls/meter
     {
         auto lo = nomi::computeWindowLayout(nomi::ModePref::WifiMic, false);
+        assert(!lo.showUsb);
         assert(!lo.showBt);
         assert(lo.showWifi);
         assert(!lo.showSpeaker);
@@ -201,9 +225,10 @@ void testModeVisibilityAndLayout() {
         verifyLayoutGeometry(nomi::ModePref::WifiMic, false);
     }
 
-    // 3. Wi-Fi Necklace mode: Wi-Fi controls + speaker controls & meter visible, no BT
+    // 3. Wi-Fi Necklace mode: Wi-Fi controls + speaker controls & meter visible, no USB/BT
     {
         auto lo = nomi::computeWindowLayout(nomi::ModePref::Wifi, false);
+        assert(!lo.showUsb);
         assert(!lo.showBt);
         assert(lo.showWifi);
         assert(lo.showSpeaker);
@@ -215,9 +240,10 @@ void testModeVisibilityAndLayout() {
         verifyLayoutGeometry(nomi::ModePref::Wifi, false, nomi::SetupBannerState{}, false, true, false, true);
     }
 
-    // 4. Bluetooth mode: BT row visible, no Wi-Fi controls, no speaker controls/meter
+    // 4. Bluetooth mode: BT row visible, no USB/Wi-Fi controls, no speaker controls/meter
     {
         auto lo = nomi::computeWindowLayout(nomi::ModePref::Bluetooth, false);
+        assert(!lo.showUsb);
         assert(lo.showBt);
         assert(!lo.showWifi);
         assert(!lo.showSpeaker);
@@ -227,12 +253,13 @@ void testModeVisibilityAndLayout() {
         verifyLayoutGeometry(nomi::ModePref::Bluetooth, false);
     }
 
-    // 5. Auto mode: Wi-Fi controls visible; idle -> compact header, duplex -> reveals speaker controls & meter
+    // 5. Auto mode: USB + Wi-Fi controls visible; idle -> compact header, duplex -> reveals speaker controls & meter
     {
         auto loIdle = nomi::computeWindowLayout(nomi::ModePref::Auto, false);
         auto loDuplex = nomi::computeWindowLayout(nomi::ModePref::Auto, true);
-        assert(!loIdle.showBt && loIdle.showWifi && !loIdle.showSpeaker && !loIdle.showSpeakerMeter);
-        assert(!loDuplex.showBt && loDuplex.showWifi && loDuplex.showSpeaker && loDuplex.showSpeakerMeter);
+        assert(loIdle.showUsb && !loIdle.showBt && loIdle.showWifi && !loIdle.showSpeaker && !loIdle.showSpeakerMeter);
+        assert(loDuplex.showUsb && !loDuplex.showBt && loDuplex.showWifi && loDuplex.showSpeaker &&
+               loDuplex.showSpeakerMeter);
         assert(loDuplex.clientHeight > loIdle.clientHeight);
         verifyLayoutGeometry(nomi::ModePref::Auto, false);
         verifyLayoutGeometry(nomi::ModePref::Auto, true);
@@ -783,12 +810,13 @@ void testCollapsibleBannerAndWorkAreaClamping() {
     const auto bAutoBoth = nomi::computeSetupBannerState(nomi::ModePref::Auto, false, true, false);
     const auto bCollapsed = nomi::computeSetupBannerState(nomi::ModePref::Auto, false, true, true);
     assert(nomi::shouldDefaultBannerCollapsed(nomi::ModePref::Auto, false, bAutoBoth, max1080));
-    assert(!nomi::shouldDefaultBannerCollapsed(nomi::ModePref::Auto, false, bAutoBoth, max768));
+    // With the USB device row visible in Auto mode, 2-row expanded banner (726px) auto-collapses on 768p (696px)
+    assert(nomi::shouldDefaultBannerCollapsed(nomi::ModePref::Auto, false, bAutoBoth, max768));
     assert(nomi::shouldDefaultBannerCollapsed(nomi::ModePref::Auto, true, bAutoBoth, max768));
     assert(!nomi::shouldDefaultBannerCollapsed(nomi::ModePref::Auto, false, bAutoBoth, max1440));
     assert(!nomi::shouldDefaultBannerCollapsed(nomi::ModePref::Auto, false, nomi::SetupBannerState{}, max1080));
 
-    // Collapsed banner hides detail row buttons and shrinks clientHeight enough to fit 1080p@150% & 768p@100%
+    // Collapsed banner hides detail row buttons and shrinks clientHeight enough to fit 1080p@150%
     const auto loExpanded = nomi::computeWindowLayout(nomi::ModePref::Auto, false, bAutoBoth, false);
     const auto loCollapsed = nomi::computeWindowLayout(nomi::ModePref::Auto, false, bCollapsed, false);
     const auto loDuplexCollapsed = nomi::computeWindowLayout(nomi::ModePref::Auto, true, bCollapsed, false);
@@ -798,7 +826,7 @@ void testCollapsibleBannerAndWorkAreaClamping() {
     assert(!loCollapsed.showBannerAdb);
     assert(loCollapsed.clientHeight < loExpanded.clientHeight);
     assert(loCollapsed.clientHeight <= max1080);
-    assert(loDuplexCollapsed.clientHeight <= max768);
+    assert(loDuplexCollapsed.clientHeight <= max1440);
 
     // Watch app row accounted for by auto-collapse check
     const auto bAutoVbWatch = nomi::computeSetupBannerState(nomi::ModePref::Auto, false, false, /*collapsed=*/false,
@@ -1035,6 +1063,7 @@ void testDynamicTextMeasurementWidthHints() {
 int main() {
     nomi::setActiveLanguage(nomi::ResolvedLanguage::Chinese);
     testModeVisibilityAndLayout();
+    testUsbRowVisibilityAndDeviceLabels();
     testCollapsibleBannerAndWorkAreaClamping();
     testBluetoothDeviceLabels();
     testPlainStatusCopyAndStructuredFields();

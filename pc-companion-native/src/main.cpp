@@ -125,6 +125,7 @@ enum ControlIds : int {
     ID_BTN_ROOM_EQ_CAL = 146,
     ID_BTN_ROOM_EQ_CANCEL = 147,
     ID_BTN_ROOM_EQ_RESET = 148,
+    ID_COMBO_USB = 149,
     ID_TRAY_SHOW = 201,
     ID_TRAY_MUTE = 202,
     ID_TRAY_EXIT = 203,
@@ -1204,6 +1205,11 @@ struct AppState {
     HWND lblModeTitle = nullptr;
     HWND lblLanguage = nullptr, cbLanguage = nullptr;
     HWND rbAuto = nullptr, rbUsb = nullptr, rbWifi = nullptr, rbWifiMic = nullptr, rbBt = nullptr;
+
+    // USB controls
+    HWND lblUsb = nullptr, cbUsb = nullptr;
+    std::vector<nomi::UsbDeviceInfo> usbDevices;
+    std::vector<std::wstring> usbComboSerials;
 
     // Bluetooth controls
     HWND lblBt = nullptr, cbBt = nullptr;
@@ -2417,6 +2423,10 @@ void applyAdaptiveLayout(AppState& app, bool force = false, const RECT* dpiSugge
         if (!layout.showBannerWatchApp) {
             hidingFocused = hidingFocused || isWindowOrChildFocused(app.btnSetupInstallApk, focused);
         }
+        if (!layout.showUsb) {
+            hidingFocused = hidingFocused || isWindowOrChildFocused(app.cbUsb, focused) ||
+                            isWindowOrChildFocused(app.lblUsb, focused);
+        }
         if (!layout.showBt) {
             hidingFocused = hidingFocused || isWindowOrChildFocused(app.cbBt, focused) ||
                             isWindowOrChildFocused(app.lblBt, focused);
@@ -2507,6 +2517,9 @@ void applyAdaptiveLayout(AppState& app, bool force = false, const RECT* dpiSugge
     place(app.rbWifi, layout.rbWifi, true);
     place(app.rbWifiMic, layout.rbWifiMic, true);
     place(app.rbBt, layout.rbBt, true);
+
+    place(app.lblUsb, layout.lblUsb, layout.showUsb);
+    place(app.cbUsb, layout.cbUsb, layout.showUsb);
 
     place(app.lblBt, layout.lblBt, layout.showBt);
     place(app.cbBt, layout.cbBt, layout.showBt);
@@ -2610,6 +2623,33 @@ void syncWifiKeyActionButtons(AppState& app, ULONGLONG nowMs) {
             InvalidateRect(app.btnWifiUnpair, nullptr, FALSE);
         }
     }
+}
+
+void populateUsbDeviceCombo(AppState& app, const std::wstring& preferredSerial) {
+    if (!app.cbUsb) return;
+    SendMessageW(app.cbUsb, CB_RESETCONTENT, 0, 0);
+    app.usbComboSerials.clear();
+    SendMessageW(app.cbUsb, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(nomi::tr(nomi::StrId::ComboUsbAuto)));
+    app.usbComboSerials.push_back(L"");
+
+    int selUsb = 0;
+    for (const auto& dev : app.usbDevices) {
+        const std::wstring wSerial = nomi::usbUtf8ToWidePortable(dev.serial);
+        const std::wstring label = nomi::formatUsbDeviceLabel(dev);
+        SendMessageW(app.cbUsb, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(label.c_str()));
+        app.usbComboSerials.push_back(wSerial);
+        if (!preferredSerial.empty() && wSerial == preferredSerial) {
+            selUsb = static_cast<int>(app.usbComboSerials.size()) - 1;
+        }
+    }
+    if (!preferredSerial.empty() && selUsb == 0) {
+        const std::wstring offlineLabel =
+            std::wstring(nomi::tr(nomi::StrId::ComboUsbSavedOfflinePrefix)) + preferredSerial + L"]";
+        SendMessageW(app.cbUsb, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(offlineLabel.c_str()));
+        app.usbComboSerials.push_back(preferredSerial);
+        selUsb = static_cast<int>(app.usbComboSerials.size()) - 1;
+    }
+    SendMessageW(app.cbUsb, CB_SETCURSEL, selUsb, 0);
 }
 
 void syncUiFromStatus(AppState& app, bool invalidateIfVisible) {
@@ -2794,6 +2834,10 @@ void syncUiFromStatus(AppState& app, bool invalidateIfVisible) {
         }
     }
 
+    if (st.usbDevices != app.usbDevices) {
+        app.usbDevices = st.usbDevices;
+        populateUsbDeviceCombo(app, app.config.usbSerial);
+    }
     // Inline Room Auto-EQ controls state
     const bool usbReady = (st.activeTransport == nomi::ActiveTransport::Usb);
     if (app.btnRoomEqCal) {
@@ -2940,6 +2984,7 @@ void applyPopulatedDeviceSnapshot(AppState& app, nomi::DeviceRefreshSnapshot& sn
     std::wstring btMac = (selBt >= 0) ? app.btDevices[selBt].macStr : L"";
 
     if (startEngine) {
+        app.engine.setUsbTargetSerial(nomi::wideToUtf8(app.config.usbSerial));
         if (selBt >= 0) {
             app.engine.setBluetoothTarget(btAddr, btMac);
         }
@@ -4205,6 +4250,11 @@ void createUiControls(HWND hwnd, AppState& app) {
 
     SendMessageW(getActiveModeRadio(app), BM_SETCHECK, BST_CHECKED, 0);
 
+    // USB device selector
+    app.lblUsb = mkLabel(nomi::tr(nomi::StrId::LblUsbDevice));
+    app.cbUsb = mkCombo(ID_COMBO_USB);
+    populateUsbDeviceCombo(app, app.config.usbSerial);
+
     // Bluetooth device selector
     app.lblBt = mkLabel(nomi::tr(nomi::StrId::LblBtDevice));
     app.cbBt = mkCombo(ID_COMBO_BT);
@@ -4386,6 +4436,12 @@ void applyLanguageChange(AppState& app, nomi::AppLanguage newLang) {
     setText(app.rbWifi, nomi::StrId::ModeWifi);
     setText(app.rbWifiMic, nomi::StrId::ModeWifiMic);
     setText(app.rbBt, nomi::StrId::ModeBt);
+
+    // USB section
+    setText(app.lblUsb, nomi::StrId::LblUsbDevice);
+    if (app.cbUsb) {
+        populateUsbDeviceCombo(app, app.config.usbSerial);
+    }
 
     // Bluetooth section
     setText(app.lblBt, nomi::StrId::LblBtDevice);
@@ -5577,6 +5633,19 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             }
             break;
 
+        case ID_COMBO_USB:
+            if (code == CBN_SELCHANGE) {
+                int sel = static_cast<int>(SendMessageW(app->cbUsb, CB_GETCURSEL, 0, 0));
+                if (sel >= 0 && static_cast<size_t>(sel) < app->usbComboSerials.size()) {
+                    const std::wstring& selectedSerial = app->usbComboSerials[sel];
+                    app->config.usbSerial = selectedSerial;
+                    app->engine.setUsbTargetSerial(nomi::wideToUtf8(selectedSerial));
+                    saveConfig(*app);
+                    syncUiFromStatus(*app, true);
+                }
+            }
+            break;
+
         case ID_COMBO_BT:
             if (code == CBN_SELCHANGE) {
                 int sel = static_cast<int>(SendMessageW(app->cbBt, CB_GETCURSEL, 0, 0));
@@ -5820,6 +5889,9 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             if (app->lastStatus.watchAppInstalling) {
                 break;
             }
+            const auto installTarget =
+                nomi::resolveApkInstallTarget(app->usbDevices, nomi::wideToUtf8(app->config.usbSerial));
+            if (installTarget.empty()) break;
             std::wstring apkPath;
             wchar_t exePath[MAX_PATH]{};
             if (GetModuleFileNameW(nullptr, exePath, MAX_PATH) > 0) {
@@ -5878,7 +5950,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 }
             }
             if (!apkPath.empty()) {
-                app->engine.installWatchApk(apkPath);
+                app->engine.installWatchApk(apkPath, installTarget);
                 syncUiFromStatus(*app, true);
             }
             break;

@@ -1,10 +1,14 @@
 #pragma once
 
+#include "protocol.hpp"
+
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <iterator>
 #include <mutex>
 #include <string>
 #include <utility>
@@ -721,6 +725,159 @@ probeAdbCandidatesParallel(const std::vector<std::string>& candidates, uint16_t 
     return probeAdbCandidatesParallel(candidates, adbPort, "tcp:" + std::to_string(watchTcpPort),
                                       std::forward<IsCancelledFn>(isCancelled), perDeviceTimeoutMs, maxConcurrency,
                                       postConnectTimeoutMs);
+}
+
+/**
+ * Returns true if the comma-separated `ro.build.characteristics` value contains
+ * the Wear OS `watch` token (case-insensitive, trimmed).
+ */
+inline bool isWearOsCharacteristics(const std::string& characteristics) {
+    size_t pos = 0;
+    while (pos <= characteristics.size()) {
+        size_t comma = characteristics.find(',', pos);
+        size_t end = (comma == std::string::npos) ? characteristics.size() : comma;
+        std::string token = characteristics.substr(pos, end - pos);
+        size_t first = 0;
+        while (first < token.size() && std::isspace(static_cast<unsigned char>(token[first]))) {
+            ++first;
+        }
+        size_t last = token.size();
+        while (last > first && std::isspace(static_cast<unsigned char>(token[last - 1]))) {
+            --last;
+        }
+        token = token.substr(first, last - first);
+        std::transform(token.begin(), token.end(), token.begin(),
+                       [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+        if (token == "watch") {
+            return true;
+        }
+        if (comma == std::string::npos) {
+            break;
+        }
+        pos = comma + 1;
+    }
+    return false;
+}
+
+/**
+ * Sanitizes an ADB `ro.product.model` output line by stripping control characters,
+ * trimming leading/trailing whitespace, and capping length.
+ */
+inline std::string sanitizeUsbModelName(const std::string& raw) {
+    constexpr size_t kMaxModelLen = 64u;
+    std::string cleaned;
+    cleaned.reserve(std::min<size_t>(raw.size(), kMaxModelLen));
+    for (unsigned char ch : raw) {
+        if (ch == '\r' || ch == '\n') {
+            if (!cleaned.empty()) {
+                break;
+            }
+            continue;
+        }
+        if (ch >= 0x20u && ch != 0x7Fu) {
+            cleaned.push_back(static_cast<char>(ch));
+            if (cleaned.size() >= kMaxModelLen) {
+                break;
+            }
+        }
+    }
+    size_t start = 0;
+    while (start < cleaned.size() && std::isspace(static_cast<unsigned char>(cleaned[start]))) {
+        ++start;
+    }
+    size_t end = cleaned.size();
+    while (end > start && std::isspace(static_cast<unsigned char>(cleaned[end - 1]))) {
+        --end;
+    }
+    return cleaned.substr(start, end - start);
+}
+
+struct UsbTargetResolution {
+    std::string serial;
+    bool matchedSaved = false;
+    bool isWatch = false;
+    bool savedOffline = false;
+};
+
+/**
+ * Pure USB target resolver:
+ * - If `savedSerial` is non-empty and online, selects it explicitly (even if not a Wear OS watch).
+ * - Otherwise (Auto mode, or `savedSerial` is offline), selects the first online Wear OS watch
+ *   (`isWatch == true`). Returns an empty serial if no watch is online in Auto mode so phones
+ *   do not trigger false `watchAppMissing` banners or accidental APK sideloading.
+ */
+inline UsbTargetResolution resolveUsbTarget(const std::vector<UsbDeviceInfo>& devices, const std::string& savedSerial) {
+    UsbTargetResolution out;
+    if (!savedSerial.empty()) {
+        auto it = std::find_if(devices.begin(), devices.end(),
+                               [&savedSerial](const UsbDeviceInfo& dev) { return dev.serial == savedSerial; });
+        if (it != devices.end()) {
+            out.serial = it->serial;
+            out.matchedSaved = true;
+            out.isWatch = it->isWatch;
+            return out;
+        }
+        out.savedOffline = true;
+    }
+    auto watchIt = std::find_if(devices.begin(), devices.end(), [](const UsbDeviceInfo& dev) { return dev.isWatch; });
+    if (watchIt != devices.end()) {
+        out.serial = watchIt->serial;
+        out.isWatch = true;
+    }
+    return out;
+}
+
+// Installation must never follow a fallback device when a selected watch goes offline.
+inline std::string resolveApkInstallTarget(const std::vector<UsbDeviceInfo>& devices, const std::string& saved) {
+    const auto target = resolveUsbTarget(devices, saved);
+    if (target.savedOffline || !target.isWatch) return {};
+    if (saved.empty() &&
+        std::count_if(devices.begin(), devices.end(), [](const UsbDeviceInfo& d) { return d.isWatch; }) != 1)
+        return {};
+    return target.serial;
+}
+
+/**
+ * Builds ordered USB stream probe candidates:
+ * - If `savedSerial` is non-empty and online, probes only `savedSerial`.
+ * - Otherwise (Auto or saved serial offline), prefers all online Wear OS watches (`isWatch == true`)
+ *   with `lastGoodSerial` promoted to index 0 if present. If no watches have been identified yet
+ *   (e.g. metadata probe still in flight on a single-watch setup), falls back to all online serials
+ *   with `lastGoodSerial` promoted to index 0.
+ */
+inline std::vector<std::string> buildUsbStreamCandidates(const std::vector<UsbDeviceInfo>& devices,
+                                                         const std::string& savedSerial,
+                                                         const std::string& lastGoodSerial) {
+    if (!savedSerial.empty() && std::any_of(devices.begin(), devices.end(), [&savedSerial](const UsbDeviceInfo& dev) {
+            return dev.serial == savedSerial;
+        })) {
+        return {savedSerial};
+    }
+
+    std::vector<std::string> watches;
+    watches.reserve(devices.size());
+    for (const auto& dev : devices) {
+        if (dev.isWatch) {
+            watches.push_back(dev.serial);
+        }
+    }
+
+    std::vector<std::string> candidates;
+    if (!watches.empty()) {
+        candidates = std::move(watches);
+    } else {
+        candidates.reserve(devices.size());
+        std::transform(devices.begin(), devices.end(), std::back_inserter(candidates),
+                       [](const UsbDeviceInfo& dev) { return dev.serial; });
+    }
+
+    if (!lastGoodSerial.empty()) {
+        auto it = std::find(candidates.begin(), candidates.end(), lastGoodSerial);
+        if (it != candidates.end() && it != candidates.begin()) {
+            std::rotate(candidates.begin(), it, it + 1);
+        }
+    }
+    return candidates;
 }
 
 } // namespace nomi

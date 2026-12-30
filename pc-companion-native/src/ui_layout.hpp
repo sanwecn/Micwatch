@@ -69,6 +69,7 @@ struct WindowLayout {
     bool showBannerSoundSettings = false;
     bool showBannerAdb = false;
     bool showBannerWatchApp = false;
+    bool showUsb = false;
     bool showBt = false;
     bool showWifi = false;
     bool showWifiPairedControls = false;
@@ -118,6 +119,10 @@ struct WindowLayout {
     UiRect rbWifi;
     UiRect rbWifiMic;
     UiRect rbBt;
+
+    // USB device section (USB and Auto modes)
+    UiRect lblUsb;
+    UiRect cbUsb;
 
     // Bluetooth section (Bluetooth mode only)
     UiRect lblBt;
@@ -180,6 +185,10 @@ struct WindowLayout {
     UiRect btnExportDiag;
     UiRect btnTray;
 };
+
+inline bool shouldShowUsbRow(ModePref mode) {
+    return mode == ModePref::Usb || mode == ModePref::Auto;
+}
 
 inline bool shouldShowBluetoothRow(ModePref mode) {
     return mode == ModePref::Bluetooth;
@@ -256,6 +265,7 @@ computeWindowLayout(ModePref mode, bool duplexActive, const SetupBannerState& ba
     lo.showBannerSoundSettings = banner.visible && !banner.collapsed && banner.needSoundSettings;
     lo.showBannerAdb = banner.visible && !banner.collapsed && banner.needAdb;
     lo.showBannerWatchApp = banner.visible && !banner.collapsed && banner.needWatchApp;
+    lo.showUsb = shouldShowUsbRow(mode);
     lo.showBt = shouldShowBluetoothRow(mode);
     lo.showWifi = shouldShowWifiControls(mode);
     lo.showWifiPairedControls = lo.showWifi && wifiPaired;
@@ -372,6 +382,13 @@ computeWindowLayout(ModePref mode, bool duplexActive, const SetupBannerState& ba
         }
     }
     y += 28;
+
+    // USB device row (USB / Auto)
+    if (lo.showUsb) {
+        lo.lblUsb = {18, y + 4, 96, 20};
+        lo.cbUsb = {118, y, 348, 200};
+        y += 30;
+    }
 
     // Bluetooth device row (Bluetooth mode only)
     if (lo.showBt) {
@@ -621,6 +638,70 @@ inline std::vector<std::wstring> formatBluetoothDeviceLabels(const std::vector<B
         }
     }
     return labels;
+}
+
+inline std::wstring usbUtf8ToWidePortable(const std::string& utf8) {
+    std::wstring out;
+    out.reserve(utf8.size());
+    size_t i = 0;
+    while (i < utf8.size()) {
+        unsigned char c = static_cast<unsigned char>(utf8[i]);
+        uint32_t cp = 0;
+        if (c < 0x80u) {
+            cp = c;
+            ++i;
+        } else if ((c & 0xE0u) == 0xC0u && i + 1 < utf8.size() &&
+                   (static_cast<unsigned char>(utf8[i + 1]) & 0xC0u) == 0x80u) {
+            cp = (static_cast<uint32_t>(c & 0x1Fu) << 6) |
+                 static_cast<uint32_t>(static_cast<unsigned char>(utf8[i + 1]) & 0x3Fu);
+            i += 2;
+        } else if ((c & 0xF0u) == 0xE0u && i + 2 < utf8.size() &&
+                   (static_cast<unsigned char>(utf8[i + 1]) & 0xC0u) == 0x80u &&
+                   (static_cast<unsigned char>(utf8[i + 2]) & 0xC0u) == 0x80u) {
+            cp = (static_cast<uint32_t>(c & 0x0Fu) << 12) |
+                 (static_cast<uint32_t>(static_cast<unsigned char>(utf8[i + 1]) & 0x3Fu) << 6) |
+                 static_cast<uint32_t>(static_cast<unsigned char>(utf8[i + 2]) & 0x3Fu);
+            i += 3;
+        } else if ((c & 0xF8u) == 0xF0u && i + 3 < utf8.size() &&
+                   (static_cast<unsigned char>(utf8[i + 1]) & 0xC0u) == 0x80u &&
+                   (static_cast<unsigned char>(utf8[i + 2]) & 0xC0u) == 0x80u &&
+                   (static_cast<unsigned char>(utf8[i + 3]) & 0xC0u) == 0x80u) {
+            cp = (static_cast<uint32_t>(c & 0x07u) << 18) |
+                 (static_cast<uint32_t>(static_cast<unsigned char>(utf8[i + 1]) & 0x3Fu) << 12) |
+                 (static_cast<uint32_t>(static_cast<unsigned char>(utf8[i + 2]) & 0x3Fu) << 6) |
+                 static_cast<uint32_t>(static_cast<unsigned char>(utf8[i + 3]) & 0x3Fu);
+            i += 4;
+        } else {
+            cp = L'?';
+            ++i;
+        }
+        if (cp <= 0xFFFFu) {
+            out.push_back(static_cast<wchar_t>(cp));
+        } else if constexpr (sizeof(wchar_t) == 2) {
+            cp -= 0x10000u;
+            out.push_back(static_cast<wchar_t>(0xD800u + (cp >> 10)));
+            out.push_back(static_cast<wchar_t>(0xDC00u + (cp & 0x3FFu)));
+        } else {
+            out.push_back(static_cast<wchar_t>(cp));
+        }
+    }
+    return out;
+}
+
+inline std::wstring formatUsbDeviceLabel(const UsbDeviceInfo& dev, ResolvedLanguage lang = getActiveLanguage()) {
+    const std::wstring wSerial = usbUtf8ToWidePortable(dev.serial);
+    const std::wstring wModel = usbUtf8ToWidePortable(dev.model);
+    std::wstring label;
+    if (!wModel.empty()) {
+        label = wModel + L"  [" + wSerial + L"]";
+    } else {
+        label = wSerial;
+    }
+    if (dev.isWatch) {
+        label += L" · ";
+        label += tr(StrId::UsbDeviceWatchTag, lang);
+    }
+    return label;
 }
 
 constexpr size_t kWifiPairingCodeLength = 6;

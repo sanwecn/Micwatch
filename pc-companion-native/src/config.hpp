@@ -65,6 +65,7 @@ struct AppConfig {
     AppLanguage language = AppLanguage::Auto;
     std::wstring outputDeviceId;
     std::wstring loopbackDeviceId;
+    std::wstring usbSerial;
     std::wstring btMac;
     std::wstring wifiManualIp;
     uint16_t wifiUplinkPort = UDP_UPLINK_PORT;
@@ -817,6 +818,7 @@ inline std::wstring serializeAppConfigIni(const AppConfig& cfg) {
     appendLine(L"language", appLanguageToString(cfg.language));
     appendLine(L"output_device_id", cfg.outputDeviceId);
     appendLine(L"loopback_device_id", cfg.loopbackDeviceId);
+    appendLine(L"usb_serial", cfg.usbSerial);
     appendLine(L"bt_mac", cfg.btMac);
     appendLine(L"wifi_manual_ip", cfg.wifiManualIp);
     appendLine(L"wifi_uplink_port", std::to_wstring(cfg.wifiUplinkPort));
@@ -896,6 +898,8 @@ inline AppConfig parseAppConfigIni(const std::wstring& content) {
             cfg.outputDeviceId = val;
         } else if (detail::equalsInsensitive(key, L"loopback_device_id")) {
             cfg.loopbackDeviceId = val;
+        } else if (detail::equalsInsensitive(key, L"usb_serial")) {
+            cfg.usbSerial = val;
         } else if (detail::equalsInsensitive(key, L"bt_mac")) {
             cfg.btMac = val;
         } else if (detail::equalsInsensitive(key, L"wifi_manual_ip")) {

@@ -287,6 +287,17 @@ void testDualLanguageFormatters() {
     assert(nomi::formatTrayMuteMenuLabel(true, L"Ctrl+Win+M", nomi::ResolvedLanguage::Chinese) ==
            L"取消静音\tCtrl+Win+M");
 
+    // USB device picker localized labels
+    assert(std::wstring(nomi::tr(nomi::StrId::LblUsbDevice, nomi::ResolvedLanguage::English)) == L"USB Watch:");
+    assert(std::wstring(nomi::tr(nomi::StrId::LblUsbDevice, nomi::ResolvedLanguage::Chinese)) == L"USB 手表设备:");
+    assert(std::wstring(nomi::tr(nomi::StrId::ComboUsbAuto, nomi::ResolvedLanguage::English)) ==
+           L"Auto (Wear OS Watch)");
+    assert(std::wstring(nomi::tr(nomi::StrId::ComboUsbAuto, nomi::ResolvedLanguage::Chinese)) ==
+           L"自动 (Wear OS 手表)");
+    assert(!containsCjk(nomi::tr(nomi::StrId::ComboUsbSavedOfflinePrefix, nomi::ResolvedLanguage::English)));
+    assert(std::wstring(nomi::tr(nomi::StrId::UsbDeviceWatchTag, nomi::ResolvedLanguage::English)) == L"Watch");
+    assert(std::wstring(nomi::tr(nomi::StrId::UsbDeviceWatchTag, nomi::ResolvedLanguage::Chinese)) == L"手表");
+
     // Hotkey dirty hint & VB-Cable repair feedback strings (EN vs ZH)
     const nomi::StrId feedbackIds[] = {
         nomi::StrId::BannerVbRepairBtnRepairing, nomi::StrId::HintHotkeyPendingApply,

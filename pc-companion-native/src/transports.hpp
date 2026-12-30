@@ -23,6 +23,7 @@
 #include <condition_variable>
 #include <cstdio>
 #include <cstring>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <numeric>
@@ -1061,6 +1062,7 @@ public:
         adbRetryRequested_.store(true);
         if (!watchAppInstalling_.load(std::memory_order_acquire)) {
             std::lock_guard<std::mutex> lk(statusMtx_);
+            usbDeviceMetaCache_.clear();
             watchAppProbedSerial_.clear();
             watchAppState_ = WatchAppState::Unknown;
             watchAppInstallErrorId_ = StrId::Count;
@@ -1125,6 +1127,39 @@ public:
         controlWorker_.enqueueCoalesced(kCoalesceLocalMonitor, [this, enabled, monitorDeviceId]() {
             applyLocalMonitorOnWorker(enabled, monitorDeviceId);
         });
+    }
+
+    void setUsbTargetSerial(const std::string& serial) {
+        bool disconnectActive = false;
+        std::string serialToProbe;
+        {
+            std::lock_guard<std::mutex> lk(statusMtx_);
+            usbTargetSerial_ = serial;
+            const UsbTargetResolution target = resolveUsbTarget(usbDevices_, usbTargetSerial_);
+            if (!activeUsbSerial_.empty() && ((!serial.empty() && activeUsbSerial_ != serial) ||
+                                              (!target.serial.empty() && activeUsbSerial_ != target.serial))) {
+                disconnectActive = true;
+            }
+            if (!watchAppInstalling_.load(std::memory_order_acquire)) {
+                watchAppProbedSerial_.clear();
+                watchAppState_ = WatchAppState::Unknown;
+                watchAppInstallErrorId_ = StrId::Count;
+                if (!target.serial.empty()) {
+                    watchAppProbedSerial_ = target.serial;
+                    serialToProbe = target.serial;
+                }
+            }
+        }
+        if (disconnectActive) {
+            usbExpectedDisconnect_.store(true, std::memory_order_release);
+            closeSocketAtomic(usbStreamSock_);
+        }
+        if (!serialToProbe.empty()) {
+            scheduleWatchAppProbe(serialToProbe);
+        }
+        usbKick_.fetch_add(1, std::memory_order_acq_rel);
+        notifyUsbWake();
+        notifyStateChanged();
     }
 
     void setBluetoothTarget(uint64_t btAddr, const std::wstring& macStr) {
@@ -1269,7 +1304,7 @@ public:
         return controlWorker_.enqueue([this]() { applyToggleWatchMuteOnWorker(); });
     }
 
-    bool installWatchApk(const std::wstring& apkPath) {
+    bool installWatchApk(const std::wstring& apkPath, const std::string& targetSerial) {
         if (apkPath.empty()) {
             return false;
         }
@@ -1283,8 +1318,9 @@ public:
         }
         notifyStateChanged();
         ensureWatchAppWorkerStarted();
-        if (!watchAppWorker_.enqueueCoalesced(kCoalesceWatchAppInstall,
-                                              [this, apkPath]() { runInstallWatchApkOnWorker(apkPath); })) {
+        if (!watchAppWorker_.enqueueCoalesced(kCoalesceWatchAppInstall, [this, apkPath, targetSerial]() {
+                runInstallWatchApkOnWorker(apkPath, targetSerial);
+            })) {
             watchAppInstalling_.store(false, std::memory_order_release);
             notifyStateChanged();
             return false;
@@ -1366,10 +1402,12 @@ public:
 
         {
             std::lock_guard<std::mutex> lk(statusMtx_);
-            in.hasUsbDevice = !usbSerials_.empty();
+            st.usbDevices = usbDevices_;
+            const UsbTargetResolution usbTarget = resolveUsbTarget(usbDevices_, usbTargetSerial_);
+            in.hasUsbDevice = !usbTarget.serial.empty();
             st.hasOnlineUsbDevice = in.hasUsbDevice;
-            if (!usbSerials_.empty()) {
-                in.firstUsbSerial = utf8ToWide(usbSerials_[0]);
+            if (!usbTarget.serial.empty()) {
+                in.firstUsbSerial = utf8ToWide(usbTarget.serial);
             }
             if (!activeUsbSerial_.empty()) {
                 in.activeUsbSerial = utf8ToWide(activeUsbSerial_);
@@ -1381,7 +1419,8 @@ public:
             st.wifiError = wifiError_;
             in.wifiError = wifiError_;
             const bool usbReadyForAppCheck = st.adbReachable && in.hasUsbDevice && !in.usbConnected;
-            st.watchAppMissing = usbReadyForAppCheck && (watchAppState_ == WatchAppState::Missing);
+            st.watchAppMissing = usbReadyForAppCheck && (watchAppState_ == WatchAppState::Missing) &&
+                                 !resolveApkInstallTarget(usbDevices_, usbTargetSerial_).empty();
             st.watchAppInstallError = (usbReadyForAppCheck && watchAppInstallErrorId_ != StrId::Count)
                                           ? std::wstring(tr(watchAppInstallErrorId_))
                                           : L"";
@@ -1412,6 +1451,7 @@ private:
     static constexpr uint32_t kCoalesceVbCableRepair = 6;
     static constexpr uint32_t kCoalesceWatchAppProbe = 7;
     static constexpr uint32_t kCoalesceWatchAppInstall = 8;
+    static constexpr uint32_t kCoalesceUsbMetaProbe = 10;
 
     enum class WatchAppState : uint8_t { Unknown = 0, Installed = 1, Missing = 2 };
 
@@ -1857,6 +1897,119 @@ private:
         });
     }
 
+    static bool adbShellQuery(const std::string& serial, const std::string& cmd, std::string& out,
+                              int timeoutMs = 1500) {
+        out.clear();
+        if (serial.empty() || cmd.empty()) return false;
+        SOCKET s = connectLoopbackPort(ADB_SERVER_PORT, timeoutMs);
+        if (s == INVALID_SOCKET) return false;
+
+        bool cleanEof = false;
+        if (adbSendRequest(s, "host:transport:" + serial) && adbSendRequest(s, "shell:" + cmd)) {
+            char buf[256];
+            while (out.size() < 1024u) {
+                int n = recv(s, buf, static_cast<int>(sizeof(buf)), 0);
+                if (n > 0) {
+                    out.append(buf, static_cast<size_t>(n));
+                } else if (n == 0) {
+                    cleanEof = true;
+                    break;
+                } else {
+                    break;
+                }
+            }
+        }
+        shutdown(s, SD_BOTH);
+        closesocket(s);
+        return cleanEof;
+    }
+
+    static bool probeUsbDeviceInfoOnAdb(const std::string& serial, UsbDeviceInfo& outInfo, int timeoutMs = 1500) {
+        std::string charsOut;
+        if (!adbShellQuery(serial, "getprop ro.build.characteristics", charsOut, timeoutMs)) {
+            return false;
+        }
+        std::string modelOut;
+        adbShellQuery(serial, "getprop ro.product.model", modelOut, timeoutMs);
+
+        outInfo.serial = serial;
+        outInfo.model = sanitizeUsbModelName(modelOut);
+        outInfo.isWatch = isWearOsCharacteristics(charsOut);
+        return true;
+    }
+
+    void rebuildUsbDevicesLocked() {
+        usbDevices_.clear();
+        usbDevices_.reserve(usbSerials_.size());
+        for (const auto& serial : usbSerials_) {
+            auto it = usbDeviceMetaCache_.find(serial);
+            if (it != usbDeviceMetaCache_.end()) {
+                usbDevices_.push_back(it->second);
+            } else {
+                usbDevices_.push_back(UsbDeviceInfo{serial, "", false});
+            }
+        }
+    }
+
+    void scheduleUsbMetadataProbe() {
+        if (!running_.load(std::memory_order_acquire)) {
+            return;
+        }
+        ensureWatchAppWorkerStarted();
+        watchAppWorker_.enqueueCoalesced(kCoalesceUsbMetaProbe, [this]() {
+            if (!running_.load(std::memory_order_acquire) || !adbReachable_.load(std::memory_order_acquire)) {
+                return;
+            }
+            std::vector<std::string> pending;
+            {
+                std::lock_guard<std::mutex> lk(statusMtx_);
+                std::copy_if(usbSerials_.begin(), usbSerials_.end(), std::back_inserter(pending),
+                             [this](const std::string& serial) {
+                                 return usbDeviceMetaCache_.find(serial) == usbDeviceMetaCache_.end();
+                             });
+            }
+            if (pending.empty()) {
+                return;
+            }
+
+            bool metaChanged = false;
+            std::string serialToProbe;
+            for (const auto& serial : pending) {
+                if (!running_.load(std::memory_order_acquire) || !isUsbSerialOnline(serial)) {
+                    continue;
+                }
+                UsbDeviceInfo info;
+                if (!probeUsbDeviceInfoOnAdb(serial, info)) {
+                    continue;
+                }
+                std::lock_guard<std::mutex> lk(statusMtx_);
+                if (std::find(usbSerials_.begin(), usbSerials_.end(), serial) == usbSerials_.end()) {
+                    continue;
+                }
+                usbDeviceMetaCache_[serial] = info;
+                rebuildUsbDevicesLocked();
+                metaChanged = true;
+
+                const UsbTargetResolution target = resolveUsbTarget(usbDevices_, usbTargetSerial_);
+                if (!target.serial.empty() && target.serial != watchAppProbedSerial_ &&
+                    !watchAppInstalling_.load(std::memory_order_acquire)) {
+                    watchAppProbedSerial_ = target.serial;
+                    watchAppState_ = WatchAppState::Unknown;
+                    watchAppInstallErrorId_ = StrId::Count;
+                    serialToProbe = target.serial;
+                }
+            }
+            if (!serialToProbe.empty()) {
+                scheduleWatchAppProbe(serialToProbe);
+            }
+            if (metaChanged) {
+                usbKick_.fetch_add(1, std::memory_order_acq_rel);
+                notifyUsbWake();
+                notifyStateChanged();
+            }
+        });
+    }
+
     static WatchAppState probeWatchAppOnAdb(const std::string& serial, int timeoutMs = 2000) {
         if (serial.empty()) return WatchAppState::Unknown;
         SOCKET s = connectLoopbackPort(ADB_SERVER_PORT, timeoutMs);
@@ -1956,7 +2109,8 @@ private:
             bool changed = false;
             {
                 std::lock_guard<std::mutex> lk(statusMtx_);
-                if (!usbSerials_.empty() && usbSerials_[0] == serial &&
+                const UsbTargetResolution target = resolveUsbTarget(usbDevices_, usbTargetSerial_);
+                if (!target.serial.empty() && target.serial == serial &&
                     !usbConnected_.load(std::memory_order_acquire)) {
                     if (watchAppState_ != result) {
                         watchAppState_ = result;
@@ -1971,7 +2125,7 @@ private:
         });
     }
 
-    void runInstallWatchApkOnWorker(const std::wstring& apkPath) {
+    void runInstallWatchApkOnWorker(const std::wstring& apkPath, const std::string& targetSerial) {
         struct InstallScopeGuard {
             NomiEngine* self;
             ~InstallScopeGuard() {
@@ -2000,14 +2154,12 @@ private:
             return;
         }
 
-        std::string targetSerial;
+        bool sameWatch;
         {
             std::lock_guard<std::mutex> lk(statusMtx_);
-            if (!usbSerials_.empty()) {
-                targetSerial = usbSerials_[0];
-            }
+            sameWatch = targetSerial == resolveApkInstallTarget(usbDevices_, usbTargetSerial_);
         }
-        if (!isSafeAdbSerial(targetSerial) || !isUsbSerialOnline(targetSerial)) {
+        if (!sameWatch || !isSafeAdbSerial(targetSerial) || !isUsbSerialOnline(targetSerial)) {
             setInstallError(StrId::ErrWatchApkNoDevice, L"WATCH_APK_NO_DEVICE", L"no online serial");
             return;
         }
@@ -2340,6 +2492,7 @@ private:
                     bool listChanged = false;
                     bool activeGone = false;
                     bool watchAppStatusChanged = false;
+                    bool needMetaProbe = false;
                     std::string serialToProbe;
                     {
                         std::lock_guard<std::mutex> lk(statusMtx_);
@@ -2348,7 +2501,20 @@ private:
                             hasUsbSerials_.store(!foundUsb.empty(), std::memory_order_release);
                             listChanged = true;
                         }
-                        if (foundUsb.empty()) {
+                        for (auto it = usbDeviceMetaCache_.begin(); it != usbDeviceMetaCache_.end();) {
+                            if (std::find(foundUsb.begin(), foundUsb.end(), it->first) == foundUsb.end()) {
+                                it = usbDeviceMetaCache_.erase(it);
+                            } else {
+                                ++it;
+                            }
+                        }
+                        rebuildUsbDevicesLocked();
+                        needMetaProbe =
+                            std::any_of(foundUsb.begin(), foundUsb.end(), [this](const std::string& serial) {
+                                return usbDeviceMetaCache_.find(serial) == usbDeviceMetaCache_.end();
+                            });
+                        const UsbTargetResolution target = resolveUsbTarget(usbDevices_, usbTargetSerial_);
+                        if (target.serial.empty()) {
                             if (watchAppState_ != WatchAppState::Unknown || !watchAppProbedSerial_.empty()) {
                                 watchAppStatusChanged = true;
                             }
@@ -2358,16 +2524,15 @@ private:
                                 watchAppInstallErrorId_ = StrId::Count;
                             }
                         } else {
-                            const std::string& primarySerial = foundUsb[0];
-                            if (primarySerial != watchAppProbedSerial_ &&
+                            if (target.serial != watchAppProbedSerial_ &&
                                 !watchAppInstalling_.load(std::memory_order_acquire)) {
                                 if (watchAppState_ != WatchAppState::Unknown) {
                                     watchAppStatusChanged = true;
                                 }
-                                watchAppProbedSerial_ = primarySerial;
+                                watchAppProbedSerial_ = target.serial;
                                 watchAppState_ = WatchAppState::Unknown;
                                 watchAppInstallErrorId_ = StrId::Count;
-                                serialToProbe = primarySerial;
+                                serialToProbe = target.serial;
                             }
                         }
                         if (!diag.empty() || !usbDiagState_.empty()) {
@@ -2383,10 +2548,13 @@ private:
                     if (activeGone) {
                         closeSocketAtomic(usbStreamSock_);
                     }
+                    if (needMetaProbe) {
+                        scheduleUsbMetadataProbe();
+                    }
                     if (!serialToProbe.empty()) {
                         scheduleWatchAppProbe(serialToProbe);
                     }
-                    if (watchAppStatusChanged) {
+                    if (watchAppStatusChanged || listChanged) {
                         notifyStateChanged();
                     }
                     if (listChanged) {
@@ -2403,9 +2571,13 @@ private:
             adbReachable_.store(false, std::memory_order_release);
             hasOfflineUsb_.store(false, std::memory_order_release);
             hasUnauthorizedUsb_.store(false, std::memory_order_release);
+            bool hadUsbDevices = false;
             {
                 std::lock_guard<std::mutex> lk(statusMtx_);
+                hadUsbDevices = !usbDevices_.empty();
                 usbSerials_.clear();
+                usbDevices_.clear();
+                usbDeviceMetaCache_.clear();
                 hasUsbSerials_.store(false, std::memory_order_release);
                 watchAppProbedSerial_.clear();
                 watchAppState_ = WatchAppState::Unknown;
@@ -2415,6 +2587,9 @@ private:
                 if (adbRecoveryAttempts_.load() < 2) {
                     usbDiagState_.clear();
                 }
+            }
+            if (hadUsbDevices) {
+                notifyStateChanged();
             }
             closeSocketAtomic(usbStreamSock_);
             notifyUsbWake();
@@ -2582,22 +2757,13 @@ private:
             }
 
             std::vector<std::string> candidates;
-            std::string preferred;
             {
                 std::lock_guard<std::mutex> lk(statusMtx_);
-                candidates = usbSerials_;
-                preferred = lastGoodWatchSerial_;
+                candidates = buildUsbStreamCandidates(usbDevices_, usbTargetSerial_, lastGoodWatchSerial_);
             }
             if (candidates.empty()) {
                 waitUsbStreamReady();
                 continue;
-            }
-
-            if (!preferred.empty()) {
-                auto it = std::find(candidates.begin(), candidates.end(), preferred);
-                if (it != candidates.end() && it != candidates.begin()) {
-                    std::rotate(candidates.begin(), it, it + 1);
-                }
             }
 
             constexpr uint64_t kAdbProbeTimeoutMs = 500ULL;
@@ -4472,6 +4638,9 @@ private:
     std::mutex statusMtx_;
     VbCableHealth vbCableHealth_;
     std::vector<std::string> usbSerials_;
+    std::vector<UsbDeviceInfo> usbDevices_;
+    std::map<std::string, UsbDeviceInfo> usbDeviceMetaCache_;
+    std::string usbTargetSerial_;
     std::string activeUsbSerial_;
     std::string lastGoodWatchSerial_;
     std::string watchAppProbedSerial_;
