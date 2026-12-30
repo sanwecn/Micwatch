@@ -282,14 +282,13 @@ public:
             // Check 4 kHz Goertzel power in this chunk
             const double omega = 2.0 * kPi * kMarkerHz / sr;
             const double coeff = 2.0 * std::cos(omega);
-            double s0 = 0.0;
             double s1 = 0.0;
             double s2 = 0.0;
             double chunkSumSq = 0.0;
             for (size_t i = 0; i < count; ++i) {
                 double x = static_cast<double>(pcm[i]) * inv32768;
                 chunkSumSq += x * x;
-                s0 = x + coeff * s1 - s2;
+                const double s0 = x + coeff * s1 - s2;
                 s2 = s1;
                 s1 = s0;
             }
