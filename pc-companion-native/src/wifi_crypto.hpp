@@ -843,7 +843,7 @@ inline WifiHelloVerifyStatus verifyWifiWatchHello(const std::string& msg,
                                                   const std::array<uint8_t, WIFI_CRYPTO_KEY_LEN>& psk,
                                                   std::array<uint8_t, WIFI_CRYPTO_HS_NONCE_LEN>& outWatchNonce) {
     const size_t prefixLen = std::strlen(DISCOVER_WATCH_PREFIX);
-    if (msg.size() <= prefixLen || msg.compare(0, prefixLen, DISCOVER_WATCH_PREFIX) != 0) {
+    if (msg.size() <= prefixLen || !msg.starts_with(DISCOVER_WATCH_PREFIX)) {
         return WifiHelloVerifyStatus::Malformed;
     }
     std::string rest = msg.substr(prefixLen);
@@ -950,14 +950,11 @@ private:
     };
 
     void pruneExpired(uint64_t nowMs) {
-        peers_.erase(std::remove_if(peers_.begin(), peers_.end(),
-                                    [nowMs](const PeerEntry& e) {
-                                        bool active = (e.activeUntilMs > nowMs);
-                                        bool recent =
-                                            (nowMs >= e.lastMismatchMs) && ((nowMs - e.lastMismatchMs) <= kWindowMs);
-                                        return !active && !recent;
-                                    }),
-                     peers_.end());
+        std::erase_if(peers_, [nowMs](const PeerEntry& e) {
+            bool active = (e.activeUntilMs > nowMs);
+            bool recent = (nowMs >= e.lastMismatchMs) && ((nowMs - e.lastMismatchMs) <= kWindowMs);
+            return !active && !recent;
+        });
     }
 
     std::vector<PeerEntry> peers_;

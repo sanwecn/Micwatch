@@ -4,6 +4,7 @@
 
 #include <cstddef>
 #include <cwchar>
+#include <iterator>
 #include <string>
 
 namespace nomi {
@@ -104,9 +105,9 @@ inline std::wstring formatTrayTooltip(const EngineStatus& status, size_t maxChar
         if (isValidBatteryPercent(status.battery)) {
             wchar_t battBuf[32]{};
             if (status.battery <= kLowBatteryThreshold) {
-                std::swprintf(battBuf, sizeof(battBuf) / sizeof(battBuf[0]), L" · 低电量 %d%%", status.battery);
+                std::swprintf(battBuf, std::size(battBuf), L" · 低电量 %d%%", status.battery);
             } else {
-                std::swprintf(battBuf, sizeof(battBuf) / sizeof(battBuf[0]), L" · 电量 %d%%", status.battery);
+                std::swprintf(battBuf, std::size(battBuf), L" · 电量 %d%%", status.battery);
             }
             tip += battBuf;
         } else {

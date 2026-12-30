@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <ctime>
 #include <cwchar>
+#include <iterator>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -46,7 +47,7 @@ inline const wchar_t* diagModePrefLabel(ModePref mode) {
 
 inline std::wstring formatHresultHex(uint32_t hr) {
     wchar_t buf[16]{};
-    std::swprintf(buf, sizeof(buf) / sizeof(buf[0]), L"0x%08X", static_cast<unsigned>(hr));
+    std::swprintf(buf, std::size(buf), L"0x%08X", static_cast<unsigned>(hr));
     return std::wstring(buf);
 }
 
@@ -62,7 +63,7 @@ inline std::wstring formatLocalTimestampNow() {
     localtime_r(&tt, &tmLocal);
 #endif
     wchar_t buf[40]{};
-    std::swprintf(buf, sizeof(buf) / sizeof(buf[0]), L"%04d-%02d-%02d %02d:%02d:%02d.%03d", tmLocal.tm_year + 1900,
+    std::swprintf(buf, std::size(buf), L"%04d-%02d-%02d %02d:%02d:%02d.%03d", tmLocal.tm_year + 1900,
                   tmLocal.tm_mon + 1, tmLocal.tm_mday, tmLocal.tm_hour, tmLocal.tm_min, tmLocal.tm_sec,
                   static_cast<int>(ms.count()));
     return std::wstring(buf);

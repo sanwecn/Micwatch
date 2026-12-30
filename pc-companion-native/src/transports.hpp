@@ -2286,10 +2286,8 @@ private:
         constexpr size_t kMaxPendingHandshakes = 8u;
         {
             std::lock_guard<std::mutex> lk(wifiCryptoMtx_);
-            pendingWifiHandshakes_.erase(
-                std::remove_if(pendingWifiHandshakes_.begin(), pendingWifiHandshakes_.end(),
-                               [&](const PendingWifiHandshake& h) { return (nowMs - h.createdMs) > kHandshakeTtlMs; }),
-                pendingWifiHandshakes_.end());
+            std::erase_if(pendingWifiHandshakes_,
+                          [&](const PendingWifiHandshake& h) { return (nowMs - h.createdMs) > kHandshakeTtlMs; });
             for (auto& h : pendingWifiHandshakes_) {
                 if (h.peerAddr == peerAddr && crypto_detail::constantTimeEqual(h.watchNonce.data(), watchNonce.data(),
                                                                                WIFI_CRYPTO_HS_NONCE_LEN)) {
