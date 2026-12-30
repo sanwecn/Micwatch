@@ -17,44 +17,62 @@ if ($LASTEXITCODE -eq 0 -and $JavacLintHelp -match '\bthis-escape\b') {
     $JavacXlint = "$JavacXlint,-this-escape"
 }
 
+$ManifestPath = Join-Path $Root "test\test-manifest.txt"
+if (-not (Test-Path -LiteralPath $ManifestPath)) {
+    throw "Watch-app test manifest not found: $ManifestPath"
+}
+
+$ManifestSections = @{
+    service_sources = New-Object 'System.Collections.Generic.List[string]'
+    service_tests   = New-Object 'System.Collections.Generic.List[string]'
+    ui_sources      = New-Object 'System.Collections.Generic.List[string]'
+    ui_tests        = New-Object 'System.Collections.Generic.List[string]'
+}
+
+$CurrentSection = $null
+foreach ($RawLine in @(Get-Content -LiteralPath $ManifestPath -Encoding UTF8)) {
+    if ($null -eq $RawLine) {
+        continue
+    }
+    $Line = $RawLine.TrimEnd("`r").Trim()
+    if ([string]::IsNullOrWhiteSpace($Line) -or $Line.StartsWith("#")) {
+        continue
+    }
+    if ($Line -match '^\[([^\]]+)\]$') {
+        $SectionName = $Matches[1].Trim()
+        if (-not $ManifestSections.ContainsKey($SectionName)) {
+            throw "Unknown section '[$SectionName]' in watch-app test manifest: $ManifestPath"
+        }
+        $CurrentSection = $SectionName
+        continue
+    }
+    if ([string]::IsNullOrEmpty($CurrentSection)) {
+        throw "Manifest entry '$Line' appears before any section header in: $ManifestPath"
+    }
+    $ManifestSections[$CurrentSection].Add($Line)
+}
+
+foreach ($RequiredSection in @("service_sources", "service_tests", "ui_sources", "ui_tests")) {
+    if ($ManifestSections[$RequiredSection].Count -eq 0) {
+        throw "Required section '[$RequiredSection]' is missing or empty in watch-app test manifest: $ManifestPath"
+    }
+}
+
+$ServiceSrcFiles = @($ManifestSections["service_sources"] | ForEach-Object { Join-Path $Root ($_.Replace([char]'/', [System.IO.Path]::DirectorySeparatorChar)) })
+$ServiceTestNames = @($ManifestSections["service_tests"].ToArray())
+$UiSrcFiles = @($ManifestSections["ui_sources"] | ForEach-Object { Join-Path $Root ($_.Replace([char]'/', [System.IO.Path]::DirectorySeparatorChar)) })
+$UiTestNames = @($ManifestSections["ui_tests"].ToArray())
+
+$TotalSuites = $ServiceTestNames.Count + $UiTestNames.Count
+$TotalSteps = $TotalSuites + 2
+
 # ==================== PHASE 1: Service & Policy JVM Tests ====================
 $ServiceStubFiles = @(Get-ChildItem -Path (Join-Path $Root "test\stubs") -Filter "*.java" -Recurse | Sort-Object FullName | ForEach-Object { $_.FullName })
-$ServiceSrcFiles = @(
-    (Join-Path $Root "src\com\nomi\watchmic\WatchStrings.java"),
-    (Join-Path $Root "src\com\nomi\watchmic\Mode.java"),
-    (Join-Path $Root "src\com\nomi\watchmic\Skin.java"),
-    (Join-Path $Root "src\com\nomi\watchmic\Protocol.java"),
-    (Join-Path $Root "src\com\nomi\watchmic\BridgeError.java"),
-    (Join-Path $Root "src\com\nomi\watchmic\WatchPolicy.java"),
-    (Join-Path $Root "src\com\nomi\watchmic\MicGainDebouncer.java"),
-    (Join-Path $Root "src\com\nomi\watchmic\WifiCrypto.java"),
-    (Join-Path $Root "src\com\nomi\watchmic\WifiKeyStore.java"),
-    (Join-Path $Root "src\com\nomi\watchmic\PresenceLightDetector.java"),
-    (Join-Path $Root "src\com\nomi\watchmic\BarometerDoorDetector.java"),
-    (Join-Path $Root "src\com\nomi\watchmic\AudioBridgeService.java")
-)
-$ServiceTestNames = @(
-    "WatchStringsTest",
-    "BatteryPercentTest",
-    "AudioBridgeServiceTeardownTest",
-    "PowerAndUsbGuardTest",
-    "AdaptiveTimeoutRegressionTest",
-    "AudioBridgeServiceErrorTest",
-    "WifiPairingTest",
-    "UsbPeerUidAuthTest",
-    "WifiCryptoTest",
-    "AudioBridgeNotificationTest",
-    "WatchTelemetryTest",
-    "PresenceLightDetectorTest",
-    "BarometerDoorDetectorTest",
-    "AudioBridgeDspTest",
-    "CrownControllerTest"
-)
 $TestSupportFile = Join-Path $Root "test\com\nomi\watchmic\TestSupport.java"
 $ServiceTestFiles = @($ServiceTestNames | ForEach-Object { Join-Path $Root "test\com\nomi\watchmic\$_.java" })
 $ServiceJavaFiles = @($ServiceStubFiles + $ServiceSrcFiles + $TestSupportFile + $ServiceTestFiles)
 
-Write-Host "[1/23] Compiling watch-app service & policy JVM tests (JDK --release 8)..."
+Write-Host "[1/$TotalSteps] Compiling watch-app service & policy JVM tests (JDK --release 8)..."
 & javac --release 8 -encoding UTF-8 $JavacXlint -Werror -d $ServiceOutDir @ServiceJavaFiles
 if ($LASTEXITCODE -ne 0) {
     throw "Service test javac failed with exit code $LASTEXITCODE"
@@ -62,7 +80,7 @@ if ($LASTEXITCODE -ne 0) {
 
 $Step = 2
 foreach ($TestName in $ServiceTestNames) {
-    Write-Host "[$Step/23] Running $TestName..."
+    Write-Host "[$Step/$TotalSteps] Running $TestName..."
     & java -cp $ServiceOutDir "com.nomi.watchmic.$TestName"
     if ($LASTEXITCODE -ne 0) {
         throw "$TestName failed with exit code $LASTEXITCODE"
@@ -72,31 +90,10 @@ foreach ($TestName in $ServiceTestNames) {
 
 # ==================== PHASE 2: UI, Renderer & Geometry JVM Tests ====================
 $UiStubFiles = @(Get-ChildItem -Path (Join-Path $Root "test\stubs_ui") -Filter "*.java" -Recurse | Sort-Object FullName | ForEach-Object { $_.FullName })
-$UiSrcFiles = @(
-    (Join-Path $Root "src\com\nomi\watchmic\WatchStrings.java"),
-    (Join-Path $Root "src\com\nomi\watchmic\Mode.java"),
-    (Join-Path $Root "src\com\nomi\watchmic\Skin.java"),
-    (Join-Path $Root "src\com\nomi\watchmic\Protocol.java"),
-    (Join-Path $Root "src\com\nomi\watchmic\BridgeError.java"),
-    (Join-Path $Root "src\com\nomi\watchmic\BloubCloudRenderer.java"),
-    (Join-Path $Root "src\com\nomi\watchmic\WatchOverlayView.java"),
-    (Join-Path $Root "src\com\nomi\watchmic\ModePickerView.java"),
-    (Join-Path $Root "src\com\nomi\watchmic\WifiPairingView.java"),
-    (Join-Path $Root "src\com\nomi\watchmic\RecoveryOverlayView.java"),
-    (Join-Path $Root "src\com\nomi\watchmic\NomiFaceView.java")
-)
-$UiTestNames = @(
-    "WatchLayoutGeometryTest",
-    "GestureHintLogicTest",
-    "BloubCloudRendererTest",
-    "ModePickerViewTest",
-    "WifiPairingViewTest",
-    "AdaptiveFrameRateTest"
-)
 $UiTestFiles = @($UiTestNames | ForEach-Object { Join-Path $Root "test\com\nomi\watchmic\$_.java" })
 $UiJavaFiles = @($UiStubFiles + $UiSrcFiles + $TestSupportFile + $UiTestFiles)
 
-Write-Host "[$Step/23] Compiling watch-app UI & geometry JVM tests (JDK --release 8)..."
+Write-Host "[$Step/$TotalSteps] Compiling watch-app UI & geometry JVM tests (JDK --release 8)..."
 & javac --release 8 -encoding UTF-8 $JavacXlint -Werror -d $UiOutDir @UiJavaFiles
 if ($LASTEXITCODE -ne 0) {
     throw "UI test javac failed with exit code $LASTEXITCODE"
@@ -104,7 +101,7 @@ if ($LASTEXITCODE -ne 0) {
 $Step++
 
 foreach ($TestName in $UiTestNames) {
-    Write-Host "[$Step/23] Running $TestName..."
+    Write-Host "[$Step/$TotalSteps] Running $TestName..."
     & java -cp $UiOutDir "com.nomi.watchmic.$TestName"
     if ($LASTEXITCODE -ne 0) {
         throw "$TestName failed with exit code $LASTEXITCODE"
@@ -112,4 +109,4 @@ foreach ($TestName in $UiTestNames) {
     $Step++
 }
 
-Write-Host "ALL 21 WATCH-APP JVM TEST SUITES PASSED!"
+Write-Host "ALL $TotalSuites WATCH-APP JVM TEST SUITES PASSED!"
