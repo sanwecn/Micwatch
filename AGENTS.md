@@ -17,9 +17,14 @@ Guidance and exact verification commands for contributors and coding agents work
 Linux (`g++` or `clang++`):
 
 ```bash
+mkdir -p /tmp/rnnoise_objs
+for csrc in celt_lpc.c denoise.c kiss_fft.c pitch.c rnn.c rnn_data.c; do
+  gcc -std=gnu99 -O2 -D_USE_MATH_DEFINES -Ipc-companion-native/third_party/rnnoise/include -Ipc-companion-native/third_party/rnnoise/src -c "pc-companion-native/third_party/rnnoise/src/$csrc" -o "/tmp/rnnoise_objs/${csrc%.c}.o"
+done
+ar rcs /tmp/librnnoise.a /tmp/rnnoise_objs/*.o
 for src in pc-companion-native/tests/*_test.cpp; do
   name=$(basename "$src" .cpp)
-  g++ -std=c++20 -O2 -Wall -Wextra -Werror -pthread "$src" -o "/tmp/$name"
+  g++ -std=c++20 -O2 -Wall -Wextra -Werror -pthread -Ipc-companion-native/third_party/rnnoise/include "$src" /tmp/librnnoise.a -o "/tmp/$name"
   "/tmp/$name"
 done
 ```
@@ -27,9 +32,16 @@ done
 Windows PowerShell (LLVM-MinGW UCRT):
 
 ```powershell
+$RnnoiseObjs = @()
+foreach ($f in @("celt_lpc.c", "denoise.c", "kiss_fft.c", "pitch.c", "rnn.c", "rnn_data.c")) {
+  $obj = Join-Path $env:TEMP ("rnnoise_" + [System.IO.Path]::GetFileNameWithoutExtension($f) + ".o")
+  $RnnoiseObjs += $obj
+  clang -std=gnu99 -O2 -D_USE_MATH_DEFINES -Ipc-companion-native/third_party/rnnoise/include -Ipc-companion-native/third_party/rnnoise/src -c "pc-companion-native/third_party/rnnoise/src/$f" -o $obj
+  if ($LASTEXITCODE -ne 0) { throw "Failed to compile RNNoise $f" }
+}
 Get-ChildItem -Path "pc-companion-native/tests" -Filter "*_test.cpp" | ForEach-Object {
   $out = Join-Path $env:TEMP "$($_.BaseName).exe"
-  clang++ -std=c++20 -O2 -Wall -Wextra -Werror $_.FullName -o $out -lws2_32 -lbcrypt -lcrypt32
+  clang++ -std=c++20 -O2 -Wall -Wextra -Werror -Ipc-companion-native/third_party/rnnoise/include $_.FullName @RnnoiseObjs -o $out -lws2_32 -lbcrypt -lcrypt32
   if ($LASTEXITCODE -ne 0) { throw "Failed to compile $($_.Name)" }
   & $out
   if ($LASTEXITCODE -ne 0) { throw "Test failed: $($_.Name)" }

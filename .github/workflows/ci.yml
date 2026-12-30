@@ -39,10 +39,16 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          RN_OBJ_DIR="/tmp/rnnoise_objs"
+          mkdir -p "$RN_OBJ_DIR"
+          for csrc in celt_lpc.c denoise.c kiss_fft.c pitch.c rnn.c rnn_data.c; do
+            gcc -std=gnu99 -O2 -D_USE_MATH_DEFINES -Ipc-companion-native/third_party/rnnoise/include -Ipc-companion-native/third_party/rnnoise/src -c "pc-companion-native/third_party/rnnoise/src/$csrc" -o "$RN_OBJ_DIR/${csrc%.c}.o"
+          done
+          ar rcs /tmp/librnnoise.a "$RN_OBJ_DIR"/*.o
           for src in pc-companion-native/tests/*_test.cpp; do
             name=$(basename "$src" .cpp)
             echo "=== Building and running $name ==="
-            g++ -std=c++20 -O2 -Wall -Wextra -Werror -pthread "$src" -o "/tmp/$name"
+            g++ -std=c++20 -O2 -Wall -Wextra -Werror -pthread -Ipc-companion-native/third_party/rnnoise/include "$src" /tmp/librnnoise.a -o "/tmp/$name"
             "/tmp/$name"
           done
 
@@ -177,11 +183,18 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
+          $RnnoiseObjs = @()
+          foreach ($f in @("celt_lpc.c", "denoise.c", "kiss_fft.c", "pitch.c", "rnn.c", "rnn_data.c")) {
+            $Obj = Join-Path $env:RUNNER_TEMP ("rnnoise_" + [System.IO.Path]::GetFileNameWithoutExtension($f) + ".o")
+            $RnnoiseObjs += $Obj
+            & clang -std=gnu99 -O2 -D_USE_MATH_DEFINES -Ipc-companion-native/third_party/rnnoise/include -Ipc-companion-native/third_party/rnnoise/src -c "pc-companion-native/third_party/rnnoise/src/$f" -o $Obj
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
           $Tests = Get-ChildItem -Path "pc-companion-native/tests" -Filter "*_test.cpp" | Sort-Object Name
           foreach ($t in $Tests) {
             $TestExe = Join-Path $env:RUNNER_TEMP "$($t.BaseName).exe"
             Write-Host "=== Compiling & running $($t.Name) ==="
-            & clang++ -std=c++20 -O2 -Wall -Wextra -Werror $t.FullName -o $TestExe -lws2_32 -lbcrypt -lcrypt32
+            & clang++ -std=c++20 -O2 -Wall -Wextra -Werror -Ipc-companion-native/third_party/rnnoise/include $t.FullName @RnnoiseObjs -o $TestExe -lws2_32 -lbcrypt -lcrypt32
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             & $TestExe
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

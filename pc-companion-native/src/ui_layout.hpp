@@ -101,6 +101,9 @@ struct WindowLayout {
     UiRect lblBufferPreset;
     UiRect cbBufferPreset;
 
+    UiRect lblNoiseSupp;
+    UiRect cbNoiseSupp;
+
     UiRect lblMic;
     UiRect slMic;
     UiRect lblMicVal;
@@ -109,7 +112,6 @@ struct WindowLayout {
     UiRect slSpk;
     UiRect lblSpkVal;
 
-    UiRect chkGate;
     UiRect chkEcho;
     UiRect chkAutostart;
     UiRect chkMonitor;
@@ -290,7 +292,11 @@ inline WindowLayout computeWindowLayout(ModePref mode, bool duplexActive,
 
     lo.lblBufferPreset = {18, y + 4, 96, 20};
     lo.cbBufferPreset = {118, y, 348, 160};
-    y += 38;
+    y += 32;
+
+    lo.lblNoiseSupp = {18, y + 4, 96, 20};
+    lo.cbNoiseSupp = {118, y, 348, 160};
+    y += 34;
 
     lo.lblMic = {18, y + 4, 96, 20};
     lo.slMic = {118, y, 285, 26};
@@ -306,17 +312,16 @@ inline WindowLayout computeWindowLayout(ModePref mode, bool duplexActive,
 
     y += 8;
 
-    lo.chkGate = {18, y, 110, 22};
     if (lo.showSpeaker) {
-        lo.chkEcho = {142, y, 165, 22};
-        lo.chkAutostart = {318, y, 152, 22};
+        lo.chkEcho = {18, y, 150, 22};
+        lo.chkAutostart = {172, y, 146, 22};
+        lo.chkMonitor = {322, y, 152, 22};
+        y += 36;
     } else {
-        lo.chkAutostart = {142, y, 152, 22};
+        lo.chkAutostart = {18, y, 152, 22};
+        lo.chkMonitor = {188, y, 210, 22};
+        y += 36;
     }
-    y += 28;
-
-    lo.chkMonitor = {18, y, 210, 22};
-    y += 36;
 
     lo.btnMute = {18, y, 104, 32};
     lo.btnRefresh = {132, y, 104, 32};

@@ -63,7 +63,7 @@ enum ControlIds : int {
     ID_COMBO_LOOP = 107,
     ID_SLIDER_MIC = 108,
     ID_SLIDER_SPK = 109,
-    ID_CHK_GATE = 112,
+    ID_COMBO_NOISE_SUPP = 112,
     ID_CHK_ECHO = 113,
     ID_CHK_AUTOSTART = 114,
     ID_BTN_MUTE = 115,
@@ -945,9 +945,10 @@ struct AppState {
     HWND lblOut = nullptr, cbOut = nullptr;
     HWND lblLoop = nullptr, cbLoop = nullptr;
     HWND lblBufferPreset = nullptr, cbBufferPreset = nullptr;
+    HWND lblNoiseSupp = nullptr, cbNoiseSupp = nullptr;
     HWND lblMic = nullptr, slMic = nullptr, lblMicVal = nullptr;
     HWND lblSpk = nullptr, slSpk = nullptr, lblSpkVal = nullptr;
-    HWND chkGate = nullptr, chkEcho = nullptr, chkAutostart = nullptr, chkMonitor = nullptr;
+    HWND chkEcho = nullptr, chkAutostart = nullptr, chkMonitor = nullptr;
     HWND btnMute = nullptr, btnRefresh = nullptr, btnExportDiag = nullptr, btnTray = nullptr;
 };
 
@@ -1190,7 +1191,7 @@ void applyConfigToEngine(AppState& app) {
     app.engine.setBufferPreset(app.config.bufferPreset);
     app.engine.setMicGain(app.config.micGain);
     app.engine.setSpeakerGain(app.config.speakerGain);
-    app.engine.setNoiseGate(app.config.noiseGate);
+    app.engine.setNoiseSuppression(app.config.noiseSuppression);
     app.engine.setEchoInterlock(app.config.echoInterlock);
     applyWifiConfigToEngine(app);
 }
@@ -1781,6 +1782,9 @@ void applyAdaptiveLayout(AppState& app, bool force = false, const RECT* dpiSugge
     place(app.lblBufferPreset, layout.lblBufferPreset, true);
     place(app.cbBufferPreset, layout.cbBufferPreset, true);
 
+    place(app.lblNoiseSupp, layout.lblNoiseSupp, true);
+    place(app.cbNoiseSupp, layout.cbNoiseSupp, true);
+
     place(app.lblMic, layout.lblMic, true);
     place(app.slMic, layout.slMic, true);
     place(app.lblMicVal, layout.lblMicVal, true);
@@ -1789,7 +1793,6 @@ void applyAdaptiveLayout(AppState& app, bool force = false, const RECT* dpiSugge
     place(app.slSpk, layout.slSpk, layout.showSpeaker);
     place(app.lblSpkVal, layout.lblSpkVal, layout.showSpeaker);
 
-    place(app.chkGate, layout.chkGate, true);
     place(app.chkEcho, layout.chkEcho, layout.showSpeaker);
     place(app.chkAutostart, layout.chkAutostart, true);
     place(app.chkMonitor, layout.chkMonitor, true);
@@ -2714,6 +2717,19 @@ void createUiControls(HWND hwnd, AppState& app) {
     if (presetIdx < 0 || presetIdx > 2) presetIdx = static_cast<int>(nomi::BufferPreset::Balanced);
     SendMessageW(app.cbBufferPreset, CB_SETCURSEL, presetIdx, 0);
 
+    app.lblNoiseSupp = mkLabel(L"语音降噪:");
+    app.cbNoiseSupp = mkCombo(ID_COMBO_NOISE_SUPP);
+    SendMessageW(app.cbNoiseSupp, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"AI 降噪 (RNNoise · 默认)"));
+    SendMessageW(app.cbNoiseSupp, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"底噪门限 (传统)"));
+    SendMessageW(app.cbNoiseSupp, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"关闭 (原始人声)"));
+    int nsIdx = 0;
+    if (app.config.noiseSuppression == nomi::NoiseSuppressionMode::LegacyGate) {
+        nsIdx = 1;
+    } else if (app.config.noiseSuppression == nomi::NoiseSuppressionMode::Off) {
+        nsIdx = 2;
+    }
+    SendMessageW(app.cbNoiseSupp, CB_SETCURSEL, nsIdx, 0);
+
     // Gain sliders
     int micPos = nomi::micGainToSliderPos(app.config.micGain);
     app.config.micGain = micPos / 10.0f;
@@ -2738,16 +2754,13 @@ void createUiControls(HWND hwnd, AppState& app) {
     app.lblSpkVal = mkLabel(spkBuf);
 
     // Checkboxes
-    app.chkGate = mkButton(ID_CHK_GATE, L"底噪门限", WS_CHILD | WS_VISIBLE | WS_GROUP | WS_TABSTOP | BS_AUTOCHECKBOX);
-    app.chkEcho = mkButton(ID_CHK_ECHO, L"防回声互锁 (Wi-Fi)", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX);
+    app.chkEcho =
+        mkButton(ID_CHK_ECHO, L"防回声互锁 (Wi-Fi)", WS_CHILD | WS_VISIBLE | WS_GROUP | WS_TABSTOP | BS_AUTOCHECKBOX);
     app.chkAutostart =
         mkButton(ID_CHK_AUTOSTART, L"开机自启(静默托盘)", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX);
     app.chkMonitor =
         mkButton(ID_CHK_MONITOR, L"扬声器监听 (本机试音)", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX);
 
-    if (app.config.noiseGate) {
-        SendMessageW(app.chkGate, BM_SETCHECK, BST_CHECKED, 0);
-    }
     if (app.config.echoInterlock) {
         SendMessageW(app.chkEcho, BM_SETCHECK, BST_CHECKED, 0);
     }
@@ -3463,7 +3476,6 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                         return drawCustomRadioOrCheck(*cd, *app, true);
                     }
                     break;
-                case ID_CHK_GATE:
                 case ID_CHK_ECHO:
                 case ID_CHK_AUTOSTART:
                 case ID_CHK_MONITOR:
@@ -3786,11 +3798,18 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             }
             break;
 
-        case ID_CHK_GATE:
-            if (code == BN_CLICKED) {
-                bool en = (SendMessageW(app->chkGate, BM_GETCHECK, 0, 0) == BST_CHECKED);
-                app->config.noiseGate = en;
-                app->engine.setNoiseGate(en);
+        case ID_COMBO_NOISE_SUPP:
+            if (code == CBN_SELCHANGE) {
+                int sel = static_cast<int>(SendMessageW(app->cbNoiseSupp, CB_GETCURSEL, 0, 0));
+                nomi::NoiseSuppressionMode mode = nomi::NoiseSuppressionMode::Rnnoise;
+                if (sel == 1) {
+                    mode = nomi::NoiseSuppressionMode::LegacyGate;
+                } else if (sel == 2) {
+                    mode = nomi::NoiseSuppressionMode::Off;
+                }
+                app->config.noiseSuppression = mode;
+                app->config.noiseGate = (mode == nomi::NoiseSuppressionMode::LegacyGate);
+                app->engine.setNoiseSuppression(mode);
                 saveConfig(*app);
             }
             break;

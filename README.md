@@ -222,4 +222,5 @@ powershell -ExecutionPolicy Bypass -File pc-companion-native/build.ps1
 
 - **Coding by Antigravity**
 - **Bloub 云朵皮肤灵感与 `cloud` 轮廓参考**：[meowsora/bloub](https://github.com/meowsora/bloub)（MIT License）
+- **嵌入式 PC 端实时语音降噪**：[Xiph.Org RNNoise](https://github.com/xiph/rnnoise)（BSD-3-Clause License，详见 `pc-companion-native/third_party/rnnoise/COPYING`）
 - 开源协议：**MIT License**

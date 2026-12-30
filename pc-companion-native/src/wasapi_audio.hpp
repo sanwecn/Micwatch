@@ -345,27 +345,51 @@ public:
 
     // Feed incoming watch mic PCM16 mono into WASAPI output & optional monitor ring buffers (zero allocations)
     void pushWatchMicPcm(const int16_t* pcm, size_t samples, uint32_t srcRate, bool isWirelessMode, float boost,
-                         bool noiseGate, float& outMicLevel) {
+                         NoiseSuppressionMode noiseMode, float& outMicLevel) {
         if (samples == 0) return;
         if (samples > 2048) samples = 2048;
 
+        if (resetDenoiser_.exchange(false, std::memory_order_acq_rel)) {
+            denoiser_.reset();
+            gateGain_ = 1.0f;
+        }
+
+        const uint32_t expectedRate = effectiveMicRingSampleRate(srcRate, noiseMode, &denoiser_);
+        if (expectedRate != lastEffectiveRate_) {
+            ring_.clear();
+            resetResampler_.store(true, std::memory_order_relaxed);
+            monitorRing_.clear();
+            resetMonitorResampler_.store(true, std::memory_order_relaxed);
+            denoiser_.reset();
+            lastEffectiveRate_ = expectedRate;
+        }
+
         BufferPreset preset = bufferPreset_.load(std::memory_order_relaxed);
         lastWirelessMode_.store(isWirelessMode, std::memory_order_relaxed);
-        srcSampleRate_.store(srcRate, std::memory_order_relaxed);
+        srcSampleRate_.store(expectedRate, std::memory_order_relaxed);
         targetBufferMs_.store(getBufferPresetTuning(preset, isWirelessMode).targetMs, std::memory_order_relaxed);
 
         bool pushToPrimary = !outputPaused_.load(std::memory_order_relaxed);
         bool teeToMonitor =
             monitorRunning_.load(std::memory_order_acquire) && !monitorSuppressed_.load(std::memory_order_acquire);
-        processAndTeeWatchMicPcm(pcm, samples, srcRate, isWirelessMode, boost, noiseGate, gateGain_, pushScratch_,
-                                 ring_, monitorRing_, teeToMonitor, outMicLevel, preset, pushToPrimary);
+        uint32_t effectiveRate = expectedRate;
+        processAndTeeWatchMicPcm(pcm, samples, srcRate, isWirelessMode, boost, noiseMode, gateGain_, pushScratch_,
+                                 ring_, monitorRing_, teeToMonitor, outMicLevel, preset, pushToPrimary, &denoiser_,
+                                 &effectiveRate);
+        if (effectiveRate != expectedRate) {
+            srcSampleRate_.store(effectiveRate, std::memory_order_relaxed);
+            lastEffectiveRate_ = effectiveRate;
+        }
     }
+
+    void resetNoiseSuppressor() { resetDenoiser_.store(true, std::memory_order_release); }
 
     void clearMicBuffer() {
         ring_.clear();
         resetResampler_.store(true);
         monitorRing_.clear();
         resetMonitorResampler_.store(true);
+        resetDenoiser_.store(true, std::memory_order_release);
     }
 
     float getBufferMs() const { return lastBufferMs_.load(std::memory_order_relaxed); }
@@ -1172,8 +1196,11 @@ private:
     AudioRingBuffer monitorRing_;
     DriftResampler resampler_;
     RollingDropoutTracker dropoutTracker_;
+    RnnoiseDenoiser denoiser_;
     float pushScratch_[2048]{};
     float gateGain_ = 1.0f;
+    uint32_t lastEffectiveRate_ = 48000;
+    std::atomic<bool> resetDenoiser_{false};
 
     std::atomic<bool> running_{false};
     std::atomic<bool> outputPaused_{false};

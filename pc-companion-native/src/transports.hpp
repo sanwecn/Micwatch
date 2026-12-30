@@ -767,7 +767,9 @@ public:
     }
 
     void setMode(ModePref mode) {
-        mode_.store(mode, std::memory_order_release);
+        if (mode_.exchange(mode, std::memory_order_acq_rel) != mode) {
+            audio_.resetNoiseSuppressor();
+        }
         // Kick active sockets immediately so transport loops abort without blocking the UI thread
         if (mode == ModePref::Wifi || mode == ModePref::WifiMic || mode == ModePref::Bluetooth) {
             usbExpectedDisconnect_.store(true, std::memory_order_release);
@@ -907,7 +909,11 @@ public:
 
     void setMicGain(float g) { micGain_.store(std::clamp(g, 0.2f, 4.0f)); }
     void setSpeakerGain(float g) { audio_.speakerGain.store(std::clamp(g, 0.1f, 2.5f)); }
-    void setNoiseGate(bool en) { noiseGate_.store(en); }
+    void setNoiseSuppression(NoiseSuppressionMode mode) {
+        if (noiseSuppression_.exchange(mode, std::memory_order_acq_rel) != mode) {
+            audio_.resetNoiseSuppressor();
+        }
+    }
     void setEchoInterlock(bool en) { echoInterlock_.store(en); }
     void setBufferPreset(BufferPreset preset) { audio_.setBufferPreset(preset); }
 
@@ -1384,6 +1390,7 @@ private:
             audio_.setTelemetrySuppressed(true);
         }
         if (muted_.exchange(nextMuted) != nextMuted) {
+            audio_.resetNoiseSuppressor();
             notifyStateChanged();
         }
     }
@@ -2120,7 +2127,10 @@ private:
                 int nextBatt = static_cast<int>(pkt.battery);
                 if (battery_.exchange(nextBatt) != nextBatt) telemetryChanged = true;
                 bool isMuted = (pkt.flags & FLAG_MUTED) != 0;
-                if (muted_.exchange(isMuted) != isMuted) telemetryChanged = true;
+                if (muted_.exchange(isMuted) != isMuted) {
+                    audio_.resetNoiseSuppressor();
+                    telemetryChanged = true;
+                }
                 if (telemetryChanged) {
                     notifyStateChanged();
                 }
@@ -2792,8 +2802,8 @@ private:
             uint32_t sr = (srKhz > 0) ? (static_cast<uint32_t>(srKhz) * 1000u) : defaultSampleRate;
             float lvl = 0.0f;
             audio_.pushWatchMicPcm(reinterpret_cast<const int16_t*>(payload), payloadBytes / 2, sr, wirelessBuffer,
-                                   micGain_.load(std::memory_order_relaxed), noiseGate_.load(std::memory_order_relaxed),
-                                   lvl);
+                                   micGain_.load(std::memory_order_relaxed),
+                                   noiseSuppression_.load(std::memory_order_relaxed), lvl);
             micLevel_.store(lvl, std::memory_order_relaxed);
         } else if (type == TYPE_HEARTBEAT) {
             audio_.setTelemetrySuppressed(true);
@@ -3083,7 +3093,10 @@ private:
                 int nextBatt = static_cast<int>(batt);
                 if (battery_.exchange(nextBatt) != nextBatt) stateChanged = true;
                 bool isMuted = (flags & FLAG_MUTED) != 0;
-                if (muted_.exchange(isMuted) != isMuted) stateChanged = true;
+                if (muted_.exchange(isMuted) != isMuted) {
+                    audio_.resetNoiseSuppressor();
+                    stateChanged = true;
+                }
                 if (stateChanged) {
                     notifyStateChanged();
                 }
@@ -3522,7 +3535,10 @@ private:
                 int nextBatt = static_cast<int>(pkt.battery);
                 if (battery_.exchange(nextBatt) != nextBatt) telemetryChanged = true;
                 bool isMuted = (pkt.flags & FLAG_MUTED) != 0;
-                if (muted_.exchange(isMuted) != isMuted) telemetryChanged = true;
+                if (muted_.exchange(isMuted) != isMuted) {
+                    audio_.resetNoiseSuppressor();
+                    telemetryChanged = true;
+                }
                 if (telemetryChanged) {
                     notifyStateChanged();
                 }
@@ -3605,7 +3621,7 @@ private:
     std::atomic<float> micLevel_{0.0f};
     std::atomic<float> spkLevel_{0.0f};
     std::atomic<float> micGain_{1.0f};
-    std::atomic<bool> noiseGate_{false};
+    std::atomic<NoiseSuppressionMode> noiseSuppression_{NoiseSuppressionMode::Rnnoise};
     std::atomic<bool> echoInterlock_{true};
     std::atomic<bool> localMonitorEnabled_{false};
 

@@ -8,6 +8,7 @@
 
 #include "dsp.hpp"
 #include "protocol.hpp"
+#include "rnnoise_denoiser.hpp"
 
 namespace nomi {
 
@@ -34,57 +35,122 @@ inline bool shouldSuppressMonitorEndpoint(const std::wstring& outputDeviceId, co
 }
 
 /**
- * Processes incoming watch mic PCM16 mono into float samples (with optional gain
- * boost and noise gate), pushes into primaryRing when pushToPrimary is true, and
- * tees the exact same processed samples into monitorRing when teeToMonitor is true.
+ * Returns the effective sample rate produced in the ring buffer for a given input
+ * sample rate and noise suppression mode (16 kHz wireless frames are upsampled 3x
+ * to 48 kHz when RNNoise is active).
+ */
+inline uint32_t effectiveMicRingSampleRate(uint32_t srcRate, NoiseSuppressionMode noiseMode,
+                                           const RnnoiseDenoiser* denoiser) {
+    if (noiseMode == NoiseSuppressionMode::Rnnoise && denoiser && denoiser->isReady() &&
+        (srcRate == RnnoiseDenoiser::kTargetRate || srcRate == RnnoiseDenoiser::kWirelessRate)) {
+        return RnnoiseDenoiser::kTargetRate;
+    }
+    return srcRate;
+}
+
+/**
+ * Processes incoming watch mic PCM16 mono into float samples (with RNNoise neural
+ * denoising, legacy RMS gate, or bypass + optional software gain boost), pushes
+ * into primaryRing when pushToPrimary is true, and tees the exact same processed
+ * samples into monitorRing when teeToMonitor is true.
+ *
+ * Zero heap allocations in all streaming paths.
+ */
+inline void processAndTeeWatchMicPcm(const int16_t* pcm, size_t samples, uint32_t srcRate, bool isWirelessMode,
+                                     float boost, NoiseSuppressionMode noiseMode, float& gateGain, float* pushScratch,
+                                     AudioRingBuffer& primaryRing, AudioRingBuffer& monitorRing, bool teeToMonitor,
+                                     float& outMicLevel, BufferPreset preset = BufferPreset::Balanced,
+                                     bool pushToPrimary = true, RnnoiseDenoiser* denoiser = nullptr,
+                                     uint32_t* outEffectiveRate = nullptr) {
+    if (!pcm || !pushScratch || samples == 0) {
+        if (outEffectiveRate) *outEffectiveRate = srcRate;
+        return;
+    }
+    constexpr size_t kScratchCap = 2048;
+    if (samples > kScratchCap) samples = kScratchCap;
+
+    const bool doBoost = std::fabs(boost - 1.0f) > 0.02f;
+    uint32_t effectiveRate = srcRate;
+    size_t outSamples = samples;
+    float rms = 0.0f;
+
+    if (noiseMode == NoiseSuppressionMode::Rnnoise && denoiser && denoiser->isReady() &&
+        (srcRate == RnnoiseDenoiser::kTargetRate || srcRate == RnnoiseDenoiser::kWirelessRate)) {
+        outSamples = denoiser->processPcm16(pcm, samples, srcRate, pushScratch, kScratchCap, effectiveRate);
+        if (outSamples == 0) {
+            outMicLevel = 0.0f;
+            if (outEffectiveRate) *outEffectiveRate = effectiveRate;
+            return;
+        }
+        float sumSq = 0.0f;
+        if (doBoost) {
+            for (size_t i = 0; i < outSamples; ++i) {
+                float v = fastTanh(pushScratch[i] * boost);
+                pushScratch[i] = v;
+                sumSq += v * v;
+            }
+        } else {
+            for (size_t i = 0; i < outSamples; ++i) {
+                float v = std::clamp(pushScratch[i], -1.0f, 1.0f);
+                pushScratch[i] = v;
+                sumSq += v * v;
+            }
+        }
+        rms = std::sqrt(sumSq / static_cast<float>(outSamples));
+    } else {
+        float sumSq = 0.0f;
+        const float inv32768 = 1.0f / 32768.0f;
+        if (doBoost) {
+            const float scale = inv32768 * boost;
+            for (size_t i = 0; i < samples; ++i) {
+                float v = fastTanh(static_cast<float>(pcm[i]) * scale);
+                pushScratch[i] = v;
+                sumSq += v * v;
+            }
+        } else {
+            for (size_t i = 0; i < samples; ++i) {
+                float v = static_cast<float>(pcm[i]) * inv32768;
+                pushScratch[i] = v;
+                sumSq += v * v;
+            }
+        }
+        rms = std::sqrt(sumSq / static_cast<float>(samples));
+        if (noiseMode == NoiseSuppressionMode::LegacyGate) {
+            float targetG = (rms > 0.015f) ? 1.0f : 0.08f;
+            gateGain += (targetG - gateGain) * (targetG > gateGain ? 0.55f : 0.10f);
+            if (std::fabs(gateGain - 1.0f) > 1e-4f) {
+                for (size_t i = 0; i < samples; ++i) {
+                    pushScratch[i] *= gateGain;
+                }
+                rms *= gateGain;
+            }
+        }
+    }
+
+    if (outEffectiveRate) *outEffectiveRate = effectiveRate;
+    outMicLevel = std::min(1.0f, rms * 3.5f);
+    size_t cap = std::min<size_t>(AudioRingBuffer::kCap - 1024u,
+                                  computeMaxLatencySamples(preset, effectiveRate, isWirelessMode));
+    if (pushToPrimary) {
+        primaryRing.push(pushScratch, outSamples, cap);
+    }
+    if (teeToMonitor) {
+        monitorRing.push(pushScratch, outSamples, cap);
+    }
+}
+
+/**
+ * Legacy overload preserving boolean noiseGate parameter for existing callers and tests.
  */
 inline void processAndTeeWatchMicPcm(const int16_t* pcm, size_t samples, uint32_t srcRate, bool isWirelessMode,
                                      float boost, bool noiseGate, float& gateGain, float* pushScratch,
                                      AudioRingBuffer& primaryRing, AudioRingBuffer& monitorRing, bool teeToMonitor,
                                      float& outMicLevel, BufferPreset preset = BufferPreset::Balanced,
                                      bool pushToPrimary = true) {
-    if (!pcm || !pushScratch || samples == 0) return;
-    if (samples > 2048) samples = 2048;
-
-    float sumSq = 0.0f;
-    const float inv32768 = 1.0f / 32768.0f;
-    bool doBoost = std::fabs(boost - 1.0f) > 0.02f;
-
-    if (doBoost) {
-        const float scale = inv32768 * boost;
-        for (size_t i = 0; i < samples; ++i) {
-            float v = fastTanh(static_cast<float>(pcm[i]) * scale);
-            pushScratch[i] = v;
-            sumSq += v * v;
-        }
-    } else {
-        for (size_t i = 0; i < samples; ++i) {
-            float v = static_cast<float>(pcm[i]) * inv32768;
-            pushScratch[i] = v;
-            sumSq += v * v;
-        }
-    }
-    float rms = std::sqrt(sumSq / static_cast<float>(samples));
-    if (noiseGate) {
-        float targetG = (rms > 0.015f) ? 1.0f : 0.08f;
-        gateGain += (targetG - gateGain) * (targetG > gateGain ? 0.55f : 0.10f);
-        if (std::fabs(gateGain - 1.0f) > 1e-4f) {
-            for (size_t i = 0; i < samples; ++i) {
-                pushScratch[i] *= gateGain;
-            }
-            rms *= gateGain;
-        }
-    }
-
-    outMicLevel = std::min(1.0f, rms * 3.5f);
-    size_t cap =
-        std::min<size_t>(AudioRingBuffer::kCap - 1024u, computeMaxLatencySamples(preset, srcRate, isWirelessMode));
-    if (pushToPrimary) {
-        primaryRing.push(pushScratch, samples, cap);
-    }
-    if (teeToMonitor) {
-        monitorRing.push(pushScratch, samples, cap);
-    }
+    processAndTeeWatchMicPcm(pcm, samples, srcRate, isWirelessMode, boost,
+                             noiseGate ? NoiseSuppressionMode::LegacyGate : NoiseSuppressionMode::Off, gateGain,
+                             pushScratch, primaryRing, monitorRing, teeToMonitor, outMicLevel, preset, pushToPrimary,
+                             nullptr, nullptr);
 }
 
 /**

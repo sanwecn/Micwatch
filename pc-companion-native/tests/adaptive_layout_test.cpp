@@ -55,10 +55,11 @@ void verifyLayoutGeometry(nomi::ModePref mode, bool duplexActive,
         {"cbOut", visualCombo(lo.cbOut)},
         {"lblBufferPreset", lo.lblBufferPreset},
         {"cbBufferPreset", visualCombo(lo.cbBufferPreset)},
+        {"lblNoiseSupp", lo.lblNoiseSupp},
+        {"cbNoiseSupp", visualCombo(lo.cbNoiseSupp)},
         {"lblMic", lo.lblMic},
         {"slMic", lo.slMic},
         {"lblMicVal", lo.lblMicVal},
-        {"chkGate", lo.chkGate},
         {"chkAutostart", lo.chkAutostart},
         {"chkMonitor", lo.chkMonitor},
         {"btnMute", lo.btnMute},
@@ -146,7 +147,7 @@ void testModeVisibilityAndLayout() {
         assert(!lo.showSpeaker);
         assert(!lo.showSpeakerMeter);
         assert(lo.headerHeight == nomi::kHeaderHeightCompact);
-        assert(lo.chkAutostart.x == 142);
+        assert(lo.chkAutostart.x == 18);
         verifyLayoutGeometry(nomi::ModePref::Usb, false);
     }
 
@@ -169,7 +170,7 @@ void testModeVisibilityAndLayout() {
         assert(lo.showSpeaker);
         assert(lo.showSpeakerMeter);
         assert(lo.headerHeight == nomi::kHeaderHeightDuplex);
-        assert(lo.chkAutostart.x == 318);
+        assert(lo.chkAutostart.x == 172);
         assert(lo.clientHeight > nomi::computeWindowLayout(nomi::ModePref::Usb, false).clientHeight);
         verifyLayoutGeometry(nomi::ModePref::Wifi, false);
     }
