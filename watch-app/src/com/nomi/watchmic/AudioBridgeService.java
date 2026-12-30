@@ -415,11 +415,8 @@ public class AudioBridgeService extends Service {
     @Override
     public void onDestroy() {
         destroying.set(true);
-        waitingForBluetooth.set(false);
+        signalStopNonBlocking();
         unregisterBluetoothReceiver();
-        stopPresenceLightMonitor();
-        stopBarometerMonitor();
-        stopAcousticEmitters();
         if (batteryReceiverRegistered) {
             batteryReceiverRegistered = false;
             try {
@@ -427,7 +424,6 @@ public class AudioBridgeService extends Service {
             } catch (IllegalArgumentException ignored) {}
         }
         stopForeground(STOP_FOREGROUND_REMOVE);
-        signalStopNonBlocking();
         enqueueStopBridge();
         controlExecutor.shutdown();
         super.onDestroy();
@@ -1118,8 +1114,8 @@ public class AudioBridgeService extends Service {
 
     /**
      * Non-blocking stop signal safe for the Android main thread: invalidates the current session,
-     * stops any tracked AudioRecord, closes active sockets to unblock I/O, and interrupts worker
-     * threads without acquiring the service monitor lock or calling Thread.join().
+     * stops any tracked AudioRecord and acoustic emitters, closes active sockets to unblock I/O,
+     * and interrupts worker threads without acquiring the service monitor lock or calling Thread.join().
      */
     private void signalStopNonBlocking() {
         sessionGen.incrementAndGet();
@@ -1134,23 +1130,23 @@ public class AudioBridgeService extends Service {
 
         stopActiveAudioRecord();
         closeActiveSockets();
+        signalAcousticEmittersStopNonBlocking();
         interruptAllWorkers();
     }
 
     private synchronized void stopBridgeInternal() {
-        unregisterBluetoothReceiver();
-        stopPresenceLightMonitor();
-        stopBarometerMonitor();
-        stopAcousticEmitters();
         signalStopNonBlocking();
+        unregisterBluetoothReceiver();
         clearBridgeError();
 
+        Thread sweepJoin = detachSweepTxThread();
         interruptAndJoinAllUntilDeadline(
                 TEARDOWN_JOIN_DEADLINE_MS,
                 usbSessionThread,
                 workerThread,
                 downlinkThread,
-                discoveryThread);
+                discoveryThread,
+                sweepJoin);
         usbSessionThread = null;
         workerThread = null;
         downlinkThread = null;
@@ -3702,23 +3698,35 @@ public class AudioBridgeService extends Service {
         }
     }
 
-    private void stopAcousticEmitters() {
+    private void signalAcousticEmittersStopNonBlocking() {
         sensorLiveStreamEnabled = false;
-        Thread sweepJoin;
+        Thread sweepThread;
         AudioTrack sweepTrack;
         synchronized (acousticEmitterLock) {
             acousticSweepRunning = false;
             preferUnprocessedMic = false;
             requestRecorderReopen.set(false);
-            sweepJoin = sweepTxThread;
-            sweepTxThread = null;
+            sweepThread = sweepTxThread;
             sweepTrack = sweepTxTrack;
             sweepTxTrack = null;
         }
         if (sweepTrack != null) {
             try { sweepTrack.stop(); } catch (Exception ignored) {}
         }
-        interruptAndJoinQuietly(sweepJoin, 250L);
+        interruptQuietly(sweepThread);
+    }
+
+    private Thread detachSweepTxThread() {
+        synchronized (acousticEmitterLock) {
+            Thread sweepThread = sweepTxThread;
+            sweepTxThread = null;
+            return sweepThread;
+        }
+    }
+
+    private void stopAcousticEmitters() {
+        signalAcousticEmittersStopNonBlocking();
+        detachSweepTxThread();
     }
 
     long clockElapsedMs() {
