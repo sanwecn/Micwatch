@@ -18,6 +18,9 @@
 #include <commctrl.h>
 #include <dbt.h>
 #include <dwmapi.h>
+#ifndef DWMWA_USE_IMMERSIVE_DARK_MODE
+#define DWMWA_USE_IMMERSIVE_DARK_MODE 20
+#endif
 #include <objidl.h>
 #include <shellapi.h>
 #include <uxtheme.h>
@@ -26,6 +29,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <iterator>
 #include <memory>
 #include <string>
 #include <vector>
@@ -125,22 +129,10 @@ float scaleDpiF(float px96, UINT dpi) {
 }
 
 void enablePerMonitorV2Dpi() {
-    HMODULE hUser32 = GetModuleHandleW(L"user32.dll");
-    using FnSetProcessDpiAwarenessContext = BOOL(WINAPI*)(DPI_AWARENESS_CONTEXT);
-    auto pSetCtx = getProcAddressTyped<FnSetProcessDpiAwarenessContext>(hUser32, "SetProcessDpiAwarenessContext");
-    if (pSetCtx) {
-        if (pSetCtx(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)) {
-            return;
-        }
-        if (pSetCtx(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE)) {
-            return;
-        }
+    if (SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)) {
+        return;
     }
-    using FnSetProcessDPIAware = BOOL(WINAPI*)();
-    auto pSetAware = getProcAddressTyped<FnSetProcessDPIAware>(hUser32, "SetProcessDPIAware");
-    if (pSetAware) {
-        pSetAware();
-    }
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE);
 }
 
 UINT getInitialDpi() {
@@ -156,22 +148,14 @@ UINT getInitialDpi() {
 
 UINT getWindowDpi(HWND hwnd) {
     if (hwnd) {
-        HMODULE hUser32 = GetModuleHandleW(L"user32.dll");
-        using FnGetDpiForWindow = UINT(WINAPI*)(HWND);
-        auto pGetDpi = getProcAddressTyped<FnGetDpiForWindow>(hUser32, "GetDpiForWindow");
-        if (pGetDpi) {
-            UINT d = pGetDpi(hwnd);
-            if (d >= 96) return d;
-        }
+        UINT d = GetDpiForWindow(hwnd);
+        if (d >= 96) return d;
     }
     return getInitialDpi();
 }
 
 void adjustWindowRectForDpi(RECT& rc, DWORD style, DWORD exStyle, UINT dpi) {
-    HMODULE hUser32 = GetModuleHandleW(L"user32.dll");
-    using FnAdjustForDpi = BOOL(WINAPI*)(LPRECT, DWORD, BOOL, DWORD, UINT);
-    auto pAdjust = getProcAddressTyped<FnAdjustForDpi>(hUser32, "AdjustWindowRectExForDpi");
-    if (pAdjust && pAdjust(&rc, style, FALSE, exStyle, dpi)) {
+    if (AdjustWindowRectExForDpi(&rc, style, FALSE, exStyle, dpi)) {
         return;
     }
     AdjustWindowRectEx(&rc, style, FALSE, exStyle);
@@ -237,8 +221,10 @@ void setAppDarkMode(bool enableDark, bool isStartup) {
 void applyWindowDarkMode(HWND hwnd, bool enableDark) {
     if (!hwnd) return;
     BOOL dark = enableDark ? TRUE : FALSE;
-    DwmSetWindowAttribute(hwnd, 20, &dark, sizeof(dark));
-    DwmSetWindowAttribute(hwnd, 19, &dark, sizeof(dark));
+    if (FAILED(DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark, sizeof(dark)))) {
+        constexpr DWORD kDwmwaUseImmersiveDarkModeBefore20H1 = 19;
+        DwmSetWindowAttribute(hwnd, kDwmwaUseImmersiveDarkModeBefore20H1, &dark, sizeof(dark));
+    }
 
     if (!isWindows10Build1903OrLater()) return;
     HMODULE hUxTheme = GetModuleHandleW(L"uxtheme.dll");
@@ -1240,8 +1226,8 @@ void setValidationHint(AppState& app, const std::wstring& hint) {
 void applyManualWifiSettingsFromUi(AppState& app) {
     wchar_t ipBuf[128]{};
     wchar_t portBuf[32]{};
-    GetWindowTextW(app.edWifiIp, ipBuf, static_cast<int>(sizeof(ipBuf) / sizeof(ipBuf[0])));
-    GetWindowTextW(app.edWifiPort, portBuf, static_cast<int>(sizeof(portBuf) / sizeof(portBuf[0])));
+    GetWindowTextW(app.edWifiIp, ipBuf, static_cast<int>(std::size(ipBuf)));
+    GetWindowTextW(app.edWifiPort, portBuf, static_cast<int>(std::size(portBuf)));
 
     std::wstring parsedIp;
     if (!nomi::parseOptionalIpv4(ipBuf, parsedIp)) {
@@ -1305,7 +1291,7 @@ bool ensureWifiPairingCodePopulated(AppState& app, bool forceRegenerate) {
 void applyWifiPairingCodeFromUi(AppState& app) {
     if (!app.edWifiPairCode) return;
     wchar_t codeBuf[64]{};
-    GetWindowTextW(app.edWifiPairCode, codeBuf, static_cast<int>(sizeof(codeBuf) / sizeof(codeBuf[0])));
+    GetWindowTextW(app.edWifiPairCode, codeBuf, static_cast<int>(std::size(codeBuf)));
 
     std::string normalized;
     bool valid = nomi::normalizeWifiPairingCodeInput(codeBuf, normalized);

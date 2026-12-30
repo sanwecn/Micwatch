@@ -264,7 +264,7 @@ inline int speakerGainToSliderPos(float gain) {
 
 inline std::wstring formatGainValue(float gain) {
     wchar_t buf[32]{};
-    std::swprintf(buf, sizeof(buf) / sizeof(buf[0]), L"%.1f", gain);
+    std::swprintf(buf, std::size(buf), L"%.1f", gain);
     return std::wstring(buf);
 }
 

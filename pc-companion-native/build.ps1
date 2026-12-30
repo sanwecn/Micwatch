@@ -103,6 +103,8 @@ try {
 
     $Flags = @(
         "-std=c++20",
+        "-D_WIN32_WINNT=0x0A00",
+        "-DWINVER=0x0A00",
         "-O3",
         "-DNDEBUG",
         "-flto",
