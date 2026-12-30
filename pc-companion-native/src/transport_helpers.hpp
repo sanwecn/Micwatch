@@ -827,6 +827,16 @@ inline UsbTargetResolution resolveUsbTarget(const std::vector<UsbDeviceInfo>& de
     return out;
 }
 
+// Installation must never follow a fallback device when a selected watch goes offline.
+inline std::string resolveApkInstallTarget(const std::vector<UsbDeviceInfo>& devices, const std::string& saved) {
+    const auto target = resolveUsbTarget(devices, saved);
+    if (target.savedOffline || !target.isWatch) return {};
+    if (saved.empty() &&
+        std::count_if(devices.begin(), devices.end(), [](const UsbDeviceInfo& d) { return d.isWatch; }) != 1)
+        return {};
+    return target.serial;
+}
+
 /**
  * Builds ordered USB stream probe candidates:
  * - If `savedSerial` is non-empty and online, probes only `savedSerial`.

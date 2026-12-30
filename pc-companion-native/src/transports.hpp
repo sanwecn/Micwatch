@@ -603,6 +603,9 @@ struct DeviceRefreshSnapshot {
     bool startEngine = false;
     bool wasVbCableFound = false;
     bool nowVbCableFound = false;
+    bool vbCableRepairAttempted = false;
+    int vbCableEndpointsRepaired = 0;
+    HRESULT vbCableRepairError = S_OK;
     std::vector<AudioDeviceInfo> outputs;
     std::vector<AudioDeviceInfo> loopbacks;
     std::vector<BtDeviceInfo> btDevices;
@@ -707,10 +710,15 @@ public:
             sendAcousticCmd(ACOUSTIC_CMD_SET_SENSOR_LIVE, enabled ? 1u : 0u, 0u);
         }
         if (!enabled) {
-            std::lock_guard<std::mutex> lk(sensorLiveMtx_);
-            watchSensorLive_ = SensorLivePacket{};
+            {
+                std::lock_guard<std::mutex> lk(sensorLiveMtx_);
+                watchSensorLive_ = SensorLivePacket{};
+            }
+            sensorLiveSeq_.fetch_add(1, std::memory_order_release);
         }
     }
+
+    uint64_t sensorLiveSequence() const noexcept { return sensorLiveSeq_.load(std::memory_order_acquire); }
 
     SensorLiveSnapshot getSensorLiveSnapshot() const {
         SensorLiveSnapshot snap{};
@@ -1220,7 +1228,7 @@ public:
         return controlWorker_.enqueue([this]() { applyToggleWatchMuteOnWorker(); });
     }
 
-    bool installWatchApk(const std::wstring& apkPath) {
+    bool installWatchApk(const std::wstring& apkPath, const std::string& targetSerial) {
         if (apkPath.empty()) {
             return false;
         }
@@ -1234,8 +1242,9 @@ public:
         }
         notifyStateChanged();
         ensureWatchAppWorkerStarted();
-        if (!watchAppWorker_.enqueueCoalesced(kCoalesceWatchAppInstall,
-                                              [this, apkPath]() { runInstallWatchApkOnWorker(apkPath); })) {
+        if (!watchAppWorker_.enqueueCoalesced(kCoalesceWatchAppInstall, [this, apkPath, targetSerial]() {
+                runInstallWatchApkOnWorker(apkPath, targetSerial);
+            })) {
             watchAppInstalling_.store(false, std::memory_order_release);
             notifyStateChanged();
             return false;
@@ -1329,7 +1338,8 @@ public:
             st.wifiError = wifiError_;
             in.wifiError = wifiError_;
             const bool usbReadyForAppCheck = st.adbReachable && in.hasUsbDevice && !in.usbConnected;
-            st.watchAppMissing = usbReadyForAppCheck && (watchAppState_ == WatchAppState::Missing);
+            st.watchAppMissing = usbReadyForAppCheck && (watchAppState_ == WatchAppState::Missing) &&
+                                 !resolveApkInstallTarget(usbDevices_, usbTargetSerial_).empty();
             st.watchAppInstallError = (usbReadyForAppCheck && watchAppInstallErrorId_ != StrId::Count)
                                           ? std::wstring(tr(watchAppInstallErrorId_))
                                           : L"";
@@ -1513,22 +1523,35 @@ private:
             diag_.record(DiagSeverity::Warn, L"WASAPI_VBCABLE", L"VBCABLE_REPAIR_FAIL",
                          L"hr=" + formatHresultHex(static_cast<uint32_t>(res.lastError)));
         }
-        const uint64_t latestGen = deviceRefreshGen_.load(std::memory_order_acquire);
+        // An earlier queued refresh may already have published the request generation.
+        // Give repair completion its own generation so the UI cannot drop it as a duplicate.
+        const uint64_t latestGen = deviceRefreshGen_.fetch_add(1, std::memory_order_acq_rel) + 1;
         const bool shouldStart = pendingDeviceRefreshStartEngine_.exchange(false, std::memory_order_acq_rel);
-        runDeviceRefreshOnWorker(latestGen, shouldStart);
+        runDeviceRefreshOnWorker(latestGen, shouldStart, /*vbCableRepairAttempted=*/true, res.endpointsRepaired,
+                                 res.lastError);
     }
 
-    void runDeviceRefreshOnWorker(uint64_t generation, bool startEngine) {
+    void runDeviceRefreshOnWorker(uint64_t generation, bool startEngine, bool vbCableRepairAttempted = false,
+                                  int vbCableEndpointsRepaired = 0, HRESULT vbCableRepairError = S_OK) {
         DeviceRefreshSnapshot snap;
         snap.generation = generation;
         snap.startEngine = startEngine;
         snap.wasVbCableFound = vbCableFound_.load(std::memory_order_acquire);
+        snap.vbCableRepairAttempted = vbCableRepairAttempted;
+        snap.vbCableEndpointsRepaired = vbCableEndpointsRepaired;
+        snap.vbCableRepairError = vbCableRepairError;
         refreshDevices(snap.outputs, snap.loopbacks, snap.btDevices);
         snap.nowVbCableFound = vbCableFound_.load(std::memory_order_acquire);
         snap.netAdapters = listLocalIpv4Adapters();
         {
             std::lock_guard<std::mutex> lk(deviceSnapshotMtx_);
             if (generation >= latestDeviceSnapshot_.generation) {
+                if (hasDeviceSnapshot_ && latestDeviceSnapshot_.vbCableRepairAttempted &&
+                    !snap.vbCableRepairAttempted) {
+                    snap.vbCableRepairAttempted = true;
+                    snap.vbCableEndpointsRepaired = latestDeviceSnapshot_.vbCableEndpointsRepaired;
+                    snap.vbCableRepairError = latestDeviceSnapshot_.vbCableRepairError;
+                }
                 latestDeviceSnapshot_ = std::move(snap);
                 hasDeviceSnapshot_ = true;
             }
@@ -1993,7 +2016,7 @@ private:
         });
     }
 
-    void runInstallWatchApkOnWorker(const std::wstring& apkPath) {
+    void runInstallWatchApkOnWorker(const std::wstring& apkPath, const std::string& targetSerial) {
         struct InstallScopeGuard {
             NomiEngine* self;
             ~InstallScopeGuard() {
@@ -2022,12 +2045,12 @@ private:
             return;
         }
 
-        std::string targetSerial;
+        bool sameWatch;
         {
             std::lock_guard<std::mutex> lk(statusMtx_);
-            targetSerial = resolveUsbTarget(usbDevices_, usbTargetSerial_).serial;
+            sameWatch = targetSerial == resolveApkInstallTarget(usbDevices_, usbTargetSerial_);
         }
-        if (!isSafeAdbSerial(targetSerial) || !isUsbSerialOnline(targetSerial)) {
+        if (!sameWatch || !isSafeAdbSerial(targetSerial) || !isUsbSerialOnline(targetSerial)) {
             setInstallError(StrId::ErrWatchApkNoDevice, L"WATCH_APK_NO_DEVICE", L"no online serial");
             return;
         }
@@ -2093,17 +2116,23 @@ private:
     }
 
     void notifyBtWake() {
-        { std::lock_guard<std::mutex> lk(btWakeMtx_); }
+        {
+            std::lock_guard<std::mutex> lk(btWakeMtx_);
+        }
         btWakeCv_.notify_all();
     }
 
     void notifyUsbWake() {
-        { std::lock_guard<std::mutex> lk(usbWakeMtx_); }
+        {
+            std::lock_guard<std::mutex> lk(usbWakeMtx_);
+        }
         usbWakeCv_.notify_all();
     }
 
     void notifyAdbTracker() {
-        { std::lock_guard<std::mutex> lk(adbTrackerMtx_); }
+        {
+            std::lock_guard<std::mutex> lk(adbTrackerMtx_);
+        }
         adbTrackerCv_.notify_all();
     }
 
@@ -3516,8 +3545,11 @@ private:
         } else if (type == TYPE_SENSOR_LIVE && payload && payloadBytes >= SENSOR_LIVE_PAYLOAD_LEN) {
             SensorLivePacket pkt{};
             if (parseSensorLivePayload(payload, payloadBytes, pkt)) {
-                std::lock_guard<std::mutex> lk(sensorLiveMtx_);
-                watchSensorLive_ = pkt;
+                {
+                    std::lock_guard<std::mutex> lk(sensorLiveMtx_);
+                    watchSensorLive_ = pkt;
+                }
+                sensorLiveSeq_.fetch_add(1, std::memory_order_release);
             }
         }
     }
@@ -4499,6 +4531,7 @@ private:
     std::atomic<bool> sensorLiveStreamEnabled_{false};
     mutable std::mutex sensorLiveMtx_;
     SensorLivePacket watchSensorLive_{};
+    std::atomic<uint64_t> sensorLiveSeq_{0};
 
     std::thread adbTrackerThread_;
     std::thread adbWatchdogThread_;

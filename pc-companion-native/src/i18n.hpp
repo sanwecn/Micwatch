@@ -197,6 +197,7 @@ enum class StrId : size_t {
     BannerVbNotDefaultMic,
     BannerVbNotDefaultMicDesc,
     BannerVbRepairBtn,
+    BannerVbRepairBtnRepairing,
     BannerSoundSettingsBtn,
     BannerAdbTitle,
     BannerAdbMissing,
@@ -317,6 +318,11 @@ enum class StrId : size_t {
     HintHotkeyConflictPrefix,
     HintHotkeyConflictSuffix,
     HintHotkeyRegFailedSuffix,
+    HintHotkeyPendingApply,
+    HintVbRepairRepairedPrefix,
+    HintVbRepairRepairedSuffix,
+    HintVbRepairAlreadyHealthy,
+    HintVbRepairFailedPrefix,
 
     // Plain diagnostic errors & status footer
     ErrWasapiOpenFail,
@@ -520,6 +526,7 @@ inline constexpr StrEntry kStrTable[static_cast<size_t>(StrId::Count)] = {
     {L"Select CABLE Output in Sound Settings, or inside your call app",
      L"可在声音设置中设为默认麦克风，或在通话软件内直接选择"},
     {L"Quick Fix", L"一键修复"},
+    {L"Repairing...", L"修复中..."},
     {L"Sound Settings", L"声音设置"},
     {L"Android ADB Tools · ", L"Android ADB 工具 · "},
     {L"Not Found", L"未找到"},
@@ -650,6 +657,11 @@ inline constexpr StrEntry kStrTable[static_cast<size_t>(StrId::Count)] = {
     {L"Hint: Global hotkey ", L"提示: 全局快捷键 "},
     {L" is in use by another app; choose another or clear.", L" 已被其他程序占用，请更换或清除"},
     {L" failed to register; choose another or clear.", L" 注册失败，请更换或清除"},
+    {L"Press Enter or click Apply to save mute hotkey.", L"按 Enter 或点击「应用」保存静音快捷键"},
+    {L"VB-Cable repaired (", L"VB-Cable 已修复 ("},
+    {L" endpoint(s) restored)", L" 个端点已恢复)"},
+    {L"VB-Cable endpoints are already healthy.", L"VB-Cable 端点状态正常，无需修复"},
+    {L"VB-Cable repair failed (hr=", L"VB-Cable 修复失败 (hr="},
 
     // Plain diagnostic errors & status footer
     {L"Failed to open audio output. Check virtual mic device or click Refresh.",
