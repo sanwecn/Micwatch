@@ -13,6 +13,8 @@ public abstract class Service extends Context {
     public final AtomicInteger stopForegroundCalls = new AtomicInteger(0);
     public final AtomicInteger onDestroyCalls = new AtomicInteger(0);
     public final AtomicInteger startForegroundCalls = new AtomicInteger(0);
+    public volatile int lastStartForegroundId = -1;
+    public volatile Notification lastStartForegroundNotification;
 
     public void onCreate() {}
 
@@ -35,6 +37,8 @@ public abstract class Service extends Context {
     }
 
     public final void startForeground(int id, Notification notification) {
+        lastStartForegroundId = id;
+        lastStartForegroundNotification = notification;
         startForegroundCalls.incrementAndGet();
     }
 }
