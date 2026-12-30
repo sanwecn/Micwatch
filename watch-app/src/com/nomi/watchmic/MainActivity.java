@@ -12,6 +12,7 @@ import android.content.IntentFilter;
 import android.content.ServiceConnection;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
+import android.content.res.Configuration;
 import android.net.Uri;
 import android.os.BatteryManager;
 import android.os.Bundle;
@@ -29,6 +30,7 @@ import android.view.WindowManager;
 import android.widget.FrameLayout;
 
 import java.util.Arrays;
+import java.util.Locale;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
@@ -47,6 +49,7 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
     private static final String PREF_GESTURE_HINT_SHOWN = "gesture_hint_shown";
     private static final String STATE_PICKER_FOCUS_INDEX = "picker_focus_index";
     private static final String STATE_SUPPRESS_AUTO_USB = "suppress_auto_usb";
+    private static final String STATE_ACTIVE_MODE = "active_mode";
 
     private FrameLayout root;
     private ModePickerView modePickerView;
@@ -61,6 +64,7 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
     private Mode pendingModeAfterPermission = Mode.NONE;
     private Mode pendingWifiModeAfterPairing = Mode.NONE;
     private boolean keepScreenOnPref = false;
+    private boolean appliedKeepScreenOn = false;
     private boolean gestureHintShown = false;
     private boolean recreatingForWindowFlag = false;
     private boolean suppressAutoUsb = false;
@@ -100,6 +104,7 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
                 && usbPlugged) {
             enterMode(Mode.USB);
         }
+        reconcileKeepScreenOnFlag(usbPlugged);
     };
 
     private final ServiceConnection serviceConn = new ServiceConnection() {
@@ -138,16 +143,27 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
                     }
                 }
                 showRecoveryOverlay(existingError, bridgeService.isActiveErrorRecoverable());
-            } else if (activeMode != Mode.NONE) {
-                if (nomiFaceView != null) {
-                    nomiFaceView.setLocalIp(bridgeService.getLocalWifiIp());
-                    nomiFaceView.setMuted(bridgeService.isMuted());
-                    nomiFaceView.setWifiDuplexActive(bridgeService.isWifiDuplexActive());
+            } else {
+                Mode svcMode = bridgeService.getCurrentMode();
+                WatchPolicy.ServiceAttachAction attachAction =
+                        WatchPolicy.resolveServiceAttachAction(svcMode, activeMode);
+                if (attachAction == WatchPolicy.ServiceAttachAction.REATTACH_RUNNING) {
+                    activeMode = WatchPolicy.resolveModeOnServiceConnected(svcMode, activeMode);
+                    if (modePickerView != null) {
+                        modePickerView.setFocusedMode(activeMode);
+                    }
+                    reattachNomiFaceFromService(activeMode);
+                } else if (attachAction == WatchPolicy.ServiceAttachAction.START_REQUESTED) {
+                    activeMode = WatchPolicy.resolveModeOnServiceConnected(svcMode, activeMode);
+                    if (modePickerView != null) {
+                        modePickerView.setFocusedMode(activeMode);
+                    }
+                    reattachNomiFaceFromService(activeMode);
+                    bridgeService.startMode(activeMode);
+                } else if (WatchPolicy.shouldAutoEnterUsb(activeMode, isRecoveryOverlayVisible(), suppressAutoUsb)
+                        && isUsbPlugged()) {
+                    enterMode(Mode.USB);
                 }
-                bridgeService.startMode(activeMode);
-            } else if (WatchPolicy.shouldAutoEnterUsb(activeMode, isRecoveryOverlayVisible(), suppressAutoUsb)
-                    && isUsbPlugged()) {
-                enterMode(Mode.USB);
             }
         }
 
@@ -169,24 +185,29 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
                 if (modePickerView != null) {
                     modePickerView.setUsbDocked(usbPlugged);
                 }
-                if (WatchPolicy.shouldAutoEnterUsb(activeMode, isRecoveryOverlayVisible(), suppressAutoUsb)) {
-                    if (usbPlugged) {
+                if (usbPlugged) {
+                    if (WatchPolicy.shouldAutoEnterUsb(activeMode, isRecoveryOverlayVisible(), suppressAutoUsb)) {
                         enterMode(Mode.USB);
-                    } else {
-                        // On Wear OS, BATTERY_PLUGGED_USB often updates a few hundred ms after POWER_CONNECTED
-                        uiHandler.postDelayed(delayedUsbCheck, 600);
-                        uiHandler.postDelayed(delayedUsbCheck, 1500);
                     }
+                    reconcileKeepScreenOnFlag(true);
+                } else {
+                    // On Wear OS, BATTERY_PLUGGED_USB often updates a few hundred ms after POWER_CONNECTED
+                    uiHandler.postDelayed(delayedUsbCheck, 600);
+                    uiHandler.postDelayed(delayedUsbCheck, 1500);
                 }
             } else if (Intent.ACTION_POWER_DISCONNECTED.equals(action)) {
                 uiHandler.removeCallbacks(delayedUsbCheck);
                 lastUsbDataConnected = false;
+                boolean usbPlugged = isUsbPlugged();
                 if (modePickerView != null) {
                     modePickerView.setUsbDocked(false);
                 }
                 if (activeMode == Mode.USB && bridgeService != null) {
                     // Drop any half-open TCP socket immediately so replugging USB connects cleanly
                     bridgeService.resetUsbClient();
+                }
+                if (!reconcileKeepScreenOnFlag(usbPlugged) && usbPlugged) {
+                    uiHandler.postDelayed(delayedUsbCheck, 600);
                 }
             } else if (ACTION_USB_STATE.equals(action)) {
                 boolean usbConnected = intent.getBooleanExtra("connected", false);
@@ -195,8 +216,9 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
                 boolean risingEdge = dataActive && !lastUsbDataConnected;
                 boolean fallingEdge = !dataActive && lastUsbDataConnected;
                 lastUsbDataConnected = dataActive;
+                boolean usbPlugged = isUsbPlugged();
                 if (modePickerView != null) {
-                    modePickerView.setUsbDocked(usbConnected || isUsbPlugged());
+                    modePickerView.setUsbDocked(usbConnected || usbPlugged);
                 }
                 if (risingEdge) {
                     suppressAutoUsb = false;
@@ -206,6 +228,10 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
                     }
                 } else if (fallingEdge && activeMode == Mode.USB && bridgeService != null) {
                     bridgeService.resetUsbClient();
+                }
+                if (!reconcileKeepScreenOnFlag(usbPlugged) && usbConnected != usbPlugged) {
+                    uiHandler.removeCallbacks(delayedUsbCheck);
+                    uiHandler.postDelayed(delayedUsbCheck, 600);
                 }
             }
         }
@@ -232,12 +258,15 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
                 restoredFocusIndex = savedInstanceState.getInt(STATE_PICKER_FOCUS_INDEX, -1);
             }
             suppressAutoUsb = savedInstanceState.getBoolean(STATE_SUPPRESS_AUTO_USB, false);
+            activeMode = WatchPolicy.parseSavedMode(
+                    savedInstanceState.getString(STATE_ACTIVE_MODE, null), Mode.NONE);
         }
 
         // Set FLAG_KEEP_SCREEN_ON ONCE at creation before view construction — NEVER mutate
         // WindowManager.LayoutParams at runtime (Android 9 Wear OS SurfaceFlinger BufferQueue leak).
         boolean usbPlugged = isUsbPlugged();
-        if (WatchPolicy.shouldKeepScreenOnOnCreate(usbPlugged, keepScreenOnPref)) {
+        appliedKeepScreenOn = WatchPolicy.shouldKeepScreenOnOnCreate(usbPlugged, keepScreenOnPref);
+        if (appliedKeepScreenOn) {
             getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         }
 
@@ -263,7 +292,6 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
         });
         modePickerView.setOnKeepScreenOnChangedListener(enabled -> {
             boolean currentUsbPlugged = isUsbPlugged();
-            boolean effectiveBefore = WatchPolicy.shouldKeepScreenOnOnCreate(currentUsbPlugged, keepScreenOnPref);
             keepScreenOnPref = enabled;
             getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
                     .edit()
@@ -271,12 +299,7 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
                     .apply();
             vibrateOneShot(14, 130);
             modePickerView.setUsbDocked(currentUsbPlugged);
-            boolean effectiveAfter = WatchPolicy.shouldKeepScreenOnOnCreate(currentUsbPlugged, keepScreenOnPref);
-            if (effectiveBefore != effectiveAfter) {
-                // Recreate Activity so FLAG_KEEP_SCREEN_ON is only ever applied cleanly in onCreate()
-                recreatingForWindowFlag = true;
-                recreate();
-            }
+            reconcileKeepScreenOnFlag(currentUsbPlugged);
         });
         modePickerView.setOnWifiUnpairListener(() -> {
             if (bridgeService != null && bridgeService.isWifiPaired()) {
@@ -355,7 +378,11 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
         root.addView(recoveryOverlayView);
         setContentView(root);
 
-        showModePickerUi();
+        if (activeMode != Mode.NONE) {
+            showActiveFaceUi(activeMode, false, false, "", activeMode == Mode.WIFI);
+        } else {
+            showModePickerUi();
+        }
 
         // Start & bind foreground service
         Intent svcIntent = new Intent(this, AudioBridgeService.class);
@@ -451,14 +478,53 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
         if (modePickerView != null) {
             outState.putInt(STATE_PICKER_FOCUS_INDEX, modePickerView.getFocusedIndex());
         }
-        outState.putBoolean(STATE_SUPPRESS_AUTO_USB, suppressAutoUsb || recreatingForWindowFlag);
+        if (activeMode != null && activeMode != Mode.NONE) {
+            outState.putString(STATE_ACTIVE_MODE, activeMode.name());
+        }
+        outState.putBoolean(STATE_SUPPRESS_AUTO_USB,
+                suppressAutoUsb || (recreatingForWindowFlag && activeMode == Mode.NONE));
+    }
+
+    @Override
+    public void onConfigurationChanged(Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        Locale locale = (newConfig != null && !newConfig.getLocales().isEmpty())
+                ? newConfig.getLocales().get(0)
+                : Locale.getDefault();
+        WatchStrings.setLanguagePref(WatchStrings.getLanguagePref(), locale);
+        if (modePickerView != null) {
+            modePickerView.refreshLanguage();
+            modePickerView.requestLayout();
+            modePickerView.invalidate();
+        }
+        if (wifiPairingView != null) {
+            wifiPairingView.refreshLanguage();
+            wifiPairingView.requestLayout();
+            wifiPairingView.invalidate();
+        }
+        if (recoveryOverlayView != null) {
+            recoveryOverlayView.refreshLanguage();
+            recoveryOverlayView.requestLayout();
+            recoveryOverlayView.invalidate();
+        }
+        if (nomiFaceView != null) {
+            nomiFaceView.wakeUp();
+            nomiFaceView.invalidate();
+        }
+        if (bridgeService != null) {
+            bridgeService.refreshNotificationLanguage();
+        }
     }
 
     @Override
     protected void onResume() {
         super.onResume();
+        boolean usbPlugged = isUsbPlugged();
         if (modePickerView != null) {
-            modePickerView.setUsbDocked(isUsbPlugged());
+            modePickerView.setUsbDocked(usbPlugged);
+        }
+        if (reconcileKeepScreenOnFlag(usbPlugged)) {
+            return;
         }
         if (pendingModeAfterPermission != Mode.NONE
                 && checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
@@ -509,6 +575,7 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
         pairingExecutor.shutdownNow();
         pairingInFlight = false;
         try { unregisterReceiver(powerReceiver); } catch (Exception ignored) {}
+        Mode serviceMode = (bridgeService != null) ? bridgeService.getCurrentMode() : Mode.NONE;
         if (serviceBound) {
             if (bridgeService != null) {
                 bridgeService.setCallback(null);
@@ -516,10 +583,51 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
             unbindService(serviceConn);
             serviceBound = false;
         }
-        if (!isChangingConfigurations() && !recreatingForWindowFlag) {
+        if (WatchPolicy.shouldStopServiceOnDestroy(
+                isFinishing(), isChangingConfigurations(), recreatingForWindowFlag, serviceMode, activeMode)) {
             stopService(new Intent(this, AudioBridgeService.class));
         }
         super.onDestroy();
+    }
+
+    private boolean reconcileKeepScreenOnFlag(boolean usbPlugged) {
+        if (isFinishing() || isDestroyed() || recreatingForWindowFlag) {
+            return false;
+        }
+        if (WatchPolicy.shouldRecreateForKeepScreenOn(appliedKeepScreenOn, usbPlugged, keepScreenOnPref)) {
+            // Recreate Activity so FLAG_KEEP_SCREEN_ON is only ever applied cleanly in onCreate()
+            recreatingForWindowFlag = true;
+            recreate();
+            return true;
+        }
+        return false;
+    }
+
+    private void reattachNomiFaceFromService(Mode mode) {
+        boolean connected = bridgeService != null && bridgeService.isConnected();
+        boolean muted = bridgeService != null && bridgeService.isMuted();
+        String localIp = bridgeService != null ? bridgeService.getLocalWifiIp() : "";
+        boolean duplexActive = bridgeService != null && bridgeService.isWifiDuplexActive();
+        showActiveFaceUi(mode, connected, muted, localIp, duplexActive);
+    }
+
+    private void showActiveFaceUi(Mode mode, boolean connected, boolean muted,
+                                  String localIp, boolean duplexActive) {
+        hideRecoveryOverlay();
+        hideWifiPairingUi();
+        if (modePickerView != null) {
+            modePickerView.setVisibility(View.GONE);
+        }
+        if (nomiFaceView != null) {
+            nomiFaceView.setSkin(activeSkin);
+            nomiFaceView.setMode(mode);
+            nomiFaceView.setConnected(connected);
+            nomiFaceView.setMuted(muted);
+            nomiFaceView.setLocalIp(localIp);
+            nomiFaceView.setWifiDuplexActive(duplexActive);
+            nomiFaceView.setVisibility(View.VISIBLE);
+            nomiFaceView.startAnimation();
+        }
     }
 
     @Override
