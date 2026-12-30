@@ -136,6 +136,7 @@ try {
         "-luxtheme",
         "-lshell32",
         "-lcomctl32",
+        "-lcomdlg32",
         "-lgdiplus",
         "-lgdi32",
         "-luser32",

@@ -14,6 +14,7 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.SharedPreferences;
+import android.graphics.drawable.Icon;
 import android.media.AudioAttributes;
 import android.media.AudioFormat;
 import android.media.AudioManager;
@@ -2485,12 +2486,12 @@ public class AudioBridgeService extends Service {
         PendingIntent mutePi = PendingIntent.getService(
                 this, NOTIF_REQ_TOGGLE_MUTE, muteIntent, PendingIntent.FLAG_UPDATE_CURRENT);
         String muteLabel = WatchStrings.notifActionMute(isMuted);
-        Notification.Action muteAction = new Notification.Action.Builder(0, muteLabel, mutePi).build();
+        Notification.Action muteAction = new Notification.Action.Builder((Icon) null, muteLabel, mutePi).build();
 
         Intent stopIntent = new Intent(this, AudioBridgeService.class).setAction(ACTION_STOP_BRIDGE);
         PendingIntent stopPi = PendingIntent.getService(
                 this, NOTIF_REQ_STOP_BRIDGE, stopIntent, PendingIntent.FLAG_UPDATE_CURRENT);
-        Notification.Action stopAction = new Notification.Action.Builder(0, WatchStrings.notifActionStop(), stopPi).build();
+        Notification.Action stopAction = new Notification.Action.Builder((Icon) null, WatchStrings.notifActionStop(), stopPi).build();
 
         return new Notification.Builder(this, CHANNEL_ID)
                 .setContentTitle(WatchStrings.appName())

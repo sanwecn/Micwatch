@@ -24,6 +24,7 @@ struct SetupBannerState {
     bool needSoundSettings = false;
     VbCableHealthStatus vbCableHealth = VbCableHealthStatus::Healthy;
     bool needAdb = false;
+    bool needWatchApp = false;
     int missingCount = 0;
     bool visible = false;
     bool collapsed = false;
@@ -41,7 +42,8 @@ inline bool modeRequiresAdb(ModePref mode) {
 
 inline SetupBannerState computeSetupBannerState(ModePref mode, bool vbCableFound, bool adbMissing,
                                                 bool collapsed = false,
-                                                VbCableHealthStatus vbHealth = VbCableHealthStatus::Healthy) {
+                                                VbCableHealthStatus vbHealth = VbCableHealthStatus::Healthy,
+                                                bool watchAppMissing = false) {
     SetupBannerState st;
     if (vbHealth == VbCableHealthStatus::InputDisabled) {
         st.needSoundSettings = true;
@@ -67,7 +69,8 @@ inline SetupBannerState computeSetupBannerState(ModePref mode, bool vbCableFound
         }
     }
     st.needAdb = adbMissing && modeRequiresAdb(mode);
-    st.missingCount = (st.hasVbCableRow() ? 1 : 0) + (st.needAdb ? 1 : 0);
+    st.needWatchApp = watchAppMissing && !adbMissing && modeRequiresAdb(mode);
+    st.missingCount = (st.hasVbCableRow() ? 1 : 0) + (st.needAdb ? 1 : 0) + (st.needWatchApp ? 1 : 0);
     st.visible = (st.missingCount > 0);
     if (st.visible) {
         st.collapsed = collapsed;
@@ -143,6 +146,7 @@ inline int resolveAutoRefreshOutputSelection(const std::vector<AudioDeviceInfo>&
 
 inline std::wstring formatDisconnectedDetail(ModePref mode, bool adbReachable, bool adbMissing, bool usbHardwarePresent,
                                              const std::wstring& firstOnlineSerial, const std::wstring& usbDiagState,
+                                             bool watchAppMissing = false, bool watchAppInstalling = false,
                                              ResolvedLanguage lang = getActiveLanguage()) {
     if (mode == ModePref::Usb) {
         if (!adbReachable) {
@@ -155,6 +159,14 @@ inline std::wstring formatDisconnectedDetail(ModePref mode, bool adbReachable, b
             return tr(StrId::DetailStartingAdbService, lang);
         }
         if (!firstOnlineSerial.empty()) {
+            if (watchAppInstalling) {
+                return std::wstring(tr(StrId::DetailUsbWatchInstallingPrefix, lang)) + firstOnlineSerial +
+                       tr(StrId::DetailUsbWatchInstallingSuffix, lang);
+            }
+            if (watchAppMissing) {
+                return std::wstring(tr(StrId::DetailUsbIdentifiedPrefix, lang)) + firstOnlineSerial +
+                       tr(StrId::DetailUsbIdentifiedWatchMissingSuffix, lang);
+            }
             return std::wstring(tr(StrId::DetailUsbIdentifiedPrefix, lang)) + firstOnlineSerial +
                    tr(StrId::DetailUsbIdentifiedWaitingSuffix, lang);
         }
@@ -175,6 +187,14 @@ inline std::wstring formatDisconnectedDetail(ModePref mode, bool adbReachable, b
 
     // ModePref::Auto
     if (!firstOnlineSerial.empty()) {
+        if (watchAppInstalling) {
+            return std::wstring(tr(StrId::DetailUsbWatchInstallingPrefix, lang)) + firstOnlineSerial +
+                   tr(StrId::DetailUsbWatchInstallingSuffix, lang);
+        }
+        if (watchAppMissing) {
+            return std::wstring(tr(StrId::DetailUsbIdentifiedPrefix, lang)) + firstOnlineSerial +
+                   tr(StrId::DetailUsbIdentifiedWatchMissingAutoSuffix, lang);
+        }
         return std::wstring(tr(StrId::DetailUsbIdentifiedPrefix, lang)) + firstOnlineSerial +
                tr(StrId::DetailUsbIdentifiedAutoSuffix, lang);
     }
@@ -185,6 +205,13 @@ inline std::wstring formatDisconnectedDetail(ModePref mode, bool adbReachable, b
         return usbDiagState;
     }
     return tr(StrId::DetailAutoListening, lang);
+}
+
+inline std::wstring formatDisconnectedDetail(ModePref mode, bool adbReachable, bool adbMissing, bool usbHardwarePresent,
+                                             const std::wstring& firstOnlineSerial, const std::wstring& usbDiagState,
+                                             ResolvedLanguage lang) {
+    return formatDisconnectedDetail(mode, adbReachable, adbMissing, usbHardwarePresent, firstOnlineSerial, usbDiagState,
+                                    false, false, lang);
 }
 
 } // namespace nomi

@@ -39,6 +39,7 @@ struct WindowLayout {
     bool showBannerVbRepair = false;
     bool showBannerSoundSettings = false;
     bool showBannerAdb = false;
+    bool showBannerWatchApp = false;
     bool showBt = false;
     bool showWifi = false;
     bool showWifiPairedControls = false;
@@ -63,6 +64,7 @@ struct WindowLayout {
     UiRect btnSetupSoundSettings;
     UiRect btnSetupAdb;
     UiRect btnSetupWifi;
+    UiRect btnSetupInstallApk;
 
     // Mode section
     UiRect lblModeTitle;
@@ -205,6 +207,7 @@ inline WindowLayout computeWindowLayout(ModePref mode, bool duplexActive,
     lo.showBannerVbRepair = banner.visible && !banner.collapsed && banner.needVbRepair;
     lo.showBannerSoundSettings = banner.visible && !banner.collapsed && banner.needSoundSettings;
     lo.showBannerAdb = banner.visible && !banner.collapsed && banner.needAdb;
+    lo.showBannerWatchApp = banner.visible && !banner.collapsed && banner.needWatchApp;
     lo.showBt = shouldShowBluetoothRow(mode);
     lo.showWifi = shouldShowWifiControls(mode);
     lo.showWifiPairedControls = lo.showWifi && wifiPaired;
@@ -244,6 +247,10 @@ inline WindowLayout computeWindowLayout(ModePref mode, bool duplexActive,
         if (lo.showBannerAdb) {
             lo.btnSetupAdb = {302, rowY + 10, 78, 26};
             lo.btnSetupWifi = {386, rowY + 10, 78, 26};
+            rowY += kSetupBannerRowHeight;
+        }
+        if (lo.showBannerWatchApp) {
+            lo.btnSetupInstallApk = {354, rowY + 10, 110, 26};
         }
 
         y = lo.bannerTop + lo.bannerHeight + kSetupBannerGapBelow;
@@ -369,9 +376,9 @@ inline bool shouldDefaultBannerCollapsed(ModePref mode, bool duplexActive, const
     if (!banner.visible || maxClientHeight <= 0) {
         return false;
     }
-    const SetupBannerState expanded =
-        computeSetupBannerState(mode, !banner.needVbCable && banner.vbCableHealth != VbCableHealthStatus::InputDisabled,
-                                banner.needAdb, /*collapsed=*/false, banner.vbCableHealth);
+    const SetupBannerState expanded = computeSetupBannerState(
+        mode, !banner.needVbCable && banner.vbCableHealth != VbCableHealthStatus::InputDisabled, banner.needAdb,
+        /*collapsed=*/false, banner.vbCableHealth, banner.needWatchApp);
     const WindowLayout expandedLayout =
         computeWindowLayout(mode, duplexActive, expanded, localMonitorEnabled, wifiPaired, showWifiMismatch);
     return expandedLayout.clientHeight > maxClientHeight;
@@ -579,6 +586,8 @@ struct StatusCopyInput {
     bool adbMissing = false;
     bool usbHardwarePresent = false;
     bool hasUsbDevice = false;
+    bool watchAppMissing = false;
+    bool watchAppInstalling = false;
     std::wstring activeUsbSerial;
     std::wstring firstUsbSerial;
     std::wstring usbDiagState;
@@ -646,7 +655,13 @@ inline void populatePlainStatusCopy(const StatusCopyInput& in, EngineStatus& st,
                 st.diagnosticDetail = L"usb-bridge-starting";
             }
         } else if (in.hasUsbDevice) {
-            st.detail = tr(StrId::DetailUsbWatchDetectedWaiting, lang);
+            if (in.watchAppInstalling) {
+                st.detail = tr(StrId::DetailUsbWatchInstalling, lang);
+            } else if (in.watchAppMissing) {
+                st.detail = tr(StrId::DetailUsbWatchDetectedMissing, lang);
+            } else {
+                st.detail = tr(StrId::DetailUsbWatchDetectedWaiting, lang);
+            }
             st.diagnosticDetail = in.firstUsbSerial;
         } else if (!in.usbDiagState.empty()) {
             st.detail = in.usbDiagState;
@@ -679,7 +694,13 @@ inline void populatePlainStatusCopy(const StatusCopyInput& in, EngineStatus& st,
         st.detail = tr(StrId::DetailWaitingBtWatch, lang);
     } else {
         if (in.hasUsbDevice) {
-            st.detail = tr(StrId::DetailUsbWatchDetectedAuto, lang);
+            if (in.watchAppInstalling) {
+                st.detail = tr(StrId::DetailUsbWatchInstalling, lang);
+            } else if (in.watchAppMissing) {
+                st.detail = tr(StrId::DetailUsbWatchDetectedMissingAuto, lang);
+            } else {
+                st.detail = tr(StrId::DetailUsbWatchDetectedAuto, lang);
+            }
             st.diagnosticDetail = in.firstUsbSerial;
         } else if (!in.adbReachable && in.adbMissing && in.usbHardwarePresent) {
             st.detail = tr(StrId::DetailUsbDockNoAdbWifiHint, lang);
