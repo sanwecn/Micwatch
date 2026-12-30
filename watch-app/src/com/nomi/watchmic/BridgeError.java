@@ -47,4 +47,28 @@ public enum BridgeError {
         this.primaryActionLabel = primaryActionLabel;
         this.defaultRecoverable = defaultRecoverable;
     }
+
+    public String getTitle() {
+        return WatchStrings.errorTitle(this);
+    }
+
+    public String getTitle(WatchStrings.Lang lang) {
+        return WatchStrings.errorTitle(this, lang);
+    }
+
+    public String getMessage() {
+        return WatchStrings.errorMessage(this);
+    }
+
+    public String getMessage(WatchStrings.Lang lang) {
+        return WatchStrings.errorMessage(this, lang);
+    }
+
+    public String getPrimaryActionLabel() {
+        return WatchStrings.errorAction(this);
+    }
+
+    public String getPrimaryActionLabel(WatchStrings.Lang lang) {
+        return WatchStrings.errorAction(this, lang);
+    }
 }

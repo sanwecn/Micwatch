@@ -40,6 +40,7 @@ public final class WifiPairingView extends WatchOverlayView {
             "⌫", "0", "✓"
     };
 
+    private final TextView titleView;
     private final TextView codeDisplayView;
     private final TextView hintView;
     private final TextView[] focusTargets = new TextView[FOCUS_COUNT];
@@ -57,8 +58,8 @@ public final class WifiPairingView extends WatchOverlayView {
         setClickable(true);
         setFocusable(true);
 
-        TextView titleView = new TextView(context);
-        titleView.setText("Wi-Fi 配对码");
+        titleView = new TextView(context);
+        titleView.setText(WatchStrings.pairingTitle());
         titleView.setTextColor(FG_PRIMARY);
         titleView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
         titleView.setTypeface(Typeface.DEFAULT_BOLD);
@@ -81,7 +82,7 @@ public final class WifiPairingView extends WatchOverlayView {
         contentContainer.addView(codeDisplayView, codeLp);
 
         hintView = new TextView(context);
-        hintView.setText("输入电脑端 6 位配对码");
+        hintView.setText(WatchStrings.pairingHintDefault());
         hintView.setTextColor(FG_SUB);
         hintView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f);
         hintView.setGravity(Gravity.CENTER);
@@ -117,14 +118,14 @@ public final class WifiPairingView extends WatchOverlayView {
         actionRow.setOrientation(HORIZONTAL);
         actionRow.setGravity(Gravity.CENTER);
 
-        TextView usbBtn = buildSecondaryButton(context, "USB 有线", FOCUS_BTN_USB);
+        TextView usbBtn = buildSecondaryButton(context, WatchStrings.pairingBtnUsb(), FOCUS_BTN_USB);
         LayoutParams usbLp = new LayoutParams(0, LayoutParams.WRAP_CONTENT, 1.3f);
         usbLp.rightMargin = keyGap;
         actionRow.addView(usbBtn, usbLp);
         focusTargets[FOCUS_BTN_USB] = usbBtn;
         focusRows[FOCUS_BTN_USB] = actionRow;
 
-        TextView backBtn = buildSecondaryButton(context, "返回", FOCUS_BTN_BACK);
+        TextView backBtn = buildSecondaryButton(context, WatchStrings.pairingBtnBack(), FOCUS_BTN_BACK);
         LayoutParams backLp = new LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f);
         actionRow.addView(backBtn, backLp);
         focusTargets[FOCUS_BTN_BACK] = backBtn;
@@ -195,9 +196,26 @@ public final class WifiPairingView extends WatchOverlayView {
         busy = false;
         showingError = false;
         focusedIndex = FOCUS_KEY_1;
-        setHint("输入电脑端 6 位配对码", false);
+        setHint(WatchStrings.pairingHintDefault(), false);
         updateFocusStyles();
         scrollFocusedItemIntoView();
+    }
+
+    public void refreshLanguage() {
+        if (titleView != null) {
+            titleView.setText(WatchStrings.pairingTitle());
+        }
+        if (focusTargets[FOCUS_BTN_USB] != null) {
+            focusTargets[FOCUS_BTN_USB].setText(WatchStrings.pairingBtnUsb());
+        }
+        if (focusTargets[FOCUS_BTN_BACK] != null) {
+            focusTargets[FOCUS_BTN_BACK].setText(WatchStrings.pairingBtnBack());
+        }
+        if (busy) {
+            setHint(WatchStrings.pairingHintDeriving(), false);
+        } else if (!showingError) {
+            setHint(WatchStrings.pairingHintDefault(), false);
+        }
     }
 
     public void clearDigits() {
@@ -209,13 +227,13 @@ public final class WifiPairingView extends WatchOverlayView {
     public void setBusy(boolean busy) {
         this.busy = busy;
         if (busy) {
-            setHint("正在派生加密密钥...", false);
+            setHint(WatchStrings.pairingHintDeriving(), false);
         }
     }
 
     public void showValidationError(String message) {
         busy = false;
-        setHint(message != null ? message : "请输入 6 位配对码", true);
+        setHint(message != null ? message : WatchStrings.pairingErrSixDigits(), true);
     }
 
     public int getDigitCount() {
@@ -287,7 +305,7 @@ public final class WifiPairingView extends WatchOverlayView {
         }
         digits[digitCount++] = d;
         if (showingError) {
-            setHint("输入电脑端 6 位配对码", false);
+            setHint(WatchStrings.pairingHintDefault(), false);
         }
         updateCodeDisplay();
     }
@@ -298,14 +316,14 @@ public final class WifiPairingView extends WatchOverlayView {
         }
         digits[--digitCount] = '\0';
         if (showingError) {
-            setHint("输入电脑端 6 位配对码", false);
+            setHint(WatchStrings.pairingHintDefault(), false);
         }
         updateCodeDisplay();
     }
 
     private void submitCode() {
         if (digitCount < CODE_LENGTH) {
-            showValidationError("请输入 6 位配对码");
+            showValidationError(WatchStrings.pairingErrSixDigits());
             return;
         }
         char[] copy = Arrays.copyOf(digits, digitCount);

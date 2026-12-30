@@ -158,6 +158,7 @@ void testSetupBannerStates() {
 }
 
 void testDisconnectedStatusDetails() {
+    nomi::setActiveLanguage(nomi::ResolvedLanguage::Chinese);
     auto usbDockMissingAdb = nomi::formatDisconnectedDetail(nomi::ModePref::Usb, false, true, true, L"", L"");
     assert(usbDockMissingAdb.find(L"USB 底座") != std::wstring::npos);
     assert(usbDockMissingAdb.find(L"adb.exe") != std::wstring::npos);
@@ -179,6 +180,13 @@ void testDisconnectedStatusDetails() {
 
     auto wifiMissingAdb = nomi::formatDisconnectedDetail(nomi::ModePref::Wifi, false, true, true, L"", L"");
     assert(wifiMissingAdb == L"局域网搜索手表 Wi-Fi...");
+
+    // English output check
+    nomi::setActiveLanguage(nomi::ResolvedLanguage::English);
+    assert(nomi::formatDisconnectedDetail(nomi::ModePref::Auto, false, true, false, L"", L"") ==
+           L"Auto listening on USB / Wi-Fi...");
+    assert(nomi::formatDisconnectedDetail(nomi::ModePref::Wifi, false, true, true, L"", L"") ==
+           L"Searching LAN for watch Wi-Fi...");
 
     std::printf("[PASS] disconnected status detail formatting\n");
 }

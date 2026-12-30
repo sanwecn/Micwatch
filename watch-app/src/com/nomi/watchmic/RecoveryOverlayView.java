@@ -89,7 +89,7 @@ public final class RecoveryOverlayView extends WatchOverlayView {
         primaryLp.bottomMargin = dp(6f);
         contentContainer.addView(primaryButton, primaryLp);
 
-        backButton = buildActionButton(context, "返回模式");
+        backButton = buildActionButton(context, WatchStrings.recoveryBackBtn());
         backButton.setOnClickListener(new OnClickListener() {
             @Override
             public void onClick(View v) {
@@ -129,12 +129,13 @@ public final class RecoveryOverlayView extends WatchOverlayView {
     public void showError(BridgeError error, boolean recoverable) {
         if (error == null) return;
         this.currentError = error;
-        titleView.setText(error.title);
-        messageView.setText(error.message);
+        titleView.setText(error.getTitle());
+        messageView.setText(error.getMessage());
 
-        primaryVisible = recoverable && error.primaryActionLabel != null;
+        String actionLabel = error.getPrimaryActionLabel();
+        primaryVisible = recoverable && actionLabel != null;
         if (primaryVisible) {
-            primaryButton.setText(error.primaryActionLabel);
+            primaryButton.setText(actionLabel);
             primaryButton.setVisibility(View.VISIBLE);
             focusedIndex = BTN_PRIMARY;
         } else {
@@ -143,6 +144,20 @@ public final class RecoveryOverlayView extends WatchOverlayView {
         }
         updateFocusStyles();
         scrollFocusedButtonIntoView();
+    }
+
+    public void refreshLanguage() {
+        if (backButton != null) {
+            backButton.setText(WatchStrings.recoveryBackBtn());
+        }
+        if (currentError != null) {
+            titleView.setText(currentError.getTitle());
+            messageView.setText(currentError.getMessage());
+            String actionLabel = currentError.getPrimaryActionLabel();
+            if (primaryVisible && actionLabel != null) {
+                primaryButton.setText(actionLabel);
+            }
+        }
     }
 
     public void moveFocus(int delta) {
