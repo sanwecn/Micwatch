@@ -1693,7 +1693,7 @@ private:
                 std::lock_guard<std::mutex> lk(statusMtx_);
                 watchAppInstallError_ = msg;
             }
-            diag_.record(DiagSeverity::Warning, L"USB", code, detail);
+            diag_.record(DiagSeverity::Warn, L"USB", code, detail);
         };
 
         const std::wstring canonicalApk = resolveCanonicalExistingFile(apkPath);
@@ -1776,7 +1776,7 @@ private:
             usbKick_.fetch_add(1, std::memory_order_acq_rel);
             notifyUsbWake();
         } else {
-            diag_.record(DiagSeverity::Warning, L"USB", L"WATCH_APK_VERIFY_FAIL", L"serial=" + wSerial);
+            diag_.record(DiagSeverity::Warn, L"USB", L"WATCH_APK_VERIFY_FAIL", L"serial=" + wSerial);
         }
     }
 
