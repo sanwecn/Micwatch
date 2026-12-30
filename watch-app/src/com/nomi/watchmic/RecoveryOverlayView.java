@@ -78,8 +78,10 @@ public final class RecoveryOverlayView extends WatchOverlayView {
         primaryButton.setOnClickListener(new OnClickListener() {
             @Override
             public void onClick(View v) {
-                focusedIndex = BTN_PRIMARY;
-                updateFocusStyles();
+                if (focusedIndex != BTN_PRIMARY) {
+                    focusedIndex = BTN_PRIMARY;
+                    updateFocusStyles();
+                }
                 if (listener != null && currentError != null) {
                     listener.onPrimaryAction(currentError);
                 }
@@ -93,8 +95,10 @@ public final class RecoveryOverlayView extends WatchOverlayView {
         backButton.setOnClickListener(new OnClickListener() {
             @Override
             public void onClick(View v) {
-                focusedIndex = BTN_BACK;
-                updateFocusStyles();
+                if (focusedIndex != BTN_BACK) {
+                    focusedIndex = BTN_BACK;
+                    updateFocusStyles();
+                }
                 if (listener != null) {
                     listener.onBackToModes();
                 }
@@ -161,9 +165,12 @@ public final class RecoveryOverlayView extends WatchOverlayView {
     }
 
     public void moveFocus(int delta) {
+        if (delta == 0) return;
         if (!primaryVisible) {
-            focusedIndex = BTN_BACK;
-            updateFocusStyles();
+            if (focusedIndex != BTN_BACK) {
+                focusedIndex = BTN_BACK;
+                updateFocusStyles();
+            }
             return;
         }
         int next = focusedIndex + (delta > 0 ? 1 : -1);
@@ -172,8 +179,8 @@ public final class RecoveryOverlayView extends WatchOverlayView {
         if (next != focusedIndex) {
             focusedIndex = next;
             updateFocusStyles();
+            scrollFocusedButtonIntoView();
         }
-        scrollFocusedButtonIntoView();
     }
 
     public void triggerFocusedAction() {

@@ -964,21 +964,14 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
         float driftX = (float) (Math.sin(tSec * 0.041) * 9.0);
         float driftY = (float) (Math.cos(tSec * 0.029) * 11.0);
 
-        // Gentle organic 0.28Hz breathing float
-        float breatheWave = (float) Math.sin(tSec * 1.75);
-        float breatheY = breatheWave * (2.6f - sleepBlend * 1.2f);
-        float breatheScale = 1.0f + breatheWave * 0.014f;
-
-        float faceCx = w * 0.5f + driftX;
-        float faceCy = h * 0.485f + driftY;
-        float haloHalfW = w * 0.435f;
-        float haloHalfH = h * 0.440f;
-
         float lum = 1.0f - 0.50f * sleepBlend;
         int baseAlpha = Math.max(85, Math.min(255, Math.round(lum * 255f)));
 
         boolean roundScreen = isScreenRound;
         int chinInsetPx = bottomChinInsetPx;
+
+        // Deferred 0.28Hz breathing float (skipped on connected Bloub Cloud frames)
+        float breatheWave = Float.NaN;
 
         if (skin == Skin.BLOUB_CLOUD) {
             bloubCloudRenderer.render(
@@ -988,6 +981,15 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
                     activeExpr, exprBlend, curiousSign,
                     gazeX, gazeY, headTilt, eyeSquash, blinkClose, haloPhase);
         } else {
+            breatheWave = (float) Math.sin(tSec * 1.75);
+            float breatheY = breatheWave * (2.6f - sleepBlend * 1.2f);
+            float breatheScale = 1.0f + breatheWave * 0.014f;
+
+            float faceCx = w * 0.5f + driftX;
+            float faceCy = h * 0.485f + driftY;
+            float haloHalfW = w * 0.435f;
+            float haloHalfH = h * 0.440f;
+
             // 1. Connecting Comet (when disconnected) or Ultra-Fine Restrained Sound Ripple Halo (when sound > noise floor)
             drawNomiHalo(canvas, faceCx, faceCy, haloHalfW, haloHalfH, tSec, breatheWave, baseAlpha);
 
@@ -1203,6 +1205,9 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
                 textPaint.setAlpha(Math.round(hintVis * 175f));
                 canvas.drawText(hintText, w * 0.5f, gY, textPaint);
             } else if (connectBlend < 0.98f) {
+                if (Float.isNaN(breatheWave)) {
+                    breatheWave = (float) Math.sin(tSec * 1.75);
+                }
                 float hintAlpha = (1f - connectBlend) * (0.55f + 0.25f * breatheWave);
                 float hintX = w * 0.5f + driftX * 0.3f;
                 Mode currentMode = mode;

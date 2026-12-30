@@ -79,7 +79,7 @@ import java.util.concurrent.atomic.AtomicReference;
  *   stop-broadcast-on-connect, reusable DatagramPacket (zero GC), seq ordering, DTX on mute/echo-interlock.
  * - Mode 3 (Bluetooth Pure Mic): Classic BT RFCOMM SPP, 16kHz / 20ms frames, DTX on mute.
  *
- * DSP: Exact sample-rate-calibrated 80Hz HPF + single-pass short[] AGC + fast Pade tanh limiter.
+ * DSP: Exact sample-rate-calibrated 80Hz HPF + single-pass short[] AGC + PCM16 tanh LUT limiter.
  */
 public class AudioBridgeService extends Service {
     private static final String TAG = "NomiAudioBridge";
@@ -98,17 +98,37 @@ public class AudioBridgeService extends Service {
     static final float MIC_GAIN_MIN = 6.0f;
     static final float MIC_GAIN_MAX = 50.0f;
 
+    // 2049-entry (4 KiB) PCM16 tanh lookup table covering [-3.0f, 3.0f]
+    private static final int TANH_LUT_SIZE = 2049;
+    private static final int TANH_LUT_MAX_IDX = TANH_LUT_SIZE - 1;
+    private static final int TANH_LUT_MID = TANH_LUT_MAX_IDX / 2;
+    private static final float TANH_LUT_LIMIT = 3.0f;
+    private static final float TANH_LUT_SCALE = TANH_LUT_MID / TANH_LUT_LIMIT;
+    private static final short[] TANH_LUT = new short[TANH_LUT_SIZE];
+
+    static {
+        TANH_LUT[0] = -32767;
+        TANH_LUT[TANH_LUT_MAX_IDX] = 32767;
+        for (int i = 1; i < TANH_LUT_MAX_IDX; i++) {
+            double x = (i - TANH_LUT_MID) * (TANH_LUT_LIMIT / (double) TANH_LUT_MID);
+            TANH_LUT[i] = (short) Math.round(Math.tanh(x) * 32767.0);
+        }
+    }
+
     static final long WAKE_LOCK_TIMEOUT_MS = 5L * 60L * 1000L;
     static final long WAKE_LOCK_RENEW_INTERVAL_MS = 2L * 60L * 1000L;
     static final long WIFI_PEER_TIMEOUT_MS = 6500L;
     static final long WIFI_DISCOVERY_INITIAL_INTERVAL_MS = 1000L;
     static final long WIFI_DISCOVERY_MAX_INTERVAL_MS = 15_000L;
+    static final int WIFI_DISCOVERY_MAX_TIMEOUT_MS = 30_000;
+    static final long SPK_VIS_STALE_MS = 380L;
     static final long WIFI_KEY_MISMATCH_WINDOW_MS = 5000L;
     static final long WIFI_KEY_MISMATCH_EXPIRE_MS = 15_000L;
     static final int WIFI_KEY_MISMATCH_MAX_PEERS = 16;
     static final long WIFI_IDLE_TIMEOUT_MS = 10L * 60L * 1000L;
     static final long BT_IDLE_TIMEOUT_MS = 10L * 60L * 1000L;
-    static final int BT_ACCEPT_TIMEOUT_MS = 1000;
+    static final int BT_ACCEPT_MAX_TIMEOUT_MS = 30_000;
+    static final int BT_ACCEPT_TIMEOUT_MS = BT_ACCEPT_MAX_TIMEOUT_MS;
     static final long TEARDOWN_JOIN_DEADLINE_MS = 1500L;
     static final long CTRL_READER_JOIN_TIMEOUT_MS = 200L;
     static final long USB_PREEMPT_JOIN_TIMEOUT_MS = 500L;
@@ -144,6 +164,7 @@ public class AudioBridgeService extends Service {
     private volatile boolean activeErrorRecoverable = false;
     private volatile Mode lastFailedMode = Mode.NONE;
     private volatile float lastSpkVis = 0f;
+    private volatile long lastSpkAudioMs = 0L;
     private volatile long lastSpkActiveMs = 0L;
     private float echoReleaseGain = 1.0f;
 
@@ -208,6 +229,7 @@ public class AudioBridgeService extends Service {
     private volatile WifiCrypto.Session wifiCryptoSession;
     private final Object wifiMismatchLock = new Object();
     private final Map<String, MismatchPeerEntry> wifiMismatchPeers = new HashMap<>();
+    private volatile boolean wifiMismatchPeersNonEmpty = false;
     private volatile boolean wifiKeyMismatchHintActive = false;
 
     private static final class MismatchPeerEntry {
@@ -215,12 +237,13 @@ public class AudioBridgeService extends Service {
         long activeUntilMs;
     }
 
-    // Package-private tunable timings for deterministic JVM unit tests
+    // Package-private tunable timings/caps for deterministic JVM unit tests
     long wifiIdleTimeoutMs = WIFI_IDLE_TIMEOUT_MS;
     long btIdleTimeoutMs = BT_IDLE_TIMEOUT_MS;
+    int btAcceptMaxTimeoutMs = BT_ACCEPT_MAX_TIMEOUT_MS;
     long wifiPeerTimeoutMs = WIFI_PEER_TIMEOUT_MS;
-    long wifiIdlePollMs = 250L;
-    int wifiDiscoverySocketTimeoutMs = 800;
+    long wifiIdlePollMs = Long.MAX_VALUE;
+    int wifiDiscoverySocketTimeoutMs = WIFI_DISCOVERY_MAX_TIMEOUT_MS;
     long wifiKeyMismatchExpireMs = WIFI_KEY_MISMATCH_EXPIRE_MS;
     long telemetryIntervalMs = TELEMETRY_INTERVAL_MS;
     long telemetryInitialDelayMs = TELEMETRY_INITIAL_DELAY_MS;
@@ -425,8 +448,13 @@ public class AudioBridgeService extends Service {
         }
         resetWifiCryptoSession(true);
         resetWifiHmacMismatch();
+        boolean hadPeer;
         synchronized (wifiPeerMonitor) {
+            hadPeer = (wifiPeerSnapshot != null);
             wifiPeerSnapshot = null;
+        }
+        if (hadPeer) {
+            wakeWifiDiscoverySocket();
         }
         String fp = WifiCrypto.keyFingerprint(copy);
         notifyWifiPairingChanged(true, fp);
@@ -457,9 +485,14 @@ public class AudioBridgeService extends Service {
         }
         resetWifiCryptoSession(true);
         resetWifiHmacMismatch();
+        boolean hadPeer;
         synchronized (wifiPeerMonitor) {
+            hadPeer = (wifiPeerSnapshot != null);
             wifiPeerSnapshot = null;
             lastWifiPeerSeenMs = 0L;
+        }
+        if (hadPeer) {
+            wakeWifiDiscoverySocket();
         }
         if (currentMode == Mode.WIFI || currentMode == Mode.WIFI_MIC) {
             notifyConnected(false);
@@ -672,6 +705,21 @@ public class AudioBridgeService extends Service {
         }
     }
 
+    long computeRemainingWakeLockRenewMs(long nowMs) {
+        if (wakeLock == null || destroying.get() || controlExecutor.isShutdown()) {
+            return Long.MAX_VALUE;
+        }
+        if (wakeLockRenewPending.get()) {
+            return WAKE_LOCK_RENEW_INTERVAL_MS;
+        }
+        long elapsed = nowMs - lastWakeLockRenewMs;
+        if (elapsed < 0L) {
+            return WAKE_LOCK_RENEW_INTERVAL_MS;
+        }
+        long remaining = WAKE_LOCK_RENEW_INTERVAL_MS - elapsed;
+        return Math.max(1L, remaining);
+    }
+
     private void acquireWifiLockIfActive(int gen) {
         if (wifiLock == null || wifiLockAcquired.get()) return;
         synchronized (lockStateMonitor) {
@@ -687,8 +735,13 @@ public class AudioBridgeService extends Service {
     }
 
     private void releaseWifiLock() {
+        if (!wifiLockAcquired.get()) {
+            return;
+        }
         synchronized (lockStateMonitor) {
-            wifiLockAcquired.set(false);
+            if (!wifiLockAcquired.getAndSet(false)) {
+                return;
+            }
             if (wifiLock != null && wifiLock.isHeld()) {
                 wifiLock.release();
             }
@@ -817,6 +870,7 @@ public class AudioBridgeService extends Service {
         currentMode = Mode.NONE;
         wifiDuplexActive = false;
         lastSpkVis = 0f;
+        lastSpkAudioMs = 0L;
         lastSpkActiveMs = 0L;
         notifyConnected(false);
         notifyLevel(0f);
@@ -845,6 +899,7 @@ public class AudioBridgeService extends Service {
         currentMode = Mode.NONE;
         wifiDuplexActive = false;
         lastSpkVis = 0f;
+        lastSpkAudioMs = 0L;
         lastSpkActiveMs = 0L;
         waitingForBluetooth.set(false);
         notifyConnected(false);
@@ -1113,6 +1168,17 @@ public class AudioBridgeService extends Service {
         }
     }
 
+    int computeBtAcceptTimeoutMs(long nowMs, long disconnectedSinceMs) {
+        long remainingIdle = btIdleTimeoutMs - (nowMs - disconnectedSinceMs);
+        if (remainingIdle <= 0L) {
+            return 1;
+        }
+        long remainingWakeRenew = computeRemainingWakeLockRenewMs(nowMs);
+        long capMs = Math.max(1, btAcceptMaxTimeoutMs);
+        long bounded = Math.min(capMs, Math.min(remainingIdle, remainingWakeRenew));
+        return (int) Math.max(1L, Math.min(Integer.MAX_VALUE, bounded));
+    }
+
     void runBluetoothLoop(final int gen) {
         boolean handedOffToBtWait = false;
         try {
@@ -1149,8 +1215,9 @@ public class AudioBridgeService extends Service {
                             break;
                         }
                         long acceptStart = clockElapsedMs();
+                        int acceptTimeoutMs = computeBtAcceptTimeoutMs(acceptStart, disconnectedSinceMs);
                         try {
-                            sock = server.accept(BT_ACCEPT_TIMEOUT_MS);
+                            sock = server.accept(acceptTimeoutMs);
                         } catch (IOException e) {
                             if (!isSessionActive(gen)) {
                                 break;
@@ -1167,7 +1234,7 @@ public class AudioBridgeService extends Service {
                                 break;
                             }
                             long elapsed = clockElapsedMs() - acceptStart;
-                            if (elapsed < 50L) {
+                            if (elapsed < Math.min(50L, acceptTimeoutMs)) {
                                 throw e;
                             }
                         }
@@ -1483,6 +1550,7 @@ public class AudioBridgeService extends Service {
             restoreAudioRouting();
         }
         lastSpkVis = 0f;
+        lastSpkAudioMs = 0L;
         lastSpkActiveMs = 0L;
         return false;
     }
@@ -1497,6 +1565,7 @@ public class AudioBridgeService extends Service {
             restoreAudioRouting();
         }
         lastSpkVis = 0f;
+        lastSpkAudioMs = 0L;
         lastSpkActiveMs = 0L;
         if (allowDuplex && !wifiDuplexActive) {
             wifiDuplexActive = true;
@@ -1610,7 +1679,7 @@ public class AudioBridgeService extends Service {
         try {
             try {
                 udpUplinkSocket = createUdpUplinkSocket();
-                udpDownlinkSocket = createUdpBoundSocket(Protocol.UDP_DOWNLINK_PORT, false, 500, gen);
+                udpDownlinkSocket = createUdpBoundSocket(Protocol.UDP_DOWNLINK_PORT, false, 0, gen);
                 udpDiscoverySocket = createUdpBoundSocket(
                         Protocol.UDP_DISCOVERY_PORT, true, wifiDiscoverySocketTimeoutMs, gen);
             } catch (IOException e) {
@@ -1652,6 +1721,7 @@ public class AudioBridgeService extends Service {
             int wifiHandshakesAtStart = wifiHandshakeCount.get();
             long lastDtxHbMs = 0L;
             long disconnectedSinceMs = clockElapsedMs();
+            boolean peerWasActive = false;
 
             while (isSessionActive(gen)) {
                 maybeRenewWakeLock(gen);
@@ -1659,11 +1729,17 @@ public class AudioBridgeService extends Service {
                 WifiCrypto.Session session = wifiCryptoSession;
 
                 if (peer == null || session == null || session.isClosed()) {
-                    cleanupWifiPeerAudio(recorder, duplexAudioRoutingActive, allowDuplex);
-                    recorder = null;
-                    duplexAudioRoutingActive = false;
+                    if (peerWasActive || recorder != null || duplexAudioRoutingActive || wifiLockAcquired.get()) {
+                        cleanupWifiPeerAudio(recorder, duplexAudioRoutingActive, allowDuplex);
+                        recorder = null;
+                        duplexAudioRoutingActive = false;
+                        peerWasActive = false;
+                        disconnectedSinceMs = clockElapsedMs();
+                        wakeWifiDiscoverySocket();
+                    }
 
-                    long idleElapsed = clockElapsedMs() - disconnectedSinceMs;
+                    long idleNow = clockElapsedMs();
+                    long idleElapsed = idleNow - disconnectedSinceMs;
                     if (idleElapsed >= wifiIdleTimeoutMs) {
                         Log.i(TAG, "Wi-Fi disconnected idle timeout reached (" + idleElapsed + "ms)");
                         break;
@@ -1672,17 +1748,19 @@ public class AudioBridgeService extends Service {
                         WifiCrypto.Session curSess = wifiCryptoSession;
                         if (isSessionActive(gen)
                                 && (wifiPeerSnapshot == null || curSess == null || curSess.isClosed())) {
-                            long remaining = wifiIdleTimeoutMs - (clockElapsedMs() - disconnectedSinceMs);
-                            if (remaining <= 0L) {
+                            long waitMs = computeWifiIdleWaitMs(clockElapsedMs(), disconnectedSinceMs);
+                            if (waitMs <= 0L) {
                                 break;
                             }
                             try {
-                                wifiPeerMonitor.wait(Math.max(1L, Math.min(wifiIdlePollMs, remaining)));
+                                wifiPeerMonitor.wait(waitMs);
                             } catch (InterruptedException ignored) {}
                         }
                     }
                     continue;
                 }
+
+                peerWasActive = true;
 
                 // Peer is active: lazily acquire Wi-Fi lock once and initialize audio hardware with retry
                 if (!wifiLockAcquired.get()) {
@@ -1773,6 +1851,7 @@ public class AudioBridgeService extends Service {
                     if (peer == null) {
                         resetWifiCryptoSession(true);
                         lastSpkVis = 0f;
+                        lastSpkAudioMs = 0L;
                         lastSpkActiveMs = 0L;
                         notifyConnected(false);
                         notifyLevel(0f);
@@ -1784,7 +1863,9 @@ public class AudioBridgeService extends Service {
                     cleanupWifiPeerAudio(recorder, duplexAudioRoutingActive, allowDuplex);
                     recorder = null;
                     duplexAudioRoutingActive = false;
+                    peerWasActive = false;
                     disconnectedSinceMs = clockElapsedMs();
+                    wakeWifiDiscoverySocket();
                     continue;
                 }
 
@@ -1829,7 +1910,7 @@ public class AudioBridgeService extends Service {
                     // DTX during mute or speaker echo-interlock: zero radio spam & freeze AGC
                     echoReleaseGain = 0f;
                     if (!muted && echoSuppressed) {
-                        notifyLevel(lastSpkVis);
+                        notifyLevel(readCurrentSpkVis(now));
                     } else {
                         notifyLevel(0f);
                     }
@@ -1976,6 +2057,32 @@ public class AudioBridgeService extends Service {
         }
     }
 
+    float readCurrentSpkVis(long nowMs) {
+        float vis = lastSpkVis;
+        if (vis == 0f) {
+            return 0f;
+        }
+        long lastAudio = lastSpkAudioMs;
+        if (lastAudio <= 0L || (nowMs - lastAudio) > SPK_VIS_STALE_MS) {
+            lastSpkVis = 0f;
+            return 0f;
+        }
+        return vis;
+    }
+
+    long computeWifiIdleWaitMs(long nowMs, long disconnectedSinceMs) {
+        long remainingIdle = wifiIdleTimeoutMs - (nowMs - disconnectedSinceMs);
+        if (remainingIdle <= 0L) {
+            return 0L;
+        }
+        long remainingWakeRenew = computeRemainingWakeLockRenewMs(nowMs);
+        long deadlineMs = Math.min(remainingIdle, remainingWakeRenew);
+        if (wifiIdlePollMs > 0L && wifiIdlePollMs < deadlineMs) {
+            deadlineMs = wifiIdlePollMs;
+        }
+        return Math.max(1L, deadlineMs);
+    }
+
     boolean recordWifiHmacMismatch(String sourceIp, long nowMs) {
         if (sourceIp == null || sourceIp.isEmpty()) {
             return false;
@@ -2008,15 +2115,24 @@ public class AudioBridgeService extends Service {
                 created.activeUntilMs = 0L;
                 wifiMismatchPeers.put(sourceIp, created);
             }
+            wifiMismatchPeersNonEmpty = !wifiMismatchPeers.isEmpty();
             active = hasActiveWifiMismatchLocked(nowMs);
         }
         return active;
     }
 
     boolean expireWifiHmacMismatchIfNeeded(long nowMs) {
+        if (!wifiMismatchPeersNonEmpty) {
+            if (wifiKeyMismatchHintActive) {
+                notifyWifiKeyMismatchHint(false);
+                return true;
+            }
+            return false;
+        }
         boolean stillActive;
         synchronized (wifiMismatchLock) {
             pruneExpiredWifiMismatchesLocked(nowMs);
+            wifiMismatchPeersNonEmpty = !wifiMismatchPeers.isEmpty();
             stillActive = hasActiveWifiMismatchLocked(nowMs);
         }
         if (!stillActive && wifiKeyMismatchHintActive) {
@@ -2024,6 +2140,64 @@ public class AudioBridgeService extends Service {
             return true;
         }
         return false;
+    }
+
+    private long computeNextWifiMismatchExpiryRemainingMs(long nowMs) {
+        if (!wifiMismatchPeersNonEmpty) {
+            return Long.MAX_VALUE;
+        }
+        long earliest = Long.MAX_VALUE;
+        synchronized (wifiMismatchLock) {
+            for (MismatchPeerEntry e : wifiMismatchPeers.values()) {
+                if (e.activeUntilMs > nowMs && e.activeUntilMs < earliest) {
+                    earliest = e.activeUntilMs;
+                }
+            }
+        }
+        return (earliest == Long.MAX_VALUE) ? Long.MAX_VALUE : Math.max(1L, earliest - nowMs);
+    }
+
+    int computeWifiDiscoveryTimeoutMs(
+            boolean disconnected,
+            long nowMs,
+            long lastHelloMs,
+            long helloIntervalMs,
+            boolean hasBroadcastSinceDisconnect) {
+        long capMs = Math.max(1, wifiDiscoverySocketTimeoutMs);
+        long targetMs = capMs;
+        if (disconnected) {
+            if (!hasBroadcastSinceDisconnect) {
+                targetMs = 1L;
+            } else {
+                long nextBroadcastAt = lastHelloMs + helloIntervalMs;
+                long untilBroadcast = Math.max(1L, nextBroadcastAt - nowMs);
+                targetMs = Math.min(targetMs, untilBroadcast);
+            }
+        }
+        long untilMismatchExpiry = computeNextWifiMismatchExpiryRemainingMs(nowMs);
+        if (untilMismatchExpiry < targetMs) {
+            targetMs = untilMismatchExpiry;
+        }
+        return (int) Math.max(1L, Math.min(Integer.MAX_VALUE, targetMs));
+    }
+
+    private void wakeWifiDiscoverySocket() {
+        DatagramSocket discSock = udpDiscoverySocket;
+        if (discSock == null || discSock.isClosed()) {
+            return;
+        }
+        int port = discSock.getLocalPort();
+        if (port <= 0) {
+            return;
+        }
+        DatagramSocket sender = udpUplinkSocket;
+        if (sender == null || sender.isClosed()) {
+            sender = discSock;
+        }
+        try {
+            byte[] wake = new byte[]{0};
+            sender.send(new DatagramPacket(wake, wake.length, InetAddress.getLoopbackAddress(), port));
+        } catch (Exception ignored) {}
     }
 
     private void pruneExpiredWifiMismatchesLocked(long nowMs) {
@@ -2050,6 +2224,7 @@ public class AudioBridgeService extends Service {
     void resetWifiHmacMismatch() {
         synchronized (wifiMismatchLock) {
             wifiMismatchPeers.clear();
+            wifiMismatchPeersNonEmpty = false;
         }
         if (wifiKeyMismatchHintActive) {
             notifyWifiKeyMismatchHint(false);
@@ -2062,12 +2237,14 @@ public class AudioBridgeService extends Service {
         long lastHelloMs = 0L;
         long helloIntervalMs = WIFI_DISCOVERY_INITIAL_INTERVAL_MS;
         boolean hasBroadcastSinceDisconnect = false;
+        int lastAppliedTimeoutMs = -1;
         resetWifiHmacMismatch();
         while (isSessionActive(gen)) {
             long loopNow = clockElapsedMs();
             expireWifiHmacMismatchIfNeeded(loopNow);
             // Stop ALL discovery broadcasts once connected! Only broadcast while disconnected.
-            if (wifiPeerSnapshot == null) {
+            boolean disconnected = (wifiPeerSnapshot == null);
+            if (disconnected) {
                 if (!hasBroadcastSinceDisconnect || (loopNow - lastHelloMs) >= helloIntervalMs) {
                     lastHelloMs = loopNow;
                     String ip = resolveLocalIpv4Address();
@@ -2089,6 +2266,12 @@ public class AudioBridgeService extends Service {
             DatagramSocket discSock = udpDiscoverySocket;
             if (discSock == null) break;
             try {
+                int timeoutMs = computeWifiDiscoveryTimeoutMs(
+                        disconnected, clockElapsedMs(), lastHelloMs, helloIntervalMs, hasBroadcastSinceDisconnect);
+                if (timeoutMs != lastAppliedTimeoutMs) {
+                    discSock.setSoTimeout(timeoutMs);
+                    lastAppliedTimeoutMs = timeoutMs;
+                }
                 rx.setLength(rxBuf.length);
                 discSock.receive(rx);
                 String msg = new String(rx.getData(), 0, rx.getLength(), StandardCharsets.UTF_8);
@@ -2196,7 +2379,6 @@ public class AudioBridgeService extends Service {
         byte[] rxBuf = new byte[2048];
         DatagramPacket rx = new DatagramPacket(rxBuf, rxBuf.length);
         WifiCrypto.DecryptedPacket decrypted = new WifiCrypto.DecryptedPacket(2048);
-        long lastAudioMs = 0L;
         int lastSeq = -1;
 
         while (isSessionActive(gen)) {
@@ -2249,7 +2431,7 @@ public class AudioBridgeService extends Service {
                     lastSpkVis = spkRms > 0.015f
                             ? Math.min(1.0f, (float) Math.sqrt((spkRms - 0.015f) / 0.14f))
                             : 0f;
-                    lastAudioMs = nowMs;
+                    lastSpkAudioMs = nowMs;
                     if (spkRms > 0.012f) {
                         lastSpkActiveMs = nowMs;
                     }
@@ -2263,14 +2445,11 @@ public class AudioBridgeService extends Service {
                 } else if (type == Protocol.TYPE_CTRL) {
                     handleControlFlags(flags);
                 } else if (type == Protocol.TYPE_HEARTBEAT) {
-                    if (nowMs - lastAudioMs > 380L) {
+                    if (nowMs - lastSpkAudioMs > SPK_VIS_STALE_MS) {
                         lastSpkVis = 0f;
                     }
                 }
-            } catch (SocketTimeoutException e) {
-                if (clockElapsedMs() - lastAudioMs > 380L) {
-                    lastSpkVis = 0f;
-                }
+            } catch (SocketTimeoutException ignored) {
             } catch (IOException e) {
                 if (!isSessionActive(gen)) break;
             }
@@ -2448,6 +2627,7 @@ public class AudioBridgeService extends Service {
                 wifiDuplexActive = remoteDuplex;
                 if (!remoteDuplex) {
                     lastSpkVis = 0f;
+                    lastSpkAudioMs = 0L;
                     lastSpkActiveMs = 0L;
                     releaseWifiPlayer();
                 }
@@ -2467,7 +2647,7 @@ public class AudioBridgeService extends Service {
     }
 
     /**
-     * Sample-rate-calibrated 80Hz HPF + smooth AGC + fast Pade rational tanh soft-limiter.
+     * Sample-rate-calibrated 80Hz HPF + smooth AGC + PCM16 tanh lookup-table soft-limiter.
      * Writes little-endian PCM16 directly into dst[dstOffset..], zero per-frame allocations.
      */
     float processShortsToLeBytes(short[] src, int samples, byte[] dst, int dstOffset, float baseGain, float postScale) {
@@ -2517,23 +2697,33 @@ public class AudioBridgeService extends Service {
         if (ambientNoiseFloor < 0.0003f) ambientNoiseFloor = 0.0003f;
         else if (ambientNoiseFloor > 0.015f) ambientNoiseFloor = 0.015f;
 
+        final short[] lut = TANH_LUT;
+        final float lutGain = effGain * TANH_LUT_SCALE;
+        final float lutMid = TANH_LUT_MID + 0.5f;
         int o = dstOffset;
-        for (int s = 0; s < samples; s++) {
-            float x = hpBuf[s] * effGain;
-            // Fast Pade approximation of tanh(x): exact within 0.004, ~10x faster than Math.tanh on ARMv7
-            float limited;
-            if (x >= 3.0f) limited = 1.0f;
-            else if (x <= -3.0f) limited = -1.0f;
-            else {
-                float x2 = x * x;
-                limited = x * (27.0f + x2) / (27.0f + 9.0f * x2);
+        if (postScale == 1.0f) {
+            for (int s = 0; s < samples; s++) {
+                int idx = Math.max(0, Math.min(TANH_LUT_MAX_IDX, (int) (hpBuf[s] * lutGain + lutMid)));
+                int outS = lut[idx];
+                dst[o++] = (byte) (outS & 0xFF);
+                dst[o++] = (byte) ((outS >> 8) & 0xFF);
             }
-            limited *= postScale;
-            int outS = (int) (limited * 32767.0f);
-            if (outS > 32767) outS = 32767;
-            else if (outS < -32768) outS = -32768;
-            dst[o++] = (byte) (outS & 0xFF);
-            dst[o++] = (byte) ((outS >> 8) & 0xFF);
+        } else if (postScale >= -1.0f && postScale <= 1.0f) {
+            for (int s = 0; s < samples; s++) {
+                int idx = Math.max(0, Math.min(TANH_LUT_MAX_IDX, (int) (hpBuf[s] * lutGain + lutMid)));
+                int outS = (int) (lut[idx] * postScale);
+                dst[o++] = (byte) (outS & 0xFF);
+                dst[o++] = (byte) ((outS >> 8) & 0xFF);
+            }
+        } else {
+            for (int s = 0; s < samples; s++) {
+                int idx = Math.max(0, Math.min(TANH_LUT_MAX_IDX, (int) (hpBuf[s] * lutGain + lutMid)));
+                int outS = (int) (lut[idx] * postScale);
+                if (outS > 32767) outS = 32767;
+                else if (outS < -32768) outS = -32768;
+                dst[o++] = (byte) (outS & 0xFF);
+                dst[o++] = (byte) ((outS >> 8) & 0xFF);
+            }
         }
 
         // Visual energy derived strictly from pre-AGC SNR excess above ambient noise floor (zero extra DSP)
