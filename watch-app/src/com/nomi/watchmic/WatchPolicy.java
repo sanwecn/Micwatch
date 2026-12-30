@@ -41,6 +41,69 @@ final class WatchPolicy {
         return usbPlugged || keepScreenOnPref;
     }
 
+    /**
+     * Returns true when the desired screen-on state differs from the flag actually applied
+     * in MainActivity.onCreate(), indicating that MainActivity should recreate cleanly.
+     */
+    static boolean shouldRecreateForKeepScreenOn(boolean appliedKeepScreenOn,
+                                                 boolean usbPlugged,
+                                                 boolean keepScreenOnPref) {
+        return shouldKeepScreenOnOnCreate(usbPlugged, keepScreenOnPref) != appliedKeepScreenOn;
+    }
+
+    enum ServiceAttachAction {
+        NONE,
+        REATTACH_RUNNING,
+        START_REQUESTED
+    }
+
+    /**
+     * Resolves the effective active mode when MainActivity binds to AudioBridgeService.
+     * A running service session takes precedence over any Activity-local mode so UI
+     * re-attaches without restarting the live bridge.
+     */
+    static Mode resolveModeOnServiceConnected(Mode serviceMode, Mode activityMode) {
+        if (serviceMode != null && serviceMode != Mode.NONE) {
+            return serviceMode;
+        }
+        if (activityMode != null && activityMode != Mode.NONE) {
+            return activityMode;
+        }
+        return Mode.NONE;
+    }
+
+    /**
+     * Resolves whether onServiceConnected should re-attach to an already-running service
+     * session (without calling startMode), start an Activity-requested mode, or remain idle.
+     */
+    static ServiceAttachAction resolveServiceAttachAction(Mode serviceMode, Mode activityMode) {
+        if (serviceMode != null && serviceMode != Mode.NONE) {
+            return ServiceAttachAction.REATTACH_RUNNING;
+        }
+        if (activityMode != null && activityMode != Mode.NONE) {
+            return ServiceAttachAction.START_REQUESTED;
+        }
+        return ServiceAttachAction.NONE;
+    }
+
+    /**
+     * Determines whether MainActivity.onDestroy() should call stopService(AudioBridgeService).
+     * Only stop when the Activity is explicitly finishing (not background-reclaimed), no
+     * recreation is in progress, and no foreground session is active.
+     */
+    static boolean shouldStopServiceOnDestroy(boolean isFinishing,
+                                              boolean isChangingConfigurations,
+                                              boolean recreatingForWindowFlag,
+                                              Mode serviceMode,
+                                              Mode activityMode) {
+        if (!isFinishing || isChangingConfigurations || recreatingForWindowFlag) {
+            return false;
+        }
+        boolean serviceActive = (serviceMode != null && serviceMode != Mode.NONE);
+        boolean activityActive = (activityMode != null && activityMode != Mode.NONE);
+        return !serviceActive && !activityActive;
+    }
+
     static Mode parseSavedMode(String modeName, Mode fallback) {
         if (modeName == null || modeName.isEmpty()) {
             return fallback;

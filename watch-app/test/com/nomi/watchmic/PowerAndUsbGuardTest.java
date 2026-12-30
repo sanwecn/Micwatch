@@ -40,6 +40,9 @@ public class PowerAndUsbGuardTest {
         testWifiPairingPromptPolicy();
         testResumeFaceAnimationPolicy();
         testKeepScreenOnOnCreatePolicy();
+        testKeepScreenOnReconciliationPolicy();
+        testServiceReattachmentPrecedencePolicy();
+        testOnDestroyServiceTeardownPolicy();
         testSavedPreferencesAndMicGainClamping();
         testDiscoveryBackoffProgression();
         testMutePreservedAcrossActiveModeSwitchAndResetFromNone();
@@ -140,6 +143,103 @@ public class PowerAndUsbGuardTest {
         TestSupport.assertTrue("USB dock startup with pref=true MUST keep screen on",
                 WatchPolicy.shouldKeepScreenOnOnCreate(true, true));
         System.out.println("PASS testKeepScreenOnOnCreatePolicy");
+    }
+
+    private static void testKeepScreenOnReconciliationPolicy() {
+        // Docking after wireless launch with pref=false must recreate to apply FLAG_KEEP_SCREEN_ON
+        TestSupport.assertTrue("Docking with applied=false and pref=false must trigger recreate",
+                WatchPolicy.shouldRecreateForKeepScreenOn(false, true, false));
+        // Undocking after USB launch with pref=false must recreate to clear FLAG_KEEP_SCREEN_ON
+        TestSupport.assertTrue("Undocking with applied=true and pref=false must trigger recreate",
+                WatchPolicy.shouldRecreateForKeepScreenOn(true, false, false));
+        // Steady states must not recreate
+        TestSupport.assertTrue("Staying on battery with applied=false and pref=false must not recreate",
+                !WatchPolicy.shouldRecreateForKeepScreenOn(false, false, false));
+        TestSupport.assertTrue("Staying docked with applied=true and pref=false must not recreate",
+                !WatchPolicy.shouldRecreateForKeepScreenOn(true, true, false));
+        TestSupport.assertTrue("Undocking with applied=true and pref=true must not recreate",
+                !WatchPolicy.shouldRecreateForKeepScreenOn(true, false, true));
+        TestSupport.assertTrue("Docking with applied=true and pref=true must not recreate",
+                !WatchPolicy.shouldRecreateForKeepScreenOn(true, true, true));
+        // Manual pref toggles on battery vs dock
+        TestSupport.assertTrue("Enabling pref on battery with applied=false must trigger recreate",
+                WatchPolicy.shouldRecreateForKeepScreenOn(false, false, true));
+        TestSupport.assertTrue("Disabling pref while docked with applied=true must not recreate",
+                !WatchPolicy.shouldRecreateForKeepScreenOn(true, true, false));
+        System.out.println("PASS testKeepScreenOnReconciliationPolicy");
+    }
+
+    private static void testServiceReattachmentPrecedencePolicy() {
+        // Reopening Activity after background reclamation while service is streaming -> re-attach without restart
+        TestSupport.assertTrue("Running service with idle Activity must re-attach",
+                WatchPolicy.resolveServiceAttachAction(Mode.WIFI, Mode.NONE)
+                        == WatchPolicy.ServiceAttachAction.REATTACH_RUNNING);
+        TestSupport.assertTrue("Running service mode must be resolved when Activity is idle",
+                WatchPolicy.resolveModeOnServiceConnected(Mode.WIFI, Mode.NONE) == Mode.WIFI);
+
+        // Activity recreated during active session with saved activeMode matching service -> re-attach without restart
+        TestSupport.assertTrue("Running service matching saved Activity mode must re-attach",
+                WatchPolicy.resolveServiceAttachAction(Mode.USB, Mode.USB)
+                        == WatchPolicy.ServiceAttachAction.REATTACH_RUNNING);
+        TestSupport.assertTrue("Matching running service mode must be resolved",
+                WatchPolicy.resolveModeOnServiceConnected(Mode.USB, Mode.USB) == Mode.USB);
+
+        // Running service takes precedence over a different Activity-local mode
+        TestSupport.assertTrue("Running service must take precedence over Activity mode",
+                WatchPolicy.resolveServiceAttachAction(Mode.BLUETOOTH, Mode.WIFI)
+                        == WatchPolicy.ServiceAttachAction.REATTACH_RUNNING);
+        TestSupport.assertTrue("Running service mode must win when modes differ",
+                WatchPolicy.resolveModeOnServiceConnected(Mode.BLUETOOTH, Mode.WIFI) == Mode.BLUETOOTH);
+
+        // Idle service with requested Activity mode -> start requested mode
+        TestSupport.assertTrue("Idle service with active Activity mode must start requested mode",
+                WatchPolicy.resolveServiceAttachAction(Mode.NONE, Mode.WIFI_MIC)
+                        == WatchPolicy.ServiceAttachAction.START_REQUESTED);
+        TestSupport.assertTrue("Null service mode with active Activity mode must start requested mode",
+                WatchPolicy.resolveServiceAttachAction(null, Mode.WIFI_MIC)
+                        == WatchPolicy.ServiceAttachAction.START_REQUESTED);
+        TestSupport.assertTrue("Activity mode must be resolved when service is idle",
+                WatchPolicy.resolveModeOnServiceConnected(Mode.NONE, Mode.WIFI_MIC) == Mode.WIFI_MIC);
+
+        // Both idle -> NONE
+        TestSupport.assertTrue("Idle service and idle Activity must resolve to NONE action",
+                WatchPolicy.resolveServiceAttachAction(Mode.NONE, Mode.NONE)
+                        == WatchPolicy.ServiceAttachAction.NONE);
+        TestSupport.assertTrue("Null service and null Activity must resolve to NONE action",
+                WatchPolicy.resolveServiceAttachAction(null, null)
+                        == WatchPolicy.ServiceAttachAction.NONE);
+        TestSupport.assertTrue("Idle service and idle Activity must resolve to Mode.NONE",
+                WatchPolicy.resolveModeOnServiceConnected(Mode.NONE, Mode.NONE) == Mode.NONE);
+        System.out.println("PASS testServiceReattachmentPrecedencePolicy");
+    }
+
+    private static void testOnDestroyServiceTeardownPolicy() {
+        // Explicit close while idle -> stopService allowed
+        TestSupport.assertTrue("Explicit finish while idle must stop service",
+                WatchPolicy.shouldStopServiceOnDestroy(true, false, false, Mode.NONE, Mode.NONE));
+        TestSupport.assertTrue("Explicit finish when service unbound (null) and idle must stop service",
+                WatchPolicy.shouldStopServiceOnDestroy(true, false, false, null, Mode.NONE));
+
+        // Background reclamation (isFinishing=false) must NEVER stop service
+        TestSupport.assertTrue("Background destruction during active session must not stop service",
+                !WatchPolicy.shouldStopServiceOnDestroy(false, false, false, Mode.WIFI, Mode.WIFI));
+        TestSupport.assertTrue("Background destruction even while idle must not stop service",
+                !WatchPolicy.shouldStopServiceOnDestroy(false, false, false, Mode.NONE, Mode.NONE));
+
+        // Configuration change or window-flag recreation must NEVER stop service
+        TestSupport.assertTrue("Configuration change must not stop service",
+                !WatchPolicy.shouldStopServiceOnDestroy(true, true, false, Mode.NONE, Mode.NONE));
+        TestSupport.assertTrue("Recreating for window flag must not stop service",
+                !WatchPolicy.shouldStopServiceOnDestroy(true, false, true, Mode.NONE, Mode.NONE));
+
+        // Explicit finish while a foreground session is still active must NOT stop service
+        TestSupport.assertTrue("Explicit finish while service session is active must not stop service",
+                !WatchPolicy.shouldStopServiceOnDestroy(true, false, false, Mode.USB, Mode.NONE));
+        TestSupport.assertTrue("Explicit finish while activity session is active must not stop service",
+                !WatchPolicy.shouldStopServiceOnDestroy(true, false, false, Mode.NONE, Mode.BLUETOOTH));
+        TestSupport.assertTrue("Explicit finish while both service and activity are active must not stop service",
+                !WatchPolicy.shouldStopServiceOnDestroy(true, false, false, Mode.WIFI_MIC, Mode.WIFI_MIC));
+        System.out.println("PASS testOnDestroyServiceTeardownPolicy");
     }
 
     private static void testSavedPreferencesAndMicGainClamping() {
