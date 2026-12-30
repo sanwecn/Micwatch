@@ -56,10 +56,20 @@ public class PowerAndUsbGuardTest {
     private static void testUsbAutoSwitchOnlyWhenIdle() {
         assertTrue(WatchPolicy.shouldAutoEnterUsb(Mode.NONE),
                 "USB auto-switch must be allowed when idle (Mode.NONE)");
+        assertTrue(WatchPolicy.shouldAutoEnterUsb(Mode.NONE, false, false),
+                "USB auto-switch must be allowed when idle and suppressAutoUsb=false");
+        assertTrue(!WatchPolicy.shouldAutoEnterUsb(Mode.NONE, false, true),
+                "USB auto-switch must be blocked when suppressAutoUsb=true");
+        assertTrue(!WatchPolicy.shouldAutoEnterUsb(Mode.NONE, true, false),
+                "USB auto-switch must be blocked while RecoveryOverlayView is visible");
+        assertTrue(!WatchPolicy.shouldAutoEnterUsb(Mode.NONE, true, true),
+                "USB auto-switch must be blocked while RecoveryOverlayView is visible and suppressed");
         assertTrue(!WatchPolicy.shouldAutoEnterUsb(Mode.NONE, true),
                 "USB auto-switch must be blocked while RecoveryOverlayView is visible");
         assertTrue(!WatchPolicy.shouldAutoEnterUsb(Mode.WIFI),
                 "USB auto-switch must be blocked during Mode.WIFI");
+        assertTrue(!WatchPolicy.shouldAutoEnterUsb(Mode.WIFI, false, false),
+                "USB auto-switch must be blocked during Mode.WIFI even with suppressAutoUsb=false");
         assertTrue(!WatchPolicy.shouldAutoEnterUsb(Mode.WIFI_MIC),
                 "USB auto-switch must be blocked during Mode.WIFI_MIC");
         assertTrue(!WatchPolicy.shouldAutoEnterUsb(Mode.BLUETOOTH),

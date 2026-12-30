@@ -11,6 +11,7 @@ public class TextView extends View {
     private int minHeight;
     private int minWidth;
     private boolean singleLine;
+    private TextUtils.TruncateAt ellipsize;
 
     public TextView(Context context) {
         super(context);
@@ -24,7 +25,8 @@ public class TextView extends View {
     public void setTypeface(Typeface tf) {}
     public void setGravity(int gravity) {}
     public void setLineSpacing(float add, float mult) {}
-    public void setEllipsize(TextUtils.TruncateAt where) {}
+    public void setEllipsize(TextUtils.TruncateAt where) { this.ellipsize = where; }
+    public TextUtils.TruncateAt getEllipsize() { return ellipsize; }
     public void setSingleLine(boolean singleLine) { this.singleLine = singleLine; }
     public boolean isSingleLine() { return singleLine; }
     public void setMinHeight(int minPixels) { this.minHeight = minPixels; }
