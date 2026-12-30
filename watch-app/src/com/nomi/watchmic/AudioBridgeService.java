@@ -615,7 +615,6 @@ public class AudioBridgeService extends Service {
     }
 
     private void loadStartupStorageState(long loadEpoch, CountDownLatch loadLatch) {
-        boolean shouldNotify = false;
         boolean pairedNow = false;
         String keyIdNow = "";
         try {
@@ -650,7 +649,6 @@ public class AudioBridgeService extends Service {
                         pairedNow = false;
                         keyIdNow = "";
                     }
-                    shouldNotify = true;
                 } else if (savedPsk != null) {
                     Arrays.fill(savedPsk, (byte) 0);
                 }
@@ -660,7 +658,7 @@ public class AudioBridgeService extends Service {
         } finally {
             markWifiPskReady(loadLatch);
         }
-        if (shouldNotify && !destroying.get()) {
+        if (!destroying.get() && wifiPskMutationEpoch.get() == loadEpoch) {
             notifyWifiPairingChanged(pairedNow, keyIdNow);
         }
     }
@@ -762,21 +760,30 @@ public class AudioBridgeService extends Service {
         synchronized (wifiCryptoLock) {
             clearEpoch = wifiPskMutationEpoch.incrementAndGet();
             wifiPsk = null;
+            // Revoke the live session immediately, even when storage is busy.
+            resetWifiCryptoSession(true);
             wifiPskReady.set(true);
             latchToOpen = wifiPskLoadLatch;
         }
         if (latchToOpen != null) {
             latchToOpen.countDown();
         }
+        resetWifiHmacMismatch();
+        final boolean hadPeer;
+        synchronized (wifiPeerMonitor) {
+            hadPeer = (wifiPeerSnapshot != null);
+            wifiPeerSnapshot = null;
+            lastWifiPeerSeenMs = 0L;
+        }
         if (destroying.get() || storageExecutor.isShutdown()) {
             return;
         }
         try {
-            storageExecutor.execute(() -> clearWifiPskOnStorage(clearEpoch));
+            storageExecutor.execute(() -> clearWifiPskOnStorage(clearEpoch, hadPeer));
         } catch (RejectedExecutionException ignored) {}
     }
 
-    private void clearWifiPskOnStorage(long clearEpoch) {
+    private void clearWifiPskOnStorage(long clearEpoch, boolean hadPeer) {
         if (wifiPskMutationEpoch.get() != clearEpoch) {
             return;
         }
@@ -784,14 +791,6 @@ public class AudioBridgeService extends Service {
         store.clearPsk();
         if (wifiPskMutationEpoch.get() != clearEpoch) {
             return;
-        }
-        resetWifiCryptoSession(true);
-        resetWifiHmacMismatch();
-        boolean hadPeer;
-        synchronized (wifiPeerMonitor) {
-            hadPeer = (wifiPeerSnapshot != null);
-            wifiPeerSnapshot = null;
-            lastWifiPeerSeenMs = 0L;
         }
         if (hadPeer) {
             wakeWifiDiscoverySocket();
@@ -2887,6 +2886,7 @@ public class AudioBridgeService extends Service {
                         continue;
                     }
                     synchronized (wifiCryptoLock) {
+                        if (psk != wifiPsk || watchNonce != wifiWatchNonce) continue;
                         boolean sameSession = wifiCryptoSession != null
                                 && !wifiCryptoSession.isClosed()
                                 && wifiActivePcNonce != null

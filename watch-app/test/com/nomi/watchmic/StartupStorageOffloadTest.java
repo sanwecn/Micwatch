@@ -209,6 +209,8 @@ public class StartupStorageOffloadTest {
             TestSupport.assertTrue("unpairWifi() must return immediately under 150ms clearPsk latency, was " + unpairMs + " ms",
                     unpairMs < 50);
             TestSupport.assertTrue("isWifiPaired() must immediately reflect unpaired state", !svc.isWifiPaired());
+            TestSupport.assertTrue("Active peer must be cleared before background deletion finishes",
+                    TestSupport.getField(svc, "wifiPeerSnapshot") == null);
             TestSupport.assertTrue("unpairWifi() must not run WifiKeyStore.clearPsk on caller thread",
                     !clearPskRanOnCaller.get());
             TestSupport.assertTrue("unpairWifi() must not run DatagramSocket.send on caller thread",
