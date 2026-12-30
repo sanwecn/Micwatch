@@ -28,11 +28,32 @@ public class WifiPairingViewTest {
     }
 
     public static void main(String[] args) {
+        WatchStrings.setActiveLangForTest(WatchStrings.Lang.ZH);
         testDigitEntryValidationAndSubmit();
         testDeleteAndBufferZeroing();
         testCrownNavigationUsbFallbackAndCancel();
         testTouchTargetHeights();
+        testEnglishPairingLabelsAndRefresh();
         System.out.println("WifiPairingViewTest: all " + passed + " assertions passed.");
+    }
+
+    private static void testEnglishPairingLabelsAndRefresh() {
+        WatchStrings.setActiveLangForTest(WatchStrings.Lang.EN);
+        try {
+            Context ctx = new Context();
+            WifiPairingView view = new WifiPairingView(ctx);
+            assertEquals("EN default hint", "Enter 6-digit PC code", view.getHintText().toString());
+            focusIndex(view, WifiPairingView.FOCUS_KEY_CONFIRM);
+            view.activateFocusedItem();
+            assertTrue("EN validation error shown", view.isShowingError());
+            assertEquals("EN validation message", "Enter 6-digit code", view.getHintText().toString());
+            view.reset();
+            WatchStrings.setActiveLangForTest(WatchStrings.Lang.ZH);
+            view.refreshLanguage();
+            assertEquals("ZH refreshed hint", "输入电脑端 6 位配对码", view.getHintText().toString());
+        } finally {
+            WatchStrings.setLanguagePref(WatchStrings.LangPref.AUTO);
+        }
     }
 
     private static void focusIndex(WifiPairingView view, int target) {

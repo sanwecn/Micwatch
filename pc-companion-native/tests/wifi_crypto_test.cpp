@@ -25,6 +25,37 @@ template <size_t N> std::array<uint8_t, N> hexToArray(const std::string& hex) {
     return out;
 }
 
+void testHexAndSha256Helpers() {
+    // Empty inputs
+    assert(crypto_detail::toHex(nullptr, 0).empty());
+    assert(crypto_detail::toUpperHex(nullptr, 0).empty());
+    const uint8_t dummy = 0xAB;
+    assert(crypto_detail::toHex(&dummy, 0).empty());
+    assert(crypto_detail::toUpperHex(&dummy, 0).empty());
+
+    // Non-empty hex encoding covering all nibble values
+    const uint8_t sample[] = {0x00, 0x09, 0x0a, 0x5f, 0xa0, 0xde, 0xad, 0xbe, 0xef, 0xff};
+    assert(crypto_detail::toHex(sample, sizeof(sample)) == "00090a5fa0deadbeefff");
+    assert(crypto_detail::toUpperHex(sample, sizeof(sample)) == "00090A5FA0DEADBEEFFF");
+
+    // SHA-256 empty input (nullptr and non-null with zero length)
+    uint8_t digest[32]{};
+    const auto expectedEmpty = hexToArray<32>("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+    assert(crypto_detail::sha256Bytes(nullptr, 0, digest));
+    assert(std::memcmp(digest, expectedEmpty.data(), 32) == 0);
+    std::memset(digest, 0, sizeof(digest));
+    assert(crypto_detail::sha256Bytes(&dummy, 0, digest));
+    assert(std::memcmp(digest, expectedEmpty.data(), 32) == 0);
+
+    // SHA-256 non-empty input ("abc" NIST vector)
+    const uint8_t abc[] = {'a', 'b', 'c'};
+    const auto expectedAbc = hexToArray<32>("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    assert(crypto_detail::sha256Bytes(abc, sizeof(abc), digest));
+    assert(std::memcmp(digest, expectedAbc.data(), 32) == 0);
+
+    std::cout << "[PASS] Hex encoding and SHA-256 helpers (empty and non-empty inputs)" << std::endl;
+}
+
 void testHkdfRfc5869Vector1() {
     auto ikm = hexToBytes("0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b");
     auto salt = hexToBytes("000102030405060708090a0b0c");
@@ -311,6 +342,7 @@ void testDpapiRoundtrip() {
 } // namespace
 
 int main() {
+    testHexAndSha256Helpers();
     testHkdfRfc5869Vector1();
     testNistAes256GcmVector();
     testPairingCodeDerivation();

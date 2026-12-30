@@ -135,11 +135,13 @@ void testVbCableHealthReportFormatting() {
         ctx.vbCableHealth.probed = true;
         ctx.vbCableHealth.inputFound = true;
         ctx.vbCableHealth.inputActive = true;
+        ctx.vbCableHealth.inputMuteKnown = true;
         ctx.vbCableHealth.inputMuted = false;
         ctx.vbCableHealth.inputVolumeKnown = true;
         ctx.vbCableHealth.inputVolumeScalar = 1.0f;
         ctx.vbCableHealth.outputFound = true;
         ctx.vbCableHealth.outputActive = true;
+        ctx.vbCableHealth.outputMuteKnown = true;
         ctx.vbCableHealth.outputMuted = false;
         ctx.vbCableHealth.outputVolumeKnown = true;
         ctx.vbCableHealth.outputVolumeScalar = 0.85f;
@@ -154,38 +156,61 @@ void testVbCableHealthReportFormatting() {
                std::wstring::npos);
     }
 
-    // 2. CABLE Input muted at 0% and CABLE Output disabled
+    // 2. CABLE Input disabled (driver installed)
+    {
+        nomi::DiagReportContext ctx;
+        ctx.vbcableFound = false;
+        ctx.vbCableHealth.probed = true;
+        ctx.vbCableHealth.inputFound = true;
+        ctx.vbCableHealth.inputActive = false;
+        ctx.vbCableHealth.outputFound = true;
+        ctx.vbCableHealth.outputActive = true;
+        ctx.vbCableHealth.status = nomi::classifyVbCableHealth(ctx.vbCableHealth);
+
+        std::wstring report = nomi::formatDiagnosticReport(ctx, {});
+        assert(report.find(L"Virtual Mic Health: CABLE Input Disabled") != std::wstring::npos);
+        assert(report.find(L"CABLE Input: Disabled, Muted=Unknown, Volume=Unknown") != std::wstring::npos);
+    }
+
+    // 3. Partial COM probe failure: muteKnown and volumeKnown reported independently (no fabricated defaults)
     {
         nomi::DiagReportContext ctx;
         ctx.vbcableFound = true;
         ctx.vbCableHealth.probed = true;
         ctx.vbCableHealth.inputFound = true;
         ctx.vbCableHealth.inputActive = true;
+        ctx.vbCableHealth.inputMuteKnown = true;
         ctx.vbCableHealth.inputMuted = true;
-        ctx.vbCableHealth.inputVolumeKnown = true;
-        ctx.vbCableHealth.inputVolumeScalar = 0.0f;
+        ctx.vbCableHealth.inputVolumeKnown = false;
+        ctx.vbCableHealth.inputVolumeScalar = 1.0f;
         ctx.vbCableHealth.outputFound = true;
-        ctx.vbCableHealth.outputActive = false;
+        ctx.vbCableHealth.outputActive = true;
+        ctx.vbCableHealth.outputMuteKnown = false;
+        ctx.vbCableHealth.outputMuted = false;
+        ctx.vbCableHealth.outputVolumeKnown = true;
+        ctx.vbCableHealth.outputVolumeScalar = 0.75f;
         ctx.vbCableHealth.status = nomi::classifyVbCableHealth(ctx.vbCableHealth);
 
         std::wstring report = nomi::formatDiagnosticReport(ctx, {});
         assert(report.find(L"Virtual Mic Health: CABLE Input Muted or Low Volume") != std::wstring::npos);
-        assert(report.find(L"CABLE Input: Active, Muted=Yes, Volume=0%") != std::wstring::npos);
-        assert(report.find(L"CABLE Output: Disabled, Muted=Unknown, Volume=Unknown, DefaultCapture=No") !=
+        assert(report.find(L"CABLE Input: Active, Muted=Yes, Volume=Unknown") != std::wstring::npos);
+        assert(report.find(L"CABLE Output: Active, Muted=Unknown, Volume=75%, DefaultCapture=No") !=
                std::wstring::npos);
     }
 
-    // 3. CABLE Output active and audible, but not default capture device
+    // 4. CABLE Output active and audible, not default capture device -> Healthy with DefaultCapture=No telemetry
     {
         nomi::DiagReportContext ctx;
         ctx.vbcableFound = true;
         ctx.vbCableHealth.probed = true;
         ctx.vbCableHealth.inputFound = true;
         ctx.vbCableHealth.inputActive = true;
+        ctx.vbCableHealth.inputMuteKnown = true;
         ctx.vbCableHealth.inputVolumeKnown = true;
         ctx.vbCableHealth.inputVolumeScalar = 0.9f;
         ctx.vbCableHealth.outputFound = true;
         ctx.vbCableHealth.outputActive = true;
+        ctx.vbCableHealth.outputMuteKnown = true;
         ctx.vbCableHealth.outputVolumeKnown = true;
         ctx.vbCableHealth.outputVolumeScalar = 0.75f;
         ctx.vbCableHealth.outputIsDefaultConsole = false;
@@ -193,7 +218,7 @@ void testVbCableHealthReportFormatting() {
         ctx.vbCableHealth.status = nomi::classifyVbCableHealth(ctx.vbCableHealth);
 
         std::wstring report = nomi::formatDiagnosticReport(ctx, {});
-        assert(report.find(L"Virtual Mic Health: CABLE Output Not Default Capture Device") != std::wstring::npos);
+        assert(report.find(L"Virtual Mic Health: Healthy") != std::wstring::npos);
         assert(report.find(L"CABLE Input: Active, Muted=No, Volume=90%") != std::wstring::npos);
         assert(report.find(L"CABLE Output: Active, Muted=No, Volume=75%, DefaultCapture=No") != std::wstring::npos);
     }

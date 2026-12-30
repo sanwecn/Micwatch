@@ -141,13 +141,6 @@ public:
         return true;
     }
 
-    void clearActiveError() {
-        std::lock_guard<std::mutex> lk(mtx_);
-        activeErrorSubsystem_.clear();
-        activeErrorCode_.clear();
-        activeErrorSummary_.clear();
-    }
-
     void clearActiveErrorForSubsystem(const std::wstring& subsystem) {
         std::lock_guard<std::mutex> lk(mtx_);
         if (activeErrorSubsystem_ == subsystem) {
@@ -232,14 +225,14 @@ inline const wchar_t* vbCableHealthStatusLabel(VbCableHealthStatus status) {
         return L"Healthy";
     case VbCableHealthStatus::MissingDriver:
         return L"Missing Driver";
+    case VbCableHealthStatus::InputDisabled:
+        return L"CABLE Input Disabled";
     case VbCableHealthStatus::InputMutedOrLowVolume:
         return L"CABLE Input Muted or Low Volume";
     case VbCableHealthStatus::OutputDisabledOrMissing:
         return L"CABLE Output Disabled or Missing";
     case VbCableHealthStatus::OutputMutedOrLowVolume:
         return L"CABLE Output Muted or Low Volume";
-    case VbCableHealthStatus::OutputNotDefault:
-        return L"CABLE Output Not Default Capture Device";
     }
     return L"Unknown";
 }
@@ -289,8 +282,8 @@ inline std::wstring formatDiagnosticReport(const DiagReportContext& ctx, const s
         const auto& h = ctx.vbCableHealth;
         const wchar_t* inState = h.inputActive ? L"Active" : (h.inputFound ? L"Disabled" : L"Missing");
         const wchar_t* outState = h.outputActive ? L"Active" : (h.outputFound ? L"Disabled" : L"Missing");
-        const wchar_t* inMuted = h.inputVolumeKnown ? (h.inputMuted ? L"Yes" : L"No") : L"Unknown";
-        const wchar_t* outMuted = h.outputVolumeKnown ? (h.outputMuted ? L"Yes" : L"No") : L"Unknown";
+        const wchar_t* inMuted = h.inputMuteKnown ? (h.inputMuted ? L"Yes" : L"No") : L"Unknown";
+        const wchar_t* outMuted = h.outputMuteKnown ? (h.outputMuted ? L"Yes" : L"No") : L"Unknown";
         line(L"Virtual Mic Health: " + std::wstring(vbCableHealthStatusLabel(h.status)));
         line(L"CABLE Input: " + std::wstring(inState) + L", Muted=" + inMuted + L", Volume=" +
              formatEndpointVolumePct(h.inputVolumeKnown, h.inputVolumeScalar));

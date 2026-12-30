@@ -9,15 +9,14 @@
 
 namespace nomi {
 
-constexpr int kDefaultClientWidth = 488;
-constexpr int kDefaultClientHeight = 512;
-constexpr int kSetupBannerTop = 154;
 constexpr int kSetupBannerHeaderHeight = 34;
 constexpr int kSetupBannerRowHeight = 46;
 constexpr int kSetupBannerBottomPad = 4;
 constexpr int kSetupBannerGapBelow = 12;
 
-constexpr wchar_t kOutputPausedPlaceholder[] = L"(未安装 VB-Cable，输出已安全暂停)";
+inline const wchar_t* outputPausedPlaceholder(ResolvedLanguage lang = getActiveLanguage()) {
+    return tr(StrId::OutputPausedPlaceholder, lang);
+}
 
 struct SetupBannerState {
     bool needVbCable = false;
@@ -44,7 +43,10 @@ inline SetupBannerState computeSetupBannerState(ModePref mode, bool vbCableFound
                                                 bool collapsed = false,
                                                 VbCableHealthStatus vbHealth = VbCableHealthStatus::Healthy) {
     SetupBannerState st;
-    if (!vbCableFound || vbHealth == VbCableHealthStatus::MissingDriver) {
+    if (vbHealth == VbCableHealthStatus::InputDisabled) {
+        st.needSoundSettings = true;
+        st.vbCableHealth = VbCableHealthStatus::InputDisabled;
+    } else if (!vbCableFound || vbHealth == VbCableHealthStatus::MissingDriver) {
         st.needVbCable = true;
         st.vbCableHealth = VbCableHealthStatus::MissingDriver;
     } else {
@@ -56,11 +58,11 @@ inline SetupBannerState computeSetupBannerState(ModePref mode, bool vbCableFound
             st.needSoundSettings = true;
             break;
         case VbCableHealthStatus::OutputDisabledOrMissing:
-        case VbCableHealthStatus::OutputNotDefault:
             st.needSoundSettings = true;
             break;
         case VbCableHealthStatus::Healthy:
         case VbCableHealthStatus::MissingDriver:
+        case VbCableHealthStatus::InputDisabled:
             break;
         }
     }
@@ -140,46 +142,49 @@ inline int resolveAutoRefreshOutputSelection(const std::vector<AudioDeviceInfo>&
 }
 
 inline std::wstring formatDisconnectedDetail(ModePref mode, bool adbReachable, bool adbMissing, bool usbHardwarePresent,
-                                             const std::wstring& firstOnlineSerial, const std::wstring& usbDiagState) {
+                                             const std::wstring& firstOnlineSerial, const std::wstring& usbDiagState,
+                                             ResolvedLanguage lang = getActiveLanguage()) {
     if (mode == ModePref::Usb) {
         if (!adbReachable) {
             if (adbMissing) {
                 if (usbHardwarePresent) {
-                    return L"检测到 USB 底座，但未找到 adb.exe";
+                    return tr(StrId::DetailUsbDockNoAdb, lang);
                 }
-                return L"未找到 adb.exe，USB 模式需要 Android Platform-Tools";
+                return tr(StrId::DetailNoAdbPlatformTools, lang);
             }
-            return L"正在拉起 ADB 服务 (127.0.0.1:5037)...";
+            return tr(StrId::DetailStartingAdbService, lang);
         }
         if (!firstOnlineSerial.empty()) {
-            return L"已识别 USB (" + firstOnlineSerial + L")，等待手表进入 USB 模式...";
+            return std::wstring(tr(StrId::DetailUsbIdentifiedPrefix, lang)) + firstOnlineSerial +
+                   tr(StrId::DetailUsbIdentifiedWaitingSuffix, lang);
         }
         if (!usbDiagState.empty()) {
             return usbDiagState;
         }
-        return L"等待 USB 底座连接...";
+        return tr(StrId::DetailWaitingUsbDock, lang);
     }
     if (mode == ModePref::Wifi) {
-        return L"局域网搜索手表 Wi-Fi...";
+        return tr(StrId::DetailSearchingWifi, lang);
     }
     if (mode == ModePref::WifiMic) {
-        return L"局域网搜索手表 Wi-Fi (无外放)...";
+        return tr(StrId::DetailSearchingWifiMicOnly, lang);
     }
     if (mode == ModePref::Bluetooth) {
-        return L"等待蓝牙 SPP 连接...";
+        return tr(StrId::DetailWaitingBtSpp, lang);
     }
 
     // ModePref::Auto
     if (!firstOnlineSerial.empty()) {
-        return L"已识别 USB (" + firstOnlineSerial + L") · 监听 USB / Wi-Fi...";
+        return std::wstring(tr(StrId::DetailUsbIdentifiedPrefix, lang)) + firstOnlineSerial +
+               tr(StrId::DetailUsbIdentifiedAutoSuffix, lang);
     }
     if (!adbReachable && adbMissing && usbHardwarePresent) {
-        return L"检测到 USB 底座，但未找到 adb.exe (可改用 Wi-Fi)";
+        return tr(StrId::DetailUsbDockNoAdbWifiHint, lang);
     }
     if (!usbDiagState.empty()) {
         return usbDiagState;
     }
-    return L"自动监听 USB 底座 / Wi-Fi...";
+    return tr(StrId::DetailAutoListening, lang);
 }
 
 } // namespace nomi

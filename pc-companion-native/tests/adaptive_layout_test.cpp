@@ -45,6 +45,8 @@ void verifyLayoutGeometry(nomi::ModePref mode, bool duplexActive,
 
     std::vector<NamedRect> visible = {
         {"lblModeTitle", lo.lblModeTitle},
+        {"lblLanguage", lo.lblLanguage},
+        {"cbLanguage", visualCombo(lo.cbLanguage)},
         {"rbAuto", lo.rbAuto},
         {"rbUsb", lo.rbUsb},
         {"rbWifi", lo.rbWifi},
@@ -212,6 +214,8 @@ void testModeVisibilityAndLayout() {
         auto bCollapsed = nomi::computeSetupBannerState(m, false, true, /*collapsed=*/true);
         auto bRepair =
             nomi::computeSetupBannerState(m, true, true, false, nomi::VbCableHealthStatus::InputMutedOrLowVolume);
+        auto bInputDisabled =
+            nomi::computeSetupBannerState(m, false, true, false, nomi::VbCableHealthStatus::InputDisabled);
         auto bSoundOnly =
             nomi::computeSetupBannerState(m, true, true, false, nomi::VbCableHealthStatus::OutputDisabledOrMissing);
         for (bool wifiPaired : {false, true}) {
@@ -219,11 +223,13 @@ void testModeVisibilityAndLayout() {
             verifyLayoutGeometry(m, false, bBoth, false, wifiPaired);
             verifyLayoutGeometry(m, false, bCollapsed, false, wifiPaired);
             verifyLayoutGeometry(m, false, bRepair, false, wifiPaired);
+            verifyLayoutGeometry(m, false, bInputDisabled, false, wifiPaired);
             verifyLayoutGeometry(m, false, bSoundOnly, false, wifiPaired);
             if (m == nomi::ModePref::Auto || m == nomi::ModePref::Wifi) {
                 verifyLayoutGeometry(m, true, bBoth, false, wifiPaired);
                 verifyLayoutGeometry(m, true, bCollapsed, false, wifiPaired);
                 verifyLayoutGeometry(m, true, bRepair, false, wifiPaired);
+                verifyLayoutGeometry(m, true, bInputDisabled, false, wifiPaired);
                 verifyLayoutGeometry(m, true, bSoundOnly, false, wifiPaired);
             }
         }
@@ -757,6 +763,7 @@ void testCollapsibleBannerAndWorkAreaClamping() {
 } // namespace
 
 int main() {
+    nomi::setActiveLanguage(nomi::ResolvedLanguage::Chinese);
     testModeVisibilityAndLayout();
     testCollapsibleBannerAndWorkAreaClamping();
     testBluetoothDeviceLabels();

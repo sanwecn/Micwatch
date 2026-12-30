@@ -3,6 +3,7 @@
 
 #include "../src/idle_wait_policy.hpp"
 #include "../src/monitor_logic.hpp"
+#include "socket_test_utils.hpp"
 
 #include <atomic>
 #include <cassert>
@@ -17,46 +18,12 @@
 #include <vector>
 
 #ifdef _WIN32
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <winsock2.h>
-#include <ws2tcpip.h>
 #include <windows.h>
-using socklen_t = int;
 #else
-#include <arpa/inet.h>
-#include <fcntl.h>
-#include <netinet/in.h>
 #include <poll.h>
-#include <sys/socket.h>
-#include <unistd.h>
-using SOCKET = int;
-constexpr SOCKET INVALID_SOCKET = -1;
 #endif
 
 namespace {
-
-uint64_t nowMs() {
-    using namespace std::chrono;
-    return static_cast<uint64_t>(duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count());
-}
-
-void sleepMs(int ms) {
-    std::this_thread::sleep_for(std::chrono::milliseconds(ms));
-}
-
-void closeSock(SOCKET s) {
-    if (s == INVALID_SOCKET) return;
-#ifdef _WIN32
-    closesocket(s);
-#else
-    close(s);
-#endif
-}
 
 // ---------------------------------------------------------------------------
 // 1. Pure policy tests (idle_wait_policy.hpp)
@@ -178,7 +145,7 @@ void testBtAndUsbWorkerParking() {
             }
         });
 
-        sleepMs(250);
+        nomi::test::sleepMs(250);
         // Parked indefinitely: must have entered idle wait once and NEVER woken up!
         assert(idleLoops.load() == 1);
         assert(activeWakes.load() == 0);
@@ -186,24 +153,24 @@ void testBtAndUsbWorkerParking() {
         // Switching to Bluetooth with btAddr == 0 stays parked
         mode.store(nomi::ModePref::Bluetooth, std::memory_order_release);
         notifyBt();
-        sleepMs(100);
+        nomi::test::sleepMs(100);
         assert(activeWakes.load() == 0);
 
         // Setting a Bluetooth target wakes immediately
-        uint64_t t0 = nowMs();
+        uint64_t t0 = nomi::transportSteadyNowMs();
         btAddr.store(0x112233445566ULL, std::memory_order_release);
         btTargetSeq.fetch_add(1, std::memory_order_acq_rel);
         notifyBt();
-        while (activeWakes.load() < 1) sleepMs(1);
-        uint64_t wakeMs = nowMs() - t0;
+        while (activeWakes.load() < 1) nomi::test::sleepMs(1);
+        uint64_t wakeMs = nomi::transportSteadyNowMs() - t0;
         assert(wakeMs < 100);
 
         // Shutdown from 5000 ms backoff completes immediately
-        uint64_t tStop = nowMs();
+        uint64_t tStop = nomi::transportSteadyNowMs();
         running.store(false, std::memory_order_release);
         notifyBt();
         btWorker.join();
-        assert(nowMs() - tStop < 100);
+        assert(nomi::transportSteadyNowMs() - tStop < 100);
     }
 
     // --- USB stream worker ---
@@ -244,32 +211,32 @@ void testBtAndUsbWorkerParking() {
             }
         });
 
-        sleepMs(250);
+        nomi::test::sleepMs(250);
         assert(idleLoops.load() == 1);
         assert(connectAttempts.load() == 0);
 
         // Switch to Auto + USB serial arrival wakes immediately
-        uint64_t t0 = nowMs();
+        uint64_t t0 = nomi::transportSteadyNowMs();
         mode.store(nomi::ModePref::Auto, std::memory_order_release);
         hasUsbSerials.store(true, std::memory_order_release);
         usbKick.fetch_add(1, std::memory_order_acq_rel);
         notifyUsb();
-        while (connectAttempts.load() < 1) sleepMs(1);
-        assert(nowMs() - t0 < 100);
+        while (connectAttempts.load() < 1) nomi::test::sleepMs(1);
+        assert(nomi::transportSteadyNowMs() - t0 < 100);
 
         // reconnectUsb / onSystemUsbOrPowerEvent kick wakes backoff immediately
-        uint64_t tKick = nowMs();
+        uint64_t tKick = nomi::transportSteadyNowMs();
         usbKick.fetch_add(1, std::memory_order_acq_rel);
         notifyUsb();
-        while (connectAttempts.load() < 2) sleepMs(1);
-        assert(nowMs() - tKick < 100);
+        while (connectAttempts.load() < 2) nomi::test::sleepMs(1);
+        assert(nomi::transportSteadyNowMs() - tKick < 100);
 
         // Clean shutdown
-        uint64_t tStop = nowMs();
+        uint64_t tStop = nomi::transportSteadyNowMs();
         running.store(false, std::memory_order_release);
         notifyUsb();
         usbWorker.join();
-        assert(nowMs() - tStop < 100);
+        assert(nomi::transportSteadyNowMs() - tStop < 100);
     }
 
     std::printf("[PASS] BT & USB worker indefinite parking (0 idle wakeups) and prompt cancellation\n");
@@ -354,26 +321,26 @@ void testEventDrivenAdbWatchdog() {
     });
 
     // Wait for single startup scan
-    while (scanCount.load(std::memory_order_acquire) < 1) sleepMs(1);
-    sleepMs(250);
+    while (scanCount.load(std::memory_order_acquire) < 1) nomi::test::sleepMs(1);
+    nomi::test::sleepMs(250);
     // Must stay at exactly 1 scan and 1 loop iteration over 250 ms idle!
     assert(scanCount.load() == 1);
     assert(loopIterations.load() == 1);
 
     // Simulate WM_DEVICECHANGE USB plug-in
     usbPresentHardware.store(true, std::memory_order_release);
-    uint64_t t0 = nowMs();
+    uint64_t t0 = nomi::transportSteadyNowMs();
     onSystemUsbOrPowerEvent();
-    while (scanCount.load(std::memory_order_acquire) < 2) sleepMs(1);
-    assert(nowMs() - t0 < 100);
+    while (scanCount.load(std::memory_order_acquire) < 2) nomi::test::sleepMs(1);
+    assert(nomi::transportSteadyNowMs() - t0 < 100);
     assert(!scannedOnCallerThread.load());
 
     // Shutdown cleanly even while in 3000 ms ghost-USB recovery wait
-    uint64_t tStop = nowMs();
+    uint64_t tStop = nomi::transportSteadyNowMs();
     running.store(false, std::memory_order_release);
     notifyWatchdog(false);
     watchdog.join();
-    assert(nowMs() - tStop < 100);
+    assert(nomi::transportSteadyNowMs() - tStop < 100);
 
     std::printf("[PASS] Event-driven ADB watchdog (1 startup scan, 0 idle scans, immediate USB arrival wake)\n");
 }
@@ -382,8 +349,8 @@ void testEventDrivenAdbWatchdog() {
 // 4. Wi-Fi uplink event-driven wait with real loopback UDP socket
 // ---------------------------------------------------------------------------
 void testWifiEventDrivenUdpWait() {
-    SOCKET rxSock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-    assert(rxSock != INVALID_SOCKET);
+    nomi::TransportSocket rxSock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    assert(rxSock != nomi::kInvalidTransportSocket);
     sockaddr_in bindAddr{};
     bindAddr.sin_family = AF_INET;
     bindAddr.sin_port = htons(0);
@@ -436,8 +403,8 @@ void testWifiEventDrivenUdpWait() {
                 continue;
             }
 
-            uint32_t waitMs =
-                nomi::computeWifiUplinkWaitMs(wifiConnected.load(std::memory_order_acquire), nowMs(), lastRx, 6500ULL);
+            uint32_t waitMs = nomi::computeWifiUplinkWaitMs(wifiConnected.load(std::memory_order_acquire),
+                                                            nomi::transportSteadyNowMs(), lastRx, 6500ULL);
 #ifdef _WIN32
             WSAEVENT evs[2] = {wakeEvt, sockEvt};
             DWORD timeout = (waitMs == nomi::kInfiniteWaitMs) ? WSA_INFINITE : static_cast<DWORD>(waitMs);
@@ -456,7 +423,7 @@ void testWifiEventDrivenUdpWait() {
                             break;
                         }
                         if (n == 0) continue;
-                        lastRx = nowMs();
+                        lastRx = nomi::transportSteadyNowMs();
                         wifiConnected.store(true, std::memory_order_release);
                         receivedPackets.fetch_add(1, std::memory_order_release);
                     }
@@ -476,7 +443,7 @@ void testWifiEventDrivenUdpWait() {
                 while (true) {
                     ssize_t n = recvfrom(rxSock, reinterpret_cast<char*>(buf), sizeof(buf), 0, nullptr, nullptr);
                     if (n <= 0) break;
-                    lastRx = nowMs();
+                    lastRx = nomi::transportSteadyNowMs();
                     wifiConnected.store(true, std::memory_order_release);
                     receivedPackets.fetch_add(1, std::memory_order_release);
                 }
@@ -486,36 +453,36 @@ void testWifiEventDrivenUdpWait() {
     });
 
     // Parked while in Usb mode: 0 wakeups over 250 ms
-    sleepMs(250);
+    nomi::test::sleepMs(250);
     assert(parkedCount.load() == 1);
     assert(receivedPackets.load() == 0);
 
     // Switch to Wifi mode -> wakes and waits infinitely for UDP
     mode.store(nomi::ModePref::Wifi, std::memory_order_release);
     signalWake();
-    sleepMs(100);
+    nomi::test::sleepMs(100);
     assert(receivedPackets.load() == 0);
 
     // Send a loopback UDP packet -> immediate wakeup (< 100 ms)
-    SOCKET txSock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-    assert(txSock != INVALID_SOCKET);
+    nomi::TransportSocket txSock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    assert(txSock != nomi::kInvalidTransportSocket);
     uint8_t hb[6] = {nomi::TYPE_HEARTBEAT, 0, 95, 16, 0, 1};
-    uint64_t tSend = nowMs();
+    uint64_t tSend = nomi::transportSteadyNowMs();
     assert(sendto(txSock, reinterpret_cast<const char*>(hb), sizeof(hb), 0, reinterpret_cast<sockaddr*>(&bindAddr),
                   sizeof(bindAddr)) == 6);
-    while (receivedPackets.load(std::memory_order_acquire) < 1) sleepMs(1);
-    assert(nowMs() - tSend < 100);
+    while (receivedPackets.load(std::memory_order_acquire) < 1) nomi::test::sleepMs(1);
+    assert(nomi::transportSteadyNowMs() - tSend < 100);
     assert(wifiConnected.load());
 
     // Shutdown cleanly from 6500 ms peer-timeout wait
-    uint64_t tStop = nowMs();
+    uint64_t tStop = nomi::transportSteadyNowMs();
     running.store(false, std::memory_order_release);
     signalWake();
     uplinkWorker.join();
-    assert(nowMs() - tStop < 100);
+    assert(nomi::transportSteadyNowMs() - tStop < 100);
 
-    closeSock(txSock);
-    closeSock(rxSock);
+    nomi::transportCloseSocket(txSock);
+    nomi::transportCloseSocket(rxSock);
 #ifdef _WIN32
     WSACloseEvent(sockEvt);
     CloseHandle(wakeEvt);
@@ -590,8 +557,8 @@ void testMonitorLoopReusedEnumeratorAndInfiniteSuppressionWait() {
     });
 
     // Wait for initial suppression park
-    while (suppressedWaitCount.load(std::memory_order_acquire) < 1) sleepMs(1);
-    sleepMs(250);
+    while (suppressedWaitCount.load(std::memory_order_acquire) < 1) nomi::test::sleepMs(1);
+    nomi::test::sleepMs(250);
     // 0 wakeups while suppressed!
     assert(suppressedWaitCount.load() == 1);
     assert(monitorSuppressed.load());
@@ -599,14 +566,14 @@ void testMonitorLoopReusedEnumeratorAndInfiniteSuppressionWait() {
     assert(enumeratorCreateCount.load() == 1);
 
     // Headphones plugged in -> AudioDeviceNotificationClient::OnDefaultDeviceChanged fires monitorWakeEvent_
-    uint64_t tPlug = nowMs();
+    uint64_t tPlug = nomi::transportSteadyNowMs();
     {
         std::lock_guard<std::mutex> lk(cfgMtx);
         defaultRenderId = kHeadphones;
     }
     signalMonitorWake();
-    while (streamOpenCount.load(std::memory_order_acquire) < 1) sleepMs(1);
-    assert(nowMs() - tPlug < 100);
+    while (streamOpenCount.load(std::memory_order_acquire) < 1) nomi::test::sleepMs(1);
+    assert(nomi::transportSteadyNowMs() - tPlug < 100);
     assert(!monitorSuppressed.load());
     assert(enumeratorCreateCount.load() == 1); // Reused!
 
@@ -616,16 +583,16 @@ void testMonitorLoopReusedEnumeratorAndInfiniteSuppressionWait() {
         defaultRenderId = kSpeaker;
     }
     signalMonitorWake();
-    while (suppressedWaitCount.load(std::memory_order_acquire) < 2) sleepMs(1);
+    while (suppressedWaitCount.load(std::memory_order_acquire) < 2) nomi::test::sleepMs(1);
     assert(monitorSuppressed.load());
     assert(enumeratorCreateCount.load() == 1);
 
     // Clean stopMonitor() from INFINITE suppressed wait
-    uint64_t tStop = nowMs();
+    uint64_t tStop = nomi::transportSteadyNowMs();
     monitorRunning.store(false, std::memory_order_release);
     signalMonitorWake();
     monitorWorker.join();
-    assert(nowMs() - tStop < 100);
+    assert(nomi::transportSteadyNowMs() - tStop < 100);
 
     std::printf("[PASS] Monitor loop reused enumerator (count=1) and INFINITE suppression wait\n");
 }
@@ -633,10 +600,7 @@ void testMonitorLoopReusedEnumeratorAndInfiniteSuppressionWait() {
 } // namespace
 
 int main() {
-#ifdef _WIN32
-    WSADATA wsa{};
-    WSAStartup(MAKEWORD(2, 2), &wsa);
-#endif
+    nomi::test::ScopedWinsock wsaGuard;
 
     testIdleWaitPolicy();
     testBtAndUsbWorkerParking();
@@ -644,9 +608,6 @@ int main() {
     testWifiEventDrivenUdpWait();
     testMonitorLoopReusedEnumeratorAndInfiniteSuppressionWait();
 
-#ifdef _WIN32
-    WSACleanup();
-#endif
     std::printf("ALL IDLE WORKER PARK TESTS PASSED\n");
     return 0;
 }

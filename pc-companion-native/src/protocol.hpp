@@ -1,5 +1,7 @@
 #pragma once
 
+#include "i18n.hpp"
+
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
@@ -113,21 +115,23 @@ constexpr float kVbCableLowVolumeThreshold = 0.05f;
 enum class VbCableHealthStatus : uint8_t {
     Healthy = 0,
     MissingDriver = 1,
-    InputMutedOrLowVolume = 2,
-    OutputDisabledOrMissing = 3,
-    OutputMutedOrLowVolume = 4,
-    OutputNotDefault = 5
+    InputDisabled = 2,
+    InputMutedOrLowVolume = 3,
+    OutputDisabledOrMissing = 4,
+    OutputMutedOrLowVolume = 5
 };
 
 struct VbCableHealth {
     bool probed = false;
     bool inputFound = false;
     bool inputActive = false;
+    bool inputMuteKnown = false;
     bool inputMuted = false;
     bool inputVolumeKnown = false;
     float inputVolumeScalar = 1.0f;
     bool outputFound = false;
     bool outputActive = false;
+    bool outputMuteKnown = false;
     bool outputMuted = false;
     bool outputVolumeKnown = false;
     float outputVolumeScalar = 1.0f;
@@ -141,20 +145,22 @@ struct VbCableHealth {
 };
 
 inline VbCableHealthStatus classifyVbCableHealth(const VbCableHealth& h) {
-    if (!h.inputActive) {
+    if (!h.inputFound) {
         return VbCableHealthStatus::MissingDriver;
     }
-    if (h.inputMuted || (h.inputVolumeKnown && h.inputVolumeScalar < kVbCableLowVolumeThreshold)) {
+    if (!h.inputActive) {
+        return VbCableHealthStatus::InputDisabled;
+    }
+    if ((h.inputMuteKnown && h.inputMuted) ||
+        (h.inputVolumeKnown && h.inputVolumeScalar < kVbCableLowVolumeThreshold)) {
         return VbCableHealthStatus::InputMutedOrLowVolume;
     }
     if (!h.outputFound || !h.outputActive) {
         return VbCableHealthStatus::OutputDisabledOrMissing;
     }
-    if (h.outputMuted || (h.outputVolumeKnown && h.outputVolumeScalar < kVbCableLowVolumeThreshold)) {
+    if ((h.outputMuteKnown && h.outputMuted) ||
+        (h.outputVolumeKnown && h.outputVolumeScalar < kVbCableLowVolumeThreshold)) {
         return VbCableHealthStatus::OutputMutedOrLowVolume;
-    }
-    if (!h.outputIsDefaultConsole && !h.outputIsDefaultComm) {
-        return VbCableHealthStatus::OutputNotDefault;
     }
     return VbCableHealthStatus::Healthy;
 }
@@ -172,8 +178,8 @@ struct EngineStatus {
     bool connected = false;
     ActiveTransport activeTransport = ActiveTransport::None;
     bool duplexActive = false;
-    std::wstring transport = L"未连接";
-    std::wstring detail = L"等待手表连接...";
+    std::wstring transport = tr(StrId::StatusDisconnected);
+    std::wstring detail = tr(StrId::StatusWaitingForWatch);
     std::wstring diagnosticDetail;
     std::wstring wifiError;
     uint16_t wifiUplinkPort = UDP_UPLINK_PORT;

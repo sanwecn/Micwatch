@@ -173,7 +173,9 @@ public:
         HRESULT lastError = S_OK;
     };
 
-    static void probeEndpointVolume(IMMDevice* dev, bool& outMuted, bool& outVolumeKnown, float& outVolumeScalar) {
+    static void probeEndpointVolume(IMMDevice* dev, bool& outMuteKnown, bool& outMuted, bool& outVolumeKnown,
+                                    float& outVolumeScalar) {
+        outMuteKnown = false;
         outMuted = false;
         outVolumeKnown = false;
         outVolumeScalar = 1.0f;
@@ -185,15 +187,14 @@ public:
             epVol) {
             BOOL muted = FALSE;
             float scalar = 1.0f;
-            bool gotMute = SUCCEEDED(epVol->GetMute(&muted));
-            bool gotVol = SUCCEEDED(epVol->GetMasterVolumeLevelScalar(&scalar));
-            if (gotMute) {
+            if (SUCCEEDED(epVol->GetMute(&muted))) {
+                outMuteKnown = true;
                 outMuted = (muted != FALSE);
             }
-            if (gotVol) {
+            if (SUCCEEDED(epVol->GetMasterVolumeLevelScalar(&scalar))) {
+                outVolumeKnown = true;
                 outVolumeScalar = std::clamp(scalar, 0.0f, 1.0f);
             }
-            outVolumeKnown = gotMute || gotVol;
             epVol->Release();
         }
     }
@@ -260,7 +261,8 @@ public:
                     if (!health.inputActive) {
                         health.inputFound = true;
                         health.inputActive = true;
-                        probeEndpointVolume(dev, health.inputMuted, health.inputVolumeKnown, health.inputVolumeScalar);
+                        probeEndpointVolume(dev, health.inputMuteKnown, health.inputMuted, health.inputVolumeKnown,
+                                            health.inputVolumeScalar);
                     }
                 }
 
@@ -317,9 +319,10 @@ public:
                         health.outputIsDefaultComm =
                             isActive && !defaultCaptureCommId.empty() && (id == defaultCaptureCommId);
                         if (isActive) {
-                            probeEndpointVolume(dev, health.outputMuted, health.outputVolumeKnown,
-                                                health.outputVolumeScalar);
+                            probeEndpointVolume(dev, health.outputMuteKnown, health.outputMuted,
+                                                health.outputVolumeKnown, health.outputVolumeScalar);
                         } else {
+                            health.outputMuteKnown = false;
                             health.outputMuted = false;
                             health.outputVolumeKnown = false;
                             health.outputVolumeScalar = 1.0f;
