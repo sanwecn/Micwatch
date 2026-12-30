@@ -2836,7 +2836,7 @@ private:
                 hadBindError = true;
                 activeWifiUplinkPort_.store(0, std::memory_order_release);
                 wifiPortFallbackActive_.store(false, std::memory_order_release);
-                setWifiError(L"Wi-Fi 上行 Socket 创建失败 (WSA " + std::to_wstring(err) + L")");
+                setWifiError(L"Wi-Fi 网络通道创建失败，请检查网络或防火墙设置");
                 diag_.record(DiagSeverity::Error, L"WIFI", L"UDP_SOCKET_FAIL",
                              L"uplink socket WSA=" + std::to_wstring(err), DiagRingBuffer::kDefaultRetryCooldownMs);
                 waitWifiRetry(1000, bindSeq, wifiUplinkWakeEvent_);
@@ -2874,7 +2874,7 @@ private:
                     hadBindError = true;
                     activeWifiUplinkPort_.store(0, std::memory_order_release);
                     wifiPortFallbackActive_.store(false, std::memory_order_release);
-                    setWifiError(L"Wi-Fi 端口绑定失败 (WSA " + std::to_wstring(err) + L")，请检查网卡或防火墙");
+                    setWifiError(L"Wi-Fi 端口绑定失败，请更换端口、切换绑定网卡或检查防火墙");
                     diag_.record(DiagSeverity::Error, L"WIFI", L"UDP_BIND_FAIL",
                                  L"port " + std::to_wstring(desiredPort) + L" WSA=" + std::to_wstring(err),
                                  DiagRingBuffer::kDefaultRetryCooldownMs);
