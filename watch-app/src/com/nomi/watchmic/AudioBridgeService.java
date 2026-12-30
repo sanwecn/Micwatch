@@ -160,6 +160,7 @@ public class AudioBridgeService extends Service {
         default void onWifiKeyMismatchHint(boolean active) {}
         default void onSpeakerVolumeChanged(float volume01) {}
         default void onDeskAlert(int kind, String label) {}
+        default void onRoomCalibrationChanged(boolean active, float progress01) {}
     }
 
     public class LocalBinder extends Binder {
@@ -451,6 +452,7 @@ public class AudioBridgeService extends Service {
     // 0.6s Acoustic RIR Calibration Sweep & 8 Hz visibility-gated sensor telemetry
     private final Object acousticEmitterLock = new Object();
     private volatile boolean acousticSweepRunning = false;
+    private final AtomicInteger pendingAcousticCancelReason = new AtomicInteger(-1);
     private volatile boolean sensorLiveStreamEnabled = false;
     private static final long SENSOR_LIVE_INTERVAL_MS = 125L; // 8 Hz while PC main panel is visible
     private final AtomicBoolean requestRecorderReopen = new AtomicBoolean(false);
@@ -861,6 +863,9 @@ public class AudioBridgeService extends Service {
 
     public void setMuted(boolean m) {
         this.muted = m;
+        if (m && acousticSweepRunning) {
+            cancelAcousticSweepCalibration(Protocol.ACOUSTIC_CANCEL_REASON_MIC_MUTED, true);
+        }
         BridgeCallback cb = callback;
         if (cb != null) cb.onMuteChanged(m);
         refreshForegroundNotification();
@@ -1911,6 +1916,8 @@ public class AudioBridgeService extends Service {
                     Protocol.TYPE_PRESENCE_WAKE, sampleRate, Protocol.PRESENCE_WAKE_PAYLOAD_LEN);
             byte[] doorPacket = allocateStreamPacket(
                     Protocol.TYPE_DOOR_EVENT, sampleRate, Protocol.DOOR_EVENT_PAYLOAD_LEN);
+            byte[] acousticCancelPacket = allocateStreamPacket(
+                    Protocol.TYPE_ACOUSTIC_CMD, sampleRate, Protocol.ACOUSTIC_CMD_PAYLOAD_LEN);
             byte[] sensorLivePacket = allocateStreamPacket(
                     Protocol.TYPE_SENSOR_LIVE, sampleRate, Protocol.SENSOR_LIVE_PAYLOAD_LEN);
 
@@ -1981,6 +1988,15 @@ public class AudioBridgeService extends Service {
                     Protocol.encodeDoorEventPayload(
                             doorPacket, 8, doorEvt.kind, doorEvt.deltaDeciPa, doorEvt.noiseDeciPa, doorEvt.durationMs);
                     out.write(doorPacket);
+                    if (shouldFlush) out.flush();
+                }
+                int cancelReason = pendingAcousticCancelReason.getAndSet(-1);
+                if (cancelReason >= 0) {
+                    acousticCancelPacket[3] = flags;
+                    acousticCancelPacket[4] = battPct;
+                    Protocol.encodeAcousticCmdPayload(
+                            acousticCancelPacket, 8, Protocol.ACOUSTIC_CMD_CANCEL_RIR_SWEEP, cancelReason, 0);
+                    out.write(acousticCancelPacket);
                     if (shouldFlush) out.flush();
                 }
                 if (sensorLiveStreamEnabled && (now - lastSensorLiveMs) >= SENSOR_LIVE_INTERVAL_MS) {
@@ -3879,10 +3895,97 @@ public class AudioBridgeService extends Service {
             } else {
                 stopBarometerMonitor();
             }
-        } else if (cmd.cmd == Protocol.ACOUSTIC_CMD_START_RIR_SWEEP && usb48kSession && running.get()) {
+        } else if (cmd.cmd == Protocol.ACOUSTIC_CMD_START_RIR_SWEEP) {
+            int rejectReason = checkAcousticSweepPreflight(usb48kSession);
+            if (rejectReason >= 0) {
+                pendingAcousticCancelReason.set(rejectReason);
+                return;
+            }
             startAcousticSweepPlayback();
+        } else if (cmd.cmd == Protocol.ACOUSTIC_CMD_CANCEL_RIR_SWEEP) {
+            cancelAcousticSweepCalibration(Protocol.ACOUSTIC_CANCEL_REASON_USER, false);
         } else if (cmd.cmd == Protocol.ACOUSTIC_CMD_SET_SENSOR_LIVE) {
             sensorLiveStreamEnabled = (cmd.arg0 != 0);
+        }
+    }
+
+    static int evaluateAcousticSweepPreflight(
+            boolean usb48kSession, Mode mode, boolean sessionRunning, boolean micMuted, boolean speakerAudible) {
+        if (!usb48kSession || mode != Mode.USB || !sessionRunning) {
+            return Protocol.ACOUSTIC_CANCEL_REASON_NOT_USB;
+        }
+        if (micMuted) {
+            return Protocol.ACOUSTIC_CANCEL_REASON_MIC_MUTED;
+        }
+        if (!speakerAudible) {
+            return Protocol.ACOUSTIC_CANCEL_REASON_SPEAKER_MUTED;
+        }
+        return -1;
+    }
+
+    /**
+     * Preflight guard before starting watch-side RIR sweep playback.
+     * Returns -1 when all prerequisites are met, or a Protocol.ACOUSTIC_CANCEL_REASON_* code.
+     */
+    int checkAcousticSweepPreflight(boolean usb48kSession) {
+        return evaluateAcousticSweepPreflight(
+                usb48kSession, currentMode, running.get(), muted, isWatchSpeakerAudible());
+    }
+
+    boolean isWatchSpeakerAudible() {
+        AudioManager am = audioManager;
+        if (am == null) {
+            return true;
+        }
+        try {
+            return am.getStreamVolume(AudioManager.STREAM_MUSIC) > 0;
+        } catch (Exception ignored) {
+            return true;
+        }
+    }
+
+    public boolean isRoomCalibrationActive() {
+        return acousticSweepRunning;
+    }
+
+    public void cancelAcousticSweepCalibration() {
+        cancelAcousticSweepCalibration(Protocol.ACOUSTIC_CANCEL_REASON_USER, true);
+    }
+
+    void cancelAcousticSweepCalibration(int reason, boolean notifyPc) {
+        boolean wasRunning;
+        Thread sweepJoin;
+        AudioTrack sweepTrack;
+        synchronized (acousticEmitterLock) {
+            wasRunning = acousticSweepRunning;
+            acousticSweepRunning = false;
+            if (preferUnprocessedMic) {
+                preferUnprocessedMic = false;
+                requestRecorderReopen.set(true);
+            }
+            sweepJoin = sweepTxThread;
+            sweepTxThread = null;
+            sweepTrack = sweepTxTrack;
+            sweepTxTrack = null;
+        }
+        if (sweepTrack != null) {
+            try { sweepTrack.stop(); } catch (Exception ignored) {}
+        }
+        if (sweepJoin != null && sweepJoin != Thread.currentThread()) {
+            interruptQuietly(sweepJoin);
+        }
+        if (notifyPc) {
+            pendingAcousticCancelReason.set(reason);
+        }
+        if (wasRunning) {
+            notifyRoomCalibrationChanged(false, 0f);
+        }
+    }
+
+    private void notifyRoomCalibrationChanged(boolean active, float progress01) {
+        BridgeCallback cb = callback;
+        if (cb != null) {
+            cb.onRoomCalibrationChanged(active, Math.max(0f, Math.min(1f, progress01)));
         }
     }
 
@@ -4005,18 +4108,23 @@ public class AudioBridgeService extends Service {
     private void startAcousticSweepPlayback() {
         synchronized (acousticEmitterLock) {
             if (acousticSweepRunning) return;
+            if (checkAcousticSweepPreflight(true) >= 0) {
+                return;
+            }
             acousticSweepRunning = true;
             if (!preferUnprocessedMic) {
                 preferUnprocessedMic = true;
                 requestRecorderReopen.set(true);
             }
+            notifyRoomCalibrationChanged(true, 0.05f);
             final int gen = sessionGen.get();
             Thread t = new Thread(() -> {
                 AudioTrack track = null;
                 try {
                     // Brief settle so UNPROCESSED AudioRecord reopens and PC collects ambient noise floor
                     sleepQuietly(180);
-                    if (!isSessionActive(gen)) return;
+                    if (!isSessionActive(gen) || !acousticSweepRunning || muted) return;
+                    notifyRoomCalibrationChanged(true, 0.15f);
 
                     final int sr = Protocol.SR_USB;
                     final int markerN = (int) Math.round(0.060 * sr);
@@ -4061,30 +4169,53 @@ public class AudioBridgeService extends Service {
                     if (track.getState() != AudioTrack.STATE_INITIALIZED) {
                         return;
                     }
-                    sweepTxTrack = track;
+                    synchronized (acousticEmitterLock) {
+                        if (sweepTxThread != Thread.currentThread() || !acousticSweepRunning) return;
+                        sweepTxTrack = track;
+                    }
                     track.play();
                     int off = 0;
-                    while (off < pcmBytes.length && isSessionActive(gen) && !Thread.currentThread().isInterrupted()) {
+                    while (off < pcmBytes.length
+                            && isSessionActive(gen)
+                            && acousticSweepRunning
+                            && !muted
+                            && !Thread.currentThread().isInterrupted()) {
                         int chunk = Math.min(4096, pcmBytes.length - off);
                         int written = track.write(pcmBytes, off, chunk, AudioTrack.WRITE_BLOCKING);
                         if (written <= 0) break;
                         off += written;
+                        float prog = 0.15f + 0.80f * (off / (float) pcmBytes.length);
+                        notifyRoomCalibrationChanged(true, prog);
                     }
-                    sleepQuietly(150);
+                    if (acousticSweepRunning && !muted && !Thread.currentThread().isInterrupted()) {
+                        notifyRoomCalibrationChanged(true, 1.0f);
+                        sleepQuietly(150);
+                    }
                 } catch (Exception e) {
                     Log.w(TAG, "RIR sweep playback error: " + e.getMessage());
                 } finally {
-                    if (sweepTxTrack == track) {
-                        sweepTxTrack = null;
+                    boolean notifyEnded;
+                    synchronized (acousticEmitterLock) {
+                        if (sweepTxTrack == track) {
+                            sweepTxTrack = null;
+                        }
+                        // A canceled worker can finish after a replacement sweep has started.
+                        notifyEnded = sweepTxThread == Thread.currentThread() && acousticSweepRunning;
+                        if (sweepTxThread == Thread.currentThread()) {
+                            sweepTxThread = null;
+                            acousticSweepRunning = false;
+                            if (preferUnprocessedMic) {
+                                preferUnprocessedMic = false;
+                                requestRecorderReopen.set(true);
+                            }
+                        }
                     }
                     if (track != null) {
                         try { track.stop(); } catch (Exception ignored) {}
                         try { track.release(); } catch (Exception ignored) {}
                     }
-                    acousticSweepRunning = false;
-                    if (preferUnprocessedMic) {
-                        preferUnprocessedMic = false;
-                        requestRecorderReopen.set(true);
+                    if (notifyEnded) {
+                        notifyRoomCalibrationChanged(false, 0f);
                     }
                 }
             }, "NomiRirSweepTx");
@@ -4095,9 +4226,12 @@ public class AudioBridgeService extends Service {
 
     private void signalAcousticEmittersStopNonBlocking() {
         sensorLiveStreamEnabled = false;
+        pendingAcousticCancelReason.set(-1);
+        boolean wasSweepRunning;
         Thread sweepThread;
         AudioTrack sweepTrack;
         synchronized (acousticEmitterLock) {
+            wasSweepRunning = acousticSweepRunning;
             acousticSweepRunning = false;
             preferUnprocessedMic = false;
             requestRecorderReopen.set(false);
@@ -4109,6 +4243,9 @@ public class AudioBridgeService extends Service {
             try { sweepTrack.stop(); } catch (Exception ignored) {}
         }
         interruptQuietly(sweepThread);
+        if (wasSweepRunning) {
+            notifyRoomCalibrationChanged(false, 0f);
+        }
     }
 
     private Thread detachSweepTxThread() {

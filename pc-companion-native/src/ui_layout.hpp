@@ -18,6 +18,7 @@ constexpr int kHeaderHeightCompact = 134;
 constexpr int kHeaderHeightDuplex = 148;
 constexpr int kComboVisualHeight = 24;
 constexpr int kSensorPanelRowHeight = 22;
+constexpr int kSensorPanelRoomEqHeight = 94;
 constexpr int kSensorPanelRowGap = 4;
 constexpr int kSensorPanelPadV = 8;
 
@@ -94,6 +95,9 @@ struct WindowLayout {
     UiRect sensorRowLight;
     UiRect sensorRowBaro;
     UiRect sensorRowRoomEq;
+    UiRect btnRoomEqCal;
+    UiRect btnRoomEqCancel;
+    UiRect btnRoomEqReset;
 
     // Setup checklist banner buttons
     UiRect btnSetupToggle;
@@ -270,18 +274,27 @@ computeWindowLayout(ModePref mode, bool duplexActive, const SetupBannerState& ba
     int sectionTop = lo.headerHeight;
     if (lo.showSensorPanel) {
         lo.sensorPanelTop = lo.headerHeight + 2;
-        lo.sensorPanelHeight =
-            kSensorPanelPadV * 2 + sensorRows * kSensorPanelRowHeight + (sensorRows - 1) * kSensorPanelRowGap;
+        int totalRowsH = 0;
+        if (sensorPanel.showLight) totalRowsH += kSensorPanelRowHeight;
+        if (sensorPanel.showBaro) totalRowsH += kSensorPanelRowHeight;
+        if (sensorPanel.showRoomEq) totalRowsH += kSensorPanelRoomEqHeight;
+        lo.sensorPanelHeight = kSensorPanelPadV * 2 + totalRowsH + (sensorRows - 1) * kSensorPanelRowGap;
         lo.sensorPanelRect = {14, lo.sensorPanelTop, kClientWidth - 28, lo.sensorPanelHeight};
         int rowY = lo.sensorPanelTop + kSensorPanelPadV;
-        auto allocRow = [&](bool enabled, UiRect& dst) {
+        auto allocRow = [&](bool enabled, int rowHeight, UiRect& dst) {
             if (!enabled) return;
-            dst = {24, rowY, kClientWidth - 48, kSensorPanelRowHeight};
-            rowY += kSensorPanelRowHeight + kSensorPanelRowGap;
+            dst = {24, rowY, kClientWidth - 48, rowHeight};
+            rowY += rowHeight + kSensorPanelRowGap;
         };
-        allocRow(sensorPanel.showLight, lo.sensorRowLight);
-        allocRow(sensorPanel.showBaro, lo.sensorRowBaro);
-        allocRow(sensorPanel.showRoomEq, lo.sensorRowRoomEq);
+        allocRow(sensorPanel.showLight, kSensorPanelRowHeight, lo.sensorRowLight);
+        allocRow(sensorPanel.showBaro, kSensorPanelRowHeight, lo.sensorRowBaro);
+        allocRow(sensorPanel.showRoomEq, kSensorPanelRoomEqHeight, lo.sensorRowRoomEq);
+        if (sensorPanel.showRoomEq) {
+            const int eqRight = lo.sensorRowRoomEq.x + lo.sensorRowRoomEq.w - 8;
+            lo.btnRoomEqCal = {eqRight - 74, lo.sensorRowRoomEq.y + 8, 74, 24};
+            lo.btnRoomEqCancel = lo.btnRoomEqCal;
+            lo.btnRoomEqReset = {eqRight - 78, lo.sensorRowRoomEq.y + lo.sensorRowRoomEq.h - 32, 78, 24};
+        }
         sectionTop = lo.sensorPanelTop + lo.sensorPanelHeight;
     }
 

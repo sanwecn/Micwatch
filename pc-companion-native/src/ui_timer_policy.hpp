@@ -299,12 +299,20 @@ struct SensorVisualKey {
     int baroThreshDeciPa = 0;
     int baroBaseDeciHpa = 0;
     int eqTenths[4]{0, 0, 0, 0};
+    bool roomEqEnabled = false;
+    bool roomCalBusy = false;
+    uint8_t roomCalAnimStep = 0;
+    uint32_t roomCalRev = 0;
+    bool usbReady = false;
+    bool watchMuted = false;
 
     bool operator==(const SensorVisualKey& other) const = default;
 };
 
 inline SensorVisualKey computeSensorVisualKey(bool connected, const SensorLiveSnapshot& snap, const float eqGains[4],
-                                              uint64_t /*nowMs*/ = 0) noexcept {
+                                              uint64_t nowMs = 0, bool roomEqEnabled = false, bool roomCalBusy = false,
+                                              uint32_t roomCalRev = 0, bool usbReady = false,
+                                              bool watchMuted = false) noexcept {
     SensorVisualKey k{};
     k.connected = connected;
     k.lightValid = connected && snap.lightValid;
@@ -320,6 +328,12 @@ inline SensorVisualKey computeSensorVisualKey(bool connected, const SensorLiveSn
             k.eqTenths[i] = static_cast<int>(std::lround(eqGains[i] * 10.0f));
         }
     }
+    k.roomEqEnabled = roomEqEnabled;
+    k.roomCalBusy = roomCalBusy;
+    k.roomCalAnimStep = roomCalBusy ? static_cast<uint8_t>((nowMs / 60ULL) % 32ULL) : 0u;
+    k.roomCalRev = roomCalRev;
+    k.usbReady = usbReady;
+    k.watchMuted = watchMuted;
     return k;
 }
 
