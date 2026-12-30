@@ -39,6 +39,7 @@
 #include "monitor_logic.hpp"
 #include "protocol.hpp"
 #include "setup_logic.hpp"
+#include "telemetry.hpp"
 #include "transport_helpers.hpp"
 #include "ui_layout.hpp"
 #include "wasapi_audio.hpp"
@@ -667,6 +668,78 @@ public:
         devicesRefreshedMsg_.store(devicesRefreshedMsg, std::memory_order_release);
         notifyHwnd_.store(hwnd, std::memory_order_release);
         audio_.setNotificationWindow(hwnd, audioDevicesChangedMsg);
+    }
+
+    DiagRingBuffer* diagnosticsPtr() { return &diag_; }
+
+    void setTelemetrySessionCallback(std::function<void(const TelemetrySessionSummary&)> cb) {
+        std::lock_guard<std::mutex> lk(telemetryMtx_);
+        telemetrySessionCb_ = std::move(cb);
+    }
+
+    void setPresenceWakeCallback(std::function<void(const PresenceWakeEvent&)> cb) {
+        std::lock_guard<std::mutex> lk(presenceWakeMtx_);
+        presenceWakeCb_ = std::move(cb);
+    }
+
+    void setPresenceWakeEnabled(bool enabled) { presenceWakeEnabled_.store(enabled, std::memory_order_release); }
+
+    void recordPresenceWakeOutcome(bool wokeDisplay) {
+        std::lock_guard<std::mutex> lk(telemetryMtx_);
+        if (!sessionTelemetryActive_) return;
+        ++sessionPresenceWakeSignals_;
+        if (wokeDisplay) {
+            ++sessionPresenceDisplayWakes_;
+        }
+    }
+
+    TelemetrySessionSummary captureCurrentTelemetrySummary() {
+        EngineStatus st = getStatus();
+        TelemetrySessionSummary out;
+        out.endedAtUtc = formatUtcTimestampNow();
+        out.transport = st.activeTransport;
+        out.modePref = mode_.load(std::memory_order_acquire);
+        out.bufferPreset = st.bufferPreset;
+        out.expectedDisconnect = true;
+        out.liveSnapshot = true;
+        out.overflowDrops = st.overflowDrops;
+        out.underruns = st.underruns;
+        out.dropouts = st.dropouts;
+        out.batteryEnd = st.battery;
+        const NoiseSuppressionMode ns = noiseSuppression_.load(std::memory_order_acquire);
+        out.noiseSuppression = ns;
+        out.noiseGate = (ns == NoiseSuppressionMode::LegacyGate);
+        out.echoInterlock = echoInterlock_.load(std::memory_order_acquire);
+        out.presenceWakeEnabled = presenceWakeEnabled_.load(std::memory_order_acquire);
+        out.vbcableFound = st.vbcableFound;
+        out.adbReachable = st.adbReachable;
+
+        uint64_t diagSince = 0;
+        {
+            std::lock_guard<std::mutex> lk(telemetryMtx_);
+            if (sessionTelemetryActive_) {
+                ULONGLONG now = GetTickCount64();
+                out.durationSec =
+                    (now >= sessionStartMs_) ? static_cast<uint32_t>((now - sessionStartMs_) / 1000ULL) : 0u;
+                out.batteryStart = sessionBatteryStart_;
+                out.bufferMsAvg =
+                    (sessionBufferSamples_ > 0)
+                        ? static_cast<float>(sessionBufferSum_ / static_cast<double>(sessionBufferSamples_))
+                        : st.bufferMs;
+                out.bufferMsMax = std::max(sessionBufferMax_, st.bufferMs);
+                out.presenceWakeSignals = sessionPresenceWakeSignals_;
+                out.presenceDisplayWakes = sessionPresenceDisplayWakes_;
+                out.watchTelemetryReceived = sessionWatchTelemetryReceived_;
+                out.watch = sessionLatestWatchTelemetry_;
+                diagSince = sessionDiagStartSeq_;
+            } else {
+                out.batteryStart = st.battery;
+                out.bufferMsAvg = st.bufferMs;
+                out.bufferMsMax = st.bufferMs;
+            }
+        }
+        out.pcErrorCounts = aggregateDiagErrorCodes(diag_.snapshot(), diagSince);
+        return out;
     }
 
     void refreshDevices(std::vector<AudioDeviceInfo>& outputs, std::vector<AudioDeviceInfo>& loopbacks,
@@ -1850,17 +1923,23 @@ private:
     }
 
     void notifyBtWake() {
-        { std::lock_guard<std::mutex> lk(btWakeMtx_); }
+        {
+            std::lock_guard<std::mutex> lk(btWakeMtx_);
+        }
         btWakeCv_.notify_all();
     }
 
     void notifyUsbWake() {
-        { std::lock_guard<std::mutex> lk(usbWakeMtx_); }
+        {
+            std::lock_guard<std::mutex> lk(usbWakeMtx_);
+        }
         usbWakeCv_.notify_all();
     }
 
     void notifyAdbTracker() {
-        { std::lock_guard<std::mutex> lk(adbTrackerMtx_); }
+        {
+            std::lock_guard<std::mutex> lk(adbTrackerMtx_);
+        }
         adbTrackerCv_.notify_all();
     }
 
@@ -2470,6 +2549,7 @@ private:
                     diag_.clearActiveErrorForSubsystem(L"WIFI");
                     diag_.record(DiagSeverity::Info, L"USB", L"USB_CONNECTED",
                                  L"serial=" + utf8ToWide(connectedSerial));
+                    beginTelemetrySession(ActiveTransport::Usb, static_cast<int>(pkt.battery));
                     if (!prevUsb) {
                         notifyWifiWake();
                         notifyStateChanged();
@@ -2500,6 +2580,9 @@ private:
                                 !running_.load(std::memory_order_acquire) || !isUsbAllowed(curMode);
                 lastDisconnectExpected_.store(expected, std::memory_order_release);
                 bool prevUsb = usbConnected_.exchange(false, std::memory_order_acq_rel);
+                if (prevUsb) {
+                    finishTelemetrySession(ActiveTransport::Usb, expected);
+                }
                 micLevel_.store(0.0f);
                 audio_.setTelemetrySuppressed(true);
                 audio_.clearMicBuffer();
@@ -3047,6 +3130,7 @@ private:
         lastWifiDuplexCtrlMs_.store(0, std::memory_order_relaxed);
         bool duplexWasActive = wifiDuplexActive_.exchange(false);
         if (wifiConnected_.exchange(false)) {
+            finishTelemetrySession(duplexWasActive ? ActiveTransport::WifiDuplex : ActiveTransport::WifiMic, expected);
             lastDisconnectExpected_.store(expected, std::memory_order_release);
             {
                 std::lock_guard<std::mutex> lbLk(wifiLoopbackMtx_);
@@ -3115,9 +3199,29 @@ private:
                                    micGain_.load(std::memory_order_relaxed),
                                    noiseSuppression_.load(std::memory_order_relaxed), lvl);
             micLevel_.store(lvl, std::memory_order_relaxed);
+            if ((telemetryFrameCounter_.fetch_add(1, std::memory_order_relaxed) % 25u) == 0u) {
+                sampleTelemetryBufferMs(audio_.getBufferMs());
+            }
         } else if (type == TYPE_HEARTBEAT) {
             audio_.setTelemetrySuppressed(true);
             micLevel_.store(0.0f, std::memory_order_relaxed);
+        } else if (type == TYPE_TELEMETRY && payload && payloadBytes >= TELEMETRY_PAYLOAD_LEN) {
+            WatchTelemetrySnapshot snap{};
+            if (parseWatchTelemetryPayload(payload, payloadBytes, snap)) {
+                recordWatchTelemetrySnapshot(snap);
+            }
+        } else if (type == TYPE_PRESENCE_WAKE && payload && payloadBytes >= PRESENCE_WAKE_PAYLOAD_LEN) {
+            PresenceWakeEvent ev{};
+            if (parsePresenceWakePayload(payload, payloadBytes, ev)) {
+                std::function<void(const PresenceWakeEvent&)> cb;
+                {
+                    std::lock_guard<std::mutex> lk(presenceWakeMtx_);
+                    cb = presenceWakeCb_;
+                }
+                if (cb) {
+                    cb(ev);
+                }
+            }
         }
     }
 
@@ -3370,6 +3474,8 @@ private:
                     char ipBuf[INET_ADDRSTRLEN]{};
                     formatIpv4Addr(peerAddr, ipBuf, sizeof(ipBuf));
                     diag_.record(DiagSeverity::Info, L"WIFI", L"WIFI_CONNECTED", L"peer=" + utf8ToWide(ipBuf));
+                    beginTelemetrySession(wantDuplex ? ActiveTransport::WifiDuplex : ActiveTransport::WifiMic,
+                                          static_cast<int>(batt));
                     audio_.clearMicBuffer();
                     audio_.resetDropoutStats();
                     audio_.setTelemetrySuppressed(false);
@@ -3809,6 +3915,7 @@ private:
             audio_.setTelemetrySuppressed(false);
             diag_.clearActiveErrorForSubsystem(L"BT");
             diag_.record(DiagSeverity::Info, L"BT", L"BT_CONNECTED", L"mac=" + mac);
+            beginTelemetrySession(ActiveTransport::Bluetooth, battery_.load(std::memory_order_relaxed));
             if (!prevBt) {
                 notifyStateChanged();
             }
@@ -3830,6 +3937,9 @@ private:
                             (btTargetSeq_.load(std::memory_order_acquire) != targetSeq);
             lastDisconnectExpected_.store(expected, std::memory_order_release);
             bool wasBtConnected = btConnected_.exchange(false, std::memory_order_acq_rel);
+            if (wasBtConnected) {
+                finishTelemetrySession(ActiveTransport::Bluetooth, expected);
+            }
             micLevel_.store(0.0f);
             audio_.setTelemetrySuppressed(true);
             audio_.clearMicBuffer();
@@ -3842,8 +3952,109 @@ private:
         }
     }
 
+    void beginTelemetrySession(ActiveTransport transport, int startBattery) {
+        auto events = diag_.snapshot();
+        uint64_t lastSeq = events.empty() ? 0ULL : events.back().seq;
+        std::lock_guard<std::mutex> lk(telemetryMtx_);
+        sessionTelemetryActive_ = true;
+        sessionTransport_ = transport;
+        sessionStartMs_ = GetTickCount64();
+        sessionBatteryStart_ = startBattery;
+        sessionBufferSum_ = 0.0;
+        sessionBufferSamples_ = 0;
+        sessionBufferMax_ = 0.0f;
+        sessionPresenceWakeSignals_ = 0;
+        sessionPresenceDisplayWakes_ = 0;
+        sessionWatchTelemetryReceived_ = false;
+        sessionLatestWatchTelemetry_ = WatchTelemetrySnapshot{};
+        sessionDiagStartSeq_ = lastSeq;
+    }
+
+    void sampleTelemetryBufferMs(float bufMs) {
+        if (!std::isfinite(bufMs) || bufMs < 0.0f) return;
+        std::lock_guard<std::mutex> lk(telemetryMtx_);
+        if (!sessionTelemetryActive_) return;
+        sessionBufferSum_ += static_cast<double>(bufMs);
+        ++sessionBufferSamples_;
+        if (bufMs > sessionBufferMax_) {
+            sessionBufferMax_ = bufMs;
+        }
+    }
+
+    void recordWatchTelemetrySnapshot(const WatchTelemetrySnapshot& snap) {
+        std::lock_guard<std::mutex> lk(telemetryMtx_);
+        sessionLatestWatchTelemetry_ = snap;
+        sessionWatchTelemetryReceived_ = true;
+    }
+
+    void finishTelemetrySession(ActiveTransport transport, bool expectedDisconnect) {
+        TelemetrySessionSummary summary;
+        std::function<void(const TelemetrySessionSummary&)> cb;
+        uint64_t diagSince = 0;
+        {
+            std::lock_guard<std::mutex> lk(telemetryMtx_);
+            if (!sessionTelemetryActive_) return;
+            sessionTelemetryActive_ = false;
+            ULONGLONG now = GetTickCount64();
+            summary.endedAtUtc = formatUtcTimestampNow();
+            summary.transport = (transport != ActiveTransport::None) ? transport : sessionTransport_;
+            summary.modePref = mode_.load(std::memory_order_acquire);
+            summary.bufferPreset = audio_.getBufferPreset();
+            summary.durationSec =
+                (now >= sessionStartMs_) ? static_cast<uint32_t>((now - sessionStartMs_) / 1000ULL) : 0u;
+            summary.expectedDisconnect = expectedDisconnect;
+            summary.liveSnapshot = false;
+            summary.bufferMsAvg =
+                (sessionBufferSamples_ > 0)
+                    ? static_cast<float>(sessionBufferSum_ / static_cast<double>(sessionBufferSamples_))
+                    : audio_.getBufferMs();
+            summary.bufferMsMax = sessionBufferMax_;
+            summary.batteryStart = sessionBatteryStart_;
+            summary.batteryEnd = battery_.load(std::memory_order_relaxed);
+            const NoiseSuppressionMode ns = noiseSuppression_.load(std::memory_order_acquire);
+            summary.noiseSuppression = ns;
+            summary.noiseGate = (ns == NoiseSuppressionMode::LegacyGate);
+            summary.echoInterlock = echoInterlock_.load(std::memory_order_acquire);
+            summary.presenceWakeEnabled = presenceWakeEnabled_.load(std::memory_order_acquire);
+            summary.presenceWakeSignals = sessionPresenceWakeSignals_;
+            summary.presenceDisplayWakes = sessionPresenceDisplayWakes_;
+            summary.vbcableFound = vbCableFound_.load(std::memory_order_acquire);
+            summary.adbReachable = adbReachable_.load(std::memory_order_acquire);
+            summary.watchTelemetryReceived = sessionWatchTelemetryReceived_;
+            summary.watch = sessionLatestWatchTelemetry_;
+            diagSince = sessionDiagStartSeq_;
+            cb = telemetrySessionCb_;
+        }
+        DropoutStats dropStats = audio_.sampleDropoutStats(GetTickCount64());
+        summary.overflowDrops = dropStats.overflowDrops;
+        summary.underruns = dropStats.underruns;
+        summary.dropouts = dropStats.total();
+        summary.pcErrorCounts = aggregateDiagErrorCodes(diag_.snapshot(), diagSince);
+
+        if (cb && (summary.durationSec >= 5u || !expectedDisconnect || !summary.pcErrorCounts.empty())) {
+            cb(summary);
+        }
+    }
+
     DiagRingBuffer diag_;
     WasapiAudioSystem audio_;
+
+    std::mutex telemetryMtx_;
+    std::function<void(const TelemetrySessionSummary&)> telemetrySessionCb_;
+    bool sessionTelemetryActive_ = false;
+    ActiveTransport sessionTransport_ = ActiveTransport::None;
+    ULONGLONG sessionStartMs_ = 0;
+    int sessionBatteryStart_ = -1;
+    double sessionBufferSum_ = 0.0;
+    uint64_t sessionBufferSamples_ = 0;
+    float sessionBufferMax_ = 0.0f;
+    uint32_t sessionPresenceWakeSignals_ = 0;
+    uint32_t sessionPresenceDisplayWakes_ = 0;
+    bool sessionWatchTelemetryReceived_ = false;
+    WatchTelemetrySnapshot sessionLatestWatchTelemetry_{};
+    uint64_t sessionDiagStartSeq_ = 0;
+    std::atomic<uint32_t> telemetryFrameCounter_{0};
+    std::atomic<bool> presenceWakeEnabled_{true};
 
     std::atomic<HWND> notifyHwnd_{nullptr};
     std::atomic<UINT> stateChangedMsg_{0};
@@ -3972,6 +4183,9 @@ private:
     bool hasDeviceSnapshot_ = false;
     bool controlWorkerComInit_ = false;
     ControlWorker controlWorker_;
+
+    std::mutex presenceWakeMtx_;
+    std::function<void(const PresenceWakeEvent&)> presenceWakeCb_;
 
     std::thread adbTrackerThread_;
     std::thread adbWatchdogThread_;

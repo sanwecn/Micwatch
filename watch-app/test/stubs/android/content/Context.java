@@ -9,6 +9,7 @@ public abstract class Context {
     public static final String AUDIO_SERVICE = "audio";
     public static final String POWER_SERVICE = "power";
     public static final String WIFI_SERVICE = "wifi";
+    public static final String SENSOR_SERVICE = "sensor";
 
     private final java.util.Map<String, SharedPreferences> sharedPrefs = new java.util.HashMap<>();
 

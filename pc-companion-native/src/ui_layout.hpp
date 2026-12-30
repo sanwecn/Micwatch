@@ -123,6 +123,8 @@ struct WindowLayout {
     UiRect chkEcho;
     UiRect chkAutostart;
     UiRect chkMonitor;
+    UiRect chkTelemetry;
+    UiRect chkPresenceWake;
 
     UiRect lblMuteHotkey;
     UiRect hkMute;
@@ -282,11 +284,11 @@ inline WindowLayout computeWindowLayout(ModePref mode, bool duplexActive,
         lo.lblWifiPort = {268, y + 4, 36, 20};
         lo.edWifiPort = {306, y, 68, 24};
         lo.btnWifiApply = {382, y, 84, 24};
-        y += 34;
+        y += 30;
 
         lo.lblWifiBind = {18, y + 4, 96, 20};
         lo.cbWifiBind = {118, y, 348, 200};
-        y += 34;
+        y += 30;
 
         if (lo.showWifiPairedControls) {
             lo.lblWifiPair = {18, y + 4, 72, 20};
@@ -299,7 +301,7 @@ inline WindowLayout computeWindowLayout(ModePref mode, bool duplexActive,
             lo.btnWifiPairRefresh = {274, y, 92, 24};
             lo.btnWifiPairConfirm = {374, y, 92, 24};
         }
-        y += 34;
+        y += 30;
 
         if (lo.showWifiMismatch) {
             lo.wifiMismatchStrip = {18, y, 448, 30};
@@ -314,7 +316,7 @@ inline WindowLayout computeWindowLayout(ModePref mode, bool duplexActive,
 
     lo.lblOut = {18, y + 4, 96, 20};
     lo.cbOut = {118, y, 348, 240};
-    y += 32;
+    y += 30;
 
     if (lo.showLoopDevice) {
         lo.lblLoop = {18, y + 4, 96, 20};
@@ -324,22 +326,22 @@ inline WindowLayout computeWindowLayout(ModePref mode, bool duplexActive,
 
     lo.lblBufferPreset = {18, y + 4, 96, 20};
     lo.cbBufferPreset = {118, y, 348, 160};
-    y += 32;
+    y += 30;
 
     lo.lblNoiseSupp = {18, y + 4, 96, 20};
     lo.cbNoiseSupp = {118, y, 348, 160};
-    y += 32;
+    y += 30;
 
     lo.lblMic = {18, y + 4, 96, 20};
     lo.slMic = {118, y, 285, 26};
     lo.lblMicVal = {410, y + 4, 56, 20};
-    y += 32;
+    y += 30;
 
     if (lo.showSpeaker) {
         lo.lblSpk = {18, y + 4, 96, 20};
         lo.slSpk = {118, y, 285, 26};
         lo.lblSpkVal = {410, y + 4, 56, 20};
-        y += 32;
+        y += 30;
     }
 
     y += 2;
@@ -352,19 +354,23 @@ inline WindowLayout computeWindowLayout(ModePref mode, bool duplexActive,
         lo.chkAutostart = {18, y, 152, 22};
         lo.chkMonitor = {188, y, 210, 22};
     }
-    y += 28;
+    y += 26;
+
+    lo.chkPresenceWake = {18, y, 214, 22};
+    lo.chkTelemetry = {244, y, 222, 22};
+    y += 26;
 
     lo.lblMuteHotkey = {18, y + 2, 96, 20};
     lo.hkMute = {118, y, 186, 24};
     lo.btnMuteHotkeyApply = {312, y, 74, 24};
     lo.btnMuteHotkeyClear = {392, y, 74, 24};
-    y += 30;
+    y += 28;
 
     lo.btnMute = {18, y, 104, 32};
     lo.btnRefresh = {132, y, 104, 32};
     lo.btnExportDiag = {246, y, 104, 32};
     lo.btnTray = {360, y, 104, 32};
-    y += 32 + 12;
+    y += 32 + 10;
 
     lo.clientHeight = y;
     return lo;

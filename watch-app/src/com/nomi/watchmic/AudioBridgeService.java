@@ -15,6 +15,10 @@ import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.SharedPreferences;
 import android.graphics.drawable.Icon;
+import android.hardware.Sensor;
+import android.hardware.SensorEvent;
+import android.hardware.SensorEventListener;
+import android.hardware.SensorManager;
 import android.media.AudioAttributes;
 import android.media.AudioFormat;
 import android.media.AudioManager;
@@ -64,6 +68,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * High-efficiency foreground audio bridge:
@@ -85,6 +90,8 @@ public class AudioBridgeService extends Service {
     static final String ACTION_TOGGLE_MUTE = "com.nomi.watchmic.action.TOGGLE_MUTE";
     static final String ACTION_STOP_BRIDGE = "com.nomi.watchmic.action.STOP_BRIDGE";
     private static final long DTX_HEARTBEAT_MS = 350L;
+    static final long TELEMETRY_INITIAL_DELAY_MS = 1000L;
+    static final long TELEMETRY_INTERVAL_MS = 15_000L;
 
     static final float DEFAULT_MIC_GAIN = 24.0f;
     static final float MIC_GAIN_MIN = 6.0f;
@@ -207,6 +214,14 @@ public class AudioBridgeService extends Service {
     long wifiIdlePollMs = 250L;
     int wifiDiscoverySocketTimeoutMs = 800;
     long wifiKeyMismatchExpireMs = WIFI_KEY_MISMATCH_EXPIRE_MS;
+    long telemetryIntervalMs = TELEMETRY_INTERVAL_MS;
+    long telemetryInitialDelayMs = TELEMETRY_INITIAL_DELAY_MS;
+
+    private final AtomicInteger totalBridgeErrorCount = new AtomicInteger(0);
+    private volatile int lastBridgeErrorOrdinal = 0xFF;
+    private final AtomicInteger wifiHandshakeCount = new AtomicInteger(0);
+    private volatile boolean wifiTrackLowLatency = false;
+    private volatile int appVersionCode = 7;
 
     private AudioManager audioManager;
     private int savedAudioMode = AudioManager.MODE_NORMAL;
@@ -237,10 +252,27 @@ public class AudioBridgeService extends Service {
         }
     };
 
+    private SensorManager sensorManager;
+    private final Object presenceSensorLock = new Object();
+    private boolean presenceSensorRegistered = false;
+    private final PresenceLightDetector presenceLightDetector = new PresenceLightDetector();
+    private final AtomicReference<PresenceLightDetector.Event> pendingPresenceWake = new AtomicReference<>();
+    private final SensorEventListener presenceLightListener = new SensorEventListener() {
+        @Override
+        public void onSensorChanged(SensorEvent event) {
+            if (event == null || event.values == null || event.values.length == 0) return;
+            onAmbientLightSample(event.values[0], clockElapsedMs());
+        }
+
+        @Override
+        public void onAccuracyChanged(Sensor sensor, int accuracy) {}
+    };
+
     @Override
     public void onCreate() {
         super.onCreate();
         audioManager = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
+        sensorManager = (SensorManager) getSystemService(Context.SENSOR_SERVICE);
         PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
         if (pm != null) {
             wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "NomiWatchMic::AudioBridge");
@@ -312,6 +344,7 @@ public class AudioBridgeService extends Service {
         destroying.set(true);
         waitingForBluetooth.set(false);
         unregisterBluetoothReceiver();
+        stopPresenceLightMonitor();
         if (batteryReceiverRegistered) {
             batteryReceiverRegistered = false;
             try {
@@ -581,6 +614,7 @@ public class AudioBridgeService extends Service {
         startForeground(NOTIF_ID, buildNotification(
                 formatNotificationText(mode, connected, isMuted), isMuted));
         acquireWakeLockIfActive(gen);
+        startPresenceLightMonitor();
 
         if (mode == Mode.USB) {
             workerThread = new Thread(() -> runUsbLoop(gen), "NomiUSB");
@@ -776,6 +810,7 @@ public class AudioBridgeService extends Service {
 
     private synchronized void stopBridgeInternal() {
         unregisterBluetoothReceiver();
+        stopPresenceLightMonitor();
         signalStopNonBlocking();
         clearBridgeError();
 
@@ -791,6 +826,7 @@ public class AudioBridgeService extends Service {
     }
 
     private void completeSessionTeardown(boolean clearLocalIp) {
+        stopPresenceLightMonitor();
         resetWifiCryptoSession(true);
         wifiPeerSnapshot = null;
         if (clearLocalIp) {
@@ -1236,14 +1272,39 @@ public class AudioBridgeService extends Service {
             hbPacket[2] = Protocol.TYPE_HEARTBEAT;
             hbPacket[5] = (byte) (sampleRate / 1000);
 
+            byte[] telemetryPacket = new byte[8 + Protocol.TELEMETRY_PAYLOAD_LEN];
+            telemetryPacket[0] = Protocol.MAGIC_0;
+            telemetryPacket[1] = Protocol.MAGIC_1;
+            telemetryPacket[2] = Protocol.TYPE_TELEMETRY;
+            telemetryPacket[5] = (byte) (sampleRate / 1000);
+            telemetryPacket[6] = (byte) ((Protocol.TELEMETRY_PAYLOAD_LEN >> 8) & 0xFF);
+            telemetryPacket[7] = (byte) (Protocol.TELEMETRY_PAYLOAD_LEN & 0xFF);
+
+            byte[] presencePacket = new byte[8 + Protocol.PRESENCE_WAKE_PAYLOAD_LEN];
+            presencePacket[0] = Protocol.MAGIC_0;
+            presencePacket[1] = Protocol.MAGIC_1;
+            presencePacket[2] = Protocol.TYPE_PRESENCE_WAKE;
+            presencePacket[5] = (byte) (sampleRate / 1000);
+            presencePacket[6] = (byte) ((Protocol.PRESENCE_WAKE_PAYLOAD_LEN >> 8) & 0xFF);
+            presencePacket[7] = (byte) (Protocol.PRESENCE_WAKE_PAYLOAD_LEN & 0xFF);
+
             int battCounter = 0;
             int battInterval = Math.max(1, 3000 / frameMs);
             byte battPct = (byte) getBatteryPercent();
+            final int startBattPct = battPct & 0xFF;
+            final long sessionStartMs = clockElapsedMs();
+            long lastTelemetryMs = 0L;
+            long totalFrames = 0L;
+            long dtxFrames = 0L;
+            int audioReadErrors = 0;
             long lastDtxHbMs = 0L;
 
             while (isSessionActive(gen) && sessionAlive.get()) {
                 int read = readExactShorts(recorder, pcmShorts, samples, gen, sessionAlive);
-                if (read <= 0) break;
+                if (read <= 0) {
+                    if (read < 0) audioReadErrors++;
+                    break;
+                }
 
                 long now = clockElapsedMs();
                 maybeRenewWakeLock(gen);
@@ -1259,8 +1320,19 @@ public class AudioBridgeService extends Service {
                     battPct = (byte) getBatteryPercent();
                 }
 
+                totalFrames++;
                 byte flags = muted ? Protocol.FLAG_MUTED : 0;
+                PresenceLightDetector.Event wakeEvt = pendingPresenceWake.getAndSet(null);
+                if (wakeEvt != null) {
+                    presencePacket[3] = flags;
+                    presencePacket[4] = battPct;
+                    Protocol.encodePresenceWakePayload(
+                            presencePacket, 8, wakeEvt.reason, wakeEvt.baselineLux, wakeEvt.currentLux);
+                    out.write(presencePacket);
+                    out.flush();
+                }
                 if (muted) {
+                    dtxFrames++;
                     // DTX: send 8-byte heartbeat every 350ms instead of 96 KB/s zero PCM
                     notifyLevel(0f);
                     if (now - lastDtxHbMs >= DTX_HEARTBEAT_MS) {
@@ -1268,6 +1340,17 @@ public class AudioBridgeService extends Service {
                         hbPacket[3] = flags;
                         hbPacket[4] = battPct;
                         out.write(hbPacket);
+                        out.flush();
+                    }
+                    if (shouldEmitTelemetry(now, sessionStartMs, lastTelemetryMs)) {
+                        lastTelemetryMs = now;
+                        telemetryPacket[3] = flags;
+                        telemetryPacket[4] = battPct;
+                        encodeSessionTelemetry(
+                                telemetryPacket, 8, currentMode, muted, false, false, false,
+                                battPct & 0xFF, startBattPct, sampleRate, now - sessionStartMs,
+                                audioReadErrors, 0, totalFrames, dtxFrames, 0);
+                        out.write(telemetryPacket);
                         out.flush();
                     }
                     continue;
@@ -1279,6 +1362,16 @@ public class AudioBridgeService extends Service {
                 audioPacket[3] = flags;
                 audioPacket[4] = battPct;
                 out.write(audioPacket);
+                if (shouldEmitTelemetry(now, sessionStartMs, lastTelemetryMs)) {
+                    lastTelemetryMs = now;
+                    telemetryPacket[3] = flags;
+                    telemetryPacket[4] = battPct;
+                    encodeSessionTelemetry(
+                            telemetryPacket, 8, currentMode, muted, false, false, false,
+                            battPct & 0xFF, startBattPct, sampleRate, now - sessionStartMs,
+                            audioReadErrors, 0, totalFrames, dtxFrames, 0);
+                    out.write(telemetryPacket);
+                }
                 out.flush();
             }
         } catch (Exception e) {
@@ -1434,12 +1527,15 @@ public class AudioBridgeService extends Service {
         if (player == null || player.getState() != AudioTrack.STATE_INITIALIZED) {
             throw new IllegalStateException("Wi-Fi AudioTrack not initialized");
         }
+        wifiTrackLowLatency =
+                (player.getPerformanceMode() == AudioTrack.PERFORMANCE_MODE_LOW_LATENCY);
         Log.i(TAG, "Wi-Fi AudioTrack ready: perfMode=" + player.getPerformanceMode()
                 + " bufBytes=" + playBufBytes
                 + " bufFrames=" + player.getBufferSizeInFrames());
         player.play();
         synchronized (wifiPlayerLock) {
             if (!wifiDuplexActive || !isSessionActive(gen)) {
+                wifiTrackLowLatency = false;
                 try { player.stop(); } catch (Exception ignored) {}
                 try { player.release(); } catch (Exception ignored) {}
                 return;
@@ -1487,6 +1583,8 @@ public class AudioBridgeService extends Service {
             // Pre-allocated zero-GC uplink buffers & reusable DatagramPacket
             short[] pcmShorts = new short[samples];
             byte[] pcmScratch = new byte[frameBytes];
+            byte[] telemetryPayload = new byte[Protocol.TELEMETRY_PAYLOAD_LEN];
+            byte[] presencePayload = new byte[Protocol.PRESENCE_WAKE_PAYLOAD_LEN];
             int maxWireLen = Protocol.WIFI_CRYPTO_HEADER_LEN
                     + Protocol.WIFI_CRYPTO_INNER_HEADER_LEN
                     + frameBytes
@@ -1498,6 +1596,13 @@ public class AudioBridgeService extends Service {
             int seq = 0;
             int battCounter = 0;
             byte battPct = (byte) getBatteryPercent();
+            int wifiStartBattPct = battPct & 0xFF;
+            long wifiSessionStartMs = 0L;
+            long lastTelemetryMs = 0L;
+            long wifiTotalFrames = 0L;
+            long wifiDtxFrames = 0L;
+            int wifiAudioReadErrors = 0;
+            int wifiHandshakesAtStart = wifiHandshakeCount.get();
             long lastDtxHbMs = 0L;
             long disconnectedSinceMs = clockElapsedMs();
 
@@ -1554,8 +1659,17 @@ public class AudioBridgeService extends Service {
                     try {
                         if (duplexNow) {
                             createAndStartWifiPlayer(sampleRate, frameBytes, gen);
+                        } else {
+                            wifiTrackLowLatency = false;
                         }
                         recorder.startRecording();
+                        wifiSessionStartMs = clockElapsedMs();
+                        wifiStartBattPct = getBatteryPercent();
+                        lastTelemetryMs = 0L;
+                        wifiTotalFrames = 0L;
+                        wifiDtxFrames = 0L;
+                        wifiAudioReadErrors = 0;
+                        wifiHandshakesAtStart = wifiHandshakeCount.get();
                         setThreadPriorityQuietly(Process.THREAD_PRIORITY_URGENT_AUDIO);
                     } catch (RuntimeException e) {
                         Log.e(TAG, "Wi-Fi audio init/start failed: " + e.getMessage());
@@ -1585,7 +1699,10 @@ public class AudioBridgeService extends Service {
                 }
 
                 int read = readExactShorts(recorder, pcmShorts, samples, gen, null);
-                if (read <= 0) break;
+                if (read <= 0) {
+                    if (read < 0) wifiAudioReadErrors++;
+                    break;
+                }
 
                 if (++battCounter >= 150) {
                     battCounter = 0;
@@ -1630,8 +1747,36 @@ public class AudioBridgeService extends Service {
                 long sinceSpk = now - lastSpkActiveMs;
                 boolean echoSuppressed = duplexNow && (sinceSpk < 360L);
                 byte flags = (byte) ((muted ? Protocol.FLAG_MUTED : 0) | (duplexNow ? Protocol.FLAG_DUPLEX : 0));
+                wifiTotalFrames++;
+
+                PresenceLightDetector.Event wakeEvt = pendingPresenceWake.getAndSet(null);
+                if (wakeEvt != null) {
+                    seq = (seq + 1) & 0xFFFF;
+                    Protocol.encodePresenceWakePayload(
+                            presencePayload, 0, wakeEvt.reason, wakeEvt.baselineLux, wakeEvt.currentLux);
+                    int wakeLen = session.encryptUplink(
+                            Protocol.TYPE_PRESENCE_WAKE,
+                            flags,
+                            battPct,
+                            (byte) (sampleRate / 1000),
+                            seq,
+                            presencePayload,
+                            0,
+                            Protocol.PRESENCE_WAKE_PAYLOAD_LEN,
+                            wirePkt);
+                    if (wakeLen > 0) {
+                        hbDp.setData(wirePkt, 0, wakeLen);
+                        hbDp.setAddress(peer.address);
+                        hbDp.setPort(peer.uplinkPort);
+                        try {
+                            DatagramSocket uplink = udpUplinkSocket;
+                            if (uplink != null) uplink.send(hbDp);
+                        } catch (IOException ignored) {}
+                    }
+                }
 
                 if (muted || echoSuppressed) {
+                    wifiDtxFrames++;
                     // DTX during mute or speaker echo-interlock: zero radio spam & freeze AGC
                     echoReleaseGain = 0f;
                     if (!muted && echoSuppressed) {
@@ -1668,6 +1813,36 @@ public class AudioBridgeService extends Service {
                             if (uplink != null) uplink.send(hbDp);
                         } catch (IOException ignored) {}
                     }
+                    if (shouldEmitTelemetry(now, wifiSessionStartMs, lastTelemetryMs)) {
+                        lastTelemetryMs = now;
+                        seq = (seq + 1) & 0xFFFF;
+                        int underruns = readWifiPlayerUnderruns();
+                        int rehandshakes = Math.max(0, wifiHandshakeCount.get() - wifiHandshakesAtStart);
+                        encodeSessionTelemetry(
+                                telemetryPayload, 0, currentMode, muted, duplexNow,
+                                wifiTrackLowLatency, echoSuppressed, battPct & 0xFF, wifiStartBattPct,
+                                sampleRate, now - wifiSessionStartMs, wifiAudioReadErrors, underruns,
+                                wifiTotalFrames, wifiDtxFrames, rehandshakes);
+                        int telLen = session.encryptUplink(
+                                Protocol.TYPE_TELEMETRY,
+                                flags,
+                                battPct,
+                                (byte) (sampleRate / 1000),
+                                seq,
+                                telemetryPayload,
+                                0,
+                                Protocol.TELEMETRY_PAYLOAD_LEN,
+                                wirePkt);
+                        if (telLen > 0) {
+                            hbDp.setData(wirePkt, 0, telLen);
+                            hbDp.setAddress(peer.address);
+                            hbDp.setPort(peer.uplinkPort);
+                            try {
+                                DatagramSocket uplink = udpUplinkSocket;
+                                if (uplink != null) uplink.send(hbDp);
+                            } catch (IOException ignored) {}
+                        }
+                    }
                     continue;
                 }
 
@@ -1703,6 +1878,37 @@ public class AudioBridgeService extends Service {
                     DatagramSocket uplink = udpUplinkSocket;
                     if (uplink != null) uplink.send(audioDp);
                 } catch (IOException ignored) {}
+
+                if (shouldEmitTelemetry(now, wifiSessionStartMs, lastTelemetryMs)) {
+                    lastTelemetryMs = now;
+                    seq = (seq + 1) & 0xFFFF;
+                    int underruns = readWifiPlayerUnderruns();
+                    int rehandshakes = Math.max(0, wifiHandshakeCount.get() - wifiHandshakesAtStart);
+                    encodeSessionTelemetry(
+                            telemetryPayload, 0, currentMode, muted, duplexNow,
+                            wifiTrackLowLatency, false, battPct & 0xFF, wifiStartBattPct,
+                            sampleRate, now - wifiSessionStartMs, wifiAudioReadErrors, underruns,
+                            wifiTotalFrames, wifiDtxFrames, rehandshakes);
+                    int telLen = session.encryptUplink(
+                            Protocol.TYPE_TELEMETRY,
+                            flags,
+                            battPct,
+                            (byte) (sampleRate / 1000),
+                            seq,
+                            telemetryPayload,
+                            0,
+                            Protocol.TELEMETRY_PAYLOAD_LEN,
+                            wirePkt);
+                    if (telLen > 0) {
+                        hbDp.setData(wirePkt, 0, telLen);
+                        hbDp.setAddress(peer.address);
+                        hbDp.setPort(peer.uplinkPort);
+                        try {
+                            DatagramSocket uplink = udpUplinkSocket;
+                            if (uplink != null) uplink.send(hbDp);
+                        } catch (IOException ignored) {}
+                    }
+                }
             }
         } catch (Exception e) {
             Log.e(TAG, "Wi-Fi loop error: " + e.getMessage());
@@ -1887,6 +2093,7 @@ public class AudioBridgeService extends Service {
                             WifiCrypto.Session prev = wifiCryptoSession;
                             wifiCryptoSession = new WifiCrypto.Session(psk, watchNonce, hs.pcNonce);
                             wifiActivePcNonce = Arrays.copyOf(hs.pcNonce, hs.pcNonce.length);
+                            wifiHandshakeCount.incrementAndGet();
                             if (prev != null) {
                                 prev.close();
                             }
@@ -2384,10 +2591,82 @@ public class AudioBridgeService extends Service {
     }
 
     private void notifyBridgeError(BridgeError error, boolean recoverable) {
+        if (error != null) {
+            totalBridgeErrorCount.incrementAndGet();
+            lastBridgeErrorOrdinal = error.ordinal();
+        }
         this.activeError = error;
         this.activeErrorRecoverable = recoverable;
         BridgeCallback cb = callback;
         if (cb != null) cb.onBridgeError(error, recoverable);
+    }
+
+    boolean shouldEmitTelemetry(long nowMs, long sessionStartMs, long lastTelemetryMs) {
+        if (sessionStartMs <= 0L || nowMs < sessionStartMs) {
+            return false;
+        }
+        if (lastTelemetryMs == 0L) {
+            return (nowMs - sessionStartMs) >= telemetryInitialDelayMs;
+        }
+        return (nowMs - lastTelemetryMs) >= telemetryIntervalMs;
+    }
+
+    private int readWifiPlayerUnderruns() {
+        AudioTrack player = wifiPlayer;
+        if (player == null) return 0;
+        try {
+            return Math.max(0, player.getUnderrunCount());
+        } catch (Exception ignored) {
+            return 0;
+        }
+    }
+
+    int encodeSessionTelemetry(
+            byte[] dst,
+            int offset,
+            Mode mode,
+            boolean isMuted,
+            boolean isDuplex,
+            boolean lowLatencyTrack,
+            boolean echoSuppressed,
+            int currentBattPct,
+            int startBattPct,
+            int sampleRateHz,
+            long sessionDurationMs,
+            int audioReadErrors,
+            int audioTrackUnderruns,
+            long totalFrames,
+            long dtxFrames,
+            int wifiRehandshakes) {
+        int modeCode = (mode != null) ? mode.ordinal() : 0;
+        int tFlags = (isMuted ? Protocol.TELEMETRY_FLAG_MUTED : 0)
+                | (isDuplex ? Protocol.TELEMETRY_FLAG_DUPLEX : 0)
+                | (lowLatencyTrack ? Protocol.TELEMETRY_FLAG_LOW_LATENCY_TRACK : 0)
+                | (echoSuppressed ? Protocol.TELEMETRY_FLAG_ECHO_SUPPRESSED : 0)
+                | (isPresenceLightActive() ? Protocol.TELEMETRY_FLAG_PRESENCE_LIGHT_ACTIVE : 0);
+        int durationSec = (int) Math.max(0L, Math.min(65535L, sessionDurationMs / 1000L));
+        int dtxPermille = (totalFrames > 0L)
+                ? (int) Math.max(0L, Math.min(1000L, (dtxFrames * 1000L) / totalFrames))
+                : 0;
+        int battDrop = Math.max(0, startBattPct - currentBattPct);
+        int micGainDeci = Math.max(0, Math.round(micGain * 10.0f));
+        return Protocol.encodeTelemetryPayload(
+                dst,
+                offset,
+                modeCode,
+                tFlags,
+                currentBattPct,
+                sampleRateHz,
+                durationSec,
+                audioReadErrors,
+                audioTrackUnderruns,
+                dtxPermille,
+                wifiRehandshakes,
+                totalBridgeErrorCount.get(),
+                lastBridgeErrorOrdinal,
+                battDrop,
+                micGainDeci,
+                appVersionCode);
     }
 
     private void clearBridgeError() {
@@ -2550,6 +2829,68 @@ public class AudioBridgeService extends Service {
         } catch (RuntimeException e) {
             Log.w(TAG, "Failed to set thread priority " + priority + ": " + e.getMessage());
         }
+    }
+
+    private void startPresenceLightMonitor() {
+        synchronized (presenceSensorLock) {
+            presenceLightDetector.reset();
+            pendingPresenceWake.set(null);
+            if (presenceSensorRegistered || sensorManager == null || destroying.get()) {
+                return;
+            }
+            Sensor light = sensorManager.getDefaultSensor(Sensor.TYPE_LIGHT, true);
+            if (light == null) {
+                light = sensorManager.getDefaultSensor(Sensor.TYPE_LIGHT);
+            }
+            if (light == null) {
+                return;
+            }
+            try {
+                boolean ok = sensorManager.registerListener(
+                        presenceLightListener, light, SensorManager.SENSOR_DELAY_NORMAL);
+                presenceSensorRegistered = ok;
+                if (ok) {
+                    Log.i(TAG, "Presence light monitor started (wakeUp=" + light.isWakeUpSensor() + ")");
+                }
+            } catch (Exception e) {
+                Log.w(TAG, "Presence light monitor register error: " + e.getMessage());
+            }
+        }
+    }
+
+    private void stopPresenceLightMonitor() {
+        synchronized (presenceSensorLock) {
+            pendingPresenceWake.set(null);
+            presenceLightDetector.reset();
+            if (!presenceSensorRegistered) {
+                return;
+            }
+            presenceSensorRegistered = false;
+            if (sensorManager != null) {
+                try {
+                    sensorManager.unregisterListener(presenceLightListener);
+                } catch (Exception ignored) {}
+            }
+        }
+    }
+
+    private boolean isPresenceLightActive() {
+        synchronized (presenceSensorLock) {
+            return presenceSensorRegistered;
+        }
+    }
+
+    void onAmbientLightSample(float lux, long nowMs) {
+        PresenceLightDetector.Event evt = presenceLightDetector.onSample(lux, nowMs);
+        if (evt != null && connected && running.get()) {
+            pendingPresenceWake.set(evt);
+            Log.i(TAG, "Presence light event: reason=" + evt.reason
+                    + " base=" + evt.baselineLux + "lux cur=" + evt.currentLux + "lux");
+        }
+    }
+
+    PresenceLightDetector.Event takePendingPresenceWakeForTest() {
+        return pendingPresenceWake.getAndSet(null);
     }
 
     long clockElapsedMs() {

@@ -9,6 +9,7 @@
 #include "config.hpp"
 #include "alert_policy.hpp"
 #include "diagnostics.hpp"
+#include "presence_wake.hpp"
 #include "render_cache.hpp"
 #include "setup_logic.hpp"
 #include "theme_palette.hpp"
@@ -50,6 +51,11 @@ constexpr UINT WM_WAKE_EXISTING = WM_APP + 2;
 constexpr UINT WM_APP_STATE_CHANGED = WM_APP + 3;
 constexpr UINT WM_APP_AUDIO_DEVICES_CHANGED = WM_APP + 4;
 constexpr UINT WM_APP_DEVICES_REFRESHED = WM_APP + 5;
+constexpr UINT WM_APP_TELEMETRY_CONTEXT_ID = WM_APP + 6;
+constexpr UINT WM_APP_TELEMETRY_MANUAL_DONE = WM_APP + 7;
+constexpr UINT WM_APP_PRESENCE_WAKE = WM_APP + 8;
+constexpr GUID kGuidConsoleDisplayState = {
+    0x6fe69556, 0x704a, 0x47a0, {0x8f, 0x24, 0xc2, 0x8d, 0x93, 0x6f, 0xda, 0x47}};
 constexpr UINT_PTR TIMER_UI = 1;
 constexpr UINT_PTR TIMER_AUDIO_DEBOUNCE = 2;
 constexpr UINT_PTR TIMER_USB_DEBOUNCE = 3;
@@ -105,13 +111,16 @@ enum ControlIds : int {
     ID_HOTKEY_MUTE = 141,
     ID_BTN_MUTE_HOTKEY_APPLY = 142,
     ID_BTN_MUTE_HOTKEY_CLEAR = 143,
+    ID_CHK_TELEMETRY = 144,
+    ID_CHK_PRESENCE_WAKE = 145,
     ID_TRAY_SHOW = 201,
     ID_TRAY_MUTE = 202,
     ID_TRAY_EXIT = 203,
     ID_TRAY_EXPORT_DIAG = 204,
     ID_TRAY_LANG_AUTO = 205,
     ID_TRAY_LANG_EN = 206,
-    ID_TRAY_LANG_ZH = 207
+    ID_TRAY_LANG_ZH = 207,
+    ID_TRAY_PUSH_TELEMETRY = 208
 };
 
 template <typename Fn> Fn getProcAddressTyped(HMODULE mod, const char* name) {
@@ -862,6 +871,7 @@ struct AppState {
     nomi::EngineStatus lastSyncedHeaderStatus;
 
     nomi::NomiEngine engine;
+    nomi::StitchTelemetryUploader telemetryUploader;
     std::wstring configPath;
     nomi::AppConfig config;
     bool configDirty = false;
@@ -958,10 +968,28 @@ struct AppState {
     HWND lblNoiseSupp = nullptr, cbNoiseSupp = nullptr;
     HWND lblMic = nullptr, slMic = nullptr, lblMicVal = nullptr;
     HWND lblSpk = nullptr, slSpk = nullptr, lblSpkVal = nullptr;
-    HWND chkEcho = nullptr, chkAutostart = nullptr, chkMonitor = nullptr;
+    HWND chkEcho = nullptr, chkAutostart = nullptr, chkMonitor = nullptr, chkPresenceWake = nullptr,
+         chkTelemetry = nullptr;
     HWND lblMuteHotkey = nullptr, hkMute = nullptr, btnMuteHotkeyApply = nullptr, btnMuteHotkeyClear = nullptr;
     HWND btnMute = nullptr, btnRefresh = nullptr, btnExportDiag = nullptr, btnTray = nullptr;
+    HPOWERNOTIFY hDisplayPowerNotify = nullptr;
+    nomi::PresenceWakePolicy presenceWakePolicy;
 };
+
+void wakeWindowsDisplay() {
+    // One-shot (non-continuous) pulse preserves the user's Windows power-saving screen-off timeout.
+    SetThreadExecutionState(ES_DISPLAY_REQUIRED);
+    INPUT inputs[2]{};
+    inputs[0].type = INPUT_MOUSE;
+    inputs[0].mi.dwFlags = MOUSEEVENTF_MOVE;
+    inputs[0].mi.dx = 1;
+    inputs[0].mi.dy = 0;
+    inputs[1].type = INPUT_MOUSE;
+    inputs[1].mi.dwFlags = MOUSEEVENTF_MOVE;
+    inputs[1].mi.dx = -1;
+    inputs[1].mi.dy = 0;
+    SendInput(2, inputs, sizeof(INPUT));
+}
 
 AppState* g_app = nullptr;
 
@@ -1546,14 +1574,18 @@ void showFirstTrayNotice(AppState& app) {
     saveConfig(app);
 }
 
-void showTrayWarningBalloon(const AppState& app, const wchar_t* title, const wchar_t* body) {
+void showTrayBalloon(const AppState& app, const wchar_t* title, const wchar_t* body, DWORD infoFlags) {
     if (!app.trayAdded) return;
     NOTIFYICONDATAW info = app.nid;
     info.uFlags = NIF_INFO;
-    info.dwInfoFlags = NIIF_WARNING;
+    info.dwInfoFlags = infoFlags;
     copyWideTrunc(info.szInfoTitle, title);
     copyWideTrunc(info.szInfo, body);
     Shell_NotifyIconW(NIM_MODIFY, &info);
+}
+
+void showTrayWarningBalloon(const AppState& app, const wchar_t* title, const wchar_t* body) {
+    showTrayBalloon(app, title, body, NIIF_WARNING);
 }
 
 void syncTrayVisuals(AppState& app, const nomi::EngineStatus& st, nomi::TrayIconState iconState) {
@@ -2017,6 +2049,8 @@ void applyAdaptiveLayout(AppState& app, bool force = false, const RECT* dpiSugge
     place(app.chkEcho, layout.chkEcho, layout.showSpeaker);
     place(app.chkAutostart, layout.chkAutostart, true);
     place(app.chkMonitor, layout.chkMonitor, true);
+    place(app.chkTelemetry, layout.chkTelemetry, true);
+    place(app.chkPresenceWake, layout.chkPresenceWake, true);
 
     place(app.lblMuteHotkey, layout.lblMuteHotkey, true);
     place(app.hkMute, layout.hkMute, true);
@@ -3082,12 +3116,22 @@ void createUiControls(HWND hwnd, AppState& app) {
                                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX);
     app.chkMonitor = mkButton(ID_CHK_MONITOR, nomi::tr(nomi::StrId::ChkLocalMonitor),
                               WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX);
+    app.chkPresenceWake = mkButton(ID_CHK_PRESENCE_WAKE, nomi::tr(nomi::StrId::ChkPresenceWake),
+                                   WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX);
+    app.chkTelemetry = mkButton(ID_CHK_TELEMETRY, nomi::tr(nomi::StrId::ChkTelemetry),
+                                WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX);
 
     if (app.config.echoInterlock) {
         SendMessageW(app.chkEcho, BM_SETCHECK, BST_CHECKED, 0);
     }
     if (isAutostartEnabled()) {
         SendMessageW(app.chkAutostart, BM_SETCHECK, BST_CHECKED, 0);
+    }
+    if (app.config.telemetryEnabled) {
+        SendMessageW(app.chkTelemetry, BM_SETCHECK, BST_CHECKED, 0);
+    }
+    if (app.config.presenceWake) {
+        SendMessageW(app.chkPresenceWake, BM_SETCHECK, BST_CHECKED, 0);
     }
 
     // Global mute hotkey row
@@ -3262,6 +3306,8 @@ void applyLanguageChange(AppState& app, nomi::AppLanguage newLang) {
     setText(app.chkEcho, nomi::StrId::ChkEchoInterlock);
     setText(app.chkAutostart, nomi::StrId::ChkAutostart);
     setText(app.chkMonitor, nomi::StrId::ChkLocalMonitor);
+    setText(app.chkPresenceWake, nomi::StrId::ChkPresenceWake);
+    setText(app.chkTelemetry, nomi::StrId::ChkTelemetry);
     setText(app.lblMuteHotkey, nomi::StrId::LblMuteHotkey);
     if (app.hkMute) {
         SendMessageW(app.hkMute, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(nomi::tr(nomi::StrId::CueMuteHotkey)));
@@ -3741,6 +3787,7 @@ void showTrayMenu(AppState& app) {
     const std::wstring muteLabel = nomi::formatTrayMuteMenuLabel(muted, app.activeMuteHotkey);
     AppendMenuW(menu, muteFlags, ID_TRAY_MUTE, muteLabel.c_str());
     AppendMenuW(menu, MF_STRING, ID_TRAY_EXPORT_DIAG, nomi::tr(nomi::StrId::TrayMenuExportDiag));
+    AppendMenuW(menu, MF_STRING, ID_TRAY_PUSH_TELEMETRY, nomi::tr(nomi::StrId::TrayMenuPushTelemetry));
 
     HMENU langMenu = CreatePopupMenu();
     AppendMenuW(langMenu, MF_STRING | (app.config.language == nomi::AppLanguage::Auto ? MF_CHECKED : 0),
@@ -4014,6 +4061,8 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 case ID_CHK_ECHO:
                 case ID_CHK_AUTOSTART:
                 case ID_CHK_MONITOR:
+                case ID_CHK_TELEMETRY:
+                case ID_CHK_PRESENCE_WAKE:
                     if (cd->dwDrawStage == CDDS_PREPAINT) {
                         return drawCustomRadioOrCheck(*cd, *app, false);
                     }
@@ -4398,6 +4447,28 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             }
             break;
 
+        case ID_CHK_TELEMETRY:
+            if (code == BN_CLICKED) {
+                bool en = (SendMessageW(app->chkTelemetry, BM_GETCHECK, 0, 0) == BST_CHECKED);
+                app->config.telemetryEnabled = en;
+                app->telemetryUploader.setEnabled(en);
+                saveConfig(*app);
+            }
+            break;
+
+        case ID_CHK_PRESENCE_WAKE:
+            if (code == BN_CLICKED) {
+                bool en = (SendMessageW(app->chkPresenceWake, BM_GETCHECK, 0, 0) == BST_CHECKED);
+                app->config.presenceWake = en;
+                app->presenceWakePolicy.setEnabled(en);
+                app->engine.setPresenceWakeEnabled(en);
+                saveConfig(*app);
+            }
+            break;
+
+        case ID_TRAY_PUSH_TELEMETRY:
+            app->telemetryUploader.submitSession(app->engine.captureCurrentTelemetrySummary(), true);
+            break;
         case ID_BTN_MUTE:
         case ID_TRAY_MUTE:
             if (!app->engine.toggleWatchMute()) {
@@ -4568,10 +4639,47 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     }
 
     case WM_POWERBROADCAST: {
-        if (app && !app->quitting && (wParam == PBT_APMRESUMEAUTOMATIC || wParam == PBT_APMRESUMESUSPEND)) {
-            SetTimer(hwnd, TIMER_USB_DEBOUNCE, kUsbDeviceDebounceMs, nullptr);
+        if (app && !app->quitting) {
+            if (wParam == PBT_APMRESUMEAUTOMATIC || wParam == PBT_APMRESUMESUSPEND) {
+                SetTimer(hwnd, TIMER_USB_DEBOUNCE, kUsbDeviceDebounceMs, nullptr);
+            } else if (wParam == PBT_POWERSETTINGCHANGE && lParam != 0) {
+                const auto* pbs = reinterpret_cast<const POWERBROADCAST_SETTING*>(lParam);
+                if (IsEqualGUID(pbs->PowerSetting, kGuidConsoleDisplayState) && pbs->DataLength >= sizeof(DWORD)) {
+                    DWORD rawState = 0;
+                    std::memcpy(&rawState, pbs->Data, sizeof(DWORD));
+                    const nomi::DisplayPowerState nextState = nomi::displayPowerStateFromWindowsDword(rawState);
+                    const nomi::DisplayPowerState prevState = app->presenceWakePolicy.displayState();
+                    app->presenceWakePolicy.onDisplayStateChanged(nextState, GetTickCount64());
+                    if (nextState != prevState && app->engine.diagnosticsPtr()) {
+                        app->engine.diagnosticsPtr()->record(nomi::DiagSeverity::Info, L"POWER", L"DISPLAY_STATE",
+                                                             L"state=" + std::to_wstring(rawState));
+                    }
+                }
+            }
         }
         return TRUE;
+    }
+
+    case WM_APP_PRESENCE_WAKE: {
+        if (app && !app->quitting) {
+            const uint8_t reason = static_cast<uint8_t>(wParam & 0xFFu);
+            const uint32_t packedLux = static_cast<uint32_t>(lParam);
+            const uint16_t baseLux = static_cast<uint16_t>((packedLux >> 16) & 0xFFFFu);
+            const uint16_t curLux = static_cast<uint16_t>(packedLux & 0xFFFFu);
+            const nomi::PresenceWakeDecision decision = app->presenceWakePolicy.evaluate(GetTickCount64());
+            const bool wokeDisplay = (decision == nomi::PresenceWakeDecision::WakeDisplay);
+            app->engine.recordPresenceWakeOutcome(wokeDisplay);
+            if (app->engine.diagnosticsPtr()) {
+                std::wstring detail = L"reason=" + std::wstring(nomi::presenceReasonToWide(reason)) + L" base=" +
+                                      std::to_wstring(baseLux) + L"lux cur=" + std::to_wstring(curLux) +
+                                      L"lux action=" + std::wstring(nomi::presenceDecisionToWide(decision));
+                app->engine.diagnosticsPtr()->record(nomi::DiagSeverity::Info, L"PRESENCE", L"PRESENCE_WAKE", detail);
+            }
+            if (wokeDisplay) {
+                wakeWindowsDisplay();
+            }
+        }
+        return 0;
     }
 
     case WM_CLOSE: {
@@ -4588,6 +4696,32 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         return 0;
     }
 
+    case WM_APP_TELEMETRY_CONTEXT_ID: {
+        auto* ctxId = reinterpret_cast<std::wstring*>(lParam);
+        if (ctxId) {
+            if (app && !app->quitting && !ctxId->empty() && app->config.telemetryContextId != *ctxId) {
+                app->config.telemetryContextId = *ctxId;
+                saveConfig(*app);
+            }
+            delete ctxId;
+        }
+        return 0;
+    }
+
+    case WM_APP_TELEMETRY_MANUAL_DONE: {
+        auto* detail = reinterpret_cast<std::wstring*>(lParam);
+        if (detail) {
+            if (app && !app->quitting) {
+                bool ok = (wParam != 0);
+                showTrayBalloon(
+                    *app, nomi::tr(ok ? nomi::StrId::TrayTelemetryUploadedTitle : nomi::StrId::TrayTelemetryHintTitle),
+                    detail->c_str(), ok ? NIIF_INFO : NIIF_WARNING);
+            }
+            delete detail;
+        }
+        return 0;
+    }
+
     case WM_DESTROY: {
         if (app) {
             app->quitting = true;
@@ -4599,12 +4733,19 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             KillTimer(hwnd, TIMER_UI);
             KillTimer(hwnd, TIMER_AUDIO_DEBOUNCE);
             KillTimer(hwnd, TIMER_USB_DEBOUNCE);
+            app->engine.setTelemetrySessionCallback(nullptr);
+            app->engine.setPresenceWakeCallback(nullptr);
             app->engine.setNotificationWindow(nullptr, 0, 0, 0);
+            if (app->hDisplayPowerNotify) {
+                UnregisterPowerSettingNotification(app->hDisplayPowerNotify);
+                app->hDisplayPowerNotify = nullptr;
+            }
             if (app->trayAdded) {
                 Shell_NotifyIconW(NIM_DELETE, &app->nid);
                 app->trayAdded = false;
             }
             app->engine.stop();
+            app->telemetryUploader.stop();
         }
         PostQuitMessage(0);
         return 0;
@@ -4706,6 +4847,35 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow) 
     applyMuteHotkeyFromConfig(app);
     app.engine.setNotificationWindow(app.hwnd, WM_APP_STATE_CHANGED, WM_APP_AUDIO_DEVICES_CHANGED,
                                      WM_APP_DEVICES_REFRESHED);
+    app.telemetryUploader.configure(
+        nomi::getConfigDir() + L"\\telemetry", app.config.telemetryEnabled, app.config.telemetryWorkspaceId,
+        app.config.telemetryContextId, app.engine.diagnosticsPtr(),
+        [hwnd = app.hwnd](const std::wstring& newCtxId) {
+            auto* copy = new std::wstring(newCtxId);
+            if (!PostMessageW(hwnd, WM_APP_TELEMETRY_CONTEXT_ID, 0, reinterpret_cast<LPARAM>(copy))) {
+                delete copy;
+            }
+        },
+        [hwnd = app.hwnd](const nomi::StitchTelemetryUploader::UploadResult& res) {
+            auto* detail = new std::wstring(res.detail);
+            if (!PostMessageW(hwnd, WM_APP_TELEMETRY_MANUAL_DONE, res.uploaded ? 1 : 0,
+                              reinterpret_cast<LPARAM>(detail))) {
+                delete detail;
+            }
+        },
+        [&app]() { return app.engine.captureCurrentTelemetrySummary(); });
+    app.telemetryUploader.start();
+    app.engine.setTelemetrySessionCallback(
+        [&app](const nomi::TelemetrySessionSummary& summary) { app.telemetryUploader.submitSession(summary, false); });
+    app.presenceWakePolicy.setEnabled(app.config.presenceWake);
+    app.engine.setPresenceWakeEnabled(app.config.presenceWake);
+    app.hDisplayPowerNotify =
+        RegisterPowerSettingNotification(app.hwnd, &kGuidConsoleDisplayState, DEVICE_NOTIFY_WINDOW_HANDLE);
+    app.engine.setPresenceWakeCallback([hwnd = app.hwnd](const nomi::PresenceWakeEvent& ev) {
+        LPARAM packedLux =
+            static_cast<LPARAM>((static_cast<uint32_t>(ev.baselineLux) << 16) | static_cast<uint32_t>(ev.currentLux));
+        PostMessageW(hwnd, WM_APP_PRESENCE_WAKE, static_cast<WPARAM>(ev.reason), packedLux);
+    });
     applyConfigToEngine(app);
     populateDeviceCombos(app, true);
 

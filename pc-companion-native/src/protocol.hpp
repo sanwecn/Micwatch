@@ -23,6 +23,21 @@ constexpr uint8_t TYPE_SPK_AUDIO = 0x02;
 constexpr uint8_t TYPE_CTRL = 0x03;
 constexpr uint8_t TYPE_HEARTBEAT = 0x04;
 constexpr uint8_t TYPE_KEY_SYNC = 0x05;
+constexpr uint8_t TYPE_TELEMETRY = 0x06;
+constexpr uint8_t TYPE_PRESENCE_WAKE = 0x07;
+
+constexpr uint8_t PRESENCE_WAKE_VERSION = 0x01;
+constexpr size_t PRESENCE_WAKE_PAYLOAD_LEN = 6;
+constexpr uint8_t PRESENCE_REASON_LIGHT_DROP = 0x01;
+constexpr uint8_t PRESENCE_REASON_LIGHT_RISE = 0x02;
+
+constexpr uint8_t TELEMETRY_VERSION = 0x01;
+constexpr size_t TELEMETRY_PAYLOAD_LEN = 24;
+constexpr uint8_t TELEMETRY_FLAG_MUTED = 0x01;
+constexpr uint8_t TELEMETRY_FLAG_DUPLEX = 0x02;
+constexpr uint8_t TELEMETRY_FLAG_LOW_LATENCY_TRACK = 0x04;
+constexpr uint8_t TELEMETRY_FLAG_ECHO_SUPPRESSED = 0x08;
+constexpr uint8_t TELEMETRY_FLAG_PRESENCE_LIGHT_ACTIVE = 0x10;
 
 constexpr uint8_t FLAG_MUTED = 0x01;
 constexpr uint8_t FLAG_DUPLEX = 0x02;
@@ -218,5 +233,75 @@ struct EngineStatus {
     bool localMonitorSuppressed = false;
     bool lastDisconnectExpected = false;
 };
+
+struct WatchTelemetrySnapshot {
+    uint8_t version = 0;
+    uint8_t modeCode = 0;
+    uint8_t flags = 0;
+    uint8_t batteryPct = 0;
+    uint32_t sampleRateHz = 0;
+    uint16_t sessionDurationSec = 0;
+    uint16_t audioReadErrors = 0;
+    uint16_t audioTrackUnderruns = 0;
+    uint16_t dtxPermille = 0;
+    uint16_t wifiRehandshakes = 0;
+    uint16_t bridgeErrorCount = 0;
+    uint8_t lastBridgeErrorOrdinal = 0xFF;
+    uint8_t batteryDropPct = 0;
+    uint16_t micGainDeci = 0;
+    uint16_t watchVersionCode = 0;
+};
+
+inline bool parseWatchTelemetryPayload(const uint8_t* data, size_t len, WatchTelemetrySnapshot& out) {
+    if (!data || len < TELEMETRY_PAYLOAD_LEN) {
+        return false;
+    }
+    if (data[0] != TELEMETRY_VERSION) {
+        return false;
+    }
+    auto rdU16BE = [](const uint8_t* p) -> uint16_t {
+        return static_cast<uint16_t>((static_cast<uint16_t>(p[0]) << 8) | static_cast<uint16_t>(p[1]));
+    };
+    out.version = data[0];
+    out.modeCode = data[1];
+    out.flags = data[2];
+    out.batteryPct = std::min<uint8_t>(data[3], 100u);
+    out.sampleRateHz = static_cast<uint32_t>(rdU16BE(data + 4)) * 100u;
+    out.sessionDurationSec = rdU16BE(data + 6);
+    out.audioReadErrors = rdU16BE(data + 8);
+    out.audioTrackUnderruns = rdU16BE(data + 10);
+    out.dtxPermille = std::min<uint16_t>(rdU16BE(data + 12), 1000u);
+    out.wifiRehandshakes = rdU16BE(data + 14);
+    out.bridgeErrorCount = rdU16BE(data + 16);
+    out.lastBridgeErrorOrdinal = data[18];
+    out.batteryDropPct = std::min<uint8_t>(data[19], 100u);
+    out.micGainDeci = rdU16BE(data + 20);
+    out.watchVersionCode = rdU16BE(data + 22);
+    return true;
+}
+
+struct PresenceWakeEvent {
+    uint8_t version = 0;
+    uint8_t reason = 0;
+    uint16_t baselineLux = 0;
+    uint16_t currentLux = 0;
+};
+
+inline bool parsePresenceWakePayload(const uint8_t* data, size_t len, PresenceWakeEvent& out) {
+    if (!data || len < PRESENCE_WAKE_PAYLOAD_LEN) {
+        return false;
+    }
+    if (data[0] != PRESENCE_WAKE_VERSION) {
+        return false;
+    }
+    auto rdU16BE = [](const uint8_t* p) -> uint16_t {
+        return static_cast<uint16_t>((static_cast<uint16_t>(p[0]) << 8) | static_cast<uint16_t>(p[1]));
+    };
+    out.version = data[0];
+    out.reason = data[1];
+    out.baselineLux = rdU16BE(data + 2);
+    out.currentLux = rdU16BE(data + 4);
+    return true;
+}
 
 } // namespace nomi

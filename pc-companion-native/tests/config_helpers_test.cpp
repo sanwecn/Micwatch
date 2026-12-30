@@ -128,6 +128,10 @@ void testSerializeAndParseRoundTrip() {
     cfg.trayNoticeShown = true;
     cfg.flashOnDisconnect = false;
     cfg.muteHotkey = L"Alt+F9";
+    cfg.presenceWake = false;
+    cfg.telemetryEnabled = true;
+    cfg.telemetryWorkspaceId = L"99e359e4-4724-4360-bb4c-0edc1726944e";
+    cfg.telemetryContextId = L"ctx-rolling-001";
 
     std::wstring ini = nomi::serializeAppConfigIni(cfg);
     assert(ini.rfind(L"[Settings]\r\n", 0) == 0);
@@ -142,6 +146,10 @@ void testSerializeAndParseRoundTrip() {
     assert(ini.find(L"tray_notice_shown=1\r\n") != std::wstring::npos);
     assert(ini.find(L"flash_on_disconnect=0\r\n") != std::wstring::npos);
     assert(ini.find(L"mute_hotkey=Alt+F9\r\n") != std::wstring::npos);
+    assert(ini.find(L"presence_wake=0\r\n") != std::wstring::npos);
+    assert(ini.find(L"telemetry_enabled=1\r\n") != std::wstring::npos);
+    assert(ini.find(L"telemetry_workspace_id=99e359e4-4724-4360-bb4c-0edc1726944e\r\n") != std::wstring::npos);
+    assert(ini.find(L"telemetry_context_id=ctx-rolling-001\r\n") != std::wstring::npos);
 
     nomi::AppConfig parsed = nomi::parseAppConfigIni(ini);
     assert(parsed.mode == cfg.mode);
@@ -160,6 +168,10 @@ void testSerializeAndParseRoundTrip() {
     assert(parsed.trayNoticeShown == cfg.trayNoticeShown);
     assert(parsed.flashOnDisconnect == cfg.flashOnDisconnect);
     assert(parsed.muteHotkey == cfg.muteHotkey);
+    assert(parsed.presenceWake == cfg.presenceWake);
+    assert(parsed.telemetryEnabled == cfg.telemetryEnabled);
+    assert(parsed.telemetryWorkspaceId == cfg.telemetryWorkspaceId);
+    assert(parsed.telemetryContextId == cfg.telemetryContextId);
 
     // Disabled hotkey round-trip stays empty (does not revert to default)
     nomi::AppConfig disabledCfg;
@@ -187,6 +199,10 @@ void testSerializeAndParseRoundTrip() {
     assert(defParsed.trayNoticeShown == false);
     assert(defParsed.flashOnDisconnect == true);
     assert(defParsed.muteHotkey == nomi::kDefaultMuteHotkey);
+    assert(defParsed.presenceWake == true);
+    assert(defParsed.telemetryEnabled == false);
+    assert(defParsed.telemetryWorkspaceId.empty());
+    assert(defParsed.telemetryContextId.empty());
 
     std::printf("[PASS] serializeAndParseRoundTrip\n");
 }
@@ -573,6 +589,9 @@ void testWin32SaveAndLoadAppConfig() {
     cfg.echoInterlock = false;
     cfg.trayNoticeShown = true;
     cfg.flashOnDisconnect = false;
+    cfg.telemetryEnabled = true;
+    cfg.telemetryWorkspaceId = L"99e359e4-4724-4360-bb4c-0edc1726944e";
+    cfg.telemetryContextId = L"ctx-rolling-001";
 
     nomi::saveAppConfig(iniPath, cfg);
     assert(GetFileAttributesW(tmpPath.c_str()) == INVALID_FILE_ATTRIBUTES);

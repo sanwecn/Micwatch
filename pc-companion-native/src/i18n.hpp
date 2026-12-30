@@ -153,6 +153,9 @@ enum class StrId : size_t {
     TrayMenuMute,
     TrayMenuUnmute,
     TrayMenuExportDiag,
+    TrayMenuPushTelemetry,
+    TrayTelemetryUploadedTitle,
+    TrayTelemetryHintTitle,
     TrayMenuExit,
 
     // Diagnostics export
@@ -266,6 +269,8 @@ enum class StrId : size_t {
     ChkEchoInterlock,
     ChkAutostart,
     ChkLocalMonitor,
+    ChkPresenceWake,
+    ChkTelemetry,
     LblMuteHotkey,
     CueMuteHotkey,
     BtnMuteHotkeyApply,
@@ -428,6 +433,9 @@ inline constexpr StrEntry kStrTable[static_cast<size_t>(StrId::Count)] = {
     {L"Mute Mic", L"静音麦克风"},
     {L"Unmute", L"取消静音"},
     {L"Export Diagnostics", L"导出诊断报告"},
+    {L"Push Telemetry to Loop Now", L"立即推送遥测到 Loop"},
+    {L"Micwatch Telemetry Uploaded", L"Micwatch 遥测已上传"},
+    {L"Micwatch Telemetry Notice", L"Micwatch 遥测提示"},
     {L"Exit", L"退出"},
 
     // Diagnostics export
@@ -545,6 +553,8 @@ inline constexpr StrEntry kStrTable[static_cast<size_t>(StrId::Count)] = {
     {L"Echo Interlock (Wi-Fi)", L"防回声互锁 (Wi-Fi)"},
     {L"Start Minimized", L"开机自启(静默托盘)"},
     {L"Speaker Monitor (Local Test)", L"扬声器监听 (本机试音)"},
+    {L"Light Presence Wake", L"光感人来唤醒桌面"},
+    {L"Loop Telemetry (30m)", L"遥测上传 Loop (30分)"},
     {L"Mute Hotkey:", L"静音快捷键:"},
     {L"Press shortcut...", L"按下快捷键..."},
     {L"Apply", L"应用"},
