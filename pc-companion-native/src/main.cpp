@@ -55,6 +55,11 @@ constexpr UINT_PTR TIMER_AUDIO_DEBOUNCE = 2;
 constexpr UINT_PTR TIMER_USB_DEBOUNCE = 3;
 constexpr UINT kAudioDeviceDebounceMs = 300;
 constexpr UINT kUsbDeviceDebounceMs = 200;
+constexpr int HOTKEY_ID_MUTE = 1;
+constexpr UINT_PTR kHotkeyEditSubclassId = 1;
+#ifndef MOD_NOREPEAT
+constexpr UINT MOD_NOREPEAT = 0x4000;
+#endif
 constexpr wchar_t kVbCableDownloadUrl[] = L"https://vb-audio.com/Cable/";
 constexpr wchar_t kAdbDownloadUrl[] = L"https://developer.android.com/tools/releases/platform-tools";
 
@@ -97,6 +102,9 @@ enum ControlIds : int {
     ID_BTN_SETUP_VB_REPAIR = 138,
     ID_BTN_SETUP_SOUND_SETTINGS = 139,
     ID_BTN_SETUP_INSTALL_APK = 140,
+    ID_HOTKEY_MUTE = 141,
+    ID_BTN_MUTE_HOTKEY_APPLY = 142,
+    ID_BTN_MUTE_HOTKEY_CLEAR = 143,
     ID_TRAY_SHOW = 201,
     ID_TRAY_MUTE = 202,
     ID_TRAY_EXIT = 203,
@@ -883,6 +891,9 @@ struct AppState {
 
     std::wstring validationHint;
     ULONGLONG validationHintUntilMs = 0;
+    nomi::HotkeyRegistrationState muteHotkeyState;
+    nomi::HotkeyBinding pendingMuteHotkey;
+    std::wstring activeMuteHotkey;
 
     float animPhase = 0.0f;
     float smoothMic = 0.0f;
@@ -948,6 +959,7 @@ struct AppState {
     HWND lblMic = nullptr, slMic = nullptr, lblMicVal = nullptr;
     HWND lblSpk = nullptr, slSpk = nullptr, lblSpkVal = nullptr;
     HWND chkEcho = nullptr, chkAutostart = nullptr, chkMonitor = nullptr;
+    HWND lblMuteHotkey = nullptr, hkMute = nullptr, btnMuteHotkeyApply = nullptr, btnMuteHotkeyClear = nullptr;
     HWND btnMute = nullptr, btnRefresh = nullptr, btnExportDiag = nullptr, btnTray = nullptr;
 };
 
@@ -1227,6 +1239,188 @@ void setValidationHint(AppState& app, const std::wstring& hint) {
     app.validationHintUntilMs = hint.empty() ? 0 : (GetTickCount64() + 6000ULL);
     ++app.headerStatusRevision;
     invalidateHeaderArea(app);
+}
+
+void syncHotkeyControlFromBinding(AppState& app, const nomi::HotkeyBinding& binding) {
+    app.pendingMuteHotkey = binding;
+    if (!app.hkMute) return;
+    const std::wstring text = binding.isDisabled() ? L"" : nomi::formatHotkeyBinding(binding);
+    SetWindowTextW(app.hkMute, text.c_str());
+}
+
+uint32_t readCurrentHotkeyModifiers() {
+    uint32_t mods = 0u;
+    if ((GetKeyState(VK_CONTROL) & 0x8000) != 0) mods |= nomi::kHotkeyModCtrl;
+    if ((GetKeyState(VK_MENU) & 0x8000) != 0) mods |= nomi::kHotkeyModAlt;
+    if ((GetKeyState(VK_SHIFT) & 0x8000) != 0) mods |= nomi::kHotkeyModShift;
+    if ((GetKeyState(VK_LWIN) & 0x8000) != 0 || (GetKeyState(VK_RWIN) & 0x8000) != 0) mods |= nomi::kHotkeyModWin;
+    return mods;
+}
+
+LRESULT CALLBACK hotkeyEditSubclassProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam, UINT_PTR uIdSubclass,
+                                        DWORD_PTR dwRefData) {
+    auto* app = reinterpret_cast<AppState*>(dwRefData);
+
+    switch (msg) {
+    case WM_NCDESTROY:
+        RemoveWindowSubclass(hwnd, hotkeyEditSubclassProc, uIdSubclass);
+        break;
+
+    case WM_GETDLGCODE: {
+        if (lParam != 0) {
+            const auto* keyMsg = reinterpret_cast<const MSG*>(lParam);
+            if ((keyMsg->message == WM_KEYDOWN || keyMsg->message == WM_SYSKEYDOWN) && keyMsg->wParam == VK_TAB) {
+                return 0;
+            }
+        }
+        return DLGC_WANTALLKEYS;
+    }
+
+    case WM_KEYDOWN:
+    case WM_SYSKEYDOWN: {
+        if (!app) break;
+        nomi::HotkeyBinding captured;
+        const auto action =
+            nomi::classifyHotkeyCaptureKey(static_cast<uint32_t>(wParam), readCurrentHotkeyModifiers(), captured);
+        switch (action) {
+        case nomi::HotkeyCaptureAction::PassThrough:
+            break;
+        case nomi::HotkeyCaptureAction::IgnoreModifier:
+        case nomi::HotkeyCaptureAction::UnsupportedKey:
+            return 0;
+        case nomi::HotkeyCaptureAction::Cancel: {
+            nomi::HotkeyBinding currentBinding;
+            nomi::parseHotkeyString(app->config.muteHotkey, currentBinding);
+            syncHotkeyControlFromBinding(*app, currentBinding);
+            return 0;
+        }
+        case nomi::HotkeyCaptureAction::Clear:
+            syncHotkeyControlFromBinding(*app, nomi::HotkeyBinding{});
+            return 0;
+        case nomi::HotkeyCaptureAction::InvalidNeedsModifier:
+            setValidationHint(*app, nomi::tr(nomi::StrId::HintHotkeyNeedModifier));
+            return 0;
+        case nomi::HotkeyCaptureAction::Accept:
+            syncHotkeyControlFromBinding(*app, captured);
+            return 0;
+        }
+        break;
+    }
+
+    case WM_CHAR:
+    case WM_SYSCHAR:
+    case WM_SYSKEYUP:
+    case WM_PASTE:
+    case WM_CUT:
+    case WM_CLEAR:
+    case WM_CONTEXTMENU:
+        return 0;
+    }
+
+    return DefSubclassProc(hwnd, msg, wParam, lParam);
+}
+
+void unregisterMuteHotkey(AppState& app) {
+    if (app.hwnd && app.muteHotkeyState.registered) {
+        UnregisterHotKey(app.hwnd, HOTKEY_ID_MUTE);
+    }
+    app.muteHotkeyState = nomi::HotkeyRegistrationState{};
+    app.activeMuteHotkey.clear();
+}
+
+bool applyMuteHotkeyBinding(AppState& app, const nomi::HotkeyBinding& binding, bool saveToConfig, bool showFeedback) {
+    DWORD registerErr = 0;
+    auto doRegister = [&](const nomi::HotkeyBinding& target) -> bool {
+        const UINT fsModifiers = static_cast<UINT>(target.modifiers) | MOD_NOREPEAT;
+        if (app.hwnd && RegisterHotKey(app.hwnd, HOTKEY_ID_MUTE, fsModifiers, static_cast<UINT>(target.vk))) {
+            return true;
+        }
+        if (target == binding) {
+            registerErr = GetLastError();
+        }
+        return false;
+    };
+    auto doUnregister = [&]() {
+        if (app.hwnd) {
+            UnregisterHotKey(app.hwnd, HOTKEY_ID_MUTE);
+        }
+    };
+
+    const nomi::HotkeyApplyStatus status =
+        nomi::applyHotkeyBindingTransaction(app.muteHotkeyState, binding, doRegister, doUnregister);
+
+    if (status == nomi::HotkeyApplyStatus::InvalidBinding) {
+        if (showFeedback) {
+            setValidationHint(app, nomi::tr(nomi::StrId::HintHotkeyNeedModifier));
+        }
+        return false;
+    }
+
+    if (status == nomi::HotkeyApplyStatus::Disabled) {
+        app.activeMuteHotkey.clear();
+        app.config.muteHotkey.clear();
+        syncHotkeyControlFromBinding(app, nomi::HotkeyBinding{});
+        if (saveToConfig) {
+            saveConfig(app);
+        }
+        if (showFeedback) {
+            setValidationHint(app, nomi::tr(nomi::StrId::HintHotkeyDisabled));
+        }
+        return true;
+    }
+
+    const std::wstring formatted = nomi::formatHotkeyBinding(binding);
+    if (status == nomi::HotkeyApplyStatus::Registered || status == nomi::HotkeyApplyStatus::AlreadyActive) {
+        app.activeMuteHotkey = formatted;
+        app.config.muteHotkey = formatted;
+        syncHotkeyControlFromBinding(app, binding);
+        if (saveToConfig) {
+            saveConfig(app);
+        }
+        if (showFeedback) {
+            setValidationHint(app, std::wstring(nomi::tr(nomi::StrId::HintHotkeyEnabledPrefix)) + formatted + L")");
+        }
+        return true;
+    }
+
+    if (status == nomi::HotkeyApplyStatus::RegisterFailedRestored) {
+        app.activeMuteHotkey = nomi::formatHotkeyBinding(app.muteHotkeyState.binding);
+        syncHotkeyControlFromBinding(app, app.muteHotkeyState.binding);
+    } else {
+        app.activeMuteHotkey.clear();
+        if (saveToConfig) {
+            nomi::HotkeyBinding configured;
+            nomi::parseHotkeyString(app.config.muteHotkey, configured);
+            syncHotkeyControlFromBinding(app, configured);
+        }
+    }
+
+    const nomi::StrId suffixId = (registerErr == ERROR_HOTKEY_ALREADY_REGISTERED)
+                                     ? nomi::StrId::HintHotkeyConflictSuffix
+                                     : nomi::StrId::HintHotkeyRegFailedSuffix;
+    setValidationHint(app,
+                      std::wstring(nomi::tr(nomi::StrId::HintHotkeyConflictPrefix)) + formatted + nomi::tr(suffixId));
+    return false;
+}
+
+void applyMuteHotkeyFromConfig(AppState& app) {
+    nomi::HotkeyBinding binding;
+    if (!nomi::parseHotkeyString(app.config.muteHotkey, binding)) {
+        nomi::parseHotkeyString(nomi::kDefaultMuteHotkey, binding);
+        app.config.muteHotkey = nomi::kDefaultMuteHotkey;
+    }
+    syncHotkeyControlFromBinding(app, binding);
+    if (!binding.isDisabled()) {
+        applyMuteHotkeyBinding(app, binding, /*saveToConfig=*/false, /*showFeedback=*/false);
+    }
+}
+
+void applyMuteHotkeyFromUi(AppState& app) {
+    applyMuteHotkeyBinding(app, app.pendingMuteHotkey, /*saveToConfig=*/true, /*showFeedback=*/true);
+}
+
+void clearMuteHotkeyFromUi(AppState& app) {
+    applyMuteHotkeyBinding(app, nomi::HotkeyBinding{}, /*saveToConfig=*/true, /*showFeedback=*/true);
 }
 
 void applyManualWifiSettingsFromUi(AppState& app) {
@@ -1737,7 +1931,7 @@ void applyAdaptiveLayout(AppState& app, bool force = false, const RECT* dpiSugge
         SendMessageW(app.hwnd, WM_SETREDRAW, FALSE, 0);
     }
 
-    HDWP hdwp = BeginDeferWindowPos(48);
+    HDWP hdwp = BeginDeferWindowPos(56);
     auto place = [&](HWND ctl, const nomi::UiRect& r, bool show) {
         if (!ctl) return;
         UINT flags =
@@ -1823,6 +2017,11 @@ void applyAdaptiveLayout(AppState& app, bool force = false, const RECT* dpiSugge
     place(app.chkEcho, layout.chkEcho, layout.showSpeaker);
     place(app.chkAutostart, layout.chkAutostart, true);
     place(app.chkMonitor, layout.chkMonitor, true);
+
+    place(app.lblMuteHotkey, layout.lblMuteHotkey, true);
+    place(app.hkMute, layout.hkMute, true);
+    place(app.btnMuteHotkeyApply, layout.btnMuteHotkeyApply, true);
+    place(app.btnMuteHotkeyClear, layout.btnMuteHotkeyClear, true);
 
     place(app.btnMute, layout.btnMute, true);
     place(app.btnRefresh, layout.btnRefresh, true);
@@ -2891,6 +3090,16 @@ void createUiControls(HWND hwnd, AppState& app) {
         SendMessageW(app.chkAutostart, BM_SETCHECK, BST_CHECKED, 0);
     }
 
+    // Global mute hotkey row
+    app.lblMuteHotkey = mkLabel(nomi::tr(nomi::StrId::LblMuteHotkey));
+    app.hkMute = mkEdit(ID_HOTKEY_MUTE, L"", ES_READONLY | ES_CENTER);
+    SendMessageW(app.hkMute, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(nomi::tr(nomi::StrId::CueMuteHotkey)));
+    SetWindowSubclass(app.hkMute, hotkeyEditSubclassProc, kHotkeyEditSubclassId, reinterpret_cast<DWORD_PTR>(&app));
+    app.btnMuteHotkeyApply = mkButton(ID_BTN_MUTE_HOTKEY_APPLY, nomi::tr(nomi::StrId::BtnMuteHotkeyApply),
+                                      WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON);
+    app.btnMuteHotkeyClear = mkButton(ID_BTN_MUTE_HOTKEY_CLEAR, nomi::tr(nomi::StrId::BtnMuteHotkeyClear),
+                                      WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON);
+
     // Bottom buttons
     app.btnMute = mkButton(ID_BTN_MUTE, nomi::tr(nomi::StrId::BtnMuteMic),
                            WS_CHILD | WS_VISIBLE | WS_DISABLED | WS_TABSTOP | BS_PUSHBUTTON);
@@ -3053,6 +3262,12 @@ void applyLanguageChange(AppState& app, nomi::AppLanguage newLang) {
     setText(app.chkEcho, nomi::StrId::ChkEchoInterlock);
     setText(app.chkAutostart, nomi::StrId::ChkAutostart);
     setText(app.chkMonitor, nomi::StrId::ChkLocalMonitor);
+    setText(app.lblMuteHotkey, nomi::StrId::LblMuteHotkey);
+    if (app.hkMute) {
+        SendMessageW(app.hkMute, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(nomi::tr(nomi::StrId::CueMuteHotkey)));
+    }
+    setText(app.btnMuteHotkeyApply, nomi::StrId::BtnMuteHotkeyApply);
+    setText(app.btnMuteHotkeyClear, nomi::StrId::BtnMuteHotkeyClear);
 
     // Bottom buttons
     setText(app.btnRefresh, nomi::StrId::BtnRefreshDevices);
@@ -3523,8 +3738,8 @@ void showTrayMenu(AppState& app) {
 
     HMENU menu = CreatePopupMenu();
     AppendMenuW(menu, MF_STRING, ID_TRAY_SHOW, nomi::tr(nomi::StrId::TrayMenuOpen));
-    AppendMenuW(menu, muteFlags, ID_TRAY_MUTE,
-                nomi::tr(muted ? nomi::StrId::TrayMenuUnmute : nomi::StrId::TrayMenuMute));
+    const std::wstring muteLabel = nomi::formatTrayMuteMenuLabel(muted, app.activeMuteHotkey);
+    AppendMenuW(menu, muteFlags, ID_TRAY_MUTE, muteLabel.c_str());
     AppendMenuW(menu, MF_STRING, ID_TRAY_EXPORT_DIAG, nomi::tr(nomi::StrId::TrayMenuExportDiag));
 
     HMENU langMenu = CreatePopupMenu();
@@ -3535,7 +3750,6 @@ void showTrayMenu(AppState& app) {
     AppendMenuW(langMenu, MF_STRING | (app.config.language == nomi::AppLanguage::Chinese ? MF_CHECKED : 0),
                 ID_TRAY_LANG_ZH, nomi::tr(nomi::StrId::LangChinese));
     AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(langMenu), nomi::tr(nomi::StrId::TrayMenuLanguage));
-
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, ID_TRAY_EXIT, nomi::tr(nomi::StrId::TrayMenuExit));
 
@@ -3601,6 +3815,11 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             HDC hdc = reinterpret_cast<HDC>(wParam);
             HWND ctl = reinterpret_cast<HWND>(lParam);
             const bool disabled = ctl && (IsWindowEnabled(ctl) == FALSE);
+            if (ctl == app->hkMute && app->hBrControl) {
+                SetTextColor(hdc, static_cast<COLORREF>(disabled ? app->theme.disabledText : app->theme.text));
+                SetBkColor(hdc, static_cast<COLORREF>(disabled ? app->theme.disabledBg : app->theme.control));
+                return reinterpret_cast<LRESULT>(disabled && app->hBrDisabledBg ? app->hBrDisabledBg : app->hBrControl);
+            }
             const bool syncPendingWarn = !disabled && (ctl == app->lblWifiPairStatus) && app->lastStatus.wifiPaired &&
                                          app->lastStatus.wifiKeySyncPending;
             const nomi::ColorRgb txtCol =
@@ -3747,6 +3966,8 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 case ID_BTN_WIFI_APPLY:
                 case ID_BTN_WIFI_PAIR_REFRESH:
                 case ID_BTN_WIFI_PAIR_CONFIRM:
+                case ID_BTN_MUTE_HOTKEY_APPLY:
+                case ID_BTN_MUTE_HOTKEY_CLEAR:
                     if (cd->dwDrawStage == CDDS_PREPAINT) {
                         return drawCustomPushButton(*cd, *app, false, ButtonSurface::Window);
                     }
@@ -4165,6 +4386,18 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             }
             break;
 
+        case ID_BTN_MUTE_HOTKEY_APPLY:
+            if (code == BN_CLICKED) {
+                applyMuteHotkeyFromUi(*app);
+            }
+            break;
+
+        case ID_BTN_MUTE_HOTKEY_CLEAR:
+            if (code == BN_CLICKED) {
+                clearMuteHotkeyFromUi(*app);
+            }
+            break;
+
         case ID_BTN_MUTE:
         case ID_TRAY_MUTE:
             if (!app->engine.toggleWatchMute()) {
@@ -4302,6 +4535,15 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         return 0;
     }
 
+    case WM_HOTKEY: {
+        if (app && !app->quitting && wParam == static_cast<WPARAM>(HOTKEY_ID_MUTE)) {
+            if (!app->engine.toggleWatchMute()) {
+                syncUiFromStatus(*app, true);
+            }
+        }
+        return 0;
+    }
+
     case WM_TRAY_ICON: {
         if (!app) break;
         if (lParam == WM_LBUTTONUP || lParam == WM_LBUTTONDBLCLK) {
@@ -4349,6 +4591,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     case WM_DESTROY: {
         if (app) {
             app->quitting = true;
+            unregisterMuteHotkey(*app);
             clearPendingWifiPairingCode(*app);
             disableLocalMonitor(*app);
             flushDirtyConfig(*app);
@@ -4460,6 +4703,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow) 
     }
 
     createUiControls(app.hwnd, app);
+    applyMuteHotkeyFromConfig(app);
     app.engine.setNotificationWindow(app.hwnd, WM_APP_STATE_CHANGED, WM_APP_AUDIO_DEVICES_CHANGED,
                                      WM_APP_DEVICES_REFRESHED);
     applyConfigToEngine(app);

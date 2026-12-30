@@ -64,11 +64,17 @@ void verifyLayoutGeometry(nomi::ModePref mode, bool duplexActive,
         {"lblMicVal", lo.lblMicVal},
         {"chkAutostart", lo.chkAutostart},
         {"chkMonitor", lo.chkMonitor},
+        {"lblMuteHotkey", lo.lblMuteHotkey},
+        {"hkMute", lo.hkMute},
+        {"btnMuteHotkeyApply", lo.btnMuteHotkeyApply},
+        {"btnMuteHotkeyClear", lo.btnMuteHotkeyClear},
         {"btnMute", lo.btnMute},
         {"btnRefresh", lo.btnRefresh},
         {"btnExportDiag", lo.btnExportDiag},
         {"btnTray", lo.btnTray},
     };
+    assert(lo.hkMute.y >= lo.chkMonitor.y + lo.chkMonitor.h);
+    assert(lo.hkMute.y + lo.hkMute.h <= lo.btnMute.y);
 
     if (lo.showBanner) {
         visible.push_back({"btnSetupToggle", lo.btnSetupToggle});
@@ -818,6 +824,20 @@ void testCollapsibleBannerAndWorkAreaClamping() {
     std::printf("[PASS] Collapsible setup banner auto-collapse policy and work-area clamping/re-centering\n");
 }
 
+void testTrayMuteMenuLabelFormatting() {
+    assert(nomi::formatTrayMuteMenuLabel(false, L"Ctrl+Shift+M", nomi::ResolvedLanguage::Chinese) ==
+           L"静音麦克风\tCtrl+Shift+M");
+    assert(nomi::formatTrayMuteMenuLabel(true, L"F9", nomi::ResolvedLanguage::Chinese) == L"取消静音\tF9");
+    assert(nomi::formatTrayMuteMenuLabel(false, L"", nomi::ResolvedLanguage::Chinese) == L"静音麦克风");
+    assert(nomi::formatTrayMuteMenuLabel(true, L"", nomi::ResolvedLanguage::Chinese) == L"取消静音");
+    assert(nomi::formatTrayMuteMenuLabel(false, L"Ctrl+Win+M", nomi::ResolvedLanguage::English) ==
+           L"Mute Mic\tCtrl+Win+M");
+    assert(nomi::formatTrayMuteMenuLabel(true, L"F9", nomi::ResolvedLanguage::English) == L"Unmute\tF9");
+    assert(nomi::formatTrayMuteMenuLabel(false, L"", nomi::ResolvedLanguage::English) == L"Mute Mic");
+    assert(nomi::formatTrayMuteMenuLabel(true, L"", nomi::ResolvedLanguage::English) == L"Unmute");
+    std::printf("[PASS] Tray mute menu label shortcut formatting\n");
+}
+
 } // namespace
 
 int main() {
@@ -829,6 +849,7 @@ int main() {
     testWifiKeyConfirmStateAndMismatchLayout();
     testInlineMonitorLayoutAndLabels();
     testPlainDiagnosticErrorMappingAndFooterPrecedence();
+    testTrayMuteMenuLabelFormatting();
     std::printf("ALL ADAPTIVE LAYOUT TESTS PASSED\n");
     return 0;
 }

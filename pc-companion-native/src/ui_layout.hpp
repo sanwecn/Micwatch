@@ -124,6 +124,11 @@ struct WindowLayout {
     UiRect chkAutostart;
     UiRect chkMonitor;
 
+    UiRect lblMuteHotkey;
+    UiRect hkMute;
+    UiRect btnMuteHotkeyApply;
+    UiRect btnMuteHotkeyClear;
+
     UiRect btnMute;
     UiRect btnRefresh;
     UiRect btnExportDiag;
@@ -261,7 +266,7 @@ inline WindowLayout computeWindowLayout(ModePref mode, bool duplexActive,
     lo.rbWifi = {162, y, 114, 22};
     lo.rbWifiMic = {278, y, 96, 22};
     lo.rbBt = {376, y, 94, 22};
-    y += 30;
+    y += 28;
 
     // Bluetooth device row (Bluetooth mode only)
     if (lo.showBt) {
@@ -305,11 +310,11 @@ inline WindowLayout computeWindowLayout(ModePref mode, bool duplexActive,
 
     // Audio settings section
     lo.lblAudioTitle = {18, y, 440, 20};
-    y += 26;
+    y += 24;
 
     lo.lblOut = {18, y + 4, 96, 20};
     lo.cbOut = {118, y, 348, 240};
-    y += 34;
+    y += 32;
 
     if (lo.showLoopDevice) {
         lo.lblLoop = {18, y + 4, 96, 20};
@@ -323,7 +328,7 @@ inline WindowLayout computeWindowLayout(ModePref mode, bool duplexActive,
 
     lo.lblNoiseSupp = {18, y + 4, 96, 20};
     lo.cbNoiseSupp = {118, y, 348, 160};
-    y += 34;
+    y += 32;
 
     lo.lblMic = {18, y + 4, 96, 20};
     lo.slMic = {118, y, 285, 26};
@@ -337,24 +342,29 @@ inline WindowLayout computeWindowLayout(ModePref mode, bool duplexActive,
         y += 32;
     }
 
-    y += 8;
+    y += 2;
 
     if (lo.showSpeaker) {
         lo.chkEcho = {18, y, 150, 22};
         lo.chkAutostart = {172, y, 146, 22};
         lo.chkMonitor = {322, y, 152, 22};
-        y += 36;
     } else {
         lo.chkAutostart = {18, y, 152, 22};
         lo.chkMonitor = {188, y, 210, 22};
-        y += 36;
     }
+    y += 28;
+
+    lo.lblMuteHotkey = {18, y + 2, 96, 20};
+    lo.hkMute = {118, y, 186, 24};
+    lo.btnMuteHotkeyApply = {312, y, 74, 24};
+    lo.btnMuteHotkeyClear = {392, y, 74, 24};
+    y += 30;
 
     lo.btnMute = {18, y, 104, 32};
     lo.btnRefresh = {132, y, 104, 32};
     lo.btnExportDiag = {246, y, 104, 32};
     lo.btnTray = {360, y, 104, 32};
-    y += 32 + 20;
+    y += 32 + 12;
 
     lo.clientHeight = y;
     return lo;
@@ -793,6 +803,15 @@ inline std::wstring formatWifiAppliedHint(const std::wstring& manualIp, uint16_t
         return std::wstring(tr(StrId::HintWifiAppliedPortPrefix, lang)) + std::to_wstring(port) + L")";
     }
     return tr(StrId::HintWifiAppliedSimple, lang);
+}
+
+inline std::wstring formatTrayMuteMenuLabel(bool muted, const std::wstring& activeHotkey,
+                                            ResolvedLanguage lang = getActiveLanguage()) {
+    std::wstring label = tr(muted ? StrId::TrayMenuUnmute : StrId::TrayMenuMute, lang);
+    if (!activeHotkey.empty()) {
+        label += L"\t" + activeHotkey;
+    }
+    return label;
 }
 
 inline std::wstring formatPlainDiagnosticError(const std::wstring& errorCode,

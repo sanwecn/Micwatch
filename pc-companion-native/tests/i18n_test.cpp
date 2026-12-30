@@ -218,6 +218,11 @@ void testDualLanguageFormatters() {
     assert(enFooter.text == L"Virtual microphone ready");
     assert(zhFooter.text == L"虚拟麦克风已就绪");
 
+    assert(nomi::formatTrayMuteMenuLabel(false, L"Ctrl+Shift+M", nomi::ResolvedLanguage::English) ==
+           L"Mute Mic\tCtrl+Shift+M");
+    assert(nomi::formatTrayMuteMenuLabel(true, L"Ctrl+Win+M", nomi::ResolvedLanguage::Chinese) ==
+           L"取消静音\tCtrl+Win+M");
+
     std::printf("[PASS] dual-language English and Chinese formatters\n");
 }
 

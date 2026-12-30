@@ -40,6 +40,21 @@ constexpr float kSpkGainMax = 2.0f;
 constexpr uint16_t kWifiPortMin = 1024;
 constexpr uint16_t kWifiPortMax = 65535;
 
+constexpr uint32_t kHotkeyModAlt = 0x0001u;
+constexpr uint32_t kHotkeyModCtrl = 0x0002u;
+constexpr uint32_t kHotkeyModShift = 0x0004u;
+constexpr uint32_t kHotkeyModWin = 0x0008u;
+constexpr uint32_t kHotkeyModMask = kHotkeyModAlt | kHotkeyModCtrl | kHotkeyModShift | kHotkeyModWin;
+constexpr wchar_t kDefaultMuteHotkey[] = L"Ctrl+Shift+M";
+
+struct HotkeyBinding {
+    uint32_t modifiers = 0;
+    uint32_t vk = 0;
+
+    bool isDisabled() const { return vk == 0u; }
+    bool operator==(const HotkeyBinding& other) const = default;
+};
+
 struct AppConfig {
     ModePref mode = ModePref::Auto;
     BufferPreset bufferPreset = BufferPreset::Balanced;
@@ -57,6 +72,7 @@ struct AppConfig {
     bool echoInterlock = true;
     bool trayNoticeShown = false;
     bool flashOnDisconnect = true;
+    std::wstring muteHotkey = kDefaultMuteHotkey;
 };
 
 namespace detail {
@@ -371,6 +387,337 @@ inline std::string wideAsciiToString(const std::wstring& s) {
     return out;
 }
 
+namespace detail {
+
+struct HotkeyNamedKey {
+    uint32_t vk;
+    const wchar_t* name;
+    bool extended;
+};
+
+inline constexpr HotkeyNamedKey kHotkeyNamedKeys[] = {
+    {0x20u, L"Space", false},  {0x13u, L"Pause", false},  {0x2Du, L"Insert", true},  {0x2Eu, L"Delete", true},
+    {0x24u, L"Home", true},    {0x23u, L"End", true},     {0x21u, L"PageUp", true},  {0x22u, L"PageDown", true},
+    {0x25u, L"Left", true},    {0x26u, L"Up", true},      {0x27u, L"Right", true},   {0x28u, L"Down", true},
+    {0x60u, L"Num0", false},   {0x61u, L"Num1", false},   {0x62u, L"Num2", false},   {0x63u, L"Num3", false},
+    {0x64u, L"Num4", false},   {0x65u, L"Num5", false},   {0x66u, L"Num6", false},   {0x67u, L"Num7", false},
+    {0x68u, L"Num8", false},   {0x69u, L"Num9", false},   {0x6Au, L"NumMul", false}, {0x6Bu, L"NumAdd", false},
+    {0x6Du, L"NumSub", false}, {0x6Eu, L"NumDec", false}, {0x6Fu, L"NumDiv", true},  {0x91u, L"ScrollLock", false},
+    {0xBAu, L";", false},      {0xBBu, L"=", false},      {0xBCu, L",", false},      {0xBDu, L"-", false},
+    {0xBEu, L".", false},      {0xBFu, L"/", false},      {0xC0u, L"`", false},      {0xDBu, L"[", false},
+    {0xDCu, L"\\", false},     {0xDDu, L"]", false},      {0xDEu, L"'", false},
+};
+
+inline bool parseHotkeyModifierToken(const std::wstring& token, uint32_t& outFlag) {
+    if (equalsInsensitive(token, L"Ctrl") || equalsInsensitive(token, L"Control")) {
+        outFlag = kHotkeyModCtrl;
+        return true;
+    }
+    if (equalsInsensitive(token, L"Alt")) {
+        outFlag = kHotkeyModAlt;
+        return true;
+    }
+    if (equalsInsensitive(token, L"Shift")) {
+        outFlag = kHotkeyModShift;
+        return true;
+    }
+    if (equalsInsensitive(token, L"Win") || equalsInsensitive(token, L"Super")) {
+        outFlag = kHotkeyModWin;
+        return true;
+    }
+    return false;
+}
+
+inline bool parseHotkeyKeyToken(const std::wstring& token, uint32_t& outVk) {
+    if (token.size() == 1) {
+        const wchar_t ch = static_cast<wchar_t>(std::towupper(token[0]));
+        if (ch >= L'A' && ch <= L'Z') {
+            outVk = static_cast<uint32_t>(ch);
+            return true;
+        }
+        if (ch >= L'0' && ch <= L'9') {
+            outVk = static_cast<uint32_t>(ch);
+            return true;
+        }
+    }
+
+    if ((token.size() == 2 || token.size() == 3) && (token[0] == L'F' || token[0] == L'f')) {
+        uint32_t num = 0;
+        bool allDigits = true;
+        for (size_t i = 1; i < token.size(); ++i) {
+            if (token[i] < L'0' || token[i] > L'9') {
+                allDigits = false;
+                break;
+            }
+            num = num * 10u + static_cast<uint32_t>(token[i] - L'0');
+        }
+        if (allDigits && num >= 1u && num <= 12u) {
+            outVk = 0x70u + (num - 1u);
+            return true;
+        }
+    }
+
+    if (equalsInsensitive(token, L"Ins")) {
+        outVk = 0x2Du;
+        return true;
+    }
+    if (equalsInsensitive(token, L"Del")) {
+        outVk = 0x2Eu;
+        return true;
+    }
+    if (equalsInsensitive(token, L"PgUp")) {
+        outVk = 0x21u;
+        return true;
+    }
+    if (equalsInsensitive(token, L"PgDn")) {
+        outVk = 0x22u;
+        return true;
+    }
+
+    const auto it = std::find_if(std::begin(kHotkeyNamedKeys), std::end(kHotkeyNamedKeys),
+                                 [&](const HotkeyNamedKey& entry) { return equalsInsensitive(token, entry.name); });
+    if (it != std::end(kHotkeyNamedKeys)) {
+        outVk = it->vk;
+        return true;
+    }
+    return false;
+}
+
+} // namespace detail
+
+inline bool isHotkeyFunctionKey(uint32_t vk) {
+    return vk >= 0x70u && vk <= 0x7Bu;
+}
+
+inline bool isHotkeyExtendedKey(uint32_t vk) {
+    const auto it = std::find_if(std::begin(detail::kHotkeyNamedKeys), std::end(detail::kHotkeyNamedKeys),
+                                 [vk](const detail::HotkeyNamedKey& entry) { return entry.vk == vk; });
+    return it != std::end(detail::kHotkeyNamedKeys) && it->extended;
+}
+
+inline std::wstring formatHotkeyKeyName(uint32_t vk) {
+    if (vk >= static_cast<uint32_t>(L'A') && vk <= static_cast<uint32_t>(L'Z')) {
+        return std::wstring(1, static_cast<wchar_t>(vk));
+    }
+    if (vk >= static_cast<uint32_t>(L'0') && vk <= static_cast<uint32_t>(L'9')) {
+        return std::wstring(1, static_cast<wchar_t>(vk));
+    }
+    if (isHotkeyFunctionKey(vk)) {
+        return L"F" + std::to_wstring((vk - 0x70u) + 1u);
+    }
+    const auto it = std::find_if(std::begin(detail::kHotkeyNamedKeys), std::end(detail::kHotkeyNamedKeys),
+                                 [vk](const detail::HotkeyNamedKey& entry) { return entry.vk == vk; });
+    if (it != std::end(detail::kHotkeyNamedKeys)) {
+        return it->name;
+    }
+    return L"";
+}
+
+inline bool isValidHotkeyBinding(const HotkeyBinding& binding) {
+    if ((binding.modifiers & ~kHotkeyModMask) != 0u) {
+        return false;
+    }
+    if (binding.vk == 0u) {
+        return binding.modifiers == 0u;
+    }
+    if (formatHotkeyKeyName(binding.vk).empty()) {
+        return false;
+    }
+    if (binding.modifiers == 0u && !isHotkeyFunctionKey(binding.vk)) {
+        return false;
+    }
+    return true;
+}
+
+inline std::wstring formatHotkeyBinding(const HotkeyBinding& binding) {
+    if (binding.vk == 0u || !isValidHotkeyBinding(binding)) {
+        return L"";
+    }
+    std::wstring out;
+    auto appendPart = [&](const wchar_t* part) {
+        if (!out.empty()) out.push_back(L'+');
+        out.append(part);
+    };
+    if ((binding.modifiers & kHotkeyModCtrl) != 0u) appendPart(L"Ctrl");
+    if ((binding.modifiers & kHotkeyModAlt) != 0u) appendPart(L"Alt");
+    if ((binding.modifiers & kHotkeyModShift) != 0u) appendPart(L"Shift");
+    if ((binding.modifiers & kHotkeyModWin) != 0u) appendPart(L"Win");
+    const std::wstring keyName = formatHotkeyKeyName(binding.vk);
+    if (!out.empty()) out.push_back(L'+');
+    out.append(keyName);
+    return out;
+}
+
+inline bool parseHotkeyString(const std::wstring& raw, HotkeyBinding& outBinding) {
+    outBinding = HotkeyBinding{};
+    const std::wstring trimmed = detail::trimWhitespace(raw);
+    if (trimmed.empty()) {
+        return true;
+    }
+
+    HotkeyBinding candidate;
+    bool hasKey = false;
+    size_t start = 0;
+    while (start <= trimmed.size()) {
+        const size_t plusPos = trimmed.find(L'+', start);
+        const size_t end = (plusPos == std::wstring::npos) ? trimmed.size() : plusPos;
+        const std::wstring token = detail::trimWhitespace(trimmed.substr(start, end - start));
+        if (token.empty()) {
+            return false;
+        }
+
+        uint32_t modFlag = 0;
+        if (detail::parseHotkeyModifierToken(token, modFlag)) {
+            if ((candidate.modifiers & modFlag) != 0u) {
+                return false;
+            }
+            candidate.modifiers |= modFlag;
+        } else {
+            if (hasKey) {
+                return false;
+            }
+            uint32_t vk = 0;
+            if (!detail::parseHotkeyKeyToken(token, vk)) {
+                return false;
+            }
+            candidate.vk = vk;
+            hasKey = true;
+        }
+
+        if (plusPos == std::wstring::npos) {
+            break;
+        }
+        start = plusPos + 1;
+    }
+
+    if (!hasKey || !isValidHotkeyBinding(candidate)) {
+        return false;
+    }
+    outBinding = candidate;
+    return true;
+}
+
+inline std::wstring parseHotkeyOrDefault(const std::wstring& raw,
+                                         const std::wstring& defaultHotkey = kDefaultMuteHotkey) {
+    HotkeyBinding binding;
+    if (parseHotkeyString(raw, binding)) {
+        return binding.isDisabled() ? L"" : formatHotkeyBinding(binding);
+    }
+    return defaultHotkey;
+}
+
+enum class HotkeyCaptureAction : int {
+    PassThrough = 0,
+    IgnoreModifier = 1,
+    Cancel = 2,
+    Clear = 3,
+    UnsupportedKey = 4,
+    InvalidNeedsModifier = 5,
+    Accept = 6
+};
+
+inline HotkeyCaptureAction classifyHotkeyCaptureKey(uint32_t vk, uint32_t modifiers, HotkeyBinding& outBinding) {
+    outBinding = HotkeyBinding{};
+    const uint32_t mods = modifiers & kHotkeyModMask;
+
+    // Preserve Tab / Shift+Tab keyboard focus navigation and Alt+F4 window close.
+    if (vk == 0x09u && (mods & (kHotkeyModCtrl | kHotkeyModAlt | kHotkeyModWin)) == 0u) {
+        return HotkeyCaptureAction::PassThrough;
+    }
+    if (vk == 0x73u && mods == kHotkeyModAlt) {
+        return HotkeyCaptureAction::PassThrough;
+    }
+
+    // Esc cancels editing; bare Backspace / Delete clears the shortcut.
+    if (vk == 0x1Bu && mods == 0u) {
+        return HotkeyCaptureAction::Cancel;
+    }
+    if ((vk == 0x08u || vk == 0x2Eu) && mods == 0u) {
+        return HotkeyCaptureAction::Clear;
+    }
+
+    // Ignore standalone modifier key presses while the user is composing a combo.
+    if (vk == 0x10u || vk == 0x11u || vk == 0x12u || vk == 0x5Bu || vk == 0x5Cu || (vk >= 0xA0u && vk <= 0xA5u)) {
+        return HotkeyCaptureAction::IgnoreModifier;
+    }
+
+    if (formatHotkeyKeyName(vk).empty()) {
+        return HotkeyCaptureAction::UnsupportedKey;
+    }
+
+    const HotkeyBinding candidate{mods, vk};
+    if (!isValidHotkeyBinding(candidate)) {
+        return HotkeyCaptureAction::InvalidNeedsModifier;
+    }
+
+    outBinding = candidate;
+    return HotkeyCaptureAction::Accept;
+}
+
+struct HotkeyRegistrationState {
+    bool registered = false;
+    HotkeyBinding binding{};
+};
+
+enum class HotkeyApplyStatus : int {
+    Disabled = 0,
+    AlreadyActive = 1,
+    Registered = 2,
+    InvalidBinding = 3,
+    RegisterFailed = 4,
+    RegisterFailedRestored = 5,
+    RegisterFailedLost = 6
+};
+
+template <typename RegisterFn, typename UnregisterFn>
+inline HotkeyApplyStatus applyHotkeyBindingTransaction(HotkeyRegistrationState& state, const HotkeyBinding& requested,
+                                                       RegisterFn&& registerFn, UnregisterFn&& unregisterFn) {
+    // Validate before touching any currently registered hotkey.
+    if (!requested.isDisabled() && !isValidHotkeyBinding(requested)) {
+        return HotkeyApplyStatus::InvalidBinding;
+    }
+
+    if (requested.isDisabled()) {
+        if (state.registered) {
+            unregisterFn();
+            state.registered = false;
+            state.binding = HotkeyBinding{};
+        }
+        return HotkeyApplyStatus::Disabled;
+    }
+
+    if (state.registered && state.binding == requested) {
+        return HotkeyApplyStatus::AlreadyActive;
+    }
+
+    const HotkeyRegistrationState prev = state;
+    if (state.registered) {
+        unregisterFn();
+        state.registered = false;
+        state.binding = HotkeyBinding{};
+    }
+
+    if (registerFn(requested)) {
+        state.registered = true;
+        state.binding = requested;
+        return HotkeyApplyStatus::Registered;
+    }
+
+    // Registration failed: attempt to restore the previously active hotkey so state stays consistent.
+    if (prev.registered && !prev.binding.isDisabled()) {
+        if (registerFn(prev.binding)) {
+            state.registered = true;
+            state.binding = prev.binding;
+            return HotkeyApplyStatus::RegisterFailedRestored;
+        }
+        state.registered = false;
+        state.binding = HotkeyBinding{};
+        return HotkeyApplyStatus::RegisterFailedLost;
+    }
+
+    return HotkeyApplyStatus::RegisterFailed;
+}
+
 inline int resolveBindAdapterSelection(const std::vector<NetAdapterInfo>& adapters, const std::wstring& preferredIp) {
     if (preferredIp.empty()) return 0; // Index 0 represents "Auto (0.0.0.0)"
     for (size_t i = 0; i < adapters.size(); ++i) {
@@ -464,6 +811,7 @@ inline std::wstring serializeAppConfigIni(const AppConfig& cfg) {
     appendLine(L"echo_interlock", cfg.echoInterlock ? L"1" : L"0");
     appendLine(L"tray_notice_shown", cfg.trayNoticeShown ? L"1" : L"0");
     appendLine(L"flash_on_disconnect", cfg.flashOnDisconnect ? L"1" : L"0");
+    appendLine(L"mute_hotkey", cfg.muteHotkey);
     return out;
 }
 
@@ -551,6 +899,8 @@ inline AppConfig parseAppConfigIni(const std::wstring& content) {
             cfg.trayNoticeShown = parseBoolOrDefault(val, false);
         } else if (detail::equalsInsensitive(key, L"flash_on_disconnect")) {
             cfg.flashOnDisconnect = parseBoolOrDefault(val, true);
+        } else if (detail::equalsInsensitive(key, L"mute_hotkey")) {
+            cfg.muteHotkey = parseHotkeyOrDefault(val, kDefaultMuteHotkey);
         }
     }
 

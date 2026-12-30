@@ -266,6 +266,10 @@ enum class StrId : size_t {
     ChkEchoInterlock,
     ChkAutostart,
     ChkLocalMonitor,
+    LblMuteHotkey,
+    CueMuteHotkey,
+    BtnMuteHotkeyApply,
+    BtnMuteHotkeyClear,
 
     // Bottom action buttons
     BtnMuteMic,
@@ -291,6 +295,12 @@ enum class StrId : size_t {
     HintConfirmUnpairNoUsb,
     HintUnpairedCleared,
     HintSwitchedToAutoSync,
+    HintHotkeyDisabled,
+    HintHotkeyNeedModifier,
+    HintHotkeyEnabledPrefix,
+    HintHotkeyConflictPrefix,
+    HintHotkeyConflictSuffix,
+    HintHotkeyRegFailedSuffix,
 
     // Plain diagnostic errors & status footer
     ErrWasapiOpenFail,
@@ -535,6 +545,10 @@ inline constexpr StrEntry kStrTable[static_cast<size_t>(StrId::Count)] = {
     {L"Echo Interlock (Wi-Fi)", L"防回声互锁 (Wi-Fi)"},
     {L"Start Minimized", L"开机自启(静默托盘)"},
     {L"Speaker Monitor (Local Test)", L"扬声器监听 (本机试音)"},
+    {L"Mute Hotkey:", L"静音快捷键:"},
+    {L"Press shortcut...", L"按下快捷键..."},
+    {L"Apply", L"应用"},
+    {L"Clear", L"清除"},
 
     // Bottom action buttons
     {L"Mute Mic", L"静音麦克风"},
@@ -568,6 +582,13 @@ inline constexpr StrEntry kStrTable[static_cast<size_t>(StrId::Count)] = {
      L"已取消 Wi-Fi 配对并清除密钥，可输入配对码或插 USB 重新配对"},
     {L"Switched to Auto mode. Re-sync Wi-Fi key via pairing code or USB.",
      L"已切换至自动模式，可通过配对码或插 USB 重新同步 Wi-Fi 密钥"},
+    {L"Global mute hotkey disabled", L"已禁用全局静音快捷键"},
+    {L"Hint: Hotkey needs a modifier (Ctrl/Alt/Shift/Win) or F1-F12.",
+     L"提示: 快捷键需包含修饰键（Ctrl/Alt/Shift/Win），或使用 F1-F12"},
+    {L"Global mute hotkey enabled (", L"已启用全局静音快捷键 ("},
+    {L"Hint: Global hotkey ", L"提示: 全局快捷键 "},
+    {L" is in use by another app; choose another or clear.", L" 已被其他程序占用，请更换或清除"},
+    {L" failed to register; choose another or clear.", L" 注册失败，请更换或清除"},
 
     // Plain diagnostic errors & status footer
     {L"Failed to open audio output. Check virtual mic device or click Refresh.",
