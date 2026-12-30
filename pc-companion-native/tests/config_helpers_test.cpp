@@ -126,6 +126,7 @@ void testSerializeAndParseRoundTrip() {
     cfg.echoInterlock = false;
     cfg.trayNoticeShown = true;
     cfg.flashOnDisconnect = false;
+    cfg.muteHotkey = L"Alt+F9";
 
     std::wstring ini = nomi::serializeAppConfigIni(cfg);
     assert(ini.rfind(L"[Settings]\r\n", 0) == 0);
@@ -138,6 +139,7 @@ void testSerializeAndParseRoundTrip() {
     assert(ini.find(L"echo_interlock=0\r\n") != std::wstring::npos);
     assert(ini.find(L"tray_notice_shown=1\r\n") != std::wstring::npos);
     assert(ini.find(L"flash_on_disconnect=0\r\n") != std::wstring::npos);
+    assert(ini.find(L"mute_hotkey=Alt+F9\r\n") != std::wstring::npos);
 
     nomi::AppConfig parsed = nomi::parseAppConfigIni(ini);
     assert(parsed.mode == cfg.mode);
@@ -154,6 +156,13 @@ void testSerializeAndParseRoundTrip() {
     assert(parsed.echoInterlock == cfg.echoInterlock);
     assert(parsed.trayNoticeShown == cfg.trayNoticeShown);
     assert(parsed.flashOnDisconnect == cfg.flashOnDisconnect);
+    assert(parsed.muteHotkey == cfg.muteHotkey);
+
+    // Disabled hotkey round-trip stays empty (does not revert to default)
+    nomi::AppConfig disabledCfg;
+    disabledCfg.muteHotkey.clear();
+    nomi::AppConfig disabledParsed = nomi::parseAppConfigIni(nomi::serializeAppConfigIni(disabledCfg));
+    assert(disabledParsed.muteHotkey.empty());
 
     // Default config round-trip
     nomi::AppConfig defCfg;
@@ -172,6 +181,7 @@ void testSerializeAndParseRoundTrip() {
     assert(defParsed.echoInterlock == true);
     assert(defParsed.trayNoticeShown == false);
     assert(defParsed.flashOnDisconnect == true);
+    assert(defParsed.muteHotkey == nomi::kDefaultMuteHotkey);
 
     std::printf("[PASS] serializeAndParseRoundTrip\n");
 }
@@ -205,6 +215,7 @@ void testParseIniCaseInsensitiveAndComments() {
            L"  ECHO_INTERLOCK = off\n"
            L"  TRAY_NOTICE_SHOWN = yes\r\n"
            L"  FLASH_ON_DISCONNECT = false\n"
+           L"  MUTE_HOTKEY = shift + ctrl + k\r\n"
            L"[TrailingSection]\r\n"
            L"mode = auto\r\n"
            L"noise_gate = 0\r\n";
@@ -224,6 +235,7 @@ void testParseIniCaseInsensitiveAndComments() {
     assert(cfg.echoInterlock == false);
     assert(cfg.trayNoticeShown == true);
     assert(cfg.flashOnDisconnect == false);
+    assert(cfg.muteHotkey == L"Ctrl+Shift+K");
     std::printf("[PASS] parseIniCaseInsensitiveAndComments\n");
 }
 
@@ -239,6 +251,7 @@ void testParseIniMissingKeysAndInvalidFallbacks() {
     assert(emptyCfg.echoInterlock == true);
     assert(emptyCfg.trayNoticeShown == false);
     assert(emptyCfg.flashOnDisconnect == true);
+    assert(emptyCfg.muteHotkey == nomi::kDefaultMuteHotkey);
 
     // Partial keys + invalid values
     const std::wstring badIni = L"[Settings]\r\n"
@@ -250,7 +263,8 @@ void testParseIniMissingKeysAndInvalidFallbacks() {
                                 L"mic_gain=99.0\r\n"
                                 L"speaker_gain=0.01\r\n"
                                 L"noise_gate=maybe\r\n"
-                                L"echo_interlock=invalid\r\n";
+                                L"echo_interlock=invalid\r\n"
+                                L"mute_hotkey=M\r\n";
 
     nomi::AppConfig badCfg = nomi::parseAppConfigIni(badIni);
     assert(badCfg.mode == nomi::ModePref::Auto);
@@ -264,6 +278,7 @@ void testParseIniMissingKeysAndInvalidFallbacks() {
     assert(badCfg.echoInterlock == true);
     assert(badCfg.trayNoticeShown == false);
     assert(badCfg.flashOnDisconnect == true);
+    assert(badCfg.muteHotkey == nomi::kDefaultMuteHotkey);
 
     // Non-numeric gains fall back to 1.0f
     const std::wstring nanIni = L"[Settings]\r\n"
@@ -294,6 +309,94 @@ void testSerializeSanitizesNewlinesAndClampsGains() {
     assert(std::fabs(parsed.micGain - nomi::kMicGainMax) < 0.001f);
     assert(std::fabs(parsed.speakerGain - nomi::kSpkGainMin) < 0.001f);
     std::printf("[PASS] serializeSanitizesNewlinesAndClampsGains\n");
+}
+
+void testMuteHotkeyParsingAndFormatting() {
+    nomi::HotkeyBinding b;
+
+    // Default shortcut
+    assert(nomi::parseHotkeyString(L"Ctrl+Shift+M", b));
+    assert(!b.isDisabled());
+    assert(b.modifiers == (nomi::kHotkeyModCtrl | nomi::kHotkeyModShift));
+    assert(b.vk == static_cast<uint32_t>(L'M'));
+    assert(nomi::formatHotkeyBinding(b) == L"Ctrl+Shift+M");
+
+    // Case-insensitive and modifier-order normalization
+    assert(nomi::parseHotkeyString(L"  shift + alt + control + m ", b));
+    assert(b.modifiers == (nomi::kHotkeyModCtrl | nomi::kHotkeyModAlt | nomi::kHotkeyModShift));
+    assert(b.vk == static_cast<uint32_t>(L'M'));
+    assert(nomi::formatHotkeyBinding(b) == L"Ctrl+Alt+Shift+M");
+
+    assert(nomi::parseHotkeyString(L"super+ctrl+f9", b));
+    assert(b.modifiers == (nomi::kHotkeyModCtrl | nomi::kHotkeyModWin));
+    assert(b.vk == 0x78u);
+    assert(nomi::formatHotkeyBinding(b) == L"Ctrl+Win+F9");
+
+    // Function keys F1-F12 are allowed without modifiers
+    assert(nomi::parseHotkeyString(L"f1", b));
+    assert(b.modifiers == 0u && b.vk == 0x70u);
+    assert(nomi::formatHotkeyBinding(b) == L"F1");
+    assert(nomi::parseHotkeyString(L"F12", b));
+    assert(b.modifiers == 0u && b.vk == 0x7Bu);
+    assert(nomi::formatHotkeyBinding(b) == L"F12");
+
+    // Named keys and aliases
+    assert(nomi::parseHotkeyString(L"Alt+Ins", b));
+    assert(nomi::formatHotkeyBinding(b) == L"Alt+Insert");
+    assert(nomi::isHotkeyExtendedKey(b.vk));
+
+    assert(nomi::parseHotkeyString(L"Ctrl+Shift+Del", b));
+    assert(nomi::formatHotkeyBinding(b) == L"Ctrl+Shift+Delete");
+    assert(nomi::isHotkeyExtendedKey(b.vk));
+
+    assert(nomi::parseHotkeyString(L"Ctrl+PgUp", b));
+    assert(nomi::formatHotkeyBinding(b) == L"Ctrl+PageUp");
+
+    assert(nomi::parseHotkeyString(L"Ctrl+Space", b));
+    assert(nomi::formatHotkeyBinding(b) == L"Ctrl+Space");
+    assert(!nomi::isHotkeyExtendedKey(b.vk));
+
+    assert(nomi::parseHotkeyString(L"Ctrl+Num0", b));
+    assert(nomi::formatHotkeyBinding(b) == L"Ctrl+Num0");
+
+    // Empty / whitespace disables hotkey
+    assert(nomi::parseHotkeyString(L"", b));
+    assert(b.isDisabled());
+    assert(b.modifiers == 0u && b.vk == 0u);
+    assert(nomi::formatHotkeyBinding(b).empty());
+    assert(nomi::parseHotkeyString(L"   \t ", b));
+    assert(b.isDisabled());
+    assert(nomi::parseHotkeyOrDefault(L"   ").empty());
+
+    // Invalid inputs: bare typing keys, modifiers-only, duplicates, malformed, unknown
+    assert(!nomi::parseHotkeyString(L"M", b));
+    assert(!nomi::parseHotkeyString(L"5", b));
+    assert(!nomi::parseHotkeyString(L"Space", b));
+    assert(!nomi::parseHotkeyString(L"Delete", b));
+    assert(!nomi::parseHotkeyString(L"Ctrl", b));
+    assert(!nomi::parseHotkeyString(L"Ctrl+Shift", b));
+    assert(!nomi::parseHotkeyString(L"Ctrl+Ctrl+M", b));
+    assert(!nomi::parseHotkeyString(L"Ctrl+A+B", b));
+    assert(!nomi::parseHotkeyString(L"Ctrl++M", b));
+    assert(!nomi::parseHotkeyString(L"+M", b));
+    assert(!nomi::parseHotkeyString(L"Ctrl+", b));
+    assert(!nomi::parseHotkeyString(L"F0", b));
+    assert(!nomi::parseHotkeyString(L"F13", b));
+    assert(!nomi::parseHotkeyString(L"Ctrl+UnknownKey", b));
+
+    // Direct HotkeyBinding validation checks
+    assert(nomi::isValidHotkeyBinding({0u, 0u}));
+    assert(!nomi::isValidHotkeyBinding({nomi::kHotkeyModCtrl, 0u}));
+    assert(!nomi::isValidHotkeyBinding({0u, static_cast<uint32_t>(L'M')}));
+    assert(!nomi::isValidHotkeyBinding({0x100u, static_cast<uint32_t>(L'M')}));
+    assert(nomi::isValidHotkeyBinding({0u, 0x70u}));
+
+    // Fallback helper
+    assert(nomi::parseHotkeyOrDefault(L"invalid") == nomi::kDefaultMuteHotkey);
+    assert(nomi::parseHotkeyOrDefault(L"shift+ctrl+m") == L"Ctrl+Shift+M");
+    assert(nomi::parseHotkeyOrDefault(L"F8") == L"F8");
+
+    std::printf("[PASS] muteHotkeyParsingAndFormatting\n");
 }
 
 #ifdef _WIN32
@@ -393,6 +496,7 @@ int main() {
     testParseIniCaseInsensitiveAndComments();
     testParseIniMissingKeysAndInvalidFallbacks();
     testSerializeSanitizesNewlinesAndClampsGains();
+    testMuteHotkeyParsingAndFormatting();
 #ifdef _WIN32
     testWin32SaveAndLoadAppConfig();
 #endif

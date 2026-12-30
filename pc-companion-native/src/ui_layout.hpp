@@ -114,6 +114,11 @@ struct WindowLayout {
     UiRect chkAutostart;
     UiRect chkMonitor;
 
+    UiRect lblMuteHotkey;
+    UiRect hkMute;
+    UiRect btnMuteHotkeyApply;
+    UiRect btnMuteHotkeyClear;
+
     UiRect btnMute;
     UiRect btnRefresh;
     UiRect btnExportDiag;
@@ -232,7 +237,7 @@ inline WindowLayout computeWindowLayout(ModePref mode, bool duplexActive,
     lo.rbWifi = {160, y, 92, 22};
     lo.rbWifiMic = {256, y, 106, 22};
     lo.rbBt = {366, y, 86, 22};
-    y += 30;
+    y += 28;
 
     // Bluetooth device row (Bluetooth mode only)
     if (lo.showBt) {
@@ -276,7 +281,7 @@ inline WindowLayout computeWindowLayout(ModePref mode, bool duplexActive,
 
     // Audio settings section
     lo.lblAudioTitle = {18, y, 440, 20};
-    y += 26;
+    y += 24;
 
     lo.lblOut = {18, y + 4, 96, 20};
     lo.cbOut = {118, y, 348, 240};
@@ -290,7 +295,7 @@ inline WindowLayout computeWindowLayout(ModePref mode, bool duplexActive,
 
     lo.lblBufferPreset = {18, y + 4, 96, 20};
     lo.cbBufferPreset = {118, y, 348, 160};
-    y += 38;
+    y += 32;
 
     lo.lblMic = {18, y + 4, 96, 20};
     lo.slMic = {118, y, 285, 26};
@@ -304,7 +309,7 @@ inline WindowLayout computeWindowLayout(ModePref mode, bool duplexActive,
         y += 32;
     }
 
-    y += 8;
+    y += 4;
 
     lo.chkGate = {18, y, 110, 22};
     if (lo.showSpeaker) {
@@ -316,13 +321,19 @@ inline WindowLayout computeWindowLayout(ModePref mode, bool duplexActive,
     y += 28;
 
     lo.chkMonitor = {18, y, 210, 22};
-    y += 36;
+    y += 26;
+
+    lo.lblMuteHotkey = {18, y + 2, 96, 20};
+    lo.hkMute = {118, y, 186, 24};
+    lo.btnMuteHotkeyApply = {312, y, 74, 24};
+    lo.btnMuteHotkeyClear = {392, y, 74, 24};
+    y += 30;
 
     lo.btnMute = {18, y, 104, 32};
     lo.btnRefresh = {132, y, 104, 32};
     lo.btnExportDiag = {246, y, 104, 32};
     lo.btnTray = {360, y, 104, 32};
-    y += 32 + 20;
+    y += 32 + 14;
 
     lo.clientHeight = y;
     return lo;
@@ -734,6 +745,14 @@ inline std::wstring formatWifiAppliedHint(const std::wstring& manualIp, uint16_t
         return L"已应用 Wi-Fi 配置 (端口 " + std::to_wstring(port) + L")";
     }
     return L"已应用 Wi-Fi 配置";
+}
+
+inline std::wstring formatTrayMuteMenuLabel(bool muted, const std::wstring& activeHotkey) {
+    std::wstring label = muted ? L"取消静音" : L"静音麦克风";
+    if (!activeHotkey.empty()) {
+        label += L"\t" + activeHotkey;
+    }
+    return label;
 }
 
 inline std::wstring formatPlainDiagnosticError(const std::wstring& errorCode) {

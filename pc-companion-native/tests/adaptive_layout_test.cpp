@@ -61,11 +61,17 @@ void verifyLayoutGeometry(nomi::ModePref mode, bool duplexActive,
         {"chkGate", lo.chkGate},
         {"chkAutostart", lo.chkAutostart},
         {"chkMonitor", lo.chkMonitor},
+        {"lblMuteHotkey", lo.lblMuteHotkey},
+        {"hkMute", lo.hkMute},
+        {"btnMuteHotkeyApply", lo.btnMuteHotkeyApply},
+        {"btnMuteHotkeyClear", lo.btnMuteHotkeyClear},
         {"btnMute", lo.btnMute},
         {"btnRefresh", lo.btnRefresh},
         {"btnExportDiag", lo.btnExportDiag},
         {"btnTray", lo.btnTray},
     };
+    assert(lo.hkMute.y >= lo.chkMonitor.y + lo.chkMonitor.h);
+    assert(lo.hkMute.y + lo.hkMute.h <= lo.btnMute.y);
 
     if (lo.showBanner) {
         visible.push_back({"btnSetupToggle", lo.btnSetupToggle});
@@ -740,6 +746,14 @@ void testCollapsibleBannerAndWorkAreaClamping() {
     std::printf("[PASS] Collapsible setup banner auto-collapse policy and work-area clamping/re-centering\n");
 }
 
+void testTrayMuteMenuLabelFormatting() {
+    assert(nomi::formatTrayMuteMenuLabel(false, L"Ctrl+Shift+M") == L"静音麦克风\tCtrl+Shift+M");
+    assert(nomi::formatTrayMuteMenuLabel(true, L"F9") == L"取消静音\tF9");
+    assert(nomi::formatTrayMuteMenuLabel(false, L"") == L"静音麦克风");
+    assert(nomi::formatTrayMuteMenuLabel(true, L"") == L"取消静音");
+    std::printf("[PASS] Tray mute menu label shortcut formatting\n");
+}
+
 } // namespace
 
 int main() {
@@ -750,6 +764,7 @@ int main() {
     testWifiKeyConfirmStateAndMismatchLayout();
     testInlineMonitorLayoutAndLabels();
     testPlainDiagnosticErrorMappingAndFooterPrecedence();
+    testTrayMuteMenuLabelFormatting();
     std::printf("ALL ADAPTIVE LAYOUT TESTS PASSED\n");
     return 0;
 }
