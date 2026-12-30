@@ -652,6 +652,9 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
             modePickerView.setVisibility(View.GONE);
         }
         if (wifiPairingView != null) {
+            if (bridgeService != null) {
+                bridgeService.resetWifiPairingLimiter();
+            }
             wifiPairingView.reset();
             wifiPairingView.setVisibility(View.VISIBLE);
         }
@@ -690,17 +693,17 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
         vibrateOneShot(18, 135);
         try {
             pairingExecutor.execute(() -> {
-                boolean ok = false;
+                AudioBridgeService.WifiPairOutcome outcome = AudioBridgeService.WifiPairOutcome.NETWORK_ERROR;
                 try {
-                    ok = svc.setWifiPairingCode(new String(codeCopy));
+                    outcome = svc.pairWifiWithCode(codeCopy);
                 } finally {
                     Arrays.fill(codeCopy, '\0');
                 }
-                final boolean pairedOk = ok;
+                final AudioBridgeService.WifiPairOutcome finalOutcome = outcome;
                 runOnUiThread(() -> {
                     pairingInFlight = false;
                     if (isFinishing() || isDestroyed()) return;
-                    if (pairedOk) {
+                    if (finalOutcome == AudioBridgeService.WifiPairOutcome.OK) {
                         if (isWifiPairingVisible()) {
                             Mode enterTarget = (pendingWifiModeAfterPairing != Mode.NONE)
                                     ? pendingWifiModeAfterPairing
@@ -710,7 +713,18 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
                             enterMode(enterTarget);
                         }
                     } else if (wifiPairingView != null) {
-                        wifiPairingView.showValidationError(WatchStrings.pairingErrInvalidCode());
+                        String errMsg;
+                        if (finalOutcome == AudioBridgeService.WifiPairOutcome.LOCKED_OUT) {
+                            errMsg = WatchStrings.pairingErrLockedOut();
+                        } else if (finalOutcome == AudioBridgeService.WifiPairOutcome.EXPIRED) {
+                            errMsg = WatchStrings.pairingErrExpired();
+                        } else if (finalOutcome == AudioBridgeService.WifiPairOutcome.TIMEOUT
+                                || finalOutcome == AudioBridgeService.WifiPairOutcome.NETWORK_ERROR) {
+                            errMsg = WatchStrings.pairingErrTimeout();
+                        } else {
+                            errMsg = WatchStrings.pairingErrInvalidCode();
+                        }
+                        wifiPairingView.showValidationError(errMsg);
                     }
                 });
             });

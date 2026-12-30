@@ -44,6 +44,7 @@
 #include "ui_layout.hpp"
 #include "wasapi_audio.hpp"
 #include "wifi_crypto.hpp"
+#include "wifi_pake.hpp"
 #include "wifi_downlink.hpp"
 #include "wifi_key_ops.hpp"
 
@@ -644,6 +645,7 @@ public:
             }
             activeWifiPeerAddr_ = 0;
             pendingWifiHandshakes_.clear();
+            wifiPakePairing_.cancel();
             crypto_detail::secureZero(wifiPsk_.data(), wifiPsk_.size());
             wifiPskReady_.store(false, std::memory_order_release);
             wifiPskFingerprint_.clear();
@@ -1170,7 +1172,10 @@ public:
             }
             const bool mismatchActive = paired && wifiMismatchTracker_.isActive(nowMs);
             wifiKeyMismatch_.store(mismatchActive, std::memory_order_release);
+            wifiPakePairing_.expireIfNeeded(nowMs);
             st.wifiPaired = paired;
+            st.wifiPairingActive = wifiPakePairing_.isActive(nowMs);
+            st.wifiPairingLockedOut = wifiPakePairing_.isLockedOut();
             st.wifiKeyIdHex = paired ? wifiPskFingerprint_ : L"";
             st.wifiKeySyncPending = paired && wifiKeySyncPending_.load(std::memory_order_acquire);
             st.wifiKeyMismatch = mismatchActive;
@@ -2656,14 +2661,16 @@ private:
     }
 
     bool runSetWifiPairingCodeOnWorker(SensitiveString& secretCode) {
-        SensitiveKey derived;
-        const bool derivedOk = derivePskFromPairingCode(secretCode.value, derived.bytes);
+        bool started = false;
+        {
+            std::lock_guard<std::mutex> lk(wifiCryptoMtx_);
+            started = wifiPakePairing_.startPairing(secretCode.value, GetTickCount64());
+        }
         secretCode.zeroNow();
-        if (!derivedOk) {
+        if (!started) {
             return false;
         }
-        applyWifiPskWithPersistence(derived.bytes, /*notifyState=*/false);
-        derived.zeroNow();
+        notifyWifiDiscWake();
         return true;
     }
 
@@ -2682,6 +2689,7 @@ private:
                 wifiPsk_ = nextPsk.bytes;
                 wifiPskReady_.store(true, std::memory_order_release);
                 wifiPskFingerprint_ = fp;
+                wifiPakePairing_.cancel();
                 resetWifiCryptoSessionLocked();
                 wifiPcNonce_ = nextPcNonce;
             });
@@ -2713,6 +2721,7 @@ private:
             },
             [&]() {
                 resetWifiCryptoSessionLocked();
+                wifiPakePairing_.cancel();
                 wifiKeySyncPending_.store(false, std::memory_order_release);
                 crypto_detail::secureZero(wifiPsk_.data(), wifiPsk_.size());
                 wifiPskReady_.store(false, std::memory_order_release);
@@ -2925,18 +2934,29 @@ private:
                 std::array<uint8_t, WIFI_CRYPTO_KEY_LEN> psk{};
                 std::array<uint8_t, WIFI_CRYPTO_HS_NONCE_LEN> pcNonce{};
                 bool havePsk = false;
+                bool pairingActive = false;
+                uint64_t pairingRemMs = 0;
+                bool pairingJustExpired = false;
                 {
                     std::lock_guard<std::mutex> lk(wifiCryptoMtx_);
+                    const uint64_t loopNowMs = GetTickCount64();
+                    pairingJustExpired = wifiPakePairing_.expireIfNeeded(loopNowMs);
+                    pairingActive = wifiPakePairing_.isActive(loopNowMs);
+                    pairingRemMs = wifiPakePairing_.remainingWindowMs(loopNowMs);
                     havePsk = wifiPskReady_.load(std::memory_order_acquire);
                     if (havePsk) {
                         psk = wifiPsk_;
                         pcNonce = wifiPcNonce_;
                     }
                 }
+                if (pairingJustExpired) {
+                    notifyStateChanged();
+                }
 
                 ModePref m = mode_.load(std::memory_order_acquire);
                 bool allowWifi = isWifiAllowed(m, usbConnected_.load(std::memory_order_acquire));
-                bool needDiscovery = allowWifi && !wifiConnected_.load(std::memory_order_acquire) && havePsk;
+                bool needPskDiscovery = allowWifi && !wifiConnected_.load(std::memory_order_acquire) && havePsk;
+                bool needDiscovery = needPskDiscovery || pairingActive;
 
                 if (!needDiscovery) {
                     crypto_detail::secureZero(psk.data(), psk.size());
@@ -2949,10 +2969,12 @@ private:
                     }
                     continue;
                 }
-                if (!wasDiscovering) {
+                if (needPskDiscovery && !wasDiscovering) {
                     wasDiscovering = true;
                     probeBackoff.reset();
                     lastProbeMs = 0;
+                } else if (!needPskDiscovery) {
+                    wasDiscovering = false;
                 }
 
                 std::string manualIp;
@@ -2964,68 +2986,102 @@ private:
                 }
                 uint16_t activePort = activeWifiUplinkPort_.load(std::memory_order_acquire);
                 uint16_t advertisedPort = (activePort >= 1024) ? activePort : configuredPort;
-                std::string pcHello = buildWifiPcHello(psk, advertisedPort, UDP_DOWNLINK_PORT, pcNonce);
 
-                uint32_t curProbeSeq = wifiProbeSeq_.load(std::memory_order_acquire);
-                bool forceProbe = (curProbeSeq != lastProbeSeq);
-                if (forceProbe) {
-                    lastProbeSeq = curProbeSeq;
-                    probeBackoff.reset();
-                }
+                if (needPskDiscovery) {
+                    std::string pcHello = buildWifiPcHello(psk, advertisedPort, UDP_DOWNLINK_PORT, pcNonce);
 
-                ULONGLONG now = GetTickCount64();
-                ULONGLONG probeIntervalMs = probeBackoff.currentIntervalMs(!manualIp.empty());
-                if (forceProbe || computeDiscoveryWaitMs(now, lastProbeMs, probeIntervalMs) == 0) {
-                    lastProbeMs = now;
-                    if (!manualIp.empty()) {
-                        sockaddr_in dst{};
-                        dst.sin_family = AF_INET;
-                        dst.sin_port = htons(UDP_DISCOVERY_PORT);
-                        if (inet_pton(AF_INET, manualIp.c_str(), &dst.sin_addr) == 1) {
-                            sendto(s, pcHello.data(), static_cast<int>(pcHello.size()), 0,
-                                   reinterpret_cast<sockaddr*>(&dst), sizeof(dst));
-                        }
-                    } else {
-                        auto bcasts = getCachedSubnetBroadcasts(bindIp);
-                        for (uint32_t ipNet : bcasts) {
+                    uint32_t curProbeSeq = wifiProbeSeq_.load(std::memory_order_acquire);
+                    bool forceProbe = (curProbeSeq != lastProbeSeq);
+                    if (forceProbe) {
+                        lastProbeSeq = curProbeSeq;
+                        probeBackoff.reset();
+                    }
+
+                    ULONGLONG now = GetTickCount64();
+                    ULONGLONG probeIntervalMs = probeBackoff.currentIntervalMs(!manualIp.empty());
+                    if (forceProbe || computeDiscoveryWaitMs(now, lastProbeMs, probeIntervalMs) == 0) {
+                        lastProbeMs = now;
+                        if (!manualIp.empty()) {
                             sockaddr_in dst{};
                             dst.sin_family = AF_INET;
                             dst.sin_port = htons(UDP_DISCOVERY_PORT);
-                            dst.sin_addr.s_addr = ipNet;
-                            sendto(s, pcHello.data(), static_cast<int>(pcHello.size()), 0,
-                                   reinterpret_cast<sockaddr*>(&dst), sizeof(dst));
-                        }
-                        std::string cachedIp;
-                        {
-                            std::lock_guard<std::mutex> lk(statusMtx_);
-                            cachedIp = lastWatchIp_;
-                        }
-                        if (!cachedIp.empty()) {
-                            sockaddr_in dst{};
-                            dst.sin_family = AF_INET;
-                            dst.sin_port = htons(UDP_DISCOVERY_PORT);
-                            if (inet_pton(AF_INET, cachedIp.c_str(), &dst.sin_addr) == 1) {
+                            if (inet_pton(AF_INET, manualIp.c_str(), &dst.sin_addr) == 1) {
                                 sendto(s, pcHello.data(), static_cast<int>(pcHello.size()), 0,
                                        reinterpret_cast<sockaddr*>(&dst), sizeof(dst));
                             }
+                        } else {
+                            auto bcasts = getCachedSubnetBroadcasts(bindIp);
+                            for (uint32_t ipNet : bcasts) {
+                                sockaddr_in dst{};
+                                dst.sin_family = AF_INET;
+                                dst.sin_port = htons(UDP_DISCOVERY_PORT);
+                                dst.sin_addr.s_addr = ipNet;
+                                sendto(s, pcHello.data(), static_cast<int>(pcHello.size()), 0,
+                                       reinterpret_cast<sockaddr*>(&dst), sizeof(dst));
+                            }
+                            std::string cachedIp;
+                            {
+                                std::lock_guard<std::mutex> lk(statusMtx_);
+                                cachedIp = lastWatchIp_;
+                            }
+                            if (!cachedIp.empty()) {
+                                sockaddr_in dst{};
+                                dst.sin_family = AF_INET;
+                                dst.sin_port = htons(UDP_DISCOVERY_PORT);
+                                if (inet_pton(AF_INET, cachedIp.c_str(), &dst.sin_addr) == 1) {
+                                    sendto(s, pcHello.data(), static_cast<int>(pcHello.size()), 0,
+                                           reinterpret_cast<sockaddr*>(&dst), sizeof(dst));
+                                }
+                            }
                         }
+                        probeBackoff.onProbeSent();
                     }
-                    probeBackoff.onProbeSent();
                 }
 
                 auto handleDiscoveryPacket = [&](const sockaddr_in& fromIn, int n) {
                     rxBuf[n] = '\0';
-                    if (wifiConnected_.load(std::memory_order_acquire)) {
-                        return;
-                    }
                     uint32_t peerAddr = static_cast<uint32_t>(fromIn.sin_addr.s_addr);
                     uint32_t manualAddr = wifiManualAddr_.load(std::memory_order_acquire);
                     if (!matchesManualIpv4Addr(manualAddr, peerAddr)) {
                         return;
                     }
+                    std::string pktMsg(rxBuf, static_cast<size_t>(n));
+                    if (isWifiPairingMessage(pktMsg)) {
+                        WifiPakePairingController::HandleResult pakeRes;
+                        {
+                            std::lock_guard<std::mutex> lk(wifiCryptoMtx_);
+                            pakeRes = wifiPakePairing_.handlePacket(peerAddr, pktMsg, GetTickCount64());
+                        }
+                        if (pakeRes.kind == WifiPakePairingController::EventKind::CompletedPsk) {
+                            applyWifiPskWithPersistence(pakeRes.newPsk, /*notifyState=*/false);
+                            pakeRes.zeroPsk();
+                            if (!pakeRes.replyMsg.empty()) {
+                                sendto(s, pakeRes.replyMsg.data(), static_cast<int>(pakeRes.replyMsg.size()), 0,
+                                       reinterpret_cast<const sockaddr*>(&fromIn), sizeof(fromIn));
+                            }
+                            diag_.record(DiagSeverity::Info, L"WIFI", L"WIFI_PAKE_PAIRED",
+                                         L"Wi-Fi PAKE pairing completed with fresh 256-bit PSK");
+                            notifyStateChanged();
+                        } else {
+                            if (!pakeRes.replyMsg.empty()) {
+                                sendto(s, pakeRes.replyMsg.data(), static_cast<int>(pakeRes.replyMsg.size()), 0,
+                                       reinterpret_cast<const sockaddr*>(&fromIn), sizeof(fromIn));
+                            }
+                            if (pakeRes.kind == WifiPakePairingController::EventKind::LockedOut) {
+                                diag_.record(DiagSeverity::Warn, L"WIFI", L"WIFI_PAKE_LOCKED",
+                                             L"Wi-Fi pairing locked after max failed attempts; regenerate code");
+                                notifyStateChanged();
+                            } else if (pakeRes.kind == WifiPakePairingController::EventKind::Expired) {
+                                notifyStateChanged();
+                            }
+                        }
+                        return;
+                    }
+                    if (!havePsk || wifiConnected_.load(std::memory_order_acquire)) {
+                        return;
+                    }
                     std::array<uint8_t, WIFI_CRYPTO_HS_NONCE_LEN> watchNonce{};
-                    WifiHelloVerifyStatus verifyStatus =
-                        verifyWifiWatchHello(std::string(rxBuf, static_cast<size_t>(n)), psk, watchNonce);
+                    WifiHelloVerifyStatus verifyStatus = verifyWifiWatchHello(pktMsg, psk, watchNonce);
                     if (verifyStatus == WifiHelloVerifyStatus::Ok) {
                         bool clearedMismatch = false;
                         {
@@ -3068,8 +3124,16 @@ private:
                 };
 
                 if (useEventSelect) {
-                    uint64_t nextProbeIntervalMs = probeBackoff.currentIntervalMs(!manualIp.empty());
-                    uint32_t waitMs = computeDiscoveryWaitMs(GetTickCount64(), lastProbeMs, nextProbeIntervalMs);
+                    uint32_t waitMs = 1000u;
+                    if (needPskDiscovery) {
+                        uint64_t nextProbeIntervalMs = probeBackoff.currentIntervalMs(!manualIp.empty());
+                        waitMs = computeDiscoveryWaitMs(GetTickCount64(), lastProbeMs, nextProbeIntervalMs);
+                    }
+                    if (pairingActive) {
+                        uint32_t pairWait = static_cast<uint32_t>(
+                            std::min<uint64_t>(pairingRemMs > 0 ? pairingRemMs : 200ULL, 1000ULL));
+                        waitMs = needPskDiscovery ? std::min<uint32_t>(waitMs, pairWait) : pairWait;
+                    }
                     WSAEVENT events[2] = {wifiDiscWakeEvent_, sockEvt};
                     DWORD evCount = wifiDiscWakeEvent_ ? 2u : 1u;
                     WSAEVENT* evPtr = wifiDiscWakeEvent_ ? events : &sockEvt;
@@ -4189,6 +4253,7 @@ private:
     std::atomic<bool> wifiKeySyncPending_{false};
     std::atomic<bool> wifiKeyMismatch_{false};
     WifiKeyMismatchTracker wifiMismatchTracker_;
+    WifiPakePairingController wifiPakePairing_;
     std::wstring wifiPskFingerprint_;
     std::array<uint8_t, WIFI_CRYPTO_HS_NONCE_LEN> wifiPcNonce_{};
     std::shared_ptr<WifiCryptoSession> activeWifiSession_;

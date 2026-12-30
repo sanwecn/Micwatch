@@ -224,6 +224,7 @@ public class AudioBridgeService extends Service {
     private final Object wifiCryptoLock = new Object();
     private volatile AudioTrack wifiPlayer;
     private WifiKeyStore wifiKeyStore;
+    private final WifiPake.AttemptLimiter wifiPakeLimiter = new WifiPake.AttemptLimiter();
     // Immutable byte[] snapshot once published so concurrent readers never observe zeroized bytes
     private volatile byte[] wifiPsk;
     private volatile byte[] wifiWatchNonce;
@@ -477,16 +478,173 @@ public class AudioBridgeService extends Service {
         return true;
     }
 
-    public boolean setWifiPairingCode(String pairingCode) {
-        try {
-            byte[] derived = WifiCrypto.derivePskFromPairingCode(pairingCode);
-            try {
-                return setWifiPsk(derived);
-            } finally {
-                Arrays.fill(derived, (byte) 0);
+    public enum WifiPairOutcome {
+        OK,
+        INVALID_CODE,
+        LOCKED_OUT,
+        EXPIRED,
+        TIMEOUT,
+        NETWORK_ERROR
+    }
+
+    public void resetWifiPairingLimiter() {
+        wifiPakeLimiter.reset();
+    }
+
+    public WifiPairOutcome pairWifiWithCode(char[] pairingCodeChars) {
+        return pairWifiWithCode(pairingCodeChars, null, Protocol.UDP_DISCOVERY_PORT, 10_000);
+    }
+
+    WifiPairOutcome pairWifiWithCode(
+            char[] pairingCodeChars, InetAddress unicastTarget, int targetPort, int timeoutMs) {
+        long nowMs = clockElapsedMs();
+        if (wifiPakeLimiter.isLockedOut(nowMs)) {
+            return WifiPairOutcome.LOCKED_OUT;
+        }
+        try (WifiPake.WatchSession session = new WifiPake.WatchSession(pairingCodeChars);
+             DatagramSocket sock = new DatagramSocket()) {
+            sock.setBroadcast(true);
+            sock.setSoTimeout(350);
+
+            byte[] sid = session.getSessionId();
+            byte[] m1Bytes = session.buildM1Message().getBytes(StandardCharsets.UTF_8);
+            byte[] rxBuf = new byte[1024];
+            DatagramPacket rx = new DatagramPacket(rxBuf, rxBuf.length);
+
+            long deadlineMs = clockElapsedMs() + Math.max(1000, timeoutMs);
+            long lastSendMs = 0L;
+            String m3Msg = null;
+            InetAddress pcAddr = null;
+            int pcPort = targetPort;
+
+            // Phase 1: Broadcast/send M1 and await authenticated M2 (verifying PC's cB)
+            while (clockElapsedMs() < deadlineMs) {
+                long loopNow = clockElapsedMs();
+                if (lastSendMs == 0L || (loopNow - lastSendMs) >= 500L) {
+                    lastSendMs = loopNow;
+                    sendPairingPacket(sock, m1Bytes, unicastTarget, targetPort);
+                }
+                try {
+                    rx.setLength(rxBuf.length);
+                    sock.receive(rx);
+                    String msg = new String(rx.getData(), 0, rx.getLength(), StandardCharsets.UTF_8);
+                    WifiPake.PairErrorReason err = WifiPake.parseErrorMessage(msg, sid);
+                    if (err != WifiPake.PairErrorReason.NONE) {
+                        return handlePakeErrorReason(err);
+                    }
+                    if (msg.startsWith(Protocol.PAIR_M2_PREFIX)) {
+                        m3Msg = session.handleM2AndBuildM3(msg);
+                        if (m3Msg == null) {
+                            boolean locked = wifiPakeLimiter.recordFailure(clockElapsedMs());
+                            return locked ? WifiPairOutcome.LOCKED_OUT : WifiPairOutcome.INVALID_CODE;
+                        }
+                        pcAddr = rx.getAddress();
+                        pcPort = (rx.getPort() > 0) ? rx.getPort() : targetPort;
+                        break;
+                    }
+                } catch (SocketTimeoutException ignored) {
+                }
             }
+            if (m3Msg == null || pcAddr == null) {
+                return WifiPairOutcome.TIMEOUT;
+            }
+
+            // Phase 2: Send M3 (cA) to PC and await M4 (AES-256-GCM wrapped random 256-bit PSK)
+            byte[] m3Bytes = m3Msg.getBytes(StandardCharsets.UTF_8);
+            lastSendMs = 0L;
+            while (clockElapsedMs() < deadlineMs) {
+                long loopNow = clockElapsedMs();
+                if (lastSendMs == 0L || (loopNow - lastSendMs) >= 400L) {
+                    lastSendMs = loopNow;
+                    try {
+                        sock.send(new DatagramPacket(m3Bytes, m3Bytes.length, pcAddr, pcPort));
+                    } catch (IOException ignored) {}
+                }
+                try {
+                    rx.setLength(rxBuf.length);
+                    sock.receive(rx);
+                    if (!pcAddr.equals(rx.getAddress())) {
+                        continue;
+                    }
+                    String msg = new String(rx.getData(), 0, rx.getLength(), StandardCharsets.UTF_8);
+                    WifiPake.PairErrorReason err = WifiPake.parseErrorMessage(msg, sid);
+                    if (err != WifiPake.PairErrorReason.NONE) {
+                        return handlePakeErrorReason(err);
+                    }
+                    if (msg.startsWith(Protocol.PAIR_M4_PREFIX)) {
+                        byte[] newPsk = session.handleM4AndUnwrapPsk(msg);
+                        if (newPsk == null) {
+                            boolean locked = wifiPakeLimiter.recordFailure(clockElapsedMs());
+                            return locked ? WifiPairOutcome.LOCKED_OUT : WifiPairOutcome.INVALID_CODE;
+                        }
+                        try {
+                            setWifiPsk(newPsk);
+                            wifiPakeLimiter.reset();
+                            return WifiPairOutcome.OK;
+                        } finally {
+                            Arrays.fill(newPsk, (byte) 0);
+                        }
+                    }
+                } catch (SocketTimeoutException ignored) {
+                }
+            }
+            return WifiPairOutcome.TIMEOUT;
         } catch (IllegalArgumentException e) {
+            return WifiPairOutcome.INVALID_CODE;
+        } catch (IOException e) {
+            return WifiPairOutcome.NETWORK_ERROR;
+        }
+    }
+
+    private WifiPairOutcome handlePakeErrorReason(WifiPake.PairErrorReason err) {
+        if (err == WifiPake.PairErrorReason.LOCKED) {
+            wifiPakeLimiter.forceLockout();
+            return WifiPairOutcome.LOCKED_OUT;
+        }
+        if (err == WifiPake.PairErrorReason.EXPIRED || err == WifiPake.PairErrorReason.INACTIVE) {
+            return WifiPairOutcome.EXPIRED;
+        }
+        boolean locked = wifiPakeLimiter.recordFailure(clockElapsedMs());
+        return locked ? WifiPairOutcome.LOCKED_OUT : WifiPairOutcome.INVALID_CODE;
+    }
+
+    private void sendPairingPacket(DatagramSocket sock, byte[] data, InetAddress unicastTarget, int targetPort) {
+        if (unicastTarget != null) {
+            try {
+                sock.send(new DatagramPacket(data, data.length, unicastTarget, targetPort));
+            } catch (Exception ignored) {}
+            return;
+        }
+        try {
+            InetAddress globalBcast = InetAddress.getByName("255.255.255.255");
+            sock.send(new DatagramPacket(data, data.length, globalBcast, targetPort));
+        } catch (Exception ignored) {}
+        try {
+            Enumeration<NetworkInterface> ifaces = NetworkInterface.getNetworkInterfaces();
+            while (ifaces != null && ifaces.hasMoreElements()) {
+                NetworkInterface ni = ifaces.nextElement();
+                if (ni.isLoopback() || !ni.isUp()) continue;
+                for (InterfaceAddress ia : ni.getInterfaceAddresses()) {
+                    InetAddress bcast = ia.getBroadcast();
+                    if (bcast != null) {
+                        try {
+                            sock.send(new DatagramPacket(data, data.length, bcast, targetPort));
+                        } catch (Exception ignored) {}
+                    }
+                }
+            }
+        } catch (Exception ignored) {}
+    }
+
+    public boolean setWifiPairingCode(String pairingCode) {
+        if (pairingCode == null) {
             return false;
+        }
+        char[] chars = pairingCode.toCharArray();
+        try {
+            return pairWifiWithCode(chars) == WifiPairOutcome.OK;
+        } finally {
+            Arrays.fill(chars, '\0');
         }
     }
 

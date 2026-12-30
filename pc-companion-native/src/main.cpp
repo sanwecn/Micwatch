@@ -2164,8 +2164,16 @@ void syncUiFromStatus(AppState& app, bool invalidateIfVisible) {
             break;
         }
     }
-    if (!app.pendingWifiPairingCodeDisplay.empty() && nomi::shouldClearPendingWifiPairingCode(st)) {
-        clearPendingWifiPairingCode(app);
+    if (!app.pendingWifiPairingCodeDisplay.empty() && !st.wifiPairingActive) {
+        if (st.wifiPairingLockedOut) {
+            clearPendingWifiPairingCode(app);
+            setValidationHint(app, nomi::tr(nomi::StrId::HintPairLockedOut));
+        } else if (nomi::shouldClearPendingWifiPairingCode(st)) {
+            clearPendingWifiPairingCode(app);
+        } else if (app.lastStatus.wifiPairingActive && !st.wifiPaired) {
+            clearPendingWifiPairingCode(app);
+            setValidationHint(app, nomi::tr(nomi::StrId::HintPairExpired));
+        }
     }
     nomi::applyPendingWifiPairingOverlay(st, app.config.mode, app.pendingWifiPairingCodeDisplay);
     app.uiTimer.markFullRefresh(GetTickCount64());
@@ -2204,8 +2212,9 @@ void syncUiFromStatus(AppState& app, bool invalidateIfVisible) {
         app.wifiKeyConfirm.disarm();
     }
     if (app.lblWifiPairStatus) {
-        std::wstring pairText = nomi::formatWifiPairStatusLabel(
-            st.wifiPaired, st.wifiKeyIdHex, app.pendingWifiPairingCodeDisplay, st.wifiKeySyncPending);
+        std::wstring pairText =
+            nomi::formatWifiPairStatusLabel(st.wifiPaired, st.wifiKeyIdHex, app.pendingWifiPairingCodeDisplay,
+                                            st.wifiKeySyncPending, nomi::getActiveLanguage(), st.wifiPairingActive);
         const bool pendingHighlight =
             st.wifiPaired && st.wifiKeySyncPending && app.pendingWifiPairingCodeDisplay.empty();
         const bool highlightChanged = (app.lastWifiPairPendingHighlight != pendingHighlight);

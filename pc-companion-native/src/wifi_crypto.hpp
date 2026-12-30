@@ -760,24 +760,6 @@ inline bool pbkdf2HmacSha256(const uint8_t* password, size_t passLen, const uint
 #endif
 }
 
-inline bool derivePskFromPairingCode(const std::string& rawCode, std::array<uint8_t, WIFI_CRYPTO_KEY_LEN>& outPsk) {
-    std::string norm;
-    norm.reserve(rawCode.size());
-    for (char c : rawCode) {
-        unsigned char uc = static_cast<unsigned char>(c);
-        if (!std::isspace(uc) && c != '-') {
-            norm.push_back(static_cast<char>(std::toupper(uc)));
-        }
-    }
-    if (norm.size() < 6) return false;
-    static constexpr char kSalt[] = "NomiWatchMic-WiFi-PairCode-v1";
-    bool ok = pbkdf2HmacSha256(reinterpret_cast<const uint8_t*>(norm.data()), norm.size(),
-                               reinterpret_cast<const uint8_t*>(kSalt), sizeof(kSalt) - 1, 100000u, outPsk.data(),
-                               outPsk.size());
-    crypto_detail::secureZero(norm.data(), norm.size());
-    return ok;
-}
-
 inline std::string buildWifiWatchHello(const std::array<uint8_t, WIFI_CRYPTO_KEY_LEN>& psk, int batteryPct,
                                        const std::array<uint8_t, WIFI_CRYPTO_HS_NONCE_LEN>& watchNonce) {
     static constexpr char kLabel[] = "NOMI_HS_W2P_V1";

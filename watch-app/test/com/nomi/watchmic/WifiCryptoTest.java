@@ -56,32 +56,15 @@ public class WifiCryptoTest {
     }
 
     private static void testPairingCodeDerivationAndFingerprintParity() {
-        byte[] k1 = WifiCrypto.derivePskFromPairingCode("AB12-CD34");
-        byte[] k2 = WifiCrypto.derivePskFromPairingCode("  ab12 cd34 ");
-        TestSupport.assertTrue("PSK length 32", k1.length == Protocol.WIFI_CRYPTO_KEY_LEN);
-        TestSupport.assertBytesEquals("normalized pairing codes match", k1, k2);
-        TestSupport.assertBytesEquals("cross-language PBKDF2 golden vector",
-                hex("3996a8e26a0fda531a5072bd75bac0b8a8d95693fd76ac61c50662296e3f513c"), k1);
-
         byte[] seqPsk = hex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f");
+        TestSupport.assertTrue("PSK length 32", seqPsk.length == Protocol.WIFI_CRYPTO_KEY_LEN);
         TestSupport.assertTrue("PSK fingerprint matches C++ golden vector",
                 "630DCD29".equals(WifiCrypto.keyFingerprint(seqPsk)));
 
-        boolean threw = false;
-        try {
-            WifiCrypto.derivePskFromPairingCode("12345");
-        } catch (IllegalArgumentException e) {
-            threw = true;
-        }
-        TestSupport.assertTrue("short pairing code rejected", threw);
-
-        boolean nullThrew = false;
-        try {
-            WifiCrypto.derivePskFromPairingCode(null);
-        } catch (IllegalArgumentException e) {
-            nullThrew = true;
-        }
-        TestSupport.assertTrue("null pairing code rejected", nullThrew);
+        byte[] randPsk1 = WifiCrypto.generatePsk();
+        byte[] randPsk2 = WifiCrypto.generatePsk();
+        TestSupport.assertTrue("random PSK length 32", randPsk1.length == Protocol.WIFI_CRYPTO_KEY_LEN);
+        TestSupport.assertTrue("two random PSKs are distinct", !Arrays.equals(randPsk1, randPsk2));
     }
 
     private static void testPbkdf2EdgeCasesAndFallbackParity() throws Exception {
@@ -124,12 +107,13 @@ public class WifiCryptoTest {
         byte[] emptySaltMac = WifiCrypto.pbkdf2HmacSha256Mac(asciiPass, emptySalt, 100, 40);
         TestSupport.assertBytesEquals("empty salt matches Mac fallback", emptySaltMac, emptySaltPublic);
 
-        // 5. Golden vector parity between derivePskFromPairingCode and Mac fallback
-        byte[] pairSalt = "NomiWatchMic-WiFi-PairCode-v1".getBytes(StandardCharsets.US_ASCII);
-        byte[] goldenViaDerive = WifiCrypto.derivePskFromPairingCode("AB12-CD34");
+        // 5. Golden vector parity between pbkdf2HmacSha256Chars and Mac fallback
+        byte[] testSalt = "NomiWatchMic-PBKDF2-TestSalt-v1".getBytes(StandardCharsets.US_ASCII);
+        byte[] goldenViaChars = WifiCrypto.pbkdf2HmacSha256Chars(
+                "000042".toCharArray(), testSalt, 4096, Protocol.WIFI_CRYPTO_KEY_LEN);
         byte[] goldenViaMac = WifiCrypto.pbkdf2HmacSha256Mac(
-                "AB12CD34".getBytes(StandardCharsets.US_ASCII), pairSalt, 100_000, Protocol.WIFI_CRYPTO_KEY_LEN);
-        TestSupport.assertBytesEquals("derivePskFromPairingCode matches Mac fallback", goldenViaMac, goldenViaDerive);
+                "000042".getBytes(StandardCharsets.US_ASCII), testSalt, 4096, Protocol.WIFI_CRYPTO_KEY_LEN);
+        TestSupport.assertBytesEquals("pbkdf2HmacSha256Chars matches Mac fallback", goldenViaMac, goldenViaChars);
 
         // 6. Invalid parameter rejection
         assertPbkdf2Rejects("null password", null, salt, 100, 32);
@@ -571,7 +555,7 @@ public class WifiCryptoTest {
     }
 
     private static void testWifiDuplexControlSyncAndModeIsolation() throws Exception {
-        byte[] psk = WifiCrypto.derivePskFromPairingCode("DPLX-9988");
+        byte[] psk = WifiCrypto.generatePsk();
         InetAddress loopback = InetAddress.getByName("127.0.0.1");
 
         // Part 1: Mode.WIFI dynamically toggles duplex via TYPE_CTRL while preserving mute state

@@ -58,6 +58,17 @@ constexpr uint64_t WIFI_CRYPTO_MAX_COUNTER = 0xFFFFFF00ULL;                     
 constexpr const char* DISCOVER_WATCH_PREFIX = "NOMI_WATCH_HELLO:";
 constexpr const char* DISCOVER_PC_PREFIX = "NOMI_PC_HERE:";
 
+// SPAKE2-P256 PAKE Wi-Fi pairing protocol (UDP 19678)
+constexpr const char* PAIR_M1_PREFIX = "NOMI_PAIR_M1:";
+constexpr const char* PAIR_M2_PREFIX = "NOMI_PAIR_M2:";
+constexpr const char* PAIR_M3_PREFIX = "NOMI_PAIR_M3:";
+constexpr const char* PAIR_M4_PREFIX = "NOMI_PAIR_M4:";
+constexpr const char* PAIR_ERR_PREFIX = "NOMI_PAIR_ERR:";
+constexpr const char* PAIR_PROTOCOL_VERSION = "v1";
+constexpr size_t WIFI_PAKE_SESSION_ID_LEN = 16;
+constexpr uint64_t WIFI_PAKE_WINDOW_MS = 120000ULL; // 120-second pairing window
+constexpr uint32_t WIFI_PAKE_MAX_ATTEMPTS = 5u;     // Strict online attempt limit
+
 enum class ModePref : int {
     Auto = 0, // USB priority + Wi-Fi auto (follows watch duplex flag)
     Usb = 1,
@@ -220,6 +231,8 @@ struct EngineStatus {
     std::wstring wifiError;
     uint16_t wifiUplinkPort = UDP_UPLINK_PORT;
     bool wifiPaired = false;
+    bool wifiPairingActive = false;
+    bool wifiPairingLockedOut = false;
     std::wstring wifiKeyIdHex;
     bool wifiKeySyncPending = false;
     bool wifiKeyMismatch = false;

@@ -544,12 +544,16 @@ inline bool generateRandomWifiPairingCodeDisplayWithRng(RngFn&& fillRandom, std:
 inline std::wstring formatWifiPairStatusLabel(bool wifiPaired, const std::wstring& wifiKeyIdHex,
                                               const std::wstring& pendingPairingCodeDisplay = L"",
                                               bool wifiKeySyncPending = false,
-                                              ResolvedLanguage lang = getActiveLanguage()) {
-    if (!wifiPaired) {
+                                              ResolvedLanguage lang = getActiveLanguage(),
+                                              bool wifiPairingActive = false) {
+    if (!wifiPaired && !wifiPairingActive) {
         return tr(StrId::WifiPairUnpaired, lang);
     }
     if (!pendingPairingCodeDisplay.empty()) {
         return std::wstring(tr(StrId::WifiPairCodePrefix, lang)) + pendingPairingCodeDisplay;
+    }
+    if (!wifiPaired) {
+        return tr(StrId::WifiPairUnpaired, lang);
     }
     std::wstring shortId = (wifiKeyIdHex.size() > 8) ? wifiKeyIdHex.substr(0, 8) : wifiKeyIdHex;
     if (wifiKeySyncPending) {
@@ -562,6 +566,9 @@ inline std::wstring formatWifiPairStatusLabel(bool wifiPaired, const std::wstrin
 }
 
 inline bool shouldClearPendingWifiPairingCode(const EngineStatus& st) {
+    if (st.wifiPairingActive) {
+        return false;
+    }
     if (!st.wifiPaired) {
         return true;
     }
@@ -572,7 +579,7 @@ inline bool shouldClearPendingWifiPairingCode(const EngineStatus& st) {
 inline void applyPendingWifiPairingOverlay(EngineStatus& st, ModePref mode,
                                            const std::wstring& pendingPairingCodeDisplay,
                                            ResolvedLanguage lang = getActiveLanguage()) {
-    if (st.connected || !st.wifiPaired || pendingPairingCodeDisplay.empty()) {
+    if (st.connected || (!st.wifiPaired && !st.wifiPairingActive) || pendingPairingCodeDisplay.empty()) {
         return;
     }
     if ((mode == ModePref::Wifi || mode == ModePref::WifiMic || mode == ModePref::Auto) && st.wifiError.empty()) {

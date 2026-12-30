@@ -103,15 +103,16 @@ void testNistAes256GcmVector() {
 }
 
 void testPairingCodeDerivation() {
+    static constexpr char kPass[] = "password";
+    static constexpr char kSalt[] = "salt";
     std::array<uint8_t, WIFI_CRYPTO_KEY_LEN> k1{};
-    std::array<uint8_t, WIFI_CRYPTO_KEY_LEN> k2{};
-    assert(derivePskFromPairingCode("AB12-CD34", k1));
-    assert(derivePskFromPairingCode("  ab12 cd34 ", k2));
-    assert(k1 == k2);
-    auto expected = hexToArray<32>("3996a8e26a0fda531a5072bd75bac0b8a8d95693fd76ac61c50662296e3f513c");
+    assert(pbkdf2HmacSha256(reinterpret_cast<const uint8_t*>(kPass), 8, reinterpret_cast<const uint8_t*>(kSalt), 4,
+                            4096u, k1.data(), k1.size()));
+    auto expected = hexToArray<32>("c5e478d59288c841aa530db6845c4c8d962893a001ce4e11a4963873aa98134a");
     assert(k1 == expected);
-    assert(!derivePskFromPairingCode("12345", k1));
-    std::cout << "[PASS] PBKDF2-HMAC-SHA256 pairing code derivation (cross-language golden vector)" << std::endl;
+    assert(!pbkdf2HmacSha256(reinterpret_cast<const uint8_t*>(kPass), 8, reinterpret_cast<const uint8_t*>(kSalt), 4, 0u,
+                             k1.data(), k1.size()));
+    std::cout << "[PASS] PBKDF2-HMAC-SHA256 golden vector" << std::endl;
 }
 
 void testPskFingerprint() {

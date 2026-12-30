@@ -27,7 +27,7 @@ import javax.crypto.spec.SecretKeySpec;
  * - HKDF-SHA256 (RFC 5869) directional AES-256-GCM key & 4-byte nonce salt derivation
  * - Per-packet AES-256-GCM encryption/authentication binding version, packet type, and 64-bit counter
  * - 64-packet sliding-window anti-replay protection (unsigned 64-bit counter comparison)
- * - PBKDF2-HMAC-SHA256 pairing code -> 256-bit PSK derivation
+ * - PBKDF2-HMAC-SHA256 helper used by SPAKE2 PAKE password scalar derivation
  */
 public final class WifiCrypto {
     private static final String HMAC_ALG = "HmacSHA256";
@@ -43,9 +43,6 @@ public final class WifiCrypto {
     private static final byte[] INFO_P2W_KEY = "nomi-wifi-aes256gcm-p2w-key-v1".getBytes(StandardCharsets.US_ASCII);
     private static final byte[] INFO_W2P_IV = "nomi-wifi-aes256gcm-w2p-iv-v1".getBytes(StandardCharsets.US_ASCII);
     private static final byte[] INFO_P2W_IV = "nomi-wifi-aes256gcm-p2w-iv-v1".getBytes(StandardCharsets.US_ASCII);
-
-    private static final byte[] PAIR_CODE_SALT = "NomiWatchMic-WiFi-PairCode-v1".getBytes(StandardCharsets.US_ASCII);
-    private static final int PAIR_CODE_ITERATIONS = 100_000;
 
     private static final SecureRandom SECURE_RANDOM = new SecureRandom();
     private static final char[] HEX_CHARS = "0123456789abcdef".toCharArray();
@@ -64,36 +61,6 @@ public final class WifiCrypto {
 
     public static byte[] generateHandshakeNonce() {
         return randomBytes(Protocol.WIFI_CRYPTO_HS_NONCE_LEN);
-    }
-
-    /**
-     * Derives a 256-bit PSK from a user-entered pairing code using PBKDF2-HMAC-SHA256
-     * (100,000 iterations) after stripping whitespace/hyphens and uppercasing.
-     */
-    public static byte[] derivePskFromPairingCode(String rawCode) {
-        if (rawCode == null) {
-            throw new IllegalArgumentException("Pairing code must not be null");
-        }
-        char[] buf = new char[rawCode.length()];
-        int len = 0;
-        for (int i = 0; i < rawCode.length(); i++) {
-            char c = rawCode.charAt(i);
-            if (!Character.isWhitespace(c) && c != '-') {
-                buf[len++] = Character.toUpperCase(c);
-            }
-        }
-        if (len < 6) {
-            Arrays.fill(buf, '\0');
-            throw new IllegalArgumentException("Pairing code too short (min 6 chars)");
-        }
-        char[] passChars = (len == buf.length) ? buf : Arrays.copyOf(buf, len);
-        try {
-            return pbkdf2HmacSha256Chars(
-                    passChars, PAIR_CODE_SALT, PAIR_CODE_ITERATIONS, Protocol.WIFI_CRYPTO_KEY_LEN);
-        } finally {
-            Arrays.fill(buf, '\0');
-            Arrays.fill(passChars, '\0');
-        }
     }
 
     public static byte[] pbkdf2HmacSha256(byte[] password, byte[] salt, int iterations, int keyLen) {
@@ -117,7 +84,7 @@ public final class WifiCrypto {
         return pbkdf2HmacSha256Mac(password, salt, iterations, keyLen);
     }
 
-    private static byte[] pbkdf2HmacSha256Chars(char[] password, byte[] salt, int iterations, int keyLen) {
+    public static byte[] pbkdf2HmacSha256Chars(char[] password, byte[] salt, int iterations, int keyLen) {
         if (password == null || salt == null || iterations <= 0 || keyLen <= 0 || keyLen > 255 * 32) {
             throw new IllegalArgumentException("Invalid PBKDF2 parameters");
         }

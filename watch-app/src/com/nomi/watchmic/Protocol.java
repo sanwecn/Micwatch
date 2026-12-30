@@ -157,5 +157,16 @@ public final class Protocol {
     public static final String DISCOVER_WATCH_PREFIX = "NOMI_WATCH_HELLO:";
     public static final String DISCOVER_PC_PREFIX = "NOMI_PC_HERE:";
 
+    // SPAKE2-P256 PAKE Wi-Fi pairing protocol (UDP 19678)
+    public static final String PAIR_M1_PREFIX = "NOMI_PAIR_M1:";
+    public static final String PAIR_M2_PREFIX = "NOMI_PAIR_M2:";
+    public static final String PAIR_M3_PREFIX = "NOMI_PAIR_M3:";
+    public static final String PAIR_M4_PREFIX = "NOMI_PAIR_M4:";
+    public static final String PAIR_ERR_PREFIX = "NOMI_PAIR_ERR:";
+    public static final String PAIR_PROTOCOL_VERSION = "v1";
+    public static final int WIFI_PAKE_SESSION_ID_LEN = 16;
+    public static final long WIFI_PAKE_WINDOW_MS = 120_000L; // 120-second pairing window
+    public static final int WIFI_PAKE_MAX_ATTEMPTS = 5;      // Strict online attempt limit
+
     private Protocol() {}
 }

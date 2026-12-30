@@ -401,7 +401,7 @@ public final class WatchStrings {
     }
 
     public static String pairingHintDeriving(Lang lang) {
-        return isZh(lang) ? "正在派生加密密钥..." : "Deriving encryption key...";
+        return isZh(lang) ? "正在安全配对..." : "Pairing securely...";
     }
 
     public static String pairingErrSixDigits() {
@@ -426,6 +426,30 @@ public final class WatchStrings {
 
     public static String pairingErrInvalidCode(Lang lang) {
         return isZh(lang) ? "配对码无效，请重试" : "Invalid code, retry";
+    }
+
+    public static String pairingErrLockedOut() {
+        return pairingErrLockedOut(activeLang);
+    }
+
+    public static String pairingErrLockedOut(Lang lang) {
+        return isZh(lang) ? "错误过多，请在电脑重新生成" : "Too many tries, regenerate on PC";
+    }
+
+    public static String pairingErrExpired() {
+        return pairingErrExpired(activeLang);
+    }
+
+    public static String pairingErrExpired(Lang lang) {
+        return isZh(lang) ? "配对码已过期，请在电脑重试" : "Code expired, retry on PC";
+    }
+
+    public static String pairingErrTimeout() {
+        return pairingErrTimeout(activeLang);
+    }
+
+    public static String pairingErrTimeout(Lang lang) {
+        return isZh(lang) ? "未找到电脑，请检查同一 Wi-Fi" : "PC not found, check Wi-Fi";
     }
 
     public static String pairingErrCanceled() {
