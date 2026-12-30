@@ -1178,6 +1178,14 @@ public:
         return controlWorker_.enqueue([this]() { applyToggleWatchMuteOnWorker(); });
     }
 
+    bool setWatchMute(bool muted) {
+        if (!isAnyTransportConnected()) {
+            return false;
+        }
+        ensureControlWorkerStarted();
+        return controlWorker_.enqueueCoalesced(kCoalesceMute, [this, muted]() { applySetWatchMuteOnWorker(muted); });
+    }
+
     bool installWatchApk(const std::wstring& apkPath) {
         if (apkPath.empty()) {
             return false;
@@ -1315,6 +1323,7 @@ private:
     static constexpr uint32_t kCoalesceVbCableRepair = 6;
     static constexpr uint32_t kCoalesceWatchAppProbe = 7;
     static constexpr uint32_t kCoalesceWatchAppInstall = 8;
+    static constexpr uint32_t kCoalesceMute = 9;
 
     enum class WatchAppState : uint8_t { Unknown = 0, Installed = 1, Missing = 2 };
 
@@ -1579,8 +1588,12 @@ private:
         }
     }
 
-    void applyToggleWatchMuteOnWorker() {
-        bool nextMuted = !muted_.load();
+    void applyToggleWatchMuteOnWorker() { applySetWatchMuteOnWorker(!muted_.load()); }
+
+    void applySetWatchMuteOnWorker(bool nextMuted) {
+        if (muted_.load() == nextMuted) {
+            return;
+        }
         uint8_t flags = nextMuted ? FLAG_MUTED : 0;
         bool sent = false;
 

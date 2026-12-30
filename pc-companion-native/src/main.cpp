@@ -11,6 +11,7 @@
 #include "desk_alert.hpp"
 #include "diagnostics.hpp"
 #include "door_sentinel.hpp"
+#include "hotkey_policy.hpp"
 #include "presence_wake.hpp"
 #include "render_cache.hpp"
 #include "setup_logic.hpp"
@@ -25,6 +26,7 @@
 #ifndef DWMWA_USE_IMMERSIVE_DARK_MODE
 #define DWMWA_USE_IMMERSIVE_DARK_MODE 20
 #endif
+#include <mmsystem.h>
 #include <objidl.h>
 #include <shellapi.h>
 #include <shobjidl.h>
@@ -65,8 +67,10 @@ constexpr GUID kGuidConsoleDisplayState = {
 constexpr UINT_PTR TIMER_UI = 1;
 constexpr UINT_PTR TIMER_AUDIO_DEBOUNCE = 2;
 constexpr UINT_PTR TIMER_USB_DEBOUNCE = 3;
+constexpr UINT_PTR TIMER_HOTKEY_HOLD = 4;
 constexpr UINT kAudioDeviceDebounceMs = 300;
 constexpr UINT kUsbDeviceDebounceMs = 200;
+constexpr UINT kHotkeyHoldPollMs = 25;
 constexpr int HOTKEY_ID_MUTE = 1;
 constexpr UINT_PTR kHotkeyEditSubclassId = 1;
 #ifndef MOD_NOREPEAT
@@ -119,6 +123,9 @@ enum ControlIds : int {
     ID_BTN_MUTE_HOTKEY_CLEAR = 143,
     ID_CHK_TELEMETRY = 144,
     ID_CHK_PRESENCE_WAKE = 145,
+    ID_COMBO_HOTKEY_MODE = 146,
+    ID_CHK_HOTKEY_CHIME = 147,
+    ID_CHK_HOTKEY_TOAST = 148,
     ID_TRAY_SHOW = 201,
     ID_TRAY_MUTE = 202,
     ID_TRAY_EXIT = 203,
@@ -995,8 +1002,12 @@ struct AppState {
     HWND chkEcho = nullptr, chkAutostart = nullptr, chkMonitor = nullptr, chkPresenceWake = nullptr,
          chkTelemetry = nullptr;
     HWND lblMuteHotkey = nullptr, hkMute = nullptr, btnMuteHotkeyApply = nullptr, btnMuteHotkeyClear = nullptr;
+    HWND lblHotkeyMode = nullptr, cbHotkeyMode = nullptr, chkHotkeyChime = nullptr, chkHotkeyToast = nullptr;
     HWND btnMute = nullptr, btnRefresh = nullptr, btnExportDiag = nullptr, btnTray = nullptr;
     HPOWERNOTIFY hDisplayPowerNotify = nullptr;
+    nomi::HotkeyHoldController hotkeyHold;
+    std::vector<uint8_t> chimeMutedWav;
+    std::vector<uint8_t> chimeUnmutedWav;
     nomi::PresenceWakePolicy presenceWakePolicy;
     nomi::DoorSentinelPolicy doorSentinelPolicy;
     nomi::DeskAlertPipeServer deskAlertServer;
@@ -1432,7 +1443,12 @@ LRESULT CALLBACK hotkeyEditSubclassProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
     return DefSubclassProc(hwnd, msg, wParam, lParam);
 }
 
+void applyHotkeyAction(AppState& app, const nomi::HotkeyAction& action);
+
 void unregisterMuteHotkey(AppState& app) {
+    if (app.hotkeyHold.isHolding()) {
+        applyHotkeyAction(app, app.hotkeyHold.onShutdown());
+    }
     if (app.hwnd && app.muteHotkeyState.registered) {
         UnregisterHotKey(app.hwnd, HOTKEY_ID_MUTE);
     }
@@ -1441,6 +1457,9 @@ void unregisterMuteHotkey(AppState& app) {
 }
 
 bool applyMuteHotkeyBinding(AppState& app, const nomi::HotkeyBinding& binding, bool saveToConfig, bool showFeedback) {
+    if (app.hotkeyHold.isHolding()) {
+        applyHotkeyAction(app, app.hotkeyHold.onBindingChanged(app.engine.getLiveMeters().connected));
+    }
     DWORD registerErr = 0;
     auto doRegister = [&](const nomi::HotkeyBinding& target) -> bool {
         const UINT fsModifiers = static_cast<UINT>(target.modifiers) | MOD_NOREPEAT;
@@ -1681,6 +1700,41 @@ void showTrayBalloon(const AppState& app, const wchar_t* title, const wchar_t* b
 
 void showTrayWarningBalloon(const AppState& app, const wchar_t* title, const wchar_t* body) {
     showTrayBalloon(app, title, body, NIIF_WARNING);
+}
+
+void syncUiFromStatus(AppState& app, bool invalidateIfVisible);
+
+void playMuteFeedback(AppState& app, bool nextMuted, bool playChime, bool allowTrayToast) {
+    if (playChime && app.config.muteHotkeyChime) {
+        std::vector<uint8_t>& wav = nextMuted ? app.chimeMutedWav : app.chimeUnmutedWav;
+        if (wav.empty()) {
+            wav = nomi::buildMuteChimeWav(nextMuted);
+        }
+        if (!wav.empty()) {
+            PlaySoundW(reinterpret_cast<LPCWSTR>(wav.data()), nullptr, SND_MEMORY | SND_ASYNC | SND_NODEFAULT);
+        }
+    }
+    if (allowTrayToast && app.config.muteHotkeyToast && app.hwnd && !IsWindowVisible(app.hwnd)) {
+        const nomi::StrId titleId = nextMuted ? nomi::StrId::TrayMuteMutedTitle : nomi::StrId::TrayMuteUnmutedTitle;
+        const nomi::StrId bodyId = nextMuted ? nomi::StrId::TrayMuteMutedBody : nomi::StrId::TrayMuteUnmutedBody;
+        showTrayBalloon(app, nomi::tr(titleId), nomi::tr(bodyId), NIIF_INFO | NIIF_NOSOUND);
+    }
+}
+
+void applyHotkeyAction(AppState& app, const nomi::HotkeyAction& action) {
+    if (action.stopHoldTimer && app.hwnd) {
+        KillTimer(app.hwnd, TIMER_HOTKEY_HOLD);
+    }
+    if (action.startHoldTimer && app.hwnd) {
+        SetTimer(app.hwnd, TIMER_HOTKEY_HOLD, kHotkeyHoldPollMs, nullptr);
+    }
+    if (action.hasTargetMute) {
+        if (app.engine.setWatchMute(action.targetMuted)) {
+            playMuteFeedback(app, action.targetMuted, action.playChime, action.allowTrayToast);
+        } else {
+            syncUiFromStatus(app, true);
+        }
+    }
 }
 
 void syncTrayVisuals(AppState& app, const nomi::EngineStatus& st, nomi::TrayIconState iconState) {
@@ -2146,6 +2200,10 @@ void applyAdaptiveLayout(AppState& app, bool force = false, const RECT* dpiSugge
     place(app.hkMute, layout.hkMute, true);
     place(app.btnMuteHotkeyApply, layout.btnMuteHotkeyApply, true);
     place(app.btnMuteHotkeyClear, layout.btnMuteHotkeyClear, true);
+    place(app.lblHotkeyMode, layout.lblHotkeyMode, true);
+    place(app.cbHotkeyMode, layout.cbHotkeyMode, true);
+    place(app.chkHotkeyChime, layout.chkHotkeyChime, true);
+    place(app.chkHotkeyToast, layout.chkHotkeyToast, true);
 
     place(app.btnMute, layout.btnMute, true);
     place(app.btnRefresh, layout.btnRefresh, true);
@@ -2249,6 +2307,9 @@ void syncUiFromStatus(AppState& app, bool invalidateIfVisible) {
     }
     if (st.connected && !st.transport.empty()) {
         app.lastConnectedTransport = st.transport;
+    }
+    if (!st.connected && app.hotkeyHold.isHolding()) {
+        applyHotkeyAction(app, app.hotkeyHold.onDisconnected());
     }
     app.lastStatus = st;
 
@@ -3570,6 +3631,29 @@ void createUiControls(HWND hwnd, AppState& app) {
     app.btnMuteHotkeyClear = mkButton(ID_BTN_MUTE_HOTKEY_CLEAR, nomi::tr(nomi::StrId::BtnMuteHotkeyClear),
                                       WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON);
 
+    // Hotkey mode & feedback row
+    app.lblHotkeyMode = mkLabel(nomi::tr(nomi::StrId::LblHotkeyMode));
+    app.cbHotkeyMode = mkCombo(ID_COMBO_HOTKEY_MODE);
+    SendMessageW(app.cbHotkeyMode, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(nomi::tr(nomi::StrId::HotkeyModeToggle)));
+    SendMessageW(app.cbHotkeyMode, CB_ADDSTRING, 0,
+                 reinterpret_cast<LPARAM>(nomi::tr(nomi::StrId::HotkeyModePushToTalk)));
+    SendMessageW(app.cbHotkeyMode, CB_ADDSTRING, 0,
+                 reinterpret_cast<LPARAM>(nomi::tr(nomi::StrId::HotkeyModePushToMute)));
+    int hkModeIdx = static_cast<int>(app.config.muteHotkeyMode);
+    if (hkModeIdx < 0 || hkModeIdx > 2) hkModeIdx = 0;
+    SendMessageW(app.cbHotkeyMode, CB_SETCURSEL, hkModeIdx, 0);
+
+    app.chkHotkeyChime = mkButton(ID_CHK_HOTKEY_CHIME, nomi::tr(nomi::StrId::ChkHotkeyChime),
+                                  WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX);
+    app.chkHotkeyToast = mkButton(ID_CHK_HOTKEY_TOAST, nomi::tr(nomi::StrId::ChkHotkeyToast),
+                                  WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX);
+    if (app.config.muteHotkeyChime) {
+        SendMessageW(app.chkHotkeyChime, BM_SETCHECK, BST_CHECKED, 0);
+    }
+    if (app.config.muteHotkeyToast) {
+        SendMessageW(app.chkHotkeyToast, BM_SETCHECK, BST_CHECKED, 0);
+    }
+
     // Bottom buttons
     app.btnMute = mkButton(ID_BTN_MUTE, nomi::tr(nomi::StrId::BtnMuteMic),
                            WS_CHILD | WS_VISIBLE | WS_DISABLED | WS_TABSTOP | BS_PUSHBUTTON);
@@ -3721,6 +3805,21 @@ void applyLanguageChange(AppState& app, nomi::AppLanguage newLang) {
     }
     setText(app.btnMuteHotkeyApply, nomi::StrId::BtnMuteHotkeyApply);
     setText(app.btnMuteHotkeyClear, nomi::StrId::BtnMuteHotkeyClear);
+    setText(app.lblHotkeyMode, nomi::StrId::LblHotkeyMode);
+    if (app.cbHotkeyMode) {
+        int curHkMode = static_cast<int>(SendMessageW(app.cbHotkeyMode, CB_GETCURSEL, 0, 0));
+        SendMessageW(app.cbHotkeyMode, CB_RESETCONTENT, 0, 0);
+        SendMessageW(app.cbHotkeyMode, CB_ADDSTRING, 0,
+                     reinterpret_cast<LPARAM>(nomi::tr(nomi::StrId::HotkeyModeToggle)));
+        SendMessageW(app.cbHotkeyMode, CB_ADDSTRING, 0,
+                     reinterpret_cast<LPARAM>(nomi::tr(nomi::StrId::HotkeyModePushToTalk)));
+        SendMessageW(app.cbHotkeyMode, CB_ADDSTRING, 0,
+                     reinterpret_cast<LPARAM>(nomi::tr(nomi::StrId::HotkeyModePushToMute)));
+        if (curHkMode < 0 || curHkMode > 2) curHkMode = static_cast<int>(app.config.muteHotkeyMode);
+        SendMessageW(app.cbHotkeyMode, CB_SETCURSEL, curHkMode, 0);
+    }
+    setText(app.chkHotkeyChime, nomi::StrId::ChkHotkeyChime);
+    setText(app.chkHotkeyToast, nomi::StrId::ChkHotkeyToast);
 
     // Bottom buttons
     setText(app.btnRefresh, nomi::StrId::BtnRefreshDevices);
@@ -4621,6 +4720,16 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             if (!app->quitting) {
                 app->engine.onSystemUsbOrPowerEvent();
             }
+        } else if (wParam == TIMER_HOTKEY_HOLD) {
+            if (app->quitting || !app->hotkeyHold.isHolding()) {
+                KillTimer(hwnd, TIMER_HOTKEY_HOLD);
+            } else {
+                const uint32_t heldVk = app->hotkeyHold.heldVk();
+                const bool keyStillDown =
+                    (heldVk != 0u) && ((GetAsyncKeyState(static_cast<int>(heldVk)) & 0x8000) != 0);
+                const bool connected = app->engine.getLiveMeters().connected;
+                applyHotkeyAction(*app, app->hotkeyHold.onPollTick(keyStillDown, connected));
+            }
         }
         return 0;
     }
@@ -4899,6 +5008,35 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             }
             break;
 
+        case ID_COMBO_HOTKEY_MODE:
+            if (code == CBN_SELCHANGE) {
+                int sel = static_cast<int>(SendMessageW(app->cbHotkeyMode, CB_GETCURSEL, 0, 0));
+                nomi::HotkeyMode mode = nomi::HotkeyMode::Toggle;
+                if (sel == 1) {
+                    mode = nomi::HotkeyMode::PushToTalk;
+                } else if (sel == 2) {
+                    mode = nomi::HotkeyMode::PushToMute;
+                }
+                app->config.muteHotkeyMode = mode;
+                saveConfig(*app);
+                applyHotkeyAction(*app, app->hotkeyHold.onModeChanged(mode, app->engine.getLiveMeters().connected));
+            }
+            break;
+
+        case ID_CHK_HOTKEY_CHIME:
+            if (code == BN_CLICKED) {
+                app->config.muteHotkeyChime = (SendMessageW(app->chkHotkeyChime, BM_GETCHECK, 0, 0) == BST_CHECKED);
+                saveConfig(*app);
+            }
+            break;
+
+        case ID_CHK_HOTKEY_TOAST:
+            if (code == BN_CLICKED) {
+                app->config.muteHotkeyToast = (SendMessageW(app->chkHotkeyToast, BM_GETCHECK, 0, 0) == BST_CHECKED);
+                saveConfig(*app);
+            }
+            break;
+
         case ID_CHK_TELEMETRY:
             if (code == BN_CLICKED) {
                 bool en = (SendMessageW(app->chkTelemetry, BM_GETCHECK, 0, 0) == BST_CHECKED);
@@ -5127,9 +5265,10 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
     case WM_HOTKEY: {
         if (app && !app->quitting && wParam == static_cast<WPARAM>(HOTKEY_ID_MUTE)) {
-            if (!app->engine.toggleWatchMute()) {
-                syncUiFromStatus(*app, true);
-            }
+            const nomi::LiveMeters meters = app->engine.getLiveMeters();
+            const nomi::HotkeyAction action = app->hotkeyHold.onHotkeyPressed(
+                app->config.muteHotkeyMode, app->muteHotkeyState.binding.vk, meters.connected, meters.muted);
+            applyHotkeyAction(*app, action);
         }
         return 0;
     }
@@ -5315,6 +5454,8 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             KillTimer(hwnd, TIMER_UI);
             KillTimer(hwnd, TIMER_AUDIO_DEBOUNCE);
             KillTimer(hwnd, TIMER_USB_DEBOUNCE);
+            KillTimer(hwnd, TIMER_HOTKEY_HOLD);
+            PlaySoundW(nullptr, nullptr, 0);
             app->deskAlertServer.stop();
             app->engine.setTelemetrySessionCallback(nullptr);
             app->engine.setPresenceWakeCallback(nullptr);

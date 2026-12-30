@@ -70,13 +70,18 @@ void verifyLayoutGeometry(nomi::ModePref mode, bool duplexActive,
         {"hkMute", lo.hkMute},
         {"btnMuteHotkeyApply", lo.btnMuteHotkeyApply},
         {"btnMuteHotkeyClear", lo.btnMuteHotkeyClear},
+        {"lblHotkeyMode", lo.lblHotkeyMode},
+        {"cbHotkeyMode", visualCombo(lo.cbHotkeyMode)},
+        {"chkHotkeyChime", lo.chkHotkeyChime},
+        {"chkHotkeyToast", lo.chkHotkeyToast},
         {"btnMute", lo.btnMute},
         {"btnRefresh", lo.btnRefresh},
         {"btnExportDiag", lo.btnExportDiag},
         {"btnTray", lo.btnTray},
     };
     assert(lo.hkMute.y >= lo.chkMonitor.y + lo.chkMonitor.h);
-    assert(lo.hkMute.y + lo.hkMute.h <= lo.btnMute.y);
+    assert(lo.cbHotkeyMode.y >= lo.hkMute.y + lo.hkMute.h);
+    assert(lo.cbHotkeyMode.y + nomi::kComboVisualHeight <= lo.btnMute.y);
 
     if (lo.showBanner) {
         visible.push_back({"btnSetupToggle", lo.btnSetupToggle});

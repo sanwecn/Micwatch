@@ -51,6 +51,12 @@ constexpr uint32_t kHotkeyModWin = 0x0008u;
 constexpr uint32_t kHotkeyModMask = kHotkeyModAlt | kHotkeyModCtrl | kHotkeyModShift | kHotkeyModWin;
 constexpr wchar_t kDefaultMuteHotkey[] = L"Ctrl+Shift+M";
 
+enum class HotkeyMode : uint8_t {
+    Toggle = 0,
+    PushToTalk = 1,
+    PushToMute = 2,
+};
+
 struct HotkeyBinding {
     uint32_t modifiers = 0;
     uint32_t vk = 0;
@@ -77,6 +83,9 @@ struct AppConfig {
     bool trayNoticeShown = false;
     bool flashOnDisconnect = true;
     std::wstring muteHotkey = kDefaultMuteHotkey;
+    HotkeyMode muteHotkeyMode = HotkeyMode::Toggle;
+    bool muteHotkeyChime = true;
+    bool muteHotkeyToast = true;
     bool presenceWake = true;
     bool doorSentinel = false;
     DoorSentinelAction doorSentinelAction = DoorSentinelAction::NotifyOnly;
@@ -796,6 +805,31 @@ inline int resolveBluetoothSelection(const std::vector<BtDeviceInfo>& btDevices,
     return fallback;
 }
 
+inline std::wstring hotkeyModeToString(HotkeyMode mode) {
+    switch (mode) {
+    case HotkeyMode::PushToTalk:
+        return L"push_to_talk";
+    case HotkeyMode::PushToMute:
+        return L"push_to_mute";
+    case HotkeyMode::Toggle:
+    default:
+        return L"toggle";
+    }
+}
+
+inline HotkeyMode parseHotkeyMode(const std::wstring& s) {
+    std::wstring v = detail::trimWhitespace(s);
+    if (detail::equalsInsensitive(v, L"push_to_talk") || detail::equalsInsensitive(v, L"pushtotalk") ||
+        detail::equalsInsensitive(v, L"push-to-talk") || detail::equalsInsensitive(v, L"ptt")) {
+        return HotkeyMode::PushToTalk;
+    }
+    if (detail::equalsInsensitive(v, L"push_to_mute") || detail::equalsInsensitive(v, L"pushtomute") ||
+        detail::equalsInsensitive(v, L"push-to-mute") || detail::equalsInsensitive(v, L"ptm")) {
+        return HotkeyMode::PushToMute;
+    }
+    return HotkeyMode::Toggle;
+}
+
 inline std::wstring serializeAppConfigIni(const AppConfig& cfg) {
     std::wstring out;
     out.reserve(512);
@@ -824,6 +858,9 @@ inline std::wstring serializeAppConfigIni(const AppConfig& cfg) {
     appendLine(L"tray_notice_shown", cfg.trayNoticeShown ? L"1" : L"0");
     appendLine(L"flash_on_disconnect", cfg.flashOnDisconnect ? L"1" : L"0");
     appendLine(L"mute_hotkey", cfg.muteHotkey);
+    appendLine(L"mute_hotkey_mode", hotkeyModeToString(cfg.muteHotkeyMode));
+    appendLine(L"mute_hotkey_chime", cfg.muteHotkeyChime ? L"1" : L"0");
+    appendLine(L"mute_hotkey_toast", cfg.muteHotkeyToast ? L"1" : L"0");
     appendLine(L"presence_wake", cfg.presenceWake ? L"1" : L"0");
     appendLine(L"door_sentinel", cfg.doorSentinel ? L"1" : L"0");
     appendLine(L"door_sentinel_action", doorSentinelActionToString(cfg.doorSentinelAction));
@@ -921,6 +958,12 @@ inline AppConfig parseAppConfigIni(const std::wstring& content) {
             cfg.flashOnDisconnect = parseBoolOrDefault(val, true);
         } else if (detail::equalsInsensitive(key, L"mute_hotkey")) {
             cfg.muteHotkey = parseHotkeyOrDefault(val, kDefaultMuteHotkey);
+        } else if (detail::equalsInsensitive(key, L"mute_hotkey_mode")) {
+            cfg.muteHotkeyMode = parseHotkeyMode(val);
+        } else if (detail::equalsInsensitive(key, L"mute_hotkey_chime")) {
+            cfg.muteHotkeyChime = parseBoolOrDefault(val, true);
+        } else if (detail::equalsInsensitive(key, L"mute_hotkey_toast")) {
+            cfg.muteHotkeyToast = parseBoolOrDefault(val, true);
         } else if (detail::equalsInsensitive(key, L"presence_wake")) {
             cfg.presenceWake = parseBoolOrDefault(val, true);
         } else if (detail::equalsInsensitive(key, L"door_sentinel")) {

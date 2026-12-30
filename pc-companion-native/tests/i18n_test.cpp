@@ -223,6 +223,13 @@ void testDualLanguageFormatters() {
     assert(nomi::formatTrayMuteMenuLabel(true, L"Ctrl+Win+M", nomi::ResolvedLanguage::Chinese) ==
            L"取消静音\tCtrl+Win+M");
 
+    assert(std::wstring(nomi::tr(nomi::StrId::HotkeyModePushToTalk, nomi::ResolvedLanguage::English)) ==
+           L"Push-to-Talk");
+    assert(std::wstring(nomi::tr(nomi::StrId::HotkeyModePushToMute, nomi::ResolvedLanguage::English)) ==
+           L"Push-to-Mute");
+    assert(std::wstring(nomi::tr(nomi::StrId::HotkeyModePushToTalk, nomi::ResolvedLanguage::Chinese)) == L"按住说话");
+    assert(std::wstring(nomi::tr(nomi::StrId::HotkeyModePushToMute, nomi::ResolvedLanguage::Chinese)) == L"按住静音");
+
     std::printf("[PASS] dual-language English and Chinese formatters\n");
 }
 

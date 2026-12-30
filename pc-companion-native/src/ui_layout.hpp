@@ -153,6 +153,10 @@ struct WindowLayout {
     UiRect hkMute;
     UiRect btnMuteHotkeyApply;
     UiRect btnMuteHotkeyClear;
+    UiRect lblHotkeyMode;
+    UiRect cbHotkeyMode;
+    UiRect chkHotkeyChime;
+    UiRect chkHotkeyToast;
 
     UiRect btnMute;
     UiRect btnRefresh;
@@ -307,19 +311,19 @@ inline WindowLayout computeWindowLayout(ModePref mode, bool duplexActive,
     lo.lblModeTitle = {18, y + 3, 226, 20};
     lo.lblLanguage = {250, y + 3, 72, 20};
     lo.cbLanguage = {326, y, 140, 120};
-    y += 28;
+    y += 26;
     lo.rbAuto = {16, y, 56, 22};
     lo.rbUsb = {74, y, 86, 22};
     lo.rbWifi = {162, y, 114, 22};
     lo.rbWifiMic = {278, y, 96, 22};
     lo.rbBt = {376, y, 94, 22};
-    y += 28;
+    y += 25;
 
     // Bluetooth device row (Bluetooth mode only)
     if (lo.showBt) {
         lo.lblBt = {18, y + 4, 96, 20};
         lo.cbBt = {118, y, 348, 200};
-        y += 38;
+        y += 34;
     }
 
     // Wi-Fi settings rows (Wi-Fi / Wi-Fi Mic / Auto)
@@ -329,11 +333,11 @@ inline WindowLayout computeWindowLayout(ModePref mode, bool duplexActive,
         lo.lblWifiPort = {268, y + 4, 36, 20};
         lo.edWifiPort = {306, y, 68, 24};
         lo.btnWifiApply = {382, y, 84, 24};
-        y += 30;
+        y += 27;
 
         lo.lblWifiBind = {18, y + 4, 96, 20};
         lo.cbWifiBind = {118, y, 348, 200};
-        y += 30;
+        y += 27;
 
         if (lo.showWifiPairedControls) {
             lo.lblWifiPair = {18, y + 4, 72, 20};
@@ -346,7 +350,7 @@ inline WindowLayout computeWindowLayout(ModePref mode, bool duplexActive,
             lo.btnWifiPairRefresh = {274, y, 92, 24};
             lo.btnWifiPairConfirm = {374, y, 92, 24};
         }
-        y += 30;
+        y += 27;
 
         if (lo.showWifiMismatch) {
             lo.wifiMismatchStrip = {18, y, 448, 30};
@@ -357,11 +361,11 @@ inline WindowLayout computeWindowLayout(ModePref mode, bool duplexActive,
 
     // Audio settings section
     lo.lblAudioTitle = {18, y, 440, 20};
-    y += 24;
+    y += 22;
 
     lo.lblOut = {18, y + 4, 96, 20};
     lo.cbOut = {118, y, 348, 240};
-    y += 30;
+    y += 27;
 
     if (lo.showLoopDevice) {
         lo.lblLoop = {18, y + 4, 96, 20};
@@ -371,25 +375,23 @@ inline WindowLayout computeWindowLayout(ModePref mode, bool duplexActive,
 
     lo.lblBufferPreset = {18, y + 4, 96, 20};
     lo.cbBufferPreset = {118, y, 348, 160};
-    y += 30;
+    y += 27;
 
     lo.lblNoiseSupp = {18, y + 4, 96, 20};
     lo.cbNoiseSupp = {118, y, 348, 160};
-    y += 30;
+    y += 27;
 
     lo.lblMic = {18, y + 4, 96, 20};
     lo.slMic = {118, y, 285, 26};
     lo.lblMicVal = {410, y + 4, 56, 20};
-    y += 30;
+    y += 28;
 
     if (lo.showSpeaker) {
         lo.lblSpk = {18, y + 4, 96, 20};
         lo.slSpk = {118, y, 285, 26};
         lo.lblSpkVal = {410, y + 4, 56, 20};
-        y += 30;
+        y += 28;
     }
-
-    y += 2;
 
     if (lo.showSpeaker) {
         lo.chkEcho = {18, y, 150, 22};
@@ -399,17 +401,23 @@ inline WindowLayout computeWindowLayout(ModePref mode, bool duplexActive,
         lo.chkAutostart = {18, y, 152, 22};
         lo.chkMonitor = {188, y, 210, 22};
     }
-    y += 26;
+    y += 24;
 
     lo.chkPresenceWake = {18, y, 214, 22};
     lo.chkTelemetry = {244, y, 222, 22};
-    y += 26;
+    y += 24;
 
     lo.lblMuteHotkey = {18, y + 2, 96, 20};
     lo.hkMute = {118, y, 186, 24};
     lo.btnMuteHotkeyApply = {312, y, 74, 24};
     lo.btnMuteHotkeyClear = {392, y, 74, 24};
-    y += 28;
+    y += 26;
+
+    lo.lblHotkeyMode = {18, y + 3, 96, 20};
+    lo.cbHotkeyMode = {118, y, 134, 120};
+    lo.chkHotkeyChime = {260, y + 1, 98, 22};
+    lo.chkHotkeyToast = {362, y + 1, 108, 22};
+    y += 26;
 
     lo.btnMute = {18, y, 104, 32};
     lo.btnRefresh = {132, y, 104, 32};

@@ -4,6 +4,7 @@
 //   g++ -std=c++20 -O2 -Wall -Wextra -Werror pc-companion-native/tests/config_helpers_test.cpp -o /tmp/config_helpers_test && /tmp/config_helpers_test
 
 #include "../src/config.hpp"
+#include "../src/hotkey_policy.hpp"
 
 #include <cassert>
 #include <cstdio>
@@ -128,6 +129,9 @@ void testSerializeAndParseRoundTrip() {
     cfg.trayNoticeShown = true;
     cfg.flashOnDisconnect = false;
     cfg.muteHotkey = L"Alt+F9";
+    cfg.muteHotkeyMode = nomi::HotkeyMode::PushToTalk;
+    cfg.muteHotkeyChime = false;
+    cfg.muteHotkeyToast = false;
     cfg.presenceWake = false;
     cfg.telemetryEnabled = true;
     cfg.telemetryWorkspaceId = L"99e359e4-4724-4360-bb4c-0edc1726944e";
@@ -146,6 +150,9 @@ void testSerializeAndParseRoundTrip() {
     assert(ini.find(L"tray_notice_shown=1\r\n") != std::wstring::npos);
     assert(ini.find(L"flash_on_disconnect=0\r\n") != std::wstring::npos);
     assert(ini.find(L"mute_hotkey=Alt+F9\r\n") != std::wstring::npos);
+    assert(ini.find(L"mute_hotkey_mode=push_to_talk\r\n") != std::wstring::npos);
+    assert(ini.find(L"mute_hotkey_chime=0\r\n") != std::wstring::npos);
+    assert(ini.find(L"mute_hotkey_toast=0\r\n") != std::wstring::npos);
     assert(ini.find(L"presence_wake=0\r\n") != std::wstring::npos);
     assert(ini.find(L"telemetry_enabled=1\r\n") != std::wstring::npos);
     assert(ini.find(L"telemetry_workspace_id=99e359e4-4724-4360-bb4c-0edc1726944e\r\n") != std::wstring::npos);
@@ -168,6 +175,9 @@ void testSerializeAndParseRoundTrip() {
     assert(parsed.trayNoticeShown == cfg.trayNoticeShown);
     assert(parsed.flashOnDisconnect == cfg.flashOnDisconnect);
     assert(parsed.muteHotkey == cfg.muteHotkey);
+    assert(parsed.muteHotkeyMode == cfg.muteHotkeyMode);
+    assert(parsed.muteHotkeyChime == cfg.muteHotkeyChime);
+    assert(parsed.muteHotkeyToast == cfg.muteHotkeyToast);
     assert(parsed.presenceWake == cfg.presenceWake);
     assert(parsed.telemetryEnabled == cfg.telemetryEnabled);
     assert(parsed.telemetryWorkspaceId == cfg.telemetryWorkspaceId);
@@ -198,6 +208,9 @@ void testSerializeAndParseRoundTrip() {
     assert(defParsed.echoInterlock == true);
     assert(defParsed.trayNoticeShown == false);
     assert(defParsed.flashOnDisconnect == true);
+    assert(defParsed.muteHotkeyMode == nomi::HotkeyMode::Toggle);
+    assert(defParsed.muteHotkeyChime == true);
+    assert(defParsed.muteHotkeyToast == true);
     assert(defParsed.muteHotkey == nomi::kDefaultMuteHotkey);
     assert(defParsed.presenceWake == true);
     assert(defParsed.telemetryEnabled == false);
@@ -646,6 +659,144 @@ void testWin32SaveAndLoadAppConfig() {
 }
 #endif
 
+void testHotkeyModeConfigAndHoldController() {
+    // 1. HotkeyMode serialization & parsing (including aliases and invalid fallback)
+    assert(nomi::hotkeyModeToString(nomi::HotkeyMode::Toggle) == L"toggle");
+    assert(nomi::hotkeyModeToString(nomi::HotkeyMode::PushToTalk) == L"push_to_talk");
+    assert(nomi::hotkeyModeToString(nomi::HotkeyMode::PushToMute) == L"push_to_mute");
+
+    assert(nomi::parseHotkeyMode(L"toggle") == nomi::HotkeyMode::Toggle);
+    assert(nomi::parseHotkeyMode(L"PUSH_TO_TALK") == nomi::HotkeyMode::PushToTalk);
+    assert(nomi::parseHotkeyMode(L"ptt") == nomi::HotkeyMode::PushToTalk);
+    assert(nomi::parseHotkeyMode(L"push-to-talk") == nomi::HotkeyMode::PushToTalk);
+    assert(nomi::parseHotkeyMode(L"push_to_mute") == nomi::HotkeyMode::PushToMute);
+    assert(nomi::parseHotkeyMode(L"PTM") == nomi::HotkeyMode::PushToMute);
+    assert(nomi::parseHotkeyMode(L"unknown_mode") == nomi::HotkeyMode::Toggle);
+
+    // 2. INI default fallback when keys are missing or invalid
+    {
+        const std::wstring legacyIni = L"[Settings]\r\nmode=usb\r\n";
+        nomi::AppConfig parsed = nomi::parseAppConfigIni(legacyIni);
+        assert(parsed.muteHotkeyMode == nomi::HotkeyMode::Toggle);
+        assert(parsed.muteHotkeyChime == true);
+        assert(parsed.muteHotkeyToast == true);
+    }
+    {
+        const std::wstring badIni =
+            L"[Settings]\r\nmute_hotkey_mode=bogus\r\nmute_hotkey_chime=maybe\r\nmute_hotkey_toast=nope\r\n";
+        nomi::AppConfig parsed = nomi::parseAppConfigIni(badIni);
+        assert(parsed.muteHotkeyMode == nomi::HotkeyMode::Toggle);
+        assert(parsed.muteHotkeyChime == true);
+        assert(parsed.muteHotkeyToast == true);
+    }
+    {
+        const std::wstring ptmIni =
+            L"[Settings]\r\nmute_hotkey_mode=push_to_mute\r\nmute_hotkey_chime=0\r\nmute_hotkey_toast=1\r\n";
+        nomi::AppConfig parsed = nomi::parseAppConfigIni(ptmIni);
+        assert(parsed.muteHotkeyMode == nomi::HotkeyMode::PushToMute);
+        assert(parsed.muteHotkeyChime == false);
+        assert(parsed.muteHotkeyToast == true);
+    }
+
+    // 3. HotkeyHoldController: Toggle mode
+    {
+        nomi::HotkeyHoldController ctl;
+        auto a1 = ctl.onHotkeyPressed(nomi::HotkeyMode::Toggle, 'M', true, false);
+        assert(a1.hasTargetMute && a1.targetMuted == true);
+        assert(!a1.startHoldTimer && !a1.stopHoldTimer);
+        assert(a1.playChime && a1.allowTrayToast);
+        assert(!ctl.isHolding());
+
+        auto a2 = ctl.onHotkeyPressed(nomi::HotkeyMode::Toggle, 'M', true, true);
+        assert(a2.hasTargetMute && a2.targetMuted == false);
+        assert(a2.playChime && a2.allowTrayToast);
+
+        // Disconnected press does nothing
+        auto a3 = ctl.onHotkeyPressed(nomi::HotkeyMode::Toggle, 'M', false, false);
+        assert(!a3.hasTargetMute && !a3.startHoldTimer && !a3.playChime && !a3.allowTrayToast);
+    }
+
+    // 4. HotkeyHoldController: PushToTalk press -> hold -> release
+    {
+        nomi::HotkeyHoldController ctl;
+        auto press = ctl.onHotkeyPressed(nomi::HotkeyMode::PushToTalk, 'M', true, true);
+        assert(press.hasTargetMute && press.targetMuted == false);
+        assert(press.startHoldTimer && !press.stopHoldTimer);
+        assert(press.playChime && !press.allowTrayToast);
+        assert(ctl.isHolding() && ctl.heldVk() == 'M');
+
+        // Duplicate press while held is a no-op
+        auto dup = ctl.onHotkeyPressed(nomi::HotkeyMode::PushToTalk, 'M', true, false);
+        assert(!dup.hasTargetMute && !dup.startHoldTimer && !dup.playChime);
+        assert(ctl.isHolding());
+
+        // Poll while key is still held
+        auto hold = ctl.onPollTick(true, true);
+        assert(!hold.hasTargetMute && !hold.stopHoldTimer);
+        assert(ctl.isHolding());
+
+        // Poll when key is released -> restores resting muted state, stops timer, suppresses tray toast
+        auto rel = ctl.onPollTick(false, true);
+        assert(rel.hasTargetMute && rel.targetMuted == true);
+        assert(rel.stopHoldTimer && !rel.startHoldTimer);
+        assert(rel.playChime && !rel.allowTrayToast);
+        assert(!ctl.isHolding() && ctl.heldVk() == 0u);
+    }
+
+    // 5. HotkeyHoldController: PushToMute press -> hold -> release
+    {
+        nomi::HotkeyHoldController ctl;
+        auto press = ctl.onHotkeyPressed(nomi::HotkeyMode::PushToMute, 'M', true, false);
+        assert(press.hasTargetMute && press.targetMuted == true);
+        assert(press.startHoldTimer && !press.stopHoldTimer);
+        assert(press.playChime && !press.allowTrayToast);
+        assert(ctl.isHolding());
+
+        auto rel = ctl.onPollTick(false, true);
+        assert(rel.hasTargetMute && rel.targetMuted == false);
+        assert(rel.stopHoldTimer && rel.playChime && !rel.allowTrayToast);
+        assert(!ctl.isHolding());
+    }
+
+    // 6. Edge cases: disconnect, mode change, binding change, and shutdown while holding
+    {
+        nomi::HotkeyHoldController ctl;
+        ctl.onHotkeyPressed(nomi::HotkeyMode::PushToTalk, 'M', true, true);
+        assert(ctl.isHolding());
+        auto disc = ctl.onDisconnected();
+        assert(disc.stopHoldTimer && !disc.hasTargetMute);
+        assert(!ctl.isHolding());
+
+        ctl.onHotkeyPressed(nomi::HotkeyMode::PushToTalk, 'M', true, true);
+        auto modeChg = ctl.onModeChanged(nomi::HotkeyMode::Toggle, true);
+        assert(modeChg.stopHoldTimer && modeChg.hasTargetMute && modeChg.targetMuted == true);
+        assert(!ctl.isHolding());
+
+        ctl.onHotkeyPressed(nomi::HotkeyMode::PushToMute, 'M', true, false);
+        auto bindChg = ctl.onBindingChanged(true);
+        assert(bindChg.stopHoldTimer && bindChg.hasTargetMute && bindChg.targetMuted == false);
+        assert(!ctl.isHolding());
+
+        ctl.onHotkeyPressed(nomi::HotkeyMode::PushToMute, 'M', true, false);
+        auto shut = ctl.onShutdown();
+        assert(shut.stopHoldTimer && !shut.hasTargetMute);
+        assert(!ctl.isHolding());
+    }
+
+    // 7. In-memory WAV chime synthesis
+    {
+        auto mutedWav = nomi::buildMuteChimeWav(true);
+        auto unmutedWav = nomi::buildMuteChimeWav(false);
+        assert(mutedWav.size() > 44u);
+        assert(mutedWav.size() == unmutedWav.size());
+        assert(mutedWav[0] == 'R' && mutedWav[1] == 'I' && mutedWav[2] == 'F' && mutedWav[3] == 'F');
+        assert(mutedWav[8] == 'W' && mutedWav[9] == 'A' && mutedWav[10] == 'V' && mutedWav[11] == 'E');
+        assert(mutedWav != unmutedWav);
+    }
+
+    std::printf("[PASS] hotkeyModeConfigAndHoldController\n");
+}
+
 } // namespace
 
 int main() {
@@ -660,6 +811,7 @@ int main() {
     testSerializeSanitizesNewlinesAndClampsGains();
     testMuteHotkeyParsingAndFormatting();
     testNoiseSuppressionConfigAndLegacyMigration();
+    testHotkeyModeConfigAndHoldController();
 #ifdef _WIN32
     testWin32SaveAndLoadAppConfig();
 #endif

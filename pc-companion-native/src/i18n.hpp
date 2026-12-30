@@ -272,6 +272,16 @@ enum class StrId : size_t {
     CueMuteHotkey,
     BtnMuteHotkeyApply,
     BtnMuteHotkeyClear,
+    LblHotkeyMode,
+    HotkeyModeToggle,
+    HotkeyModePushToTalk,
+    HotkeyModePushToMute,
+    ChkHotkeyChime,
+    ChkHotkeyToast,
+    TrayMuteMutedTitle,
+    TrayMuteMutedBody,
+    TrayMuteUnmutedTitle,
+    TrayMuteUnmutedBody,
 
     // Bottom action buttons
     BtnMuteMic,
@@ -577,6 +587,16 @@ inline constexpr StrEntry kStrTable[static_cast<size_t>(StrId::Count)] = {
     {L"Press shortcut...", L"按下快捷键..."},
     {L"Apply", L"应用"},
     {L"Clear", L"清除"},
+    {L"Hotkey Mode:", L"按键模式:"},
+    {L"Toggle", L"切换静音"},
+    {L"Push-to-Talk", L"按住说话"},
+    {L"Push-to-Mute", L"按住静音"},
+    {L"Mute chime", L"提示音"},
+    {L"Tray notice", L"托盘通知"},
+    {L"Microphone Muted", L"麦克风已静音"},
+    {L"Watch microphone muted via hotkey.", L"已通过快捷键静音手表麦克风。"},
+    {L"Microphone Live", L"麦克风已开启"},
+    {L"Watch microphone unmuted via hotkey.", L"已通过快捷键恢复手表麦克风收音。"},
 
     // Bottom action buttons
     {L"Mute Mic", L"静音麦克风"},

@@ -141,7 +141,8 @@ try {
         "-luser32",
         "-ladvapi32",
         "-lbcrypt",
-        "-lcrypt32"
+        "-lcrypt32",
+        "-lwinmm"
     )
 
     & $Clang @Flags
