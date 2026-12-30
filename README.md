@@ -5,205 +5,274 @@
 <h1 align="center">Micwatch</h1>
 
 <p align="center">
-  <strong>把小米手表（Mi Watch / Wear OS）变成 Windows 四模超低延迟麦克风 & 桌搭双皮肤伴侣（NOMI / Bloub 云朵）</strong>
+  <strong>Turn a Mi Watch / Wear OS smartwatch into an ultra-low-latency 4-mode Windows microphone &amp; dual-skin desk companion (NOMI / Bloub Cloud)</strong>
 </p>
 
 <p align="center">
   <a href="https://github.com/sanwecn/Micwatch/releases/latest">
-    <img src="https://img.shields.io/badge/Release-v1.6.0%20(APK%20%2B%20EXE)-111827?style=flat-square&logo=github" alt="Latest Release" />
+    <img src="https://img.shields.io/github/v/release/sanwecn/Micwatch?style=flat-square&logo=github&label=Release&color=111827" alt="Latest Release" />
   </a>
-  <img src="https://img.shields.io/badge/PC%20Companion-593%20KB%20Native%20C%2B%2B20-0f172a?style=flat-square" alt="593 KB Native C++20" />
+  <img src="https://img.shields.io/badge/PC%20Companion-Native%20C%2B%2B20-0f172a?style=flat-square" alt="Native C++20 PC Companion" />
   <img src="https://img.shields.io/badge/Wear%20OS-NOMI%20%26%20Bloub%20Cloud-1f87fc?style=flat-square" alt="Wear OS Dual Skins" />
   <img src="https://img.shields.io/badge/Coding%20by-Antigravity-000000?style=flat-square&logo=google" alt="Coding by Antigravity" />
   <img src="https://img.shields.io/badge/License-MIT-334155?style=flat-square" alt="MIT License" />
 </p>
 
+<p align="center">
+  <strong>English</strong> | <a href="README.zh-CN.md">简体中文</a>
+</p>
+
 ---
 
-## 实机界面预览
+## Hardware & UI Preview
 
 <table>
   <tr>
     <td align="center" width="28%">
       <img src="docs/images/watch-cloud.png" alt="Mi Watch Bloub Cloud Skin" width="210" /><br />
-      <sub><strong>Bloub 云朵皮肤（实屏 368×448）</strong><br />源自 <a href="https://github.com/meowsora/bloub">meowsora/bloub</a> <code>cloud</code> 轮廓：深色蓝云 <code>#1F87FC</code> + 3D 切平面白眼 + 软弹呼吸与拾音光环</sub>
+      <sub><strong>Bloub Cloud Skin (368×448 AMOLED)</strong><br />Inspired by <a href="https://github.com/meowsora/bloub">meowsora/bloub</a> <code>cloud</code> contour: deep blue <code>#1F87FC</code> + 3D tangent-plane eyes + squash-and-stretch breathing &amp; pickup halo</sub>
     </td>
     <td align="center" width="28%">
       <img src="docs/images/watch-nomi.png" alt="Mi Watch Restrained NOMI Companion" width="210" /><br />
-      <sub><strong>原版 NOMI 皮肤（实屏 368×448）</strong><br />纯黑无边框单色伴侣：静默纯净可爱，高于环境噪底时边缘浮现极细单色微波动光环</sub>
+      <sub><strong>Classic NOMI Skin (368×448 AMOLED)</strong><br />Pure-black frameless monochrome companion: calm when idle, revealing a subtle reactive edge halo only when real audio rises above the noise floor</sub>
     </td>
     <td align="center" width="44%">
       <img src="docs/images/pc-companion.png" alt="Native C++20 PC Companion" width="360" /><br />
-      <sub><strong>原生 C++20 Windows 伴侣（593 KB 单文件）</strong><br />PerMonitorV2 深色 GDI+ 面板 · 四模自适应折叠 · <code>IMMNotificationClient</code> 热插拔 · Wi-Fi AES-256-GCM 加密 · 防啸叫门控 · 托盘/最小化零唤醒</sub>
+      <sub><strong>Native C++20 Windows Companion (Single-File EXE)</strong><br />PerMonitorV2 dark GDI+ panel · 4-mode adaptive layout · <code>IMMNotificationClient</code> hotplug · Wi-Fi AES-256-GCM · Watch Lab sensors &amp; EQ · zero-wake tray/minimized idle</sub>
     </td>
   </tr>
 </table>
 
 ---
 
-## 一键下载预编译包（免编译）
+## Quick Download (Prebuilt Release)
 
-前往 **[GitHub Releases v1.6.0](https://github.com/sanwecn/Micwatch/releases/tag/v1.6.0)** 直接下载预编译双端安装包（含 `SHA256SUMS.txt` 校验），或按文末说明一键从源码编译：
+Download the latest prebuilt Windows executable and Wear OS APK (verified with `SHA256SUMS.txt` and SLSA provenance) from **[GitHub Releases (Latest)](https://github.com/sanwecn/Micwatch/releases/latest)**, or build from source using the instructions below.
 
-> **v1.6.0 协议安全升级提示**：本版本将 USB 通道升级为带 `SO_PEERCRED` UID 鉴权的抽象本地套接字（`localabstract:nomi_watchmic_usb`），并将 Wi-Fi UDP 升级为双向认证 + HKDF-SHA256 + 逐包 AES-256-GCM 加密传输。**请同步更新手表端 APK 与 Windows 客户端**；首次使用 Wi-Fi 模式前，支持以下两种方式完成 256-bit Wi-Fi 密钥配对（双端均支持在界面查看密钥指纹、轮换密钥或取消配对）：
-> 1. **免 ADB 6 位配对码配对**：在 Windows 客户端切至 Wi-Fi 模式查看/输入 6 位配对码，并在手表端选择 Wi-Fi 模式后于配对键盘输入相同 6 位码，双端本地通过 PBKDF2-HMAC-SHA256 派生一致的 256-bit 加密密钥并立即开始局域网直连。
-> 2. **USB 一次插线自动同步**：将手表插一次 USB 底座连接，即可通过安全通道自动同步随机 256-bit Wi-Fi 密钥，后续切至 Wi-Fi 无需手动输入配对码。
+> **Encrypted Transport & Wi-Fi Pairing (v1.7.0+)**: The USB bridge uses an abstract local socket (`localabstract:nomi_watchmic_usb`) with `SO_PEERCRED` UID authentication, and Wi-Fi UDP uses mutual authentication + HKDF-SHA256 + per-packet AES-256-GCM encryption. **Keep the watch APK and Windows companion updated together.** Before using Wi-Fi mode for the first time, pair your 256-bit Wi-Fi key using either method (both apps let you inspect the key fingerprint, rotate keys, or unpair):
+> 1. **ADB-Free 6-Digit Pairing Code**: Switch the Windows companion to Wi-Fi mode to view or enter a 6-digit code, then enter the same code on the watch's Wi-Fi pairing keypad. Both sides derive the matching 256-bit key locally via PBKDF2-HMAC-SHA256 and connect over LAN immediately.
+> 2. **One-Time USB Auto-Sync**: Dock the watch over USB once to automatically sync a random 256-bit Wi-Fi key over the authenticated USB channel—no manual code entry needed afterward.
 
-- **`NomiWatchMic.exe`**（`593 KB`）：Windows 原生 C++20 单文件绿软，无需 Python / 运行库，双击即用（支持 `--minimized` 静默托盘自启、PerMonitorV2 高分屏深色界面、WASAPI 设备热插拔、Wi-Fi AES-256-GCM 加密与 DPAPI 密钥管理、三档缓冲预设与丢帧统计、本机试音监听、防啸叫门控与一键导出诊断报告）。
-- **`NomiWatchMic.apk`**（`84.5 KB`）：小米手表 / Wear OS (API 26+) 安装包，内置 **NOMI** 与 **Bloub 云朵** 双皮肤、圆/方表盘适配、手势提示与错误恢复覆盖层、USB 抽象套接字鉴权、Wi-Fi AES-256-GCM 加密与 Keystore 密钥存储、无线省电门控及「仅 USB 底座 / 用户设置常亮」策略。将 `NomiWatchMic.apk` 放在 `NomiWatchMic.exe` 同目录（或点击弹窗选择 APK）后，插上 USB 底座即可在 Windows 伴侣顶部引导栏点击 **「安装手表端」** 一键完成安装、授予录音权限并启动，也支持手动执行 `adb install -r NomiWatchMic.apk`。
+- **`NomiWatchMic.exe`**: Standalone native C++20 Windows executable—no Python or external runtime required. Supports `--minimized` silent tray launch, `--alert` CLI desk notifications, PerMonitorV2 high-DPI dark/High Contrast UI, Auto/English/Chinese language switching, WASAPI hotplug, VB-Cable Quick Fix, Global Mute Hotkey, Room Auto-EQ, Presence Display Wake, Barometer Door Sentinel, live hardware sensor telemetry, Wi-Fi AES-256-GCM encryption with DPAPI key storage, RNNoise AI denoising, local speaker monitor, feedback-loop guard, and one-click diagnostic export.
+- **`NomiWatchMic.apk`**: Standalone Mi Watch / Wear OS (API 26+) watch app featuring **NOMI** and **Bloub Cloud** dual skins, square/round watch face adaptation, Auto/English/Chinese localization, ambient-light presence detection, barometric door-pulse detection, acoustic Room Auto-EQ sweep playback, gesture hints and recovery overlay, USB abstract-socket UID auth, Wi-Fi AES-256-GCM encryption with Android Keystore storage, wireless power gating, and a leak-free keep-screen-on policy. Place `NomiWatchMic.apk` next to `NomiWatchMic.exe` (or browse to it), connect the watch via USB dock, and click **Install Watch App** in the top setup banner for one-click install, `RECORD_AUDIO` permission grant, and launch—or install manually with `adb install -r NomiWatchMic.apk`.
 
-### 首次运行前置条件（Windows）
-- **虚拟声卡 VB-Cable（必需）**：下载并安装免费的 [VB-Cable](https://vb-audio.com/Cable/)（解压后以管理员身份运行 `VBCABLE_Setup_x64.exe`），用于将手表拾音安全路由为系统虚拟麦克风 **`CABLE Output (VB-Audio Virtual Cable)`**。未安装时，`NomiWatchMic.exe` 会自动暂停扬声器输出以防止啸叫，并在主窗口顶部提供一键下载与重新检测引导。
-- **Android Platform-Tools / `adb.exe`（仅 USB 有线模式、USB 自动同步密钥与安装 APK 需要）**：如使用 USB 有线直连、通过 USB 自动同步 Wi-Fi 密钥或 `adb install` 安装手表端 APK，请安装 [Android Platform-Tools](https://developer.android.com/tools/releases/platform-tools)（或执行 `winget install Google.PlatformTools`）。仅使用 Wi-Fi（通过 6 位配对码配对）或蓝牙模式时无需安装 ADB。
+### First-Run Prerequisites (Windows)
+- **VB-Cable Virtual Audio Driver (Required)**: Download and install the free [VB-Cable](https://vb-audio.com/Cable/) (extract and run `VBCABLE_Setup_x64.exe` as Administrator) so Micwatch can route watch audio cleanly into the system virtual microphone **`CABLE Output (VB-Audio Virtual Cable)`**. If VB-Cable is missing, muted, or disabled, `NomiWatchMic.exe` automatically pauses speaker output to prevent feedback loops and surfaces a guided setup banner with **Quick Fix** and re-check actions.
+- **Android Platform-Tools / `adb.exe` (Only for USB mode, USB key auto-sync, and APK install)**: Install [Android Platform-Tools](https://developer.android.com/tools/releases/platform-tools) (or run `winget install Google.PlatformTools`) if you plan to use USB wired mode, USB Wi-Fi key sync, or ADB APK installation. Wi-Fi mode (via 6-digit pairing code) and Bluetooth mode do not require ADB.
 
 ---
 
-## 系统架构
+## System Architecture
 
 ```mermaid
 flowchart LR
-    subgraph Watch["小米手表 · Wear OS (368×448 AMOLED)"]
-        MIC["MEMS 麦 (URGENT_AUDIO 提权)<br/>动态80Hz HPF + 单遍AGC + 电量广播缓存"]
-        SPK["手表扬声器 (低延迟 AudioTrack)<br/>16kHz UDP 乱序丢弃"]
-        NOMI["双皮肤引擎 (NOMI / Bloub 云朵)<br/>纯黑 AMOLED · 3D 切平面眼球 · 皮肤记忆 · 画布自愈"]
+    subgraph Watch["Mi Watch · Wear OS (368×448 AMOLED)"]
+        MIC["MEMS Mic (URGENT_AUDIO)<br/>80Hz HPF + Single-Pass AGC + Battery Cache"]
+        SPK["Watch Speaker (Low-Latency AudioTrack)<br/>16kHz UDP Reorder Drop + 0.6s EQ Sweep"]
+        SENS["Sensors &amp; Dual Skins (NOMI / Bloub Cloud)<br/>Ambient Light Wake · Barometer Door · Desk Alerts"]
     end
 
-    subgraph Link["四模零开销安全链路"]
-        USB["USB 48kHz · 10ms<br/>localabstract:nomi_watchmic_usb (UID鉴权 · 0子进程)"]
-        WIFI["Wi-Fi 16kHz 双向 / 无外放纯麦<br/>UDP AES-256-GCM + HKDF-SHA256 + DTX心跳"]
-        BT["蓝牙 SPP 纯麦<br/>非阻塞并发探测 + 通道缓存"]
+    subgraph Link["4-Mode Zero-Overhead Secure Links"]
+        USB["USB 48kHz · 10ms<br/>localabstract:nomi_watchmic_usb (UID Auth · 0 Subprocesses)"]
+        WIFI["Wi-Fi 16kHz Duplex / Mic-Only<br/>UDP AES-256-GCM + HKDF-SHA256 + DTX Heartbeat"]
+        BT["Bluetooth SPP Mic-Only<br/>Non-Blocking Concurrent Probe + Channel Cache"]
     end
 
-    subgraph PC["Windows 原生 C++20 伴侣 (593 KB)"]
-        PI["无锁环形缓冲 + ±0.15% PI 晶振漂移重采样<br/>config.ini 持久化 · System32 安全加载"]
-        WASAPI["双路事件驱动 Pro Audio WASAPI<br/>(仅 Wi-Fi 双向按需开启 Loopback)"]
-        VBC["VB-Cable 虚拟麦克风<br/>(CABLE Output) · 零泄漏 GDI 托盘"]
+    subgraph PC["Windows Native C++20 Companion"]
+        DSP["Lock-Free Ring Buffer + ±0.15% PI Resampler<br/>4-Band Room Auto-EQ · Optional RNNoise · Global Mute"]
+        WASAPI["Event-Driven Pro Audio WASAPI<br/>(Loopback Enabled Only in Wi-Fi Duplex)"]
+        VBC["VB-Cable Virtual Mic (CABLE Output)<br/>Quick Fix · Named Pipe Desk Alerts · Telemetry Strip"]
     end
 
     MIC --> USB & WIFI & BT
-    MIC -. "AGC 前超噪底平滑能量" .-> NOMI
-    USB & WIFI & BT --> PI --> WASAPI --> VBC
-    WASAPI -- "仅 Wi-Fi 项链双向模式回传" --> WIFI --> SPK
-    SPK -. "Wi-Fi 双向外放能量" .-> NOMI
+    MIC -. "Pre-AGC Smooth Energy" .-> SENS
+    SENS -. "Light / Barometer / Battery" .-> USB & WIFI & BT
+    USB & WIFI & BT --> DSP --> WASAPI --> VBC
+    WASAPI -- "Wi-Fi Duplex Downlink Only" --> WIFI --> SPK
+    SPK -. "Downlink Energy" .-> SENS
 ```
 
 ---
 
-## 核心特性
+## Core Features
 
-### 1. 四种连接模式
-- **USB 麦克风（48kHz · 10ms 帧 · 超低延迟）**：插上 USB 充电底座打开 App 自动进入；电脑端直连 ADB 协议端口 `127.0.0.1:5037`（`host:track-devices` 事件推送 + `localabstract:nomi_watchmic_usb` 抽象套接字音频直通），手表端通过 `SO_PEERCRED` 严格校验对端 UID（仅允许 `adbd`），**0 `adb.exe` 轮询子进程**、无需 `adb forward`、边充边用全天挂机，并在首次连入时自动通过 USB 通道安全同步 256-bit Wi-Fi 密钥。
-- **Wi-Fi 项链模式（16kHz 双向听 + 说 · AES-256-GCM 加密）**：局域网 v2 双向 HMAC 认证发现 + 记忆手表 IP 单播直连（连上后立即停止广播并锁定对端 IP），每次会话通过 HKDF-SHA256 派生独立方向密钥与 4 字节 Nonce 盐值，逐包 AES-256-GCM 加密并提供 64 包滑动窗口防重放。手表麦克风拾音送入电脑虚拟麦，电脑通过原生 WASAPI Loopback + **7-tap 半带抗混叠 FIR 滤波** + 无锁 SPSC 下行队列回传手表扬声器；内置**双端防回声互锁**，彻底消除外放自激死循环。
-- **Wi-Fi 无外放 / 纯麦模式（16kHz 无线纯收音 · AES-256-GCM 加密）**：适合桌搭有独立音箱/耳机、仅需无线收音的场景。手表端**不打开 `AudioTrack`、不切扬声器路由、关闭回声互锁**（电脑出声绝不截断你的语音）；电脑端自动识别手表 `FLAG_DUPLEX=0` 或由 PC 界面手动切至 **「Wi-Fi 无外放」**，**彻底关闭 WASAPI Loopback 内录**，仅每 1.2s 发送 31 字节 AES-256-GCM 认证心跳保活，零内录开销且更省电。
-- **蓝牙纯麦模式（无网离线）**：基于 Classic Bluetooth SPP（RFCOMM）协议直连 Windows 蓝牙，电脑端采用**缓存通道优先 + 原生 Windows SDP（`WSALookupServiceBeginW(NS_BTH)`）+ 4 路非阻塞并发回退探测**，重连秒级直达，切模式/退出 < 200ms 瞬时取消。
+### 1. Four Connection Modes
+- **USB Microphone (48 kHz · 10 ms frames · Ultra-Low Latency)**: Dock the watch on its USB cradle and open the app to connect automatically. The PC companion talks directly to the ADB server on `127.0.0.1:5037` (`host:track-devices` push events + `localabstract:nomi_watchmic_usb` audio stream), while the watch enforces `SO_PEERCRED` peer UID verification (allowing only `adbd`). **Zero `adb.exe` polling subprocesses**, no `adb forward`, all-day desk use while charging, and automatic 256-bit Wi-Fi key sync on first dock.
+- **Wi-Fi Necklace Mode (16 kHz Duplex Listen + Talk · AES-256-GCM)**: LAN v2 mutual HMAC discovery + remembered watch IP unicast (broadcasts stop immediately after lock-on). Each session derives independent directional keys and 4-byte nonce salts via HKDF-SHA256 with per-packet AES-256-GCM and a 64-packet sliding anti-replay window. Watch mic audio feeds the Windows virtual microphone while Windows WASAPI Loopback + **7-tap half-band anti-aliasing FIR** + lock-free SPSC downlink queue stream PC audio back to the watch speaker, protected by **dual-side echo interlock**.
+- **Wi-Fi Mic-Only Mode (16 kHz Wireless Capture · AES-256-GCM)**: Ideal when your desk already has speakers or headphones and you only want a wireless mic. The watch never opens `AudioTrack` or disables your voice via echo interlock; the PC companion recognizes `FLAG_DUPLEX=0` (or manual **Wi-Fi Mic-Only** selection), completely shuts down WASAPI Loopback capture, and keeps the link alive with lightweight 31-byte authenticated DTX heartbeats every 1.2 s.
+- **Bluetooth Mic-Only Mode (Offline / No LAN)**: Classic Bluetooth SPP (RFCOMM) direct link to Windows Bluetooth using **cached RFCOMM channel priority + native Windows SDP (`WSALookupServiceBeginW(NS_BTH)`) + 4-way non-blocking concurrent fallback probing**, delivering fast reconnects and `< 200 ms` cancellation on mode switch or exit.
 
-### 2. 双皮肤桌搭伴侣（NOMI & Bloub 云朵）
-- **原版 NOMI 皮肤**：纯黑无边框冰白单色表情（含待机微笑、眨眼、好奇、哈欠、连接挥手、静音嘘声等微交互），视觉能量取自 **AGC 前原始 `rawRms` 减自适应环境噪底**，仅在真实声源高于底噪时边缘浮现极细单色微波动圆角方环（~2.5px）。
-- **Bloub 云朵皮肤**：基于开源项目 [meowsora/bloub](https://github.com/meowsora/bloub)（MIT）的 `cloud` 64 段三次贝塞尔轮廓与深色主题蓝 `#1F87FC` 打造，完整移植 3D 切平面眼球投影、线性加法（`PorterDuff.Mode.ADD`）平滑过渡、静音麦标与软弹 `squash & stretch` 物理动态；静默呼吸可爱，说话/拾音时云朵轻晃抬眼并浮现克制蓝云光环，静音自动切为低饱和灰蓝闭眼态。
-- **一键切换与完整表盘适配**：适配方屏（368×448）与圆形/带下巴 Wear OS 表盘；长按屏幕回到模式选择页，点击右上角 **「⇄ NOMI / ⇄ 云朵」** 胶囊按钮（或旋转表冠统一遍历皮肤 / 四种模式 / 常亮开关 / Wi-Fi 密钥管理）即可即时切换并持久化记忆。
+### 2. Dual Desk-Companion Skins (NOMI & Bloub Cloud)
+- **Classic NOMI Skin**: Pure-black frameless ice-white monochrome expressions (idle smile, blink, curious, yawn, connect wave, mute shush, and desk-alert reactions). Visual energy is derived from **pre-AGC `rawRms` minus an adaptive noise floor**, illuminating a delicate ~2.5 px monochrome edge halo only when real voice rises above ambient noise.
+- **Bloub Cloud Skin**: Built from [meowsora/bloub](https://github.com/meowsora/bloub) (MIT) `cloud` 64-segment cubic Bézier contour and dark-theme blue `#1F87FC`, complete with 3D tangent-plane eye projection, `PorterDuff.Mode.ADD` transitions, mute mic badge, and soft `squash & stretch` physics.
+- **One-Tap Switching & Full Watch-Face Support**: Adapts cleanly to square (368×448) and round/chin Wear OS faces. Long-press the screen to return to the mode picker, tap the top-right skin pill (or rotate the crown to cycle skin, modes, keep-screen-on, language, and Wi-Fi key controls) to switch instantly with persistent preferences.
 
-### 3. 第一性原理极限优化与安全加固（手表端 + 原生 PC 端）
-- **原生 C++20 PC 伴侣（`pc-companion-native/`）**：
-  - 单一静态编译 `.exe` 仅 **593 KB**，零 Python/NumPy/Pillow/Tk 依赖、零解压冷启动；启动即启用 `SetSearchPathMode` 与 `System32` DLL 加载隔离，并强化 `adb.exe` 可信目录白名单查找与 `CreateProcessW` 参数构造。
-  - **全链路安全存储与配置持久化**：连接模式、音频/蓝牙/网卡设备、缓冲预设、增益、降噪与防回声选项采用**单遍解析与原子写入**保存至 `%APPDATA%\NomiWatchMic\config.ini`；256-bit Wi-Fi 密钥通过 **Windows DPAPI** 加密保存至 `wifi_psk.bin`；支持 `IMMNotificationClient` 设备热插拔无缝刷新、防啸叫门控、本机试音监听与一键导出 256 条内存环形诊断报告。
-  - **嵌入式 PC 端实时语音降噪（可选）**：静态内嵌 BSD-3-Clause C99 RNNoise 神经网络降噪，无需外部 DLL。默认**关闭（原始人声 · 0ms 额外延迟）**以保留 USB 10ms 超低延迟核心体验；可在界面下拉菜单一键切换 **AI 降噪（RNNoise · +10ms 算法重叠相加延迟，强效抑制风扇与键盘声）** 或 **底噪门限（传统 · 0ms）**。
-  - **双路事件驱动 WASAPI（`Pro Audio` MMCSS）+ SPSC 下行解耦**：渲染与 Wi-Fi 双向 Loopback 内录均采用 `Pro Audio` 线程优先级与事件驱动等待，配合 **±0.15% PI 晶振漂移微调重采样** 与 **7-tap 半带抗混叠 FIR**；Loopback 回调先 `ReleaseBuffer` 再经无锁 SPSC `WifiDownlinkQueue<16>` 交由独立发送线程加密发送，彻底消除实时音频回调阻塞。
-  - **闲置零唤醒线程模型 & 后台控制队列**：ADB 监控、USB、蓝牙、Wi-Fi 发现/上行与监听工作线程全部改用 OS 事件/条件变量（`WSAEventSelect` + `WaitForSingleObject` / `condition_variable`）挂起；15 秒 TTL + `NotifyIpInterfaceChange` 缓存子网广播并支持 4 路并发 ADB/BT 探测；耗时设备控制卸载至 COM MTA `ControlWorker` 队列，UI 线程永不卡顿。
-  - **PerMonitorV2 深色 GDI+ 面板 + 零唤醒托盘/最小化**：头部静态位图与 DPI 级 GDI+ 资源全程缓存复用，无锁 `LiveMeters` 轮询配合脏区域检查；最小化或隐藏到托盘后自动停掉 UI 定时器（**0 Hz 界面唤醒**），四态托盘图标支持低电与意外断连告警。
-- **手表端深度优化（`watch-app/`）**：
-  - **实时音频提权 & 低延迟外放**：音频收发线程提升至 `THREAD_PRIORITY_URGENT_AUDIO`（nice `-19`），`WakeLock` 续期下放后台线程且通过无锁 `WifiPeerSnapshot` 消除音频热路径锁竞争；Wi-Fi 双向外放采用 `AudioTrack.Builder` + `PERFORMANCE_MODE_LOW_LATENCY`（失败自动回退）。
-  - **USB 抽象本地套接字鉴权**：USB 模式采用 `localabstract:nomi_watchmic_usb`（`LocalServerSocket`）并通过 `SO_PEERCRED` 仅放行 `adbd`（`SHELL_UID` / `root`），配合 Android 9 `Os.poll`、`Os.shutdown` 与 `shutdownInput/Output` 彻底杜绝本地非授权 App 窃听及关闭阻塞。
-  - **Wi-Fi 逐包 AES-256-GCM + Android Keystore**：v2 双向 HMAC 认证握手 + HKDF-SHA256 独立会话密钥 + 64 包无符号防重放窗口 + Peer-IP 锁定；256-bit PSK 经 Android Keystore AES-256-GCM 封装持久化（含 Wear OS 9 Keymaster 异常别名重建与 `MODE_PRIVATE` 兜底）。
-  - **无线省电门控 & 结构化错误恢复**：断连期间自动释放音频硬件与 `WifiLock`、指数退避广播并在空闲超时后退出；内置 `BridgeError` 结构化异常体系、`AudioRecord` 3 次重试、蓝牙开启自动恢复与 `RecoveryOverlayView` 交互恢复页；常亮策略坚持「仅 USB 底座 / 用户设置常亮」且只在 `onCreate()` 一次性设置，杜绝 Wear OS 9 SurfaceFlinger BufferQueue 泄漏。
-  - **自适应低帧率 & 降温护屏**：预计算 81 点圆角超椭圆 LUT 与静态云朵 `Path` 缓存；断连/静默/静音自适应降至低帧率，`onPause`/`onStop` 自动停止后台渲染（保持独立 `SurfaceView` + 毫秒级画布自愈看门狗）。
+### 3. Smart Desk, Audio & Usability Capabilities (v1.7+)
+- **Presence Display Wake** (`presence_wake.hpp` & `PresenceLightDetector.java`): Uses the desk-mounted watch's ambient light sensor to detect sudden illumination drops (approaching the desk / hovering a hand over the watch) or rises (turning on a room lamp) while ignoring slow daylight drift. Wakes the Windows monitor only when the display is confirmed **Off**, guarded by a 6 s post-display-off cooldown and 5 s post-wake refractory cooldown so turning the monitor off never triggers a self-wake loop.
+- **Barometer Door Sentinel** (`door_sentinel.hpp` & `BarometerDoorDetector.java`): Monitors the watch's barometric pressure sensor (25 Hz, 0.01 Pa resolution) for indoor room door open/close Helmholtz pressure pulses (typically 3–15 Pa over 0.15–1.5 s) while rejecting slow weather/HVAC drift. Configurable from the tray **Watch Lab** menu to trigger **Notify Only**, **Media Play/Pause**, or **Boss Key (`Win+D` minimize all)** alongside an on-watch alert banner and haptic pulse.
+- **Room Auto-EQ** (`room_eq.hpp`): A zero-allocation 4-band parametric desk EQ (350 Hz, 1 kHz, 2.8 kHz, 6.5 kHz, ±6 dB) with one-click acoustic calibration from the tray **Watch Lab** menu. Plays a 0.6 s log-sine sweep (250 Hz → 12 kHz) through the watch speaker over USB, measures desk/wall reflections, and synthesizes a damped zero-mean inverse EQ curve persisted in `config.ini`.
+- **Global Mute Hotkey**: Register a system-wide Windows mute/unmute shortcut directly in the PC companion (requires a modifier such as `Ctrl`/`Alt`/`Shift`/`Win` or function keys `F1–F12`), with automatic conflict detection, **Apply** / **Clear** controls, and `config.ini` persistence.
+- **VB-Cable Quick Fix** (`setup_logic.hpp`): Continuously inspects VB-Cable playback (`CABLE Input`) and recording (`CABLE Output`) health—detecting missing drivers, disabled endpoints, or muted/low-volume states—and offers a one-click **Quick Fix** button to unmute and restore gain or jump directly to Windows Sound Settings.
+- **Live Sensor Telemetry** (`telemetry.hpp`): Displays a real-time hardware telemetry strip in the PC companion showing watch ambient light (lux), barometer `ΔP`, Room Auto-EQ status, battery percentage, and dropped-frame counters. Optionally exports PII-free rolling operational telemetry snapshots to `%APPDATA%\NomiWatchMic\telemetry\latest_snapshot.json` (with helper script `scripts/push-telemetry-to-stitch.mjs`).
+- **Auto, English & Chinese UI Language Switching** (`i18n.hpp` & `WatchStrings.java`): Both the Windows PC companion and Wear OS watch app automatically detect the OS UI language / locale and support instant manual switching between **Auto**, **English**, and **简体中文**, persisted across restarts.
 
-### 4. 真机实测对比（Windows 11 + 小米手表 Wear 3100）
+### 4. First-Principles Performance & Security Engineering
+- **Native C++20 PC Companion (`pc-companion-native/`)**:
+  - Single statically compiled `.exe` with zero Python/NumPy/Pillow/Tk dependencies and sub-200 ms cold start; enables `SetSearchPathMode` and `System32`-only DLL loading at startup, plus trusted-path `adb.exe` resolution.
+  - **Secure Persistence & Hotplug**: Atomic single-pass `config.ini` persistence in `%APPDATA%\NomiWatchMic\`, Windows **DPAPI**-encrypted 256-bit Wi-Fi PSK in `wifi_psk.bin`, `IMMNotificationClient` audio hotplug, anti-feedback guard, local speaker monitor, and one-click 256-entry ring-buffer diagnostic export.
+  - **Built-In Optional AI Denoising (RNNoise)**: Statically embeds BSD-3-Clause C99 RNNoise with no external DLLs. Defaults to **Off (Raw Voice · 0 ms added latency)** to preserve USB 10 ms latency; switchable on the fly to **AI Denoise (RNNoise · +10 ms)** or **Noise Gate (Legacy · 0 ms)**.
+  - **Event-Driven Pro Audio WASAPI + SPSC Downlink**: Both render and Wi-Fi Duplex loopback threads run under `Pro Audio` MMCSS with **±0.15% PI crystal-drift resampling** and **7-tap half-band anti-aliasing FIR**; loopback releases its WASAPI buffer immediately and hands frames off via a lock-free SPSC `WifiDownlinkQueue<16>`.
+  - **Zero-Wake Idle Threading & Background Control Queue**: ADB, USB, Bluetooth, Wi-Fi, and monitor threads block on OS events/condition variables (`WSAEventSelect` / `WaitForSingleObject` / `condition_variable`); UI timers stop completely when minimized or hidden to tray (**0 Hz idle wakeups**); slow COM/device operations run on a dedicated MTA `ControlWorker`.
+- **Wear OS Watch App (`watch-app/`)**:
+  - **Real-Time Audio Priority & Low-Latency Output**: Capture/playback threads run at `THREAD_PRIORITY_URGENT_AUDIO` (nice `-19`), lock-free `WifiPeerSnapshot` removes hot-path lock contention, and Wi-Fi duplex playback uses `AudioTrack.Builder` + `PERFORMANCE_MODE_LOW_LATENCY` with automatic fallback.
+  - **Hardened USB & Wi-Fi Security**: `localabstract:nomi_watchmic_usb` with `SO_PEERCRED` UID enforcement (`adbd` only), Android Keystore AES-256-GCM PSK wrapping (with Wear OS 9 Keymaster recovery fallback), v2 mutual HMAC handshake, HKDF-SHA256 session keys, and 64-packet anti-replay window.
+  - **Power Gating & Structured Recovery**: Releases audio hardware and `WifiLock` while disconnected, uses exponential backoff, provides `BridgeError` + `RecoveryOverlayView` recovery flows, and sets `FLAG_KEEP_SCREEN_ON` once in `onCreate()` to avoid Wear OS 9 SurfaceFlinger BufferQueue leaks.
+  - **Adaptive Frame Rate & Thermal Care**: Precomputed 81-point superellipse LUT and cached cloud `Path`; drops frame rate when idle/muted and pauses rendering in `onPause`/`onStop` with a millisecond-level `SurfaceView` self-healing watchdog.
 
-| 指标 | 旧版（Python + PyInstaller） | v1.6.0（原生 C++20 + 加密加固 APK） | 实测提升 |
+### 5. Real-Device Benchmarks (Windows 11 + Mi Watch Wear 3100)
+
+| Metric | Legacy (Python + PyInstaller) | v1.7+ (Native C++20 + Hardened APK) | Improvement |
 | :--- | :--- | :--- | :--- |
-| PC 伴侣可执行文件体积 | 29.9 MB | **593 KB**（含完整加密/GDI+/并发探测） | **~50× 更小** |
-| PC 伴侣冷启动（托盘就绪） | ~2,500–3,500 ms | **< 200 ms** | **~15×–20× 更快** |
-| PC 托盘 / 最小化空转唤醒 | 14.3 Hz UI + ~60 Hz 线程轮询 | **0 Hz UI / 0 Hz 空闲工作线程唤醒** | **彻底零唤醒** |
-| `adb.exe` 轮询子进程数 | 2,400 次/小时（每 1.5s 一次） | **0 次（5037 推送直连）** | **彻底消除** |
-| USB 音频通道与鉴权 | 明文 TCP `19681` / 20ms 帧 | **`localabstract` + `SO_PEERCRED` / 10ms 帧** | **低延迟 + 杜绝本地窃听** |
-| Wi-Fi 无线通道安全 | 明文 UDP 广播与明文 PCM | **v2 双向认证 + HKDF + 逐包 AES-256-GCM** | **全链路加密防重放** |
-| 静音 / 回声互锁发包流量 | 32–96 KB/s（50 pkt/s 全零） | **~23–90 B/s（DTX 心跳）** | **>500×–2,000× 更省** |
-| 手表底座充电实测温度 | 34.0°C | **32.0°C** | **直降 2.0°C** |
+| PC Companion Executable Size | 29.9 MB | **Single static native `.exe` (< 1 MB)** | **~30×–50× smaller** |
+| PC Companion Cold Start (Tray Ready) | ~2,500–3,500 ms | **< 200 ms** | **~15×–20× faster** |
+| PC Tray / Minimized Idle Wakeups | 14.3 Hz UI + ~60 Hz polling | **0 Hz UI / 0 Hz idle worker wakeups** | **Zero idle wakeups** |
+| `adb.exe` Polling Subprocesses | 2,400 / hour (every 1.5 s) | **0 (direct port 5037 push)** | **Eliminated** |
+| USB Audio Transport & Auth | Plaintext TCP `19681` / 20 ms | **`localabstract` + `SO_PEERCRED` / 10 ms** | **Lower latency + UID auth** |
+| Wi-Fi Transport Security | Plaintext UDP broadcast & PCM | **v2 Mutual Auth + HKDF + AES-256-GCM** | **End-to-end encrypted** |
+| Muted / Echo-Interlock Traffic | 32–96 KB/s (50 pkt/s zeros) | **~23–90 B/s (DTX heartbeat)** | **> 500×–2,000× lower** |
+| Watch Dock Charging Temperature | 34.0°C | **32.0°C** | **-2.0°C cooler** |
 
-### 5. 挂脖防误触与交互指南
-- **单击屏幕**：忽略（防止挂脖时衣物蹭屏误触）
-- **双击屏幕 / 按侧键**：一键静音 / 取消静音（线性马达单震开麦、双震静音，带顶部胶囊提示）
-- **长按屏幕（~0.7s）**：退回模式选择页（可切换 **NOMI / Bloub 云朵** 皮肤、开关「常亮」或查看/取消 Wi-Fi 密钥配对）
-- **旋转表冠**：选模式页统一遍历「皮肤 → 四种模式 → 常亮开关 → Wi-Fi 密钥」；连接后 Wi-Fi 项链模式调扬声器音量，其余模式调麦克风增益（带棘轮震感与右侧极简 HUD）
+### 6. Desk-Companion & Lanyard Controls
+- **Single Tap**: Ignored (prevents accidental clothing touches when worn on a lanyard)
+- **Double Tap / Side Button**: Toggle mute / unmute (single linear-motor pulse for live mic, double pulse for muted, with top pill indicator)
+- **Long Press (~0.7 s)**: Return to the mode picker (switch **NOMI / Bloub Cloud** skin, toggle Keep Screen On, switch UI language, or manage Wi-Fi pairing)
+- **Rotating Crown**: Cycles through Skin → 4 Modes → Keep Screen On → Language → Wi-Fi Key on the picker screen; when connected, adjusts watch speaker volume in Wi-Fi Necklace mode or mic gain in all other modes (with haptic detents and a minimal right-edge HUD)
 
 ---
 
-## 目录结构
+## Desk Alerts & CLI Automation
+
+Send instant watch expressions, banners, and linear-motor haptic notifications from build scripts, CI tasks, or AI coding agents whenever `NomiWatchMic.exe` is running and connected to the watch.
+
+### Startup & One-Shot CLI Flags (`NomiWatchMic.exe`)
+
+- **Start silently in the system tray**:
+  ```powershell
+  .\NomiWatchMic.exe --minimized
+  ```
+- **Send a one-shot Desk Alert via the local named pipe** (`\\.\pipe\NomiWatchMic_Alert_v1`):
+  ```powershell
+  .\NomiWatchMic.exe --alert <success|error|info|door> "<text>"
+  ```
+  Examples:
+  ```powershell
+  .\NomiWatchMic.exe --alert success "Build OK"
+  .\NomiWatchMic.exe --alert error "Unit tests failed"
+  .\NomiWatchMic.exe --alert info "AI Agent Done"
+  .\NomiWatchMic.exe --alert door "Room door opened"
+  ```
+
+### PowerShell Helper (`scripts/watch-alert.ps1`)
+
+For lightweight scripting without invoking the GUI executable, `scripts/watch-alert.ps1` writes directly to `\\.\pipe\NomiWatchMic_Alert_v1` (`<kind>|<message>\n`, UTF-8):
+
+```powershell
+.\scripts\watch-alert.ps1 success "Build OK"
+.\scripts\watch-alert.ps1 error "Unit tests failed"
+.\scripts\watch-alert.ps1 info "AI Agent Done"
+.\scripts\watch-alert.ps1 door "Front door pulse"
+```
+
+Supported alert kinds: `success`, `error`, `info`, and `door` (optional `-TimeoutMs 1500` parameter controls pipe connection timeout).
+
+---
+
+## Repository Structure
 
 ```text
 Micwatch/
-├── .github/workflows/          # 多平台 CI（Linux/Windows 单测+APK/EXE）、Lint/Cppcheck 与签名 Release 流水线
-├── docs/images/                # Hero 展示图与手表双皮肤 / PC 实机截图
-├── AGENTS.md                   # 本地编译、测试验证命令与平台红线规范
-├── watch-app/                  # 原生零依赖 Wear OS / Android (API 26+) 手表端 Java 源码（84.5 KB APK）
+├── .github/workflows/                 # Multi-OS CI (Linux/Windows tests + APK/EXE), lint/cppcheck & signed Release pipeline
+├── docs/images/                       # Hero banner and real-device watch dual-skin / PC companion screenshots
+├── AGENTS.md                          # Local build, test verification commands & engineering guardrails
+├── scripts/
+│   ├── watch-alert.ps1                # PowerShell Desk Alerts helper over \\.\pipe\NomiWatchMic_Alert_v1
+│   ├── push-telemetry-to-stitch.mjs   # Optional PII-free rolling telemetry snapshot uploader
+│   └── push-telemetry-to-stitch.test.mjs # Node.js unit tests for the telemetry uploader
+├── watch-app/                         # Zero-dependency Wear OS / Android (API 26+) Java watch app
 │   ├── src/com/nomi/watchmic/
-│   │   ├── MainActivity.java        # 四模调度、皮肤/常亮记忆、USB 检测、表冠/马达交互、恢复层与画布自愈
-│   │   ├── AudioBridgeService.java  # USB localabstract(UID鉴权) / Wi-Fi AES-256-GCM / BT SPP + DSP / 省电门控
-│   │   ├── WifiCrypto.java          # v2 双向握手、HKDF-SHA256、逐包 AES-256-GCM 与 64 包防重放窗口
-│   │   ├── WifiKeyStore.java        # Android Keystore AES-256-GCM 密钥封装（含 Wear OS 9 异常降级兜底）
-│   │   ├── NomiFaceView.java        # 368×448/圆表双皮肤宿主、自适应低帧率、手势胶囊与画布自愈
-│   │   ├── BloubCloudRenderer.java  # Bloub 云朵皮肤引擎（64段贝塞尔 + 3D切平面眼球 + 软弹物理）
-│   │   ├── ModePickerView.java      # 方/圆表模式选择页、皮肤切换、常亮开关与 Wi-Fi 密钥管理
-│   │   ├── RecoveryOverlayView.java # 权限/音频/网络/蓝牙结构化错误恢复覆盖层
-│   │   ├── BridgeError.java / WatchPolicy.java / Skin.java / Mode.java / Protocol.java
-│   ├── test/                        # 12 套无 SDK 独立 JVM 单测（含 UsbPeerUidAuthTest / WifiCryptoTest 等）
-│   ├── test.ps1 / test.sh           # 跨平台手表端单测入口
-│   └── build.ps1                    # 一键命令行编译、打包、签名 APK（无需 Android Studio）
-└── pc-companion-native/        # 原生 C++20 Windows 伴侣（593 KB 单文件 .exe）
+│   │   ├── MainActivity.java          # 4-mode lifecycle, skin/language/keep-screen-on prefs, USB detect, crown & haptics
+│   │   ├── AudioBridgeService.java    # USB localabstract (UID auth) / Wi-Fi AES-256-GCM / BT SPP + DSP / power gating
+│   │   ├── WifiCrypto.java            # v2 mutual handshake, HKDF-SHA256, per-packet AES-256-GCM & 64-packet anti-replay
+│   │   ├── WifiKeyStore.java          # Android Keystore AES-256-GCM PSK wrapper (with Wear OS 9 recovery fallback)
+│   │   ├── WifiPairingView.java       # On-watch 6-digit Wi-Fi pairing keypad UI
+│   │   ├── NomiFaceView.java          # 368×448 & round dual-skin host, adaptive FPS, gesture pill & SurfaceView watchdog
+│   │   ├── BloubCloudRenderer.java    # Bloub Cloud skin renderer (64-segment Bézier + 3D eyes + squash & stretch)
+│   │   ├── ModePickerView.java        # Square/round mode picker, skin/language/keep-screen-on & Wi-Fi key management
+│   │   ├── RecoveryOverlayView.java   # Structured permission/audio/network/Bluetooth error recovery overlay
+│   │   ├── WatchOverlayView.java      # Shared watch overlay rendering helpers (banners, pills & HUD)
+│   │   ├── PresenceLightDetector.java # Ambient-light presence detector (light drop/rise vs. slow drift)
+│   │   ├── BarometerDoorDetector.java # Barometric pressure-pulse detector for indoor door open/close events
+│   │   ├── WatchStrings.java          # Pure-Java Auto / English / Simplified Chinese localization
+│   │   ├── MicGainDebouncer.java      # Crown mic-gain debounce & batched IPC/persistence helper
+│   │   └── BridgeError.java / WatchPolicy.java / Skin.java / Mode.java / Protocol.java
+│   ├── test/                          # Standalone SDK-free JVM unit test suites
+│   ├── test.ps1 / test.sh             # Cross-platform watch unit test runners
+│   └── build.ps1                      # Command-line APK compile, package & sign script (no Android Studio required)
+└── pc-companion-native/               # Native C++20 Windows companion (single-file .exe)
     ├── src/
-    │   ├── main.cpp                 # PerMonitorV2 深色 GDI+ 面板、自适应布局、托盘告警与 Wi-Fi 配对 UI
-    │   ├── transports.hpp           # ADB 5037 直连(localabstract) / WinUSB 自愈 / Wi-Fi 加密 / 蓝牙并发探测
-    │   ├── wifi_crypto.hpp          # Windows CNG AES-256-GCM / HKDF / PBKDF2 / DPAPI 与 Linux 可移植测试实现
-    │   ├── wifi_downlink.hpp        # 无锁 SPSC 下行音频队列（解耦 WASAPI Loopback 回调）
-    │   ├── transport_helpers.hpp    # 15s 子网广播缓存、指数退避与 4 路并发 BT/ADB 非阻塞探测
-    │   ├── control_worker.hpp       # COM MTA 后台控制与设备枚举串行队列
-    │   ├── idle_wait_policy.hpp     # 全线程 OS 事件/条件变量零唤醒调度策略
-    │   ├── wasapi_audio.hpp         # 双路事件驱动 Pro Audio WASAPI 渲染、Loopback 与热插拔监听
-    │   ├── dsp.hpp                  # 无锁环形缓冲 / PI 晶振漂移重采样 / 7-tap FIR 抗混叠
+    │   ├── main.cpp                   # PerMonitorV2 dark/High Contrast GDI+ UI, Watch Lab tray menu, hotkeys & CLI entry
+    │   ├── transports.hpp             # Direct ADB 5037 (localabstract) / WinUSB self-heal / Wi-Fi crypto / BT concurrent probe
+    │   ├── wifi_crypto.hpp            # Windows CNG AES-256-GCM / HKDF / PBKDF2 / DPAPI & portable Linux test crypto
+    │   ├── wifi_key_ops.hpp           # Wi-Fi key pairing, rotation, unpair & mismatch state transitions
+    │   ├── wifi_downlink.hpp          # Lock-free SPSC downlink audio queue decoupling WASAPI Loopback callbacks
+    │   ├── transport_helpers.hpp      # 15s subnet broadcast cache, exponential backoff & 4-way non-blocking probes
+    │   ├── control_worker.hpp         # COM MTA serialized background control & device-enumeration queue
+    │   ├── idle_wait_policy.hpp       # Zero-wake OS event/condition-variable thread wait policy
+    │   ├── wasapi_audio.hpp           # Dual event-driven Pro Audio WASAPI render, loopback & hotplug listener
+    │   ├── dsp.hpp                    # Lock-free ring buffer, PI crystal-drift resampler & 7-tap anti-aliasing FIR
+    │   ├── rnnoise_denoiser.hpp       # Embedded C99 RNNoise neural denoiser wrapper
+    │   ├── room_eq.hpp                # 4-band desk parametric EQ & 0.6s log-sine acoustic sweep calibrator
+    │   ├── presence_wake.hpp          # Ambient-light display wake policy with display-off & post-wake cooldown guards
+    │   ├── door_sentinel.hpp          # Barometer door-pulse policy & PC actions (Notify / Media Pause / Boss Key)
+    │   ├── desk_alert.hpp             # Named pipe (\\.\pipe\NomiWatchMic_Alert_v1) server & --alert CLI client
+    │   ├── telemetry.hpp              # Live sensor telemetry & PII-free rolling operational snapshot collector
+    │   ├── i18n.hpp                   # Auto / English / Simplified Chinese PC UI localization table
+    │   ├── theme_palette.hpp          # Dark mode & Windows High Contrast color palette resolver
     │   ├── config.hpp / adb_path.hpp / diagnostics.hpp / monitor_logic.hpp / setup_logic.hpp
-    │   └── ui_layout.hpp / ui_timer_policy.hpp / render_cache.hpp / alert_policy.hpp / protocol.hpp
-    ├── tests/                       # 17 套跨平台 C++20 单测（含加密互通、零唤醒、并发探测、DSP 与布局测试）
-    └── build.ps1                    # LLVM-MinGW clang++ 一键静态编译 LTO 单文件 .exe
+    │   ├── ui_layout.hpp / ui_timer_policy.hpp / render_cache.hpp / alert_policy.hpp / protocol.hpp
+    │   └── win32_text_file_utils.hpp / app.manifest / app.rc
+    ├── tests/                         # Cross-platform C++20 unit test suites
+    └── build.ps1                      # LLVM-MinGW clang++ LTO static single-file .exe build script
 ```
 
-> 注：遗留的 Python 3.12 伴侣已归档保留在 git tag [`v1.3.0`](https://github.com/sanwecn/Micwatch/releases/tag/v1.3.0)（可通过 `git checkout v1.3.0` 查看），当前分支仅维护原生 C++20 伴侣 `pc-companion-native/`。
+> Note: The archived legacy Python 3.12 companion remains available at git tag [`v1.3.0`](https://github.com/sanwecn/Micwatch/releases/tag/v1.3.0) (`git checkout v1.3.0`). Active development maintains only the native C++20 companion in `pc-companion-native/`.
 
 ---
 
-## 从源码编译
+## Build from Source
 
-### 1. 确认前置依赖（VB-Cable 与 ADB）
-- **VB-Cable（虚拟麦克风必需）**：若尚未按上方「首次运行前置条件」安装，请先下载并安装 [VB-Cable](https://vb-audio.com/Cable/)（解压后以管理员身份运行 `VBCABLE_Setup_x64.exe`），安装后微信、QQ、Discord、游戏、OBS 及 AI 语音软件均可将 **`CABLE Output (VB-Audio Virtual Cable)`** 当作标准麦克风使用。
-- **Android Platform-Tools / `adb.exe`（USB 有线模式与 APK 安装必需）**：确保 `adb.exe` 已安装（如 [Android Platform-Tools](https://developer.android.com/tools/releases/platform-tools) 或 `winget install Google.PlatformTools`）。
+### 1. Verify Prerequisites (VB-Cable & ADB)
+- **VB-Cable (Required for Virtual Mic)**: If not already installed, download and install [VB-Cable](https://vb-audio.com/Cable/) (extract and run `VBCABLE_Setup_x64.exe` as Administrator). Once installed, Discord, OBS, Teams, Zoom, games, WeChat, and AI voice tools can select **`CABLE Output (VB-Audio Virtual Cable)`** as a standard microphone.
+- **Android Platform-Tools / `adb.exe` (Required for USB Mode & APK Install)**: Install [Android Platform-Tools](https://developer.android.com/tools/releases/platform-tools) or run `winget install Google.PlatformTools`.
 
-### 2. 编译与安装手表端 APK
-准备 Android SDK `platforms/android-28` 与 `build-tools`（放置于 `tools/android-sdk/`）以及 JDK 和 ADB：
+### 2. Build & Install the Watch App APK
+Prepare Android SDK `platforms/android-28` and `build-tools` (placed under `tools/android-sdk/`) along with JDK 17+ and ADB:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File watch-app/build.ps1
 ```
 
-将手表连接 USB 底座并打开 Windows 伴侣 `NomiWatchMic.exe` 后，若检测到手表尚未安装 `com.nomi.watchmic`，顶部「环境准备」引导栏会自动显示 **「安装手表端」** 按钮：点击即可自动识别同目录 `NomiWatchMic.apk`（或弹窗选择 APK 文件），在后台一键完成安装、授予 `RECORD_AUDIO` 权限并启动手表应用。
+Connect the watch on its USB dock and launch `NomiWatchMic.exe`. If `com.nomi.watchmic` is not yet installed, the top setup banner displays **Install Watch App**, which detects `NomiWatchMic.apk` in the same folder (or lets you pick an APK), installs it, grants `RECORD_AUDIO`, and launches the app automatically.
 
-如需手动通过命令行安装（备选）：
+Manual ADB installation (optional):
 
 ```powershell
 adb install -r watch-app/build/NomiWatchMic.apk
 adb shell pm grant com.nomi.watchmic android.permission.RECORD_AUDIO
 ```
 
-### 3. 编译并运行原生 C++20 电脑端伴侣
-安装 [LLVM-MinGW UCRT](https://github.com/mstorsjo/llvm-mingw)（`winget install MartinStorsjo.LLVM-MinGW.UCRT`）后一键编译：
+### 3. Build & Run the Native C++20 PC Companion
+Install [LLVM-MinGW UCRT](https://github.com/mstorsjo/llvm-mingw) (`winget install MartinStorsjo.LLVM-MinGW.UCRT`) and build:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File pc-companion-native/build.ps1
@@ -212,23 +281,23 @@ powershell -ExecutionPolicy Bypass -File pc-companion-native/build.ps1
 
 ---
 
-## USB 稳定性排查建议
+## USB Stability Troubleshooting
 
-- **优先使用稳定的 USB 2.0 接口**：部分主板 USB 3.1/3.2 端口与老款 Wear OS USB 2.0 磁吸底座存在供电限流或高速事务兼容性问题（典型表现为每隔几十秒触发 `Input/output error` / `LIBUSB_ERROR_PIPE`，且手表 `Max charging current` 偏低甚至边充边掉电）。若遇到频繁掉线，**优先换插原生 USB 2.0 接口或带独立供电的 USB 2.0 Hub**。
-- **重插只能充电 / 偶发 `offline`**：PC 伴侣已内置 WinUSB Bulk 管道 256 KB 排空 + `CNXN` 同步重置与事件驱动 ADB 自愈看门狗，通常 2–3 秒内会自动恢复；也可直接点击界面右下角 **「刷新设备」** 强制触发一次重置。
-- **关闭 Windows USB 选择性暂停**（推荐，减少长时间挂机或息屏唤醒后掉线）：
+- **Prefer a stable USB 2.0 port**: Some motherboard USB 3.1/3.2 ports have power-limiting or high-speed transaction quirks with older Wear OS USB 2.0 magnetic cradles (symptoms include periodic `Input/output error` / `LIBUSB_ERROR_PIPE` disconnects or low charging current). If you see frequent drops, **switch to a native USB 2.0 port or a powered USB 2.0 hub**.
+- **Charge-only after replug / occasional `offline` state**: The PC companion includes a WinUSB bulk-pipe 256 KB drain + `CNXN` sync reset and an event-driven ADB self-healing watchdog that usually recovers within 2–3 seconds; you can also click **Refresh** in the bottom bar to force an immediate reset.
+- **Disable Windows USB Selective Suspend** (recommended for all-day desk use and clean display-wake recovery):
   ```powershell
   powercfg /SETACVALUEINDEX SCHEME_CURRENT 2a737441-1930-4402-8d77-b2bebba308a3 48e6b7a6-50f5-4782-a5d4-53bb8f07e226 0
   powercfg /SETDCVALUEINDEX SCHEME_CURRENT 2a737441-1930-4402-8d77-b2bebba308a3 48e6b7a6-50f5-4782-a5d4-53bb8f07e226 0
   powercfg /SETACTIVE SCHEME_CURRENT
   ```
-- **磁吸底座接触**：定期擦拭手表背面及磁吸充电底座的 4 枚金属触点（外侧 2 针供电、内侧 2 针负责 USB 数据），确保吸附端正无偏斜。
+- **Magnetic cradle contacts**: Periodically wipe the 4 pogo-pin contacts on the watch back and magnetic charger (outer 2 pins carry power; inner 2 carry USB data) and make sure the watch seats flush.
 
 ---
 
-## 致谢与协议
+## Credits & License
 
 - **Coding by Antigravity**
-- **Bloub 云朵皮肤灵感与 `cloud` 轮廓参考**：[meowsora/bloub](https://github.com/meowsora/bloub)（MIT License）
-- **嵌入式 PC 端实时语音降噪**：[Xiph.Org RNNoise](https://github.com/xiph/rnnoise)（BSD-3-Clause License，详见 `pc-companion-native/third_party/rnnoise/COPYING`）
-- 开源协议：**MIT License**
+- **Bloub Cloud skin inspiration & `cloud` contour reference**: [meowsora/bloub](https://github.com/meowsora/bloub) (MIT License)
+- **Embedded PC real-time speech denoising**: [Xiph.Org RNNoise](https://github.com/xiph/rnnoise) (BSD-3-Clause License; see `pc-companion-native/third_party/rnnoise/COPYING`)
+- Project License: **MIT License**
