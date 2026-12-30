@@ -22,6 +22,7 @@ struct SetupBannerState {
     bool needVbCable = false;
     bool needVbRepair = false;
     bool needSoundSettings = false;
+    bool needDefaultMicHint = false;
     VbCableHealthStatus vbCableHealth = VbCableHealthStatus::Healthy;
     bool needAdb = false;
     bool needWatchApp = false;
@@ -43,7 +44,7 @@ inline bool modeRequiresAdb(ModePref mode) {
 inline SetupBannerState computeSetupBannerState(ModePref mode, bool vbCableFound, bool adbMissing,
                                                 bool collapsed = false,
                                                 VbCableHealthStatus vbHealth = VbCableHealthStatus::Healthy,
-                                                bool watchAppMissing = false) {
+                                                bool watchAppMissing = false, bool outputNotDefaultCapture = false) {
     SetupBannerState st;
     if (vbHealth == VbCableHealthStatus::InputDisabled) {
         st.needSoundSettings = true;
@@ -63,6 +64,11 @@ inline SetupBannerState computeSetupBannerState(ModePref mode, bool vbCableFound
             st.needSoundSettings = true;
             break;
         case VbCableHealthStatus::Healthy:
+            if (outputNotDefaultCapture) {
+                st.needDefaultMicHint = true;
+                st.needSoundSettings = true;
+            }
+            break;
         case VbCableHealthStatus::MissingDriver:
         case VbCableHealthStatus::InputDisabled:
             break;

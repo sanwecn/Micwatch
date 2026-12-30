@@ -107,10 +107,12 @@ static void compute_band_energy(float *bandE, const kiss_fft_cpx *X) {
   {
     int j;
     int band_size;
+    float inv_band_size;
     band_size = (eband5ms[i+1]-eband5ms[i])<<FRAME_SIZE_SHIFT;
+    inv_band_size = 1.0f / band_size;
     for (j=0;j<band_size;j++) {
       float tmp;
-      float frac = (float)j/band_size;
+      float frac = (float)j * inv_band_size;
       tmp = SQUARE(X[(eband5ms[i]<<FRAME_SIZE_SHIFT) + j].r);
       tmp += SQUARE(X[(eband5ms[i]<<FRAME_SIZE_SHIFT) + j].i);
       sum[i] += (1-frac)*tmp;
@@ -132,10 +134,12 @@ static void compute_band_corr(float *bandE, const kiss_fft_cpx *X, const kiss_ff
   {
     int j;
     int band_size;
+    float inv_band_size;
     band_size = (eband5ms[i+1]-eband5ms[i])<<FRAME_SIZE_SHIFT;
+    inv_band_size = 1.0f / band_size;
     for (j=0;j<band_size;j++) {
       float tmp;
-      float frac = (float)j/band_size;
+      float frac = (float)j * inv_band_size;
       tmp = X[(eband5ms[i]<<FRAME_SIZE_SHIFT) + j].r * P[(eband5ms[i]<<FRAME_SIZE_SHIFT) + j].r;
       tmp += X[(eband5ms[i]<<FRAME_SIZE_SHIFT) + j].i * P[(eband5ms[i]<<FRAME_SIZE_SHIFT) + j].i;
       sum[i] += (1-frac)*tmp;
@@ -152,14 +156,16 @@ static void compute_band_corr(float *bandE, const kiss_fft_cpx *X, const kiss_ff
 
 static void interp_band_gain(float *g, const float *bandE) {
   int i;
-  memset(g, 0, FREQ_SIZE);
+  memset(g, 0, FREQ_SIZE * sizeof(float));
   for (i=0;i<NB_BANDS-1;i++)
   {
     int j;
     int band_size;
+    float inv_band_size;
     band_size = (eband5ms[i+1]-eband5ms[i])<<FRAME_SIZE_SHIFT;
+    inv_band_size = 1.0f / band_size;
     for (j=0;j<band_size;j++) {
-      float frac = (float)j/band_size;
+      float frac = (float)j * inv_band_size;
       g[(eband5ms[i]<<FRAME_SIZE_SHIFT) + j] = (1-frac)*bandE[i] + frac*bandE[i+1];
     }
   }
@@ -170,15 +176,17 @@ CommonState common;
 
 static void check_init() {
   int i;
+  double dct_scale;
   if (common.init) return;
   common.kfft = rnn_fft_alloc_twiddles(2*FRAME_SIZE, NULL, NULL, NULL, 0);
   for (i=0;i<FRAME_SIZE;i++)
     common.half_window[i] = sin(.5*M_PI*sin(.5*M_PI*(i+.5)/FRAME_SIZE) * sin(.5*M_PI*(i+.5)/FRAME_SIZE));
+  dct_scale = sqrt(2.0 / NB_BANDS);
   for (i=0;i<NB_BANDS;i++) {
     int j;
+    double scale = (i==0) ? dct_scale * sqrt(.5) : dct_scale;
     for (j=0;j<NB_BANDS;j++) {
-      common.dct_table[i*NB_BANDS + j] = cos((i+.5)*j*M_PI/NB_BANDS);
-      if (j==0) common.dct_table[i*NB_BANDS + j] *= sqrt(.5);
+      common.dct_table[i*NB_BANDS + j] = (float)(cos((j+.5)*i*M_PI/NB_BANDS) * scale);
     }
   }
   common.init = 1;
@@ -190,10 +198,11 @@ static void dct(float *out, const float *in) {
   for (i=0;i<NB_BANDS;i++) {
     int j;
     float sum = 0;
+    const float *row = &common.dct_table[i*NB_BANDS];
     for (j=0;j<NB_BANDS;j++) {
-      sum += in[j] * common.dct_table[j*NB_BANDS + i];
+      sum += in[j] * row[j];
     }
-    out[i] = sum*sqrt(2./22);
+    out[i] = sum;
   }
 }
 
@@ -346,6 +355,15 @@ static int compute_frame_features(DenoiseState *st, kiss_fft_cpx *X, kiss_fft_cp
   frame_analysis(st, X, Ex, in);
   RNN_MOVE(st->pitch_buf, &st->pitch_buf[FRAME_SIZE], PITCH_BUF_SIZE-FRAME_SIZE);
   RNN_COPY(&st->pitch_buf[PITCH_BUF_SIZE-FRAME_SIZE], in, FRAME_SIZE);
+  for (i=0;i<NB_BANDS;i++) {
+    E += Ex[i];
+  }
+  if (!TRAINING && E < 0.04) {
+    /* If there's no audio, avoid messing up the state. */
+    RNN_CLEAR(features, NB_FEATURES);
+    st->last_gain = 0;
+    return 1;
+  }
   pre[0] = &st->pitch_buf[0];
   rnn_pitch_downsample(pre, pitch_buf, PITCH_BUF_SIZE, 1);
   rnn_pitch_search(pitch_buf+(PITCH_MAX_PERIOD>>1), pitch_buf, PITCH_FRAME_SIZE,
@@ -375,12 +393,6 @@ static int compute_frame_features(DenoiseState *st, kiss_fft_cpx *X, kiss_fft_cp
     Ly[i] = MAX16(logMax-7, MAX16(follow-1.5, Ly[i]));
     logMax = MAX16(logMax, Ly[i]);
     follow = MAX16(follow-1.5, Ly[i]);
-    E += Ex[i];
-  }
-  if (!TRAINING && E < 0.04) {
-    /* If there's no audio, avoid messing up the state. */
-    RNN_CLEAR(features, NB_FEATURES);
-    return 1;
   }
   dct(features, Ly);
   features[0] -= 12;
@@ -397,24 +409,26 @@ static int compute_frame_features(DenoiseState *st, kiss_fft_cpx *X, kiss_fft_cp
   }
   /* Spectral variability features. */
   if (st->memid == CEPS_MEM) st->memid = 0;
-  for (i=0;i<CEPS_MEM;i++)
   {
-    int j;
-    float mindist = 1e15f;
-    for (j=0;j<CEPS_MEM;j++)
+    float mindist[CEPS_MEM];
+    for (i=0;i<CEPS_MEM;i++) mindist[i] = 1e15f;
+    for (i=0;i<CEPS_MEM;i++)
     {
-      int k;
-      float dist=0;
-      for (k=0;k<NB_BANDS;k++)
+      int j;
+      for (j=i+1;j<CEPS_MEM;j++)
       {
-        float tmp;
-        tmp = st->cepstral_mem[i][k] - st->cepstral_mem[j][k];
-        dist += tmp*tmp;
+        int k;
+        float dist=0;
+        for (k=0;k<NB_BANDS;k++)
+        {
+          float diff = st->cepstral_mem[i][k] - st->cepstral_mem[j][k];
+          dist += diff*diff;
+        }
+        mindist[i] = MIN32(mindist[i], dist);
+        mindist[j] = MIN32(mindist[j], dist);
       }
-      if (j!=i)
-        mindist = MIN32(mindist, dist);
+      spec_variability += mindist[i];
     }
-    spec_variability += mindist;
   }
   features[NB_BANDS+3*NB_DELTA_CEPS+1] = spec_variability/CEPS_MEM-2.1;
   return TRAINING && E < 0.1;
