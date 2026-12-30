@@ -11,7 +11,7 @@ on:
         required: false
         type: string
       dry_run:
-        description: "Run preflight and build verification without publishing a GitHub Release or SLSA attestations"
+        description: "Run preflight, unit tests, and build verification without publishing a GitHub Release or SLSA attestations"
         required: false
         default: false
         type: boolean
@@ -142,6 +142,12 @@ jobs:
               fh.write(f"version_name={version_name}\n")
               fh.write(f"version_code={version_code}\n")
           PY
+
+  test:
+    name: Unit Tests (Linux)
+    needs:
+      - preflight
+    uses: ./.github/workflows/unit-tests.yml
 
   build-watch:
     name: Build Watch APK
@@ -285,6 +291,7 @@ jobs:
     timeout-minutes: 10
     needs:
       - preflight
+      - test
       - build-watch
       - build-pc
     permissions:
