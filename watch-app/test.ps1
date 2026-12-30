@@ -31,6 +31,7 @@ $ServiceTestNames = @(
     "BatteryPercentTest",
     "AudioBridgeServiceTeardownTest",
     "PowerAndUsbGuardTest",
+    "AdaptiveTimeoutRegressionTest",
     "AudioBridgeServiceErrorTest",
     "WifiPairingTest",
     "UsbPeerUidAuthTest",

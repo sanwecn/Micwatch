@@ -275,11 +275,15 @@ public class PowerAndUsbGuardTest {
                     stoppedModeRef.get() == Mode.BLUETOOTH);
             TestSupport.assertEquals("unbounded accept() must never be called",
                     0L, serverSocket.acceptWithoutTimeoutCalls.get());
-            TestSupport.assertTrue("bounded accept(1000) should iterate until idle timeout, got "
+            TestSupport.assertTrue("bounded adaptive accept(timeout) should iterate until idle timeout, got "
                             + serverSocket.acceptWithTimeoutCalls.get(),
                     serverSocket.acceptWithTimeoutCalls.get() >= 4);
-            TestSupport.assertEquals("BT accept timeout ms",
-                    AudioBridgeService.BT_ACCEPT_TIMEOUT_MS, serverSocket.lastAcceptTimeoutMs.get());
+            TestSupport.assertTrue("BT accept timeout ms must be bounded and adaptive, got "
+                            + serverSocket.lastAcceptTimeoutMs.get(),
+                    serverSocket.lastAcceptTimeoutMs.get() > 0
+                            && serverSocket.lastAcceptTimeoutMs.get() <= service.btAcceptMaxTimeoutMs);
+            TestSupport.assertEquals("final BT accept timeout ms should clamp to remaining idle window",
+                    3_000L, serverSocket.lastAcceptTimeoutMs.get());
             TestSupport.assertTrue("WakeLock must be renewed inside BT accept loop (acquires="
                             + service.testWakeLock.acquireCalls.get() + ")",
                     service.testWakeLock.acquireCalls.get() >= 2);

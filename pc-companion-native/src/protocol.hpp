@@ -195,6 +195,21 @@ struct LiveMeters {
     int battery = -1;
 };
 
+enum class WifiKeyOpKind : uint8_t { None = 0, SetPairingCode = 1, RotateKey = 2, Unpair = 3 };
+
+struct WifiKeyOpStatus {
+    bool inFlight = false;
+    WifiKeyOpKind activeKind = WifiKeyOpKind::None;
+    uint64_t activeRequestId = 0;
+
+    uint64_t completedRequestId = 0;
+    WifiKeyOpKind completedKind = WifiKeyOpKind::None;
+    bool completedSuccess = false;
+    bool completedUsbSynced = false;
+
+    bool operator==(const WifiKeyOpStatus& other) const = default;
+};
+
 struct EngineStatus {
     bool connected = false;
     ActiveTransport activeTransport = ActiveTransport::None;
@@ -208,6 +223,7 @@ struct EngineStatus {
     std::wstring wifiKeyIdHex;
     bool wifiKeySyncPending = false;
     bool wifiKeyMismatch = false;
+    WifiKeyOpStatus wifiKeyOp;
     std::wstring errorCode;
     std::wstring errorSummary;
     int battery = -1;

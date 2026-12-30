@@ -34,6 +34,7 @@ SERVICE_TESTS=(
     BatteryPercentTest
     AudioBridgeServiceTeardownTest
     PowerAndUsbGuardTest
+    AdaptiveTimeoutRegressionTest
     AudioBridgeServiceErrorTest
     WifiPairingTest
     UsbPeerUidAuthTest
