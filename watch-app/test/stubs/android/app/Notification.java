@@ -1,6 +1,7 @@
 package android.app;
 
 import android.content.Context;
+import android.graphics.drawable.Icon;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -15,22 +16,26 @@ public class Notification {
     public final List<Action> actions = new ArrayList<>();
 
     public static class Action {
-        public final int icon;
+        private final Icon icon;
         public final CharSequence title;
         public final PendingIntent actionIntent;
 
-        public Action(int icon, CharSequence title, PendingIntent intent) {
+        public Action(Icon icon, CharSequence title, PendingIntent intent) {
             this.icon = icon;
             this.title = title;
             this.actionIntent = intent;
         }
 
+        public Icon getIcon() {
+            return icon;
+        }
+
         public static class Builder {
-            private final int icon;
+            private final Icon icon;
             private final CharSequence title;
             private final PendingIntent intent;
 
-            public Builder(int icon, CharSequence title, PendingIntent intent) {
+            public Builder(Icon icon, CharSequence title, PendingIntent intent) {
                 this.icon = icon;
                 this.title = title;
                 this.intent = intent;
