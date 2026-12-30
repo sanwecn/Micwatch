@@ -45,6 +45,8 @@ struct WindowLayout {
     bool showWifi = false;
     bool showSpeaker = false;
     bool showSpeakerMeter = false;
+    bool showLoopDevice = false;
+    bool showMonitorAccent = false;
     bool scrollable = false;
 
     int headerHeight = kHeaderHeightCompact;
@@ -134,6 +136,14 @@ inline bool shouldShowSpeakerControls(ModePref mode, bool duplexActive) {
     return mode == ModePref::Wifi || (mode == ModePref::Auto && duplexActive);
 }
 
+inline bool shouldShowLoopDeviceRow(ModePref mode, bool duplexActive, bool localMonitorEnabled) {
+    return shouldShowSpeakerControls(mode, duplexActive) || localMonitorEnabled;
+}
+
+inline const wchar_t* loopDeviceLabel(bool showSpeaker) {
+    return showSpeaker ? L"电脑内录源:" : L"监听播放设备:";
+}
+
 inline int computeMaxClientHeightLogical(int workAreaHeightPx, int nonClientHeightPx, unsigned int dpi) {
     if (workAreaHeightPx <= 0 || dpi == 0) return 0;
     const int maxClientPx = std::max(0, workAreaHeightPx - std::max(0, nonClientHeightPx));
@@ -198,7 +208,8 @@ inline int computeScrollOffsetForVisibility(int currentScrollY, int viewportHeig
 }
 
 inline WindowLayout computeWindowLayout(ModePref mode, bool duplexActive,
-                                        const SetupBannerState& banner = SetupBannerState{}, int maxClientHeight = 0,
+                                        const SetupBannerState& banner = SetupBannerState{},
+                                        bool localMonitorEnabled = false, int maxClientHeight = 0,
                                         int scrollbarWidth = kDefaultScrollbarWidth) {
     WindowLayout lo;
     lo.showBanner = banner.visible;
@@ -209,6 +220,8 @@ inline WindowLayout computeWindowLayout(ModePref mode, bool duplexActive,
     lo.showWifi = shouldShowWifiControls(mode);
     lo.showSpeaker = shouldShowSpeakerControls(mode, duplexActive);
     lo.showSpeakerMeter = lo.showSpeaker;
+    lo.showLoopDevice = shouldShowLoopDeviceRow(mode, duplexActive, localMonitorEnabled);
+    lo.showMonitorAccent = !lo.showSpeaker && localMonitorEnabled;
     lo.headerHeight = lo.showSpeakerMeter ? kHeaderHeightDuplex : kHeaderHeightCompact;
     lo.bodyTop = lo.headerHeight;
     lo.footerHeight = kFooterHeight;
@@ -236,7 +249,7 @@ inline WindowLayout computeWindowLayout(ModePref mode, bool duplexActive,
     }
     const int audioSectionY = y;
     y += 26 + 34;
-    if (lo.showSpeaker) {
+    if (lo.showLoopDevice) {
         y += 34;
     }
     y += 38 + 32;
@@ -324,7 +337,7 @@ inline WindowLayout computeWindowLayout(ModePref mode, bool duplexActive,
     lo.cbOut = {118, y, 348 - scrollInset, 240};
     y += 34;
 
-    if (lo.showSpeaker) {
+    if (lo.showLoopDevice) {
         lo.lblLoop = {18, y + 4, 96, 20};
         lo.cbLoop = {118, y, 348 - scrollInset, 240};
         y += 34;
@@ -372,13 +385,13 @@ inline WindowLayout computeWindowLayout(ModePref mode, bool duplexActive,
 }
 
 inline bool shouldDefaultBannerCollapsed(ModePref mode, bool duplexActive, const SetupBannerState& banner,
-                                         int maxClientHeight) {
+                                         int maxClientHeight, bool localMonitorEnabled = false) {
     if (!banner.visible || maxClientHeight <= 0) {
         return false;
     }
     const SetupBannerState expanded =
         computeSetupBannerState(mode, !banner.needVbCable, banner.needAdb, /*collapsed=*/false);
-    const WindowLayout expandedLayout = computeWindowLayout(mode, duplexActive, expanded, 0);
+    const WindowLayout expandedLayout = computeWindowLayout(mode, duplexActive, expanded, localMonitorEnabled, 0);
     return expandedLayout.clientHeight > maxClientHeight;
 }
 
@@ -483,7 +496,7 @@ inline void populatePlainStatusCopy(const StatusCopyInput& in, EngineStatus& st)
         st.connected = true;
         st.activeTransport = in.wifiDuplexActive ? ActiveTransport::WifiDuplex : ActiveTransport::WifiMic;
         st.duplexActive = in.wifiDuplexActive;
-        st.transport = in.wifiDuplexActive ? L"Wi-Fi 项链" : L"Wi-Fi 无外放";
+        st.transport = in.wifiDuplexActive ? L"Wi-Fi 项链" : L"Wi-Fi 纯麦";
         st.detail = in.wifiDuplexActive ? L"双向音频已连接" : L"仅麦克风已连接";
         st.diagnosticDetail = in.wifiPeerIp;
         if (in.wifiUplinkPort != 0 && in.wifiUplinkPort != UDP_UPLINK_PORT) {
@@ -562,6 +575,85 @@ inline void populatePlainStatusCopy(const StatusCopyInput& in, EngineStatus& st)
             st.detail = L"自动监听 USB 底座 / Wi-Fi...";
         }
     }
+}
+
+inline std::wstring formatWifiAppliedHint(const std::wstring& manualIp, uint16_t port) {
+    if (!manualIp.empty()) {
+        return L"已应用 Wi-Fi 配置 (" + manualIp + L":" + std::to_wstring(port) + L")";
+    }
+    if (port != UDP_UPLINK_PORT) {
+        return L"已应用 Wi-Fi 配置 (端口 " + std::to_wstring(port) + L")";
+    }
+    return L"已应用 Wi-Fi 配置";
+}
+
+inline std::wstring formatPlainDiagnosticError(const std::wstring& errorCode) {
+    if (errorCode == L"WASAPI_OPEN_FAIL") {
+        return L"音频输出设备打开失败，请检查虚拟麦输出设备或点击「刷新设备」";
+    }
+    if (errorCode == L"WASAPI_RENDER_ERR") {
+        return L"音频输出中断，正在尝试重新连接输出设备";
+    }
+    if (errorCode == L"WASAPI_LOOPBACK_OPEN_FAIL") {
+        return L"电脑内录设备打开失败，请重新选择播放设备或点击「刷新设备」";
+    }
+    if (errorCode == L"WASAPI_LOOPBACK_ERR") {
+        return L"电脑内录中断，正在尝试重新连接播放设备";
+    }
+    if (errorCode == L"UDP_BIND_FAIL") {
+        return L"Wi-Fi 端口占用或绑定失败，请更换端口、切换绑定网卡或检查防火墙";
+    }
+    if (errorCode == L"UDP_SOCKET_FAIL") {
+        return L"Wi-Fi 网络通道创建失败，请检查网络或防火墙设置";
+    }
+    if (errorCode == L"UDP_BIND_IP_INVALID") {
+        return L"所选 Wi-Fi 绑定网卡无效，请重新选择网卡或设为自动选择";
+    }
+    if (!errorCode.empty()) {
+        return L"音频或网络发生异常，请点击「导出诊断」查看详情";
+    }
+    return L"";
+}
+
+enum class StatusFooterTone {
+    Subtle,
+    Warning,
+    Error,
+};
+
+struct StatusFooterDisplay {
+    StatusFooterTone tone = StatusFooterTone::Subtle;
+    std::wstring text;
+};
+
+inline StatusFooterDisplay resolveStatusFooter(const EngineStatus& st, const std::wstring& validationHint,
+                                               bool validationHintActive) {
+    if (validationHintActive && !validationHint.empty()) {
+        return {StatusFooterTone::Warning, validationHint};
+    }
+    if (!st.errorCode.empty()) {
+        return {StatusFooterTone::Error, formatPlainDiagnosticError(st.errorCode)};
+    }
+    if (!st.wifiError.empty()) {
+        const bool hasRawCode = (st.wifiError.find(L"WSA") != std::wstring::npos) ||
+                                (st.wifiError.find(L"UDP_") != std::wstring::npos) ||
+                                (st.wifiError.find(L"WASAPI_") != std::wstring::npos) ||
+                                (st.wifiError.find(L"HRESULT") != std::wstring::npos);
+        if (hasRawCode) {
+            return {StatusFooterTone::Warning, L"Wi-Fi 连接初始化失败，请检查网卡、端口或防火墙设置"};
+        }
+        return {StatusFooterTone::Warning, st.wifiError};
+    }
+    if (st.localMonitorActive && st.localMonitorSuppressed) {
+        return {StatusFooterTone::Warning, L"提示: 监听设备与虚拟麦输出相同，已暂停本机监听"};
+    }
+    if (st.outputPaused) {
+        return {StatusFooterTone::Warning, L"已暂停扬声器输出以防止啸叫，请先完成下方环境准备"};
+    }
+    if (!st.vbcableFound) {
+        return {StatusFooterTone::Warning, L"提示: 未安装 VB-Cable，当前已手动输出到物理设备"};
+    }
+    return {StatusFooterTone::Subtle, L"虚拟麦克风已就绪"};
 }
 
 } // namespace nomi
