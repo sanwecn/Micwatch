@@ -59,6 +59,7 @@ UI_FILES+=(
     "$SCRIPT_DIR/src/com/nomi/watchmic/Mode.java"
     "$SCRIPT_DIR/src/com/nomi/watchmic/Skin.java"
     "$SCRIPT_DIR/src/com/nomi/watchmic/BloubCloudRenderer.java"
+    "$SCRIPT_DIR/src/com/nomi/watchmic/WatchOverlayView.java"
     "$SCRIPT_DIR/src/com/nomi/watchmic/ModePickerView.java"
     "$SCRIPT_DIR/src/com/nomi/watchmic/WifiPairingView.java"
     "$SCRIPT_DIR/src/com/nomi/watchmic/NomiFaceView.java"
