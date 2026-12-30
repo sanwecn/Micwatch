@@ -90,6 +90,8 @@ public class AudioBridgeNotificationTest {
             Notification.Action muteAction = unmutedNotif.actions.get(0);
             Notification.Action stopAction = unmutedNotif.actions.get(1);
 
+            assertEquals(null, muteAction.getIcon(), "Mute action icon should be null");
+            assertEquals(null, stopAction.getIcon(), "Stop action icon should be null");
             assertEquals("静音", String.valueOf(muteAction.title), "Unmuted action title should be 静音");
             assertEquals("停止", String.valueOf(stopAction.title), "Stop action title should be 停止");
 
@@ -122,6 +124,10 @@ public class AudioBridgeNotificationTest {
             // Flip muted state and verify dynamic action title changes to 取消静音
             setField(service, "muted", true);
             Notification mutedNotif = service.buildNotification("USB 麦克风 · 已静音");
+            assertEquals(null, mutedNotif.actions.get(0).getIcon(),
+                    "Muted action icon should remain null");
+            assertEquals(null, mutedNotif.actions.get(1).getIcon(),
+                    "Stop action icon should remain null");
             assertEquals("取消静音", String.valueOf(mutedNotif.actions.get(0).title),
                     "Muted action title should switch to 取消静音");
             assertEquals("停止", String.valueOf(mutedNotif.actions.get(1).title),
