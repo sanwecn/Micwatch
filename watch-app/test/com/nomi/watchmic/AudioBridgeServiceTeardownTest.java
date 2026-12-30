@@ -7,7 +7,6 @@ import android.net.LocalServerSocket;
 import android.net.wifi.WifiManager;
 import android.os.PowerManager;
 
-import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.net.DatagramSocket;
 import java.net.InetAddress;
@@ -61,18 +60,18 @@ public class AudioBridgeServiceTeardownTest {
         WifiManager.WifiLock wifiLock = new WifiManager().createTestWifiLock();
         wifiLock.acquire();
 
-        setField(service, "audioManager", audioManager);
-        setField(service, "savedAudioMode", 3);
-        setField(service, "savedSpeakerphone", true);
-        setField(service, "wakeLock", wakeLock);
-        setField(service, "wifiLock", wifiLock);
-        ((AtomicBoolean) getField(service, "running")).set(true);
-        setField(service, "currentMode", Mode.WIFI);
+        TestSupport.setField(service, "audioManager", audioManager);
+        TestSupport.setField(service, "savedAudioMode", 3);
+        TestSupport.setField(service, "savedSpeakerphone", true);
+        TestSupport.setField(service, "wakeLock", wakeLock);
+        TestSupport.setField(service, "wifiLock", wifiLock);
+        ((AtomicBoolean) TestSupport.getField(service, "running")).set(true);
+        TestSupport.setField(service, "currentMode", Mode.WIFI);
 
         LocalServerSocket usbServer = new LocalServerSocket(Protocol.USB_SOCKET_NAME);
         DatagramSocket udpUplink = new DatagramSocket(0);
-        setField(service, "usbServerSocket", usbServer);
-        setField(service, "udpUplinkSocket", udpUplink);
+        TestSupport.setField(service, "usbServerSocket", usbServer);
+        TestSupport.setField(service, "udpUplinkSocket", udpUplink);
 
         CountDownLatch allStarted = new CountDownLatch(4);
         CountDownLatch releaseBlock = new CountDownLatch(1);
@@ -83,12 +82,12 @@ public class AudioBridgeServiceTeardownTest {
         Thread downlink = spawnUninterruptibleBlockedThread("test-downlink", allStarted, releaseBlock, interruptCount);
         Thread discovery = spawnUninterruptibleBlockedThread("test-discovery", allStarted, releaseBlock, interruptCount);
 
-        setField(service, "usbSessionThread", usbSession);
-        setField(service, "workerThread", worker);
-        setField(service, "downlinkThread", downlink);
-        setField(service, "discoveryThread", discovery);
+        TestSupport.setField(service, "usbSessionThread", usbSession);
+        TestSupport.setField(service, "workerThread", worker);
+        TestSupport.setField(service, "downlinkThread", downlink);
+        TestSupport.setField(service, "discoveryThread", discovery);
 
-        assertTrue(allStarted.await(2, TimeUnit.SECONDS), "All 4 simulated worker threads should start");
+        TestSupport.assertTrue("All 4 simulated worker threads should start", allStarted.await(2, TimeUnit.SECONDS));
 
         // Release blocked threads after 1.7s so each join() hits its full timeout (1500/1500/1200/1200ms = 5400ms total)
         // when executed sequentially, while ensuring threads eventually exit cleanly.
@@ -108,7 +107,7 @@ public class AudioBridgeServiceTeardownTest {
 
         if (!enforceAssertions) {
             releaseBlock.countDown();
-            ExecutorService exec = (ExecutorService) getField(service, "controlExecutor");
+            ExecutorService exec = (ExecutorService) TestSupport.getField(service, "controlExecutor");
             exec.awaitTermination(10, TimeUnit.SECONDS);
             usbSession.join(2000);
             worker.join(2000);
@@ -117,35 +116,33 @@ public class AudioBridgeServiceTeardownTest {
             return wallMs;
         }
 
-        assertTrue(wallMs < 50, "onDestroy() must return in < 50 ms on main thread, was " + wallMs + " ms");
-        assertTrue(service.stopForegroundCalls.get() >= 1, "onDestroy() must call stopForeground(STOP_FOREGROUND_REMOVE) immediately");
-        assertTrue(service.onDestroyCalls.get() == 1, "super.onDestroy() must be called once");
-        assertTrue(service.getCurrentMode() == Mode.NONE, "currentMode must be reset to NONE immediately");
-        assertTrue(!((AtomicBoolean) getField(service, "running")).get(), "running must be false immediately");
-        assertTrue(usbServer.closed.get(), "usbServerSocket must be closed immediately");
-        assertTrue(udpUplink.isClosed(), "udpUplinkSocket must be closed immediately");
+        TestSupport.assertTrue("onDestroy() must return in < 50 ms on main thread, was " + wallMs + " ms", wallMs < 50);
+        TestSupport.assertTrue("onDestroy() must call stopForeground(STOP_FOREGROUND_REMOVE) immediately", service.stopForegroundCalls.get() >= 1);
+        TestSupport.assertTrue("super.onDestroy() must be called once", service.onDestroyCalls.get() == 1);
+        TestSupport.assertTrue("currentMode must be reset to NONE immediately", service.getCurrentMode() == Mode.NONE);
+        TestSupport.assertTrue("running must be false immediately", !((AtomicBoolean) TestSupport.getField(service, "running")).get());
+        TestSupport.assertTrue("usbServerSocket must be closed immediately", usbServer.closed.get());
+        TestSupport.assertTrue("udpUplinkSocket must be closed immediately", udpUplink.isClosed());
 
         // Now allow the simulated blocked threads to finish so controlExecutor completes cleanup quickly
         releaseBlock.countDown();
 
-        ExecutorService exec = (ExecutorService) getField(service, "controlExecutor");
-        assertTrue(exec.isShutdown(), "controlExecutor must be shut down by onDestroy()");
-        assertTrue(exec.awaitTermination(5, TimeUnit.SECONDS), "controlExecutor must terminate cleanly");
+        ExecutorService exec = (ExecutorService) TestSupport.getField(service, "controlExecutor");
+        TestSupport.assertTrue("controlExecutor must be shut down by onDestroy()", exec.isShutdown());
+        TestSupport.assertTrue("controlExecutor must terminate cleanly", exec.awaitTermination(5, TimeUnit.SECONDS));
 
-        assertTrue(interruptCount.get() >= 4, "All 4 threads must have been interrupted, got " + interruptCount.get());
-        assertTrue(!usbSession.isAlive() && !worker.isAlive() && !downlink.isAlive() && !discovery.isAlive(),
-                "All 4 worker threads must be joined and dead");
-        assertTrue(getField(service, "usbSessionThread") == null
-                && getField(service, "workerThread") == null
-                && getField(service, "downlinkThread") == null
-                && getField(service, "discoveryThread") == null,
-                "All 4 thread references must be cleared");
-        assertTrue(audioManager.mode == 3 && audioManager.speakerphoneOn,
-                "restoreAudioRouting() must restore savedAudioMode and savedSpeakerphone");
-        assertTrue(!wakeLock.isHeld() && wakeLock.releaseCalls.get() == 1,
-                "wakeLock must be released once");
-        assertTrue(!wifiLock.isHeld() && wifiLock.releaseCalls.get() == 1,
-                "wifiLock must be released once");
+        TestSupport.assertTrue("All 4 threads must have been interrupted, got " + interruptCount.get(), interruptCount.get() >= 4);
+        TestSupport.assertTrue("All 4 worker threads must be joined and dead",
+                !usbSession.isAlive() && !worker.isAlive() && !downlink.isAlive() && !discovery.isAlive());
+        TestSupport.assertTrue("All 4 thread references must be cleared",
+                TestSupport.getField(service, "usbSessionThread") == null
+                && TestSupport.getField(service, "workerThread") == null
+                && TestSupport.getField(service, "downlinkThread") == null
+                && TestSupport.getField(service, "discoveryThread") == null);
+        TestSupport.assertTrue("restoreAudioRouting() must restore savedAudioMode and savedSpeakerphone",
+                audioManager.mode == 3 && audioManager.speakerphoneOn);
+        TestSupport.assertTrue("wakeLock must be released once", !wakeLock.isHeld() && wakeLock.releaseCalls.get() == 1);
+        TestSupport.assertTrue("wifiLock must be released once", !wifiLock.isHeld() && wifiLock.releaseCalls.get() == 1);
 
         return wallMs;
     }
@@ -158,13 +155,13 @@ public class AudioBridgeServiceTeardownTest {
         WifiManager.WifiLock wifiLock = new WifiManager().createTestWifiLock();
         wifiLock.acquire();
 
-        setField(service, "audioManager", audioManager);
-        setField(service, "savedAudioMode", 2);
-        setField(service, "savedSpeakerphone", true);
-        setField(service, "wakeLock", wakeLock);
-        setField(service, "wifiLock", wifiLock);
-        ((AtomicBoolean) getField(service, "running")).set(true);
-        setField(service, "currentMode", Mode.USB);
+        TestSupport.setField(service, "audioManager", audioManager);
+        TestSupport.setField(service, "savedAudioMode", 2);
+        TestSupport.setField(service, "savedSpeakerphone", true);
+        TestSupport.setField(service, "wakeLock", wakeLock);
+        TestSupport.setField(service, "wifiLock", wifiLock);
+        ((AtomicBoolean) TestSupport.getField(service, "running")).set(true);
+        TestSupport.setField(service, "currentMode", Mode.USB);
 
         CountDownLatch started = new CountDownLatch(4);
         Thread t1 = spawnInterruptibleThread("t-usb", started);
@@ -172,23 +169,23 @@ public class AudioBridgeServiceTeardownTest {
         Thread t3 = spawnInterruptibleThread("t-down", started);
         Thread t4 = spawnInterruptibleThread("t-disc", started);
 
-        setField(service, "usbSessionThread", t1);
-        setField(service, "workerThread", t2);
-        setField(service, "downlinkThread", t3);
-        setField(service, "discoveryThread", t4);
+        TestSupport.setField(service, "usbSessionThread", t1);
+        TestSupport.setField(service, "workerThread", t2);
+        TestSupport.setField(service, "downlinkThread", t3);
+        TestSupport.setField(service, "discoveryThread", t4);
 
-        assertTrue(started.await(2, TimeUnit.SECONDS), "Interruptible threads should start");
+        TestSupport.assertTrue("Interruptible threads should start", started.await(2, TimeUnit.SECONDS));
 
         long startNs = System.nanoTime();
         service.onDestroy();
         long wallMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNs);
-        assertTrue(wallMs < 50, "onDestroy() must return in < 50 ms, was " + wallMs + " ms");
+        TestSupport.assertTrue("onDestroy() must return in < 50 ms, was " + wallMs + " ms", wallMs < 50);
 
-        ExecutorService exec = (ExecutorService) getField(service, "controlExecutor");
-        assertTrue(exec.awaitTermination(2, TimeUnit.SECONDS), "controlExecutor should finish quickly for interruptible threads");
-        assertTrue(!t1.isAlive() && !t2.isAlive() && !t3.isAlive() && !t4.isAlive(), "All interruptible threads must terminate");
-        assertTrue(audioManager.mode == 2 && audioManager.speakerphoneOn, "Audio routing must be restored");
-        assertTrue(!wakeLock.isHeld() && !wifiLock.isHeld(), "Locks must be released");
+        ExecutorService exec = (ExecutorService) TestSupport.getField(service, "controlExecutor");
+        TestSupport.assertTrue("controlExecutor should finish quickly for interruptible threads", exec.awaitTermination(2, TimeUnit.SECONDS));
+        TestSupport.assertTrue("All interruptible threads must terminate", !t1.isAlive() && !t2.isAlive() && !t3.isAlive() && !t4.isAlive());
+        TestSupport.assertTrue("Audio routing must be restored", audioManager.mode == 2 && audioManager.speakerphoneOn);
+        TestSupport.assertTrue("Locks must be released", !wakeLock.isHeld() && !wifiLock.isHeld());
 
         System.out.println("PASS testOnDestroyInterruptsAndJoinsCleanly (onDestroy=" + wallMs + " ms)");
     }
@@ -196,10 +193,10 @@ public class AudioBridgeServiceTeardownTest {
     private static void testPostDestroyGuardsAndStopDeduplication() throws Exception {
         AudioBridgeService service = new AudioBridgeService();
         AudioManager audioManager = new AudioManager();
-        setField(service, "audioManager", audioManager);
+        TestSupport.setField(service, "audioManager", audioManager);
 
         // Hold controlExecutor briefly so repeated stopBridge() calls queue up and deduplicate
-        ExecutorService exec = (ExecutorService) getField(service, "controlExecutor");
+        ExecutorService exec = (ExecutorService) TestSupport.getField(service, "controlExecutor");
         CountDownLatch blockerEntered = new CountDownLatch(1);
         CountDownLatch releaseBlocker = new CountDownLatch(1);
         exec.execute(() -> {
@@ -209,7 +206,7 @@ public class AudioBridgeServiceTeardownTest {
             } catch (InterruptedException ignored) {
             }
         });
-        assertTrue(blockerEntered.await(2, TimeUnit.SECONDS), "Blocker task should start");
+        TestSupport.assertTrue("Blocker task should start", blockerEntered.await(2, TimeUnit.SECONDS));
 
         service.stopBridge();
         service.stopBridge();
@@ -218,7 +215,7 @@ public class AudioBridgeServiceTeardownTest {
         long startNs = System.nanoTime();
         service.onDestroy();
         long wallMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNs);
-        assertTrue(wallMs < 50, "onDestroy() with busy controlExecutor must return in < 50 ms, was " + wallMs + " ms");
+        TestSupport.assertTrue("onDestroy() with busy controlExecutor must return in < 50 ms, was " + wallMs + " ms", wallMs < 50);
 
         // Post-destroy calls must be safe no-ops (no RejectedExecutionException)
         service.startMode(Mode.USB);
@@ -226,10 +223,10 @@ public class AudioBridgeServiceTeardownTest {
         service.resetUsbClient();
 
         releaseBlocker.countDown();
-        assertTrue(exec.awaitTermination(3, TimeUnit.SECONDS), "controlExecutor must terminate cleanly");
+        TestSupport.assertTrue("controlExecutor must terminate cleanly", exec.awaitTermination(3, TimeUnit.SECONDS));
         // All 3 stopBridge() calls + onDestroy() should have deduplicated into a single stopBridgeInternal() call
-        assertTrue(audioManager.setModeCalls.get() == 1,
-                "Expected 1 deduplicated restoreAudioRouting() call, got " + audioManager.setModeCalls.get());
+        TestSupport.assertTrue("Expected 1 deduplicated restoreAudioRouting() call, got " + audioManager.setModeCalls.get(),
+                audioManager.setModeCalls.get() == 1);
 
         System.out.println("PASS testPostDestroyGuardsAndStopDeduplication (onDestroy=" + wallMs + " ms)");
     }
@@ -238,10 +235,10 @@ public class AudioBridgeServiceTeardownTest {
         AudioBridgeService service = new AudioBridgeService();
         PowerManager.WakeLock wakeLock = new PowerManager().createTestWakeLock();
         WifiManager.WifiLock wifiLock = new WifiManager().createTestWifiLock();
-        setField(service, "wakeLock", wakeLock);
-        setField(service, "wifiLock", wifiLock);
+        TestSupport.setField(service, "wakeLock", wakeLock);
+        TestSupport.setField(service, "wifiLock", wifiLock);
 
-        ExecutorService exec = (ExecutorService) getField(service, "controlExecutor");
+        ExecutorService exec = (ExecutorService) TestSupport.getField(service, "controlExecutor");
         CountDownLatch blockerEntered = new CountDownLatch(1);
         CountDownLatch releaseBlocker = new CountDownLatch(1);
         exec.execute(() -> {
@@ -251,7 +248,7 @@ public class AudioBridgeServiceTeardownTest {
             } catch (InterruptedException ignored) {
             }
         });
-        assertTrue(blockerEntered.await(2, TimeUnit.SECONDS), "Blocker task should start");
+        TestSupport.assertTrue("Blocker task should start", blockerEntered.await(2, TimeUnit.SECONDS));
 
         // Queue startMode while controlExecutor is busy, then immediately destroy
         service.startMode(Mode.WIFI);
@@ -259,13 +256,13 @@ public class AudioBridgeServiceTeardownTest {
         long startNs = System.nanoTime();
         service.onDestroy();
         long wallMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNs);
-        assertTrue(wallMs < 50, "onDestroy() must return in < 50 ms, was " + wallMs + " ms");
+        TestSupport.assertTrue("onDestroy() must return in < 50 ms, was " + wallMs + " ms", wallMs < 50);
 
         releaseBlocker.countDown();
-        assertTrue(exec.awaitTermination(3, TimeUnit.SECONDS), "controlExecutor must terminate cleanly");
-        assertTrue(service.getCurrentMode() == Mode.NONE, "startModeInternal must not start after destroying=true");
-        assertTrue(!wakeLock.isHeld() && !wifiLock.isHeld(), "No locks may remain held after teardown");
-        assertTrue(getField(service, "workerThread") == null, "No workerThread may be left running");
+        TestSupport.assertTrue("controlExecutor must terminate cleanly", exec.awaitTermination(3, TimeUnit.SECONDS));
+        TestSupport.assertTrue("startModeInternal must not start after destroying=true", service.getCurrentMode() == Mode.NONE);
+        TestSupport.assertTrue("No locks may remain held after teardown", !wakeLock.isHeld() && !wifiLock.isHeld());
+        TestSupport.assertTrue("No workerThread may be left running", TestSupport.getField(service, "workerThread") == null);
 
         System.out.println("PASS testConcurrentStartModeAndOnDestroy (onDestroy=" + wallMs + " ms)");
     }
@@ -275,19 +272,19 @@ public class AudioBridgeServiceTeardownTest {
         AudioManager audioManager = new AudioManager();
         PowerManager.WakeLock wakeLock = new PowerManager().createTestWakeLock();
         wakeLock.acquire();
-        setField(service, "audioManager", audioManager);
-        setField(service, "savedAudioMode", 1);
-        setField(service, "savedSpeakerphone", true);
-        setField(service, "wakeLock", wakeLock);
-        ((AtomicBoolean) getField(service, "running")).set(true);
-        setField(service, "currentMode", Mode.USB);
+        TestSupport.setField(service, "audioManager", audioManager);
+        TestSupport.setField(service, "savedAudioMode", 1);
+        TestSupport.setField(service, "savedSpeakerphone", true);
+        TestSupport.setField(service, "wakeLock", wakeLock);
+        ((AtomicBoolean) TestSupport.getField(service, "running")).set(true);
+        TestSupport.setField(service, "currentMode", Mode.USB);
 
         CountDownLatch started = new CountDownLatch(1);
         CountDownLatch releaseBlock = new CountDownLatch(1);
         AtomicInteger interruptCount = new AtomicInteger(0);
         Thread worker = spawnUninterruptibleBlockedThread("test-contended-worker", started, releaseBlock, interruptCount);
-        setField(service, "workerThread", worker);
-        assertTrue(started.await(2, TimeUnit.SECONDS), "Worker thread should start");
+        TestSupport.setField(service, "workerThread", worker);
+        TestSupport.assertTrue("Worker thread should start", started.await(2, TimeUnit.SECONDS));
 
         // Trigger stopBridge() so controlExecutor enters synchronized stopBridgeInternal() and holds the monitor lock
         service.stopBridge();
@@ -295,20 +292,20 @@ public class AudioBridgeServiceTeardownTest {
         while (interruptCount.get() == 0 && System.nanoTime() < deadline) {
             Thread.sleep(10);
         }
-        assertTrue(interruptCount.get() >= 1, "controlExecutor should be inside stopBridgeInternal() joining worker");
+        TestSupport.assertTrue("controlExecutor should be inside stopBridgeInternal() joining worker", interruptCount.get() >= 1);
 
         // Calling onDestroy() now must NOT block on the AudioBridgeService monitor lock
         long startNs = System.nanoTime();
         service.onDestroy();
         long wallMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNs);
-        assertTrue(wallMs < 50, "onDestroy() must not contend on monitor lock, was " + wallMs + " ms");
+        TestSupport.assertTrue("onDestroy() must not contend on monitor lock, was " + wallMs + " ms", wallMs < 50);
 
         releaseBlock.countDown();
-        ExecutorService exec = (ExecutorService) getField(service, "controlExecutor");
-        assertTrue(exec.awaitTermination(5, TimeUnit.SECONDS), "controlExecutor must terminate cleanly");
-        assertTrue(!worker.isAlive(), "Worker thread must be joined and dead");
-        assertTrue(!wakeLock.isHeld(), "wakeLock must be released");
-        assertTrue(audioManager.mode == 1 && audioManager.speakerphoneOn, "Audio routing must be restored");
+        ExecutorService exec = (ExecutorService) TestSupport.getField(service, "controlExecutor");
+        TestSupport.assertTrue("controlExecutor must terminate cleanly", exec.awaitTermination(5, TimeUnit.SECONDS));
+        TestSupport.assertTrue("Worker thread must be joined and dead", !worker.isAlive());
+        TestSupport.assertTrue("wakeLock must be released", !wakeLock.isHeld());
+        TestSupport.assertTrue("Audio routing must be restored", audioManager.mode == 1 && audioManager.speakerphoneOn);
 
         System.out.println("PASS testOnDestroyDoesNotContendWithInFlightStopBridgeInternal (onDestroy=" + wallMs + " ms)");
     }
@@ -317,16 +314,16 @@ public class AudioBridgeServiceTeardownTest {
         AudioBridgeService service = new AudioBridgeService();
 
         float low = service.adjustMicGain(-1000.0f);
-        assertTrue(low == AudioBridgeService.MIC_GAIN_MIN,
-                "adjustMicGain must clamp to MIC_GAIN_MIN (" + AudioBridgeService.MIC_GAIN_MIN + "), got " + low);
+        TestSupport.assertTrue("adjustMicGain must clamp to MIC_GAIN_MIN (" + AudioBridgeService.MIC_GAIN_MIN + "), got " + low,
+                low == AudioBridgeService.MIC_GAIN_MIN);
 
         float high = service.adjustMicGain(1000.0f);
-        assertTrue(high == AudioBridgeService.MIC_GAIN_MAX,
-                "adjustMicGain must clamp to MIC_GAIN_MAX (" + AudioBridgeService.MIC_GAIN_MAX + "), got " + high);
+        TestSupport.assertTrue("adjustMicGain must clamp to MIC_GAIN_MAX (" + AudioBridgeService.MIC_GAIN_MAX + "), got " + high,
+                high == AudioBridgeService.MIC_GAIN_MAX);
 
         float mid = service.adjustMicGain(-10.0f);
-        assertTrue(mid == AudioBridgeService.MIC_GAIN_MAX - 10.0f,
-                "adjustMicGain within bounds should step accurately, got " + mid);
+        TestSupport.assertTrue("adjustMicGain within bounds should step accurately, got " + mid,
+                mid == AudioBridgeService.MIC_GAIN_MAX - 10.0f);
 
         System.out.println("PASS testAdjustMicGainClampsToBounds (min=" + low + ", max=" + high + ")");
     }
@@ -343,21 +340,21 @@ public class AudioBridgeServiceTeardownTest {
             WifiManager.WifiLock wifiLock = new WifiManager().createTestWifiLock();
             wifiLock.acquire();
 
-            setField(service, "audioManager", audioManager);
-            setField(service, "savedAudioMode", 3);
-            setField(service, "savedSpeakerphone", true);
-            setField(service, "wakeLock", wakeLock);
-            setField(service, "wifiLock", wifiLock);
-            ((AtomicBoolean) getField(service, "wifiLockAcquired")).set(true);
-            setField(service, "udpUplinkSocket", udpUplink);
-            setField(service, "wifiPeerSnapshot",
+            TestSupport.setField(service, "audioManager", audioManager);
+            TestSupport.setField(service, "savedAudioMode", 3);
+            TestSupport.setField(service, "savedSpeakerphone", true);
+            TestSupport.setField(service, "wakeLock", wakeLock);
+            TestSupport.setField(service, "wifiLock", wifiLock);
+            ((AtomicBoolean) TestSupport.getField(service, "wifiLockAcquired")).set(true);
+            TestSupport.setField(service, "udpUplinkSocket", udpUplink);
+            TestSupport.setField(service, "wifiPeerSnapshot",
                     new AudioBridgeService.WifiPeerSnapshot(InetAddress.getLoopbackAddress(), 12345));
-            ((AtomicBoolean) getField(service, "running")).set(true);
-            ((AtomicInteger) getField(service, "sessionGen")).set(5);
-            setField(service, "currentMode", Mode.WIFI);
-            setField(service, "wifiDuplexActive", true);
-            setField(service, "lastSpkVis", 0.7f);
-            setField(service, "lastSpkActiveMs", 1234L);
+            ((AtomicBoolean) TestSupport.getField(service, "running")).set(true);
+            ((AtomicInteger) TestSupport.getField(service, "sessionGen")).set(5);
+            TestSupport.setField(service, "currentMode", Mode.WIFI);
+            TestSupport.setField(service, "wifiDuplexActive", true);
+            TestSupport.setField(service, "lastSpkVis", 0.7f);
+            TestSupport.setField(service, "lastSpkActiveMs", 1234L);
 
             List<String> localIps = new ArrayList<>();
             AtomicBoolean socketOpenWhenLocalIpCleared = new AtomicBoolean(false);
@@ -393,35 +390,35 @@ public class AudioBridgeServiceTeardownTest {
             cleanup.setAccessible(true);
             cleanup.invoke(service, 5);
 
-            assertTrue(localIps.size() == 1 && "".equals(localIps.get(0)),
-                    "cleanupOnWorkerExit must emit notifyLocalIp(\"\") exactly once, got " + localIps);
-            assertTrue(socketOpenWhenLocalIpCleared.get(),
-                    "notifyLocalIp(\"\") in cleanupOnWorkerExit must fire before sockets are closed");
-            assertTrue(udpUplink.isClosed(), "cleanupOnWorkerExit must close active sockets");
-            assertTrue(getField(service, "wifiPeerSnapshot") == null,
-                    "cleanupOnWorkerExit must clear wifiPeerSnapshot");
-            assertTrue(audioManager.mode == 3 && audioManager.speakerphoneOn,
-                    "cleanupOnWorkerExit must restore audio routing");
-            assertTrue(!wakeLock.isHeld() && wakeLock.releaseCalls.get() == 1,
-                    "cleanupOnWorkerExit must release wakeLock once");
-            assertTrue(!wifiLock.isHeld() && wifiLock.releaseCalls.get() == 1,
-                    "cleanupOnWorkerExit must release wifiLock once");
-            assertTrue(service.stopForegroundCalls.get() == 1,
-                    "cleanupOnWorkerExit must stop foreground service when not destroying");
-            assertTrue(sessionStoppedCalls.get() == 1 && stoppedModeRef.get() == Mode.WIFI,
-                    "cleanupOnWorkerExit must invoke onSessionStopped(Mode.WIFI)");
+            TestSupport.assertTrue("cleanupOnWorkerExit must emit notifyLocalIp(\"\") exactly once, got " + localIps,
+                    localIps.size() == 1 && "".equals(localIps.get(0)));
+            TestSupport.assertTrue("notifyLocalIp(\"\") in cleanupOnWorkerExit must fire before sockets are closed",
+                    socketOpenWhenLocalIpCleared.get());
+            TestSupport.assertTrue("cleanupOnWorkerExit must close active sockets", udpUplink.isClosed());
+            TestSupport.assertTrue("cleanupOnWorkerExit must clear wifiPeerSnapshot",
+                    TestSupport.getField(service, "wifiPeerSnapshot") == null);
+            TestSupport.assertTrue("cleanupOnWorkerExit must restore audio routing",
+                    audioManager.mode == 3 && audioManager.speakerphoneOn);
+            TestSupport.assertTrue("cleanupOnWorkerExit must release wakeLock once",
+                    !wakeLock.isHeld() && wakeLock.releaseCalls.get() == 1);
+            TestSupport.assertTrue("cleanupOnWorkerExit must release wifiLock once",
+                    !wifiLock.isHeld() && wifiLock.releaseCalls.get() == 1);
+            TestSupport.assertTrue("cleanupOnWorkerExit must stop foreground service when not destroying",
+                    service.stopForegroundCalls.get() == 1);
+            TestSupport.assertTrue("cleanupOnWorkerExit must invoke onSessionStopped(Mode.WIFI)",
+                    sessionStoppedCalls.get() == 1 && stoppedModeRef.get() == Mode.WIFI);
 
             // Verify destroying=true prevents double stopForeground
-            ((AtomicBoolean) getField(service, "destroying")).set(true);
-            ((AtomicBoolean) getField(service, "running")).set(true);
-            ((AtomicInteger) getField(service, "sessionGen")).set(8);
-            setField(service, "currentMode", Mode.USB);
+            ((AtomicBoolean) TestSupport.getField(service, "destroying")).set(true);
+            ((AtomicBoolean) TestSupport.getField(service, "running")).set(true);
+            ((AtomicInteger) TestSupport.getField(service, "sessionGen")).set(8);
+            TestSupport.setField(service, "currentMode", Mode.USB);
             cleanup.invoke(service, 8);
-            assertTrue(service.stopForegroundCalls.get() == 1,
-                    "cleanupOnWorkerExit must not call stopForeground when destroying=true");
+            TestSupport.assertTrue("cleanupOnWorkerExit must not call stopForeground when destroying=true",
+                    service.stopForegroundCalls.get() == 1);
         } finally {
             udpUplink.close();
-            ((ExecutorService) getField(service, "controlExecutor")).shutdownNow();
+            ((ExecutorService) TestSupport.getField(service, "controlExecutor")).shutdownNow();
         }
         System.out.println("PASS testCleanupOnWorkerExitOrderingAndDestroyingGuard");
     }
@@ -435,11 +432,11 @@ public class AudioBridgeServiceTeardownTest {
             WifiManager.WifiLock wifiLock = new WifiManager().createTestWifiLock();
             wifiLock.acquire();
 
-            setField(service, "audioManager", audioManager);
-            setField(service, "savedAudioMode", 2);
-            setField(service, "savedSpeakerphone", true);
-            setField(service, "wifiLock", wifiLock);
-            ((AtomicBoolean) getField(service, "wifiLockAcquired")).set(true);
+            TestSupport.setField(service, "audioManager", audioManager);
+            TestSupport.setField(service, "savedAudioMode", 2);
+            TestSupport.setField(service, "savedSpeakerphone", true);
+            TestSupport.setField(service, "wifiLock", wifiLock);
+            ((AtomicBoolean) TestSupport.getField(service, "wifiLockAcquired")).set(true);
 
             AtomicInteger playerStopCalls = new AtomicInteger(0);
             AtomicInteger playerReleaseCalls = new AtomicInteger(0);
@@ -454,25 +451,25 @@ public class AudioBridgeServiceTeardownTest {
                     playerReleaseCalls.incrementAndGet();
                 }
             };
-            setField(service, "wifiPlayer", trackingPlayer1);
-            setField(service, "lastSpkVis", 0.8f);
-            setField(service, "lastSpkActiveMs", 999L);
+            TestSupport.setField(service, "wifiPlayer", trackingPlayer1);
+            TestSupport.setField(service, "lastSpkVis", 0.8f);
+            TestSupport.setField(service, "lastSpkActiveMs", 999L);
 
             Method teardownDuplex = AudioBridgeService.class.getDeclaredMethod(
                     "teardownWifiDuplexPlayback", boolean.class);
             teardownDuplex.setAccessible(true);
             boolean routingActive = (Boolean) teardownDuplex.invoke(service, true);
 
-            assertTrue(!routingActive, "teardownWifiDuplexPlayback must return false");
-            assertTrue(getField(service, "wifiPlayer") == null,
-                    "teardownWifiDuplexPlayback must clear wifiPlayer");
-            assertTrue(playerStopCalls.get() == 1 && playerReleaseCalls.get() == 1,
-                    "teardownWifiDuplexPlayback must stop and release wifiPlayer");
-            assertTrue(audioManager.mode == 2 && audioManager.speakerphoneOn,
-                    "teardownWifiDuplexPlayback must restore audio routing when active");
-            assertTrue(((Float) getField(service, "lastSpkVis")) == 0f
-                    && ((Long) getField(service, "lastSpkActiveMs")) == 0L,
-                    "teardownWifiDuplexPlayback must zero speaker visual state");
+            TestSupport.assertTrue("teardownWifiDuplexPlayback must return false", !routingActive);
+            TestSupport.assertTrue("teardownWifiDuplexPlayback must clear wifiPlayer",
+                    TestSupport.getField(service, "wifiPlayer") == null);
+            TestSupport.assertTrue("teardownWifiDuplexPlayback must stop and release wifiPlayer",
+                    playerStopCalls.get() == 1 && playerReleaseCalls.get() == 1);
+            TestSupport.assertTrue("teardownWifiDuplexPlayback must restore audio routing when active",
+                    audioManager.mode == 2 && audioManager.speakerphoneOn);
+            TestSupport.assertTrue("teardownWifiDuplexPlayback must zero speaker visual state",
+                    ((Float) TestSupport.getField(service, "lastSpkVis")) == 0f
+                    && ((Long) TestSupport.getField(service, "lastSpkActiveMs")) == 0L);
 
             // Now test cleanupWifiPeerAudio with active recorder, player, routing, disabled duplex, and wifiLock
             audioManager.setMode(0);
@@ -489,10 +486,10 @@ public class AudioBridgeServiceTeardownTest {
                     playerReleaseCalls.incrementAndGet();
                 }
             };
-            setField(service, "wifiPlayer", trackingPlayer2);
-            setField(service, "lastSpkVis", 0.5f);
-            setField(service, "lastSpkActiveMs", 555L);
-            setField(service, "wifiDuplexActive", false);
+            TestSupport.setField(service, "wifiPlayer", trackingPlayer2);
+            TestSupport.setField(service, "lastSpkVis", 0.5f);
+            TestSupport.setField(service, "lastSpkActiveMs", 555L);
+            TestSupport.setField(service, "wifiDuplexActive", false);
 
             List<Boolean> duplexEvents = new ArrayList<>();
             service.setCallback(new AudioBridgeService.BridgeCallback() {
@@ -516,24 +513,24 @@ public class AudioBridgeServiceTeardownTest {
             cleanupPeer.setAccessible(true);
             cleanupPeer.invoke(service, recorder, true, true);
 
-            assertTrue(recorder.released.get(), "cleanupWifiPeerAudio must release AudioRecord");
-            assertTrue(getField(service, "wifiPlayer") == null,
-                    "cleanupWifiPeerAudio must clear wifiPlayer");
-            assertTrue(playerStopCalls.get() == 2 && playerReleaseCalls.get() == 2,
-                    "cleanupWifiPeerAudio must stop and release wifiPlayer");
-            assertTrue(audioManager.mode == 2 && audioManager.speakerphoneOn,
-                    "cleanupWifiPeerAudio must restore duplex audio routing");
-            assertTrue(((Float) getField(service, "lastSpkVis")) == 0f
-                    && ((Long) getField(service, "lastSpkActiveMs")) == 0L,
-                    "cleanupWifiPeerAudio must zero speaker visual state");
-            assertTrue((Boolean) getField(service, "wifiDuplexActive"),
-                    "cleanupWifiPeerAudio must re-enable wifiDuplexActive when allowDuplex=true");
-            assertTrue(duplexEvents.size() == 1 && duplexEvents.get(0),
-                    "cleanupWifiPeerAudio must notify onWifiDuplexChanged(true)");
-            assertTrue(!wifiLock.isHeld() && wifiLock.releaseCalls.get() == 1,
-                    "cleanupWifiPeerAudio must release wifiLock");
+            TestSupport.assertTrue("cleanupWifiPeerAudio must release AudioRecord", recorder.released.get());
+            TestSupport.assertTrue("cleanupWifiPeerAudio must clear wifiPlayer",
+                    TestSupport.getField(service, "wifiPlayer") == null);
+            TestSupport.assertTrue("cleanupWifiPeerAudio must stop and release wifiPlayer",
+                    playerStopCalls.get() == 2 && playerReleaseCalls.get() == 2);
+            TestSupport.assertTrue("cleanupWifiPeerAudio must restore duplex audio routing",
+                    audioManager.mode == 2 && audioManager.speakerphoneOn);
+            TestSupport.assertTrue("cleanupWifiPeerAudio must zero speaker visual state",
+                    ((Float) TestSupport.getField(service, "lastSpkVis")) == 0f
+                    && ((Long) TestSupport.getField(service, "lastSpkActiveMs")) == 0L);
+            TestSupport.assertTrue("cleanupWifiPeerAudio must re-enable wifiDuplexActive when allowDuplex=true",
+                    (Boolean) TestSupport.getField(service, "wifiDuplexActive"));
+            TestSupport.assertTrue("cleanupWifiPeerAudio must notify onWifiDuplexChanged(true)",
+                    duplexEvents.size() == 1 && duplexEvents.get(0));
+            TestSupport.assertTrue("cleanupWifiPeerAudio must release wifiLock",
+                    !wifiLock.isHeld() && wifiLock.releaseCalls.get() == 1);
         } finally {
-            ((ExecutorService) getField(service, "controlExecutor")).shutdownNow();
+            ((ExecutorService) TestSupport.getField(service, "controlExecutor")).shutdownNow();
         }
         System.out.println("PASS testWifiPeerAndDuplexTeardownHelpers");
     }
@@ -573,21 +570,4 @@ public class AudioBridgeServiceTeardownTest {
         return t;
     }
 
-    private static void setField(Object target, String name, Object value) throws Exception {
-        Field f = target.getClass().getDeclaredField(name);
-        f.setAccessible(true);
-        f.set(target, value);
-    }
-
-    private static Object getField(Object target, String name) throws Exception {
-        Field f = target.getClass().getDeclaredField(name);
-        f.setAccessible(true);
-        return f.get(target);
-    }
-
-    private static void assertTrue(boolean cond, String message) {
-        if (!cond) {
-            throw new AssertionError("Assertion failed: " + message);
-        }
-    }
 }

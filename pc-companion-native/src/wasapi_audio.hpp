@@ -3,6 +3,7 @@
 #include <windows.h>
 #include <mmdeviceapi.h>
 #include <audioclient.h>
+#include <endpointvolume.h>
 #include <avrt.h>
 #include <functiondiscoverykeys_devpkey.h>
 #include <ksmedia.h>
@@ -100,8 +101,8 @@ public:
 
     HRESULT STDMETHODCALLTYPE OnDefaultDeviceChanged(EDataFlow flow, ERole /*role*/,
                                                      LPCWSTR /*pwstrDefaultDeviceId*/) override {
-        if (flow == eRender) {
-            notify();
+        if (flow == eRender || flow == eCapture) {
+            notify(flow == eRender);
         }
         return S_OK;
     }
@@ -111,14 +112,16 @@ public:
     }
 
 private:
-    void notify() {
+    void notify(bool wakeMonitor = true) {
         HWND target = hwnd_.load(std::memory_order_acquire);
         if (target && msg_ != 0) {
             PostMessageW(target, msg_, 0, 0);
         }
-        HANDLE monEvt = monitorWakeEvent_.load(std::memory_order_acquire);
-        if (monEvt) {
-            SetEvent(monEvt);
+        if (wakeMonitor) {
+            HANDLE monEvt = monitorWakeEvent_.load(std::memory_order_acquire);
+            if (monEvt) {
+                SetEvent(monEvt);
+            }
         }
     }
 
@@ -164,11 +167,45 @@ public:
 
     void setDiagnostics(DiagRingBuffer* diag) { diag_.store(diag, std::memory_order_release); }
 
+    struct VbCableRepairResult {
+        int endpointsInspected = 0;
+        int endpointsRepaired = 0;
+        HRESULT lastError = S_OK;
+    };
+
+    static void probeEndpointVolume(IMMDevice* dev, bool& outMuteKnown, bool& outMuted, bool& outVolumeKnown,
+                                    float& outVolumeScalar) {
+        outMuteKnown = false;
+        outMuted = false;
+        outVolumeKnown = false;
+        outVolumeScalar = 1.0f;
+        if (!dev) return;
+
+        IAudioEndpointVolume* epVol = nullptr;
+        if (SUCCEEDED(
+                dev->Activate(__uuidof(IAudioEndpointVolume), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(&epVol))) &&
+            epVol) {
+            BOOL muted = FALSE;
+            float scalar = 1.0f;
+            if (SUCCEEDED(epVol->GetMute(&muted))) {
+                outMuteKnown = true;
+                outMuted = (muted != FALSE);
+            }
+            if (SUCCEEDED(epVol->GetMasterVolumeLevelScalar(&scalar))) {
+                outVolumeKnown = true;
+                outVolumeScalar = std::clamp(scalar, 0.0f, 1.0f);
+            }
+            epVol->Release();
+        }
+    }
+
     void enumerateDevices(std::vector<AudioDeviceInfo>& outOutputs, std::vector<AudioDeviceInfo>& outLoopbacks,
-                          bool& outVbCableFound) {
+                          bool& outVbCableFound, VbCableHealth* outHealth = nullptr) {
         outOutputs.clear();
         outLoopbacks.clear();
         outVbCableFound = false;
+        VbCableHealth health;
+        health.probed = true;
 
         HRESULT hrCo = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
         bool didInit = SUCCEEDED(hrCo);
@@ -178,6 +215,8 @@ public:
                                     reinterpret_cast<void**>(&enumerator))) ||
             !enumerator) {
             if (didInit) CoUninitialize();
+            health.status = classifyVbCableHealth(health);
+            if (outHealth) *outHealth = health;
             return;
         }
 
@@ -186,6 +225,20 @@ public:
         if (SUCCEEDED(enumerator->GetDefaultAudioEndpoint(eRender, eConsole, &defDev)) && defDev) {
             defaultRenderId = getDeviceIdString(defDev);
             defDev->Release();
+        }
+
+        std::wstring defaultCaptureConsoleId;
+        IMMDevice* defCapConsole = nullptr;
+        if (SUCCEEDED(enumerator->GetDefaultAudioEndpoint(eCapture, eConsole, &defCapConsole)) && defCapConsole) {
+            defaultCaptureConsoleId = getDeviceIdString(defCapConsole);
+            defCapConsole->Release();
+        }
+
+        std::wstring defaultCaptureCommId;
+        IMMDevice* defCapComm = nullptr;
+        if (SUCCEEDED(enumerator->GetDefaultAudioEndpoint(eCapture, eCommunications, &defCapComm)) && defCapComm) {
+            defaultCaptureCommId = getDeviceIdString(defCapComm);
+            defCapComm->Release();
         }
 
         IMMDeviceCollection* col = nullptr;
@@ -205,6 +258,12 @@ public:
                     containsInsensitive(info.name, L"cable input") || containsInsensitive(info.name, L"vb-audio");
                 if (containsInsensitive(info.name, L"cable input")) {
                     outVbCableFound = true;
+                    if (!health.inputActive) {
+                        health.inputFound = true;
+                        health.inputActive = true;
+                        probeEndpointVolume(dev, health.inputMuteKnown, health.inputMuted, health.inputVolumeKnown,
+                                            health.inputVolumeScalar);
+                    }
                 }
 
                 outOutputs.push_back(info);
@@ -217,8 +276,146 @@ public:
             col->Release();
         }
 
+        if (!health.inputActive) {
+            IMMDeviceCollection* disabledRenderCol = nullptr;
+            if (SUCCEEDED(enumerator->EnumAudioEndpoints(eRender, DEVICE_STATE_DISABLED, &disabledRenderCol)) &&
+                disabledRenderCol) {
+                UINT count = 0;
+                disabledRenderCol->GetCount(&count);
+                for (UINT i = 0; i < count; ++i) {
+                    IMMDevice* dev = nullptr;
+                    if (FAILED(disabledRenderCol->Item(i, &dev)) || !dev) continue;
+                    std::wstring name = getDeviceFriendlyName(dev);
+                    dev->Release();
+                    if (containsInsensitive(name, L"cable input")) {
+                        health.inputFound = true;
+                        health.inputActive = false;
+                        break;
+                    }
+                }
+                disabledRenderCol->Release();
+            }
+        }
+
+        IMMDeviceCollection* capCol = nullptr;
+        if (SUCCEEDED(enumerator->EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE | DEVICE_STATE_DISABLED, &capCol)) &&
+            capCol) {
+            UINT count = 0;
+            capCol->GetCount(&count);
+            for (UINT i = 0; i < count; ++i) {
+                IMMDevice* dev = nullptr;
+                if (FAILED(capCol->Item(i, &dev)) || !dev) continue;
+
+                std::wstring name = getDeviceFriendlyName(dev);
+                if (containsInsensitive(name, L"cable output")) {
+                    DWORD devState = 0;
+                    bool isActive = SUCCEEDED(dev->GetState(&devState)) && (devState == DEVICE_STATE_ACTIVE);
+                    if (!health.outputFound || (!health.outputActive && isActive)) {
+                        std::wstring id = getDeviceIdString(dev);
+                        health.outputFound = true;
+                        health.outputActive = isActive;
+                        health.outputIsDefaultConsole =
+                            isActive && !defaultCaptureConsoleId.empty() && (id == defaultCaptureConsoleId);
+                        health.outputIsDefaultComm =
+                            isActive && !defaultCaptureCommId.empty() && (id == defaultCaptureCommId);
+                        if (isActive) {
+                            probeEndpointVolume(dev, health.outputMuteKnown, health.outputMuted,
+                                                health.outputVolumeKnown, health.outputVolumeScalar);
+                        } else {
+                            health.outputMuteKnown = false;
+                            health.outputMuted = false;
+                            health.outputVolumeKnown = false;
+                            health.outputVolumeScalar = 1.0f;
+                        }
+                    }
+                }
+                dev->Release();
+            }
+            capCol->Release();
+        }
+
         enumerator->Release();
         if (didInit) CoUninitialize();
+
+        health.status = classifyVbCableHealth(health);
+        if (outHealth) *outHealth = health;
+    }
+
+    // Explicit user-triggered repair: unmutes VB-Cable endpoints and restores near-zero volume to 100%.
+    // Never called automatically in the background and isolated from the real-time WASAPI render thread.
+    VbCableRepairResult repairVbCableEndpoints() {
+        VbCableRepairResult result;
+
+        HRESULT hrCo = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        bool didInit = SUCCEEDED(hrCo);
+
+        IMMDeviceEnumerator* enumerator = nullptr;
+        HRESULT hrEnum = CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
+                                          __uuidof(IMMDeviceEnumerator), reinterpret_cast<void**>(&enumerator));
+        if (FAILED(hrEnum) || !enumerator) {
+            result.lastError = FAILED(hrEnum) ? hrEnum : E_FAIL;
+            if (didInit) CoUninitialize();
+            return result;
+        }
+
+        auto repairFlow = [&](EDataFlow flow, const wchar_t* needle) {
+            IMMDeviceCollection* col = nullptr;
+            HRESULT hrCol = enumerator->EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE, &col);
+            if (FAILED(hrCol) || !col) {
+                if (FAILED(hrCol)) result.lastError = hrCol;
+                return;
+            }
+            UINT count = 0;
+            col->GetCount(&count);
+            for (UINT i = 0; i < count; ++i) {
+                IMMDevice* dev = nullptr;
+                if (FAILED(col->Item(i, &dev)) || !dev) continue;
+                std::wstring name = getDeviceFriendlyName(dev);
+                if (containsInsensitive(name, needle)) {
+                    ++result.endpointsInspected;
+                    IAudioEndpointVolume* epVol = nullptr;
+                    HRESULT hrAct = dev->Activate(__uuidof(IAudioEndpointVolume), CLSCTX_ALL, nullptr,
+                                                  reinterpret_cast<void**>(&epVol));
+                    if (SUCCEEDED(hrAct) && epVol) {
+                        bool modified = false;
+                        BOOL muted = FALSE;
+                        if (SUCCEEDED(epVol->GetMute(&muted)) && muted != FALSE) {
+                            HRESULT hrMute = epVol->SetMute(FALSE, nullptr);
+                            if (SUCCEEDED(hrMute)) {
+                                modified = true;
+                            } else {
+                                result.lastError = hrMute;
+                            }
+                        }
+                        float scalar = 1.0f;
+                        if (SUCCEEDED(epVol->GetMasterVolumeLevelScalar(&scalar)) &&
+                            scalar < kVbCableLowVolumeThreshold) {
+                            HRESULT hrVol = epVol->SetMasterVolumeLevelScalar(1.0f, nullptr);
+                            if (SUCCEEDED(hrVol)) {
+                                modified = true;
+                            } else {
+                                result.lastError = hrVol;
+                            }
+                        }
+                        if (modified) {
+                            ++result.endpointsRepaired;
+                        }
+                        epVol->Release();
+                    } else if (FAILED(hrAct)) {
+                        result.lastError = hrAct;
+                    }
+                }
+                dev->Release();
+            }
+            col->Release();
+        };
+
+        repairFlow(eRender, L"cable input");
+        repairFlow(eCapture, L"cable output");
+
+        enumerator->Release();
+        if (didInit) CoUninitialize();
+        return result;
     }
 
     void start(const std::wstring& outputDeviceId) {
@@ -345,27 +542,58 @@ public:
 
     // Feed incoming watch mic PCM16 mono into WASAPI output & optional monitor ring buffers (zero allocations)
     void pushWatchMicPcm(const int16_t* pcm, size_t samples, uint32_t srcRate, bool isWirelessMode, float boost,
-                         bool noiseGate, float& outMicLevel) {
+                         NoiseSuppressionMode noiseMode, float& outMicLevel) {
         if (samples == 0) return;
         if (samples > 2048) samples = 2048;
 
+        // Serialize producer-side access to denoiser_, scratch buffers, and SPSC ring writes
+        // (e.g. during Auto-mode USB preemption of Wi-Fi where two loops may briefly overlap).
+        std::lock_guard<std::mutex> pushLock(pushMtx_);
+
+        if (resetDenoiser_.exchange(false, std::memory_order_acq_rel)) {
+            denoiser_.reset();
+            gateGain_ = 1.0f;
+        }
+
+        const uint32_t expectedRate = effectiveMicRingSampleRate(srcRate, noiseMode, &denoiser_);
+        if (expectedRate != lastEffectiveRate_) {
+            ring_.clear();
+            resetResampler_.store(true, std::memory_order_relaxed);
+            monitorRing_.clear();
+            resetMonitorResampler_.store(true, std::memory_order_relaxed);
+            denoiser_.reset();
+            lastEffectiveRate_ = expectedRate;
+        }
+
         BufferPreset preset = bufferPreset_.load(std::memory_order_relaxed);
         lastWirelessMode_.store(isWirelessMode, std::memory_order_relaxed);
-        srcSampleRate_.store(srcRate, std::memory_order_relaxed);
+        srcSampleRate_.store(expectedRate, std::memory_order_relaxed);
         targetBufferMs_.store(getBufferPresetTuning(preset, isWirelessMode).targetMs, std::memory_order_relaxed);
 
         bool pushToPrimary = !outputPaused_.load(std::memory_order_relaxed);
         bool teeToMonitor =
             monitorRunning_.load(std::memory_order_acquire) && !monitorSuppressed_.load(std::memory_order_acquire);
-        processAndTeeWatchMicPcm(pcm, samples, srcRate, isWirelessMode, boost, noiseGate, gateGain_, pushScratch_,
-                                 ring_, monitorRing_, teeToMonitor, outMicLevel, preset, pushToPrimary);
+        uint32_t effectiveRate = expectedRate;
+        processAndTeeWatchMicPcm(pcm, samples, srcRate, isWirelessMode, boost, noiseMode, gateGain_, pushScratch_,
+                                 ring_, monitorRing_, teeToMonitor, outMicLevel, preset, pushToPrimary, &denoiser_,
+                                 &effectiveRate);
+        if (effectiveRate != expectedRate) {
+            srcSampleRate_.store(effectiveRate, std::memory_order_relaxed);
+            lastEffectiveRate_ = effectiveRate;
+        }
     }
 
+    void resetNoiseSuppressor() { resetDenoiser_.store(true, std::memory_order_release); }
+
     void clearMicBuffer() {
+        std::lock_guard<std::mutex> pushLock(pushMtx_);
         ring_.clear();
         resetResampler_.store(true);
         monitorRing_.clear();
         resetMonitorResampler_.store(true);
+        denoiser_.reset();
+        gateGain_ = 1.0f;
+        resetDenoiser_.store(false, std::memory_order_release);
     }
 
     float getBufferMs() const { return lastBufferMs_.load(std::memory_order_relaxed); }
@@ -1159,6 +1387,7 @@ private:
     std::mutex monitorMtx_;
     std::mutex telemetryMtx_;
     std::mutex notifyMtx_;
+    std::mutex pushMtx_;
     std::atomic<HWND> notifyHwnd_{nullptr};
     std::atomic<bool> notifyRegistered_{false};
     UINT audioDevicesChangedMsg_ = 0;
@@ -1172,8 +1401,11 @@ private:
     AudioRingBuffer monitorRing_;
     DriftResampler resampler_;
     RollingDropoutTracker dropoutTracker_;
+    RnnoiseDenoiser denoiser_;
     float pushScratch_[2048]{};
     float gateGain_ = 1.0f;
+    uint32_t lastEffectiveRate_ = 48000;
+    std::atomic<bool> resetDenoiser_{false};
 
     std::atomic<bool> running_{false};
     std::atomic<bool> outputPaused_{false};

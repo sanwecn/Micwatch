@@ -1,40 +1,27 @@
 package com.nomi.watchmic;
 
 import android.content.Context;
-import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
-import android.util.DisplayMetrics;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
-import android.view.WindowInsets;
-import android.widget.LinearLayout;
-import android.widget.ScrollView;
 import android.widget.TextView;
 
 /**
  * Monochrome OLED recovery overlay styled to match ModePickerView for both round and square
  * Wear OS displays. Supports touch, rotary crown focus movement, and watch stem button activation.
  */
-public final class RecoveryOverlayView extends LinearLayout {
+public final class RecoveryOverlayView extends WatchOverlayView {
 
     public interface Listener {
         void onPrimaryAction(BridgeError error);
         void onBackToModes();
     }
 
-    private static final int FG_PRIMARY = 0xFFEAF4FF;
-    private static final int FG_SUB = 0xFF8A98A8;
-    private static final int CARD_BG = 0xFF12151A;
-    private static final int CARD_STROKE = 0xFF343E4A;
-    private static final int CARD_SEL_STROKE = 0xFFEAF4FF;
-
     private static final int BTN_PRIMARY = 0;
     private static final int BTN_BACK = 1;
 
-    private final ScrollView scrollView;
-    private final LinearLayout contentContainer;
     private final TextView titleView;
     private final TextView messageView;
     private final TextView primaryButton;
@@ -44,27 +31,11 @@ public final class RecoveryOverlayView extends LinearLayout {
     private boolean primaryVisible = false;
     private int focusedIndex = BTN_BACK;
     private Listener listener;
-    private boolean isScreenRound;
-    private int bottomChinInsetPx = 0;
 
     public RecoveryOverlayView(Context context) {
-        super(context);
-        setOrientation(VERTICAL);
-        setBackgroundColor(Color.BLACK);
-        setGravity(Gravity.CENTER_HORIZONTAL);
+        super(context, 12f, 12f, 10f);
         setClickable(true);
         setFocusable(true);
-
-        isScreenRound = context.getResources().getConfiguration().isScreenRound();
-
-        scrollView = new ScrollView(context);
-        scrollView.setClipToPadding(false);
-        scrollView.setFillViewport(true);
-        scrollView.setVerticalScrollBarEnabled(false);
-
-        contentContainer = new LinearLayout(context);
-        contentContainer.setOrientation(VERTICAL);
-        contentContainer.setGravity(Gravity.CENTER_HORIZONTAL);
 
         TextView badgeView = new TextView(context);
         badgeView.setText("!");
@@ -132,72 +103,7 @@ public final class RecoveryOverlayView extends LinearLayout {
         LayoutParams backLp = new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT);
         contentContainer.addView(backButton, backLp);
 
-        scrollView.addView(contentContainer, new ScrollView.LayoutParams(
-                LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT));
-        addView(scrollView, new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
-
-        DisplayMetrics dm = getResources().getDisplayMetrics();
-        updateSafePadding(dm.widthPixels, dm.heightPixels);
         updateFocusStyles();
-    }
-
-    private float dpF(float dp) {
-        return TypedValue.applyDimension(
-                TypedValue.COMPLEX_UNIT_DIP, dp, getResources().getDisplayMetrics());
-    }
-
-    private int dp(float dp) {
-        return Math.round(dpF(dp));
-    }
-
-    private void updateSafePadding(int widthPx, int heightPx) {
-        if (scrollView == null) return;
-        int[] pad = ModePickerView.computeSafePadding(
-                widthPx,
-                heightPx,
-                isScreenRound,
-                bottomChinInsetPx,
-                dp(12f),
-                dp(12f),
-                dp(10f));
-        scrollView.setPadding(pad[0], pad[1], pad[2], pad[3]);
-    }
-
-    @Override
-    protected void onAttachedToWindow() {
-        super.onAttachedToWindow();
-        requestApplyInsets();
-    }
-
-    @Override
-    public WindowInsets onApplyWindowInsets(WindowInsets insets) {
-        if (insets != null) {
-            boolean roundChanged = insets.isRound() && !isScreenRound;
-            if (roundChanged) {
-                isScreenRound = true;
-            }
-            int chin = Math.max(0, insets.getSystemWindowInsetBottom());
-            if (chin != bottomChinInsetPx || roundChanged) {
-                bottomChinInsetPx = chin;
-                int w = getWidth();
-                int h = getHeight();
-                if (w <= 0 || h <= 0) {
-                    DisplayMetrics dm = getResources().getDisplayMetrics();
-                    w = dm.widthPixels;
-                    h = dm.heightPixels;
-                }
-                updateSafePadding(w, h);
-            }
-        }
-        return super.onApplyWindowInsets(insets);
-    }
-
-    @Override
-    protected void onSizeChanged(int w, int h, int oldw, int oldh) {
-        super.onSizeChanged(w, h, oldw, oldh);
-        if (w > 0 && h > 0) {
-            updateSafePadding(w, h);
-        }
     }
 
     private TextView buildActionButton(Context context, String text) {
@@ -280,34 +186,12 @@ public final class RecoveryOverlayView extends LinearLayout {
     }
 
     private void scrollFocusedButtonIntoView() {
-        if (scrollView == null) return;
-        final View target = (primaryVisible && focusedIndex == BTN_PRIMARY) ? primaryButton : backButton;
-        if (target == null) return;
-        scrollView.post(new Runnable() {
-            @Override
-            public void run() {
-                int viewportHeight = scrollView.getHeight()
-                        - scrollView.getPaddingTop()
-                        - scrollView.getPaddingBottom();
-                if (viewportHeight <= 0) return;
-                int btnCenter = (target.getTop() + target.getBottom()) / 2;
-                int targetScrollY = Math.max(0, btnCenter - viewportHeight / 2);
-                scrollView.smoothScrollTo(0, targetScrollY);
-            }
-        });
+        View target = (primaryVisible && focusedIndex == BTN_PRIMARY) ? primaryButton : backButton;
+        scrollTargetIntoView(target);
     }
 
     private void updateFocusStyles() {
-        applyButtonStyle(primaryButton, primaryVisible && focusedIndex == BTN_PRIMARY);
-        applyButtonStyle(backButton, focusedIndex == BTN_BACK);
-    }
-
-    private void applyButtonStyle(TextView button, boolean selected) {
-        GradientDrawable gd = new GradientDrawable();
-        gd.setCornerRadius(dpF(10f));
-        gd.setColor(CARD_BG);
-        gd.setStroke(selected ? Math.max(2, dp(1.5f)) : Math.max(1, dp(0.75f)),
-                selected ? CARD_SEL_STROKE : CARD_STROKE);
-        button.setBackground(gd);
+        applyFocusBackground(primaryButton, 10f, primaryVisible && focusedIndex == BTN_PRIMARY);
+        applyFocusBackground(backButton, 10f, focusedIndex == BTN_BACK);
     }
 }

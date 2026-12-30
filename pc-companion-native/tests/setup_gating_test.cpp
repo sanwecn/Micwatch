@@ -3,6 +3,7 @@
 
 #include "../src/config.hpp"
 #include "../src/setup_logic.hpp"
+#include "../src/ui_layout.hpp"
 
 #include <cassert>
 #include <cstdio>
@@ -156,8 +157,8 @@ void testSetupBannerStates() {
     assert(collapsedBoth.layoutOffsetY == nomi::kSetupBannerHeaderHeight + nomi::kSetupBannerGapBelow);
 
     // Watch app missing on connected USB watch (ADB reachable)
-    auto watchOnlyUsb =
-        nomi::computeSetupBannerState(nomi::ModePref::Usb, true, false, /*collapsed=*/false, /*watchAppMissing=*/true);
+    auto watchOnlyUsb = nomi::computeSetupBannerState(nomi::ModePref::Usb, true, false, /*collapsed=*/false,
+                                                      nomi::VbCableHealthStatus::Healthy, /*watchAppMissing=*/true);
     assert(watchOnlyUsb.visible);
     assert(!watchOnlyUsb.needVbCable);
     assert(!watchOnlyUsb.needAdb);
@@ -168,7 +169,7 @@ void testSetupBannerStates() {
     assert(watchOnlyUsb.layoutOffsetY == watchOnlyUsb.bannerHeight + nomi::kSetupBannerGapBelow);
 
     auto vbAndWatchAuto = nomi::computeSetupBannerState(nomi::ModePref::Auto, false, false, /*collapsed=*/false,
-                                                        /*watchAppMissing=*/true);
+                                                        nomi::VbCableHealthStatus::Healthy, /*watchAppMissing=*/true);
     assert(vbAndWatchAuto.visible);
     assert(vbAndWatchAuto.needVbCable);
     assert(!vbAndWatchAuto.needAdb);
@@ -177,8 +178,17 @@ void testSetupBannerStates() {
     assert(vbAndWatchAuto.bannerHeight ==
            nomi::kSetupBannerHeaderHeight + 2 * nomi::kSetupBannerRowHeight + nomi::kSetupBannerBottomPad);
 
-    auto collapsedWatch =
-        nomi::computeSetupBannerState(nomi::ModePref::Usb, false, false, /*collapsed=*/true, /*watchAppMissing=*/true);
+    auto repairAndWatchUsb = nomi::computeSetupBannerState(nomi::ModePref::Usb, true, false, /*collapsed=*/false,
+                                                           nomi::VbCableHealthStatus::InputMutedOrLowVolume,
+                                                           /*watchAppMissing=*/true);
+    assert(repairAndWatchUsb.visible);
+    assert(repairAndWatchUsb.needVbRepair);
+    assert(repairAndWatchUsb.needSoundSettings);
+    assert(repairAndWatchUsb.needWatchApp);
+    assert(repairAndWatchUsb.missingCount == 2);
+
+    auto collapsedWatch = nomi::computeSetupBannerState(nomi::ModePref::Usb, false, false, /*collapsed=*/true,
+                                                        nomi::VbCableHealthStatus::Healthy, /*watchAppMissing=*/true);
     assert(collapsedWatch.visible);
     assert(collapsedWatch.collapsed);
     assert(collapsedWatch.needVbCable);
@@ -187,15 +197,17 @@ void testSetupBannerStates() {
     assert(collapsedWatch.bannerHeight == nomi::kSetupBannerHeaderHeight);
 
     // When ADB is missing, needWatchApp is suppressed (ADB row takes precedence)
-    auto adbMissingSuppressesWatch =
-        nomi::computeSetupBannerState(nomi::ModePref::Usb, true, true, /*collapsed=*/false, /*watchAppMissing=*/true);
+    auto adbMissingSuppressesWatch = nomi::computeSetupBannerState(nomi::ModePref::Usb, true, true, /*collapsed=*/false,
+                                                                   nomi::VbCableHealthStatus::Healthy,
+                                                                   /*watchAppMissing=*/true);
     assert(adbMissingSuppressesWatch.needAdb);
     assert(!adbMissingSuppressesWatch.needWatchApp);
     assert(adbMissingSuppressesWatch.missingCount == 1);
 
     // Non-USB modes hide needWatchApp
     for (nomi::ModePref m : {nomi::ModePref::Wifi, nomi::ModePref::WifiMic, nomi::ModePref::Bluetooth}) {
-        auto nonUsbWatch = nomi::computeSetupBannerState(m, true, false, /*collapsed=*/false, /*watchAppMissing=*/true);
+        auto nonUsbWatch = nomi::computeSetupBannerState(m, true, false, /*collapsed=*/false,
+                                                         nomi::VbCableHealthStatus::Healthy, /*watchAppMissing=*/true);
         assert(!nonUsbWatch.visible);
         assert(!nonUsbWatch.needWatchApp);
         assert(nonUsbWatch.missingCount == 0);
@@ -272,6 +284,237 @@ void testDisconnectedStatusDetails() {
     std::printf("[PASS] disconnected status detail formatting\n");
 }
 
+void testVbCableHealthClassification() {
+    // 1. Missing driver vs CABLE Input disabled
+    {
+        nomi::VbCableHealth h;
+        h.probed = true;
+        assert(nomi::classifyVbCableHealth(h) == nomi::VbCableHealthStatus::MissingDriver);
+
+        // Installed but disabled CABLE Input classifies as InputDisabled (not MissingDriver)
+        h.inputFound = true;
+        h.inputActive = false;
+        assert(nomi::classifyVbCableHealth(h) == nomi::VbCableHealthStatus::InputDisabled);
+    }
+
+    // 2. CABLE Input muted or below 5% volume (independent muteKnown / volumeKnown flags)
+    {
+        nomi::VbCableHealth h;
+        h.probed = true;
+        h.inputFound = true;
+        h.inputActive = true;
+        h.inputMuteKnown = true;
+        h.inputMuted = true;
+        h.inputVolumeKnown = false;
+        h.inputVolumeScalar = 1.0f;
+        h.outputFound = true;
+        h.outputActive = true;
+        h.outputIsDefaultConsole = true;
+        assert(nomi::classifyVbCableHealth(h) == nomi::VbCableHealthStatus::InputMutedOrLowVolume);
+
+        // If muteKnown is false, stale inputMuted=true must NOT trigger false positive
+        h.inputMuteKnown = false;
+        assert(nomi::classifyVbCableHealth(h) == nomi::VbCableHealthStatus::Healthy);
+
+        h.inputMuteKnown = true;
+        h.inputMuted = false;
+        h.inputVolumeKnown = true;
+        h.inputVolumeScalar = 0.0f;
+        assert(nomi::classifyVbCableHealth(h) == nomi::VbCableHealthStatus::InputMutedOrLowVolume);
+
+        h.inputVolumeScalar = 0.049f;
+        assert(nomi::classifyVbCableHealth(h) == nomi::VbCableHealthStatus::InputMutedOrLowVolume);
+
+        // Exactly 5% is considered audible (not low volume)
+        h.inputVolumeScalar = 0.05f;
+        assert(nomi::classifyVbCableHealth(h) == nomi::VbCableHealthStatus::Healthy);
+    }
+
+    // 3. CABLE Output disabled or missing
+    {
+        nomi::VbCableHealth h;
+        h.probed = true;
+        h.inputFound = true;
+        h.inputActive = true;
+        h.inputMuteKnown = true;
+        h.inputVolumeKnown = true;
+        h.inputVolumeScalar = 1.0f;
+        h.outputFound = false;
+        h.outputActive = false;
+        assert(nomi::classifyVbCableHealth(h) == nomi::VbCableHealthStatus::OutputDisabledOrMissing);
+
+        h.outputFound = true;
+        h.outputActive = false;
+        assert(nomi::classifyVbCableHealth(h) == nomi::VbCableHealthStatus::OutputDisabledOrMissing);
+    }
+
+    // 4. CABLE Output muted or below 5% volume
+    {
+        nomi::VbCableHealth h;
+        h.probed = true;
+        h.inputFound = true;
+        h.inputActive = true;
+        h.inputMuteKnown = true;
+        h.inputVolumeKnown = true;
+        h.inputVolumeScalar = 1.0f;
+        h.outputFound = true;
+        h.outputActive = true;
+        h.outputMuteKnown = true;
+        h.outputMuted = true;
+        h.outputVolumeKnown = true;
+        h.outputVolumeScalar = 0.8f;
+        h.outputIsDefaultConsole = true;
+        assert(nomi::classifyVbCableHealth(h) == nomi::VbCableHealthStatus::OutputMutedOrLowVolume);
+
+        h.outputMuted = false;
+        h.outputVolumeScalar = 0.02f;
+        assert(nomi::classifyVbCableHealth(h) == nomi::VbCableHealthStatus::OutputMutedOrLowVolume);
+
+        h.outputVolumeScalar = 0.05f;
+        assert(nomi::classifyVbCableHealth(h) == nomi::VbCableHealthStatus::Healthy);
+    }
+
+    // 5. CABLE Output active and audible, NOT default Windows mic -> still Healthy (no intrusive false positive)
+    {
+        nomi::VbCableHealth h;
+        h.probed = true;
+        h.inputFound = true;
+        h.inputActive = true;
+        h.inputMuteKnown = true;
+        h.inputVolumeKnown = true;
+        h.inputVolumeScalar = 1.0f;
+        h.outputFound = true;
+        h.outputActive = true;
+        h.outputMuteKnown = true;
+        h.outputVolumeKnown = true;
+        h.outputVolumeScalar = 1.0f;
+        h.outputIsDefaultConsole = false;
+        h.outputIsDefaultComm = false;
+        assert(!h.isDefaultCapture());
+        assert(nomi::classifyVbCableHealth(h) == nomi::VbCableHealthStatus::Healthy);
+
+        h.outputIsDefaultComm = true;
+        assert(h.isDefaultCapture());
+        assert(nomi::classifyVbCableHealth(h) == nomi::VbCableHealthStatus::Healthy);
+
+        h.outputIsDefaultComm = false;
+        h.outputIsDefaultConsole = true;
+        assert(h.isDefaultCapture());
+        assert(nomi::classifyVbCableHealth(h) == nomi::VbCableHealthStatus::Healthy);
+    }
+
+    std::printf("[PASS] VB-Cable health state classification\n");
+}
+
+void testSetupBannerAndFooterHealthStates() {
+    // Banner visibility & button flags for every VB-Cable health state
+    {
+        auto bHealthy =
+            nomi::computeSetupBannerState(nomi::ModePref::Wifi, true, false, false, nomi::VbCableHealthStatus::Healthy);
+        assert(!bHealthy.visible);
+        assert(!bHealthy.hasVbCableRow());
+        assert(bHealthy.missingCount == 0);
+
+        // InputDisabled with vbCableFound=false must show Sound Settings (NOT Download VB-Cable)
+        auto bInDisabled = nomi::computeSetupBannerState(nomi::ModePref::Wifi, false, false, false,
+                                                         nomi::VbCableHealthStatus::InputDisabled);
+        assert(bInDisabled.visible);
+        assert(!bInDisabled.needVbCable);
+        assert(!bInDisabled.needVbRepair);
+        assert(bInDisabled.needSoundSettings);
+        assert(bInDisabled.vbCableHealth == nomi::VbCableHealthStatus::InputDisabled);
+        assert(bInDisabled.hasVbCableRow());
+        assert(bInDisabled.missingCount == 1);
+
+        auto bInMuted = nomi::computeSetupBannerState(nomi::ModePref::Wifi, true, false, false,
+                                                      nomi::VbCableHealthStatus::InputMutedOrLowVolume);
+        assert(bInMuted.visible);
+        assert(!bInMuted.needVbCable);
+        assert(bInMuted.needVbRepair);
+        assert(bInMuted.needSoundSettings);
+        assert(bInMuted.hasVbCableRow());
+        assert(bInMuted.missingCount == 1);
+
+        auto bOutMuted = nomi::computeSetupBannerState(nomi::ModePref::Usb, true, true, false,
+                                                       nomi::VbCableHealthStatus::OutputMutedOrLowVolume);
+        assert(bOutMuted.visible);
+        assert(!bOutMuted.needVbCable);
+        assert(bOutMuted.needVbRepair);
+        assert(bOutMuted.needSoundSettings);
+        assert(bOutMuted.needAdb);
+        assert(bOutMuted.missingCount == 2);
+
+        auto bOutDisabled = nomi::computeSetupBannerState(nomi::ModePref::Wifi, true, false, false,
+                                                          nomi::VbCableHealthStatus::OutputDisabledOrMissing);
+        assert(bOutDisabled.visible);
+        assert(!bOutDisabled.needVbCable);
+        assert(!bOutDisabled.needVbRepair);
+        assert(bOutDisabled.needSoundSettings);
+        assert(bOutDisabled.missingCount == 1);
+
+        // Collapsed banner retains health status and shrinks height to header
+        auto bCollapsed = nomi::computeSetupBannerState(nomi::ModePref::Wifi, true, false, true,
+                                                        nomi::VbCableHealthStatus::InputMutedOrLowVolume);
+        assert(bCollapsed.visible && bCollapsed.collapsed);
+        assert(bCollapsed.bannerHeight == nomi::kSetupBannerHeaderHeight);
+    }
+
+    // resolveStatusFooter across all unhealthy states in both Chinese and English
+    for (nomi::ResolvedLanguage lang : {nomi::ResolvedLanguage::Chinese, nomi::ResolvedLanguage::English}) {
+        nomi::EngineStatus st;
+        st.vbcableFound = true;
+        st.vbCableHealth.probed = true;
+
+        const nomi::VbCableHealthStatus unhealthyStates[] = {
+            nomi::VbCableHealthStatus::MissingDriver,          nomi::VbCableHealthStatus::InputDisabled,
+            nomi::VbCableHealthStatus::InputMutedOrLowVolume,  nomi::VbCableHealthStatus::OutputDisabledOrMissing,
+            nomi::VbCableHealthStatus::OutputMutedOrLowVolume,
+        };
+        for (auto hs : unhealthyStates) {
+            st.vbCableHealth.status = hs;
+            auto f = nomi::resolveStatusFooter(st, L"", false, lang);
+            assert(f.tone == nomi::StatusFooterTone::Warning);
+            assert(f.text != nomi::tr(nomi::StrId::FooterVirtualMicReady, lang));
+            assert(!f.text.empty());
+        }
+
+        // InputDisabled with vbcableFound=false (user manually chose physical device) shows InputDisabled warning
+        st.vbcableFound = false;
+        st.outputPaused = false;
+        st.vbCableHealth.status = nomi::VbCableHealthStatus::InputDisabled;
+        auto fInDis = nomi::resolveStatusFooter(st, L"", false, lang);
+        assert(fInDis.tone == nomi::StatusFooterTone::Warning);
+        assert(fInDis.text == nomi::tr(nomi::StrId::FooterVbInputDisabled, lang));
+
+        // Healthy state (even when CABLE Output is not default mic) returns Subtle + ready copy
+        st.vbcableFound = true;
+        st.vbCableHealth.outputIsDefaultConsole = false;
+        st.vbCableHealth.outputIsDefaultComm = false;
+        st.vbCableHealth.status = nomi::VbCableHealthStatus::Healthy;
+        auto fReady = nomi::resolveStatusFooter(st, L"", false, lang);
+        assert(fReady.tone == nomi::StatusFooterTone::Subtle);
+        assert(fReady.text == nomi::tr(nomi::StrId::FooterVirtualMicReady, lang));
+
+        // Higher-priority states (outputPaused, errorCode, validationHint) still take precedence over VB-Cable health
+        st.vbCableHealth.status = nomi::VbCableHealthStatus::InputMutedOrLowVolume;
+        st.outputPaused = true;
+        auto fPaused = nomi::resolveStatusFooter(st, L"", false, lang);
+        assert(fPaused.tone == nomi::StatusFooterTone::Warning);
+        assert(fPaused.text == nomi::tr(nomi::StrId::FooterOutputPaused, lang));
+
+        st.outputPaused = false;
+        st.errorCode = L"WASAPI_OPEN_FAIL";
+        auto fErr = nomi::resolveStatusFooter(st, L"", false, lang);
+        assert(fErr.tone == nomi::StatusFooterTone::Error);
+
+        auto fHint = nomi::resolveStatusFooter(st, L"Hint test", true, lang);
+        assert(fHint.tone == nomi::StatusFooterTone::Warning);
+        assert(fHint.text == L"Hint test");
+    }
+
+    std::printf("[PASS] setup banner and status footer VB-Cable health states\n");
+}
+
 } // namespace
 
 int main() {
@@ -281,6 +524,8 @@ int main() {
     testOutputComboPlaceholderMapping();
     testSetupBannerStates();
     testDisconnectedStatusDetails();
+    testVbCableHealthClassification();
+    testSetupBannerAndFooterHealthStates();
     std::printf("ALL SETUP GATING TESTS PASSED\n");
     return 0;
 }

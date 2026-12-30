@@ -20,6 +20,9 @@ inline const wchar_t* outputPausedPlaceholder(ResolvedLanguage lang = getActiveL
 
 struct SetupBannerState {
     bool needVbCable = false;
+    bool needVbRepair = false;
+    bool needSoundSettings = false;
+    VbCableHealthStatus vbCableHealth = VbCableHealthStatus::Healthy;
     bool needAdb = false;
     bool needWatchApp = false;
     int missingCount = 0;
@@ -27,6 +30,8 @@ struct SetupBannerState {
     bool collapsed = false;
     int bannerHeight = 0;
     int layoutOffsetY = 0;
+
+    bool hasVbCableRow() const { return needVbCable || needVbRepair || needSoundSettings; }
 
     bool operator==(const SetupBannerState& other) const = default;
 };
@@ -36,12 +41,36 @@ inline bool modeRequiresAdb(ModePref mode) {
 }
 
 inline SetupBannerState computeSetupBannerState(ModePref mode, bool vbCableFound, bool adbMissing,
-                                                bool collapsed = false, bool watchAppMissing = false) {
+                                                bool collapsed = false,
+                                                VbCableHealthStatus vbHealth = VbCableHealthStatus::Healthy,
+                                                bool watchAppMissing = false) {
     SetupBannerState st;
-    st.needVbCable = !vbCableFound;
+    if (vbHealth == VbCableHealthStatus::InputDisabled) {
+        st.needSoundSettings = true;
+        st.vbCableHealth = VbCableHealthStatus::InputDisabled;
+    } else if (!vbCableFound || vbHealth == VbCableHealthStatus::MissingDriver) {
+        st.needVbCable = true;
+        st.vbCableHealth = VbCableHealthStatus::MissingDriver;
+    } else {
+        st.vbCableHealth = vbHealth;
+        switch (vbHealth) {
+        case VbCableHealthStatus::InputMutedOrLowVolume:
+        case VbCableHealthStatus::OutputMutedOrLowVolume:
+            st.needVbRepair = true;
+            st.needSoundSettings = true;
+            break;
+        case VbCableHealthStatus::OutputDisabledOrMissing:
+            st.needSoundSettings = true;
+            break;
+        case VbCableHealthStatus::Healthy:
+        case VbCableHealthStatus::MissingDriver:
+        case VbCableHealthStatus::InputDisabled:
+            break;
+        }
+    }
     st.needAdb = adbMissing && modeRequiresAdb(mode);
     st.needWatchApp = watchAppMissing && !adbMissing && modeRequiresAdb(mode);
-    st.missingCount = (st.needVbCable ? 1 : 0) + (st.needAdb ? 1 : 0) + (st.needWatchApp ? 1 : 0);
+    st.missingCount = (st.hasVbCableRow() ? 1 : 0) + (st.needAdb ? 1 : 0) + (st.needWatchApp ? 1 : 0);
     st.visible = (st.missingCount > 0);
     if (st.visible) {
         st.collapsed = collapsed;

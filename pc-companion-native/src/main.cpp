@@ -19,6 +19,9 @@
 #include <commdlg.h>
 #include <dbt.h>
 #include <dwmapi.h>
+#ifndef DWMWA_USE_IMMERSIVE_DARK_MODE
+#define DWMWA_USE_IMMERSIVE_DARK_MODE 20
+#endif
 #include <objidl.h>
 #include <shellapi.h>
 #include <uxtheme.h>
@@ -27,6 +30,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <iterator>
 #include <memory>
 #include <string>
 #include <vector>
@@ -64,7 +68,7 @@ enum ControlIds : int {
     ID_COMBO_LOOP = 107,
     ID_SLIDER_MIC = 108,
     ID_SLIDER_SPK = 109,
-    ID_CHK_GATE = 112,
+    ID_COMBO_NOISE_SUPP = 112,
     ID_CHK_ECHO = 113,
     ID_CHK_AUTOSTART = 114,
     ID_BTN_MUTE = 115,
@@ -90,7 +94,9 @@ enum ControlIds : int {
     ID_BTN_WIFI_PAIR_CONFIRM = 135,
     ID_BTN_WIFI_MISMATCH_USB = 136,
     ID_COMBO_LANGUAGE = 137,
-    ID_BTN_SETUP_INSTALL_APK = 138,
+    ID_BTN_SETUP_VB_REPAIR = 138,
+    ID_BTN_SETUP_SOUND_SETTINGS = 139,
+    ID_BTN_SETUP_INSTALL_APK = 140,
     ID_TRAY_SHOW = 201,
     ID_TRAY_MUTE = 202,
     ID_TRAY_EXIT = 203,
@@ -125,22 +131,10 @@ float scaleDpiF(float px96, UINT dpi) {
 }
 
 void enablePerMonitorV2Dpi() {
-    HMODULE hUser32 = GetModuleHandleW(L"user32.dll");
-    using FnSetProcessDpiAwarenessContext = BOOL(WINAPI*)(DPI_AWARENESS_CONTEXT);
-    auto pSetCtx = getProcAddressTyped<FnSetProcessDpiAwarenessContext>(hUser32, "SetProcessDpiAwarenessContext");
-    if (pSetCtx) {
-        if (pSetCtx(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)) {
-            return;
-        }
-        if (pSetCtx(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE)) {
-            return;
-        }
+    if (SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)) {
+        return;
     }
-    using FnSetProcessDPIAware = BOOL(WINAPI*)();
-    auto pSetAware = getProcAddressTyped<FnSetProcessDPIAware>(hUser32, "SetProcessDPIAware");
-    if (pSetAware) {
-        pSetAware();
-    }
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE);
 }
 
 UINT getInitialDpi() {
@@ -156,22 +150,14 @@ UINT getInitialDpi() {
 
 UINT getWindowDpi(HWND hwnd) {
     if (hwnd) {
-        HMODULE hUser32 = GetModuleHandleW(L"user32.dll");
-        using FnGetDpiForWindow = UINT(WINAPI*)(HWND);
-        auto pGetDpi = getProcAddressTyped<FnGetDpiForWindow>(hUser32, "GetDpiForWindow");
-        if (pGetDpi) {
-            UINT d = pGetDpi(hwnd);
-            if (d >= 96) return d;
-        }
+        UINT d = GetDpiForWindow(hwnd);
+        if (d >= 96) return d;
     }
     return getInitialDpi();
 }
 
 void adjustWindowRectForDpi(RECT& rc, DWORD style, DWORD exStyle, UINT dpi) {
-    HMODULE hUser32 = GetModuleHandleW(L"user32.dll");
-    using FnAdjustForDpi = BOOL(WINAPI*)(LPRECT, DWORD, BOOL, DWORD, UINT);
-    auto pAdjust = getProcAddressTyped<FnAdjustForDpi>(hUser32, "AdjustWindowRectExForDpi");
-    if (pAdjust && pAdjust(&rc, style, FALSE, exStyle, dpi)) {
+    if (AdjustWindowRectExForDpi(&rc, style, FALSE, exStyle, dpi)) {
         return;
     }
     AdjustWindowRectEx(&rc, style, FALSE, exStyle);
@@ -237,8 +223,10 @@ void setAppDarkMode(bool enableDark, bool isStartup) {
 void applyWindowDarkMode(HWND hwnd, bool enableDark) {
     if (!hwnd) return;
     BOOL dark = enableDark ? TRUE : FALSE;
-    DwmSetWindowAttribute(hwnd, 20, &dark, sizeof(dark));
-    DwmSetWindowAttribute(hwnd, 19, &dark, sizeof(dark));
+    if (FAILED(DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark, sizeof(dark)))) {
+        constexpr DWORD kDwmwaUseImmersiveDarkModeBefore20H1 = 19;
+        DwmSetWindowAttribute(hwnd, kDwmwaUseImmersiveDarkModeBefore20H1, &dark, sizeof(dark));
+    }
 
     if (!isWindows10Build1903OrLater()) return;
     HMODULE hUxTheme = GetModuleHandleW(L"uxtheme.dll");
@@ -920,8 +908,8 @@ struct AppState {
     std::vector<ControlMeta> controls;
 
     // Setup banner buttons
-    HWND btnSetupToggle = nullptr, btnSetupRecheck = nullptr, btnSetupVbCable = nullptr, btnSetupAdb = nullptr,
-         btnSetupWifi = nullptr, btnSetupInstallApk = nullptr;
+    HWND btnSetupToggle = nullptr, btnSetupRecheck = nullptr, btnSetupVbCable = nullptr, btnSetupVbRepair = nullptr,
+         btnSetupSoundSettings = nullptr, btnSetupAdb = nullptr, btnSetupWifi = nullptr, btnSetupInstallApk = nullptr;
     int lastBtnSetupInstallEnabled = -1;
     std::wstring lastBtnSetupInstallText;
 
@@ -956,9 +944,10 @@ struct AppState {
     HWND lblOut = nullptr, cbOut = nullptr;
     HWND lblLoop = nullptr, cbLoop = nullptr;
     HWND lblBufferPreset = nullptr, cbBufferPreset = nullptr;
+    HWND lblNoiseSupp = nullptr, cbNoiseSupp = nullptr;
     HWND lblMic = nullptr, slMic = nullptr, lblMicVal = nullptr;
     HWND lblSpk = nullptr, slSpk = nullptr, lblSpkVal = nullptr;
-    HWND chkGate = nullptr, chkEcho = nullptr, chkAutostart = nullptr, chkMonitor = nullptr;
+    HWND chkEcho = nullptr, chkAutostart = nullptr, chkMonitor = nullptr;
     HWND btnMute = nullptr, btnRefresh = nullptr, btnExportDiag = nullptr, btnTray = nullptr;
 };
 
@@ -1201,7 +1190,7 @@ void applyConfigToEngine(AppState& app) {
     app.engine.setBufferPreset(app.config.bufferPreset);
     app.engine.setMicGain(app.config.micGain);
     app.engine.setSpeakerGain(app.config.speakerGain);
-    app.engine.setNoiseGate(app.config.noiseGate);
+    app.engine.setNoiseSuppression(app.config.noiseSuppression);
     app.engine.setEchoInterlock(app.config.echoInterlock);
     applyWifiConfigToEngine(app);
 }
@@ -1243,8 +1232,8 @@ void setValidationHint(AppState& app, const std::wstring& hint) {
 void applyManualWifiSettingsFromUi(AppState& app) {
     wchar_t ipBuf[128]{};
     wchar_t portBuf[32]{};
-    GetWindowTextW(app.edWifiIp, ipBuf, static_cast<int>(sizeof(ipBuf) / sizeof(ipBuf[0])));
-    GetWindowTextW(app.edWifiPort, portBuf, static_cast<int>(sizeof(portBuf) / sizeof(portBuf[0])));
+    GetWindowTextW(app.edWifiIp, ipBuf, static_cast<int>(std::size(ipBuf)));
+    GetWindowTextW(app.edWifiPort, portBuf, static_cast<int>(std::size(portBuf)));
 
     std::wstring parsedIp;
     if (!nomi::parseOptionalIpv4(ipBuf, parsedIp)) {
@@ -1308,7 +1297,7 @@ bool ensureWifiPairingCodePopulated(AppState& app, bool forceRegenerate) {
 void applyWifiPairingCodeFromUi(AppState& app) {
     if (!app.edWifiPairCode) return;
     wchar_t codeBuf[64]{};
-    GetWindowTextW(app.edWifiPairCode, codeBuf, static_cast<int>(sizeof(codeBuf) / sizeof(codeBuf[0])));
+    GetWindowTextW(app.edWifiPairCode, codeBuf, static_cast<int>(std::size(codeBuf)));
 
     std::string normalized;
     bool valid = nomi::normalizeWifiPairingCodeInput(codeBuf, normalized);
@@ -1451,6 +1440,7 @@ void exportDiagnosticsReport(AppState& app) {
     nomi::DiagReportContext ctx;
     ctx.mode = app.config.mode;
     ctx.vbcableFound = st.vbcableFound;
+    ctx.vbCableHealth = st.vbCableHealth;
     ctx.outputDeviceName = findDeviceNameById(app.outputs, app.activeOutputId);
     ctx.loopbackDeviceName =
         app.activeLoopbackId.empty() ? L"(System Default)" : findDeviceNameById(app.loopbacks, app.activeLoopbackId);
@@ -1613,8 +1603,9 @@ void applyAdaptiveLayout(AppState& app, bool force = false, const RECT* dpiSugge
 
     const bool watchAppMissingForBanner =
         app.lastStatus.adbReachable && app.lastStatus.hasOnlineUsbDevice && app.lastStatus.watchAppMissing;
-    const nomi::SetupBannerState expandedBanner = nomi::computeSetupBannerState(
-        app.config.mode, app.lastStatus.vbcableFound, app.lastStatus.adbMissing, false, watchAppMissingForBanner);
+    const nomi::SetupBannerState expandedBanner =
+        nomi::computeSetupBannerState(app.config.mode, app.lastStatus.vbcableFound, app.lastStatus.adbMissing, false,
+                                      app.lastStatus.vbCableHealth.status, watchAppMissingForBanner);
     if (!expandedBanner.visible) {
         app.bannerCollapseUserOverride = false;
         app.bannerCollapsed = false;
@@ -1622,9 +1613,9 @@ void applyAdaptiveLayout(AppState& app, bool force = false, const RECT* dpiSugge
         app.bannerCollapsed = nomi::shouldDefaultBannerCollapsed(app.config.mode, duplex, expandedBanner, maxClientH,
                                                                  monitorEnabled, wifiPaired, wifiMismatch);
     }
-    const nomi::SetupBannerState nextBanner =
-        nomi::computeSetupBannerState(app.config.mode, app.lastStatus.vbcableFound, app.lastStatus.adbMissing,
-                                      app.bannerCollapsed, watchAppMissingForBanner);
+    const nomi::SetupBannerState nextBanner = nomi::computeSetupBannerState(
+        app.config.mode, app.lastStatus.vbcableFound, app.lastStatus.adbMissing, app.bannerCollapsed,
+        app.lastStatus.vbCableHealth.status, watchAppMissingForBanner);
 
     bool usbPresentChanged = nextBanner.needAdb && (app.lastStatus.usbHardwarePresent != app.lastBannerUsbPresent);
     bool watchAppBannerTextChanged =
@@ -1686,6 +1677,12 @@ void applyAdaptiveLayout(AppState& app, bool force = false, const RECT* dpiSugge
         }
         if (!layout.showBannerVbCable) {
             hidingFocused = hidingFocused || isWindowOrChildFocused(app.btnSetupVbCable, focused);
+        }
+        if (!layout.showBannerVbRepair) {
+            hidingFocused = hidingFocused || isWindowOrChildFocused(app.btnSetupVbRepair, focused);
+        }
+        if (!layout.showBannerSoundSettings) {
+            hidingFocused = hidingFocused || isWindowOrChildFocused(app.btnSetupSoundSettings, focused);
         }
         if (!layout.showBannerAdb) {
             hidingFocused = hidingFocused || isWindowOrChildFocused(app.btnSetupAdb, focused) ||
@@ -1763,6 +1760,8 @@ void applyAdaptiveLayout(AppState& app, bool force = false, const RECT* dpiSugge
     place(app.btnSetupToggle, layout.btnSetupToggle, layout.showBanner);
     place(app.btnSetupRecheck, layout.btnSetupRecheck, layout.showBanner);
     place(app.btnSetupVbCable, layout.btnSetupVbCable, layout.showBannerVbCable);
+    place(app.btnSetupVbRepair, layout.btnSetupVbRepair, layout.showBannerVbRepair);
+    place(app.btnSetupSoundSettings, layout.btnSetupSoundSettings, layout.showBannerSoundSettings);
     place(app.btnSetupAdb, layout.btnSetupAdb, layout.showBannerAdb);
     place(app.btnSetupWifi, layout.btnSetupWifi, layout.showBannerAdb);
     place(app.btnSetupInstallApk, layout.btnSetupInstallApk, layout.showBannerWatchApp);
@@ -1810,6 +1809,9 @@ void applyAdaptiveLayout(AppState& app, bool force = false, const RECT* dpiSugge
     place(app.lblBufferPreset, layout.lblBufferPreset, true);
     place(app.cbBufferPreset, layout.cbBufferPreset, true);
 
+    place(app.lblNoiseSupp, layout.lblNoiseSupp, true);
+    place(app.cbNoiseSupp, layout.cbNoiseSupp, true);
+
     place(app.lblMic, layout.lblMic, true);
     place(app.slMic, layout.slMic, true);
     place(app.lblMicVal, layout.lblMicVal, true);
@@ -1818,7 +1820,6 @@ void applyAdaptiveLayout(AppState& app, bool force = false, const RECT* dpiSugge
     place(app.slSpk, layout.slSpk, layout.showSpeaker);
     place(app.lblSpkVal, layout.lblSpkVal, layout.showSpeaker);
 
-    place(app.chkGate, layout.chkGate, true);
     place(app.chkEcho, layout.chkEcho, layout.showSpeaker);
     place(app.chkAutostart, layout.chkAutostart, true);
     place(app.chkMonitor, layout.chkMonitor, true);
@@ -2220,6 +2221,7 @@ void restoreFromTray(AppState& app) {
     ShowWindow(app.hwnd, SW_RESTORE);
     SetForegroundWindow(app.hwnd);
     applyUiTimerAction(app, action);
+    populateDeviceCombos(app, false);
     app.headerDirty.reset();
     InvalidateRect(app.hwnd, nullptr, FALSE);
 }
@@ -2519,8 +2521,8 @@ void drawSetupBanner(HDC hdc, const RECT& rc, AppState& app) {
         if (!app.bannerState.collapsed) {
             Gdiplus::Pen sepPen(toGpColor(theme.bannerSep), std::max(1.0f, scaleDpiF(1.0f, dpi)));
             gfx.DrawLine(&sepPen, bx, static_cast<float>(hdrH), bx + bw, static_cast<float>(hdrH));
-            if (app.bannerState.needVbCable && app.bannerState.needAdb) {
-                float midY = static_cast<float>(hdrH + rowH);
+            for (int i = 1; i < app.bannerState.missingCount; ++i) {
+                float midY = static_cast<float>(hdrH + i * rowH);
                 gfx.DrawLine(&sepPen, bx + scaleDpiF(10.0f, dpi), midY, bx + bw - scaleDpiF(10.0f, dpi), midY);
             }
         }
@@ -2612,15 +2614,46 @@ void drawSetupBanner(HDC hdc, const RECT& rc, AppState& app) {
     };
 
     int rowY = hdrH;
-    if (app.bannerState.needVbCable) {
-        drawTaggedLine(left + scaleDpi(12, dpi), rowY + scaleDpi(6, dpi), scaleDpi(346, dpi),
-                       nomi::tr(nomi::StrId::BannerVbCableTitle), nomi::tr(nomi::StrId::BannerVbCableMissing),
-                       nomi::tr(nomi::StrId::BannerVbCableRequired));
+    if (app.bannerState.hasVbCableRow()) {
+        const bool twoButtons = app.bannerState.needVbRepair && app.bannerState.needSoundSettings;
+        const int maxTextX = scaleDpi(twoButtons ? 290 : 346, dpi);
+        const wchar_t* prefix = nomi::tr(nomi::StrId::BannerVbVirtualMicTitle);
+        const wchar_t* highlight = nomi::tr(nomi::StrId::BannerVbCableMissing);
+        const wchar_t* suffix = L"";
+        const wchar_t* subText = nomi::tr(nomi::StrId::BannerVbCableDesc);
+
+        switch (app.bannerState.vbCableHealth) {
+        case nomi::VbCableHealthStatus::MissingDriver:
+            prefix = nomi::tr(nomi::StrId::BannerVbCableTitle);
+            highlight = nomi::tr(nomi::StrId::BannerVbCableMissing);
+            suffix = nomi::tr(nomi::StrId::BannerVbCableRequired);
+            subText = nomi::tr(nomi::StrId::BannerVbCableDesc);
+            break;
+        case nomi::VbCableHealthStatus::InputDisabled:
+            highlight = nomi::tr(nomi::StrId::BannerVbInputDisabled);
+            subText = nomi::tr(nomi::StrId::BannerVbInputDisabledDesc);
+            break;
+        case nomi::VbCableHealthStatus::InputMutedOrLowVolume:
+            highlight = nomi::tr(nomi::StrId::BannerVbInputMuted);
+            subText = nomi::tr(nomi::StrId::BannerVbInputMutedDesc);
+            break;
+        case nomi::VbCableHealthStatus::OutputDisabledOrMissing:
+            highlight = nomi::tr(nomi::StrId::BannerVbOutputDisabled);
+            subText = nomi::tr(nomi::StrId::BannerVbOutputDisabledDesc);
+            break;
+        case nomi::VbCableHealthStatus::OutputMutedOrLowVolume:
+            highlight = nomi::tr(nomi::StrId::BannerVbOutputMuted);
+            subText = nomi::tr(nomi::StrId::BannerVbOutputMutedDesc);
+            break;
+        case nomi::VbCableHealthStatus::Healthy:
+            break;
+        }
+
+        drawTaggedLine(left + scaleDpi(12, dpi), rowY + scaleDpi(6, dpi), maxTextX, prefix, highlight, suffix);
         SelectObject(mem, app.hFontSmall);
         SetTextColor(mem, static_cast<COLORREF>(theme.subText));
-        RECT rSub{left + scaleDpi(12, dpi), rowY + scaleDpi(25, dpi), scaleDpi(346, dpi), rowY + scaleDpi(42, dpi)};
-        DrawTextW(mem, nomi::tr(nomi::StrId::BannerVbCableDesc), -1, &rSub,
-                  DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        RECT rSub{left + scaleDpi(12, dpi), rowY + scaleDpi(25, dpi), maxTextX, rowY + scaleDpi(42, dpi)};
+        DrawTextW(mem, subText, -1, &rSub, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
         rowY += rowH;
     }
 
@@ -2718,6 +2751,10 @@ void createUiControls(HWND hwnd, AppState& app) {
                                    WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON, FontKind::Small);
     app.btnSetupVbCable = mkButton(ID_BTN_SETUP_VBCABLE, nomi::tr(nomi::StrId::BannerVbCableBtn),
                                    WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON, FontKind::Small);
+    app.btnSetupVbRepair = mkButton(ID_BTN_SETUP_VB_REPAIR, nomi::tr(nomi::StrId::BannerVbRepairBtn),
+                                    WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON, FontKind::Small);
+    app.btnSetupSoundSettings = mkButton(ID_BTN_SETUP_SOUND_SETTINGS, nomi::tr(nomi::StrId::BannerSoundSettingsBtn),
+                                         WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON, FontKind::Small);
     app.btnSetupAdb = mkButton(ID_BTN_SETUP_ADB, nomi::tr(nomi::StrId::BannerAdbBtn),
                                WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON, FontKind::Small);
     app.btnSetupWifi = mkButton(ID_BTN_SETUP_WIFI, nomi::tr(nomi::StrId::BannerWifiBtn),
@@ -2802,6 +2839,20 @@ void createUiControls(HWND hwnd, AppState& app) {
     if (presetIdx < 0 || presetIdx > 2) presetIdx = static_cast<int>(nomi::BufferPreset::Balanced);
     SendMessageW(app.cbBufferPreset, CB_SETCURSEL, presetIdx, 0);
 
+    app.lblNoiseSupp = mkLabel(nomi::tr(nomi::StrId::LblNoiseSuppression));
+    app.cbNoiseSupp = mkCombo(ID_COMBO_NOISE_SUPP);
+    SendMessageW(app.cbNoiseSupp, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(nomi::tr(nomi::StrId::NoiseSuppOff)));
+    SendMessageW(app.cbNoiseSupp, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(nomi::tr(nomi::StrId::NoiseSuppRnnoise)));
+    SendMessageW(app.cbNoiseSupp, CB_ADDSTRING, 0,
+                 reinterpret_cast<LPARAM>(nomi::tr(nomi::StrId::NoiseSuppLegacyGate)));
+    int nsIdx = 0;
+    if (app.config.noiseSuppression == nomi::NoiseSuppressionMode::Rnnoise) {
+        nsIdx = 1;
+    } else if (app.config.noiseSuppression == nomi::NoiseSuppressionMode::LegacyGate) {
+        nsIdx = 2;
+    }
+    SendMessageW(app.cbNoiseSupp, CB_SETCURSEL, nsIdx, 0);
+
     // Gain sliders
     int micPos = nomi::micGainToSliderPos(app.config.micGain);
     app.config.micGain = micPos / 10.0f;
@@ -2826,18 +2877,13 @@ void createUiControls(HWND hwnd, AppState& app) {
     app.lblSpkVal = mkLabel(spkBuf);
 
     // Checkboxes
-    app.chkGate = mkButton(ID_CHK_GATE, nomi::tr(nomi::StrId::ChkNoiseGate),
-                           WS_CHILD | WS_VISIBLE | WS_GROUP | WS_TABSTOP | BS_AUTOCHECKBOX);
     app.chkEcho = mkButton(ID_CHK_ECHO, nomi::tr(nomi::StrId::ChkEchoInterlock),
-                           WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX);
+                           WS_CHILD | WS_VISIBLE | WS_GROUP | WS_TABSTOP | BS_AUTOCHECKBOX);
     app.chkAutostart = mkButton(ID_CHK_AUTOSTART, nomi::tr(nomi::StrId::ChkAutostart),
                                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX);
     app.chkMonitor = mkButton(ID_CHK_MONITOR, nomi::tr(nomi::StrId::ChkLocalMonitor),
                               WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX);
 
-    if (app.config.noiseGate) {
-        SendMessageW(app.chkGate, BM_SETCHECK, BST_CHECKED, 0);
-    }
     if (app.config.echoInterlock) {
         SendMessageW(app.chkEcho, BM_SETCHECK, BST_CHECKED, 0);
     }
@@ -2875,6 +2921,8 @@ void applyLanguageChange(AppState& app, nomi::AppLanguage newLang) {
     }
     setText(app.btnSetupRecheck, nomi::StrId::BannerRecheck);
     setText(app.btnSetupVbCable, nomi::StrId::BannerVbCableBtn);
+    setText(app.btnSetupVbRepair, nomi::StrId::BannerVbRepairBtn);
+    setText(app.btnSetupSoundSettings, nomi::StrId::BannerSoundSettingsBtn);
     setText(app.btnSetupAdb, nomi::StrId::BannerAdbBtn);
     setText(app.btnSetupWifi, nomi::StrId::BannerWifiBtn);
 
@@ -2984,9 +3032,24 @@ void applyLanguageChange(AppState& app, nomi::AppLanguage newLang) {
         if (curPreset < 0 || curPreset > 2) curPreset = static_cast<int>(app.config.bufferPreset);
         SendMessageW(app.cbBufferPreset, CB_SETCURSEL, curPreset, 0);
     }
+    setText(app.lblNoiseSupp, nomi::StrId::LblNoiseSuppression);
+    if (app.cbNoiseSupp) {
+        int curNs = static_cast<int>(SendMessageW(app.cbNoiseSupp, CB_GETCURSEL, 0, 0));
+        SendMessageW(app.cbNoiseSupp, CB_RESETCONTENT, 0, 0);
+        SendMessageW(app.cbNoiseSupp, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(nomi::tr(nomi::StrId::NoiseSuppOff)));
+        SendMessageW(app.cbNoiseSupp, CB_ADDSTRING, 0,
+                     reinterpret_cast<LPARAM>(nomi::tr(nomi::StrId::NoiseSuppRnnoise)));
+        SendMessageW(app.cbNoiseSupp, CB_ADDSTRING, 0,
+                     reinterpret_cast<LPARAM>(nomi::tr(nomi::StrId::NoiseSuppLegacyGate)));
+        if (curNs < 0 || curNs > 2) {
+            curNs = (app.config.noiseSuppression == nomi::NoiseSuppressionMode::Rnnoise)
+                        ? 1
+                        : (app.config.noiseSuppression == nomi::NoiseSuppressionMode::LegacyGate ? 2 : 0);
+        }
+        SendMessageW(app.cbNoiseSupp, CB_SETCURSEL, curNs, 0);
+    }
     setText(app.lblMic, nomi::StrId::LblMicGain);
     setText(app.lblSpk, nomi::StrId::LblSpeakerVol);
-    setText(app.chkGate, nomi::StrId::ChkNoiseGate);
     setText(app.chkEcho, nomi::StrId::ChkEchoInterlock);
     setText(app.chkAutostart, nomi::StrId::ChkAutostart);
     setText(app.chkMonitor, nomi::StrId::ChkLocalMonitor);
@@ -3709,6 +3772,8 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     }
                     break;
                 case ID_BTN_SETUP_VBCABLE:
+                case ID_BTN_SETUP_VB_REPAIR:
+                case ID_BTN_SETUP_SOUND_SETTINGS:
                 case ID_BTN_SETUP_ADB:
                 case ID_BTN_SETUP_WIFI:
                 case ID_BTN_SETUP_INSTALL_APK:
@@ -3725,7 +3790,6 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                         return drawCustomRadioOrCheck(*cd, *app, true);
                     }
                     break;
-                case ID_CHK_GATE:
                 case ID_CHK_ECHO:
                 case ID_CHK_AUTOSTART:
                 case ID_CHK_MONITOR:
@@ -3782,6 +3846,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 const nomi::UiTimerAction action = app->uiTimer.onSizeRestoredOrMaximized();
                 if (action.syncFullUi) {
                     syncUiFromStatus(*app, true);
+                    populateDeviceCombos(*app, false);
                 }
                 applyUiTimerAction(*app, action);
             }
@@ -4060,11 +4125,18 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             }
             break;
 
-        case ID_CHK_GATE:
-            if (code == BN_CLICKED) {
-                bool en = (SendMessageW(app->chkGate, BM_GETCHECK, 0, 0) == BST_CHECKED);
-                app->config.noiseGate = en;
-                app->engine.setNoiseGate(en);
+        case ID_COMBO_NOISE_SUPP:
+            if (code == CBN_SELCHANGE) {
+                int sel = static_cast<int>(SendMessageW(app->cbNoiseSupp, CB_GETCURSEL, 0, 0));
+                nomi::NoiseSuppressionMode mode = nomi::NoiseSuppressionMode::Off;
+                if (sel == 1) {
+                    mode = nomi::NoiseSuppressionMode::Rnnoise;
+                } else if (sel == 2) {
+                    mode = nomi::NoiseSuppressionMode::LegacyGate;
+                }
+                app->config.noiseSuppression = mode;
+                app->config.noiseGate = (mode == nomi::NoiseSuppressionMode::LegacyGate);
+                app->engine.setNoiseSuppression(mode);
                 saveConfig(*app);
             }
             break;
@@ -4118,6 +4190,19 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         case ID_BTN_SETUP_VBCABLE:
             ShellExecuteW(hwnd, L"open", kVbCableDownloadUrl, nullptr, nullptr, SW_SHOWNORMAL);
             break;
+
+        case ID_BTN_SETUP_VB_REPAIR: {
+            app->latestRequestedDeviceGen = app->engine.requestVbCableRepair();
+            break;
+        }
+
+        case ID_BTN_SETUP_SOUND_SETTINGS: {
+            HINSTANCE res = ShellExecuteW(hwnd, L"open", L"ms-settings:sound", nullptr, nullptr, SW_SHOWNORMAL);
+            if (reinterpret_cast<INT_PTR>(res) <= 32) {
+                ShellExecuteW(hwnd, L"open", L"mmsys.cpl", nullptr, nullptr, SW_SHOWNORMAL);
+            }
+            break;
+        }
 
         case ID_BTN_SETUP_ADB:
             ShellExecuteW(hwnd, L"open", kAdbDownloadUrl, nullptr, nullptr, SW_SHOWNORMAL);
