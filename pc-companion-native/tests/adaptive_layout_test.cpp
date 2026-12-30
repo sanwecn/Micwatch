@@ -35,8 +35,9 @@ void assertNoForbiddenJargon(const std::wstring& text) {
 
 void verifyLayoutGeometry(nomi::ModePref mode, bool duplexActive,
                           const nomi::SetupBannerState& banner = nomi::SetupBannerState{},
-                          bool localMonitorEnabled = false) {
-    const nomi::WindowLayout lo = nomi::computeWindowLayout(mode, duplexActive, banner, localMonitorEnabled);
+                          bool localMonitorEnabled = false, bool wifiPaired = true) {
+    const nomi::WindowLayout lo =
+        nomi::computeWindowLayout(mode, duplexActive, banner, localMonitorEnabled, wifiPaired);
     assert(lo.clientWidth == nomi::kClientWidth);
     assert(lo.clientHeight > lo.headerHeight);
 
@@ -67,6 +68,7 @@ void verifyLayoutGeometry(nomi::ModePref mode, bool duplexActive,
     };
 
     if (lo.showBanner) {
+        visible.push_back({"btnSetupToggle", lo.btnSetupToggle});
         visible.push_back({"btnSetupRecheck", lo.btnSetupRecheck});
     }
     if (lo.showBannerVbCable) {
@@ -89,9 +91,16 @@ void verifyLayoutGeometry(nomi::ModePref mode, bool duplexActive,
         visible.push_back({"lblWifiBind", lo.lblWifiBind});
         visible.push_back({"cbWifiBind", visualCombo(lo.cbWifiBind)});
         visible.push_back({"lblWifiPair", lo.lblWifiPair});
-        visible.push_back({"lblWifiPairStatus", lo.lblWifiPairStatus});
-        visible.push_back({"btnWifiRotateKey", lo.btnWifiRotateKey});
-        visible.push_back({"btnWifiUnpair", lo.btnWifiUnpair});
+        if (lo.showWifiPairedControls) {
+            visible.push_back({"lblWifiPairStatus", lo.lblWifiPairStatus});
+            visible.push_back({"btnWifiRotateKey", lo.btnWifiRotateKey});
+            visible.push_back({"btnWifiUnpair", lo.btnWifiUnpair});
+        }
+        if (lo.showWifiUnpairedControls) {
+            visible.push_back({"edWifiPairCode", lo.edWifiPairCode});
+            visible.push_back({"btnWifiPairRefresh", lo.btnWifiPairRefresh});
+            visible.push_back({"btnWifiPairConfirm", lo.btnWifiPairConfirm});
+        }
     }
     if (lo.showLoopDevice) {
         visible.push_back({"lblLoop", lo.lblLoop});
@@ -182,16 +191,39 @@ void testModeVisibilityAndLayout() {
         verifyLayoutGeometry(nomi::ModePref::Auto, true);
     }
 
-    // 6. Verify non-overlapping layout WITH 1-row and 2-row setup banners across all modes
+    // 6. Verify non-overlapping layout WITH 1-row, 2-row, and collapsed setup banners across all modes (paired &
+    // unpaired Wi-Fi)
     for (nomi::ModePref m : {nomi::ModePref::Auto, nomi::ModePref::Usb, nomi::ModePref::Wifi, nomi::ModePref::WifiMic,
                              nomi::ModePref::Bluetooth}) {
         auto bVb = nomi::computeSetupBannerState(m, false, false);
         auto bBoth = nomi::computeSetupBannerState(m, false, true);
-        verifyLayoutGeometry(m, false, bVb);
-        verifyLayoutGeometry(m, false, bBoth);
-        if (m == nomi::ModePref::Auto || m == nomi::ModePref::Wifi) {
-            verifyLayoutGeometry(m, true, bBoth);
+        auto bCollapsed = nomi::computeSetupBannerState(m, false, true, /*collapsed=*/true);
+        for (bool wifiPaired : {false, true}) {
+            verifyLayoutGeometry(m, false, bVb, false, wifiPaired);
+            verifyLayoutGeometry(m, false, bBoth, false, wifiPaired);
+            verifyLayoutGeometry(m, false, bCollapsed, false, wifiPaired);
+            if (m == nomi::ModePref::Auto || m == nomi::ModePref::Wifi) {
+                verifyLayoutGeometry(m, true, bBoth, false, wifiPaired);
+                verifyLayoutGeometry(m, true, bCollapsed, false, wifiPaired);
+            }
         }
+    }
+
+    // 7. Verify unpaired Wi-Fi mode shows inline pairing controls and hides paired controls
+    {
+        auto loUnpaired =
+            nomi::computeWindowLayout(nomi::ModePref::Wifi, false, nomi::SetupBannerState{}, false, false);
+        assert(loUnpaired.showWifi);
+        assert(loUnpaired.showWifiUnpairedControls);
+        assert(!loUnpaired.showWifiPairedControls);
+        assert(loUnpaired.edWifiPairCode.w > 0 && loUnpaired.btnWifiPairRefresh.w > 0 &&
+               loUnpaired.btnWifiPairConfirm.w > 0);
+
+        auto loPaired = nomi::computeWindowLayout(nomi::ModePref::Wifi, false, nomi::SetupBannerState{}, false, true);
+        assert(loPaired.showWifi);
+        assert(loPaired.showWifiPairedControls);
+        assert(!loPaired.showWifiUnpairedControls);
+        assert(loPaired.lblWifiPairStatus.w > 0 && loPaired.btnWifiRotateKey.w > 0 && loPaired.btnWifiUnpair.w > 0);
     }
 
     std::printf(
@@ -307,6 +339,126 @@ void testPlainStatusCopyAndStructuredFields() {
                 assertNoForbiddenJargon(st.detail);
             }
         }
+    }
+
+    // Verify unpaired Wi-Fi / Wi-Fi Mic never show active LAN search text
+    for (nomi::ModePref m : {nomi::ModePref::Wifi, nomi::ModePref::WifiMic}) {
+        nomi::StatusCopyInput in;
+        in.mode = m;
+        in.wifiPaired = false;
+        nomi::EngineStatus st;
+        nomi::populatePlainStatusCopy(in, st);
+        assert(!st.connected);
+        assert(st.transport == L"Wi-Fi 未配对");
+        assert(!containsSubstring(st.detail, L"局域网搜索"));
+        assert(containsSubstring(st.detail, L"配对码"));
+        assert(st.diagnosticDetail == L"wifi-unpaired");
+        assertNoForbiddenJargon(st.transport);
+        assertNoForbiddenJargon(st.detail);
+
+        // Once paired, normal LAN discovery copy resumes
+        in.wifiPaired = true;
+        nomi::EngineStatus stPaired;
+        nomi::populatePlainStatusCopy(in, stPaired);
+        assert(!stPaired.connected);
+        assert(stPaired.transport == L"未连接");
+        assert(containsSubstring(stPaired.detail, L"局域网搜索手表 Wi-Fi"));
+    }
+
+    // Verify pairing code display formatting and digits-only 6-digit validation helpers
+    {
+        assert(nomi::formatWifiPairingCodeDisplay("482915") == L"482 915");
+        std::string norm;
+        assert(nomi::normalizeWifiPairingCodeInput(L"482 915", norm));
+        assert(norm == "482915");
+        assert(nomi::normalizeWifiPairingCodeInput(L" 012-345 ", norm));
+        assert(norm == "012345");
+        // Letters, wrong lengths, and non-ASCII must be rejected to match the watch numeric keypad 1:1
+        assert(!nomi::normalizeWifiPairingCodeInput(L" ab-12 34 ", norm));
+        assert(norm.empty());
+        assert(!nomi::normalizeWifiPairingCodeInput(L"12345a", norm));
+        assert(norm.empty());
+        assert(!nomi::normalizeWifiPairingCodeInput(L"12345", norm));
+        assert(norm.empty());
+        assert(!nomi::normalizeWifiPairingCodeInput(L"1234567", norm));
+        assert(norm.empty());
+        assert(!nomi::normalizeWifiPairingCodeInput(L"   12-34 ", norm));
+        assert(norm.empty());
+        assert(!nomi::normalizeWifiPairingCodeInput(L"配对码123", norm));
+        assert(norm.empty());
+    }
+
+    // Verify fail-safe random pairing code generation (never silently falls back to "000000")
+    {
+        std::wstring display;
+        // Deterministic valid RNG bytes: 0x00075E4B == 482891 -> "482 891"
+        bool ok = nomi::generateRandomWifiPairingCodeDisplayWithRng(
+            [](uint8_t* dst, size_t len) {
+                assert(len == 4);
+                dst[0] = 0x00;
+                dst[1] = 0x07;
+                dst[2] = 0x5E;
+                dst[3] = 0x4B;
+                return true;
+            },
+            display);
+        assert(ok);
+        assert(display == L"482 891");
+
+        // RNG failure must return false and leave display empty (never "000 000")
+        display = L"stale";
+        bool failRng =
+            nomi::generateRandomWifiPairingCodeDisplayWithRng([](uint8_t*, size_t) { return false; }, display);
+        assert(!failRng);
+        assert(display.empty());
+
+        // Rejection-sampling exhaustion (all 0xFFFFFFFF >= kLimit) must return false and leave display empty
+        display = L"stale";
+        bool exhausted = nomi::generateRandomWifiPairingCodeDisplayWithRng(
+            [](uint8_t* dst, size_t len) {
+                for (size_t i = 0; i < len; ++i) dst[i] = 0xFF;
+                return true;
+            },
+            display);
+        assert(!exhausted);
+        assert(display.empty());
+    }
+
+    // Verify active pairing code stays visible in status header & pair label until Wi-Fi handshake completes
+    {
+        assert(nomi::formatWifiPairStatusLabel(false, L"", L"482 915") == L"未配对");
+        assert(nomi::formatWifiPairStatusLabel(true, L"ABCDEF123456", L"482 915") == L"配对码: 482 915");
+        assert(nomi::formatWifiPairStatusLabel(true, L"ABCDEF123456", L"") == L"已配对 (ABCDEF12)");
+        assert(nomi::formatWifiPairStatusLabel(true, L"", L"") == L"已配对 (加密)");
+
+        nomi::StatusCopyInput in;
+        in.mode = nomi::ModePref::Wifi;
+        in.wifiPaired = true;
+        nomi::EngineStatus st;
+        st.wifiPaired = true;
+        nomi::populatePlainStatusCopy(in, st);
+        assert(!nomi::shouldClearPendingWifiPairingCode(st));
+        nomi::applyPendingWifiPairingOverlay(st, in.mode, L"482 915");
+        assert(st.transport == L"等待手表配对");
+        assert(st.detail == L"正在等待手表输入配对码: 482 915");
+
+        // Once watch completes authenticated Wi-Fi handshake, pending code is cleared
+        nomi::EngineStatus stWifiConn;
+        stWifiConn.wifiPaired = true;
+        stWifiConn.connected = true;
+        stWifiConn.activeTransport = nomi::ActiveTransport::WifiDuplex;
+        assert(nomi::shouldClearPendingWifiPairingCode(stWifiConn));
+
+        nomi::EngineStatus stWifiMicConn;
+        stWifiMicConn.wifiPaired = true;
+        stWifiMicConn.connected = true;
+        stWifiMicConn.activeTransport = nomi::ActiveTransport::WifiMic;
+        assert(nomi::shouldClearPendingWifiPairingCode(stWifiMicConn));
+
+        // Unpairing also clears pending code
+        nomi::EngineStatus stUnpaired;
+        stUnpaired.wifiPaired = false;
+        assert(nomi::shouldClearPendingWifiPairingCode(stUnpaired));
     }
 
     std::printf("[PASS] Structured EngineStatus fields and plain Chinese status copy\n");
@@ -459,10 +611,78 @@ void testPlainDiagnosticErrorMappingAndFooterPrecedence() {
     std::printf("[PASS] Plain diagnostic error mapping and status footer precedence\n");
 }
 
+void testCollapsibleBannerAndWorkAreaClamping() {
+    // 1. Auto-collapse policy: 1080p@150% (maxClientHeight=656) auto-collapses Auto idle 2-row banner,
+    //    whereas 1440p@100% (maxClientHeight=1368) keeps it expanded.
+    const int max1080 = nomi::computeMaxClientHeightLogical(1032, 48, 144);
+    const int max768 = nomi::computeMaxClientHeightLogical(728, 32, 96);
+    const int max1440 = nomi::computeMaxClientHeightLogical(1400, 32, 96);
+    assert(max1080 == 656);
+    assert(max768 == 696);
+    assert(max1440 == 1368);
+
+    const auto bAutoBoth = nomi::computeSetupBannerState(nomi::ModePref::Auto, false, true, false);
+    const auto bCollapsed = nomi::computeSetupBannerState(nomi::ModePref::Auto, false, true, true);
+    assert(nomi::shouldDefaultBannerCollapsed(nomi::ModePref::Auto, false, bAutoBoth, max1080));
+    assert(!nomi::shouldDefaultBannerCollapsed(nomi::ModePref::Auto, false, bAutoBoth, max768));
+    assert(nomi::shouldDefaultBannerCollapsed(nomi::ModePref::Auto, true, bAutoBoth, max768));
+    assert(!nomi::shouldDefaultBannerCollapsed(nomi::ModePref::Auto, false, bAutoBoth, max1440));
+    assert(!nomi::shouldDefaultBannerCollapsed(nomi::ModePref::Auto, false, nomi::SetupBannerState{}, max1080));
+
+    // Collapsed banner hides detail row buttons and shrinks clientHeight enough to fit 1080p@150% & 768p@100%
+    const auto loExpanded = nomi::computeWindowLayout(nomi::ModePref::Auto, false, bAutoBoth, false);
+    const auto loCollapsed = nomi::computeWindowLayout(nomi::ModePref::Auto, false, bCollapsed, false);
+    const auto loDuplexCollapsed = nomi::computeWindowLayout(nomi::ModePref::Auto, true, bCollapsed, false);
+    assert(loCollapsed.showBanner);
+    assert(loCollapsed.bannerCollapsed);
+    assert(!loCollapsed.showBannerVbCable);
+    assert(!loCollapsed.showBannerAdb);
+    assert(loCollapsed.clientHeight < loExpanded.clientHeight);
+    assert(loCollapsed.clientHeight <= max1080);
+    assert(loDuplexCollapsed.clientHeight <= max768);
+
+    // Local monitor row accounted for by auto-collapse check
+    const auto loMonExpanded = nomi::computeWindowLayout(nomi::ModePref::Usb, false, bAutoBoth, true);
+    assert(nomi::shouldDefaultBannerCollapsed(nomi::ModePref::Usb, false, bAutoBoth, loMonExpanded.clientHeight - 1,
+                                              true));
+    assert(
+        !nomi::shouldDefaultBannerCollapsed(nomi::ModePref::Usb, false, bAutoBoth, loMonExpanded.clientHeight, true));
+
+    // 2. Work-area clamping & re-centering math
+    // Upward shift when growing from USB to Wi-Fi near bottom of 768p work area
+    {
+        auto b = nomi::clampWindowRectToWorkArea(400, 220, 504, 670, 0, 0, 1366, 728, false);
+        assert(b.width == 504);
+        assert(b.height == 670);
+        assert(b.x == 400);
+        assert(b.y == 58);
+        assert(b.y >= 0 && b.y + b.height <= 728);
+    }
+
+    // Oversized window clamps height to rcWork and anchors to workTop
+    {
+        auto oversized = nomi::clampWindowRectToWorkArea(400, 100, 504, 900, 0, 40, 1366, 728, false);
+        assert(oversized.height == 688);
+        assert(oversized.y == 40);
+        assert(oversized.y + oversized.height == 728);
+    }
+
+    // Centering in work area stays within bounds (including offset monitor work area)
+    {
+        auto centered = nomi::clampWindowRectToWorkArea(0, 0, 504, 600, 100, 40, 1466, 768, true);
+        assert(centered.x == 100 + (1366 - 504) / 2);
+        assert(centered.y == 40 + (728 - 600) / 2);
+        assert(centered.y >= 40 && centered.y + centered.height <= 768);
+    }
+
+    std::printf("[PASS] Collapsible setup banner auto-collapse policy and work-area clamping/re-centering\n");
+}
+
 } // namespace
 
 int main() {
     testModeVisibilityAndLayout();
+    testCollapsibleBannerAndWorkAreaClamping();
     testBluetoothDeviceLabels();
     testPlainStatusCopyAndStructuredFields();
     testInlineMonitorLayoutAndLabels();

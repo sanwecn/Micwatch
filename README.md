@@ -45,14 +45,16 @@
 
 前往 **[GitHub Releases v1.6.0](https://github.com/sanwecn/Micwatch/releases/tag/v1.6.0)** 直接下载预编译双端安装包（含 `SHA256SUMS.txt` 校验），或按文末说明一键从源码编译：
 
-> **v1.6.0 协议安全升级提示**：本版本将 USB 通道升级为带 `SO_PEERCRED` UID 鉴权的抽象本地套接字（`localabstract:nomi_watchmic_usb`），并将 Wi-Fi UDP 升级为双向认证 + HKDF-SHA256 + 逐包 AES-256-GCM 加密传输。**请同步更新手表端 APK 与 Windows 客户端**；首次使用 Wi-Fi 模式前，只需将手表插一次 USB 底座连接即可通过安全通道自动完成 256-bit Wi-Fi 密钥配对（双端均支持在界面查看密钥指纹、轮换密钥或取消配对）。
+> **v1.6.0 协议安全升级提示**：本版本将 USB 通道升级为带 `SO_PEERCRED` UID 鉴权的抽象本地套接字（`localabstract:nomi_watchmic_usb`），并将 Wi-Fi UDP 升级为双向认证 + HKDF-SHA256 + 逐包 AES-256-GCM 加密传输。**请同步更新手表端 APK 与 Windows 客户端**；首次使用 Wi-Fi 模式前，支持以下两种方式完成 256-bit Wi-Fi 密钥配对（双端均支持在界面查看密钥指纹、轮换密钥或取消配对）：
+> 1. **免 ADB 6 位配对码配对**：在 Windows 客户端切至 Wi-Fi 模式查看/输入 6 位配对码，并在手表端选择 Wi-Fi 模式后于配对键盘输入相同 6 位码，双端本地通过 PBKDF2-HMAC-SHA256 派生一致的 256-bit 加密密钥并立即开始局域网直连。
+> 2. **USB 一次插线自动同步**：将手表插一次 USB 底座连接，即可通过安全通道自动同步随机 256-bit Wi-Fi 密钥，后续切至 Wi-Fi 无需手动输入配对码。
 
 - **`NomiWatchMic.exe`**（`593 KB`）：Windows 原生 C++20 单文件绿软，无需 Python / 运行库，双击即用（支持 `--minimized` 静默托盘自启、PerMonitorV2 高分屏深色界面、WASAPI 设备热插拔、Wi-Fi AES-256-GCM 加密与 DPAPI 密钥管理、三档缓冲预设与丢帧统计、本机试音监听、防啸叫门控与一键导出诊断报告）。
 - **`NomiWatchMic.apk`**（`84.5 KB`）：小米手表 / Wear OS (API 26+) 安装包，内置 **NOMI** 与 **Bloub 云朵** 双皮肤、圆/方表盘适配、手势提示与错误恢复覆盖层、USB 抽象套接字鉴权、Wi-Fi AES-256-GCM 加密与 Keystore 密钥存储、无线省电门控及「仅 USB 底座 / 用户设置常亮」策略，通过 `adb install -r NomiWatchMic.apk` 一键装入。
 
 ### 首次运行前置条件（Windows）
 - **虚拟声卡 VB-Cable（必需）**：下载并安装免费的 [VB-Cable](https://vb-audio.com/Cable/)（解压后以管理员身份运行 `VBCABLE_Setup_x64.exe`），用于将手表拾音安全路由为系统虚拟麦克风 **`CABLE Output (VB-Audio Virtual Cable)`**。未安装时，`NomiWatchMic.exe` 会自动暂停扬声器输出以防止啸叫，并在主窗口顶部提供一键下载与重新检测引导。
-- **Android Platform-Tools / `adb.exe`（仅 USB 有线模式与安装 APK 需要）**：如使用 USB 有线直连或 `adb install` 安装手表端 APK，请安装 [Android Platform-Tools](https://developer.android.com/tools/releases/platform-tools)（或执行 `winget install Google.PlatformTools`）。仅使用 Wi-Fi 或蓝牙模式时无需安装 ADB。
+- **Android Platform-Tools / `adb.exe`（仅 USB 有线模式、USB 自动同步密钥与安装 APK 需要）**：如使用 USB 有线直连、通过 USB 自动同步 Wi-Fi 密钥或 `adb install` 安装手表端 APK，请安装 [Android Platform-Tools](https://developer.android.com/tools/releases/platform-tools)（或执行 `winget install Google.PlatformTools`）。仅使用 Wi-Fi（通过 6 位配对码配对）或蓝牙模式时无需安装 ADB。
 
 ---
 

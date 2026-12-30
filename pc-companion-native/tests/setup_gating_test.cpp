@@ -140,9 +140,21 @@ void testSetupBannerStates() {
 
     auto allReady = nomi::computeSetupBannerState(nomi::ModePref::Usb, true, false);
     assert(!allReady.visible);
+    assert(!allReady.collapsed);
     assert(allReady.layoutOffsetY == 0);
 
-    std::printf("[PASS] setup banner visibility and layout offset states\n");
+    // Collapsed setup banner retains missingCount & visibility while shrinking to 1 summary row
+    auto collapsedBoth = nomi::computeSetupBannerState(nomi::ModePref::Auto, false, true, /*collapsed=*/true);
+    assert(collapsedBoth.visible);
+    assert(collapsedBoth.collapsed);
+    assert(collapsedBoth.needVbCable);
+    assert(collapsedBoth.needAdb);
+    assert(collapsedBoth.missingCount == 2);
+    assert(collapsedBoth.bannerHeight == nomi::kSetupBannerHeaderHeight);
+    assert(collapsedBoth.bannerHeight < autoBoth.bannerHeight);
+    assert(collapsedBoth.layoutOffsetY == nomi::kSetupBannerHeaderHeight + nomi::kSetupBannerGapBelow);
+
+    std::printf("[PASS] setup banner visibility, collapsed summary, and layout offset states\n");
 }
 
 void testDisconnectedStatusDetails() {

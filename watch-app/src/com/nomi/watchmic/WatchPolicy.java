@@ -24,6 +24,10 @@ final class WatchPolicy {
         return activeMode != null && activeMode != Mode.NONE && !recoveryOverlayVisible;
     }
 
+    static boolean shouldPromptWifiPairing(Mode mode, boolean wifiPaired) {
+        return (mode == Mode.WIFI || mode == Mode.WIFI_MIC) && !wifiPaired;
+    }
+
     /**
      * Keep-screen-on policy evaluated ONCE inside MainActivity.onCreate() before view creation:
      * enabled when docked on USB or explicitly opted-in by the user preference.
