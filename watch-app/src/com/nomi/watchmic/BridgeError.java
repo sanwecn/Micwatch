@@ -34,6 +34,12 @@ public enum BridgeError {
             "Wi-Fi 音频端口初始化失败，请重试",
             "重试",
             true
+    ),
+    WIFI_KEY_MISMATCH(
+            "Wi-Fi 密钥不匹配",
+            "手表与电脑密钥不一致，请切换 USB 自动同步密钥",
+            "切换 USB",
+            true
     );
 
     public final String title;

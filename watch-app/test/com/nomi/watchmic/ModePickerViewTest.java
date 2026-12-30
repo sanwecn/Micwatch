@@ -3,6 +3,7 @@ package com.nomi.watchmic;
 import android.content.Context;
 import android.graphics.Color;
 import android.graphics.drawable.GradientDrawable;
+import android.text.TextUtils;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
@@ -182,32 +183,74 @@ public class ModePickerViewTest {
     }
 
     private static void testWifiUnpairFocusAndCallback() {
-        Context ctx = new Context();
-        ModePickerView view = new ModePickerView(ctx);
+        final long[] fakeNowMs = new long[]{1000L};
+        Context ctx = new Context(); // density = 2.0f -> 38dp = 76px
+        ModePickerView view = new ModePickerView(ctx) {
+            @Override
+            long clockNowMs() {
+                return fakeNowMs[0];
+            }
+        };
         final int[] unpairCalls = new int[]{0};
         view.setOnWifiUnpairListener(() -> unpairCalls[0]++);
 
-        TextView unpairView = (TextView) getContentContainer(view).getChildAt(7);
+        // wifiUnpairView sits ABOVE gestureFooter (index 6 vs index 7)
+        TextView unpairView = (TextView) getContentContainer(view).getChildAt(6);
+        TextView gestureFooter = (TextView) getContentContainer(view).getChildAt(7);
         assertEquals("unpaired status label", "Wi-Fi 未配对 · 插 USB 自动配对", unpairView.getText().toString());
+        assertTrue("gestureFooter sits below wifiUnpairView",
+                gestureFooter.getText().toString().contains("表冠"));
+        assertTrue("wifiUnpairView minHeight >= 38dp (76px at 2.0x)", unpairView.getMinHeight() >= 76);
+        assertEquals("wifiUnpairView enables END ellipsize", TextUtils.TruncateAt.END, unpairView.getEllipsize());
 
+        // When unpaired, crown focus MUST NOT reach FOCUS_WIFI_UNPAIR
         view.setFocusedMode(Mode.BLUETOOTH);
         view.moveFocus(1); // index 5: keepScreenOn
-        view.moveFocus(1); // index 6: wifiUnpair
-        assertEquals("focus reaches FOCUS_WIFI_UNPAIR when listener set",
-                ModePickerView.FOCUS_WIFI_UNPAIR, view.getFocusedIndex());
-        view.moveFocus(1);
-        assertEquals("focus clamps at FOCUS_WIFI_UNPAIR",
-                ModePickerView.FOCUS_WIFI_UNPAIR, view.getFocusedIndex());
+        view.moveFocus(1); // must clamp at index 5 while unpaired
+        assertEquals("unpaired crown focus skips FOCUS_WIFI_UNPAIR",
+                ModePickerView.FOCUS_KEEP_SCREEN_ON, view.getFocusedIndex());
 
-        // Activating while unpaired does not fire unpair callback
-        view.activateFocusedItem();
-        assertEquals("unpaired activation does not invoke unpair", 0, unpairCalls[0]);
-
-        // Set paired -> label shows short key fingerprint and activation fires callback
+        // Set paired -> label shows short key fingerprint and focus can reach FOCUS_WIFI_UNPAIR
         view.setWifiPaired(true, "630DCD29");
         assertEquals("paired status label includes keyId", "Wi-Fi 密钥 630DCD29 · 取消配对",
                 unpairView.getText().toString());
+        view.moveFocus(1); // index 6: wifiUnpair
+        assertEquals("focus reaches FOCUS_WIFI_UNPAIR when paired",
+                ModePickerView.FOCUS_WIFI_UNPAIR, view.getFocusedIndex());
+
+        // First activation arms inline for 4s without invoking unpair callback
         view.activateFocusedItem();
-        assertEquals("paired activation invokes unpair once", 1, unpairCalls[0]);
+        assertEquals("first activation arms without invoking unpair", 0, unpairCalls[0]);
+        assertTrue("unpair pill is armed after first activation", view.isWifiUnpairArmed());
+        assertTrue("armed label asks for second confirmation with countdown",
+                unpairView.getText().toString().contains("再次点击确认取消")
+                        && unpairView.getText().toString().contains("4s"));
+
+        // Moving focus away disarms safely
+        view.moveFocus(-1);
+        assertTrue("moving focus away disarms unpair", !view.isWifiUnpairArmed());
+        assertEquals("normal label restored after disarm", "Wi-Fi 密钥 630DCD29 · 取消配对",
+                unpairView.getText().toString());
+
+        // Arm again, let 4s expire -> must not invoke unpair on next tap (re-arms instead)
+        view.moveFocus(1);
+        view.activateFocusedItem();
+        assertTrue("re-armed at t=1000ms", view.isWifiUnpairArmed());
+        fakeNowMs[0] = 5000L; // 4000ms elapsed -> expired
+        assertTrue("armed state expires after 4000ms", !view.isWifiUnpairArmed());
+        view.activateFocusedItem();
+        assertEquals("expired click re-arms instead of unpairing", 0, unpairCalls[0]);
+        assertTrue("armed again at t=5000ms", view.isWifiUnpairArmed());
+
+        // Second activation within 4s confirms unpair
+        fakeNowMs[0] = 7500L;
+        view.activateFocusedItem();
+        assertEquals("second activation within 4s invokes unpair once", 1, unpairCalls[0]);
+        assertTrue("disarmed after confirming unpair", !view.isWifiUnpairArmed());
+
+        // Becoming unpaired while focused clamps focus back to FOCUS_KEEP_SCREEN_ON
+        view.setWifiPaired(false, "");
+        assertEquals("unpairing clamps focus away from FOCUS_WIFI_UNPAIR",
+                ModePickerView.FOCUS_KEEP_SCREEN_ON, view.getFocusedIndex());
     }
 }

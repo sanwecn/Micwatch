@@ -128,6 +128,8 @@ struct EngineStatus {
     uint16_t wifiUplinkPort = UDP_UPLINK_PORT;
     bool wifiPaired = false;
     std::wstring wifiKeyIdHex;
+    bool wifiKeySyncPending = false;
+    bool wifiKeyMismatch = false;
     std::wstring errorCode;
     std::wstring errorSummary;
     int battery = -1;

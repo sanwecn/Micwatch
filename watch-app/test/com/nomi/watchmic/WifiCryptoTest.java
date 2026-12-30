@@ -37,6 +37,7 @@ public class WifiCryptoTest {
         testPacketEncryptionTamperAndReplay();
         testCounterExhaustionGuard();
         testServicePairingPersistenceAndUnpair();
+        testVerifyPcHelloClassificationAndDiscoveryMismatchRecovery();
         testLoopbackAudioBridgeEncryptionAndControlAuth();
         System.out.println("WifiCryptoTest: all " + passed + " assertions passed.");
     }
@@ -237,6 +238,102 @@ public class WifiCryptoTest {
         assertTrue("pairing callback fired on unpair", callbackCount[0] == 2);
         assertTrue("callback reported unpaired", !lastPaired[0]);
         assertTrue("store returns null after clear", store.loadPsk() == null);
+    }
+
+    private static void testVerifyPcHelloClassificationAndDiscoveryMismatchRecovery() throws Exception {
+        byte[] pskA = WifiCrypto.generatePsk();
+        byte[] pskB = WifiCrypto.generatePsk();
+        byte[] pcNonce = WifiCrypto.generateHandshakeNonce();
+        byte[] watchNonce = WifiCrypto.generateHandshakeNonce();
+
+        String pcHelloA = WifiCrypto.buildPcHello(pskA, 19679, 19680, pcNonce, null);
+        WifiCrypto.PcHelloVerification okVer = WifiCrypto.verifyPcHello(pcHelloA, pskA, watchNonce);
+        assertTrue("matching PSK returns OK", okVer.status == WifiCrypto.PcHelloStatus.OK && okVer.result != null);
+
+        WifiCrypto.PcHelloVerification mismatchVer = WifiCrypto.verifyPcHello(pcHelloA, pskB, watchNonce);
+        assertTrue("mismatched PSK returns HMAC_MISMATCH",
+                mismatchVer.status == WifiCrypto.PcHelloStatus.HMAC_MISMATCH && mismatchVer.result == null);
+
+        WifiCrypto.PcHelloVerification legacyVer = WifiCrypto.verifyPcHello("NOMI_PC_HERE:19679:19680", pskB, watchNonce);
+        assertTrue("legacy packet returns MALFORMED",
+                legacyVer.status == WifiCrypto.PcHelloStatus.MALFORMED && legacyVer.result == null);
+
+        WifiCrypto.PcHelloVerification badHexVer =
+                WifiCrypto.verifyPcHello("NOMI_PC_HERE:19679:19680:v2:zzzz:yyyy", pskB, watchNonce);
+        assertTrue("malformed hex returns MALFORMED",
+                badHexVer.status == WifiCrypto.PcHelloStatus.MALFORMED && badHexVer.result == null);
+
+        // Live loopback test: 2 HMAC mismatches within 5s trigger BridgeError.WIFI_KEY_MISMATCH,
+        // while malformed packets and a single mismatch do not.
+        final DatagramSocket watchDownSock = new DatagramSocket(0, InetAddress.getByName("127.0.0.1"));
+        watchDownSock.setSoTimeout(100);
+        final int watchDownPort = watchDownSock.getLocalPort();
+
+        final DatagramSocket watchDiscSock = new DatagramSocket(0, InetAddress.getByName("127.0.0.1"));
+        watchDiscSock.setSoTimeout(50);
+        final int watchDiscPort = watchDiscSock.getLocalPort();
+
+        final DatagramSocket pcDiscSock = new DatagramSocket(0, InetAddress.getByName("127.0.0.1"));
+        final BridgeError[] observedError = new BridgeError[]{null};
+        final boolean[] errorCleared = new boolean[]{false};
+
+        LoopbackToneAudioBridgeService service = new LoopbackToneAudioBridgeService(watchDownSock, watchDiscSock);
+        service.wifiIdleTimeoutMs = 30_000L;
+        service.wifiIdlePollMs = 20L;
+        service.wifiDiscoverySocketTimeoutMs = 50;
+        service.setWifiPsk(pskA);
+        service.setCallback(new AudioBridgeService.BridgeCallback() {
+            @Override
+            public void onConnectionChanged(boolean connected) {}
+            @Override
+            public void onAudioLevel(float level) {}
+            @Override
+            public void onMuteChanged(boolean muted) {}
+            @Override
+            public void onBridgeError(BridgeError error, boolean recoverable) {
+                observedError[0] = error;
+            }
+            @Override
+            public void onBridgeErrorCleared() {
+                errorCleared[0] = true;
+            }
+        });
+
+        try {
+            service.startMode(Mode.WIFI);
+            waitUntil(() -> service.getCurrentMode() == Mode.WIFI, 2000, "Mode.WIFI should start");
+
+            InetAddress loopback = InetAddress.getByName("127.0.0.1");
+            // Two malformed packets must NOT trigger WIFI_KEY_MISMATCH
+            byte[] malformed = "NOMI_PC_HERE:19679:19680:v2:bad:bad".getBytes(StandardCharsets.UTF_8);
+            pcDiscSock.send(new DatagramPacket(malformed, malformed.length, loopback, watchDiscPort));
+            pcDiscSock.send(new DatagramPacket(malformed, malformed.length, loopback, watchDiscPort));
+
+            // One mismatched packet must NOT trigger WIFI_KEY_MISMATCH
+            byte[] wrongHello = WifiCrypto.buildPcHello(pskB, 19679, watchDownPort, pcNonce, null)
+                    .getBytes(StandardCharsets.UTF_8);
+            pcDiscSock.send(new DatagramPacket(wrongHello, wrongHello.length, loopback, watchDiscPort));
+            Thread.sleep(150);
+            assertTrue("single mismatch must not trigger WIFI_KEY_MISMATCH", observedError[0] == null);
+
+            // Second mismatched packet within 5s MUST trigger BridgeError.WIFI_KEY_MISMATCH
+            pcDiscSock.send(new DatagramPacket(wrongHello, wrongHello.length, loopback, watchDiscPort));
+            waitUntil(() -> observedError[0] == BridgeError.WIFI_KEY_MISMATCH, 2000,
+                    "2nd HMAC mismatch within 5s should dispatch WIFI_KEY_MISMATCH");
+            assertTrue("WIFI_KEY_MISMATCH primary action is Switch to USB",
+                    BridgeError.WIFI_KEY_MISMATCH.primaryActionLabel != null
+                            && BridgeError.WIFI_KEY_MISMATCH.primaryActionLabel.contains("USB"));
+
+            // Syncing PSK clears WIFI_KEY_MISMATCH
+            service.setWifiPsk(pskB);
+            assertTrue("setWifiPsk clears active WIFI_KEY_MISMATCH", errorCleared[0]);
+            assertTrue("activeError is null after key sync", service.getActiveError() == null);
+        } finally {
+            service.onDestroy();
+            pcDiscSock.close();
+            watchDiscSock.close();
+            watchDownSock.close();
+        }
     }
 
     private static void testLoopbackAudioBridgeEncryptionAndControlAuth() throws Exception {

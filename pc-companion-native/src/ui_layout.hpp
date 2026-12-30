@@ -29,6 +29,7 @@ struct WindowLayout {
     bool showBannerAdb = false;
     bool showBt = false;
     bool showWifi = false;
+    bool showWifiMismatch = false;
     bool showSpeaker = false;
     bool showSpeakerMeter = false;
 
@@ -68,6 +69,8 @@ struct WindowLayout {
     UiRect lblWifiPairStatus;
     UiRect btnWifiRotateKey;
     UiRect btnWifiUnpair;
+    UiRect wifiMismatchStrip;
+    UiRect btnWifiMismatchUsb;
 
     // Audio settings section
     UiRect lblAudioTitle;
@@ -112,13 +115,15 @@ inline bool shouldShowSpeakerControls(ModePref mode, bool duplexActive) {
 }
 
 inline WindowLayout computeWindowLayout(ModePref mode, bool duplexActive,
-                                        const SetupBannerState& banner = SetupBannerState{}) {
+                                        const SetupBannerState& banner = SetupBannerState{},
+                                        bool showWifiMismatch = false) {
     WindowLayout lo;
     lo.showBanner = banner.visible;
     lo.showBannerVbCable = banner.needVbCable;
     lo.showBannerAdb = banner.needAdb;
     lo.showBt = shouldShowBluetoothRow(mode);
     lo.showWifi = shouldShowWifiControls(mode);
+    lo.showWifiMismatch = lo.showWifi && showWifiMismatch;
     lo.showSpeaker = shouldShowSpeakerControls(mode, duplexActive);
     lo.showSpeakerMeter = lo.showSpeaker;
     lo.headerHeight = lo.showSpeakerMeter ? kHeaderHeightDuplex : kHeaderHeightCompact;
@@ -175,11 +180,17 @@ inline WindowLayout computeWindowLayout(ModePref mode, bool duplexActive,
         lo.cbWifiBind = {118, y, 348, 200};
         y += 34;
 
-        lo.lblWifiPair = {18, y + 4, 96, 20};
-        lo.lblWifiPairStatus = {118, y + 4, 150, 20};
-        lo.btnWifiRotateKey = {274, y, 92, 24};
-        lo.btnWifiUnpair = {374, y, 92, 24};
+        lo.lblWifiPair = {18, y + 4, 72, 20};
+        lo.lblWifiPairStatus = {94, y + 4, 162, 20};
+        lo.btnWifiRotateKey = {260, y, 100, 24};
+        lo.btnWifiUnpair = {366, y, 100, 24};
         y += 34;
+
+        if (lo.showWifiMismatch) {
+            lo.wifiMismatchStrip = {18, y, 448, 30};
+            lo.btnWifiMismatchUsb = {372, y + 3, 88, 24};
+            y += 38;
+        }
     }
 
     // Audio settings section
@@ -417,5 +428,82 @@ inline void populatePlainStatusCopy(const StatusCopyInput& in, EngineStatus& st)
         }
     }
 }
+
+enum class WifiKeyConfirmAction : uint8_t {
+    None = 0,
+    RotateKey = 1,
+    Unpair = 2,
+};
+
+/**
+ * Portable 5-second inline two-step confirmation state for PC Wi-Fi key rotation and unpairing.
+ * First click arms the target button with a USB-aware confirmation label; a second click within
+ * 5 seconds confirms execution; timeout or unpairing disarms safely without modifying DPAPI state.
+ */
+class WifiKeyConfirmState {
+public:
+    static constexpr uint64_t kConfirmWindowMs = 5000ULL;
+
+    bool isArmed(WifiKeyConfirmAction action, uint64_t nowMs) const {
+        return action != WifiKeyConfirmAction::None && armedAction_ == action && nowMs < expireMs_;
+    }
+
+    bool isAnyArmed(uint64_t nowMs) const { return armedAction_ != WifiKeyConfirmAction::None && nowMs < expireMs_; }
+
+    /**
+     * Handles a button click for the given action.
+     * Returns true ONLY when the click confirms an already-armed action (and disarms it).
+     * Returns false when the click transitions into the armed state (caller must NOT execute yet).
+     */
+    bool onActionClicked(WifiKeyConfirmAction action, uint64_t nowMs) {
+        if (action == WifiKeyConfirmAction::None) {
+            disarm();
+            return false;
+        }
+        if (isArmed(action, nowMs)) {
+            disarm();
+            return true;
+        }
+        armedAction_ = action;
+        expireMs_ = nowMs + kConfirmWindowMs;
+        return false;
+    }
+
+    /** Returns true if an armed state expired and was cleared. */
+    bool expireIfNeeded(uint64_t nowMs) {
+        if (armedAction_ != WifiKeyConfirmAction::None && nowMs >= expireMs_) {
+            disarm();
+            return true;
+        }
+        return false;
+    }
+
+    void disarm() {
+        armedAction_ = WifiKeyConfirmAction::None;
+        expireMs_ = 0;
+    }
+
+    int remainingSeconds(uint64_t nowMs) const {
+        if (!isAnyArmed(nowMs)) return 0;
+        uint64_t remMs = expireMs_ - nowMs;
+        return static_cast<int>((remMs + 999ULL) / 1000ULL);
+    }
+
+    std::wstring buttonLabel(WifiKeyConfirmAction action, bool usbConnected, uint64_t nowMs) const {
+        if (!isArmed(action, nowMs)) {
+            return (action == WifiKeyConfirmAction::RotateKey) ? L"轮换密钥" : L"取消配对";
+        }
+        int sec = remainingSeconds(nowMs);
+        std::wstring secStr = L"(" + std::to_wstring(sec) + L"s)";
+        if (action == WifiKeyConfirmAction::RotateKey) {
+            return usbConnected ? (L"USB·确认" + secStr) : (L"无USB·确认" + secStr);
+        }
+        return usbConnected ? (L"USB·取消" + secStr) : (L"无USB·取消" + secStr);
+    }
+
+private:
+    WifiKeyConfirmAction armedAction_ = WifiKeyConfirmAction::None;
+    uint64_t expireMs_ = 0;
+};
 
 } // namespace nomi

@@ -34,8 +34,9 @@ void assertNoForbiddenJargon(const std::wstring& text) {
 }
 
 void verifyLayoutGeometry(nomi::ModePref mode, bool duplexActive,
-                          const nomi::SetupBannerState& banner = nomi::SetupBannerState{}) {
-    const nomi::WindowLayout lo = nomi::computeWindowLayout(mode, duplexActive, banner);
+                          const nomi::SetupBannerState& banner = nomi::SetupBannerState{},
+                          bool showWifiMismatch = false) {
+    const nomi::WindowLayout lo = nomi::computeWindowLayout(mode, duplexActive, banner, showWifiMismatch);
     assert(lo.clientWidth == nomi::kClientWidth);
     assert(lo.clientHeight > lo.headerHeight);
 
@@ -91,6 +92,12 @@ void verifyLayoutGeometry(nomi::ModePref mode, bool duplexActive,
         visible.push_back({"lblWifiPairStatus", lo.lblWifiPairStatus});
         visible.push_back({"btnWifiRotateKey", lo.btnWifiRotateKey});
         visible.push_back({"btnWifiUnpair", lo.btnWifiUnpair});
+    }
+    if (lo.showWifiMismatch) {
+        visible.push_back({"btnWifiMismatchUsb", lo.btnWifiMismatchUsb});
+        assert(lo.wifiMismatchStrip.w > 0 && lo.wifiMismatchStrip.h > 0);
+        assert(lo.wifiMismatchStrip.y >= lo.btnWifiRotateKey.y + lo.btnWifiRotateKey.h);
+        assert(lo.wifiMismatchStrip.y + lo.wifiMismatchStrip.h <= lo.lblAudioTitle.y);
     }
     if (lo.showSpeaker) {
         visible.push_back({"lblLoop", lo.lblLoop});
@@ -307,12 +314,61 @@ void testPlainStatusCopyAndStructuredFields() {
     std::printf("[PASS] Structured EngineStatus fields and plain Chinese status copy\n");
 }
 
+void testWifiKeyConfirmStateAndMismatchLayout() {
+    // Verify non-overlapping layout with persistent Wi-Fi mismatch recovery strip across Wi-Fi modes
+    for (nomi::ModePref m : {nomi::ModePref::Auto, nomi::ModePref::Wifi, nomi::ModePref::WifiMic}) {
+        auto loNormal = nomi::computeWindowLayout(m, false, nomi::SetupBannerState{}, false);
+        auto loMismatch = nomi::computeWindowLayout(m, false, nomi::SetupBannerState{}, true);
+        assert(!loNormal.showWifiMismatch);
+        assert(loMismatch.showWifiMismatch);
+        assert(loMismatch.clientHeight > loNormal.clientHeight);
+        verifyLayoutGeometry(m, false, nomi::SetupBannerState{}, true);
+    }
+    // USB & Bluetooth modes hide Wi-Fi mismatch strip
+    assert(!nomi::computeWindowLayout(nomi::ModePref::Usb, false, nomi::SetupBannerState{}, true).showWifiMismatch);
+    assert(
+        !nomi::computeWindowLayout(nomi::ModePref::Bluetooth, false, nomi::SetupBannerState{}, true).showWifiMismatch);
+
+    // 5-second inline two-step confirmation policy
+    nomi::WifiKeyConfirmState confirm;
+    assert(!confirm.isAnyArmed(1000ULL));
+    assert(confirm.buttonLabel(nomi::WifiKeyConfirmAction::RotateKey, false, 1000ULL) == L"轮换密钥");
+    assert(confirm.buttonLabel(nomi::WifiKeyConfirmAction::Unpair, false, 1000ULL) == L"取消配对");
+
+    // First click arms RotateKey without confirming
+    assert(!confirm.onActionClicked(nomi::WifiKeyConfirmAction::RotateKey, 1000ULL));
+    assert(confirm.isArmed(nomi::WifiKeyConfirmAction::RotateKey, 1000ULL));
+    assert(!confirm.isArmed(nomi::WifiKeyConfirmAction::Unpair, 1000ULL));
+    assert(confirm.buttonLabel(nomi::WifiKeyConfirmAction::RotateKey, false, 1000ULL) == L"无USB·确认(5s)");
+    assert(confirm.buttonLabel(nomi::WifiKeyConfirmAction::RotateKey, true, 2500ULL) == L"USB·确认(4s)");
+
+    // Clicking Unpair while RotateKey is armed switches arming to Unpair without executing
+    assert(!confirm.onActionClicked(nomi::WifiKeyConfirmAction::Unpair, 2500ULL));
+    assert(confirm.isArmed(nomi::WifiKeyConfirmAction::Unpair, 2500ULL));
+    assert(!confirm.isArmed(nomi::WifiKeyConfirmAction::RotateKey, 2500ULL));
+    assert(confirm.buttonLabel(nomi::WifiKeyConfirmAction::Unpair, false, 2500ULL) == L"无USB·取消(5s)");
+
+    // Second click on Unpair within 5s confirms and disarms
+    assert(confirm.onActionClicked(nomi::WifiKeyConfirmAction::Unpair, 6000ULL));
+    assert(!confirm.isAnyArmed(6000ULL));
+
+    // Timeout after 5s disarms safely
+    assert(!confirm.onActionClicked(nomi::WifiKeyConfirmAction::RotateKey, 10000ULL));
+    assert(!confirm.expireIfNeeded(14999ULL));
+    assert(confirm.expireIfNeeded(15000ULL));
+    assert(!confirm.isAnyArmed(15000ULL));
+    assert(!confirm.onActionClicked(nomi::WifiKeyConfirmAction::RotateKey, 15000ULL));
+
+    std::printf("[PASS] Wi-Fi key 5s inline confirmation policy & persistent mismatch strip layout\n");
+}
+
 } // namespace
 
 int main() {
     testModeVisibilityAndLayout();
     testBluetoothDeviceLabels();
     testPlainStatusCopyAndStructuredFields();
+    testWifiKeyConfirmStateAndMismatchLayout();
     std::printf("ALL ADAPTIVE LAYOUT TESTS PASSED\n");
     return 0;
 }

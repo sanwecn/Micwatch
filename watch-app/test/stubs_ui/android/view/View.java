@@ -65,8 +65,17 @@ public class View {
         return true;
     }
 
+    public boolean postDelayed(Runnable action, long delayMillis) {
+        return true;
+    }
+
+    public boolean removeCallbacks(Runnable action) {
+        return true;
+    }
+
     public void requestApplyInsets() {}
     protected void onAttachedToWindow() {}
+    protected void onDetachedFromWindow() {}
     public WindowInsets onApplyWindowInsets(WindowInsets insets) { return insets; }
     protected void onSizeChanged(int w, int h, int oldw, int oldh) {}
     protected void onConfigurationChanged(Configuration newConfig) {}

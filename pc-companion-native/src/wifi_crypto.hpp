@@ -833,11 +833,18 @@ inline std::string buildWifiPcHello(const std::array<uint8_t, WIFI_CRYPTO_KEY_LE
     return msg;
 }
 
-inline bool parseAndVerifyWifiWatchHello(const std::string& msg, const std::array<uint8_t, WIFI_CRYPTO_KEY_LEN>& psk,
-                                         std::array<uint8_t, WIFI_CRYPTO_HS_NONCE_LEN>& outWatchNonce) {
+enum class WifiHelloVerifyStatus : uint8_t {
+    Ok = 0,
+    Malformed = 1,
+    HmacMismatch = 2,
+};
+
+inline WifiHelloVerifyStatus verifyWifiWatchHello(const std::string& msg,
+                                                  const std::array<uint8_t, WIFI_CRYPTO_KEY_LEN>& psk,
+                                                  std::array<uint8_t, WIFI_CRYPTO_HS_NONCE_LEN>& outWatchNonce) {
     const size_t prefixLen = std::strlen(DISCOVER_WATCH_PREFIX);
     if (msg.size() <= prefixLen || msg.compare(0, prefixLen, DISCOVER_WATCH_PREFIX) != 0) {
-        return false;
+        return WifiHelloVerifyStatus::Malformed;
     }
     std::string rest = msg.substr(prefixLen);
     while (!rest.empty() && (rest.back() == '\r' || rest.back() == '\n' || rest.back() == ' ')) {
@@ -855,12 +862,12 @@ inline bool parseAndVerifyWifiWatchHello(const std::string& msg, const std::arra
         pos = colon + 1;
     }
     // Expected: [0]=batt, [1]=srKhz, [2]=v2, [3]=watchNonceHex, [4]=watchAuthHex
-    if (parts.size() != 5 || parts[2] != "v2") return false;
+    if (parts.size() != 5 || parts[2] != "v2") return WifiHelloVerifyStatus::Malformed;
     std::array<uint8_t, WIFI_CRYPTO_HS_NONCE_LEN> nonce{};
     uint8_t auth[WIFI_CRYPTO_HS_AUTH_LEN]{};
     if (!crypto_detail::fromHex(parts[3], nonce.data(), nonce.size()) ||
         !crypto_detail::fromHex(parts[4], auth, sizeof(auth))) {
-        return false;
+        return WifiHelloVerifyStatus::Malformed;
     }
     static constexpr char kLabel[] = "NOMI_HS_W2P_V1";
     uint8_t expectedMac[32]{};
@@ -868,15 +875,53 @@ inline bool parseAndVerifyWifiWatchHello(const std::string& msg, const std::arra
             psk.data(), psk.size(),
             {{reinterpret_cast<const uint8_t*>(kLabel), sizeof(kLabel) - 1}, {nonce.data(), nonce.size()}},
             expectedMac)) {
-        return false;
+        return WifiHelloVerifyStatus::Malformed;
     }
     bool ok = crypto_detail::constantTimeEqual(auth, expectedMac, WIFI_CRYPTO_HS_AUTH_LEN);
     crypto_detail::secureZero(expectedMac, sizeof(expectedMac));
     if (ok) {
         outWatchNonce = nonce;
+        return WifiHelloVerifyStatus::Ok;
     }
-    return ok;
+    return WifiHelloVerifyStatus::HmacMismatch;
 }
+
+inline bool parseAndVerifyWifiWatchHello(const std::string& msg, const std::array<uint8_t, WIFI_CRYPTO_KEY_LEN>& psk,
+                                         std::array<uint8_t, WIFI_CRYPTO_HS_NONCE_LEN>& outWatchNonce) {
+    return verifyWifiWatchHello(msg, psk, outWatchNonce) == WifiHelloVerifyStatus::Ok;
+}
+
+/**
+ * Throttles Wi-Fi discovery HMAC mismatch alerts to 2 failures within 5 seconds so stray or
+ * spoofed single UDP packets do not trigger false warnings. Once triggered, stays active until reset().
+ */
+class WifiKeyMismatchTracker {
+public:
+    static constexpr uint64_t kWindowMs = 5000ULL;
+
+    /** Records an HMAC mismatch at nowMs. Returns true if mismatch state is now active. */
+    bool recordMismatch(uint64_t nowMs) {
+        if (hasLastMismatch_ && nowMs >= lastMismatchMs_ && (nowMs - lastMismatchMs_) <= kWindowMs) {
+            active_ = true;
+        }
+        lastMismatchMs_ = nowMs;
+        hasLastMismatch_ = true;
+        return active_;
+    }
+
+    void reset() {
+        hasLastMismatch_ = false;
+        lastMismatchMs_ = 0;
+        active_ = false;
+    }
+
+    bool isActive() const { return active_; }
+
+private:
+    bool hasLastMismatch_ = false;
+    uint64_t lastMismatchMs_ = 0;
+    bool active_ = false;
+};
 
 class ReplayWindow {
 public:

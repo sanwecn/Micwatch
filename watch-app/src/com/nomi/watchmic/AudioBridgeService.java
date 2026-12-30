@@ -85,6 +85,7 @@ public class AudioBridgeService extends Service {
     static final long WIFI_PEER_TIMEOUT_MS = 6500L;
     static final long WIFI_DISCOVERY_INITIAL_INTERVAL_MS = 1000L;
     static final long WIFI_DISCOVERY_MAX_INTERVAL_MS = 15_000L;
+    static final long WIFI_KEY_MISMATCH_WINDOW_MS = 5000L;
     static final long WIFI_IDLE_TIMEOUT_MS = 10L * 60L * 1000L;
     static final long BT_IDLE_TIMEOUT_MS = 10L * 60L * 1000L;
     static final int BT_ACCEPT_TIMEOUT_MS = 1000;
@@ -175,6 +176,7 @@ public class AudioBridgeService extends Service {
     private volatile byte[] wifiWatchNonce;
     private volatile byte[] wifiActivePcNonce;
     private volatile WifiCrypto.Session wifiCryptoSession;
+    private volatile long lastWifiHmacMismatchMs = 0L;
 
     // Package-private tunable timings for deterministic JVM unit tests
     long wifiIdleTimeoutMs = WIFI_IDLE_TIMEOUT_MS;
@@ -325,8 +327,12 @@ public class AudioBridgeService extends Service {
             Log.w(TAG, "Wi-Fi PSK active in memory but failed to persist to storage");
         }
         resetWifiCryptoSession(true);
+        resetWifiHmacMismatch();
         synchronized (wifiPeerMonitor) {
             wifiPeerSnapshot = null;
+        }
+        if (activeError == BridgeError.WIFI_KEY_MISMATCH) {
+            clearBridgeError();
         }
         String fp = WifiCrypto.keyFingerprint(copy);
         notifyWifiPairingChanged(true, fp);
@@ -356,9 +362,13 @@ public class AudioBridgeService extends Service {
             wifiKeyStore.clearPsk();
         }
         resetWifiCryptoSession(true);
+        resetWifiHmacMismatch();
         synchronized (wifiPeerMonitor) {
             wifiPeerSnapshot = null;
             lastWifiPeerSeenMs = 0L;
+        }
+        if (activeError == BridgeError.WIFI_KEY_MISMATCH) {
+            clearBridgeError();
         }
         if (currentMode == Mode.WIFI || currentMode == Mode.WIFI_MIC) {
             notifyConnected(false);
@@ -1593,12 +1603,23 @@ public class AudioBridgeService extends Service {
         }
     }
 
+    boolean recordWifiHmacMismatch(long nowMs) {
+        long prev = lastWifiHmacMismatchMs;
+        lastWifiHmacMismatchMs = nowMs;
+        return prev > 0L && nowMs >= prev && (nowMs - prev) <= WIFI_KEY_MISMATCH_WINDOW_MS;
+    }
+
+    void resetWifiHmacMismatch() {
+        lastWifiHmacMismatchMs = 0L;
+    }
+
     private void runWifiDiscoveryLoop(final int gen) {
         byte[] rxBuf = new byte[512];
         DatagramPacket rx = new DatagramPacket(rxBuf, rxBuf.length);
         long lastHelloMs = 0L;
         long helloIntervalMs = WIFI_DISCOVERY_INITIAL_INTERVAL_MS;
         boolean hasBroadcastSinceDisconnect = false;
+        resetWifiHmacMismatch();
         while (isSessionActive(gen)) {
             // Stop ALL discovery broadcasts once connected! Only broadcast while disconnected.
             if (wifiPeerSnapshot == null) {
@@ -1638,10 +1659,20 @@ public class AudioBridgeService extends Service {
                     if (psk == null || watchNonce == null) {
                         continue;
                     }
-                    WifiCrypto.PcHelloResult hs = WifiCrypto.parseAndVerifyPcHello(msg, psk, watchNonce);
-                    if (hs == null) {
+                    WifiCrypto.PcHelloVerification ver = WifiCrypto.verifyPcHello(msg, psk, watchNonce);
+                    if (ver.status == WifiCrypto.PcHelloStatus.HMAC_MISMATCH) {
+                        if (lockedPeer == null && recordWifiHmacMismatch(clockElapsedMs())) {
+                            Log.w(TAG, "Repeated Wi-Fi discovery HMAC mismatch; triggering recovery overlay");
+                            failSession(gen, BridgeError.WIFI_KEY_MISMATCH, true);
+                            break;
+                        }
                         continue;
                     }
+                    if (ver.status != WifiCrypto.PcHelloStatus.OK || ver.result == null) {
+                        continue;
+                    }
+                    resetWifiHmacMismatch();
+                    WifiCrypto.PcHelloResult hs = ver.result;
                     if (!hs.hasPairAuth) {
                         if (lockedPeer != null) {
                             continue;

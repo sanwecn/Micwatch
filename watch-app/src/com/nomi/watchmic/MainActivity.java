@@ -521,6 +521,8 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
             openAppSettings();
         } else if (error == BridgeError.BLUETOOTH_DISABLED) {
             requestEnableBluetooth();
+        } else if (error == BridgeError.WIFI_KEY_MISMATCH) {
+            enterMode(Mode.USB);
         } else if (activeMode != Mode.NONE) {
             enterMode(activeMode);
         } else {
@@ -720,8 +722,17 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
     @Override
     public void onWifiPairingChanged(boolean paired, String keyIdHex) {
         runOnUiThread(() -> {
+            if (isFinishing() || isDestroyed()) return;
             if (modePickerView != null) {
                 modePickerView.setWifiPaired(paired, keyIdHex);
+            }
+            if (paired && activeMode == Mode.USB && nomiFaceView != null) {
+                String shortId = (keyIdHex != null && keyIdHex.length() > 8)
+                        ? keyIdHex.substring(0, 8)
+                        : (keyIdHex != null ? keyIdHex : "");
+                String banner = shortId.isEmpty() ? "密钥已同步" : ("密钥已同步 " + shortId);
+                nomiFaceView.showStatusBanner(banner);
+                vibrateOneShot(24, 180);
             }
         });
     }

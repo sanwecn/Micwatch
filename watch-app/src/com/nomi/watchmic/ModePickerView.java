@@ -46,6 +46,9 @@ public class ModePickerView extends LinearLayout {
     private static final int CARD_SEL_STROKE = 0xFFEAF4FF;
     private static final int BLOUB_BLUE = 0xFF1F87FC;
     private static final int BLOUB_CHIP_BG = 0xFF10243E;
+    private static final int UNPAIR_ARMED_COLOR = 0xFFFFB4AB;
+    private static final int UNPAIR_ARMED_BG = 0xFF1A0F12;
+    static final long UNPAIR_CONFIRM_WINDOW_MS = 4000L;
 
     // Wear OS inscribed-square safe inset factor: (1 - sqrt(2)/2) / 2 ~= 0.14645
     static final float ROUND_INSET_FACTOR = 0.1465f;
@@ -66,6 +69,22 @@ public class ModePickerView extends LinearLayout {
     private boolean keepScreenOn = false;
     private boolean wifiPaired = false;
     private String wifiKeyIdShort = "";
+    private boolean wifiUnpairArmed = false;
+    private long wifiUnpairArmExpireMs = 0L;
+    private final Runnable wifiUnpairTickRunnable = new Runnable() {
+        @Override
+        public void run() {
+            if (!wifiUnpairArmed) return;
+            long now = clockNowMs();
+            if (now >= wifiUnpairArmExpireMs) {
+                disarmWifiUnpair();
+            } else {
+                updateWifiUnpairStyle();
+                long rem = wifiUnpairArmExpireMs - now;
+                postDelayed(this, Math.min(rem, 500L));
+            }
+        }
+    };
     private final TextView skinChipView;
     private final TextView keepScreenOnView;
     private final TextView wifiUnpairView;
@@ -124,6 +143,7 @@ public class ModePickerView extends LinearLayout {
         skinChipView.setOnClickListener(new OnClickListener() {
             @Override
             public void onClick(View v) {
+                disarmWifiUnpair();
                 focusedIndex = FOCUS_SKIN;
                 toggleSkin();
                 updateFocusStyles();
@@ -157,6 +177,7 @@ public class ModePickerView extends LinearLayout {
         keepScreenOnView.setOnClickListener(new OnClickListener() {
             @Override
             public void onClick(View v) {
+                disarmWifiUnpair();
                 focusedIndex = FOCUS_KEEP_SCREEN_ON;
                 toggleKeepScreenOn();
                 updateFocusStyles();
@@ -166,6 +187,30 @@ public class ModePickerView extends LinearLayout {
         keepLp.topMargin = dp(4f);
         contentContainer.addView(keepScreenOnView, keepLp);
 
+        wifiUnpairView = new TextView(context);
+        wifiUnpairView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
+        wifiUnpairView.setTypeface(Typeface.DEFAULT_BOLD);
+        wifiUnpairView.setGravity(Gravity.CENTER);
+        wifiUnpairView.setSingleLine(true);
+        wifiUnpairView.setEllipsize(TextUtils.TruncateAt.END);
+        wifiUnpairView.setMinHeight(dp(38f));
+        wifiUnpairView.setPadding(dp(12f), dp(6f), dp(12f), dp(6f));
+        wifiUnpairView.setClickable(false);
+        wifiUnpairView.setVisibility(View.GONE);
+        wifiUnpairView.setOnClickListener(new OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                if (wifiPaired && wifiUnpairListener != null) {
+                    focusedIndex = FOCUS_WIFI_UNPAIR;
+                    handleWifiUnpairActivation();
+                    updateFocusStyles();
+                }
+            }
+        });
+        LayoutParams unpairLp = new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT);
+        unpairLp.topMargin = dp(4f);
+        contentContainer.addView(wifiUnpairView, unpairLp);
+
         TextView gestureFooter = new TextView(context);
         gestureFooter.setText("双击/侧键静音 · 长按退出 · 表冠调节");
         gestureFooter.setTextColor(FG_SUB);
@@ -174,33 +219,8 @@ public class ModePickerView extends LinearLayout {
         gestureFooter.setEllipsize(TextUtils.TruncateAt.END);
         gestureFooter.setGravity(Gravity.CENTER);
         LayoutParams footerLp = new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT);
-        footerLp.topMargin = dp(2f);
+        footerLp.topMargin = dp(4f);
         contentContainer.addView(gestureFooter, footerLp);
-
-        wifiUnpairView = new TextView(context);
-        wifiUnpairView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f);
-        wifiUnpairView.setTypeface(Typeface.DEFAULT_BOLD);
-        wifiUnpairView.setGravity(Gravity.CENTER);
-        wifiUnpairView.setSingleLine(true);
-        wifiUnpairView.setMinHeight(dp(26f));
-        wifiUnpairView.setPadding(dp(10f), dp(4f), dp(10f), dp(4f));
-        wifiUnpairView.setClickable(true);
-        wifiUnpairView.setVisibility(View.GONE);
-        wifiUnpairView.setOnClickListener(new OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                if (wifiUnpairListener != null) {
-                    focusedIndex = FOCUS_WIFI_UNPAIR;
-                    updateFocusStyles();
-                    if (wifiPaired) {
-                        wifiUnpairListener.onWifiUnpairRequested();
-                    }
-                }
-            }
-        });
-        LayoutParams unpairLp = new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT);
-        unpairLp.topMargin = dp(4f);
-        contentContainer.addView(wifiUnpairView, unpairLp);
 
         scrollView.addView(contentContainer, new ScrollView.LayoutParams(
                 LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT));
@@ -320,6 +340,7 @@ public class ModePickerView extends LinearLayout {
         box.setOnClickListener(new OnClickListener() {
             @Override
             public void onClick(View v) {
+                disarmWifiUnpair();
                 focusedIndex = FOCUS_FIRST_MODE + idx;
                 updateFocusStyles();
                 if (listener != null) {
@@ -359,7 +380,56 @@ public class ModePickerView extends LinearLayout {
         } else {
             this.wifiKeyIdShort = "";
         }
+        disarmWifiUnpair();
+        if (wifiUnpairView != null) {
+            wifiUnpairView.setClickable(paired);
+        }
+        if (!paired && focusedIndex == FOCUS_WIFI_UNPAIR) {
+            focusedIndex = FOCUS_KEEP_SCREEN_ON;
+            updateFocusStyles();
+        } else {
+            updateWifiUnpairStyle();
+        }
+    }
+
+    /** Package-private monotonic clock hook for deterministic JVM unit tests. */
+    long clockNowMs() {
+        return System.nanoTime() / 1_000_000L;
+    }
+
+    boolean isWifiUnpairArmed() {
+        return wifiUnpairArmed && clockNowMs() < wifiUnpairArmExpireMs;
+    }
+
+    private void disarmWifiUnpair() {
+        boolean wasArmed = wifiUnpairArmed;
+        wifiUnpairArmed = false;
+        wifiUnpairArmExpireMs = 0L;
+        removeCallbacks(wifiUnpairTickRunnable);
+        if (wasArmed) {
+            updateWifiUnpairStyle();
+        }
+    }
+
+    private void handleWifiUnpairActivation() {
+        if (!wifiPaired || wifiUnpairListener == null) return;
+        long now = clockNowMs();
+        if (wifiUnpairArmed && now < wifiUnpairArmExpireMs) {
+            disarmWifiUnpair();
+            wifiUnpairListener.onWifiUnpairRequested();
+            return;
+        }
+        wifiUnpairArmed = true;
+        wifiUnpairArmExpireMs = now + UNPAIR_CONFIRM_WINDOW_MS;
+        removeCallbacks(wifiUnpairTickRunnable);
+        postDelayed(wifiUnpairTickRunnable, 500L);
         updateWifiUnpairStyle();
+    }
+
+    @Override
+    protected void onDetachedFromWindow() {
+        disarmWifiUnpair();
+        super.onDetachedFromWindow();
     }
 
     public void setSkin(Skin skin) {
@@ -425,27 +495,42 @@ public class ModePickerView extends LinearLayout {
 
     private void updateWifiUnpairStyle() {
         if (wifiUnpairView == null) return;
+        long now = clockNowMs();
+        if (wifiUnpairArmed && now >= wifiUnpairArmExpireMs) {
+            wifiUnpairArmed = false;
+            wifiUnpairArmExpireMs = 0L;
+            removeCallbacks(wifiUnpairTickRunnable);
+        }
         boolean isFocused = focusedIndex == FOCUS_WIFI_UNPAIR;
-        if (wifiPaired) {
+        boolean armed = wifiPaired && wifiUnpairArmed;
+        GradientDrawable gd = new GradientDrawable();
+        gd.setCornerRadius(dpF(19f));
+        if (armed) {
+            int remainSec = Math.max(1, (int) ((wifiUnpairArmExpireMs - now + 999L) / 1000L));
+            wifiUnpairView.setText("再次点击确认取消 (" + remainSec + "s)");
+            wifiUnpairView.setTextColor(UNPAIR_ARMED_COLOR);
+            gd.setColor(UNPAIR_ARMED_BG);
+            gd.setStroke(Math.max(2, dp(1.5f)), UNPAIR_ARMED_COLOR);
+        } else if (wifiPaired) {
             String suffix = wifiKeyIdShort.isEmpty() ? "" : (" " + wifiKeyIdShort);
             wifiUnpairView.setText("Wi-Fi 密钥" + suffix + " · 取消配对");
             wifiUnpairView.setTextColor(FG_PRIMARY);
+            gd.setColor(CARD_BG);
+            int selectedStroke = Math.max(2, dp(1.5f));
+            int normalStroke = Math.max(1, dp(0.75f));
+            gd.setStroke(isFocused ? selectedStroke : normalStroke,
+                    isFocused ? CARD_SEL_STROKE : CARD_STROKE);
         } else {
             wifiUnpairView.setText("Wi-Fi 未配对 · 插 USB 自动配对");
             wifiUnpairView.setTextColor(FG_SUB);
+            gd.setColor(CARD_BG);
+            gd.setStroke(Math.max(1, dp(0.75f)), CARD_STROKE);
         }
-        GradientDrawable gd = new GradientDrawable();
-        gd.setCornerRadius(dpF(10f));
-        gd.setColor(CARD_BG);
-        int selectedStroke = Math.max(2, dp(1.5f));
-        int normalStroke = Math.max(1, dp(0.75f));
-        gd.setStroke(isFocused ? selectedStroke : normalStroke,
-                isFocused ? CARD_SEL_STROKE : CARD_STROKE);
         wifiUnpairView.setBackground(gd);
     }
 
     private int getMaxFocusIndex() {
-        return (wifiUnpairListener != null) ? FOCUS_WIFI_UNPAIR : FOCUS_KEEP_SCREEN_ON;
+        return (wifiUnpairListener != null && wifiPaired) ? FOCUS_WIFI_UNPAIR : FOCUS_KEEP_SCREEN_ON;
     }
 
     public void moveFocus(int delta) {
@@ -455,6 +540,9 @@ public class ModePickerView extends LinearLayout {
         if (next < FOCUS_SKIN) next = FOCUS_SKIN;
         if (next > maxFocus) next = maxFocus;
         if (next != focusedIndex) {
+            if (focusedIndex == FOCUS_WIFI_UNPAIR) {
+                disarmWifiUnpair();
+            }
             focusedIndex = next;
             updateFocusStyles();
         }
@@ -479,6 +567,7 @@ public class ModePickerView extends LinearLayout {
             if (modes[i] == mode) {
                 int targetIndex = FOCUS_FIRST_MODE + i;
                 if (focusedIndex != targetIndex) {
+                    disarmWifiUnpair();
                     focusedIndex = targetIndex;
                     updateFocusStyles();
                 }
@@ -494,9 +583,7 @@ public class ModePickerView extends LinearLayout {
         } else if (focusedIndex == FOCUS_KEEP_SCREEN_ON) {
             toggleKeepScreenOn();
         } else if (focusedIndex == FOCUS_WIFI_UNPAIR) {
-            if (wifiPaired && wifiUnpairListener != null) {
-                wifiUnpairListener.onWifiUnpairRequested();
-            }
+            handleWifiUnpairActivation();
         } else {
             int cardIdx = focusedIndex - FOCUS_FIRST_MODE;
             if (cardIdx >= 0 && cardIdx < modes.length && listener != null) {
