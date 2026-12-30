@@ -194,6 +194,8 @@ enum class StrId : size_t {
     BannerVbOutputDisabledDesc,
     BannerVbOutputMuted,
     BannerVbOutputMutedDesc,
+    BannerVbNotDefaultMic,
+    BannerVbNotDefaultMicDesc,
     BannerVbRepairBtn,
     BannerSoundSettingsBtn,
     BannerAdbTitle,
@@ -336,6 +338,7 @@ enum class StrId : size_t {
     FooterVbInputMutedOrLow,
     FooterVbOutputDisabledOrMissing,
     FooterVbOutputMutedOrLow,
+    FooterVbNotDefaultMic,
     FooterVirtualMicReady,
 
     // Watch Lab (Hardware sensors, Acoustic EQ, Desk Alerts)
@@ -507,6 +510,9 @@ inline constexpr StrEntry kStrTable[static_cast<size_t>(StrId::Count)] = {
     {L"CABLE Output Muted / Low Vol", L"CABLE Output 静音/音量过低"},
     {L"Capture endpoint muted or near 0%; click Quick Fix for 100%",
      L"录音端点静音或音量接近 0%，点击一键修复恢复至 100%"},
+    {L"CABLE Output Not Default", L"CABLE Output 非默认麦克风"},
+    {L"Select CABLE Output in Sound Settings, or inside your call app",
+     L"可在声音设置中设为默认麦克风，或在通话软件内直接选择"},
     {L"Quick Fix", L"一键修复"},
     {L"Sound Settings", L"声音设置"},
     {L"Android ADB Tools · ", L"Android ADB 工具 · "},
@@ -673,6 +679,8 @@ inline constexpr StrEntry kStrTable[static_cast<size_t>(StrId::Count)] = {
      L"警告: CABLE Output 录音设备已禁用或缺失，请在声音设置中启用"},
     {L"Warning: CABLE Output recording device is muted or too quiet. Click Quick Fix below.",
      L"警告: CABLE Output 录音设备已静音或音量过低，请点击下方「一键修复」"},
+    {L"Virtual mic ready; select CABLE Output in Sound Settings or your call app",
+     L"虚拟麦已就绪，请在声音设置设为默认或在通话软件内选择 CABLE Output"},
     {L"Virtual microphone ready", L"虚拟麦克风已就绪"},
 
     // Watch Lab

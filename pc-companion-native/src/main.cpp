@@ -1911,9 +1911,10 @@ void applyAdaptiveLayout(AppState& app, bool force = false, const RECT* dpiSugge
 
     const bool watchAppMissingForBanner =
         app.lastStatus.adbReachable && app.lastStatus.hasOnlineUsbDevice && app.lastStatus.watchAppMissing;
-    const nomi::SetupBannerState expandedBanner =
-        nomi::computeSetupBannerState(app.config.mode, app.lastStatus.vbcableFound, app.lastStatus.adbMissing, false,
-                                      app.lastStatus.vbCableHealth.status, watchAppMissingForBanner);
+    const bool outputNotDefaultCapture = app.lastStatus.vbCableHealth.needsDefaultCaptureHint();
+    const nomi::SetupBannerState expandedBanner = nomi::computeSetupBannerState(
+        app.config.mode, app.lastStatus.vbcableFound, app.lastStatus.adbMissing, false,
+        app.lastStatus.vbCableHealth.status, watchAppMissingForBanner, outputNotDefaultCapture);
     if (!expandedBanner.visible) {
         app.bannerCollapseUserOverride = false;
         app.bannerCollapsed = false;
@@ -1924,7 +1925,7 @@ void applyAdaptiveLayout(AppState& app, bool force = false, const RECT* dpiSugge
     }
     const nomi::SetupBannerState nextBanner = nomi::computeSetupBannerState(
         app.config.mode, app.lastStatus.vbcableFound, app.lastStatus.adbMissing, app.bannerCollapsed,
-        app.lastStatus.vbCableHealth.status, watchAppMissingForBanner);
+        app.lastStatus.vbCableHealth.status, watchAppMissingForBanner, outputNotDefaultCapture);
 
     bool usbPresentChanged = nextBanner.needAdb && (app.lastStatus.usbHardwarePresent != app.lastBannerUsbPresent);
     bool watchAppBannerTextChanged =
@@ -3255,7 +3256,7 @@ void drawSetupBanner(HDC hdc, const RECT& rc, AppState& app) {
     }
 
     auto drawTaggedLine = [&](int x, int y, int maxX, const wchar_t* prefix, const wchar_t* highlight,
-                              const wchar_t* suffix) {
+                              const wchar_t* suffix, nomi::ColorRgb highlightColor) {
         int curX = x;
         int lineH = scaleDpi(18, dpi);
         auto drawSeg = [&](const wchar_t* txt, HFONT font, nomi::ColorRgb col) {
@@ -3269,7 +3270,7 @@ void drawSetupBanner(HDC hdc, const RECT& rc, AppState& app) {
             curX = rCalc.right;
         };
         drawSeg(prefix, app.hFontBold, theme.text);
-        drawSeg(highlight, app.hFontBold, theme.warn);
+        drawSeg(highlight, app.hFontBold, highlightColor);
         drawSeg(suffix, app.hFontSmall, theme.subText);
     };
 
@@ -3281,6 +3282,7 @@ void drawSetupBanner(HDC hdc, const RECT& rc, AppState& app) {
         const wchar_t* highlight = nomi::tr(nomi::StrId::BannerVbCableMissing);
         const wchar_t* suffix = L"";
         const wchar_t* subText = nomi::tr(nomi::StrId::BannerVbCableDesc);
+        nomi::ColorRgb highlightColor = theme.warn;
 
         switch (app.bannerState.vbCableHealth) {
         case nomi::VbCableHealthStatus::MissingDriver:
@@ -3306,10 +3308,16 @@ void drawSetupBanner(HDC hdc, const RECT& rc, AppState& app) {
             subText = nomi::tr(nomi::StrId::BannerVbOutputMutedDesc);
             break;
         case nomi::VbCableHealthStatus::Healthy:
+            if (app.bannerState.needDefaultMicHint) {
+                highlight = nomi::tr(nomi::StrId::BannerVbNotDefaultMic);
+                subText = nomi::tr(nomi::StrId::BannerVbNotDefaultMicDesc);
+                highlightColor = theme.accent;
+            }
             break;
         }
 
-        drawTaggedLine(left + scaleDpi(12, dpi), rowY + scaleDpi(6, dpi), maxTextX, prefix, highlight, suffix);
+        drawTaggedLine(left + scaleDpi(12, dpi), rowY + scaleDpi(6, dpi), maxTextX, prefix, highlight, suffix,
+                       highlightColor);
         SelectObject(mem, app.hFontSmall);
         SetTextColor(mem, static_cast<COLORREF>(theme.subText));
         RECT rSub{left + scaleDpi(12, dpi), rowY + scaleDpi(25, dpi), maxTextX, rowY + scaleDpi(42, dpi)};
@@ -3320,7 +3328,7 @@ void drawSetupBanner(HDC hdc, const RECT& rc, AppState& app) {
     if (app.bannerState.needAdb) {
         drawTaggedLine(left + scaleDpi(12, dpi), rowY + scaleDpi(6, dpi), scaleDpi(294, dpi),
                        nomi::tr(nomi::StrId::BannerAdbTitle), nomi::tr(nomi::StrId::BannerAdbMissing),
-                       nomi::tr(nomi::StrId::BannerAdbUsbOnly));
+                       nomi::tr(nomi::StrId::BannerAdbUsbOnly), theme.warn);
         SelectObject(mem, app.hFontSmall);
         SetTextColor(mem, static_cast<COLORREF>(theme.subText));
         const wchar_t* adbSub = nomi::tr(app.lastStatus.usbHardwarePresent ? nomi::StrId::BannerAdbDescDock
@@ -3335,7 +3343,7 @@ void drawSetupBanner(HDC hdc, const RECT& rc, AppState& app) {
                        nomi::tr(nomi::StrId::BannerWatchAppTitle),
                        nomi::tr(app.lastStatus.watchAppInstalling ? nomi::StrId::BannerWatchAppInstalling
                                                                   : nomi::StrId::BannerWatchAppMissing),
-                       nomi::tr(nomi::StrId::BannerWatchAppUsbOneClick));
+                       nomi::tr(nomi::StrId::BannerWatchAppUsbOneClick), theme.warn);
         SelectObject(mem, app.hFontSmall);
         const bool hasInstallErr = !app.lastStatus.watchAppInstalling && !app.lastStatus.watchAppInstallError.empty();
         SetTextColor(mem, static_cast<COLORREF>(hasInstallErr ? theme.err : theme.subText));

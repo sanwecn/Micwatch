@@ -437,7 +437,7 @@ inline bool shouldDefaultBannerCollapsed(ModePref mode, bool duplexActive, const
     }
     const SetupBannerState expanded = computeSetupBannerState(
         mode, !banner.needVbCable && banner.vbCableHealth != VbCableHealthStatus::InputDisabled, banner.needAdb,
-        /*collapsed=*/false, banner.vbCableHealth, banner.needWatchApp);
+        /*collapsed=*/false, banner.vbCableHealth, banner.needWatchApp, banner.needDefaultMicHint);
     const WindowLayout expandedLayout = computeWindowLayout(mode, duplexActive, expanded, localMonitorEnabled,
                                                             wifiPaired, showWifiMismatch, sensorPanel, showTelemetry);
     return expandedLayout.clientHeight > maxClientHeight;
@@ -955,6 +955,9 @@ inline StatusFooterDisplay resolveStatusFooter(const EngineStatus& st, const std
     case VbCableHealthStatus::OutputMutedOrLowVolume:
         return {StatusFooterTone::Warning, tr(StrId::FooterVbOutputMutedOrLow, lang)};
     case VbCableHealthStatus::Healthy:
+        if (st.vbCableHealth.needsDefaultCaptureHint()) {
+            return {StatusFooterTone::Subtle, tr(StrId::FooterVbNotDefaultMic, lang)};
+        }
         break;
     }
     return {StatusFooterTone::Subtle, tr(StrId::FooterVirtualMicReady, lang)};
