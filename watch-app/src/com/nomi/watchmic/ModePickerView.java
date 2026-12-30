@@ -64,6 +64,7 @@ public class ModePickerView extends LinearLayout {
     private int focusedIndex = FOCUS_FIRST_MODE + 1; // Default highlight Wi-Fi necklace mode (index 2)
     private Skin currentSkin = Skin.NOMI;
     private boolean keepScreenOn = false;
+    private boolean usbDocked = false;
     private boolean wifiPaired = false;
     private String wifiKeyIdShort = "";
     private final TextView skinChipView;
@@ -151,8 +152,9 @@ public class ModePickerView extends LinearLayout {
         keepScreenOnView.setTypeface(Typeface.DEFAULT_BOLD);
         keepScreenOnView.setGravity(Gravity.CENTER);
         keepScreenOnView.setSingleLine(true);
-        keepScreenOnView.setMinHeight(dp(26f));
-        keepScreenOnView.setPadding(dp(10f), dp(4f), dp(10f), dp(4f));
+        keepScreenOnView.setEllipsize(TextUtils.TruncateAt.END);
+        keepScreenOnView.setMinHeight(dp(36f));
+        keepScreenOnView.setPadding(dp(10f), dp(6f), dp(10f), dp(6f));
         keepScreenOnView.setClickable(true);
         keepScreenOnView.setOnClickListener(new OnClickListener() {
             @Override
@@ -376,6 +378,17 @@ public class ModePickerView extends LinearLayout {
         return keepScreenOn;
     }
 
+    public void setUsbDocked(boolean usbDocked) {
+        if (this.usbDocked != usbDocked) {
+            this.usbDocked = usbDocked;
+            updateKeepScreenOnStyle();
+        }
+    }
+
+    public boolean isUsbDocked() {
+        return usbDocked;
+    }
+
     private void toggleSkin() {
         currentSkin = currentSkin.next();
         updateSkinChipStyle();
@@ -411,8 +424,16 @@ public class ModePickerView extends LinearLayout {
     private void updateKeepScreenOnStyle() {
         if (keepScreenOnView == null) return;
         boolean isFocused = focusedIndex == FOCUS_KEEP_SCREEN_ON;
-        keepScreenOnView.setText(keepScreenOn ? "常亮: 开" : "常亮: 关");
-        keepScreenOnView.setTextColor(keepScreenOn ? Color.WHITE : FG_SUB);
+        if (keepScreenOn) {
+            keepScreenOnView.setText("常亮: 开");
+            keepScreenOnView.setTextColor(Color.WHITE);
+        } else if (usbDocked) {
+            keepScreenOnView.setText("常亮: 关 · USB 常亮");
+            keepScreenOnView.setTextColor(FG_PRIMARY);
+        } else {
+            keepScreenOnView.setText("常亮: 关");
+            keepScreenOnView.setTextColor(FG_SUB);
+        }
         GradientDrawable gd = new GradientDrawable();
         gd.setCornerRadius(dpF(10f));
         gd.setColor(CARD_BG);
@@ -473,16 +494,20 @@ public class ModePickerView extends LinearLayout {
         return modes[cardIdx];
     }
 
+    public void setFocusedIndex(int index) {
+        int clamped = Math.max(FOCUS_SKIN, Math.min(index, getMaxFocusIndex()));
+        if (focusedIndex != clamped) {
+            focusedIndex = clamped;
+            updateFocusStyles();
+        }
+        scrollFocusedItemIntoView();
+    }
+
     public void setFocusedMode(Mode mode) {
         if (mode == null) return;
         for (int i = 0; i < modes.length; i++) {
             if (modes[i] == mode) {
-                int targetIndex = FOCUS_FIRST_MODE + i;
-                if (focusedIndex != targetIndex) {
-                    focusedIndex = targetIndex;
-                    updateFocusStyles();
-                }
-                scrollFocusedItemIntoView();
+                setFocusedIndex(FOCUS_FIRST_MODE + i);
                 return;
             }
         }

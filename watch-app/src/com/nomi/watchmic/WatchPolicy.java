@@ -9,11 +9,15 @@ final class WatchPolicy {
     private WatchPolicy() {}
 
     static boolean shouldAutoEnterUsb(Mode activeMode) {
-        return shouldAutoEnterUsb(activeMode, false);
+        return shouldAutoEnterUsb(activeMode, false, false);
     }
 
     static boolean shouldAutoEnterUsb(Mode activeMode, boolean recoveryOverlayVisible) {
-        return activeMode == Mode.NONE && !recoveryOverlayVisible;
+        return shouldAutoEnterUsb(activeMode, recoveryOverlayVisible, false);
+    }
+
+    static boolean shouldAutoEnterUsb(Mode activeMode, boolean recoveryOverlayVisible, boolean suppressAutoUsb) {
+        return activeMode == Mode.NONE && !recoveryOverlayVisible && !suppressAutoUsb;
     }
 
     static boolean shouldResumeFaceAnimation(Mode activeMode, boolean recoveryOverlayVisible) {

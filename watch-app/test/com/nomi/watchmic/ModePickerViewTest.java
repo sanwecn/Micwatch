@@ -3,6 +3,7 @@ package com.nomi.watchmic;
 import android.content.Context;
 import android.graphics.Color;
 import android.graphics.drawable.GradientDrawable;
+import android.text.TextUtils;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
@@ -38,6 +39,7 @@ public class ModePickerViewTest {
         testSetFocusedModeAndKeepScreenOnToggle();
         testTouchClickOnChipFocusesAndToggles();
         testWifiUnpairFocusAndCallback();
+        testKeepScreenOnDimensionsUsbLabelAndSetFocusedIndex();
         System.out.println("ModePickerViewTest: all " + passed + " assertions passed.");
     }
 
@@ -209,5 +211,60 @@ public class ModePickerViewTest {
                 unpairView.getText().toString());
         view.activateFocusedItem();
         assertEquals("paired activation invokes unpair once", 1, unpairCalls[0]);
+    }
+
+    private static void testKeepScreenOnDimensionsUsbLabelAndSetFocusedIndex() {
+        Context ctx = new Context(); // DisplayMetrics.density = 2.0f -> 36dp = 72px, 6dp = 12px
+        ModePickerView view = new ModePickerView(ctx);
+        TextView keepChip = findKeepScreenOnChip(view);
+
+        assertTrue("keepScreenOnView minHeight >= 36dp (72px at 2.0x)", keepChip.getMinHeight() >= 72);
+        assertTrue("keepScreenOnView vertical padding >= 6dp (12px at 2.0x)",
+                keepChip.getPaddingTop() >= 12 && keepChip.getPaddingBottom() >= 12);
+        assertEquals("keepScreenOnView uses END ellipsize",
+                TextUtils.TruncateAt.END, keepChip.getEllipsize());
+
+        // Off + unplugged -> "常亮: 关" with FG_SUB
+        assertEquals("off & unplugged label", "常亮: 关", keepChip.getText().toString());
+        assertEquals("off & unplugged color is FG_SUB", 0xFF8A98A8, keepChip.getTextColor());
+
+        // Off + USB docked -> "常亮: 关 · USB 常亮" with FG_PRIMARY
+        view.setUsbDocked(true);
+        assertTrue("isUsbDocked returns true", view.isUsbDocked());
+        assertEquals("off & USB docked label", "常亮: 关 · USB 常亮", keepChip.getText().toString());
+        assertEquals("off & USB docked color is FG_PRIMARY", 0xFFEAF4FF, keepChip.getTextColor());
+
+        // On + USB docked -> "常亮: 开" with Color.WHITE
+        view.setKeepScreenOn(true);
+        assertEquals("on & USB docked label", "常亮: 开", keepChip.getText().toString());
+        assertEquals("on & USB docked color is WHITE", Color.WHITE, keepChip.getTextColor());
+
+        // Off + USB unplugged again -> reverts to "常亮: 关" with FG_SUB
+        view.setKeepScreenOn(false);
+        view.setUsbDocked(false);
+        assertTrue("isUsbDocked returns false", !view.isUsbDocked());
+        assertEquals("reverted off & unplugged label", "常亮: 关", keepChip.getText().toString());
+        assertEquals("reverted off & unplugged color is FG_SUB", 0xFF8A98A8, keepChip.getTextColor());
+
+        // setFocusedIndex restores FOCUS_KEEP_SCREEN_ON and clamps out-of-range indices
+        view.setFocusedIndex(ModePickerView.FOCUS_KEEP_SCREEN_ON);
+        assertEquals("setFocusedIndex restores FOCUS_KEEP_SCREEN_ON",
+                ModePickerView.FOCUS_KEEP_SCREEN_ON, view.getFocusedIndex());
+        GradientDrawable focusedBg = (GradientDrawable) keepChip.getBackground();
+        assertEquals("focused keepScreenOnView has white focus border",
+                Color.rgb(234, 244, 255), focusedBg.strokeColor);
+
+        view.setFocusedIndex(-3);
+        assertEquals("setFocusedIndex clamps negative index to FOCUS_SKIN",
+                ModePickerView.FOCUS_SKIN, view.getFocusedIndex());
+
+        view.setFocusedIndex(99);
+        assertEquals("setFocusedIndex clamps high index to FOCUS_KEEP_SCREEN_ON without unpair listener",
+                ModePickerView.FOCUS_KEEP_SCREEN_ON, view.getFocusedIndex());
+
+        view.setOnWifiUnpairListener(() -> {});
+        view.setFocusedIndex(ModePickerView.FOCUS_WIFI_UNPAIR);
+        assertEquals("setFocusedIndex reaches FOCUS_WIFI_UNPAIR when listener set",
+                ModePickerView.FOCUS_WIFI_UNPAIR, view.getFocusedIndex());
     }
 }
