@@ -719,14 +719,7 @@ public class AudioBridgeService extends Service {
 
         closeActiveSockets();
         interruptAllWorkers();
-        resetWifiCryptoSession(true);
-        wifiPeerSnapshot = null;
-        notifyLocalIp("");
-        restoreAudioRouting();
-        releaseLocks();
-        if (!destroying.get()) {
-            stopForeground(STOP_FOREGROUND_REMOVE);
-        }
+        completeSessionTeardown(true);
         notifyConnected(false);
         notifyLevel(0f);
         notifyBridgeError(error, recoverable);
@@ -757,14 +750,7 @@ public class AudioBridgeService extends Service {
         interruptQuietly(usbSessionThread);
         interruptQuietly(downlinkThread);
         interruptQuietly(discoveryThread);
-        resetWifiCryptoSession(true);
-        wifiPeerSnapshot = null;
-
-        restoreAudioRouting();
-        releaseLocks();
-        if (!destroying.get()) {
-            stopForeground(STOP_FOREGROUND_REMOVE);
-        }
+        completeSessionTeardown(false);
         BridgeCallback cb = callback;
         if (cb != null) {
             cb.onSessionStopped(stoppedMode);
@@ -805,10 +791,15 @@ public class AudioBridgeService extends Service {
         workerThread = null;
         downlinkThread = null;
         discoveryThread = null;
+        completeSessionTeardown(true);
+    }
+
+    private void completeSessionTeardown(boolean clearLocalIp) {
         resetWifiCryptoSession(true);
         wifiPeerSnapshot = null;
-        notifyLocalIp("");
-
+        if (clearLocalIp) {
+            notifyLocalIp("");
+        }
         restoreAudioRouting();
         releaseLocks();
         if (!destroying.get()) {
@@ -1348,6 +1339,36 @@ public class AudioBridgeService extends Service {
         }
     }
 
+    private boolean teardownWifiDuplexPlayback(boolean duplexAudioRoutingActive) {
+        if (wifiPlayer != null) {
+            releaseWifiPlayer();
+        }
+        if (duplexAudioRoutingActive) {
+            restoreAudioRouting();
+        }
+        lastSpkVis = 0f;
+        lastSpkActiveMs = 0L;
+        return false;
+    }
+
+    private void cleanupWifiPeerAudio(AudioRecord recorder, boolean duplexAudioRoutingActive, boolean allowDuplex) {
+        if (recorder != null || wifiPlayer != null) {
+            releaseWifiRecorder(recorder);
+            releaseWifiPlayer();
+            setThreadPriorityQuietly(Process.THREAD_PRIORITY_DEFAULT);
+        }
+        if (duplexAudioRoutingActive) {
+            restoreAudioRouting();
+        }
+        lastSpkVis = 0f;
+        lastSpkActiveMs = 0L;
+        if (allowDuplex && !wifiDuplexActive) {
+            wifiDuplexActive = true;
+            notifyWifiDuplexChanged(true);
+        }
+        releaseWifiLock();
+    }
+
     void onWifiPeerSeen(InetAddress addr, int advertisedUplinkPort, int gen) {
         if (addr == null || !isSessionActive(gen)) return;
         final boolean hasValidPort = (advertisedUplinkPort >= 1024 && advertisedUplinkPort <= 65535);
@@ -1490,23 +1511,9 @@ public class AudioBridgeService extends Service {
                 WifiCrypto.Session session = wifiCryptoSession;
 
                 if (peer == null || session == null || session.isClosed()) {
-                    if (recorder != null || wifiPlayer != null) {
-                        releaseWifiRecorder(recorder);
-                        recorder = null;
-                        releaseWifiPlayer();
-                        setThreadPriorityQuietly(Process.THREAD_PRIORITY_DEFAULT);
-                    }
-                    if (duplexAudioRoutingActive) {
-                        restoreAudioRouting();
-                        duplexAudioRoutingActive = false;
-                    }
-                    lastSpkVis = 0f;
-                    lastSpkActiveMs = 0L;
-                    if (allowDuplex && !wifiDuplexActive) {
-                        wifiDuplexActive = true;
-                        notifyWifiDuplexChanged(true);
-                    }
-                    releaseWifiLock();
+                    cleanupWifiPeerAudio(recorder, duplexAudioRoutingActive, allowDuplex);
+                    recorder = null;
+                    duplexAudioRoutingActive = false;
 
                     long idleElapsed = clockElapsedMs() - disconnectedSinceMs;
                     if (idleElapsed >= wifiIdleTimeoutMs) {
@@ -1562,15 +1569,7 @@ public class AudioBridgeService extends Service {
                         return;
                     }
                 } else if (!duplexNow) {
-                    if (wifiPlayer != null) {
-                        releaseWifiPlayer();
-                    }
-                    if (duplexAudioRoutingActive) {
-                        restoreAudioRouting();
-                        duplexAudioRoutingActive = false;
-                    }
-                    lastSpkVis = 0f;
-                    lastSpkActiveMs = 0L;
+                    duplexAudioRoutingActive = teardownWifiDuplexPlayback(duplexAudioRoutingActive);
                 } else {
                     if (!duplexAudioRoutingActive) {
                         setupDuplexAudioRouting();
@@ -1620,36 +1619,16 @@ public class AudioBridgeService extends Service {
 
                 if (peer == null || session == null || session.isClosed()) {
                     // Peer timed out after 6.5s or session closed: immediately release audio hardware & Wi-Fi lock
-                    releaseWifiRecorder(recorder);
+                    cleanupWifiPeerAudio(recorder, duplexAudioRoutingActive, allowDuplex);
                     recorder = null;
-                    releaseWifiPlayer();
-                    if (duplexAudioRoutingActive) {
-                        restoreAudioRouting();
-                        duplexAudioRoutingActive = false;
-                    }
-                    lastSpkVis = 0f;
-                    lastSpkActiveMs = 0L;
-                    if (allowDuplex && !wifiDuplexActive) {
-                        wifiDuplexActive = true;
-                        notifyWifiDuplexChanged(true);
-                    }
-                    releaseWifiLock();
-                    setThreadPriorityQuietly(Process.THREAD_PRIORITY_DEFAULT);
+                    duplexAudioRoutingActive = false;
                     disconnectedSinceMs = clockElapsedMs();
                     continue;
                 }
 
                 duplexNow = allowDuplex && wifiDuplexActive;
                 if (!duplexNow) {
-                    if (wifiPlayer != null) {
-                        releaseWifiPlayer();
-                    }
-                    if (duplexAudioRoutingActive) {
-                        restoreAudioRouting();
-                        duplexAudioRoutingActive = false;
-                    }
-                    lastSpkVis = 0f;
-                    lastSpkActiveMs = 0L;
+                    duplexAudioRoutingActive = teardownWifiDuplexPlayback(duplexAudioRoutingActive);
                 }
 
                 long sinceSpk = now - lastSpkActiveMs;
