@@ -40,6 +40,11 @@ void testDarkNomiPaletteDefaults() {
     assert(p.ok == nomi::rgb(96, 224, 152));
     assert(p.warn == nomi::rgb(240, 176, 80));
     assert(p.err == nomi::rgb(255, 118, 118));
+    assert(p.micZoneGreen == nomi::rgb(74, 214, 138));
+    assert(p.micZoneYellow == nomi::rgb(240, 184, 72));
+    assert(p.micZoneRed == nomi::rgb(255, 98, 98));
+    assert(p.micPeakMarker == nomi::rgb(234, 244, 255));
+    assert(p.micMeterTick == nomi::rgb(72, 82, 98));
     assert(p.buttonDangerBg == nomi::rgb(11, 13, 16));
     assert(p.buttonDangerHoverBg == nomi::rgb(42, 22, 26));
     assert(p.buttonDangerPressedBg == nomi::rgb(16, 20, 26));
@@ -107,6 +112,11 @@ void testHighContrastAquaticAndBlack() {
     assert(p.bannerHeader == hcBlack.window);
     assert(p.bannerBorder == hcBlack.hotLight);
     assert(p.sliderActive == hcBlack.highlight);
+    assert(p.micZoneGreen == hcBlack.highlight);
+    assert(p.micZoneYellow == hcBlack.hotLight);
+    assert(p.micZoneRed == hcBlack.hotLight);
+    assert(p.micPeakMarker == hcBlack.windowText);
+    assert(p.micMeterTick == hcBlack.windowFrame);
 
     std::printf("[PASS] High Contrast Black/Aquatic system color mapping\n");
 }

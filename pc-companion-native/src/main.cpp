@@ -417,6 +417,7 @@ struct HeaderRenderCache {
     std::unique_ptr<Gdiplus::Pen> gpEyePen;
     std::unique_ptr<Gdiplus::SolidBrush> gpEyeBrush;
     std::unique_ptr<Gdiplus::SolidBrush> gpMeterFillBrush;
+    std::unique_ptr<Gdiplus::Pen> gpTickPen;
     std::unique_ptr<Gdiplus::GraphicsPath> gpScratchPath;
 
     // Persistent GDI fallback resources
@@ -432,6 +433,11 @@ struct HeaderRenderCache {
     HBRUSH hBrTrack = nullptr;
     HBRUSH hBrMicActive = nullptr;
     HBRUSH hBrMicMuted = nullptr;
+    HBRUSH hBrMicGreen = nullptr;
+    HBRUSH hBrMicYellow = nullptr;
+    HBRUSH hBrMicRed = nullptr;
+    HBRUSH hBrMicPeak = nullptr;
+    HPEN hPenMeterTick = nullptr;
     HBRUSH hBrSpk = nullptr;
     HBRUSH hBrBufOk = nullptr;
     HBRUSH hBrBufWarn = nullptr;
@@ -540,8 +546,16 @@ struct HeaderRenderCache {
                 gpEyePen->SetWidth(eyePenW);
             }
 
+            float tickPenW = std::max(1.0f, scaleDpiF(1.0f, dpi));
+            if (!gpTickPen) {
+                gpTickPen = std::make_unique<Gdiplus::Pen>(toGpColor(theme.micMeterTick), tickPenW);
+            } else {
+                gpTickPen->SetColor(toGpColor(theme.micMeterTick));
+                gpTickPen->SetWidth(tickPenW);
+            }
+
             if (!gpCardBrush || !gpCardPen || !gpFaceBrush || !gpTrackBrush || !gpRingPen || !gpEyePen || !gpEyeBrush ||
-                !gpMeterFillBrush || !gpScratchPath) {
+                !gpMeterFillBrush || !gpTickPen || !gpScratchPath) {
                 return false;
             }
         } else {
@@ -557,6 +571,10 @@ struct HeaderRenderCache {
             replaceBrush(hBrTrack, theme.meterTrack);
             replaceBrush(hBrMicActive, theme.micBarActive);
             replaceBrush(hBrMicMuted, theme.micBarMuted);
+            replaceBrush(hBrMicGreen, theme.micZoneGreen);
+            replaceBrush(hBrMicYellow, theme.micZoneYellow);
+            replaceBrush(hBrMicRed, theme.micZoneRed);
+            replaceBrush(hBrMicPeak, theme.micPeakMarker);
             replaceBrush(hBrSpk, theme.spkBar);
             replaceBrush(hBrBufOk, theme.ok);
             replaceBrush(hBrBufWarn, theme.warn);
@@ -574,14 +592,15 @@ struct HeaderRenderCache {
             int borderW = std::max(1, scaleDpi(1, dpi));
             int eyeWpx = std::max(1, scaleDpi(2, dpi));
             replacePen(hPenBorder, borderW, theme.border);
+            replacePen(hPenMeterTick, borderW, theme.micMeterTick);
             replacePen(hPenEyeIdle, eyeWpx, theme.eyeIdle);
             replacePen(hPenEyeConnected, eyeWpx, theme.eyeConnected);
             replacePen(hPenEyeMuted, eyeWpx, theme.eyeMuted);
             gdiRingPenState.invalidate();
 
-            if (!hBrFace || !hBrTrack || !hBrMicActive || !hBrMicMuted || !hBrSpk || !hBrBufOk || !hBrBufWarn ||
-                !hBrEyeIdle || !hBrEyeConnected || !hBrEyeMuted || !hPenBorder || !hPenEyeIdle || !hPenEyeConnected ||
-                !hPenEyeMuted) {
+            if (!hBrFace || !hBrTrack || !hBrMicActive || !hBrMicMuted || !hBrBufOk || !hBrBufWarn || !hBrMicGreen ||
+                !hBrMicYellow || !hBrMicRed || !hBrMicPeak || !hBrSpk || !hBrEyeIdle || !hBrEyeConnected ||
+                !hBrEyeMuted || !hPenBorder || !hPenMeterTick || !hPenEyeIdle || !hPenEyeConnected || !hPenEyeMuted) {
                 return false;
             }
         }
@@ -609,6 +628,7 @@ struct HeaderRenderCache {
 
     void releaseGdiplus() {
         gpScratchPath.reset();
+        gpTickPen.reset();
         gpMeterFillBrush.reset();
         gpEyeBrush.reset();
         gpEyePen.reset();
@@ -638,6 +658,11 @@ struct HeaderRenderCache {
         delObj(hBrTrack);
         delObj(hBrMicActive);
         delObj(hBrMicMuted);
+        delObj(hBrMicGreen);
+        delObj(hBrMicYellow);
+        delObj(hBrMicRed);
+        delObj(hBrMicPeak);
+        delObj(hPenMeterTick);
         delObj(hBrSpk);
         delObj(hBrBufOk);
         delObj(hBrBufWarn);
@@ -1120,6 +1145,7 @@ struct AppState {
     float animPhase = 0.0f;
     float smoothMic = 0.0f;
     float smoothSpk = 0.0f;
+    nomi::MicMeterTracker micMeter;
 
     // Adaptive layout state (96-DPI logical coordinates, scaled to app.dpi)
     bool layoutInitialized = false;
@@ -1511,7 +1537,8 @@ nomi::HeaderVisualKey currentHeaderVisualKey(const AppState& app, uint64_t nowMs
     const bool hintActive = !app.validationHint.empty() && nowMs < app.validationHintUntilMs;
     return nomi::computeHeaderVisualKey(app.lastStatus.connected, app.lastStatus.muted, app.smoothMic, app.smoothSpk,
                                         app.animPhase, trackWidthPx, app.currentLayout.showSpeakerMeter, hintActive,
-                                        app.headerStatusRevision);
+                                        app.headerStatusRevision, app.micMeter.displayFraction(),
+                                        app.micMeter.peakHoldFraction(), app.micMeter.isClipFlashActive(nowMs));
 }
 
 void invalidateHeaderArea(AppState& app) {
@@ -3199,6 +3226,17 @@ void rebuildHeaderStaticLayer(HDC staticMem, int w, int h, bool showSpeakerMeter
             }
         };
         drawMeterTrack(cache.micMeterBy);
+        // Static dB reference ticks (-40, -20, -12, -6, 0 dB) beneath the mic meter track
+        if (cache.meterBw > 1.0f) {
+            constexpr float kTickDbs[] = {-40.0f, -20.0f, -12.0f, -6.0f, 0.0f};
+            const float tickY0 = cache.micMeterBy + cache.meterBh + scaleDpiF(1.0f, app.dpi);
+            const float tickY1 = tickY0 + scaleDpiF(3.0f, app.dpi);
+            for (float db : kTickDbs) {
+                const float tx = std::clamp(cache.meterBx0 + nomi::dbfsToMeterFraction(db) * cache.meterBw,
+                                            cache.meterBx0 + 0.5f, cache.meterBx0 + cache.meterBw - 0.5f);
+                gfx.DrawLine(cache.gpTickPen.get(), tx, tickY0, tx, tickY1);
+            }
+        }
         if (showSpeakerMeter) {
             drawMeterTrack(cache.spkMeterBy);
         }
@@ -3222,6 +3260,19 @@ void rebuildHeaderStaticLayer(HDC staticMem, int w, int h, bool showSpeakerMeter
             }
         };
         drawGdiMeterTrack(cache.gdiMicTop, cache.gdiMicBottom);
+        if (cache.gdiMeterBw > 1) {
+            constexpr float kTickDbs[] = {-40.0f, -20.0f, -12.0f, -6.0f, 0.0f};
+            const int tickY0 = cache.gdiMicBottom + std::max(1, scaleDpi(1, app.dpi));
+            const int tickY1 = tickY0 + std::max(2, scaleDpi(3, app.dpi));
+            SelectObject(staticMem, cache.hPenMeterTick);
+            for (float db : kTickDbs) {
+                const int tx = std::clamp(
+                    cache.gdiMeterBx0 + static_cast<int>(std::lround(nomi::dbfsToMeterFraction(db) * cache.gdiMeterBw)),
+                    cache.gdiMeterBx0, cache.gdiMeterBx1 - 1);
+                MoveToEx(staticMem, tx, tickY0, nullptr);
+                LineTo(staticMem, tx, tickY1);
+            }
+        }
         if (showSpeakerMeter) {
             drawGdiMeterTrack(cache.gdiSpkTop, cache.gdiSpkBottom);
         }
@@ -3267,9 +3318,14 @@ void drawStatusHeader(HDC hdc, const RECT& rc, AppState& app) {
                               : nomi::rgb(static_cast<uint8_t>(ringBright), static_cast<uint8_t>(ringBright),
                                           static_cast<uint8_t>(std::min(255, ringBright + 10))));
     nomi::ColorRgb eyeCol = effectiveMuted ? theme.eyeMuted : (st.connected ? theme.eyeConnected : theme.eyeIdle);
-    nomi::ColorRgb micBarCol = effectiveMuted ? theme.micBarMuted : theme.micBarActive;
     nomi::ColorRgb spkBarCol = theme.spkBar;
 
+    const uint64_t nowMs = GetTickCount64();
+    const float micFrac = (st.connected && !effectiveMuted) ? app.micMeter.displayFraction() : 0.0f;
+    const float micPeakFrac = (st.connected && !effectiveMuted) ? app.micMeter.peakHoldFraction() : 0.0f;
+    const bool micClipFlash = st.connected && !effectiveMuted && app.micMeter.isClipFlashActive(nowMs);
+    const float yellowFrac = nomi::dbfsToMeterFraction(nomi::kMicZoneYellowDbfs);
+    const float redFrac = nomi::dbfsToMeterFraction(nomi::kMicZoneRedDbfs);
     const int subY0 = scaleDpi(48, dpi);
     const int subY1 = scaleDpi(68, dpi);
     bool bufHealthy = false;
@@ -3328,7 +3384,64 @@ void drawStatusHeader(HDC hdc, const RECT& rc, AppState& app) {
             gfx.FillPath(cache.gpEyeBrush.get(), cache.gpScratchPath.get());
         }
 
-        // Dynamic meter fills
+        // Dynamic 3-zone mic meter fill + peak-hold marker + right-edge clip cap
+        if (cache.meterBw > 0.5f) {
+            const float fillW = std::clamp(micFrac, 0.0f, 1.0f) * cache.meterBw;
+            if (fillW > 0.5f) {
+                const float drawW = std::min(cache.meterBw, std::max(fillW, cache.meterBh));
+                cache.gpScratchPath->Reset();
+                addRoundedRectPath(*cache.gpScratchPath, cache.meterBx0, cache.micMeterBy, drawW, cache.meterBh,
+                                   cache.meterBr);
+                const Gdiplus::GraphicsState clipState = gfx.Save();
+                gfx.SetClip(cache.gpScratchPath.get());
+
+                const float yellowX = cache.meterBx0 + yellowFrac * cache.meterBw;
+                const float redX = cache.meterBx0 + redFrac * cache.meterBw;
+                const float fillEnd = cache.meterBx0 + drawW;
+
+                const float greenEnd = std::min(fillEnd, yellowX);
+                if (greenEnd > cache.meterBx0) {
+                    cache.gpMeterFillBrush->SetColor(toGpColor(theme.micZoneGreen));
+                    gfx.FillRectangle(cache.gpMeterFillBrush.get(), cache.meterBx0, cache.micMeterBy,
+                                      greenEnd - cache.meterBx0, cache.meterBh);
+                }
+                const float yellowEnd = std::min(fillEnd, redX);
+                if (yellowEnd > yellowX) {
+                    cache.gpMeterFillBrush->SetColor(toGpColor(theme.micZoneYellow));
+                    gfx.FillRectangle(cache.gpMeterFillBrush.get(), yellowX, cache.micMeterBy, yellowEnd - yellowX,
+                                      cache.meterBh);
+                }
+                if (fillEnd > redX) {
+                    cache.gpMeterFillBrush->SetColor(toGpColor(theme.micZoneRed));
+                    gfx.FillRectangle(cache.gpMeterFillBrush.get(), redX, cache.micMeterBy, fillEnd - redX,
+                                      cache.meterBh);
+                }
+                gfx.Restore(clipState);
+            }
+
+            if (micPeakFrac > 0.0f) {
+                const float peakW = std::max(1.5f, scaleDpiF(2.0f, dpi));
+                const float peakX = std::clamp(cache.meterBx0 + micPeakFrac * cache.meterBw - peakW * 0.5f,
+                                               cache.meterBx0, cache.meterBx0 + cache.meterBw - peakW);
+                cache.gpMeterFillBrush->SetColor(toGpColor(theme.micPeakMarker));
+                gfx.FillRectangle(cache.gpMeterFillBrush.get(), peakX, cache.micMeterBy, peakW, cache.meterBh);
+            }
+
+            if (micClipFlash) {
+                const float clipW = std::min(cache.meterBw, std::max(scaleDpiF(4.0f, dpi), cache.meterBh * 0.65f));
+                cache.gpScratchPath->Reset();
+                addRoundedRectPath(*cache.gpScratchPath, cache.meterBx0, cache.micMeterBy, cache.meterBw, cache.meterBh,
+                                   cache.meterBr);
+                const Gdiplus::GraphicsState clipState = gfx.Save();
+                gfx.SetClip(cache.gpScratchPath.get());
+                cache.gpMeterFillBrush->SetColor(toGpColor(theme.micZoneRed));
+                gfx.FillRectangle(cache.gpMeterFillBrush.get(), cache.meterBx0 + cache.meterBw - clipW,
+                                  cache.micMeterBy, clipW, cache.meterBh);
+                gfx.Restore(clipState);
+            }
+        }
+
+        // Dynamic speaker meter fill
         auto drawMeterFill = [&](float by, float level, nomi::ColorRgb fillCol) {
             float clamped = std::clamp(level, 0.0f, 1.0f);
             float fillW = clamped * cache.meterBw;
@@ -3341,7 +3454,6 @@ void drawStatusHeader(HDC hdc, const RECT& rc, AppState& app) {
             }
         };
 
-        drawMeterFill(cache.micMeterBy, app.smoothMic, micBarCol);
         if (showSpeakerMeter) {
             drawMeterFill(cache.spkMeterBy, app.smoothSpk, spkBarCol);
         }
@@ -3369,7 +3481,6 @@ void drawStatusHeader(HDC hdc, const RECT& rc, AppState& app) {
         HPEN penRing = cache.ensureGdiRingPen(ringCol, st.connected ? cache.gdiRingWConnected : cache.gdiRingWIdle);
         HBRUSH brEye = effectiveMuted ? cache.hBrEyeMuted : (st.connected ? cache.hBrEyeConnected : cache.hBrEyeIdle);
         HPEN penEye = effectiveMuted ? cache.hPenEyeMuted : (st.connected ? cache.hPenEyeConnected : cache.hPenEyeIdle);
-        HBRUSH brMic = effectiveMuted ? cache.hBrMicMuted : cache.hBrMicActive;
 
         HGDIOBJ oldBr = SelectObject(mem, GetStockObject(NULL_BRUSH));
         HGDIOBJ oldPen = SelectObject(mem, penRing);
@@ -3392,6 +3503,43 @@ void drawStatusHeader(HDC hdc, const RECT& rc, AppState& app) {
                       cache.gdiEyeRad);
         }
 
+        if (cache.gdiMeterBw > 0) {
+            const int fillW = static_cast<int>(std::lround(std::clamp(micFrac, 0.0f, 1.0f) * cache.gdiMeterBw));
+            if (fillW > 0) {
+                const int yellowX = cache.gdiMeterBx0 + static_cast<int>(std::lround(yellowFrac * cache.gdiMeterBw));
+                const int redX = cache.gdiMeterBx0 + static_cast<int>(std::lround(redFrac * cache.gdiMeterBw));
+                const int fillEnd = cache.gdiMeterBx0 + fillW;
+
+                const int greenEnd = std::min(fillEnd, yellowX);
+                if (greenEnd > cache.gdiMeterBx0) {
+                    RECT rGreen{cache.gdiMeterBx0, cache.gdiMicTop, greenEnd, cache.gdiMicBottom};
+                    FillRect(mem, &rGreen, cache.hBrMicGreen);
+                }
+                const int yellowEnd = std::min(fillEnd, redX);
+                if (yellowEnd > yellowX) {
+                    RECT rYellow{yellowX, cache.gdiMicTop, yellowEnd, cache.gdiMicBottom};
+                    FillRect(mem, &rYellow, cache.hBrMicYellow);
+                }
+                if (fillEnd > redX) {
+                    RECT rRed{redX, cache.gdiMicTop, fillEnd, cache.gdiMicBottom};
+                    FillRect(mem, &rRed, cache.hBrMicRed);
+                }
+            }
+            if (micPeakFrac > 0.0f) {
+                const int peakW = std::max(2, scaleDpi(2, dpi));
+                const int peakX = std::clamp(
+                    cache.gdiMeterBx0 + static_cast<int>(std::lround(micPeakFrac * cache.gdiMeterBw)) - peakW / 2,
+                    cache.gdiMeterBx0, cache.gdiMeterBx1 - peakW);
+                RECT rPeak{peakX, cache.gdiMicTop, peakX + peakW, cache.gdiMicBottom};
+                FillRect(mem, &rPeak, cache.hBrMicPeak);
+            }
+            if (micClipFlash) {
+                const int clipW = std::min(cache.gdiMeterBw, std::max(4, scaleDpi(4, dpi)));
+                RECT rClip{cache.gdiMeterBx1 - clipW, cache.gdiMicTop, cache.gdiMeterBx1, cache.gdiMicBottom};
+                FillRect(mem, &rClip, cache.hBrMicRed);
+            }
+        }
+
         auto drawGdiMeterFill = [&](int top, int bottom, float level, HBRUSH fillBrush) {
             int fillW = static_cast<int>(std::clamp(level, 0.0f, 1.0f) * cache.gdiMeterBw);
             if (fillW > 0) {
@@ -3400,7 +3548,6 @@ void drawStatusHeader(HDC hdc, const RECT& rc, AppState& app) {
             }
         };
 
-        drawGdiMeterFill(cache.gdiMicTop, cache.gdiMicBottom, app.smoothMic, brMic);
         if (showSpeakerMeter) {
             drawGdiMeterFill(cache.gdiSpkTop, cache.gdiSpkBottom, app.smoothSpk, cache.hBrSpk);
         }
@@ -4989,6 +5136,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             }
             app->smoothMic += (meters.micLevel - app->smoothMic) * 0.35f;
             app->smoothSpk += (meters.spkLevel - app->smoothSpk) * 0.35f;
+            app->micMeter.update(meters.connected, meters.muted, meters.micPeakDbfs, meters.micClipCount, nowMs);
 
             const nomi::HeaderVisualKey key = currentHeaderVisualKey(*app, nowMs);
             if (app->headerDirty.shouldRepaint(key)) {

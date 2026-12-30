@@ -134,9 +134,93 @@ inline int quantizeBufferTenths(float bufferMs) noexcept {
     return static_cast<int>(std::lround(bufferMs * 10.0f));
 }
 
+constexpr float kMicMeterMinDbfs = kMicMeterFloorDbfs;
+constexpr float kMicMeterMaxDbfs = 0.0f;
+constexpr float kMicZoneYellowDbfs = -20.0f;
+constexpr float kMicZoneRedDbfs = -9.0f;
+constexpr uint64_t kMicPeakHoldMs = 1500ULL;
+constexpr float kMicPeakDecayDbfsPerSec = 24.0f;
+constexpr uint64_t kMicClipFlashMs = 1500ULL;
+
+inline float dbfsToMeterFraction(float dbfs) noexcept {
+    if (!std::isfinite(dbfs) || dbfs <= kMicMeterMinDbfs) return 0.0f;
+    if (dbfs >= kMicMeterMaxDbfs) return 1.0f;
+    return (dbfs - kMicMeterMinDbfs) / (kMicMeterMaxDbfs - kMicMeterMinDbfs);
+}
+
+inline int quantizeDbfsPx(float dbfs, int trackWidthPx) noexcept {
+    return quantizeMeterWidthPx(dbfsToMeterFraction(dbfs), trackWidthPx);
+}
+
+struct MicMeterTracker {
+    float displayDbfs = kMicMeterMinDbfs;
+    float peakHoldDbfs = kMicMeterMinDbfs;
+    uint64_t peakHoldUntilMs = 0;
+    uint64_t lastUpdateMs = 0;
+    bool hasLastUpdate = false;
+    uint32_t lastClipCount = 0;
+    uint64_t clipFlashUntilMs = 0;
+
+    void reset(uint32_t currentClipCount = 0) noexcept {
+        displayDbfs = kMicMeterMinDbfs;
+        peakHoldDbfs = kMicMeterMinDbfs;
+        peakHoldUntilMs = 0;
+        lastUpdateMs = 0;
+        hasLastUpdate = false;
+        lastClipCount = currentClipCount;
+        clipFlashUntilMs = 0;
+    }
+
+    void update(bool connected, bool muted, float peakDbfs, uint32_t clipCount, uint64_t nowMs) noexcept {
+        if (!connected || muted) {
+            reset(clipCount);
+            return;
+        }
+
+        const float clampedPeak =
+            std::isfinite(peakDbfs) ? std::clamp(peakDbfs, kMicMeterMinDbfs, kMicMeterMaxDbfs) : kMicMeterMinDbfs;
+
+        if (clampedPeak >= displayDbfs) {
+            displayDbfs = clampedPeak;
+        } else {
+            displayDbfs += (clampedPeak - displayDbfs) * 0.35f;
+            if (displayDbfs < kMicMeterMinDbfs + 0.1f) {
+                displayDbfs = kMicMeterMinDbfs;
+            }
+        }
+
+        if (clampedPeak > kMicMeterMinDbfs && clampedPeak >= peakHoldDbfs) {
+            peakHoldDbfs = clampedPeak;
+            peakHoldUntilMs = nowMs + kMicPeakHoldMs;
+        } else if (peakHoldDbfs > kMicMeterMinDbfs && nowMs >= peakHoldUntilMs) {
+            if (hasLastUpdate && nowMs > lastUpdateMs) {
+                const float dtSec = static_cast<float>(nowMs - lastUpdateMs) / 1000.0f;
+                peakHoldDbfs = std::max(clampedPeak, peakHoldDbfs - kMicPeakDecayDbfsPerSec * dtSec);
+                if (peakHoldDbfs < kMicMeterMinDbfs + 0.1f) {
+                    peakHoldDbfs = kMicMeterMinDbfs;
+                }
+            }
+        }
+
+        if (clipCount != lastClipCount) {
+            lastClipCount = clipCount;
+            clipFlashUntilMs = nowMs + kMicClipFlashMs;
+        }
+
+        lastUpdateMs = nowMs;
+        hasLastUpdate = true;
+    }
+
+    float displayFraction() const noexcept { return dbfsToMeterFraction(displayDbfs); }
+    float peakHoldFraction() const noexcept { return dbfsToMeterFraction(peakHoldDbfs); }
+    bool isClipFlashActive(uint64_t nowMs) const noexcept { return clipFlashUntilMs > 0 && nowMs < clipFlashUntilMs; }
+};
+
 struct HeaderVisualKey {
     int ringBright = 0;
     int micBarPx = 0;
+    int micPeakPx = 0;
+    bool micClipActive = false;
     int spkBarPx = 0;
     bool connected = false;
     bool muted = false;
@@ -148,10 +232,15 @@ struct HeaderVisualKey {
 
 inline HeaderVisualKey computeHeaderVisualKey(bool connected, bool muted, float smoothMic, float smoothSpk,
                                               float animPhase, int trackWidthPx, bool showSpeakerMeter,
-                                              bool validationHintActive, uint64_t statusRevision) noexcept {
+                                              bool validationHintActive, uint64_t statusRevision,
+                                              float micMeterFrac = -1.0f, float micPeakFrac = 0.0f,
+                                              bool micClipActive = false) noexcept {
     HeaderVisualKey key;
     key.ringBright = computeRingBright(connected, muted, smoothMic, smoothSpk, animPhase);
-    key.micBarPx = quantizeMeterWidthPx(smoothMic, trackWidthPx);
+    const float effectiveMicFrac = (micMeterFrac >= 0.0f) ? micMeterFrac : smoothMic;
+    key.micBarPx = quantizeMeterWidthPx(effectiveMicFrac, trackWidthPx);
+    key.micPeakPx = (connected && !muted) ? quantizeMeterWidthPx(micPeakFrac, trackWidthPx) : 0;
+    key.micClipActive = connected && !muted && micClipActive;
     key.spkBarPx = showSpeakerMeter ? quantizeMeterWidthPx(smoothSpk, trackWidthPx) : 0;
     key.connected = connected;
     key.muted = connected && muted;

@@ -19,6 +19,8 @@ void testLiveMetersProperties() {
 
     nomi::LiveMeters m;
     assert(m.micLevel == 0.0f);
+    assert(m.micPeakDbfs == nomi::kMicMeterFloorDbfs);
+    assert(m.micClipCount == 0u);
     assert(m.spkLevel == 0.0f);
     assert(!m.connected);
     assert(!m.muted);
@@ -259,6 +261,101 @@ void testQuantizedHeaderDirtyChecks() {
     std::printf("[PASS] Quantized HeaderVisualKey dirty checks and validationHint expiry\n");
 }
 
+void testMicMeterDbfsMappingPeakHoldAndClipLatch() {
+    constexpr int kTrackW = 270;
+
+    // 1. dBFS-to-fraction and pixel mapping across [-60, 0] dBFS
+    assert(nomi::dbfsToMeterFraction(-80.0f) == 0.0f);
+    assert(nomi::dbfsToMeterFraction(-60.0f) == 0.0f);
+    assert(std::fabs(nomi::dbfsToMeterFraction(-40.0f) - (1.0f / 3.0f)) < 1e-5f);
+    assert(std::fabs(nomi::dbfsToMeterFraction(-20.0f) - (2.0f / 3.0f)) < 1e-5f);
+    assert(std::fabs(nomi::dbfsToMeterFraction(-12.0f) - 0.8f) < 1e-5f);
+    assert(std::fabs(nomi::dbfsToMeterFraction(-9.0f) - 0.85f) < 1e-5f);
+    assert(std::fabs(nomi::dbfsToMeterFraction(-6.0f) - 0.9f) < 1e-5f);
+    assert(nomi::dbfsToMeterFraction(0.0f) == 1.0f);
+    assert(nomi::dbfsToMeterFraction(6.0f) == 1.0f);
+    assert(nomi::dbfsToMeterFraction(std::nanf("")) == 0.0f);
+
+    assert(nomi::quantizeDbfsPx(-60.0f, kTrackW) == 0);
+    assert(nomi::quantizeDbfsPx(-30.0f, kTrackW) == 135);
+    assert(nomi::quantizeDbfsPx(0.0f, kTrackW) == kTrackW);
+
+    // 2. Peak-hold window, decay after hold, and monotonic clip-latch expiry
+    nomi::MicMeterTracker tracker;
+    uint64_t t = 1000ULL;
+    tracker.update(true, false, -6.0f, 0u, t);
+    assert(std::fabs(tracker.displayDbfs - (-6.0f)) < 1e-4f);
+    assert(std::fabs(tracker.peakHoldDbfs - (-6.0f)) < 1e-4f);
+    assert(!tracker.isClipFlashActive(t));
+
+    // Signal drops to silence: peak stays held during kMicPeakHoldMs
+    t += 500ULL;
+    tracker.update(true, false, -60.0f, 0u, t);
+    assert(tracker.displayDbfs < -6.0f);
+    assert(std::fabs(tracker.peakHoldDbfs - (-6.0f)) < 1e-4f);
+
+    // Advance past hold expiry: peak decays monotonically toward floor
+    t += nomi::kMicPeakHoldMs;
+    tracker.update(true, false, -60.0f, 0u, t);
+    const float decayed1 = tracker.peakHoldDbfs;
+    assert(decayed1 < -6.0f);
+    t += 500ULL;
+    tracker.update(true, false, -60.0f, 0u, t);
+    assert(tracker.peakHoldDbfs < decayed1);
+
+    // Brief clip between 60 ms ticks (clipCount increments while current peak is already lower)
+    t += 60ULL;
+    tracker.update(true, false, -18.0f, 1u, t);
+    assert(tracker.isClipFlashActive(t));
+    assert(tracker.isClipFlashActive(t + nomi::kMicClipFlashMs - 60ULL));
+    assert(!tracker.isClipFlashActive(t + nomi::kMicClipFlashMs));
+
+    // Disconnect or mute immediately clears bar, peak-hold marker, and clip flash
+    tracker.update(true, true, 0.0f, 2u, t + 60ULL);
+    assert(tracker.displayDbfs == nomi::kMicMeterMinDbfs);
+    assert(tracker.peakHoldDbfs == nomi::kMicMeterMinDbfs);
+    assert(!tracker.isClipFlashActive(t + 60ULL));
+
+    // Reconnecting without new clips must not falsely re-trigger clip flash
+    tracker.update(true, false, -30.0f, 2u, t + 120ULL);
+    assert(!tracker.isClipFlashActive(t + 120ULL));
+
+    // 3. HeaderVisualKey dirty transitions for peak-hold position and clip flash
+    nomi::HeaderDirtyTracker dirty;
+    auto kBase =
+        nomi::computeHeaderVisualKey(true, false, 0.2f, 0.0f, 0.0f, kTrackW, false, false, 1, 0.5f, 0.7f, false);
+    assert(kBase.micBarPx == 135);
+    assert(kBase.micPeakPx == 189);
+    assert(!kBase.micClipActive);
+    dirty.recordPainted(kBase);
+
+    // Peak-hold decays -> triggers repaint even if bar & ringBright are unchanged
+    auto kPeakMoved =
+        nomi::computeHeaderVisualKey(true, false, 0.2f, 0.0f, 0.0f, kTrackW, false, false, 1, 0.5f, 0.65f, false);
+    assert(dirty.shouldRepaint(kPeakMoved));
+    dirty.recordPainted(kPeakMoved);
+
+    // Clip flash activates -> triggers repaint; expires -> triggers repaint
+    auto kClipOn =
+        nomi::computeHeaderVisualKey(true, false, 0.2f, 0.0f, 0.0f, kTrackW, false, false, 1, 0.5f, 0.65f, true);
+    assert(kClipOn.micClipActive);
+    assert(dirty.shouldRepaint(kClipOn));
+    dirty.recordPainted(kClipOn);
+
+    auto kClipOff =
+        nomi::computeHeaderVisualKey(true, false, 0.2f, 0.0f, 0.0f, kTrackW, false, false, 1, 0.5f, 0.65f, false);
+    assert(!kClipOff.micClipActive);
+    assert(dirty.shouldRepaint(kClipOff));
+
+    // Muted suppresses peak marker and clip flash in HeaderVisualKey
+    auto kMuted =
+        nomi::computeHeaderVisualKey(true, true, 0.0f, 0.0f, 0.0f, kTrackW, false, false, 1, 0.0f, 0.8f, true);
+    assert(kMuted.micPeakPx == 0);
+    assert(!kMuted.micClipActive);
+
+    std::printf("[PASS] Mic meter dBFS mapping, peak-hold decay, clip latch, and HeaderVisualKey transitions\n");
+}
+
 void testSensorSnapshotSequenceGating() {
     nomi::SensorPollGate gate;
 
@@ -430,6 +527,7 @@ int main() {
     testTrayAndMinimizeConsistency();
     testPeriodicFullRefreshCadence();
     testQuantizedHeaderDirtyChecks();
+    testMicMeterDbfsMappingPeakHoldAndClipLatch();
     testSensorSnapshotSequenceGating();
     runBeforeAfterBenchmark();
     std::printf("ALL UI TIMER POLICY TESTS PASSED\n");
