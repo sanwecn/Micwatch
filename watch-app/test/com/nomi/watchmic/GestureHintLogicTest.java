@@ -7,13 +7,31 @@ package com.nomi.watchmic;
 public class GestureHintLogicTest {
     public static void main(String[] args) {
         TestSupport.resetPassed();
+        WatchStrings.setActiveLangForTest(WatchStrings.Lang.ZH);
         testModeAdaptiveGestureHintCopy();
         testMuteBannerCopy();
+        testEnglishGestureHintAndMuteBannerCopy();
         testSingleTapHintTiming();
         testOnboardingHintAfterWaveHello();
         testLongPressRingAndLabelThresholds();
         testFadeVisibilityReturnsToZero();
         System.out.println("GestureHintLogicTest: all " + TestSupport.passedCount() + " assertions passed.");
+    }
+
+    private static void testEnglishGestureHintAndMuteBannerCopy() {
+        WatchStrings.setActiveLangForTest(WatchStrings.Lang.EN);
+        try {
+            TestSupport.assertEquals("EN Wi-Fi duplex hint",
+                    "2x tap mute · Hold exit · Crown vol",
+                    NomiFaceView.getGestureHintText(Mode.WIFI, true));
+            TestSupport.assertEquals("EN USB gain hint",
+                    "2x tap mute · Hold exit · Crown gain",
+                    NomiFaceView.getGestureHintText(Mode.USB));
+            TestSupport.assertEquals("EN muted banner", "Muted", NomiFaceView.getMuteBannerText(true));
+            TestSupport.assertEquals("EN unmuted banner", "Unmuted", NomiFaceView.getMuteBannerText(false));
+        } finally {
+            WatchStrings.setActiveLangForTest(WatchStrings.Lang.ZH);
+        }
     }
 
     private static void testModeAdaptiveGestureHintCopy() {

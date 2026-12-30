@@ -504,45 +504,57 @@ inline std::vector<BtDeviceInfo> listPairedBluetoothDevices() {
     return out;
 }
 
+namespace detail {
+
+template <typename Visitor> inline void forEachActiveIpv4UnicastAddress(Visitor&& visit) {
+    ULONG bufLen = 16384;
+    std::vector<uint8_t> buf(bufLen);
+    constexpr ULONG kFlags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+    DWORD ret =
+        GetAdaptersAddresses(AF_INET, kFlags, nullptr, reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buf.data()), &bufLen);
+    if (ret == ERROR_BUFFER_OVERFLOW && bufLen > 0) {
+        buf.resize(bufLen);
+        ret = GetAdaptersAddresses(AF_INET, kFlags, nullptr, reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buf.data()),
+                                   &bufLen);
+    }
+    if (ret != NO_ERROR) {
+        return;
+    }
+
+    const auto* addrs = reinterpret_cast<const IP_ADAPTER_ADDRESSES*>(buf.data());
+    for (const auto* aa = addrs; aa != nullptr; aa = aa->Next) {
+        if (aa->OperStatus != IfOperStatusUp) continue;
+        if (aa->IfType == IF_TYPE_SOFTWARE_LOOPBACK) continue;
+        for (const auto* ua = aa->FirstUnicastAddress; ua != nullptr; ua = ua->Next) {
+            if (!ua->Address.lpSockaddr || ua->Address.lpSockaddr->sa_family != AF_INET) continue;
+            const auto* sin = reinterpret_cast<const sockaddr_in*>(ua->Address.lpSockaddr);
+            visit(*aa, *ua, *sin);
+        }
+    }
+}
+
+} // namespace detail
+
 /**
  * Enumerate active non-loopback local IPv4 network adapters for Bind IP selection.
  */
 inline std::vector<NetAdapterInfo> listLocalIpv4Adapters() {
     std::vector<NetAdapterInfo> out;
-    ULONG bufLen = 16384;
-    std::vector<uint8_t> buf(bufLen);
-    DWORD ret =
-        GetAdaptersAddresses(AF_INET, GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER,
-                             nullptr, reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buf.data()), &bufLen);
-    if (ret == ERROR_BUFFER_OVERFLOW && bufLen > 0) {
-        buf.resize(bufLen);
-        ret = GetAdaptersAddresses(AF_INET, GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER,
-                                   nullptr, reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buf.data()), &bufLen);
-    }
-    if (ret != NO_ERROR) {
-        return out;
-    }
-
-    auto* addrs = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buf.data());
-    for (auto* aa = addrs; aa != nullptr; aa = aa->Next) {
-        if (aa->OperStatus != IfOperStatusUp) continue;
-        if (aa->IfType == IF_TYPE_SOFTWARE_LOOPBACK) continue;
-        std::wstring name =
-            (aa->FriendlyName && aa->FriendlyName[0] != L'\0') ? std::wstring(aa->FriendlyName) : L"Network Adapter";
-        for (auto* ua = aa->FirstUnicastAddress; ua != nullptr; ua = ua->Next) {
-            if (!ua->Address.lpSockaddr || ua->Address.lpSockaddr->sa_family != AF_INET) continue;
-            auto* sin = reinterpret_cast<sockaddr_in*>(ua->Address.lpSockaddr);
+    detail::forEachActiveIpv4UnicastAddress(
+        [&](const IP_ADAPTER_ADDRESSES& aa, const IP_ADAPTER_UNICAST_ADDRESS& /*ua*/, const sockaddr_in& sin) {
+            in_addr addr = sin.sin_addr;
             char ipBuf[INET_ADDRSTRLEN]{};
-            if (!inet_ntop(AF_INET, &sin->sin_addr, ipBuf, sizeof(ipBuf))) continue;
-            if (std::strncmp(ipBuf, "127.", 4) == 0 || std::strcmp(ipBuf, "0.0.0.0") == 0) continue;
+            if (!inet_ntop(AF_INET, &addr, ipBuf, sizeof(ipBuf))) return;
+            if (std::strncmp(ipBuf, "127.", 4) == 0 || std::strcmp(ipBuf, "0.0.0.0") == 0) return;
             std::wstring ipW = utf8ToWide(ipBuf);
             bool dup =
                 std::any_of(out.begin(), out.end(), [&](const NetAdapterInfo& existing) { return existing.ip == ipW; });
             if (!dup) {
+                std::wstring name = (aa.FriendlyName && aa.FriendlyName[0] != L'\0') ? std::wstring(aa.FriendlyName)
+                                                                                     : L"Network Adapter";
                 out.push_back(NetAdapterInfo{name, ipW});
             }
-        }
-    }
+        });
     return out;
 }
 
@@ -733,31 +745,12 @@ public:
     }
 
     void stop() {
-        usbExpectedDisconnect_.store(true, std::memory_order_release);
-        btExpectedDisconnect_.store(true, std::memory_order_release);
-        running_.store(false, std::memory_order_release);
-        HANDLE notifyHandle = ipIfNotifyHandle_.exchange(nullptr, std::memory_order_acq_rel);
-        if (notifyHandle != nullptr) {
-            CancelMibChangeNotify2(notifyHandle);
-        }
-        closeSocketAtomic(adbTrackSock_);
-        closeSocketAtomic(usbStreamSock_);
-        closeSocketAtomic(wifiDiscSock_);
-        closeSocketAtomic(wifiUplinkSock_);
-        closeSocketAtomic(wifiDownlinkSock_);
-        closeSocketAtomic(btSock_);
-
-        notifyAdbTracker();
-        notifyAdbWatchdog(false);
-        notifyUsbWake();
-        notifyWifiWake();
-        notifyWifiDownlinkWake();
-        notifyBtWake();
+        signalTransportShutdown();
 
         // Stop and join the control worker after closing sockets so any blocked control write unblocks immediately
         controlWorker_.stop();
 
-        stopTransportsAndAudio();
+        stopTransportsAndAudio(false);
 
         {
             std::lock_guard<std::mutex> lk(deviceSnapshotMtx_);
@@ -862,8 +855,6 @@ public:
         });
     }
 
-    bool isLocalMonitorEnabled() const { return localMonitorEnabled_.load(std::memory_order_acquire); }
-
     void setBluetoothTarget(uint64_t btAddr, const std::wstring& macStr) {
         {
             std::lock_guard<std::mutex> lk(cfgMtx_);
@@ -913,11 +904,6 @@ public:
 
     bool isWifiPaired() const { return wifiPskReady_.load(std::memory_order_acquire); }
 
-    std::wstring getWifiKeyIdHex() const {
-        std::lock_guard<std::mutex> lk(wifiCryptoMtx_);
-        return wifiPskReady_.load(std::memory_order_acquire) ? wifiPskFingerprint_ : L"";
-    }
-
     bool setWifiPsk(const std::array<uint8_t, WIFI_CRYPTO_KEY_LEN>& psk) {
         {
             std::lock_guard<std::mutex> lk(wifiCryptoMtx_);
@@ -925,14 +911,7 @@ public:
             wifiPskReady_.store(true, std::memory_order_release);
             wifiPskFingerprint_ = wifiPskFingerprintWide(wifiPsk_);
             saveWifiPskDpapi(getConfigDir(), wifiPsk_);
-            if (activeWifiSession_) {
-                activeWifiSession_->reset();
-                activeWifiSession_.reset();
-            }
-            activeWifiPeerAddr_ = 0;
-            pendingWifiHandshakes_.clear();
-            wifiMismatchTracker_.reset();
-            wifiKeyMismatch_.store(false, std::memory_order_release);
+            resetWifiCryptoSessionLocked();
             wifiKeySyncPending_.store(false, std::memory_order_release);
             crypto_detail::fillRandomBytes(wifiPcNonce_.data(), wifiPcNonce_.size());
         }
@@ -969,14 +948,7 @@ public:
             wifiPsk_ = nextPsk;
             wifiPskReady_.store(true, std::memory_order_release);
             wifiPskFingerprint_ = fp;
-            if (activeWifiSession_) {
-                activeWifiSession_->reset();
-                activeWifiSession_.reset();
-            }
-            activeWifiPeerAddr_ = 0;
-            pendingWifiHandshakes_.clear();
-            wifiMismatchTracker_.reset();
-            wifiKeyMismatch_.store(false, std::memory_order_release);
+            resetWifiCryptoSessionLocked();
             crypto_detail::fillRandomBytes(wifiPcNonce_.data(), wifiPcNonce_.size());
         }
         disconnectWifi(true);
@@ -1006,14 +978,7 @@ public:
         deleteLastWatchIp();
         {
             std::lock_guard<std::mutex> lk(wifiCryptoMtx_);
-            if (activeWifiSession_) {
-                activeWifiSession_->reset();
-                activeWifiSession_.reset();
-            }
-            activeWifiPeerAddr_ = 0;
-            pendingWifiHandshakes_.clear();
-            wifiMismatchTracker_.reset();
-            wifiKeyMismatch_.store(false, std::memory_order_release);
+            resetWifiCryptoSessionLocked();
             wifiKeySyncPending_.store(false, std::memory_order_release);
             crypto_detail::secureZero(wifiPsk_.data(), wifiPsk_.size());
             wifiPskReady_.store(false, std::memory_order_release);
@@ -1194,7 +1159,7 @@ private:
             });
     }
 
-    void stopTransportsAndAudio() {
+    void signalTransportShutdown() {
         usbExpectedDisconnect_.store(true, std::memory_order_release);
         btExpectedDisconnect_.store(true, std::memory_order_release);
         running_.store(false, std::memory_order_release);
@@ -1215,6 +1180,64 @@ private:
         notifyWifiWake();
         notifyWifiDownlinkWake();
         notifyBtWake();
+    }
+
+    void resetWifiCryptoSessionLocked() {
+        if (activeWifiSession_) {
+            activeWifiSession_->reset();
+            activeWifiSession_.reset();
+        }
+        activeWifiPeerAddr_ = 0;
+        pendingWifiHandshakes_.clear();
+        wifiMismatchTracker_.reset();
+        wifiKeyMismatch_.store(false, std::memory_order_release);
+    }
+
+    bool updateWatchTelemetry(uint8_t battery, uint8_t flags) {
+        bool telemetryChanged = false;
+        int nextBatt = static_cast<int>(battery);
+        if (battery_.exchange(nextBatt) != nextBatt) telemetryChanged = true;
+        bool isMuted = (flags & FLAG_MUTED) != 0;
+        if (muted_.exchange(isMuted) != isMuted) telemetryChanged = true;
+        if (telemetryChanged) {
+            notifyStateChanged();
+        }
+        return isMuted;
+    }
+
+    template <typename PacketHandler>
+    bool drainNonBlockingUdpPackets(SOCKET s, uint32_t bindSeq, char* rxBuf, int rxBufLen, PacketHandler&& onPacket) {
+        while (running_.load(std::memory_order_acquire) && wifiBindSeq_.load(std::memory_order_acquire) == bindSeq) {
+            sockaddr_in from{};
+            int fromLen = sizeof(from);
+            int n = recvfrom(s, rxBuf, rxBufLen, 0, reinterpret_cast<sockaddr*>(&from), &fromLen);
+            if (n < 0) {
+                int wsaErr = WSAGetLastError();
+                if (wsaErr == WSAEWOULDBLOCK) {
+                    return false;
+                }
+                if (wsaErr == WSAECONNRESET) {
+                    continue;
+                }
+                if (wsaErr == WSAENOTSOCK || wsaErr == WSAEINTR || wsaErr == WSAESHUTDOWN) {
+                    return true;
+                }
+                return false;
+            }
+            if (n == 0) {
+                continue;
+            }
+            if (!onPacket(from, n)) {
+                return false;
+            }
+        }
+        return false;
+    }
+
+    void stopTransportsAndAudio(bool signalShutdown = true) {
+        if (signalShutdown) {
+            signalTransportShutdown();
+        }
 
         if (adbTrackerThread_.joinable()) adbTrackerThread_.join();
         if (adbWatchdogThread_.joinable()) adbWatchdogThread_.join();
@@ -1469,9 +1492,7 @@ private:
     }
 
     static bool adbSendRequest(SOCKET s, const std::string& req) {
-        char hdr[8];
-        snprintf(hdr, sizeof(hdr), "%04x", static_cast<unsigned>(req.size()));
-        std::string full = std::string(hdr, 4) + req;
+        std::string full = formatAdbRequest(req);
         if (!sendAll(s, full.data(), full.size())) return false;
         char resp[4]{};
         if (!recvExact(s, resp, 4)) return false;
@@ -1778,10 +1799,10 @@ private:
                             foundUsb.push_back(serial);
                         } else if (state == "unauthorized") {
                             hasUnauthorizedUsb = true;
-                            if (diag.empty()) diag = L"USB 设备未授权，请在手表上允许 USB 调试";
+                            if (diag.empty()) diag = tr(StrId::DiagUsbUnauthorized);
                         } else if (state == "offline") {
                             hasOfflineUsb = true;
-                            if (diag.empty()) diag = L"USB 连接已断开，正在自动重连...";
+                            if (diag.empty()) diag = tr(StrId::DiagUsbDisconnectedReconnecting);
                         }
                     }
 
@@ -1903,7 +1924,7 @@ private:
                         (adbReachable_.load(std::memory_order_acquire) || !findAdbExecutable().empty())) {
                         {
                             std::lock_guard<std::mutex> lk(statusMtx_);
-                            usbDiagState_ = L"正在重置 USB 连接通道...";
+                            usbDiagState_ = tr(StrId::DiagUsbResettingChannel);
                         }
                         restartAdbServerCleanly();
                     }
@@ -1944,9 +1965,8 @@ private:
                     }
                     {
                         std::lock_guard<std::mutex> lk(statusMtx_);
-                        usbDiagState_ = decision.setErrorDiag
-                                            ? L"手表 USB 连接异常，请重插底座或在手表重新开启 USB 调试"
-                                            : L"USB 连接已断开，正在自动重连...";
+                        usbDiagState_ = tr(decision.setErrorDiag ? StrId::DiagUsbErrorReplug
+                                                                 : StrId::DiagUsbDisconnectedReconnecting);
                     }
                     restartAdbServerCleanly();
                     timedWake = false;
@@ -1954,7 +1974,7 @@ private:
                 }
                 if (decision.setErrorDiag) {
                     std::lock_guard<std::mutex> lk(statusMtx_);
-                    usbDiagState_ = L"手表 USB 连接异常，请重插底座或在手表重新开启 USB 调试";
+                    usbDiagState_ = tr(StrId::DiagUsbErrorReplug);
                 }
                 nextWaitMs = decision.nextWaitMs;
             } else if (usbPresent) {
@@ -1971,7 +1991,7 @@ private:
                     adbRecoveryAttempts_.store(attempts + 1, std::memory_order_release);
                     {
                         std::lock_guard<std::mutex> lk(statusMtx_);
-                        usbDiagState_ = L"检测到 USB 底座但未就绪，正在自动重连...";
+                        usbDiagState_ = tr(StrId::DiagUsbDockNotReady);
                     }
                     restartAdbServerCleanly();
                     timedWake = false;
@@ -1979,7 +1999,7 @@ private:
                 }
                 if (decision.setErrorDiag) {
                     std::lock_guard<std::mutex> lk(statusMtx_);
-                    usbDiagState_ = L"手表 USB 无响应，请重插底座或在手表重新开启 USB 调试";
+                    usbDiagState_ = tr(StrId::DiagUsbUnresponsive);
                 }
                 nextWaitMs = decision.nextWaitMs;
             } else {
@@ -2116,14 +2136,7 @@ private:
                     }
                 }
 
-                bool telemetryChanged = false;
-                int nextBatt = static_cast<int>(pkt.battery);
-                if (battery_.exchange(nextBatt) != nextBatt) telemetryChanged = true;
-                bool isMuted = (pkt.flags & FLAG_MUTED) != 0;
-                if (muted_.exchange(isMuted) != isMuted) telemetryChanged = true;
-                if (telemetryChanged) {
-                    notifyStateChanged();
-                }
+                bool isMuted = updateWatchTelemetry(pkt.battery, pkt.flags);
 
                 handleWatchMicPacket(pkt.type, pkt.payload, pkt.payloadLen, pkt.srKhz, 48000u, false, isMuted);
             }
@@ -2162,38 +2175,19 @@ private:
             targets.push_back(INADDR_BROADCAST);
         }
 
-        ULONG bufLen = 16384;
-        std::vector<uint8_t> buf(bufLen);
-        DWORD ret =
-            GetAdaptersAddresses(AF_INET, GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER,
-                                 nullptr, reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buf.data()), &bufLen);
-        if (ret == ERROR_BUFFER_OVERFLOW && bufLen > 0) {
-            buf.resize(bufLen);
-            ret = GetAdaptersAddresses(AF_INET,
-                                       GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER,
-                                       nullptr, reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buf.data()), &bufLen);
-        }
-        if (ret == NO_ERROR) {
-            const auto* addrs = reinterpret_cast<const IP_ADAPTER_ADDRESSES*>(buf.data());
-            for (const auto* aa = addrs; aa != nullptr; aa = aa->Next) {
-                if (aa->OperStatus != IfOperStatusUp) continue;
-                if (aa->IfType == IF_TYPE_SOFTWARE_LOOPBACK) continue;
-                for (auto* ua = aa->FirstUnicastAddress; ua != nullptr; ua = ua->Next) {
-                    if (!ua->Address.lpSockaddr || ua->Address.lpSockaddr->sa_family != AF_INET) continue;
-                    auto* sin = reinterpret_cast<sockaddr_in*>(ua->Address.lpSockaddr);
-                    if (hasFilter && sin->sin_addr.s_addr != filterAddr.s_addr) continue;
-                    uint32_t ip = ntohl(sin->sin_addr.s_addr);
-                    uint8_t prefix = ua->OnLinkPrefixLength;
-                    if (prefix > 0 && prefix < 32) {
-                        uint32_t mask = 0xFFFFFFFFu << (32 - prefix);
-                        uint32_t bcast = htonl(ip | (~mask));
-                        if (std::find(targets.begin(), targets.end(), bcast) == targets.end()) {
-                            targets.push_back(bcast);
-                        }
+        detail::forEachActiveIpv4UnicastAddress(
+            [&](const IP_ADAPTER_ADDRESSES& /*aa*/, const IP_ADAPTER_UNICAST_ADDRESS& ua, const sockaddr_in& sin) {
+                if (hasFilter && sin.sin_addr.s_addr != filterAddr.s_addr) return;
+                uint32_t ip = ntohl(sin.sin_addr.s_addr);
+                uint8_t prefix = ua.OnLinkPrefixLength;
+                if (prefix > 0 && prefix < 32) {
+                    uint32_t mask = 0xFFFFFFFFu << (32 - prefix);
+                    uint32_t bcast = htonl(ip | (~mask));
+                    if (std::find(targets.begin(), targets.end(), bcast) == targets.end()) {
+                        targets.push_back(bcast);
                     }
                 }
-            }
-        }
+            });
         if (targets.empty()) {
             targets.push_back(INADDR_BROADCAST);
         }
@@ -2608,32 +2602,12 @@ private:
                             break;
                         }
                         if (netEvents.lNetworkEvents & FD_READ) {
-                            bool fatalSockErr = false;
-                            while (running_.load(std::memory_order_acquire) &&
-                                   wifiBindSeq_.load(std::memory_order_acquire) == bindSeq) {
-                                sockaddr_in from{};
-                                int fromLen = sizeof(from);
-                                int n = recvfrom(s, rxBuf, sizeof(rxBuf) - 1, 0, reinterpret_cast<sockaddr*>(&from),
-                                                 &fromLen);
-                                if (n < 0) {
-                                    int wsaErr = WSAGetLastError();
-                                    if (wsaErr == WSAEWOULDBLOCK) {
-                                        break;
-                                    }
-                                    if (wsaErr == WSAECONNRESET) {
-                                        continue;
-                                    }
-                                    if (wsaErr == WSAENOTSOCK || wsaErr == WSAEINTR || wsaErr == WSAESHUTDOWN) {
-                                        fatalSockErr = true;
-                                        break;
-                                    }
-                                    break;
-                                }
-                                if (n == 0) {
-                                    continue;
-                                }
-                                handleDiscoveryPacket(from, n);
-                            }
+                            bool fatalSockErr =
+                                drainNonBlockingUdpPackets(s, bindSeq, rxBuf, static_cast<int>(sizeof(rxBuf) - 1),
+                                                           [&](const sockaddr_in& from, int n) {
+                                                               handleDiscoveryPacket(from, n);
+                                                               return true;
+                                                           });
                             if (fatalSockErr) {
                                 crypto_detail::secureZero(psk.data(), psk.size());
                                 break;
@@ -2902,7 +2876,7 @@ private:
                 hadBindError = true;
                 activeWifiUplinkPort_.store(0, std::memory_order_release);
                 wifiPortFallbackActive_.store(false, std::memory_order_release);
-                setWifiError(L"Wi-Fi 网络通道创建失败，请检查网络或防火墙设置");
+                setWifiError(tr(StrId::DiagWifiSocketFailed));
                 diag_.record(DiagSeverity::Error, L"WIFI", L"UDP_SOCKET_FAIL",
                              L"uplink socket WSA=" + std::to_wstring(err), DiagRingBuffer::kDefaultRetryCooldownMs);
                 waitWifiRetry(1000, bindSeq, wifiUplinkWakeEvent_);
@@ -2918,7 +2892,7 @@ private:
                 hadBindError = true;
                 activeWifiUplinkPort_.store(0, std::memory_order_release);
                 wifiPortFallbackActive_.store(false, std::memory_order_release);
-                setWifiError(L"Wi-Fi 绑定网卡 IP 无效: " + utf8ToWide(bindIp));
+                setWifiError(std::wstring(tr(StrId::DiagWifiBindIpInvalidPrefix)) + utf8ToWide(bindIp));
                 diag_.record(DiagSeverity::Error, L"WIFI", L"UDP_BIND_IP_INVALID", L"bindIp=" + utf8ToWide(bindIp),
                              DiagRingBuffer::kDefaultRetryCooldownMs);
                 waitWifiRetry(1000, bindSeq, wifiUplinkWakeEvent_);
@@ -2940,7 +2914,7 @@ private:
                     hadBindError = true;
                     activeWifiUplinkPort_.store(0, std::memory_order_release);
                     wifiPortFallbackActive_.store(false, std::memory_order_release);
-                    setWifiError(L"Wi-Fi 端口绑定失败，请更换端口、切换绑定网卡或检查防火墙");
+                    setWifiError(tr(StrId::DiagWifiPortBindFailed));
                     diag_.record(DiagSeverity::Error, L"WIFI", L"UDP_BIND_FAIL",
                                  L"port " + std::to_wstring(desiredPort) + L" WSA=" + std::to_wstring(err),
                                  DiagRingBuffer::kDefaultRetryCooldownMs);
@@ -3158,36 +3132,13 @@ private:
                         continue;
                     }
 
-                    bool fatalSockErr = false;
-                    while (running_.load(std::memory_order_acquire) &&
-                           wifiBindSeq_.load(std::memory_order_acquire) == bindSeq) {
-                        sockaddr_in from{};
-                        int fromLen = sizeof(from);
-                        int n = recvfrom(s, reinterpret_cast<char*>(rxBuf), sizeof(rxBuf), 0,
-                                         reinterpret_cast<sockaddr*>(&from), &fromLen);
-                        if (n < 0) {
-                            int wsaErr = WSAGetLastError();
-                            if (wsaErr == WSAEWOULDBLOCK) {
-                                break;
-                            }
-                            if (wsaErr == WSAECONNRESET) {
-                                continue;
-                            }
-                            if (wsaErr == WSAENOTSOCK || wsaErr == WSAEINTR || wsaErr == WSAESHUTDOWN) {
-                                fatalSockErr = true;
-                                break;
-                            }
-                            break;
-                        }
-                        if (n == 0) {
-                            continue;
-                        }
-                        processUplinkPacket(from, n);
-                        if (!isWifiAllowed(mode_.load(std::memory_order_acquire),
-                                           usbConnected_.load(std::memory_order_acquire))) {
-                            break;
-                        }
-                    }
+                    bool fatalSockErr = drainNonBlockingUdpPackets(
+                        s, bindSeq, reinterpret_cast<char*>(rxBuf), static_cast<int>(sizeof(rxBuf)),
+                        [&](const sockaddr_in& from, int n) {
+                            processUplinkPacket(from, n);
+                            return isWifiAllowed(mode_.load(std::memory_order_acquire),
+                                                 usbConnected_.load(std::memory_order_acquire));
+                        });
                     if (fatalSockErr) {
                         break;
                     }
@@ -3518,14 +3469,7 @@ private:
                    mode_.load(std::memory_order_acquire) == ModePref::Bluetooth &&
                    btSock_.load(std::memory_order_acquire) == connectedSock) {
                 if (!parser.nextPacket(connectedSock, pkt)) break;
-                bool telemetryChanged = false;
-                int nextBatt = static_cast<int>(pkt.battery);
-                if (battery_.exchange(nextBatt) != nextBatt) telemetryChanged = true;
-                bool isMuted = (pkt.flags & FLAG_MUTED) != 0;
-                if (muted_.exchange(isMuted) != isMuted) telemetryChanged = true;
-                if (telemetryChanged) {
-                    notifyStateChanged();
-                }
+                bool isMuted = updateWatchTelemetry(pkt.battery, pkt.flags);
 
                 handleWatchMicPacket(pkt.type, pkt.payload, pkt.payloadLen, pkt.srKhz, 16000u, true, isMuted);
             }

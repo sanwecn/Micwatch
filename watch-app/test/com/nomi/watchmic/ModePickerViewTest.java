@@ -19,12 +19,14 @@ import java.util.List;
 public class ModePickerViewTest {
     public static void main(String[] args) {
         TestSupport.resetPassed();
+        WatchStrings.setActiveLangForTest(WatchStrings.Lang.ZH);
         testSkinChipDimensionsAndLabel();
         testCrownFocusTraversalAndActivation();
         testSetFocusedModeAndKeepScreenOnToggle();
         testTouchClickOnChipFocusesAndToggles();
         testWifiUnpairFocusAndCallback();
         testKeepScreenOnDimensionsUsbLabelAndSetFocusedIndex();
+        testLanguageToggleChipAndImmediateRefresh();
         System.out.println("ModePickerViewTest: all " + TestSupport.passedCount() + " assertions passed.");
     }
 
@@ -125,18 +127,23 @@ public class ModePickerViewTest {
         TestSupport.assertEquals("selected mode is BLUETOOTH", Mode.BLUETOOTH, selectedModes.get(0));
         TestSupport.assertEquals("activate at index 4 does not toggle skin", 1, changedSkins.size());
 
-        // Move to index 5 (keep-screen-on toggle) and clamp at 5
+        // Move to index 5 (keep-screen-on toggle), then to index 7 (language chip, skipping unpaired unpair slot 6), and clamp at 7
         view.moveFocus(1);
         TestSupport.assertEquals("index 5 is keepScreenOnView", ModePickerView.FOCUS_KEEP_SCREEN_ON, view.getFocusedIndex());
         TestSupport.assertEquals("focused mode at index 5 is null", null, view.getFocusedMode());
-        view.moveFocus(1);
-        TestSupport.assertEquals("focus clamps at 5", ModePickerView.FOCUS_KEEP_SCREEN_ON, view.getFocusedIndex());
 
         // Side button activates keep-screen-on toggle -> toggles to true
         view.activateFocusedItem();
         TestSupport.assertEquals("activate at index 5 fires keepScreenOn listener", 1, keepScreenOnEvents.size());
         TestSupport.assertEquals("keepScreenOn toggled to true", Boolean.TRUE, keepScreenOnEvents.get(0));
         TestSupport.assertTrue("isKeepScreenOn returns true", view.isKeepScreenOn());
+
+        view.moveFocus(1);
+        TestSupport.assertEquals("unpaired focus skips 6 and lands on FOCUS_LANGUAGE (7)",
+                ModePickerView.FOCUS_LANGUAGE, view.getFocusedIndex());
+        view.moveFocus(1);
+        TestSupport.assertEquals("focus clamps at FOCUS_LANGUAGE (7)",
+                ModePickerView.FOCUS_LANGUAGE, view.getFocusedIndex());
     }
 
     private static void testSetFocusedModeAndKeepScreenOnToggle() {
@@ -186,25 +193,28 @@ public class ModePickerViewTest {
         final int[] unpairCalls = new int[]{0};
         view.setOnWifiUnpairListener(() -> unpairCalls[0]++);
 
-        // wifiUnpairView sits ABOVE gestureFooter (index 6 vs index 7)
+        // wifiUnpairView sits at index 6, langChipView at index 7, gestureFooter at index 8
         TextView unpairView = (TextView) getContentContainer(view).getChildAt(6);
-        TextView gestureFooter = (TextView) getContentContainer(view).getChildAt(7);
+        TextView gestureFooter = (TextView) getContentContainer(view).getChildAt(8);
         TestSupport.assertEquals("unpaired status label", "Wi-Fi 未配对 · 插 USB 自动配对", unpairView.getText().toString());
-        TestSupport.assertTrue("gestureFooter sits below wifiUnpairView",
+        TestSupport.assertTrue("gestureFooter sits below wifiUnpairView and langChipView",
                 gestureFooter.getText().toString().contains("表冠"));
         TestSupport.assertTrue("wifiUnpairView minHeight >= 38dp (76px at 2.0x)", unpairView.getMinHeight() >= 76);
         TestSupport.assertEquals("wifiUnpairView enables END ellipsize", TextUtils.TruncateAt.END, unpairView.getEllipsize());
         TestSupport.assertTrue("WIFI card shows 需配对 badge when unpaired", view.isWifiPairBadgeVisible(Mode.WIFI));
         TestSupport.assertTrue("WIFI_MIC card shows 需配对 badge when unpaired", view.isWifiPairBadgeVisible(Mode.WIFI_MIC));
 
-        // When unpaired, crown focus MUST NOT reach FOCUS_WIFI_UNPAIR
+        // When unpaired, crown focus MUST NOT reach FOCUS_WIFI_UNPAIR (skips directly to FOCUS_LANGUAGE)
         view.setFocusedMode(Mode.BLUETOOTH);
         view.moveFocus(1); // index 5: keepScreenOn
-        view.moveFocus(1); // must clamp at index 5 while unpaired
+        view.moveFocus(1); // must skip index 6 and land on index 7 (FOCUS_LANGUAGE)
         TestSupport.assertEquals("unpaired crown focus skips FOCUS_WIFI_UNPAIR",
+                ModePickerView.FOCUS_LANGUAGE, view.getFocusedIndex());
+        view.moveFocus(-1); // back to index 5: keepScreenOn
+        TestSupport.assertEquals("moving up from FOCUS_LANGUAGE skips FOCUS_WIFI_UNPAIR to keepScreenOn",
                 ModePickerView.FOCUS_KEEP_SCREEN_ON, view.getFocusedIndex());
 
-        // Activating while unpaired does not fire unpair callback
+        // Activating while on keepScreenOn does not fire unpair callback
         view.activateFocusedItem();
         TestSupport.assertEquals("unpaired activation does not invoke unpair", 0, unpairCalls[0]);
 
@@ -300,8 +310,8 @@ public class ModePickerViewTest {
                 ModePickerView.FOCUS_SKIN, view.getFocusedIndex());
 
         view.setFocusedIndex(99);
-        TestSupport.assertEquals("setFocusedIndex clamps high index to FOCUS_KEEP_SCREEN_ON without unpair listener",
-                ModePickerView.FOCUS_KEEP_SCREEN_ON, view.getFocusedIndex());
+        TestSupport.assertEquals("setFocusedIndex clamps high index to FOCUS_LANGUAGE",
+                ModePickerView.FOCUS_LANGUAGE, view.getFocusedIndex());
 
         view.setOnWifiUnpairListener(() -> {});
         view.setFocusedIndex(ModePickerView.FOCUS_WIFI_UNPAIR);
@@ -312,5 +322,43 @@ public class ModePickerViewTest {
         view.setFocusedIndex(ModePickerView.FOCUS_WIFI_UNPAIR);
         TestSupport.assertEquals("setFocusedIndex reaches FOCUS_WIFI_UNPAIR when paired and listener set",
                 ModePickerView.FOCUS_WIFI_UNPAIR, view.getFocusedIndex());
+    }
+
+    private static void testLanguageToggleChipAndImmediateRefresh() {
+        WatchStrings.setLanguagePref(WatchStrings.LangPref.EN);
+        Context ctx = new Context();
+        ModePickerView view = new ModePickerView(ctx);
+        view.setLanguagePref(WatchStrings.LangPref.EN);
+        final List<WatchStrings.LangPref> events = new ArrayList<>();
+        view.setOnLanguageChangedListener(events::add);
+
+        LinearLayout container = getContentContainer(view);
+        LinearLayout headerRow = (LinearLayout) container.getChildAt(0);
+        TextView titleView = (TextView) headerRow.getChildAt(0);
+        TextView langChip = (TextView) container.getChildAt(7);
+        TextView keepChip = findKeepScreenOnChip(view);
+
+        TestSupport.assertEquals("EN title", "Audio Mode", titleView.getText().toString());
+        TestSupport.assertEquals("EN keepScreenOn", "Screen On: Off", keepChip.getText().toString());
+        TestSupport.assertEquals("EN langChip label", "Lang: English", langChip.getText().toString());
+        TestSupport.assertTrue("langChip minHeight >= 36dp (72px at 2.0x)", langChip.getMinHeight() >= 72);
+
+        // Click langChip -> cycles EN -> ZH and immediately refreshes all ModePickerView labels
+        TestSupport.assertTrue("langChip click handled", langChip.performClick());
+        TestSupport.assertEquals("langChip click focuses FOCUS_LANGUAGE", ModePickerView.FOCUS_LANGUAGE, view.getFocusedIndex());
+        TestSupport.assertEquals("1 language change event", 1, events.size());
+        TestSupport.assertEquals("cycled to ZH", WatchStrings.LangPref.ZH, events.get(0));
+        TestSupport.assertEquals("ZH title refreshed immediately", "音频模式", titleView.getText().toString());
+        TestSupport.assertEquals("ZH keepScreenOn refreshed immediately", "常亮: 关", keepChip.getText().toString());
+        TestSupport.assertEquals("ZH langChip label", "语言: 中文", langChip.getText().toString());
+
+        // Crown activate cycles ZH -> AUTO -> EN
+        view.activateFocusedItem();
+        TestSupport.assertEquals("cycled to AUTO", WatchStrings.LangPref.AUTO, events.get(1));
+        view.activateFocusedItem();
+        TestSupport.assertEquals("cycled back to EN", WatchStrings.LangPref.EN, events.get(2));
+        TestSupport.assertEquals("EN title restored", "Audio Mode", titleView.getText().toString());
+
+        WatchStrings.setLanguagePref(WatchStrings.LangPref.AUTO);
     }
 }
