@@ -66,6 +66,7 @@ import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -128,6 +129,9 @@ public class AudioBridgeService extends Service {
     static final long BT_IDLE_TIMEOUT_MS = 10L * 60L * 1000L;
     static final int BT_ACCEPT_MAX_TIMEOUT_MS = 30_000;
     static final int BT_ACCEPT_TIMEOUT_MS = BT_ACCEPT_MAX_TIMEOUT_MS;
+    static final long TEARDOWN_JOIN_DEADLINE_MS = 1500L;
+    static final long CTRL_READER_JOIN_TIMEOUT_MS = 200L;
+    static final long USB_PREEMPT_JOIN_TIMEOUT_MS = 500L;
 
     public interface BridgeCallback {
         void onConnectionChanged(boolean connected);
@@ -185,6 +189,10 @@ public class AudioBridgeService extends Service {
     private volatile Thread usbSessionThread;
     private volatile Thread downlinkThread;
     private volatile Thread discoveryThread;
+
+    // Active audio recorder handle (stop() signaled externally, release() strictly in owning worker finally)
+    private final Object activeRecorderLock = new Object();
+    private AudioRecord activeAudioRecord;
 
     // Active transport handles
     private final Object usbServerLock = new Object();
@@ -753,23 +761,60 @@ public class AudioBridgeService extends Service {
         }
     }
 
+    private boolean startAndTrackActiveRecorder(AudioRecord recorder, int gen, AtomicBoolean sessionAlive) {
+        synchronized (activeRecorderLock) {
+            if (!isSessionActive(gen) || (sessionAlive != null && !sessionAlive.get())) {
+                return false;
+            }
+            recorder.startRecording();
+            activeAudioRecord = recorder;
+            return true;
+        }
+    }
+
+    private void stopActiveAudioRecord() {
+        synchronized (activeRecorderLock) {
+            AudioRecord recorder = activeAudioRecord;
+            if (recorder != null) {
+                try { recorder.stop(); } catch (Exception ignored) {}
+            }
+        }
+    }
+
+    private void stopAndReleaseRecorder(AudioRecord recorder) {
+        if (recorder == null) return;
+        synchronized (activeRecorderLock) {
+            if (activeAudioRecord == recorder) {
+                activeAudioRecord = null;
+            }
+            try { recorder.stop(); } catch (Exception ignored) {}
+            try { recorder.release(); } catch (Exception ignored) {}
+        }
+    }
+
     private void closeActiveSockets() {
-        closeQuietly(usbClientSocket);
+        LocalSocket usbClient = usbClientSocket;
         usbClientSocket = null;
+        closeQuietly(usbClient);
         synchronized (usbServerLock) {
             closeQuietly(usbServerSocket);
             usbServerSocket = null;
         }
-        closeQuietly(btClientSocket);
+        BluetoothSocket btClient = btClientSocket;
         btClientSocket = null;
-        closeQuietly(btServerSocket);
+        closeQuietly(btClient);
+        BluetoothServerSocket btServer = btServerSocket;
         btServerSocket = null;
-        closeQuietly(udpUplinkSocket);
+        closeQuietly(btServer);
+        DatagramSocket uplink = udpUplinkSocket;
         udpUplinkSocket = null;
-        closeQuietly(udpDownlinkSocket);
+        closeQuietly(uplink);
+        DatagramSocket downlink = udpDownlinkSocket;
         udpDownlinkSocket = null;
-        closeQuietly(udpDiscoverySocket);
+        closeQuietly(downlink);
+        DatagramSocket discovery = udpDiscoverySocket;
         udpDiscoverySocket = null;
+        closeQuietly(discovery);
     }
 
     private void interruptAllWorkers() {
@@ -800,6 +845,7 @@ public class AudioBridgeService extends Service {
         waitingForBluetooth.set(false);
         unregisterBluetoothReceiver();
 
+        stopActiveAudioRecord();
         closeActiveSockets();
         interruptAllWorkers();
         completeSessionTeardown(true);
@@ -830,6 +876,7 @@ public class AudioBridgeService extends Service {
         notifyLevel(0f);
         notifyLocalIp("");
 
+        stopActiveAudioRecord();
         closeActiveSockets();
         interruptQuietly(usbSessionThread);
         interruptQuietly(downlinkThread);
@@ -843,8 +890,8 @@ public class AudioBridgeService extends Service {
 
     /**
      * Non-blocking stop signal safe for the Android main thread: invalidates the current session,
-     * closes active sockets to unblock I/O, and interrupts worker threads without acquiring the
-     * service monitor lock or calling Thread.join().
+     * stops any tracked AudioRecord, closes active sockets to unblock I/O, and interrupts worker
+     * threads without acquiring the service monitor lock or calling Thread.join().
      */
     private void signalStopNonBlocking() {
         sessionGen.incrementAndGet();
@@ -859,6 +906,7 @@ public class AudioBridgeService extends Service {
         notifyLevel(0f);
         notifyLocalIp("");
 
+        stopActiveAudioRecord();
         closeActiveSockets();
         interruptAllWorkers();
     }
@@ -869,10 +917,12 @@ public class AudioBridgeService extends Service {
         signalStopNonBlocking();
         clearBridgeError();
 
-        interruptAndJoinQuietly(usbSessionThread, 1500);
-        interruptAndJoinQuietly(workerThread, 1500);
-        interruptAndJoinQuietly(downlinkThread, 1200);
-        interruptAndJoinQuietly(discoveryThread, 1200);
+        interruptAndJoinAllUntilDeadline(
+                TEARDOWN_JOIN_DEADLINE_MS,
+                usbSessionThread,
+                workerThread,
+                downlinkThread,
+                discoveryThread);
         usbSessionThread = null;
         workerThread = null;
         downlinkThread = null;
@@ -990,8 +1040,9 @@ public class AudioBridgeService extends Service {
                         if (prevSock != null) {
                             closeQuietly(prevSock);
                         }
+                        stopActiveAudioRecord();
                         if (prevSession != null) {
-                            interruptAndJoinQuietly(prevSession, 1500);
+                            interruptAndJoinQuietly(prevSession, USB_PREEMPT_JOIN_TIMEOUT_MS);
                         }
                         if (!isSessionActive(gen)) {
                             closeQuietly(sock);
@@ -1315,7 +1366,9 @@ public class AudioBridgeService extends Service {
             }
 
             try {
-                recorder.startRecording();
+                if (!startAndTrackActiveRecorder(recorder, gen, sessionAlive)) {
+                    return;
+                }
             } catch (RuntimeException e) {
                 Log.e(TAG, "AudioRecord startRecording failed: " + e.getMessage());
                 if (isSessionActive(gen) && sessionAlive.get()) {
@@ -1447,11 +1500,8 @@ public class AudioBridgeService extends Service {
             setThreadPriorityQuietly(Process.THREAD_PRIORITY_DEFAULT);
             sessionAlive.set(false);
             closeQuietly(sockRef);
-            interruptAndJoinQuietly(ctrlReader, 400);
-            if (recorder != null) {
-                try { recorder.stop(); } catch (Exception ignored) {}
-                try { recorder.release(); } catch (Exception ignored) {}
-            }
+            interruptAndJoinQuietly(ctrlReader, CTRL_READER_JOIN_TIMEOUT_MS);
+            stopAndReleaseRecorder(recorder);
             notifyLevel(0f);
         }
     }
@@ -1473,10 +1523,7 @@ public class AudioBridgeService extends Service {
     }
 
     private void releaseWifiRecorder(AudioRecord recorder) {
-        if (recorder != null) {
-            try { recorder.stop(); } catch (Exception ignored) {}
-            try { recorder.release(); } catch (Exception ignored) {}
-        }
+        stopAndReleaseRecorder(recorder);
     }
 
     private void releaseWifiPlayer() {
@@ -1740,7 +1787,9 @@ public class AudioBridgeService extends Service {
                         } else {
                             wifiTrackLowLatency = false;
                         }
-                        recorder.startRecording();
+                        if (!startAndTrackActiveRecorder(recorder, gen, null)) {
+                            return;
+                        }
                         wifiSessionStartMs = clockElapsedMs();
                         wifiStartBattPct = getBatteryPercent();
                         lastTelemetryMs = 0L;
@@ -3011,6 +3060,34 @@ public class AudioBridgeService extends Service {
             t.interrupt();
             try { t.join(timeoutMs); } catch (InterruptedException ignored) {}
         }
+    }
+
+    private static void interruptAndJoinAllUntilDeadline(long totalTimeoutMs, Thread... threads) {
+        long deadlineNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(Math.max(0L, totalTimeoutMs));
+        for (Thread t : threads) {
+            interruptQuietly(t);
+        }
+        for (Thread t : threads) {
+            joinUntilDeadlineQuietly(t, deadlineNs);
+        }
+    }
+
+    private static void joinUntilDeadlineQuietly(Thread t, long deadlineNs) {
+        if (t == null || t == Thread.currentThread() || !t.isAlive()) {
+            return;
+        }
+        long remainingNs = deadlineNs - System.nanoTime();
+        if (remainingNs <= 0L) {
+            return;
+        }
+        long remainingMs = remainingNs / 1_000_000L;
+        int extraNanos = (int) (remainingNs % 1_000_000L);
+        if (remainingMs == 0L && extraNanos == 0) {
+            return;
+        }
+        try {
+            t.join(remainingMs, extraNanos);
+        } catch (InterruptedException ignored) {}
     }
 
     private static void setThreadPriorityQuietly(int priority) {
