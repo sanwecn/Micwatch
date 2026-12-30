@@ -886,6 +886,7 @@ struct AppState {
 
     nomi::NomiEngine engine;
     nomi::StitchTelemetryUploader telemetryUploader;
+    bool showDevTelemetry = false;
     std::wstring configPath;
     nomi::AppConfig config;
     bool configDirty = false;
@@ -931,6 +932,7 @@ struct AppState {
     bool layoutWifiPaired = false;
     bool layoutWifiMismatch = false;
     bool layoutMonitorEnabled = false;
+    bool layoutShowTelemetry = false;
     nomi::SensorPanelConfig layoutSensorPanel;
     nomi::SetupBannerState bannerState;
     bool bannerCollapsed = false;
@@ -1921,19 +1923,21 @@ void applyAdaptiveLayout(AppState& app, bool force = false, const RECT* dpiSugge
 
     const bool watchAppMissingForBanner =
         app.lastStatus.adbReachable && app.lastStatus.hasOnlineUsbDevice && app.lastStatus.watchAppMissing;
-    const nomi::SetupBannerState expandedBanner =
-        nomi::computeSetupBannerState(app.config.mode, app.lastStatus.vbcableFound, app.lastStatus.adbMissing, false,
-                                      app.lastStatus.vbCableHealth.status, watchAppMissingForBanner);
+    const bool outputNotDefaultCapture = app.lastStatus.vbCableHealth.needsDefaultCaptureHint();
+    const nomi::SetupBannerState expandedBanner = nomi::computeSetupBannerState(
+        app.config.mode, app.lastStatus.vbcableFound, app.lastStatus.adbMissing, false,
+        app.lastStatus.vbCableHealth.status, watchAppMissingForBanner, outputNotDefaultCapture);
     if (!expandedBanner.visible) {
         app.bannerCollapseUserOverride = false;
         app.bannerCollapsed = false;
     } else if (!app.bannerCollapseUserOverride) {
-        app.bannerCollapsed = nomi::shouldDefaultBannerCollapsed(app.config.mode, duplex, expandedBanner, maxClientH,
-                                                                 monitorEnabled, wifiPaired, wifiMismatch, sensorCfg);
+        app.bannerCollapsed =
+            nomi::shouldDefaultBannerCollapsed(app.config.mode, duplex, expandedBanner, maxClientH, monitorEnabled,
+                                               wifiPaired, wifiMismatch, sensorCfg, app.showDevTelemetry);
     }
     const nomi::SetupBannerState nextBanner = nomi::computeSetupBannerState(
         app.config.mode, app.lastStatus.vbcableFound, app.lastStatus.adbMissing, app.bannerCollapsed,
-        app.lastStatus.vbCableHealth.status, watchAppMissingForBanner);
+        app.lastStatus.vbCableHealth.status, watchAppMissingForBanner, outputNotDefaultCapture);
 
     bool usbPresentChanged = nextBanner.needAdb && (app.lastStatus.usbHardwarePresent != app.lastBannerUsbPresent);
     bool watchAppBannerTextChanged =
@@ -1944,7 +1948,8 @@ void applyAdaptiveLayout(AppState& app, bool force = false, const RECT* dpiSugge
     if (!force && app.layoutInitialized && !dpiChanged && app.layoutMode == app.config.mode &&
         app.layoutDuplexActive == duplex && app.layoutMonitorEnabled == monitorEnabled &&
         app.layoutWifiPaired == wifiPaired && app.layoutWifiMismatch == wifiMismatch &&
-        app.layoutSensorPanel == sensorCfg && app.bannerState == nextBanner) {
+        app.layoutShowTelemetry == app.showDevTelemetry && app.layoutSensorPanel == sensorCfg &&
+        app.bannerState == nextBanner) {
         if ((usbPresentChanged || watchAppBannerTextChanged) && app.uiVisible && !IsIconic(app.hwnd)) {
             app.lastBannerUsbPresent = app.lastStatus.usbHardwarePresent;
             app.lastBannerWatchAppInstalling = app.lastStatus.watchAppInstalling;
@@ -1957,8 +1962,8 @@ void applyAdaptiveLayout(AppState& app, bool force = false, const RECT* dpiSugge
         return;
     }
 
-    const nomi::WindowLayout layout = nomi::computeWindowLayout(app.config.mode, duplex, nextBanner, monitorEnabled,
-                                                                wifiPaired, wifiMismatch, sensorCfg);
+    const nomi::WindowLayout layout = nomi::computeWindowLayout(
+        app.config.mode, duplex, nextBanner, monitorEnabled, wifiPaired, wifiMismatch, sensorCfg, app.showDevTelemetry);
     app.layoutInitialized = true;
     app.layoutDpi = app.dpi;
     app.layoutMode = app.config.mode;
@@ -1966,6 +1971,7 @@ void applyAdaptiveLayout(AppState& app, bool force = false, const RECT* dpiSugge
     app.layoutWifiPaired = wifiPaired;
     app.layoutWifiMismatch = wifiMismatch;
     app.layoutMonitorEnabled = monitorEnabled;
+    app.layoutShowTelemetry = app.showDevTelemetry;
     app.layoutSensorPanel = sensorCfg;
     app.bannerState = nextBanner;
     app.lastBannerUsbPresent = app.lastStatus.usbHardwarePresent;
@@ -2043,6 +2049,9 @@ void applyAdaptiveLayout(AppState& app, bool force = false, const RECT* dpiSugge
                             isWindowOrChildFocused(app.lblSpk, focused) ||
                             isWindowOrChildFocused(app.lblSpkVal, focused) ||
                             isWindowOrChildFocused(app.chkEcho, focused);
+        }
+        if (!layout.showTelemetry) {
+            hidingFocused = hidingFocused || isWindowOrChildFocused(app.chkTelemetry, focused);
         }
         if (hidingFocused) {
             HWND targetRadio = getActiveModeRadio(app);
@@ -2144,7 +2153,7 @@ void applyAdaptiveLayout(AppState& app, bool force = false, const RECT* dpiSugge
     place(app.chkEcho, layout.chkEcho, layout.showSpeaker);
     place(app.chkAutostart, layout.chkAutostart, true);
     place(app.chkMonitor, layout.chkMonitor, true);
-    place(app.chkTelemetry, layout.chkTelemetry, true);
+    place(app.chkTelemetry, layout.chkTelemetry, layout.showTelemetry);
     place(app.chkPresenceWake, layout.chkPresenceWake, true);
 
     place(app.lblMuteHotkey, layout.lblMuteHotkey, true);
@@ -3279,7 +3288,7 @@ void drawSetupBanner(HDC hdc, const RECT& rc, AppState& app) {
     }
 
     auto drawTaggedLine = [&](int x, int y, int maxX, const wchar_t* prefix, const wchar_t* highlight,
-                              const wchar_t* suffix) {
+                              const wchar_t* suffix, nomi::ColorRgb highlightColor) {
         int curX = x;
         int lineH = scaleDpi(18, dpi);
         auto drawSeg = [&](const wchar_t* txt, HFONT font, nomi::ColorRgb col) {
@@ -3293,7 +3302,7 @@ void drawSetupBanner(HDC hdc, const RECT& rc, AppState& app) {
             curX = rCalc.right;
         };
         drawSeg(prefix, app.hFontBold, theme.text);
-        drawSeg(highlight, app.hFontBold, theme.warn);
+        drawSeg(highlight, app.hFontBold, highlightColor);
         drawSeg(suffix, app.hFontSmall, theme.subText);
     };
 
@@ -3305,6 +3314,7 @@ void drawSetupBanner(HDC hdc, const RECT& rc, AppState& app) {
         const wchar_t* highlight = nomi::tr(nomi::StrId::BannerVbCableMissing);
         const wchar_t* suffix = L"";
         const wchar_t* subText = nomi::tr(nomi::StrId::BannerVbCableDesc);
+        nomi::ColorRgb highlightColor = theme.warn;
 
         switch (app.bannerState.vbCableHealth) {
         case nomi::VbCableHealthStatus::MissingDriver:
@@ -3330,10 +3340,16 @@ void drawSetupBanner(HDC hdc, const RECT& rc, AppState& app) {
             subText = nomi::tr(nomi::StrId::BannerVbOutputMutedDesc);
             break;
         case nomi::VbCableHealthStatus::Healthy:
+            if (app.bannerState.needDefaultMicHint) {
+                highlight = nomi::tr(nomi::StrId::BannerVbNotDefaultMic);
+                subText = nomi::tr(nomi::StrId::BannerVbNotDefaultMicDesc);
+                highlightColor = theme.accent;
+            }
             break;
         }
 
-        drawTaggedLine(left + scaleDpi(12, dpi), rowY + scaleDpi(6, dpi), maxTextX, prefix, highlight, suffix);
+        drawTaggedLine(left + scaleDpi(12, dpi), rowY + scaleDpi(6, dpi), maxTextX, prefix, highlight, suffix,
+                       highlightColor);
         SelectObject(mem, app.hFontSmall);
         SetTextColor(mem, static_cast<COLORREF>(theme.subText));
         RECT rSub{left + scaleDpi(12, dpi), rowY + scaleDpi(25, dpi), maxTextX, rowY + scaleDpi(42, dpi)};
@@ -3344,7 +3360,7 @@ void drawSetupBanner(HDC hdc, const RECT& rc, AppState& app) {
     if (app.bannerState.needAdb) {
         drawTaggedLine(left + scaleDpi(12, dpi), rowY + scaleDpi(6, dpi), scaleDpi(294, dpi),
                        nomi::tr(nomi::StrId::BannerAdbTitle), nomi::tr(nomi::StrId::BannerAdbMissing),
-                       nomi::tr(nomi::StrId::BannerAdbUsbOnly));
+                       nomi::tr(nomi::StrId::BannerAdbUsbOnly), theme.warn);
         SelectObject(mem, app.hFontSmall);
         SetTextColor(mem, static_cast<COLORREF>(theme.subText));
         const wchar_t* adbSub = nomi::tr(app.lastStatus.usbHardwarePresent ? nomi::StrId::BannerAdbDescDock
@@ -3359,7 +3375,7 @@ void drawSetupBanner(HDC hdc, const RECT& rc, AppState& app) {
                        nomi::tr(nomi::StrId::BannerWatchAppTitle),
                        nomi::tr(app.lastStatus.watchAppInstalling ? nomi::StrId::BannerWatchAppInstalling
                                                                   : nomi::StrId::BannerWatchAppMissing),
-                       nomi::tr(nomi::StrId::BannerWatchAppUsbOneClick));
+                       nomi::tr(nomi::StrId::BannerWatchAppUsbOneClick), theme.warn);
         SelectObject(mem, app.hFontSmall);
         const bool hasInstallErr = !app.lastStatus.watchAppInstalling && !app.lastStatus.watchAppInstallError.empty();
         SetTextColor(mem, static_cast<COLORREF>(hasInstallErr ? theme.err : theme.subText));
@@ -3570,7 +3586,7 @@ void createUiControls(HWND hwnd, AppState& app) {
     app.chkPresenceWake = mkButton(ID_CHK_PRESENCE_WAKE, nomi::tr(nomi::StrId::ChkPresenceWake),
                                    WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX);
     app.chkTelemetry = mkButton(ID_CHK_TELEMETRY, nomi::tr(nomi::StrId::ChkTelemetry),
-                                WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX);
+                                WS_CHILD | (app.showDevTelemetry ? WS_VISIBLE : 0) | WS_TABSTOP | BS_AUTOCHECKBOX);
 
     if (app.config.echoInterlock) {
         SendMessageW(app.chkEcho, BM_SETCHECK, BST_CHECKED, 0);
@@ -4220,7 +4236,9 @@ void showTrayMenu(AppState& app) {
     const std::wstring muteLabel = nomi::formatTrayMuteMenuLabel(muted, app.activeMuteHotkey);
     AppendMenuW(menu, muteFlags, ID_TRAY_MUTE, muteLabel.c_str());
     AppendMenuW(menu, MF_STRING, ID_TRAY_EXPORT_DIAG, nomi::tr(nomi::StrId::TrayMenuExportDiag));
-    AppendMenuW(menu, MF_STRING, ID_TRAY_PUSH_TELEMETRY, nomi::tr(nomi::StrId::TrayMenuPushTelemetry));
+    if (app.showDevTelemetry) {
+        AppendMenuW(menu, MF_STRING, ID_TRAY_PUSH_TELEMETRY, nomi::tr(nomi::StrId::TrayMenuPushTelemetry));
+    }
 
     HMENU labMenu = CreatePopupMenu();
     AppendMenuW(labMenu, MF_STRING | (app.config.doorSentinel ? MF_CHECKED : 0), ID_TRAY_LAB_DOOR_SENTINEL,
@@ -4937,7 +4955,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             break;
 
         case ID_CHK_TELEMETRY:
-            if (code == BN_CLICKED) {
+            if (code == BN_CLICKED && app->showDevTelemetry) {
                 bool en = (SendMessageW(app->chkTelemetry, BM_GETCHECK, 0, 0) == BST_CHECKED);
                 app->config.telemetryEnabled = en;
                 app->telemetryUploader.setEnabled(en);
@@ -4958,7 +4976,9 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             break;
 
         case ID_TRAY_PUSH_TELEMETRY:
-            app->telemetryUploader.submitSession(app->engine.captureCurrentTelemetrySummary(), true);
+            if (app->showDevTelemetry) {
+                app->telemetryUploader.submitSession(app->engine.captureCurrentTelemetrySummary(), true);
+            }
             break;
         case ID_BTN_MUTE:
         case ID_TRAY_MUTE:
@@ -5365,15 +5385,12 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     }
 
     case WM_APP_TELEMETRY_MANUAL_DONE: {
-        auto* detail = reinterpret_cast<std::wstring*>(lParam);
-        if (detail) {
-            if (app && !app->quitting) {
-                bool ok = (wParam != 0);
-                showTrayBalloon(
-                    *app, nomi::tr(ok ? nomi::StrId::TrayTelemetryUploadedTitle : nomi::StrId::TrayTelemetryHintTitle),
-                    detail->c_str(), ok ? NIIF_INFO : NIIF_WARNING);
-            }
-            delete detail;
+        if (app && !app->quitting) {
+            const bool ok = (wParam != 0);
+            const auto status = static_cast<nomi::UploadStatus>(lParam);
+            showTrayBalloon(
+                *app, nomi::tr(ok ? nomi::StrId::TrayTelemetryUploadedTitle : nomi::StrId::TrayTelemetryHintTitle),
+                nomi::tr(nomi::telemetryUploadStatusStrId(status)), ok ? NIIF_INFO : NIIF_WARNING);
         }
         return 0;
     }
@@ -5427,6 +5444,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow) 
     enablePerMonitorV2Dpi();
 
     // Fast CLI one-shot desk-alert delivery: NomiWatchMic.exe --alert <success|error|info|door> "<text>"
+    bool cliDevTelemetry = false;
     {
         int argc = 0;
         LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
@@ -5441,6 +5459,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow) 
             if (nomi::parseDeskAlertCliArgs(cliArgs, alertReq)) {
                 return nomi::sendDeskAlertViaPipe(alertReq) ? 0 : 1;
             }
+            cliDevTelemetry = nomi::hasDevTelemetryCliFlag(cliArgs);
         }
     }
 
@@ -5495,8 +5514,11 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow) 
 
     app.configPath = nomi::getConfigDir() + L"\\config.ini";
     app.config = nomi::loadAppConfig(app.configPath);
+    app.showDevTelemetry = nomi::shouldShowDevTelemetryUi(cliDevTelemetry, app.config.telemetryWorkspaceId);
     nomi::setAppLanguagePref(app.config.language);
-    const nomi::WindowLayout initialLayout = nomi::computeWindowLayout(app.config.mode, false);
+    const nomi::WindowLayout initialLayout =
+        nomi::computeWindowLayout(app.config.mode, false, nomi::SetupBannerState{}, false, true, false,
+                                  nomi::SensorPanelConfig{}, app.showDevTelemetry);
 
     DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
     RECT wr{0, 0, scaleDpi(initialLayout.clientWidth, app.dpi), scaleDpi(initialLayout.clientHeight, app.dpi)};
@@ -5526,8 +5548,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow) 
     app.engine.setNotificationWindow(app.hwnd, WM_APP_STATE_CHANGED, WM_APP_AUDIO_DEVICES_CHANGED,
                                      WM_APP_DEVICES_REFRESHED);
     app.telemetryUploader.configure(
-        nomi::getConfigDir() + L"\\telemetry", app.config.telemetryEnabled, app.config.telemetryWorkspaceId,
-        app.config.telemetryContextId, app.engine.diagnosticsPtr(),
+        nomi::getConfigDir() + L"\\telemetry", app.showDevTelemetry && app.config.telemetryEnabled,
+        app.config.telemetryWorkspaceId, app.config.telemetryContextId, app.engine.diagnosticsPtr(),
         [hwnd = app.hwnd](const std::wstring& newCtxId) {
             auto* copy = new std::wstring(newCtxId);
             if (!PostMessageW(hwnd, WM_APP_TELEMETRY_CONTEXT_ID, 0, reinterpret_cast<LPARAM>(copy))) {
@@ -5535,11 +5557,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow) 
             }
         },
         [hwnd = app.hwnd](const nomi::StitchTelemetryUploader::UploadResult& res) {
-            auto* detail = new std::wstring(res.detail);
-            if (!PostMessageW(hwnd, WM_APP_TELEMETRY_MANUAL_DONE, res.uploaded ? 1 : 0,
-                              reinterpret_cast<LPARAM>(detail))) {
-                delete detail;
-            }
+            PostMessageW(hwnd, WM_APP_TELEMETRY_MANUAL_DONE, res.uploaded ? 1 : 0, static_cast<LPARAM>(res.status));
         },
         [&app]() { return app.engine.captureCurrentTelemetrySummary(); });
     app.telemetryUploader.start();

@@ -31,7 +31,10 @@ import android.net.LocalSocket;
 import android.net.wifi.WifiManager;
 import android.os.BatteryManager;
 import android.os.Binder;
+import android.os.Handler;
+import android.os.HandlerThread;
 import android.os.IBinder;
+import android.os.Looper;
 import android.os.PowerManager;
 import android.os.Process;
 import android.os.SystemClock;
@@ -396,8 +399,15 @@ public class AudioBridgeService extends Service {
     };
 
     private SensorManager sensorManager;
+    private final Object sensorThreadLock = new Object();
+    private HandlerThread sensorHandlerThread;
+    private Handler sensorHandler;
+    private final Object sensorSnapshotPublishLock = new Object();
+    // Immutable 12-byte TYPE_SENSOR_LIVE payload published by sensor/lifecycle threads and read wait-free on audio loops
+    private final AtomicReference<byte[]> latestSensorLiveSnapshot = new AtomicReference<>();
+
     private final Object presenceSensorLock = new Object();
-    private boolean presenceSensorRegistered = false;
+    private volatile boolean presenceSensorRegistered = false;
     private final PresenceLightDetector presenceLightDetector = new PresenceLightDetector();
     private final AtomicReference<PresenceLightDetector.Event> pendingPresenceWake = new AtomicReference<>();
     private final SensorEventListener presenceLightListener = new SensorEventListener() {
@@ -477,6 +487,7 @@ public class AudioBridgeService extends Service {
             watchSensorsPaused = prefs.getBoolean(WatchStrings.PREF_SENSORS_PAUSED, false);
         }
         createNotificationChannel();
+        refreshSensorLiveSnapshot();
     }
 
     @Override
@@ -1262,6 +1273,9 @@ public class AudioBridgeService extends Service {
     private void completeSessionTeardown(boolean clearLocalIp) {
         stopPresenceLightMonitor();
         stopBarometerMonitor();
+        if (destroying.get()) {
+            stopSensorHandlerThread();
+        }
         stopAcousticEmitters();
         resetWifiCryptoSession(true);
         wifiPeerSnapshot = null;
@@ -3600,6 +3614,7 @@ public class AudioBridgeService extends Service {
                 startBarometerMonitor();
             }
         }
+        refreshSensorLiveSnapshot();
         refreshForegroundNotification();
     }
 
@@ -3638,68 +3653,105 @@ public class AudioBridgeService extends Service {
         }
     }
 
+    private Handler ensureSensorHandler() {
+        synchronized (sensorThreadLock) {
+            if (destroying.get()) {
+                return null;
+            }
+            if (sensorHandler != null && sensorHandlerThread != null && sensorHandlerThread.isAlive()) {
+                return sensorHandler;
+            }
+            HandlerThread thread = new HandlerThread("NomiSensorThread", Process.THREAD_PRIORITY_BACKGROUND);
+            thread.start();
+            Looper looper = thread.getLooper();
+            if (looper == null) {
+                return null;
+            }
+            sensorHandlerThread = thread;
+            sensorHandler = new Handler(looper);
+            return sensorHandler;
+        }
+    }
+
+    private void stopSensorHandlerThread() {
+        HandlerThread thread;
+        synchronized (sensorThreadLock) {
+            thread = sensorHandlerThread;
+            sensorHandlerThread = null;
+            sensorHandler = null;
+        }
+        if (thread != null) {
+            thread.quitSafely();
+        }
+    }
+
+    void startPresenceLightMonitor() {
+        startPresenceLightMonitor(true);
+    }
+
     private void startPresenceLightMonitor(boolean allowWakeUp) {
         synchronized (presenceSensorLock) {
             presenceLightDetector.reset();
             pendingPresenceWake.set(null);
-            if (presenceSensorRegistered || sensorManager == null || destroying.get() || watchSensorsPaused) {
-                return;
-            }
-            Sensor light;
-            if (allowWakeUp) {
-                light = sensorManager.getDefaultSensor(Sensor.TYPE_LIGHT, true);
-                if (light == null) {
-                    light = sensorManager.getDefaultSensor(Sensor.TYPE_LIGHT);
+            if (!presenceSensorRegistered && sensorManager != null && !destroying.get() && !watchSensorsPaused) {
+                Sensor light;
+                if (allowWakeUp) {
+                    light = sensorManager.getDefaultSensor(Sensor.TYPE_LIGHT, true);
+                    if (light == null) {
+                        light = sensorManager.getDefaultSensor(Sensor.TYPE_LIGHT);
+                    }
+                } else {
+                    light = sensorManager.getDefaultSensor(Sensor.TYPE_LIGHT, false);
+                    if (light == null) {
+                        Sensor fallback = sensorManager.getDefaultSensor(Sensor.TYPE_LIGHT);
+                        if (fallback != null && !fallback.isWakeUpSensor()) {
+                            light = fallback;
+                        }
+                    }
                 }
-            } else {
-                light = sensorManager.getDefaultSensor(Sensor.TYPE_LIGHT, false);
-                if (light == null) {
-                    Sensor fallback = sensorManager.getDefaultSensor(Sensor.TYPE_LIGHT);
-                    if (fallback != null && !fallback.isWakeUpSensor()) {
-                        light = fallback;
+                if (light != null) {
+                    Handler handler = ensureSensorHandler();
+                    if (handler != null) {
+                        try {
+                            boolean ok = sensorManager.registerListener(
+                                    presenceLightListener, light, SensorManager.SENSOR_DELAY_NORMAL, handler);
+                            presenceSensorRegistered = ok;
+                            if (ok) {
+                                Log.i(TAG, "Presence light monitor started (wakeUp=" + light.isWakeUpSensor() + ")");
+                            }
+                        } catch (Exception e) {
+                            Log.w(TAG, "Presence light monitor register error: " + e.getMessage());
+                        }
                     }
                 }
             }
-            if (light == null) {
-                return;
-            }
-            try {
-                boolean ok = sensorManager.registerListener(
-                        presenceLightListener, light, SensorManager.SENSOR_DELAY_NORMAL);
-                presenceSensorRegistered = ok;
-                if (ok) {
-                    Log.i(TAG, "Presence light monitor started (wakeUp=" + light.isWakeUpSensor() + ")");
-                }
-            } catch (Exception e) {
-                Log.w(TAG, "Presence light monitor register error: " + e.getMessage());
-            }
         }
+        refreshSensorLiveSnapshot();
     }
 
-    private void stopPresenceLightMonitor() {
+    void stopPresenceLightMonitor() {
         synchronized (presenceSensorLock) {
             pendingPresenceWake.set(null);
             presenceLightDetector.reset();
-            if (!presenceSensorRegistered) {
-                return;
-            }
-            presenceSensorRegistered = false;
-            if (sensorManager != null) {
-                try {
-                    sensorManager.unregisterListener(presenceLightListener);
-                } catch (Exception ignored) {}
+            if (presenceSensorRegistered) {
+                presenceSensorRegistered = false;
+                if (sensorManager != null) {
+                    try {
+                        sensorManager.unregisterListener(presenceLightListener);
+                    } catch (Exception ignored) {}
+                }
             }
         }
+        refreshSensorLiveSnapshot();
     }
 
     private boolean isPresenceLightActive() {
-        synchronized (presenceSensorLock) {
-            return presenceSensorRegistered;
-        }
+        return presenceSensorRegistered;
     }
 
     void onAmbientLightSample(float lux, long nowMs) {
         PresenceLightDetector.Event evt = presenceLightDetector.onSample(lux, nowMs);
+        refreshSensorLiveSnapshot();
         if (evt != null && connected && running.get()) {
             pendingPresenceWake.set(evt);
             Log.i(TAG, "Presence light event: reason=" + evt.reason
@@ -3748,6 +3800,7 @@ public class AudioBridgeService extends Service {
             } else {
                 stopBarometerMonitor();
             }
+            refreshSensorLiveSnapshot();
             refreshForegroundNotification();
         } else if (cmd.cmd == Protocol.ACOUSTIC_CMD_SET_PRESENCE_WAKE) {
             pcPresenceWakeKnown = true;
@@ -3762,82 +3815,105 @@ public class AudioBridgeService extends Service {
         }
     }
 
+    private void refreshSensorLiveSnapshot() {
+        synchronized (sensorSnapshotPublishLock) {
+            int sFlags = Protocol.SENSOR_LIVE_CAP_KNOWN;
+            if (hasLightSensorHardware()) {
+                sFlags |= Protocol.SENSOR_LIVE_HW_HAS_LIGHT;
+            }
+            if (hasPressureSensorHardware()) {
+                sFlags |= Protocol.SENSOR_LIVE_HW_HAS_PRESSURE;
+            }
+            if (watchSensorsPaused) {
+                sFlags |= Protocol.SENSOR_LIVE_PAUSED_ON_WATCH;
+            }
+            int curLux = 0;
+            int baseLux = 0;
+            if (!watchSensorsPaused && isPresenceLightActive() && presenceLightDetector.isInitialized()) {
+                sFlags |= Protocol.SENSOR_LIVE_HAS_LIGHT;
+                curLux = Math.round(presenceLightDetector.getCurrentLux());
+                baseLux = Math.round(presenceLightDetector.getBaselineLux());
+            }
+            int baroDeltaDpa = 0;
+            int baroThreshDpa = (int) Math.round(barometerDoorDetector.getCurrentThresholdPa() * 10.0);
+            int baroBaseOffset = 0;
+            if (!watchSensorsPaused && barometerRegistered && barometerDoorDetector.isInitialized()) {
+                sFlags |= Protocol.SENSOR_LIVE_HAS_BARO;
+                baroDeltaDpa = (int) Math.round(barometerDoorDetector.getCurrentDeltaPa() * 10.0);
+                baroThreshDpa = (int) Math.round(barometerDoorDetector.getCurrentThresholdPa() * 10.0);
+                double baseHpa = barometerDoorDetector.getBaselinePa() / 100.0;
+                baroBaseOffset = (int) Math.max(0L, Math.min(65535L, Math.round((baseHpa - 800.0) * 100.0)));
+            }
+            byte[] encoded = new byte[Protocol.SENSOR_LIVE_PAYLOAD_LEN];
+            Protocol.encodeSensorLivePayload(
+                    encoded, 0, sFlags, curLux, baseLux, baroDeltaDpa, baroThreshDpa, baroBaseOffset);
+            latestSensorLiveSnapshot.set(encoded);
+        }
+    }
+
     boolean encodeCurrentSensorLivePayload(byte[] dst, int offset) {
-        int sFlags = Protocol.SENSOR_LIVE_CAP_KNOWN;
-        if (hasLightSensorHardware()) {
-            sFlags |= Protocol.SENSOR_LIVE_HW_HAS_LIGHT;
+        if (dst == null || offset < 0 || offset + Protocol.SENSOR_LIVE_PAYLOAD_LEN > dst.length) {
+            throw new IllegalArgumentException("Sensor live buffer too small");
         }
-        if (hasPressureSensorHardware()) {
-            sFlags |= Protocol.SENSOR_LIVE_HW_HAS_PRESSURE;
+        byte[] snapshot = latestSensorLiveSnapshot.get();
+        if (snapshot == null) {
+            refreshSensorLiveSnapshot();
+            snapshot = latestSensorLiveSnapshot.get();
+            if (snapshot == null) {
+                return false;
+            }
         }
-        if (watchSensorsPaused) {
-            sFlags |= Protocol.SENSOR_LIVE_PAUSED_ON_WATCH;
-        }
-        int curLux = 0;
-        int baseLux = 0;
-        if (!watchSensorsPaused && isPresenceLightActive() && presenceLightDetector.isInitialized()) {
-            sFlags |= Protocol.SENSOR_LIVE_HAS_LIGHT;
-            curLux = Math.round(presenceLightDetector.getCurrentLux());
-            baseLux = Math.round(presenceLightDetector.getBaselineLux());
-        }
-        int baroDeltaDpa = 0;
-        int baroThreshDpa = (int) Math.round(barometerDoorDetector.getCurrentThresholdPa() * 10.0);
-        int baroBaseOffset = 0;
-        if (!watchSensorsPaused && barometerRegistered && barometerDoorDetector.isInitialized()) {
-            sFlags |= Protocol.SENSOR_LIVE_HAS_BARO;
-            baroDeltaDpa = (int) Math.round(barometerDoorDetector.getCurrentDeltaPa() * 10.0);
-            baroThreshDpa = (int) Math.round(barometerDoorDetector.getCurrentThresholdPa() * 10.0);
-            double baseHpa = barometerDoorDetector.getBaselinePa() / 100.0;
-            baroBaseOffset = (int) Math.max(0L, Math.min(65535L, Math.round((baseHpa - 800.0) * 100.0)));
-        }
-        Protocol.encodeSensorLivePayload(
-                dst, offset, sFlags, curLux, baseLux, baroDeltaDpa, baroThreshDpa, baroBaseOffset);
+        System.arraycopy(snapshot, 0, dst, offset, Protocol.SENSOR_LIVE_PAYLOAD_LEN);
         return true;
     }
 
-    private void startBarometerMonitor() {
+    void startBarometerMonitor() {
         synchronized (barometerLock) {
             barometerDoorDetector.reset();
             pendingDoorEvent.set(null);
-            if (barometerRegistered || sensorManager == null || destroying.get() || watchSensorsPaused) {
-                return;
-            }
-            Sensor pressure = sensorManager.getDefaultSensor(Sensor.TYPE_PRESSURE);
-            if (pressure == null) {
-                return;
-            }
-            try {
-                // 40,000 us = 25 Hz (empirically verified icp101xx minDelayUs, 0.010 mA)
-                boolean ok = sensorManager.registerListener(barometerListener, pressure, 40_000);
-                barometerRegistered = ok;
-                if (ok) {
-                    Log.i(TAG, "Barometer door sentinel started (25 Hz)");
+            if (!barometerRegistered && sensorManager != null && !destroying.get() && !watchSensorsPaused) {
+                Sensor pressure = sensorManager.getDefaultSensor(Sensor.TYPE_PRESSURE);
+                if (pressure != null) {
+                    Handler handler = ensureSensorHandler();
+                    if (handler != null) {
+                        try {
+                            // 40,000 us = 25 Hz (empirically verified icp101xx minDelayUs, 0.010 mA)
+                            boolean ok = sensorManager.registerListener(
+                                    barometerListener, pressure, 40_000, handler);
+                            barometerRegistered = ok;
+                            if (ok) {
+                                Log.i(TAG, "Barometer door sentinel started (25 Hz)");
+                            }
+                        } catch (Exception e) {
+                            Log.w(TAG, "Barometer register error: " + e.getMessage());
+                        }
+                    }
                 }
-            } catch (Exception e) {
-                Log.w(TAG, "Barometer register error: " + e.getMessage());
             }
         }
+        refreshSensorLiveSnapshot();
     }
 
-    private void stopBarometerMonitor() {
+    void stopBarometerMonitor() {
         synchronized (barometerLock) {
             pendingDoorEvent.set(null);
             barometerDoorDetector.reset();
-            if (!barometerRegistered) {
-                return;
-            }
-            barometerRegistered = false;
-            if (sensorManager != null) {
-                try {
-                    sensorManager.unregisterListener(barometerListener);
-                } catch (Exception ignored) {}
+            if (barometerRegistered) {
+                barometerRegistered = false;
+                if (sensorManager != null) {
+                    try {
+                        sensorManager.unregisterListener(barometerListener);
+                    } catch (Exception ignored) {}
+                }
             }
         }
+        refreshSensorLiveSnapshot();
     }
 
     void onBarometerSample(float pressureHpa, long nowMs) {
         if (!doorSentinelEnabled || !connected || !running.get()) return;
         BarometerDoorDetector.Event evt = barometerDoorDetector.onSampleHpa(pressureHpa, nowMs);
+        refreshSensorLiveSnapshot();
         if (evt != null) {
             pendingDoorEvent.set(evt);
             Log.i(TAG, "Barometer door pulse: kind=" + evt.kind + " delta=" + evt.deltaDeciPa + "dPa");
