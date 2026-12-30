@@ -76,22 +76,6 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
     private boolean pairingInFlight = false;
     private boolean lastUsbDataConnected = false;
 
-    static boolean shouldAutoEnterUsb(Mode mode) {
-        return WatchPolicy.shouldAutoEnterUsb(mode);
-    }
-
-    static boolean shouldKeepScreenOnOnCreate(boolean usbPlugged, boolean keepScreenOnPref) {
-        return WatchPolicy.shouldKeepScreenOnOnCreate(usbPlugged, keepScreenOnPref);
-    }
-
-    static Mode parseSavedMode(String modeName, Mode fallback) {
-        return WatchPolicy.parseSavedMode(modeName, fallback);
-    }
-
-    static float parseSavedMicGain(float savedGain) {
-        return WatchPolicy.parseSavedMicGain(savedGain);
-    }
-
     private final Runnable delayedUsbCheck = () -> {
         boolean usbPlugged = isUsbPlugged();
         if (modePickerView != null) {

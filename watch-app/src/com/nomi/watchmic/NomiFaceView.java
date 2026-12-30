@@ -509,14 +509,6 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
         wakeUp();
     }
 
-    public void showGestureHint(long durationMs) {
-        if (durationMs <= 0L) return;
-        long now = SystemClock.uptimeMillis();
-        this.gestureHintStartTime = now;
-        this.gestureHintExpireTime = now + durationMs;
-        wakeUp();
-    }
-
     public void scheduleOnboardingGestureHint(long durationMs) {
         if (durationMs <= 0L) return;
         this.pendingOnboardingHintMs = durationMs;

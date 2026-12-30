@@ -361,11 +361,6 @@ public class AudioBridgeService extends Service {
         return hasWifiPsk();
     }
 
-    public String getWifiPskFingerprint() {
-        String fp = WifiCrypto.keyFingerprint(wifiPsk);
-        return fp.isEmpty() ? "unpaired" : fp;
-    }
-
     public String getWifiKeyIdHex() {
         return WifiCrypto.keyFingerprint(wifiPsk);
     }
@@ -2325,25 +2320,6 @@ public class AudioBridgeService extends Service {
 
     int getBatteryPercent() {
         return cachedBatteryPct;
-    }
-
-    static int parseAdvertisedUplinkPort(String msg, int defaultPort) {
-        if (msg == null || !msg.startsWith(Protocol.DISCOVER_PC_PREFIX)) {
-            return defaultPort;
-        }
-        String rest = msg.substring(Protocol.DISCOVER_PC_PREFIX.length()).trim();
-        int colon = rest.indexOf(':');
-        String portToken = (colon >= 0) ? rest.substring(0, colon).trim() : rest;
-        if (portToken.isEmpty()) {
-            return defaultPort;
-        }
-        try {
-            int port = Integer.parseInt(portToken);
-            if (port >= 1024 && port <= 65535) {
-                return port;
-            }
-        } catch (NumberFormatException ignored) {}
-        return defaultPort;
     }
 
     public static String resolveLocalIpv4Address() {
