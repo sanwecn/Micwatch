@@ -1128,6 +1128,7 @@ public:
         in.wifiConnected = wifiConnected_.load();
         in.wifiDuplexActive = wifiDuplexActive_.load();
         in.btConnected = btConnected_.load();
+        in.wifiPaired = st.wifiPaired;
         in.mode = mode_.load();
         in.adbReachable = st.adbReachable;
         in.adbMissing = st.adbMissing;

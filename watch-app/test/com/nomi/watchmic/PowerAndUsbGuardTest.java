@@ -39,6 +39,7 @@ public class PowerAndUsbGuardTest {
 
     public static void main(String[] args) throws Exception {
         testUsbAutoSwitchOnlyWhenIdle();
+        testWifiPairingPromptPolicy();
         testResumeFaceAnimationPolicy();
         testKeepScreenOnOnCreatePolicy();
         testSavedPreferencesAndMicGainClamping();
@@ -77,6 +78,24 @@ public class PowerAndUsbGuardTest {
         assertTrue(!WatchPolicy.shouldAutoEnterUsb(Mode.USB),
                 "USB auto-switch must not re-enter when already in Mode.USB");
         System.out.println("PASS testUsbAutoSwitchOnlyWhenIdle");
+    }
+
+    private static void testWifiPairingPromptPolicy() {
+        assertTrue(WatchPolicy.shouldPromptWifiPairing(Mode.WIFI, false),
+                "Unpaired Mode.WIFI must prompt pairing keypad");
+        assertTrue(WatchPolicy.shouldPromptWifiPairing(Mode.WIFI_MIC, false),
+                "Unpaired Mode.WIFI_MIC must prompt pairing keypad");
+        assertTrue(!WatchPolicy.shouldPromptWifiPairing(Mode.WIFI, true),
+                "Paired Mode.WIFI must not prompt pairing keypad");
+        assertTrue(!WatchPolicy.shouldPromptWifiPairing(Mode.WIFI_MIC, true),
+                "Paired Mode.WIFI_MIC must not prompt pairing keypad");
+        assertTrue(!WatchPolicy.shouldPromptWifiPairing(Mode.USB, false),
+                "Mode.USB must not prompt Wi-Fi pairing keypad");
+        assertTrue(!WatchPolicy.shouldPromptWifiPairing(Mode.BLUETOOTH, false),
+                "Mode.BLUETOOTH must not prompt Wi-Fi pairing keypad");
+        assertTrue(!WatchPolicy.shouldPromptWifiPairing(Mode.NONE, false),
+                "Mode.NONE must not prompt Wi-Fi pairing keypad");
+        System.out.println("PASS testWifiPairingPromptPolicy");
     }
 
     private static void testResumeFaceAnimationPolicy() {

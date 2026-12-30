@@ -28,6 +28,11 @@ import android.view.View;
 import android.view.WindowManager;
 import android.widget.FrameLayout;
 
+import java.util.Arrays;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
+
 public class MainActivity extends Activity implements AudioBridgeService.BridgeCallback {
 
     private static final int REQ_RECORD_AUDIO = 101;
@@ -46,6 +51,7 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
     private FrameLayout root;
     private ModePickerView modePickerView;
     private NomiFaceView nomiFaceView;
+    private WifiPairingView wifiPairingView;
     private RecoveryOverlayView recoveryOverlayView;
 
     private AudioBridgeService bridgeService;
@@ -53,6 +59,7 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
     private Skin activeSkin = Skin.NOMI;
     private Mode activeMode = Mode.NONE;
     private Mode pendingModeAfterPermission = Mode.NONE;
+    private Mode pendingWifiModeAfterPairing = Mode.NONE;
     private boolean keepScreenOnPref = false;
     private boolean gestureHintShown = false;
     private boolean recreatingForWindowFlag = false;
@@ -61,6 +68,12 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
     private Vibrator vibrator;
     private float crownAccum = 0f;
     private final Handler uiHandler = new Handler(Looper.getMainLooper());
+    private final ExecutorService pairingExecutor = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "WifiPairDerive");
+        t.setDaemon(true);
+        return t;
+    });
+    private boolean pairingInFlight = false;
     private boolean lastUsbDataConnected = false;
 
     static boolean shouldAutoEnterUsb(Mode mode) {
@@ -104,6 +117,15 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
             bridgeService.setMicGain(savedGain);
             if (modePickerView != null) {
                 modePickerView.setWifiPaired(bridgeService.isWifiPaired(), bridgeService.getWifiKeyIdHex());
+            }
+            if (isWifiPairingVisible() && bridgeService.isWifiPaired()) {
+                Mode target = pendingWifiModeAfterPairing;
+                pendingWifiModeAfterPairing = Mode.NONE;
+                hideWifiPairingUi();
+                if (target != Mode.NONE) {
+                    enterMode(target);
+                    return;
+                }
             }
 
             BridgeError existingError = bridgeService.getActiveError();
@@ -266,6 +288,29 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
         }
 
         nomiFaceView = createNomiFaceView();
+        wifiPairingView = new WifiPairingView(this);
+        wifiPairingView.setVisibility(View.GONE);
+        wifiPairingView.setListener(new WifiPairingView.Listener() {
+            @Override
+            public void onPairingCodeSubmitted(char[] codeDigits) {
+                handleWifiPairingCodeSubmitted(codeDigits);
+            }
+
+            @Override
+            public void onSwitchToUsb() {
+                vibrateOneShot(22, 150);
+                pendingWifiModeAfterPairing = Mode.NONE;
+                hideWifiPairingUi();
+                enterMode(Mode.USB);
+            }
+
+            @Override
+            public void onCancel() {
+                vibrateOneShot(22, 140);
+                pendingWifiModeAfterPairing = Mode.NONE;
+                showModePickerUi();
+            }
+        });
         recoveryOverlayView = new RecoveryOverlayView(this);
         recoveryOverlayView.setVisibility(View.GONE);
         recoveryOverlayView.setListener(new RecoveryOverlayView.Listener() {
@@ -284,6 +329,7 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
 
         root.addView(modePickerView);
         root.addView(nomiFaceView);
+        root.addView(wifiPairingView);
         root.addView(recoveryOverlayView);
         setContentView(root);
 
@@ -400,7 +446,7 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
             enterMode(m);
             return;
         }
-        if (isRecoveryOverlayVisible()) {
+        if (isRecoveryOverlayVisible() || isWifiPairingVisible()) {
             if (nomiFaceView != null) {
                 nomiFaceView.stopAnimation();
                 nomiFaceView.setVisibility(View.GONE);
@@ -434,6 +480,8 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
     @Override
     protected void onDestroy() {
         uiHandler.removeCallbacks(delayedUsbCheck);
+        pairingExecutor.shutdownNow();
+        pairingInFlight = false;
         try { unregisterReceiver(powerReceiver); } catch (Exception ignored) {}
         if (serviceBound) {
             if (bridgeService != null) {
@@ -503,6 +551,17 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
             return;
         }
         pendingModeAfterPermission = Mode.NONE;
+        boolean wifiPaired = bridgeService != null && bridgeService.isWifiPaired();
+        if (WatchPolicy.shouldPromptWifiPairing(mode, wifiPaired)) {
+            pendingWifiModeAfterPairing = mode;
+            if (modePickerView != null) {
+                modePickerView.setFocusedMode(mode);
+            }
+            vibrateOneShot(20, 140);
+            showWifiPairingUi();
+            return;
+        }
+        pendingWifiModeAfterPairing = Mode.NONE;
         suppressAutoUsb = false;
         boolean startingFresh = (activeMode == Mode.NONE);
         activeMode = mode;
@@ -518,6 +577,7 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
         vibrateOneShot(22, 150);
 
         hideRecoveryOverlay();
+        hideWifiPairingUi();
         modePickerView.setVisibility(View.GONE);
         nomiFaceView.setSkin(activeSkin);
         nomiFaceView.setMode(mode);
@@ -546,9 +606,95 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
 
     private void showModePickerUi() {
         hideRecoveryOverlay();
+        hideWifiPairingUi();
         nomiFaceView.stopAnimation();
         nomiFaceView.setVisibility(View.GONE);
         modePickerView.setVisibility(View.VISIBLE);
+    }
+
+    private boolean isWifiPairingVisible() {
+        return wifiPairingView != null && wifiPairingView.getVisibility() == View.VISIBLE;
+    }
+
+    private void showWifiPairingUi() {
+        hideRecoveryOverlay();
+        if (nomiFaceView != null) {
+            nomiFaceView.stopAnimation();
+            nomiFaceView.setVisibility(View.GONE);
+        }
+        if (modePickerView != null) {
+            modePickerView.setVisibility(View.GONE);
+        }
+        if (wifiPairingView != null) {
+            wifiPairingView.reset();
+            wifiPairingView.setVisibility(View.VISIBLE);
+        }
+    }
+
+    private void hideWifiPairingUi() {
+        if (wifiPairingView != null) {
+            wifiPairingView.clearDigits();
+            wifiPairingView.setVisibility(View.GONE);
+        }
+    }
+
+    private void handleWifiPairingCodeSubmitted(char[] codeDigits) {
+        if (pairingInFlight) {
+            return;
+        }
+        if (codeDigits == null || codeDigits.length < WifiPairingView.CODE_LENGTH) {
+            if (wifiPairingView != null) {
+                wifiPairingView.showValidationError("请输入 6 位配对码");
+            }
+            return;
+        }
+        final AudioBridgeService svc = bridgeService;
+        if (svc == null) {
+            if (wifiPairingView != null) {
+                wifiPairingView.showValidationError("服务未就绪，请重试");
+            }
+            return;
+        }
+        final char[] codeCopy = Arrays.copyOf(codeDigits, codeDigits.length);
+        final Mode targetMode = (pendingWifiModeAfterPairing != Mode.NONE) ? pendingWifiModeAfterPairing : Mode.WIFI;
+        pairingInFlight = true;
+        if (wifiPairingView != null) {
+            wifiPairingView.setBusy(true);
+        }
+        vibrateOneShot(18, 135);
+        try {
+            pairingExecutor.execute(() -> {
+                boolean ok = false;
+                try {
+                    ok = svc.setWifiPairingCode(new String(codeCopy));
+                } finally {
+                    Arrays.fill(codeCopy, '\0');
+                }
+                final boolean pairedOk = ok;
+                runOnUiThread(() -> {
+                    pairingInFlight = false;
+                    if (isFinishing() || isDestroyed()) return;
+                    if (pairedOk) {
+                        if (isWifiPairingVisible()) {
+                            Mode enterTarget = (pendingWifiModeAfterPairing != Mode.NONE)
+                                    ? pendingWifiModeAfterPairing
+                                    : targetMode;
+                            pendingWifiModeAfterPairing = Mode.NONE;
+                            hideWifiPairingUi();
+                            enterMode(enterTarget);
+                        }
+                    } else if (wifiPairingView != null) {
+                        wifiPairingView.showValidationError("配对码无效，请重试");
+                    }
+                });
+            });
+        } catch (RejectedExecutionException e) {
+            Arrays.fill(codeCopy, '\0');
+            pairingInFlight = false;
+            if (wifiPairingView != null && !isFinishing() && !isDestroyed()) {
+                wifiPairingView.showValidationError("配对已取消，请重试");
+            }
+        }
     }
 
     private boolean isRecoveryOverlayVisible() {
@@ -557,6 +703,7 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
 
     private void showRecoveryOverlay(BridgeError error, boolean recoverable) {
         if (error == null) return;
+        hideWifiPairingUi();
         if (nomiFaceView != null) {
             nomiFaceView.stopAnimation();
             nomiFaceView.setVisibility(View.GONE);
@@ -640,6 +787,10 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
             recoveryOverlayView.moveFocus(step);
             return;
         }
+        if (isWifiPairingVisible()) {
+            wifiPairingView.moveFocus(step);
+            return;
+        }
         if (activeMode == Mode.NONE) {
             modePickerView.moveFocus(step);
             return;
@@ -667,6 +818,8 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
                 || keyCode == KeyEvent.KEYCODE_STEM_3) {
             if (isRecoveryOverlayVisible()) {
                 recoveryOverlayView.triggerFocusedAction();
+            } else if (isWifiPairingVisible()) {
+                wifiPairingView.activateFocusedItem();
             } else if (activeMode == Mode.NONE) {
                 modePickerView.activateFocusedItem();
             } else {
@@ -678,6 +831,11 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
             if (isRecoveryOverlayVisible()) {
                 pendingModeAfterPermission = Mode.NONE;
                 returnToModePicker();
+                return true;
+            }
+            if (isWifiPairingVisible()) {
+                pendingWifiModeAfterPairing = Mode.NONE;
+                showModePickerUi();
                 return true;
             }
             if (activeMode != Mode.NONE) {
@@ -793,6 +951,12 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
                 String banner = shortId.isEmpty() ? "密钥已同步" : ("密钥已同步 " + shortId);
                 nomiFaceView.showStatusBanner(banner);
                 vibrateOneShot(24, 180);
+            }
+            if (paired && isWifiPairingVisible() && pendingWifiModeAfterPairing != Mode.NONE) {
+                Mode target = pendingWifiModeAfterPairing;
+                pendingWifiModeAfterPairing = Mode.NONE;
+                hideWifiPairingUi();
+                enterMode(target);
             }
         });
     }

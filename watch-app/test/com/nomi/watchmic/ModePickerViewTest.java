@@ -209,6 +209,8 @@ public class ModePickerViewTest {
                 gestureFooter.getText().toString().contains("表冠"));
         assertTrue("wifiUnpairView minHeight >= 38dp (76px at 2.0x)", unpairView.getMinHeight() >= 76);
         assertEquals("wifiUnpairView enables END ellipsize", TextUtils.TruncateAt.END, unpairView.getEllipsize());
+        assertTrue("WIFI card shows 需配对 badge when unpaired", view.isWifiPairBadgeVisible(Mode.WIFI));
+        assertTrue("WIFI_MIC card shows 需配对 badge when unpaired", view.isWifiPairBadgeVisible(Mode.WIFI_MIC));
 
         // When unpaired, crown focus MUST NOT reach FOCUS_WIFI_UNPAIR
         view.setFocusedMode(Mode.BLUETOOTH);
@@ -217,8 +219,14 @@ public class ModePickerViewTest {
         assertEquals("unpaired crown focus skips FOCUS_WIFI_UNPAIR",
                 ModePickerView.FOCUS_KEEP_SCREEN_ON, view.getFocusedIndex());
 
-        // Set paired -> label shows short key fingerprint and focus can reach FOCUS_WIFI_UNPAIR
+        // Activating while unpaired does not fire unpair callback
+        view.activateFocusedItem();
+        assertEquals("unpaired activation does not invoke unpair", 0, unpairCalls[0]);
+
+        // Set paired -> label shows short key fingerprint, hides 需配对 badges, and focus can reach FOCUS_WIFI_UNPAIR
         view.setWifiPaired(true, "630DCD29");
+        assertTrue("WIFI card hides 需配对 badge when paired", !view.isWifiPairBadgeVisible(Mode.WIFI));
+        assertTrue("WIFI_MIC card hides 需配对 badge when paired", !view.isWifiPairBadgeVisible(Mode.WIFI_MIC));
         assertEquals("paired status label includes keyId", "Wi-Fi 密钥 630DCD29 · 取消配对",
                 unpairView.getText().toString());
         view.moveFocus(1); // index 6: wifiUnpair
