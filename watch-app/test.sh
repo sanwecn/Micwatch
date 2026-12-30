@@ -8,6 +8,13 @@ UI_OUT_DIR="$SCRIPT_DIR/build/test-classes-ui"
 rm -rf "$SERVICE_OUT_DIR" "$UI_OUT_DIR"
 mkdir -p "$SERVICE_OUT_DIR" "$UI_OUT_DIR"
 
+JAVAC_XLINT="-Xlint:all,-options"
+JAVAC_LINT_HELP="$(javac --help-lint 2>&1 || true)"
+if [[ "$JAVAC_LINT_HELP" == *"this-escape"* ]]; then
+    JAVAC_XLINT="${JAVAC_XLINT},-this-escape"
+fi
+JAVAC_FLAGS=(--release 8 -encoding UTF-8 "$JAVAC_XLINT" -Werror)
+
 # ==================== PHASE 1: Service & Policy JVM Tests ====================
 SERVICE_FILES=()
 while IFS= read -r file; do
@@ -53,7 +60,7 @@ for test_name in "${SERVICE_TESTS[@]}"; do
 done
 
 echo "[1/23] Compiling watch-app service & policy JVM tests (JDK --release 8)..."
-javac --release 8 -encoding UTF-8 -d "$SERVICE_OUT_DIR" "${SERVICE_FILES[@]}"
+javac "${JAVAC_FLAGS[@]}" -d "$SERVICE_OUT_DIR" "${SERVICE_FILES[@]}"
 
 STEP=2
 for test_name in "${SERVICE_TESTS[@]}"; do
@@ -97,7 +104,7 @@ for test_name in "${UI_TESTS[@]}"; do
 done
 
 echo "[$STEP/23] Compiling watch-app UI & geometry JVM tests (JDK --release 8)..."
-javac --release 8 -encoding UTF-8 -d "$UI_OUT_DIR" "${UI_FILES[@]}"
+javac "${JAVAC_FLAGS[@]}" -d "$UI_OUT_DIR" "${UI_FILES[@]}"
 STEP=$((STEP + 1))
 
 for test_name in "${UI_TESTS[@]}"; do

@@ -59,6 +59,8 @@ powershell -ExecutionPolicy Bypass -File pc-companion-native/build.ps1
 
 ### 3. Watch App Standalone JVM Unit Tests (No Android SDK Required)
 
+Both `watch-app/test.sh` and `watch-app/test.ps1` compile with `-Xlint:all,-options` (appending `,-this-escape` when supported by `javac`) and `-Werror`, failing on `javac` warnings.
+
 Linux / macOS:
 
 ```bash
@@ -73,7 +75,7 @@ powershell -ExecutionPolicy Bypass -File watch-app/test.ps1
 
 ### 4. Watch App APK (`watch-app/build/NomiWatchMic.apk`)
 
-Requires JDK 17+ (`javac --release 8`, `jar`, `keytool`) and Android SDK (`platforms/android-28` and `build-tools`).
+Requires JDK 17+ (`javac --release 8`, `jar`, `keytool`) and Android SDK (`platforms/android-28` and `build-tools`). `watch-app/build.ps1` compiles with `-Xlint:all,-options` (appending `,-this-escape` when supported by `javac`) and `-Werror`, failing on `javac` warnings.
 
 - **Local debug build** (signs with local `watch-app/debug.keystore`, generated automatically if absent):
   ```powershell
