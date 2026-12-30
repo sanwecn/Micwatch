@@ -52,11 +52,20 @@ public final class Protocol {
     public static final int ACOUSTIC_CMD_START_RIR_SWEEP = 0x01;
     public static final int ACOUSTIC_CMD_SET_DOOR_SENTINEL = 0x03;
     public static final int ACOUSTIC_CMD_SET_SENSOR_LIVE = 0x04;
+    public static final int ACOUSTIC_CMD_SET_PRESENCE_WAKE = 0x05;
+
+    public static final int DOOR_SENSITIVITY_MEDIUM = 0x00; // 3.2 Pa (default, wire-compatible with arg1=0)
+    public static final int DOOR_SENSITIVITY_LOW = 0x01;    // 5.0 Pa
+    public static final int DOOR_SENSITIVITY_HIGH = 0x02;   // 2.0 Pa
 
     public static final byte SENSOR_LIVE_VERSION = 0x01;
     public static final int SENSOR_LIVE_PAYLOAD_LEN = 12;
     public static final int SENSOR_LIVE_HAS_LIGHT = 0x01;
     public static final int SENSOR_LIVE_HAS_BARO = 0x02;
+    public static final int SENSOR_LIVE_CAP_KNOWN = 0x04;
+    public static final int SENSOR_LIVE_HW_HAS_LIGHT = 0x08;
+    public static final int SENSOR_LIVE_HW_HAS_PRESSURE = 0x10;
+    public static final int SENSOR_LIVE_PAUSED_ON_WATCH = 0x20;
 
     public static final byte TELEMETRY_VERSION = 0x01;
     public static final int TELEMETRY_PAYLOAD_LEN = 24;
@@ -65,6 +74,9 @@ public final class Protocol {
     public static final int TELEMETRY_FLAG_LOW_LATENCY_TRACK = 0x04;
     public static final int TELEMETRY_FLAG_ECHO_SUPPRESSED = 0x08;
     public static final int TELEMETRY_FLAG_PRESENCE_LIGHT_ACTIVE = 0x10;
+    public static final int TELEMETRY_FLAG_HAS_LIGHT = 0x20;
+    public static final int TELEMETRY_FLAG_HAS_PRESSURE = 0x40;
+    public static final int TELEMETRY_FLAG_PAUSED_ON_WATCH = 0x80;
 
     public static final byte FLAG_MUTED = 0x01;
     public static final byte FLAG_DUPLEX = 0x02;

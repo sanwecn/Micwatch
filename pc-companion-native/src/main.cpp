@@ -133,7 +133,11 @@ enum ControlIds : int {
     ID_TRAY_LAB_DOOR_BOSS = 212,
     ID_TRAY_LAB_ROOM_EQ = 214,
     ID_TRAY_LAB_ROOM_CAL = 215,
-    ID_TRAY_LAB_TEST_ALERT = 216
+    ID_TRAY_LAB_TEST_ALERT = 216,
+    ID_TRAY_LAB_DOOR_SENS_LOW = 217,
+    ID_TRAY_LAB_DOOR_SENS_MED = 218,
+    ID_TRAY_LAB_DOOR_SENS_HIGH = 219,
+    ID_TRAY_LAB_DOOR_DRY_RUN = 220
 };
 
 template <typename Fn> Fn getProcAddressTyped(HMODULE mod, const char* name) {
@@ -1002,7 +1006,10 @@ struct AppState {
     nomi::DeskAlertPipeServer deskAlertServer;
 };
 
-void executeDoorSentinelSystemAction(nomi::DoorSentinelDecision decision) {
+void executeDoorSentinelSystemAction(nomi::DoorSentinelDecision decision, bool dryRun = false) {
+    if (!nomi::shouldExecuteDoorSentinelSystemAction(decision, dryRun)) {
+        return;
+    }
     if (decision == nomi::DoorSentinelDecision::TriggerMediaPlayPause) {
         INPUT inputs[2]{};
         inputs[0].type = INPUT_KEYBOARD;
@@ -1287,7 +1294,7 @@ void applyConfigToEngine(AppState& app) {
     app.engine.setRoomEqConfig(app.config.roomEqEnabled, app.config.roomEqGainsDb);
     app.doorSentinelPolicy.setEnabled(app.config.doorSentinel);
     app.doorSentinelPolicy.setAction(app.config.doorSentinelAction);
-    app.engine.setDoorSentinelEnabled(app.config.doorSentinel);
+    app.engine.setDoorSentinelConfig(app.config.doorSentinel, app.config.doorSentinelSensitivity);
     applyWifiConfigToEngine(app);
 }
 
@@ -1329,6 +1336,11 @@ nomi::SensorPanelConfig currentSensorPanelConfig(const AppState& app) {
 void syncSensorLiveStreamState(AppState& app) {
     const bool visible = !app.quitting && app.uiVisible && app.hwnd && (IsIconic(app.hwnd) == FALSE);
     const bool wantLive = visible && (app.config.presenceWake || app.config.doorSentinel);
+    if (!app.lastStatus.connected) {
+        app.lastSensorStreamSent = false;
+        app.engine.setSensorLiveStreamEnabled(wantLive);
+        return;
+    }
     if (wantLive != app.lastSensorStreamSent) {
         app.lastSensorStreamSent = wantLive;
         app.engine.setSensorLiveStreamEnabled(wantLive);
@@ -2247,10 +2259,18 @@ void syncUiFromStatus(AppState& app, bool invalidateIfVisible) {
         app.lastSyncedHeaderStatus = st;
         app.hasSyncedHeaderStatus = true;
     }
+    const bool prevConnected = app.lastStatus.connected;
     if (st.connected && !st.transport.empty()) {
         app.lastConnectedTransport = st.transport;
     }
     app.lastStatus = st;
+    if (prevConnected != st.connected) {
+        if (!st.connected) {
+            app.lastSensorStreamSent = false;
+            app.lastSensorLive = nomi::SensorLiveSnapshot{};
+        }
+        syncSensorLiveStreamState(app);
+    }
 
     // Tray alerts & 4-state icon sync (#52 + #60)
     nomi::TrayAlertDecision decision = app.alertPolicy.update(st);
@@ -2716,9 +2736,15 @@ void drawSensorTelemetryCard(HDC hdc, AppState& app) {
 
         drawTrackFill(trackX, ty, trackW, trackH, theme.meterTrack, true);
 
+        const nomi::SensorRowState lightState = nomi::resolveSensorRowState(
+            connected, snap.lightValid, snap.capabilitiesKnown, snap.lightSupported, snap.pausedOnWatch);
         std::wstring readout = nomi::tr(nomi::StrId::SensorWaiting);
         nomi::ColorRgb valCol = theme.subText;
-        if (connected && snap.lightValid) {
+        if (lightState == nomi::SensorRowState::PausedOnWatch) {
+            readout = nomi::tr(nomi::StrId::SensorPausedOnWatch);
+        } else if (lightState == nomi::SensorRowState::Unsupported) {
+            readout = nomi::tr(nomi::StrId::SensorUnsupported);
+        } else if (lightState == nomi::SensorRowState::Live) {
             auto luxToNorm = [](uint16_t lx) -> float {
                 return std::clamp(static_cast<float>(std::log10(1.0 + static_cast<double>(lx)) / 3.0), 0.0f, 1.0f);
             };
@@ -2751,9 +2777,15 @@ void drawSensorTelemetryCard(HDC hdc, AppState& app) {
         const int midX = trackX + trackW / 2;
         drawTick(midX, ty - 1, ty + trackH + 1, theme.borderControl, 1);
 
+        const nomi::SensorRowState baroState = nomi::resolveSensorRowState(
+            connected, snap.baroValid, snap.capabilitiesKnown, snap.baroSupported, snap.pausedOnWatch);
         std::wstring readout = nomi::tr(nomi::StrId::SensorWaiting);
         nomi::ColorRgb valCol = theme.subText;
-        if (connected && snap.baroValid) {
+        if (baroState == nomi::SensorRowState::PausedOnWatch) {
+            readout = nomi::tr(nomi::StrId::SensorPausedOnWatch);
+        } else if (baroState == nomi::SensorRowState::Unsupported) {
+            readout = nomi::tr(nomi::StrId::SensorUnsupported);
+        } else if (baroState == nomi::SensorRowState::Live) {
             constexpr float kFullScalePa = 10.0f;
             float norm = std::clamp(snap.baroDeltaPa / kFullScalePa, -1.0f, 1.0f);
             float thNorm = std::clamp(snap.baroThresholdPa / kFullScalePa, 0.05f, 0.95f);
@@ -4211,6 +4243,18 @@ void showTrayMenu(AppState& app) {
                 MF_STRING |
                     (app.config.doorSentinelAction == nomi::DoorSentinelAction::BossKeyMinimizeAll ? MF_CHECKED : 0),
                 ID_TRAY_LAB_DOOR_BOSS, nomi::tr(nomi::StrId::TrayLabDoorActionBossKey));
+    AppendMenuW(labMenu,
+                MF_STRING | (app.config.doorSentinelSensitivity == nomi::DoorSentinelSensitivity::Low ? MF_CHECKED : 0),
+                ID_TRAY_LAB_DOOR_SENS_LOW, nomi::tr(nomi::StrId::TrayLabDoorSensLow));
+    AppendMenuW(labMenu,
+                MF_STRING |
+                    (app.config.doorSentinelSensitivity == nomi::DoorSentinelSensitivity::Medium ? MF_CHECKED : 0),
+                ID_TRAY_LAB_DOOR_SENS_MED, nomi::tr(nomi::StrId::TrayLabDoorSensMed));
+    AppendMenuW(labMenu,
+                MF_STRING |
+                    (app.config.doorSentinelSensitivity == nomi::DoorSentinelSensitivity::High ? MF_CHECKED : 0),
+                ID_TRAY_LAB_DOOR_SENS_HIGH, nomi::tr(nomi::StrId::TrayLabDoorSensHigh));
+    AppendMenuW(labMenu, MF_STRING, ID_TRAY_LAB_DOOR_DRY_RUN, nomi::tr(nomi::StrId::TrayLabDoorDryRun));
     AppendMenuW(labMenu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(labMenu, MF_STRING | (app.config.roomEqEnabled ? MF_CHECKED : 0), ID_TRAY_LAB_ROOM_EQ,
                 nomi::tr(nomi::StrId::TrayLabRoomEqEnabled));
@@ -5072,7 +5116,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         case ID_TRAY_LAB_DOOR_SENTINEL:
             app->config.doorSentinel = !app->config.doorSentinel;
             app->doorSentinelPolicy.setEnabled(app->config.doorSentinel);
-            app->engine.setDoorSentinelEnabled(app->config.doorSentinel);
+            app->engine.setDoorSentinelConfig(app->config.doorSentinel, app->config.doorSentinelSensitivity);
             saveConfig(*app);
             applyAdaptiveLayout(*app, true);
             syncSensorLiveStreamState(*app);
@@ -5095,6 +5139,44 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             app->doorSentinelPolicy.setAction(app->config.doorSentinelAction);
             saveConfig(*app);
             break;
+
+        case ID_TRAY_LAB_DOOR_SENS_LOW:
+            app->config.doorSentinelSensitivity = nomi::DoorSentinelSensitivity::Low;
+            app->engine.setDoorSentinelConfig(app->config.doorSentinel, app->config.doorSentinelSensitivity);
+            saveConfig(*app);
+            break;
+
+        case ID_TRAY_LAB_DOOR_SENS_MED:
+            app->config.doorSentinelSensitivity = nomi::DoorSentinelSensitivity::Medium;
+            app->engine.setDoorSentinelConfig(app->config.doorSentinel, app->config.doorSentinelSensitivity);
+            saveConfig(*app);
+            break;
+
+        case ID_TRAY_LAB_DOOR_SENS_HIGH:
+            app->config.doorSentinelSensitivity = nomi::DoorSentinelSensitivity::High;
+            app->engine.setDoorSentinelConfig(app->config.doorSentinel, app->config.doorSentinelSensitivity);
+            saveConfig(*app);
+            break;
+
+        case ID_TRAY_LAB_DOOR_DRY_RUN: {
+            const float threshPa = nomi::doorSentinelSensitivityThresholdPa(app->config.doorSentinelSensitivity);
+            nomi::DoorPressureEvent simEv{};
+            simEv.version = nomi::DOOR_EVENT_VERSION;
+            simEv.kind = nomi::DOOR_KIND_OPEN_DROP;
+            simEv.deltaDeciPa = static_cast<int16_t>(-static_cast<int>(std::lround(threshPa * 10.0f)) - 8);
+            simEv.noiseDeciPa = 6;
+            simEv.durationMs = 240;
+            const std::wstring deltaStr = nomi::formatDoorPressureDelta(simEv.deltaDeciPa);
+            app->engine.diagnosticsPtr()->record(nomi::DiagSeverity::Info, L"DOOR", L"DOOR_DRY_RUN",
+                                                 L"delta=" + deltaStr + L" action_suppressed=1");
+            // Never invoke SendInput during dry-run previews
+            executeDoorSentinelSystemAction(nomi::DoorSentinelDecision::TriggerBossKeyMinimizeAll, true);
+            wchar_t body[160]{};
+            swprintf_s(body, nomi::tr(nomi::StrId::BalloonDoorDryRunBodyFmt), deltaStr.c_str());
+            showTrayWarningBalloon(*app, nomi::tr(nomi::StrId::BalloonDoorDryRunTitle), body);
+            app->engine.sendDeskAlert(nomi::DESK_ALERT_DOOR, nomi::formatDoorWatchBannerUtf8(simEv, true));
+            break;
+        }
 
         case ID_TRAY_LAB_ROOM_EQ:
             app->config.roomEqEnabled = !app->config.roomEqEnabled;

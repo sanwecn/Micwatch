@@ -199,6 +199,10 @@ private:
 
 struct SensorVisualKey {
     bool connected = false;
+    bool capabilitiesKnown = false;
+    bool lightSupported = true;
+    bool baroSupported = true;
+    bool pausedOnWatch = false;
     bool lightValid = false;
     uint16_t curLux = 0;
     uint16_t baseLux = 0;
@@ -215,10 +219,14 @@ inline SensorVisualKey computeSensorVisualKey(bool connected, const SensorLiveSn
                                               uint64_t /*nowMs*/ = 0) noexcept {
     SensorVisualKey k{};
     k.connected = connected;
-    k.lightValid = connected && snap.lightValid;
+    k.capabilitiesKnown = connected && snap.capabilitiesKnown;
+    k.lightSupported = !k.capabilitiesKnown || snap.lightSupported;
+    k.baroSupported = !k.capabilitiesKnown || snap.baroSupported;
+    k.pausedOnWatch = k.capabilitiesKnown && snap.pausedOnWatch;
+    k.lightValid = connected && !k.pausedOnWatch && k.lightSupported && snap.lightValid;
     k.curLux = k.lightValid ? snap.currentLux : 0;
     k.baseLux = k.lightValid ? snap.baselineLux : 0;
-    k.baroValid = connected && snap.baroValid;
+    k.baroValid = connected && !k.pausedOnWatch && k.baroSupported && snap.baroValid;
     // Quantize barometer delta to 0.2 Pa steps so sub-noise 0.1 Pa flicker does not repaint at 8 Hz
     k.baroDeltaDeciPa = k.baroValid ? (static_cast<int>(std::lround(snap.baroDeltaPa * 5.0f)) * 2) : 0;
     k.baroThreshDeciPa = k.baroValid ? static_cast<int>(std::lround(snap.baroThresholdPa * 10.0f)) : 0;

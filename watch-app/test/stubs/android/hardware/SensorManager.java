@@ -11,15 +11,20 @@ public class SensorManager {
 
     public Sensor lightWakeSensor;
     public Sensor lightNonWakeSensor;
+    public Sensor pressureSensor;
+    public Sensor lastRegisteredSensor;
     public final List<SensorEventListener> registeredListeners = new ArrayList<>();
     public int registerCalls = 0;
     public int unregisterCalls = 0;
 
     public Sensor getDefaultSensor(int type) {
-        return (type == Sensor.TYPE_LIGHT) ? lightNonWakeSensor : null;
+        if (type == Sensor.TYPE_LIGHT) return lightNonWakeSensor;
+        if (type == Sensor.TYPE_PRESSURE) return pressureSensor;
+        return null;
     }
 
     public Sensor getDefaultSensor(int type, boolean wakeUp) {
+        if (type == Sensor.TYPE_PRESSURE) return pressureSensor;
         if (type != Sensor.TYPE_LIGHT) return null;
         return wakeUp ? lightWakeSensor : lightNonWakeSensor;
     }
@@ -27,6 +32,7 @@ public class SensorManager {
     public boolean registerListener(SensorEventListener listener, Sensor sensor, int samplingPeriodUs) {
         if (listener == null || sensor == null) return false;
         registerCalls++;
+        lastRegisteredSensor = sensor;
         if (!registeredListeners.contains(listener)) {
             registeredListeners.add(listener);
         }

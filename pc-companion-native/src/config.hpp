@@ -80,6 +80,7 @@ struct AppConfig {
     bool presenceWake = true;
     bool doorSentinel = false;
     DoorSentinelAction doorSentinelAction = DoorSentinelAction::NotifyOnly;
+    DoorSentinelSensitivity doorSentinelSensitivity = DoorSentinelSensitivity::Medium;
     bool roomEqEnabled = false;
     std::array<float, RoomEqBank::kNumBands> roomEqGainsDb{0.0f, 0.0f, 0.0f, 0.0f};
     bool telemetryEnabled = false;
@@ -827,6 +828,7 @@ inline std::wstring serializeAppConfigIni(const AppConfig& cfg) {
     appendLine(L"presence_wake", cfg.presenceWake ? L"1" : L"0");
     appendLine(L"door_sentinel", cfg.doorSentinel ? L"1" : L"0");
     appendLine(L"door_sentinel_action", doorSentinelActionToString(cfg.doorSentinelAction));
+    appendLine(L"door_sentinel_sensitivity", doorSentinelSensitivityToString(cfg.doorSentinelSensitivity));
     appendLine(L"room_eq_enabled", cfg.roomEqEnabled ? L"1" : L"0");
     appendLine(L"room_eq_gains", RoomEqBank::serializeGains(cfg.roomEqGainsDb));
     appendLine(L"telemetry_enabled", cfg.telemetryEnabled ? L"1" : L"0");
@@ -927,6 +929,8 @@ inline AppConfig parseAppConfigIni(const std::wstring& content) {
             cfg.doorSentinel = parseBoolOrDefault(val, false);
         } else if (detail::equalsInsensitive(key, L"door_sentinel_action")) {
             cfg.doorSentinelAction = parseDoorSentinelAction(val);
+        } else if (detail::equalsInsensitive(key, L"door_sentinel_sensitivity")) {
+            cfg.doorSentinelSensitivity = parseDoorSentinelSensitivity(val);
         } else if (detail::equalsInsensitive(key, L"room_eq_enabled")) {
             cfg.roomEqEnabled = parseBoolOrDefault(val, false);
         } else if (detail::equalsInsensitive(key, L"room_eq_gains")) {

@@ -163,12 +163,74 @@ public final class BarometerDoorDetectorTest {
                 Math.abs(det.getCurrentDeltaPa()) < 0.5);
     }
 
+    private static void testSensitivityPresetsAndWireCodes() {
+        TestSupport.assertTrue("Low sensitivity maps to 5.0 Pa",
+                Math.abs(BarometerDoorDetector.thresholdPaForSensitivityCode(Protocol.DOOR_SENSITIVITY_LOW) - 5.0) < 0.01);
+        TestSupport.assertTrue("Medium sensitivity maps to 3.2 Pa",
+                Math.abs(BarometerDoorDetector.thresholdPaForSensitivityCode(Protocol.DOOR_SENSITIVITY_MEDIUM) - 3.2) < 0.01);
+        TestSupport.assertTrue("High sensitivity maps to 2.0 Pa",
+                Math.abs(BarometerDoorDetector.thresholdPaForSensitivityCode(Protocol.DOOR_SENSITIVITY_HIGH) - 2.0) < 0.01);
+        TestSupport.assertTrue("Unknown sensitivity code defaults to Medium (3.2 Pa)",
+                Math.abs(BarometerDoorDetector.thresholdPaForSensitivityCode(99) - 3.2) < 0.01);
+
+        // Warm up with low-noise baseline (+/-0.2 Pa) so minThresholdPa presets (2.0 / 3.2 / 5.0 Pa) govern triggering
+        // -2.6 Pa drop: does NOT trigger at Medium (3.2 Pa), DOES trigger at High (2.0 Pa)
+        BarometerDoorDetector medDet = new BarometerDoorDetector();
+        medDet.setSensitivityCode(Protocol.DOOR_SENSITIVITY_MEDIUM);
+        long t = 1000L;
+        for (int i = 0; i < 80; i++) {
+            float hpa = (float) (1005.00 + ((i % 2 == 0) ? 0.15 : -0.15) / 100.0);
+            medDet.onSampleHpa(hpa, t + i * 40L);
+        }
+        t += 80L * 40L;
+        BarometerDoorDetector.Event medEv = null;
+        for (int i = 0; i < 6; i++) {
+            BarometerDoorDetector.Event ev = medDet.onSampleHpa((float) (1005.00 - 2.6 / 100.0), t + i * 40L);
+            if (ev != null) medEv = ev;
+        }
+        TestSupport.assertTrue("2.6 Pa drop must not trigger at Medium (3.2 Pa)", medEv == null);
+
+        BarometerDoorDetector highDet = new BarometerDoorDetector();
+        highDet.setSensitivityCode(Protocol.DOOR_SENSITIVITY_HIGH);
+        TestSupport.assertTrue("High sensitivity sets minThresholdPa to 2.0",
+                Math.abs(highDet.getMinThresholdPa() - 2.0) < 0.01);
+        t = 1000L;
+        for (int i = 0; i < 80; i++) {
+            float hpa = (float) (1005.00 + ((i % 2 == 0) ? 0.15 : -0.15) / 100.0);
+            highDet.onSampleHpa(hpa, t + i * 40L);
+        }
+        t += 80L * 40L;
+        BarometerDoorDetector.Event highEv = null;
+        for (int i = 0; i < 6; i++) {
+            BarometerDoorDetector.Event ev = highDet.onSampleHpa((float) (1005.00 - 2.6 / 100.0), t + i * 40L);
+            if (ev != null) highEv = ev;
+        }
+        TestSupport.assertTrue("2.6 Pa drop must trigger at High (2.0 Pa)", highEv != null);
+
+        // -4.0 Pa drop: does NOT trigger at Low (5.0 Pa)
+        BarometerDoorDetector lowDet = new BarometerDoorDetector();
+        lowDet.setSensitivityCode(Protocol.DOOR_SENSITIVITY_LOW);
+        t = 1000L;
+        for (int i = 0; i < 80; i++) {
+            float hpa = (float) (1005.00 + ((i % 2 == 0) ? 0.15 : -0.15) / 100.0);
+            lowDet.onSampleHpa(hpa, t + i * 40L);
+        }
+        t += 80L * 40L;
+        BarometerDoorDetector.Event lowEv = null;
+        for (int i = 0; i < 6; i++) {
+            BarometerDoorDetector.Event ev = lowDet.onSampleHpa((float) (1005.00 - 4.0 / 100.0), t + i * 40L);
+            if (ev != null) lowEv = ev;
+        }
+        TestSupport.assertTrue("4.0 Pa drop must not trigger at Low (5.0 Pa)", lowEv == null);
+    }
+
     public static void main(String[] args) {
         testQuietRoomAndSlowDriftNeverTrigger();
         testSingleSampleGlitchRejected();
         testDoorOpenDropAndCooldown();
         testProtocolEncodeAndParseRoundTrips();
         testPermanentPressureStepTriggersOnlyOnce();
+        testSensitivityPresetsAndWireCodes();
         System.out.println("BarometerDoorDetectorTest PASSED");
     }
 }

@@ -688,9 +688,17 @@ public:
         audio_.setRoomEqConfig(enabled, gainsDb);
     }
 
+    void setDoorSentinelConfig(bool enabled, DoorSentinelSensitivity sensitivity) {
+        doorSentinelEnabled_.store(enabled, std::memory_order_release);
+        doorSentinelSensitivity_.store(doorSentinelSensitivityToWireByte(sensitivity), std::memory_order_release);
+        sendAcousticCmd(ACOUSTIC_CMD_SET_DOOR_SENTINEL, enabled ? 1u : 0u,
+                        doorSentinelSensitivityToWireByte(sensitivity));
+    }
+
     void setDoorSentinelEnabled(bool enabled) {
         doorSentinelEnabled_.store(enabled, std::memory_order_release);
-        sendAcousticCmd(ACOUSTIC_CMD_SET_DOOR_SENTINEL, enabled ? 1u : 0u, 0u);
+        const uint8_t sens = doorSentinelSensitivity_.load(std::memory_order_acquire);
+        sendAcousticCmd(ACOUSTIC_CMD_SET_DOOR_SENTINEL, enabled ? 1u : 0u, sens);
     }
 
     void setSensorLiveStreamEnabled(bool enabled) {
@@ -713,6 +721,12 @@ public:
             return snap;
         }
         std::lock_guard<std::mutex> lk(sensorLiveMtx_);
+        if (watchSensorLive_.capabilitiesKnown()) {
+            snap.capabilitiesKnown = true;
+            snap.lightSupported = watchSensorLive_.hwHasLight();
+            snap.baroSupported = watchSensorLive_.hwHasPressure();
+            snap.pausedOnWatch = watchSensorLive_.pausedOnWatch();
+        }
         if (watchSensorLive_.hasLight()) {
             snap.lightValid = true;
             snap.currentLux = watchSensorLive_.currentLux;
@@ -761,7 +775,10 @@ public:
         });
     }
 
-    void setPresenceWakeEnabled(bool enabled) { presenceWakeEnabled_.store(enabled, std::memory_order_release); }
+    void setPresenceWakeEnabled(bool enabled) {
+        presenceWakeEnabled_.store(enabled, std::memory_order_release);
+        sendAcousticCmd(ACOUSTIC_CMD_SET_PRESENCE_WAKE, enabled ? 1u : 0u, 0u);
+    }
 
     void recordPresenceWakeOutcome(bool wokeDisplay) {
         std::lock_guard<std::mutex> lk(telemetryMtx_);
@@ -1619,6 +1636,20 @@ private:
         if (!isAnyTransportConnected()) {
             muted_.store(false);
             battery_.store(-1);
+            std::lock_guard<std::mutex> lk(sensorLiveMtx_);
+            watchSensorLive_ = SensorLivePacket{};
+        }
+    }
+
+    void syncWatchSensorStateOnConnect() {
+        const bool presenceWake = presenceWakeEnabled_.load(std::memory_order_acquire);
+        sendAcousticCmd(ACOUSTIC_CMD_SET_PRESENCE_WAKE, presenceWake ? 1u : 0u, 0u);
+        if (doorSentinelEnabled_.load(std::memory_order_acquire)) {
+            const uint8_t sens = doorSentinelSensitivity_.load(std::memory_order_acquire);
+            sendAcousticCmd(ACOUSTIC_CMD_SET_DOOR_SENTINEL, 1u, sens);
+        }
+        if (sensorLiveStreamEnabled_.load(std::memory_order_acquire)) {
+            sendAcousticCmd(ACOUSTIC_CMD_SET_SENSOR_LIVE, 1u, 0u);
         }
     }
 
@@ -2543,19 +2574,8 @@ private:
                         notifyWifiWake();
                         notifyStateChanged();
                     }
-                    // Auto-sync Watch Lab hardware modes (Door Sentinel & live sensor telemetry) on USB connect
-                    if (doorSentinelEnabled_.load(std::memory_order_acquire)) {
-                        uint8_t cmdBuf[ACOUSTIC_CMD_PAYLOAD_LEN]{};
-                        encodeAcousticCmdPayload(ACOUSTIC_CMD_SET_DOOR_SENTINEL, 1u, 0u, cmdBuf, sizeof(cmdBuf));
-                        sendStreamPacketWithPayload(s, TYPE_ACOUSTIC_CMD, 0, 0, 48, cmdBuf,
-                                                    static_cast<uint16_t>(sizeof(cmdBuf)));
-                    }
-                    if (sensorLiveStreamEnabled_.load(std::memory_order_acquire)) {
-                        uint8_t cmdBuf[ACOUSTIC_CMD_PAYLOAD_LEN]{};
-                        encodeAcousticCmdPayload(ACOUSTIC_CMD_SET_SENSOR_LIVE, 1u, 0u, cmdBuf, sizeof(cmdBuf));
-                        sendStreamPacketWithPayload(s, TYPE_ACOUSTIC_CMD, 0, 0, 48, cmdBuf,
-                                                    static_cast<uint16_t>(sizeof(cmdBuf)));
-                    }
+                    // Auto-sync Watch Lab hardware modes (Presence Wake, Door Sentinel & live sensor telemetry)
+                    syncWatchSensorStateOnConnect();
                 }
 
                 ULONGLONG now = GetTickCount64();
@@ -3643,6 +3663,7 @@ private:
                         lastDownlinkSentMs_.store(now, std::memory_order_relaxed);
                     }
                     notifyWifiDiscWake();
+                    syncWatchSensorStateOnConnect();
                 } else if (wantDuplex != wifiDuplexActive_.load()) {
                     stateChanged = true;
                     wifiDuplexActive_.store(wantDuplex, std::memory_order_release);
@@ -4046,6 +4067,7 @@ private:
             if (!prevBt) {
                 notifyStateChanged();
             }
+            syncWatchSensorStateOnConnect();
 
             FramedStreamParser::Packet pkt;
             while (running_.load(std::memory_order_acquire) &&
@@ -4322,6 +4344,7 @@ private:
     std::mutex doorEventMtx_;
     std::function<void(const DoorPressureEvent&)> doorEventCb_;
     std::atomic<bool> doorSentinelEnabled_{false};
+    std::atomic<uint8_t> doorSentinelSensitivity_{DOOR_SENSITIVITY_MEDIUM};
     std::atomic<bool> sensorLiveStreamEnabled_{false};
     mutable std::mutex sensorLiveMtx_;
     SensorLivePacket watchSensorLive_{};

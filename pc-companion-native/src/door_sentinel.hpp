@@ -16,6 +16,12 @@ enum class DoorSentinelAction : int {
     BossKeyMinimizeAll = 2,
 };
 
+enum class DoorSentinelSensitivity : uint8_t {
+    Medium = DOOR_SENSITIVITY_MEDIUM, // 3.2 Pa (default)
+    Low = DOOR_SENSITIVITY_LOW,       // 5.0 Pa
+    High = DOOR_SENSITIVITY_HIGH,     // 2.0 Pa
+};
+
 enum class DoorSentinelDecision : uint8_t {
     Disabled = 0,
     Cooldown = 1,
@@ -23,6 +29,82 @@ enum class DoorSentinelDecision : uint8_t {
     TriggerMediaPlayPause = 3,
     TriggerBossKeyMinimizeAll = 4,
 };
+
+enum class SensorRowState : uint8_t {
+    Waiting = 0,
+    Unsupported = 1,
+    PausedOnWatch = 2,
+    Live = 3,
+};
+
+inline SensorRowState resolveSensorRowState(bool connected, bool valueValid, bool capabilitiesKnown,
+                                            bool hardwareSupported, bool pausedOnWatch) noexcept {
+    if (!connected) {
+        return SensorRowState::Waiting;
+    }
+    if (capabilitiesKnown && pausedOnWatch) {
+        return SensorRowState::PausedOnWatch;
+    }
+    if (capabilitiesKnown && !hardwareSupported) {
+        return SensorRowState::Unsupported;
+    }
+    if (valueValid) {
+        return SensorRowState::Live;
+    }
+    return SensorRowState::Waiting;
+}
+
+inline const wchar_t* doorSentinelSensitivityToString(DoorSentinelSensitivity sensitivity) {
+    switch (sensitivity) {
+    case DoorSentinelSensitivity::Low:
+        return L"low";
+    case DoorSentinelSensitivity::High:
+        return L"high";
+    case DoorSentinelSensitivity::Medium:
+    default:
+        return L"medium";
+    }
+}
+
+inline DoorSentinelSensitivity parseDoorSentinelSensitivity(const std::wstring& raw) {
+    std::wstring s;
+    for (wchar_t c : raw) {
+        if (!std::iswspace(c)) {
+            s.push_back(static_cast<wchar_t>(std::towlower(c)));
+        }
+    }
+    if (s == L"low" || s == L"1") {
+        return DoorSentinelSensitivity::Low;
+    }
+    if (s == L"high" || s == L"2") {
+        return DoorSentinelSensitivity::High;
+    }
+    return DoorSentinelSensitivity::Medium;
+}
+
+inline float doorSentinelSensitivityThresholdPa(DoorSentinelSensitivity sensitivity) noexcept {
+    switch (sensitivity) {
+    case DoorSentinelSensitivity::Low:
+        return 5.0f;
+    case DoorSentinelSensitivity::High:
+        return 2.0f;
+    case DoorSentinelSensitivity::Medium:
+    default:
+        return 3.2f;
+    }
+}
+
+inline uint8_t doorSentinelSensitivityToWireByte(DoorSentinelSensitivity sensitivity) noexcept {
+    return static_cast<uint8_t>(sensitivity);
+}
+
+inline bool shouldExecuteDoorSentinelSystemAction(DoorSentinelDecision decision, bool dryRun) noexcept {
+    if (dryRun) {
+        return false;
+    }
+    return decision == DoorSentinelDecision::TriggerMediaPlayPause ||
+           decision == DoorSentinelDecision::TriggerBossKeyMinimizeAll;
+}
 
 inline const wchar_t* doorSentinelActionToString(DoorSentinelAction action) {
     switch (action) {
@@ -72,10 +154,14 @@ inline std::wstring formatDoorPressureDelta(int16_t deltaDeciPa) {
     return std::wstring(buf);
 }
 
-inline std::string formatDoorWatchBannerUtf8(const DoorPressureEvent& ev) {
+inline std::string formatDoorWatchBannerUtf8(const DoorPressureEvent& ev, bool dryRun = false) {
     double pa = static_cast<double>(ev.deltaDeciPa) / 10.0;
     char buf[48]{};
-    std::snprintf(buf, sizeof(buf), "DOOR %+.1fPa", pa);
+    if (dryRun) {
+        std::snprintf(buf, sizeof(buf), "TEST DOOR %+.1fPa", pa);
+    } else {
+        std::snprintf(buf, sizeof(buf), "DOOR %+.1fPa", pa);
+    }
     return std::string(buf);
 }
 

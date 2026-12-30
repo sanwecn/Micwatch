@@ -47,6 +47,7 @@ public class AudioBridgeNotificationTest {
         testStaleIntentsIgnoredWhenIdleOrDestroying();
         testTeardownPathsNeverRepostNotification();
         testEnglishNotificationFormattingAndLanguageRefresh();
+        testActiveSensorNotificationIndicatorAndWatchOptOut();
         System.out.println("AudioBridgeNotificationTest: ALL TESTS PASSED");
     }
 
@@ -90,6 +91,54 @@ public class AudioBridgeNotificationTest {
             WatchStrings.setLanguagePref(WatchStrings.LangPref.AUTO);
         }
         System.out.println("PASS testEnglishNotificationFormattingAndLanguageRefresh");
+    }
+
+    private static void testActiveSensorNotificationIndicatorAndWatchOptOut() throws Exception {
+        WatchStrings.setActiveLangForTest(WatchStrings.Lang.ZH);
+        TestSupport.assertEquals("ZH active sensors suffix appended",
+                "USB 麦克风 · 采集中 · 传感器",
+                AudioBridgeService.formatNotificationText(Mode.USB, true, false, true, WatchStrings.Lang.ZH));
+        TestSupport.assertEquals("ZH inactive sensors omits suffix",
+                "USB 麦克风 · 采集中",
+                AudioBridgeService.formatNotificationText(Mode.USB, true, false, false, WatchStrings.Lang.ZH));
+
+        WatchStrings.setActiveLangForTest(WatchStrings.Lang.EN);
+        TestSupport.assertEquals("EN active sensors suffix appended",
+                "Wi-Fi Duplex · Live · Sensors",
+                AudioBridgeService.formatNotificationText(Mode.WIFI, true, false, true, WatchStrings.Lang.EN));
+        TestSupport.assertEquals("EN inactive sensors omits suffix",
+                "Wi-Fi Duplex · Live",
+                AudioBridgeService.formatNotificationText(Mode.WIFI, true, false, false, WatchStrings.Lang.EN));
+
+        TestAudioBridgeService service = new TestAudioBridgeService();
+        try {
+            activateSession(service, Mode.WIFI);
+            invokeNotifyConnected(service, true);
+            drainControlExecutor(service);
+            TestSupport.assertEquals("Baseline WIFI notification has no sensor suffix",
+                    "Wi-Fi Duplex · Live",
+                    String.valueOf(service.notificationManager.getLastNotification().contentText));
+
+            // Enabling sensor live stream appends active sensor indicator
+            service.handleAcousticCmdPayload(
+                    new byte[]{Protocol.ACOUSTIC_CMD_VERSION, (byte) Protocol.ACOUSTIC_CMD_SET_SENSOR_LIVE, 1, 0},
+                    0, 4, false);
+            drainControlExecutor(service);
+            TestSupport.assertEquals("Active sensor live stream appends EN sensor indicator",
+                    "Wi-Fi Duplex · Live · Sensors",
+                    String.valueOf(service.notificationManager.getLastNotification().contentText));
+
+            // Pausing sensors on watch clears the indicator immediately
+            service.setWatchSensorsPaused(true);
+            drainControlExecutor(service);
+            TestSupport.assertEquals("Watch opt-out clears sensor indicator from notification",
+                    "Wi-Fi Duplex · Live",
+                    String.valueOf(service.notificationManager.getLastNotification().contentText));
+        } finally {
+            WatchStrings.setActiveLangForTest(WatchStrings.Lang.ZH);
+            shutdownService(service);
+        }
+        System.out.println("PASS testActiveSensorNotificationIndicatorAndWatchOptOut");
     }
 
     private static void testFormatNotificationTextAllStates() {

@@ -61,6 +61,7 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
     private Mode pendingModeAfterPermission = Mode.NONE;
     private Mode pendingWifiModeAfterPairing = Mode.NONE;
     private boolean keepScreenOnPref = false;
+    private boolean sensorsPausedPref = false;
     private boolean gestureHintShown = false;
     private boolean recreatingForWindowFlag = false;
     private boolean suppressAutoUsb = false;
@@ -113,6 +114,7 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
             float savedGain = WatchPolicy.parseSavedMicGain(
                     prefs.getFloat(PREF_MIC_GAIN, AudioBridgeService.DEFAULT_MIC_GAIN));
             bridgeService.setMicGain(savedGain);
+            bridgeService.setWatchSensorsPaused(sensorsPausedPref);
             if (modePickerView != null) {
                 modePickerView.setWifiPaired(bridgeService.isWifiPaired(), bridgeService.getWifiKeyIdHex());
             }
@@ -224,6 +226,7 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
         activeSkin = Skin.fromId(prefs.getString(PREF_SKIN, Skin.NOMI.id));
         Mode savedMode = WatchPolicy.parseSavedMode(prefs.getString(PREF_LAST_MODE, null), Mode.WIFI);
         keepScreenOnPref = prefs.getBoolean(PREF_KEEP_SCREEN_ON, false);
+        sensorsPausedPref = prefs.getBoolean(WatchStrings.PREF_SENSORS_PAUSED, false);
         gestureHintShown = prefs.getBoolean(PREF_GESTURE_HINT_SHOWN, false);
 
         int restoredFocusIndex = -1;
@@ -248,6 +251,7 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
         modePickerView.setSkin(activeSkin);
         modePickerView.setLanguagePref(savedLangPref);
         modePickerView.setKeepScreenOn(keepScreenOnPref);
+        modePickerView.setSensorsPaused(sensorsPausedPref);
         modePickerView.setUsbDocked(usbPlugged);
         modePickerView.setOnModeSelectedListener(this::enterMode);
         modePickerView.setOnSkinChangedListener(skin -> {
@@ -301,6 +305,17 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
             }
             if (bridgeService != null) {
                 bridgeService.refreshNotificationLanguage();
+            }
+        });
+        modePickerView.setOnSensorsPausedChangedListener(paused -> {
+            sensorsPausedPref = paused;
+            getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+                    .edit()
+                    .putBoolean(WatchStrings.PREF_SENSORS_PAUSED, paused)
+                    .apply();
+            vibrateOneShot(14, 130);
+            if (bridgeService != null) {
+                bridgeService.setWatchSensorsPaused(paused);
             }
         });
         if (restoredFocusIndex >= 0) {
