@@ -251,6 +251,7 @@ void testPlainStatusCopyAndStructuredFields() {
         assert(st.connected);
         assert(st.activeTransport == nomi::ActiveTransport::WifiDuplex);
         assert(st.duplexActive);
+        assert(st.transport == L"Wi-Fi 项链");
         assert(st.diagnosticDetail == L"192.168.1.42");
         assertNoForbiddenJargon(st.transport);
         assertNoForbiddenJargon(st.detail);
@@ -266,6 +267,7 @@ void testPlainStatusCopyAndStructuredFields() {
         assert(st.connected);
         assert(st.activeTransport == nomi::ActiveTransport::WifiMic);
         assert(!st.duplexActive);
+        assert(st.transport == L"Wi-Fi 纯麦");
         assertNoForbiddenJargon(st.transport);
         assertNoForbiddenJargon(st.detail);
     }

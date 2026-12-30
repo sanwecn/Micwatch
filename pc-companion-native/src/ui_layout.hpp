@@ -337,7 +337,7 @@ inline void populatePlainStatusCopy(const StatusCopyInput& in, EngineStatus& st)
         st.connected = true;
         st.activeTransport = in.wifiDuplexActive ? ActiveTransport::WifiDuplex : ActiveTransport::WifiMic;
         st.duplexActive = in.wifiDuplexActive;
-        st.transport = in.wifiDuplexActive ? L"Wi-Fi 项链" : L"Wi-Fi 无外放";
+        st.transport = in.wifiDuplexActive ? L"Wi-Fi 项链" : L"Wi-Fi 纯麦";
         st.detail = in.wifiDuplexActive ? L"双向音频已连接" : L"仅麦克风已连接";
         st.diagnosticDetail = in.wifiPeerIp;
         if (in.wifiUplinkPort != 0 && in.wifiUplinkPort != UDP_UPLINK_PORT) {

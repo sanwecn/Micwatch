@@ -115,6 +115,7 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
                 if (nomiFaceView != null) {
                     nomiFaceView.setLocalIp(bridgeService.getLocalWifiIp());
                     nomiFaceView.setMuted(bridgeService.isMuted());
+                    nomiFaceView.setWifiDuplexActive(bridgeService.isWifiDuplexActive());
                 }
                 bridgeService.startMode(activeMode);
             } else if (WatchPolicy.shouldAutoEnterUsb(activeMode, isRecoveryOverlayVisible()) && isUsbPlugged()) {
@@ -320,6 +321,7 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
             fresh.setConnected(bridgeService.isConnected());
             fresh.setMuted(bridgeService.isMuted());
             fresh.setLocalIp(bridgeService.getLocalWifiIp());
+            fresh.setWifiDuplexActive(bridgeService.isWifiDuplexActive());
         }
         nomiFaceView = fresh;
         int overlayIdx = root.indexOfChild(recoveryOverlayView);
@@ -585,7 +587,7 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
         }
         if (bridgeService == null) return;
 
-        if (activeMode == Mode.WIFI) {
+        if (activeMode == Mode.WIFI && bridgeService.isWifiDuplexActive()) {
             float vol = bridgeService.adjustSpeakerVolume(step);
             nomiFaceView.showCrownHud("音量 " + Math.round(vol * 100) + "%", vol);
         } else {
@@ -696,6 +698,7 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
                 nomiFaceView.setMode(activeMode);
                 nomiFaceView.setConnected(bridgeService != null && bridgeService.isConnected());
                 nomiFaceView.setMuted(bridgeService != null && bridgeService.isMuted());
+                nomiFaceView.setWifiDuplexActive(bridgeService != null && bridgeService.isWifiDuplexActive());
                 nomiFaceView.setLocalIp(bridgeService != null ? bridgeService.getLocalWifiIp() : "");
                 nomiFaceView.setVisibility(View.VISIBLE);
                 nomiFaceView.startAnimation();
@@ -722,6 +725,15 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
         runOnUiThread(() -> {
             if (modePickerView != null) {
                 modePickerView.setWifiPaired(paired, keyIdHex);
+            }
+        });
+    }
+
+    @Override
+    public void onWifiDuplexChanged(boolean duplexActive) {
+        runOnUiThread(() -> {
+            if (nomiFaceView != null) {
+                nomiFaceView.setWifiDuplexActive(duplexActive);
             }
         });
     }
