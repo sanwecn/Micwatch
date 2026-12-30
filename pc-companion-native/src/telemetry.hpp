@@ -3,6 +3,7 @@
 #include "adb_path.hpp"
 #include "config.hpp"
 #include "diagnostics.hpp"
+#include "i18n.hpp"
 #include "protocol.hpp"
 #include "win32_text_file_utils.hpp"
 
@@ -14,6 +15,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <ctime>
+#include <cwctype>
 #include <deque>
 #include <functional>
 #include <iterator>
@@ -41,7 +43,58 @@ constexpr const char* kTelemetryDataSource = "micwatch-telemetry";
 constexpr const char* kTelemetrySchemaName = "micwatch.telemetry.snapshot.v1";
 constexpr const char* kTelemetryDescription =
     "Micwatch rolling operational telemetry snapshot (Wear OS watch + Windows PC companion, PII-free)";
-constexpr const char* kDefaultStitchWorkspaceId = "99e359e4-4724-4360-bb4c-0edc1726944e";
+
+enum class UploadStatus : uint8_t {
+    Updated = 0,
+    Created = 1,
+    CliMissing = 2,
+    Unauthenticated = 3,
+    MissingWorkspaceId = 4,
+    UploadFailed = 5,
+};
+
+inline std::wstring trimTelemetryWorkspaceId(const std::wstring& workspaceId) {
+    size_t start = 0;
+    while (start < workspaceId.size() && std::iswspace(workspaceId[start])) {
+        ++start;
+    }
+    size_t end = workspaceId.size();
+    while (end > start && std::iswspace(workspaceId[end - 1])) {
+        --end;
+    }
+    return workspaceId.substr(start, end - start);
+}
+
+inline bool shouldShowDevTelemetryUi(bool cliDevFlag, const std::wstring& telemetryWorkspaceId) {
+    return cliDevFlag || !trimTelemetryWorkspaceId(telemetryWorkspaceId).empty();
+}
+
+inline bool hasDevTelemetryCliFlag(const std::vector<std::wstring>& args) {
+    for (size_t i = 1; i < args.size(); ++i) {
+        if (args[i] == L"--dev-telemetry") {
+            return true;
+        }
+    }
+    return false;
+}
+
+inline StrId telemetryUploadStatusStrId(UploadStatus status) {
+    switch (status) {
+    case UploadStatus::Updated:
+        return StrId::TrayTelemetryUpdatedBody;
+    case UploadStatus::Created:
+        return StrId::TrayTelemetryCreatedBody;
+    case UploadStatus::CliMissing:
+        return StrId::TrayTelemetryCliMissingBody;
+    case UploadStatus::Unauthenticated:
+        return StrId::TrayTelemetryUnauthenticatedBody;
+    case UploadStatus::MissingWorkspaceId:
+        return StrId::TrayTelemetryMissingWorkspaceBody;
+    case UploadStatus::UploadFailed:
+    default:
+        return StrId::TrayTelemetryUploadFailedBody;
+    }
+}
 
 inline const char* activeTransportTelemetryName(ActiveTransport t) {
     switch (t) {
@@ -756,6 +809,72 @@ inline StitchCliLocation selectStitchCliLocation(const StitchCliSearchEnv& env,
     return {};
 }
 
+constexpr size_t kMaxTelemetrySubprocessStdoutBytes = 65536u;
+
+inline void appendBoundedStdout(std::string& out, const char* data, size_t len,
+                                size_t maxBytes = kMaxTelemetrySubprocessStdoutBytes) {
+    if (!data || len == 0 || out.size() >= maxBytes) {
+        return;
+    }
+    const size_t space = maxBytes - out.size();
+    out.append(data, std::min(len, space));
+}
+
+inline uint64_t computeRemainingTimeoutMs(uint64_t nowMs, uint64_t deadlineMs) {
+    return (nowMs < deadlineMs) ? (deadlineMs - nowMs) : 0ULL;
+}
+
+struct StitchUploadExecution {
+    bool ran = false;
+    bool cancelled = false;
+    bool usedEdit = false;
+    uint32_t exitCode = 1u;
+    std::string stdoutStr;
+};
+
+template <typename IsCancelledFn, typename InvokeFn>
+inline StitchUploadExecution executeStitchUploadWithFallback(const std::wstring& contextId, IsCancelledFn&& isCancelled,
+                                                             InvokeFn&& invokeFn) {
+    StitchUploadExecution exec;
+    if (isCancelled()) {
+        exec.cancelled = true;
+        return exec;
+    }
+
+    if (!contextId.empty()) {
+        exec.usedEdit = true;
+        bool callCancelled = false;
+        exec.ran = invokeFn(true, contextId, exec.exitCode, exec.stdoutStr, callCancelled);
+        if (callCancelled || isCancelled()) {
+            exec.cancelled = true;
+            exec.ran = false;
+            return exec;
+        }
+        if (!exec.ran || exec.exitCode != 0u) {
+            exec.usedEdit = false;
+            exec.exitCode = 1u;
+            exec.stdoutStr.clear();
+            callCancelled = false;
+            exec.ran = invokeFn(false, L"", exec.exitCode, exec.stdoutStr, callCancelled);
+            if (callCancelled || isCancelled()) {
+                exec.cancelled = true;
+                exec.ran = false;
+                return exec;
+            }
+        }
+    } else {
+        exec.usedEdit = false;
+        bool callCancelled = false;
+        exec.ran = invokeFn(false, L"", exec.exitCode, exec.stdoutStr, callCancelled);
+        if (callCancelled || isCancelled()) {
+            exec.cancelled = true;
+            exec.ran = false;
+            return exec;
+        }
+    }
+    return exec;
+}
+
 #ifdef _WIN32
 
 inline std::wstring getApplicationDirectoryWin32() {
@@ -846,21 +965,59 @@ inline void appendBoundedJsonlFile(const std::wstring& path, const std::string& 
 }
 
 inline bool runHiddenProcessCaptureStdout(const std::vector<std::wstring>& args, DWORD timeoutMs, DWORD& exitCodeOut,
-                                          std::string& stdoutOut) {
+                                          std::string& stdoutOut, HANDLE stopEvent = nullptr,
+                                          bool* cancelledOut = nullptr) {
     exitCodeOut = static_cast<DWORD>(-1);
     stdoutOut.clear();
+    if (cancelledOut) {
+        *cancelledOut = false;
+    }
     if (args.empty()) return false;
+
+    if (stopEvent && WaitForSingleObject(stopEvent, 0) == WAIT_OBJECT_0) {
+        if (cancelledOut) {
+            *cancelledOut = true;
+        }
+        return false;
+    }
+
+    static std::atomic<uint64_t> sPipeSeq{0};
+    const uint64_t seq = sPipeSeq.fetch_add(1u, std::memory_order_relaxed) + 1u;
+    const std::wstring pipeName =
+        L"\\\\.\\pipe\\NomiWatchMicTelemetry_" + std::to_wstring(GetCurrentProcessId()) + L"_" + std::to_wstring(seq);
+
+    const DWORD openMode = PIPE_ACCESS_INBOUND | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE;
+    const DWORD pipeMode = PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS;
+    HANDLE hRead = CreateNamedPipeW(pipeName.c_str(), openMode, pipeMode, 1, 0, 8192, 0, nullptr);
+    if (hRead == INVALID_HANDLE_VALUE) {
+        return false;
+    }
 
     SECURITY_ATTRIBUTES sa{};
     sa.nLength = sizeof(sa);
     sa.bInheritHandle = TRUE;
-
-    HANDLE hRead = nullptr;
-    HANDLE hWrite = nullptr;
-    if (!CreatePipe(&hRead, &hWrite, &sa, 0)) {
+    HANDLE hWrite = CreateFileW(pipeName.c_str(), GENERIC_WRITE, 0, &sa, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hWrite == INVALID_HANDLE_VALUE) {
+        CloseHandle(hRead);
         return false;
     }
-    SetHandleInformation(hRead, HANDLE_FLAG_INHERIT, 0);
+
+    HANDLE ioEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!ioEvent) {
+        CloseHandle(hWrite);
+        CloseHandle(hRead);
+        return false;
+    }
+
+    HANDLE hJob = CreateJobObjectW(nullptr, nullptr);
+    if (hJob) {
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION jeli{};
+        jeli.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        if (!SetInformationJobObject(hJob, JobObjectExtendedLimitInformation, &jeli, sizeof(jeli))) {
+            CloseHandle(hJob);
+            hJob = nullptr;
+        }
+    }
 
     STARTUPINFOW si{};
     si.cb = sizeof(si);
@@ -875,55 +1032,201 @@ inline bool runHiddenProcessCaptureStdout(const std::vector<std::wstring>& args,
     cmdBuf.push_back(L'\0');
 
     PROCESS_INFORMATION pi{};
-    BOOL created = CreateProcessW(args[0].c_str(), cmdBuf.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr,
-                                  nullptr, &si, &pi);
+    BOOL created = CreateProcessW(args[0].c_str(), cmdBuf.data(), nullptr, nullptr, TRUE,
+                                  CREATE_NO_WINDOW | CREATE_SUSPENDED, nullptr, nullptr, &si, &pi);
     CloseHandle(hWrite);
 
     if (!created) {
+        if (hJob) CloseHandle(hJob);
+        CloseHandle(ioEvent);
         CloseHandle(hRead);
         return false;
     }
 
-    // Drain stdout asynchronously on a small reader or loop with PeekNamedPipe + timeout
-    const ULONGLONG deadline = GetTickCount64() + timeoutMs;
-    char buf[1024];
-    bool exited = false;
-    while (true) {
-        DWORD avail = 0;
-        if (PeekNamedPipe(hRead, nullptr, 0, nullptr, &avail, nullptr) && avail > 0) {
-            DWORD rd = 0;
-            DWORD toRead = std::min<DWORD>(avail, static_cast<DWORD>(sizeof(buf)));
-            if (ReadFile(hRead, buf, toRead, &rd, nullptr) && rd > 0 && stdoutOut.size() < 65536u) {
-                stdoutOut.append(buf, rd);
-            }
-            continue;
-        }
-        DWORD waitRes = WaitForSingleObject(pi.hProcess, 40);
-        if (waitRes == WAIT_OBJECT_0) {
-            exited = true;
-            // Drain any remaining buffered output
-            while (PeekNamedPipe(hRead, nullptr, 0, nullptr, &avail, nullptr) && avail > 0) {
-                DWORD rd = 0;
-                DWORD toRead = std::min<DWORD>(avail, static_cast<DWORD>(sizeof(buf)));
-                if (!ReadFile(hRead, buf, toRead, &rd, nullptr) || rd == 0) break;
-                if (stdoutOut.size() < 65536u) stdoutOut.append(buf, rd);
-            }
-            break;
-        }
-        if (GetTickCount64() >= deadline) {
-            TerminateProcess(pi.hProcess, 1);
-            WaitForSingleObject(pi.hProcess, 1000);
-            break;
+    bool inJob = false;
+    if (hJob) {
+        if (AssignProcessToJobObject(hJob, pi.hProcess)) {
+            inJob = true;
+        } else {
+            CloseHandle(hJob);
+            hJob = nullptr;
         }
     }
 
-    if (exited) {
+    auto terminateTree = [&]() {
+        if (inJob && hJob) {
+            TerminateJobObject(hJob, 1);
+        } else {
+            TerminateProcess(pi.hProcess, 1);
+        }
+        WaitForSingleObject(pi.hProcess, 1000);
+    };
+
+    if (stopEvent && WaitForSingleObject(stopEvent, 0) == WAIT_OBJECT_0) {
+        terminateTree();
+        if (cancelledOut) {
+            *cancelledOut = true;
+        }
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+        if (hJob) CloseHandle(hJob);
+        CloseHandle(ioEvent);
+        CloseHandle(hRead);
+        return false;
+    }
+
+    if (ResumeThread(pi.hThread) == static_cast<DWORD>(-1)) {
+        terminateTree();
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+        if (hJob) CloseHandle(hJob);
+        CloseHandle(ioEvent);
+        CloseHandle(hRead);
+        return false;
+    }
+
+    // Event-driven overlapped stdout/stderr capture with cancellation and timeout budget
+    ULONGLONG deadline = GetTickCount64() + static_cast<ULONGLONG>(timeoutMs);
+    char buf[4096];
+    OVERLAPPED ov{};
+    bool readPending = false;
+    bool pipeOpen = true;
+    bool processExited = false;
+    bool cancelled = false;
+    bool timedOut = false;
+
+    auto cancelPendingRead = [&]() {
+        if (readPending) {
+            CancelIoEx(hRead, &ov);
+            DWORD dummy = 0;
+            GetOverlappedResult(hRead, &ov, &dummy, TRUE);
+            readPending = false;
+        }
+    };
+
+    while (pipeOpen || !processExited) {
+        if (stopEvent && WaitForSingleObject(stopEvent, 0) == WAIT_OBJECT_0) {
+            cancelled = true;
+            break;
+        }
+
+        if (pipeOpen && !readPending) {
+            const ULONGLONG now = GetTickCount64();
+            if (now >= deadline) {
+                if (processExited) break;
+                timedOut = true;
+                break;
+            }
+            ov = OVERLAPPED{};
+            ov.hEvent = ioEvent;
+            ResetEvent(ioEvent);
+            DWORD rd = 0;
+            BOOL rdOk = ReadFile(hRead, buf, static_cast<DWORD>(sizeof(buf)), &rd, &ov);
+            if (rdOk) {
+                if (rd == 0) {
+                    pipeOpen = false;
+                } else {
+                    appendBoundedStdout(stdoutOut, buf, static_cast<size_t>(rd));
+                }
+                continue;
+            }
+            const DWORD err = GetLastError();
+            if (err == ERROR_IO_PENDING) {
+                readPending = true;
+            } else {
+                pipeOpen = false;
+                continue;
+            }
+        }
+
+        if (!pipeOpen && processExited) {
+            break;
+        }
+
+        const ULONGLONG now = GetTickCount64();
+        const uint64_t rem64 = computeRemainingTimeoutMs(now, deadline);
+        if (!processExited && rem64 == 0ULL) {
+            timedOut = true;
+            break;
+        }
+        // Once the direct child exits, bound any residual pipe drain (e.g. if a grandchild kept
+        // the write handle open) before tearing down the Job Object.
+        const DWORD waitMs = processExited ? static_cast<DWORD>(std::min<uint64_t>(rem64, 250ULL))
+                                           : static_cast<DWORD>(std::min<uint64_t>(rem64, 0xFFFFFFFEULL));
+
+        HANDLE waits[3]{};
+        DWORD count = 0;
+        DWORD stopIdx = WAIT_FAILED;
+        DWORD ioIdx = WAIT_FAILED;
+        DWORD procIdx = WAIT_FAILED;
+        if (stopEvent) {
+            stopIdx = count;
+            waits[count++] = stopEvent;
+        }
+        if (readPending) {
+            ioIdx = count;
+            waits[count++] = ioEvent;
+        }
+        if (!processExited) {
+            procIdx = count;
+            waits[count++] = pi.hProcess;
+        }
+        if (count == 0) {
+            break;
+        }
+
+        const DWORD wr = WaitForMultipleObjects(count, waits, FALSE, waitMs);
+        if (stopIdx != WAIT_FAILED && wr == WAIT_OBJECT_0 + stopIdx) {
+            cancelled = true;
+            break;
+        }
+        if (ioIdx != WAIT_FAILED && wr == WAIT_OBJECT_0 + ioIdx) {
+            DWORD rd = 0;
+            const BOOL resOk = GetOverlappedResult(hRead, &ov, &rd, FALSE);
+            readPending = false;
+            if (!resOk || rd == 0) {
+                pipeOpen = false;
+            } else {
+                appendBoundedStdout(stdoutOut, buf, static_cast<size_t>(rd));
+            }
+            continue;
+        }
+        if (procIdx != WAIT_FAILED && wr == WAIT_OBJECT_0 + procIdx) {
+            processExited = true;
+            deadline = std::min<ULONGLONG>(deadline, GetTickCount64() + 250ULL);
+            continue;
+        }
+        if (wr == WAIT_TIMEOUT) {
+            if (processExited) {
+                break;
+            }
+            timedOut = true;
+            break;
+        }
+        timedOut = true;
+        break;
+    }
+
+    cancelPendingRead();
+
+    if (cancelled || timedOut) {
+        terminateTree();
+        processExited = false;
+        if (cancelled && cancelledOut) {
+            *cancelledOut = true;
+        }
+    } else if (processExited) {
         GetExitCodeProcess(pi.hProcess, &exitCodeOut);
     }
+
     CloseHandle(hRead);
+    CloseHandle(ioEvent);
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
-    return exited;
+    if (hJob) {
+        CloseHandle(hJob);
+    }
+    return processExited;
 }
 
 /**
@@ -937,11 +1240,18 @@ public:
 
     struct UploadResult {
         bool uploaded = false;
-        std::wstring detail;
+        UploadStatus status = UploadStatus::UploadFailed;
     };
+
+    using CliLocatorFn = std::function<StitchCliLocation()>;
+    using ProcessRunnerFn =
+        std::function<bool(const std::vector<std::wstring>&, DWORD, DWORD&, std::string&, HANDLE, bool*)>;
 
     StitchTelemetryUploader() = default;
     ~StitchTelemetryUploader() { stop(); }
+
+    StitchTelemetryUploader(const StitchTelemetryUploader&) = delete;
+    StitchTelemetryUploader& operator=(const StitchTelemetryUploader&) = delete;
 
     void configure(const std::wstring& telemetryDir, bool enabled, const std::wstring& workspaceId,
                    const std::wstring& contextId, DiagRingBuffer* diag,
@@ -960,6 +1270,12 @@ public:
         liveSnapshotProvider_ = std::move(liveSnapshotProvider);
     }
 
+    void setTestHooks(CliLocatorFn cliLocator, ProcessRunnerFn processRunner) {
+        std::lock_guard<std::mutex> lk(mtx_);
+        cliLocatorOverride_ = std::move(cliLocator);
+        processRunnerOverride_ = std::move(processRunner);
+    }
+
     void setEnabled(bool enabled) {
         {
             std::lock_guard<std::mutex> lk(mtx_);
@@ -971,19 +1287,39 @@ public:
     void start() {
         std::lock_guard<std::mutex> lk(mtx_);
         if (running_) return;
+        if (stopEvent_) {
+            CloseHandle(stopEvent_);
+            stopEvent_ = nullptr;
+        }
+        stopEvent_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (!stopEvent_) {
+            return;
+        }
         running_ = true;
         worker_ = std::thread(&StitchTelemetryUploader::workerLoop, this);
     }
 
     void stop() {
+        HANDLE evToSignal = nullptr;
         {
             std::lock_guard<std::mutex> lk(mtx_);
             if (!running_) return;
             running_ = false;
+            evToSignal = stopEvent_;
+        }
+        if (evToSignal) {
+            SetEvent(evToSignal);
         }
         cv_.notify_all();
         if (worker_.joinable()) {
             worker_.join();
+        }
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            if (stopEvent_) {
+                CloseHandle(stopEvent_);
+                stopEvent_ = nullptr;
+            }
         }
     }
 
@@ -1019,6 +1355,9 @@ private:
             std::function<void(const std::wstring&)> onContextIdSaved;
             std::function<void(const UploadResult&)> onManualDone;
             std::function<TelemetrySessionSummary()> liveProvider;
+            CliLocatorFn cliLocator;
+            ProcessRunnerFn processRunner;
+            HANDLE stopEvent = nullptr;
 
             {
                 std::unique_lock<std::mutex> lk(mtx_);
@@ -1052,7 +1391,18 @@ private:
                 onContextIdSaved = onContextIdSaved_;
                 onManualDone = onManualUploadDone_;
                 liveProvider = liveSnapshotProvider_;
+                cliLocator = cliLocatorOverride_;
+                processRunner = processRunnerOverride_;
+                stopEvent = stopEvent_;
             }
+
+            auto isStopping = [&]() -> bool {
+                if (stopEvent && WaitForSingleObject(stopEvent, 0) == WAIT_OBJECT_0) {
+                    return true;
+                }
+                std::lock_guard<std::mutex> lk(mtx_);
+                return !running_;
+            };
 
             // On periodic tick, capture active long-running session metrics if connected
             bool liveActive = false;
@@ -1091,12 +1441,12 @@ private:
                 continue;
             }
 
-            StitchCliLocation cli = locateStitchCli();
-            if (!cli.valid()) {
-                result.detail = L"未检测到本地 Stitch CLI，遥测快照已保存在本地";
+            const std::wstring effectiveWorkspace = trimTelemetryWorkspaceId(workspaceId);
+            if (effectiveWorkspace.empty()) {
+                result.status = UploadStatus::MissingWorkspaceId;
                 if (diag) {
-                    diag->record(DiagSeverity::Warn, L"TELEMETRY", L"STITCH_CLI_MISSING",
-                                 L"Saved locally; install @google/stitch to push to Loop", 60000ULL);
+                    diag->record(DiagSeverity::Warn, L"TELEMETRY", L"STITCH_WORKSPACE_MISSING",
+                                 L"Saved locally; set telemetry_workspace_id in config.ini to push to Loop", 60000ULL);
                 }
                 if (periodicDue && !force) {
                     std::lock_guard<std::mutex> lk(mtx_);
@@ -1106,10 +1456,27 @@ private:
                 continue;
             }
 
-            std::wstring effectiveWorkspace = workspaceId.empty() ? utf8ToWide(kDefaultStitchWorkspaceId) : workspaceId;
+            if (isStopping()) break;
+            StitchCliLocation cli = cliLocator ? cliLocator() : locateStitchCli();
+            if (isStopping()) break;
+            if (!cli.valid()) {
+                result.status = UploadStatus::CliMissing;
+                if (diag) {
+                    diag->record(DiagSeverity::Warn, L"TELEMETRY", L"STITCH_CLI_MISSING",
+                                 L"Saved locally; install @google/stitch to push to Loop", 60000ULL);
+                }
+                if (periodicDue && !force) {
+                    std::lock_guard<std::mutex> lk(mtx_);
+                    policy_.onPeriodicTickHandled(GetTickCount64(), false);
+                }
+                if (force && onManualDone && !isStopping()) onManualDone(result);
+                continue;
+            }
+
             std::wstring payloadWide = utf8ToWide(payloadJson);
 
-            auto invokeStitch = [&](bool isEdit, const std::wstring& ctxId, DWORD& code, std::string& out) -> bool {
+            auto invokeStitch = [&](bool isEdit, const std::wstring& ctxId, uint32_t& code, std::string& out,
+                                    bool& cancelled) -> bool {
                 std::vector<std::wstring> args = {cli.nodeExe, cli.stitchJs};
                 if (isEdit) {
                     args.push_back(L"edit");
@@ -1127,22 +1494,23 @@ private:
                 args.push_back(payloadWide);
                 args.push_back(L"--format");
                 args.push_back(L"json");
-                return runHiddenProcessCaptureStdout(args, 30000, code, out);
+                DWORD exitCodeDword = static_cast<DWORD>(-1);
+                const bool ok = processRunner ? processRunner(args, 30000, exitCodeDword, out, stopEvent, &cancelled)
+                                              : runHiddenProcessCaptureStdout(args, 30000, exitCodeDword, out,
+                                                                              stopEvent, &cancelled);
+                code = static_cast<uint32_t>(exitCodeDword);
+                return ok;
             };
 
-            DWORD exitCode = 1;
-            std::string stdoutStr;
-            bool ran = false;
-            bool usedEdit = !contextId.empty();
-            if (usedEdit) {
-                ran = invokeStitch(true, contextId, exitCode, stdoutStr);
-                if (!ran || exitCode != 0) {
-                    usedEdit = false;
-                    ran = invokeStitch(false, L"", exitCode, stdoutStr);
-                }
-            } else {
-                ran = invokeStitch(false, L"", exitCode, stdoutStr);
+            const StitchUploadExecution exec = executeStitchUploadWithFallback(contextId, isStopping, invokeStitch);
+            if (exec.cancelled || isStopping()) {
+                break;
             }
+
+            const bool ran = exec.ran;
+            const bool usedEdit = exec.usedEdit;
+            const DWORD exitCode = static_cast<DWORD>(exec.exitCode);
+            const std::string& stdoutStr = exec.stdoutStr;
 
             if (ran && exitCode == 0) {
                 result.uploaded = true;
@@ -1153,21 +1521,22 @@ private:
                         std::lock_guard<std::mutex> lk(mtx_);
                         contextId_ = returnedIdW;
                     }
-                    if (onContextIdSaved && returnedIdW != contextId) {
+                    if (onContextIdSaved && returnedIdW != contextId && !isStopping()) {
                         onContextIdSaved(returnedIdW);
                     }
                 }
-                result.detail = usedEdit ? L"已刷新 Stitch Loop 遥测快照" : L"已创建并上传 Stitch Loop 遥测快照";
+                result.status = usedEdit ? UploadStatus::Updated : UploadStatus::Created;
                 if (diag) {
                     diag->record(DiagSeverity::Info, L"TELEMETRY",
-                                 usedEdit ? L"LOOP_CONTEXT_UPDATED" : L"LOOP_CONTEXT_CREATED", result.detail);
+                                 usedEdit ? L"LOOP_CONTEXT_UPDATED" : L"LOOP_CONTEXT_CREATED",
+                                 usedEdit ? L"Updated Stitch Loop telemetry snapshot"
+                                          : L"Created and uploaded Stitch Loop telemetry snapshot");
                 }
             } else {
                 bool likelyAuth = (stdoutStr.find("UNAUTHENTICATED") != std::string::npos ||
                                    stdoutStr.find("stitch login") != std::string::npos ||
                                    stdoutStr.find("Not authenticated") != std::string::npos);
-                result.detail = likelyAuth ? L"Stitch CLI 尚未登录（请先运行 stitch login），快照已保存在本地"
-                                           : L"Stitch Loop 上传失败，快照已保存在本地";
+                result.status = likelyAuth ? UploadStatus::Unauthenticated : UploadStatus::UploadFailed;
                 if (diag) {
                     diag->record(DiagSeverity::Warn, L"TELEMETRY",
                                  likelyAuth ? L"STITCH_UNAUTHENTICATED" : L"LOOP_UPLOAD_FAILED",
@@ -1187,7 +1556,7 @@ private:
                 }
             }
 
-            if (force && onManualDone) {
+            if (force && onManualDone && !isStopping()) {
                 onManualDone(result);
             }
         }
@@ -1197,6 +1566,7 @@ private:
     std::mutex mtx_;
     std::condition_variable cv_;
     bool running_ = false;
+    HANDLE stopEvent_ = nullptr;
     TelemetryUploadPolicy policy_;
     bool pendingLocalSave_ = false;
     bool pendingForce_ = false;
@@ -1208,6 +1578,8 @@ private:
     std::function<void(const std::wstring&)> onContextIdSaved_;
     std::function<void(const UploadResult&)> onManualUploadDone_;
     std::function<TelemetrySessionSummary()> liveSnapshotProvider_;
+    CliLocatorFn cliLocatorOverride_;
+    ProcessRunnerFn processRunnerOverride_;
     std::thread worker_;
 };
 

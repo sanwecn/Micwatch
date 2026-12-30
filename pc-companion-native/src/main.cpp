@@ -36,6 +36,7 @@
 #include <cstring>
 #include <iterator>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -65,6 +66,7 @@ constexpr GUID kGuidConsoleDisplayState = {
 constexpr UINT_PTR TIMER_UI = 1;
 constexpr UINT_PTR TIMER_AUDIO_DEBOUNCE = 2;
 constexpr UINT_PTR TIMER_USB_DEBOUNCE = 3;
+constexpr UINT_PTR TIMER_ROOM_TIMEOUT = 4;
 constexpr UINT kAudioDeviceDebounceMs = 300;
 constexpr UINT kUsbDeviceDebounceMs = 200;
 constexpr int HOTKEY_ID_MUTE = 1;
@@ -435,6 +437,8 @@ struct HeaderRenderCache {
     HBRUSH hBrMicActive = nullptr;
     HBRUSH hBrMicMuted = nullptr;
     HBRUSH hBrSpk = nullptr;
+    HBRUSH hBrBufOk = nullptr;
+    HBRUSH hBrBufWarn = nullptr;
 
     HeaderRenderCache() = default;
     ~HeaderRenderCache() { release(); }
@@ -558,6 +562,8 @@ struct HeaderRenderCache {
             replaceBrush(hBrMicActive, theme.micBarActive);
             replaceBrush(hBrMicMuted, theme.micBarMuted);
             replaceBrush(hBrSpk, theme.spkBar);
+            replaceBrush(hBrBufOk, theme.ok);
+            replaceBrush(hBrBufWarn, theme.warn);
             replaceBrush(hBrEyeIdle, theme.eyeIdle);
             replaceBrush(hBrEyeConnected, theme.eyeConnected);
             replaceBrush(hBrEyeMuted, theme.eyeMuted);
@@ -577,8 +583,9 @@ struct HeaderRenderCache {
             replacePen(hPenEyeMuted, eyeWpx, theme.eyeMuted);
             gdiRingPenState.invalidate();
 
-            if (!hBrFace || !hBrTrack || !hBrMicActive || !hBrMicMuted || !hBrSpk || !hBrEyeIdle || !hBrEyeConnected ||
-                !hBrEyeMuted || !hPenBorder || !hPenEyeIdle || !hPenEyeConnected || !hPenEyeMuted) {
+            if (!hBrFace || !hBrTrack || !hBrMicActive || !hBrMicMuted || !hBrSpk || !hBrBufOk || !hBrBufWarn ||
+                !hBrEyeIdle || !hBrEyeConnected || !hBrEyeMuted || !hPenBorder || !hPenEyeIdle || !hPenEyeConnected ||
+                !hPenEyeMuted) {
                 return false;
             }
         }
@@ -636,6 +643,8 @@ struct HeaderRenderCache {
         delObj(hBrMicActive);
         delObj(hBrMicMuted);
         delObj(hBrSpk);
+        delObj(hBrBufOk);
+        delObj(hBrBufWarn);
         gdiRingPenState.invalidate();
     }
 
@@ -643,6 +652,197 @@ struct HeaderRenderCache {
         releaseGdiplus();
         releaseGdi();
         staticState.invalidate();
+        dpiState.invalidate();
+    }
+};
+
+enum class SensorBrushKind {
+    Track,
+    Accent,
+    Ok,
+    Warn,
+    Text,
+    BorderControl,
+};
+
+struct SensorRenderCache {
+    nomi::DpiResourceCacheState dpiState;
+
+    // Persistent GDI+ resources (explicitly reset before GdiplusShutdown)
+    std::unique_ptr<Gdiplus::SolidBrush> gpCardBrush;
+    std::unique_ptr<Gdiplus::SolidBrush> gpTrackBrush;
+    std::unique_ptr<Gdiplus::SolidBrush> gpAccentBrush;
+    std::unique_ptr<Gdiplus::SolidBrush> gpOkBrush;
+    std::unique_ptr<Gdiplus::SolidBrush> gpWarnBrush;
+    std::unique_ptr<Gdiplus::SolidBrush> gpTextBrush;
+    std::unique_ptr<Gdiplus::SolidBrush> gpBorderControlBrush;
+    std::unique_ptr<Gdiplus::Pen> gpCardPen;
+    std::unique_ptr<Gdiplus::Pen> gpHcOutlinePen;
+    std::unique_ptr<Gdiplus::GraphicsPath> gpScratchPath;
+
+    // Persistent GDI fallback resources
+    HBRUSH hBrCard = nullptr;
+    HBRUSH hBrTrack = nullptr;
+    HBRUSH hBrAccent = nullptr;
+    HBRUSH hBrOk = nullptr;
+    HBRUSH hBrWarn = nullptr;
+    HBRUSH hBrText = nullptr;
+    HBRUSH hBrBorderControl = nullptr;
+    HPEN hPenBorder = nullptr;
+
+    SensorRenderCache() = default;
+    ~SensorRenderCache() { release(); }
+    SensorRenderCache(const SensorRenderCache&) = delete;
+    SensorRenderCache& operator=(const SensorRenderCache&) = delete;
+
+    bool ensureResources(UINT dpi, bool gdiplusOk, uint64_t themeGen, const nomi::ThemePalette& theme) {
+        if (!dpiState.needsRebuild(dpi, gdiplusOk, themeGen)) {
+            return true;
+        }
+        if (gdiplusOk) {
+            releaseGdi();
+            auto ensureBrush = [](std::unique_ptr<Gdiplus::SolidBrush>& dst, nomi::ColorRgb col) {
+                if (!dst) {
+                    dst = std::make_unique<Gdiplus::SolidBrush>(toGpColor(col));
+                } else {
+                    dst->SetColor(toGpColor(col));
+                }
+            };
+            auto ensurePen = [](std::unique_ptr<Gdiplus::Pen>& dst, nomi::ColorRgb col, float width) {
+                if (!dst) {
+                    dst = std::make_unique<Gdiplus::Pen>(toGpColor(col), width);
+                } else {
+                    dst->SetColor(toGpColor(col));
+                    dst->SetWidth(width);
+                }
+            };
+
+            ensureBrush(gpCardBrush, theme.card);
+            ensureBrush(gpTrackBrush, theme.meterTrack);
+            ensureBrush(gpAccentBrush, theme.accent);
+            ensureBrush(gpOkBrush, theme.ok);
+            ensureBrush(gpWarnBrush, theme.warn);
+            ensureBrush(gpTextBrush, theme.text);
+            ensureBrush(gpBorderControlBrush, theme.borderControl);
+            if (!gpScratchPath) {
+                gpScratchPath = std::make_unique<Gdiplus::GraphicsPath>();
+            }
+
+            float borderW = std::max(1.0f, scaleDpiF(1.0f, dpi));
+            ensurePen(gpCardPen, theme.border, borderW);
+            ensurePen(gpHcOutlinePen, theme.border, 1.0f);
+
+            if (!gpCardBrush || !gpTrackBrush || !gpAccentBrush || !gpOkBrush || !gpWarnBrush || !gpTextBrush ||
+                !gpBorderControlBrush || !gpCardPen || !gpHcOutlinePen || !gpScratchPath) {
+                return false;
+            }
+        } else {
+            releaseGdiplus();
+            auto replaceBrush = [](HBRUSH& dst, nomi::ColorRgb col) {
+                HBRUSH next = CreateSolidBrush(static_cast<COLORREF>(col));
+                if (next) {
+                    if (dst) DeleteObject(dst);
+                    dst = next;
+                }
+            };
+            auto replacePen = [](HPEN& dst, int width, nomi::ColorRgb col) {
+                HPEN next = CreatePen(PS_SOLID, width, static_cast<COLORREF>(col));
+                if (next) {
+                    if (dst) DeleteObject(dst);
+                    dst = next;
+                }
+            };
+
+            replaceBrush(hBrCard, theme.card);
+            replaceBrush(hBrTrack, theme.meterTrack);
+            replaceBrush(hBrAccent, theme.accent);
+            replaceBrush(hBrOk, theme.ok);
+            replaceBrush(hBrWarn, theme.warn);
+            replaceBrush(hBrText, theme.text);
+            replaceBrush(hBrBorderControl, theme.borderControl);
+            replacePen(hPenBorder, std::max(1, scaleDpi(1, dpi)), theme.border);
+
+            if (!hBrCard || !hBrTrack || !hBrAccent || !hBrOk || !hBrWarn || !hBrText || !hBrBorderControl ||
+                !hPenBorder) {
+                return false;
+            }
+        }
+
+        dpiState.markBuilt(dpi, gdiplusOk, themeGen);
+        return true;
+    }
+
+    Gdiplus::SolidBrush* gpBrush(SensorBrushKind kind) const {
+        switch (kind) {
+        case SensorBrushKind::Track:
+            return gpTrackBrush.get();
+        case SensorBrushKind::Accent:
+            return gpAccentBrush.get();
+        case SensorBrushKind::Ok:
+            return gpOkBrush.get();
+        case SensorBrushKind::Warn:
+            return gpWarnBrush.get();
+        case SensorBrushKind::Text:
+            return gpTextBrush.get();
+        case SensorBrushKind::BorderControl:
+            return gpBorderControlBrush.get();
+        }
+        return gpTrackBrush.get();
+    }
+
+    HBRUSH gdiBrush(SensorBrushKind kind) const {
+        switch (kind) {
+        case SensorBrushKind::Track:
+            return hBrTrack;
+        case SensorBrushKind::Accent:
+            return hBrAccent;
+        case SensorBrushKind::Ok:
+            return hBrOk;
+        case SensorBrushKind::Warn:
+            return hBrWarn;
+        case SensorBrushKind::Text:
+            return hBrText;
+        case SensorBrushKind::BorderControl:
+            return hBrBorderControl;
+        }
+        return hBrTrack;
+    }
+
+    void invalidateForDpi() { dpiState.invalidate(); }
+
+    void releaseGdiplus() {
+        gpScratchPath.reset();
+        gpHcOutlinePen.reset();
+        gpCardPen.reset();
+        gpBorderControlBrush.reset();
+        gpTextBrush.reset();
+        gpWarnBrush.reset();
+        gpOkBrush.reset();
+        gpAccentBrush.reset();
+        gpTrackBrush.reset();
+        gpCardBrush.reset();
+    }
+
+    void releaseGdi() {
+        auto delObj = [](auto& handle) {
+            if (handle) {
+                DeleteObject(handle);
+                handle = nullptr;
+            }
+        };
+        delObj(hBrCard);
+        delObj(hBrTrack);
+        delObj(hBrAccent);
+        delObj(hBrOk);
+        delObj(hBrWarn);
+        delObj(hBrText);
+        delObj(hBrBorderControl);
+        delObj(hPenBorder);
+    }
+
+    void release() {
+        releaseGdiplus();
+        releaseGdi();
         dpiState.invalidate();
     }
 };
@@ -868,6 +1068,7 @@ struct AppState {
     OffscreenBuffer sensorGdi;
     OffscreenBuffer bannerGdi;
     HeaderRenderCache headerCache;
+    SensorRenderCache sensorCache;
     TrackbarRenderCache trackbarCache;
 
     NOTIFYICONDATAW nid{};
@@ -879,12 +1080,14 @@ struct AppState {
     nomi::SensorDirtyTracker sensorDirty;
     nomi::SensorLiveSnapshot lastSensorLive;
     bool lastSensorStreamSent = false;
+    nomi::SensorPollGate sensorPollGate;
     uint64_t headerStatusRevision = 0;
     bool hasSyncedHeaderStatus = false;
     nomi::EngineStatus lastSyncedHeaderStatus;
 
     nomi::NomiEngine engine;
     nomi::StitchTelemetryUploader telemetryUploader;
+    bool showDevTelemetry = false;
     std::wstring configPath;
     nomi::AppConfig config;
     bool configDirty = false;
@@ -930,6 +1133,7 @@ struct AppState {
     bool layoutWifiPaired = false;
     bool layoutWifiMismatch = false;
     bool layoutMonitorEnabled = false;
+    bool layoutShowTelemetry = false;
     nomi::SensorPanelConfig layoutSensorPanel;
     nomi::SetupBannerState bannerState;
     bool bannerCollapsed = false;
@@ -947,6 +1151,9 @@ struct AppState {
          btnSetupSoundSettings = nullptr, btnSetupAdb = nullptr, btnSetupWifi = nullptr, btnSetupInstallApk = nullptr;
     int lastBtnSetupInstallEnabled = -1;
     std::wstring lastBtnSetupInstallText;
+    bool vbCableRepairInProgress = false;
+    int lastBtnSetupVbRepairEnabled = -1;
+    std::wstring lastBtnSetupVbRepairText;
 
     // Inline Room Auto-EQ controls (Sensor Telemetry card)
     HWND btnRoomEqCal = nullptr, btnRoomEqCancel = nullptr, btnRoomEqReset = nullptr;
@@ -1001,6 +1208,8 @@ struct AppState {
     HWND chkEcho = nullptr, chkAutostart = nullptr, chkMonitor = nullptr, chkPresenceWake = nullptr,
          chkTelemetry = nullptr;
     HWND lblMuteHotkey = nullptr, hkMute = nullptr, btnMuteHotkeyApply = nullptr, btnMuteHotkeyClear = nullptr;
+    int lastBtnMuteHotkeyApplyEnabled = -1;
+    int lastBtnMuteHotkeyClearEnabled = -1;
     HWND btnMute = nullptr, btnRefresh = nullptr, btnExportDiag = nullptr, btnTray = nullptr;
     HPOWERNOTIFY hDisplayPowerNotify = nullptr;
     nomi::PresenceWakePolicy presenceWakePolicy;
@@ -1120,8 +1329,10 @@ void refreshTheme(AppState& app, bool force = false) {
 
     rebuildThemeBrushes(app);
     app.headerCache.invalidateForDpi();
+    app.sensorCache.invalidateForDpi();
     app.trackbarCache.invalidateForDpi();
     app.headerDirty.reset();
+    app.sensorDirty.reset();
 
     if (hcChanged || force) {
         setAppDarkMode(!app.theme.highContrast, false);
@@ -1367,6 +1578,10 @@ void syncSensorLiveStreamState(AppState& app) {
     if (wantLive != app.lastSensorStreamSent) {
         app.lastSensorStreamSent = wantLive;
         app.engine.setSensorLiveStreamEnabled(wantLive);
+        if (!wantLive) {
+            app.lastSensorLive = nomi::SensorLiveSnapshot{};
+            app.sensorPollGate.reset();
+        }
     }
 }
 
@@ -1388,11 +1603,56 @@ void setValidationHint(AppState& app, const std::wstring& hint) {
     invalidateHeaderArea(app);
 }
 
+void applyMuteHotkeyFromUi(AppState& app);
+void clearMuteHotkeyFromUi(AppState& app);
+
+nomi::HotkeyBinding activeMuteHotkeyBinding(const AppState& app) {
+    return app.muteHotkeyState.registered ? app.muteHotkeyState.binding : nomi::HotkeyBinding{};
+}
+
+void syncHotkeyActionButtons(AppState& app) {
+    const nomi::HotkeyBinding active = activeMuteHotkeyBinding(app);
+    const bool isDirty = (app.pendingMuteHotkey != active);
+    if (app.btnMuteHotkeyApply) {
+        const int wantApplyEnabled = isDirty ? 1 : 0;
+        if (app.lastBtnMuteHotkeyApplyEnabled != wantApplyEnabled) {
+            app.lastBtnMuteHotkeyApplyEnabled = wantApplyEnabled;
+            EnableWindow(app.btnMuteHotkeyApply, isDirty ? TRUE : FALSE);
+        }
+    }
+    if (app.btnMuteHotkeyClear) {
+        const bool canClear =
+            !active.isDisabled() || !app.pendingMuteHotkey.isDisabled() || !app.config.muteHotkey.empty();
+        const int wantClearEnabled = canClear ? 1 : 0;
+        if (app.lastBtnMuteHotkeyClearEnabled != wantClearEnabled) {
+            app.lastBtnMuteHotkeyClearEnabled = wantClearEnabled;
+            EnableWindow(app.btnMuteHotkeyClear, canClear ? TRUE : FALSE);
+        }
+    }
+}
+
+void syncVbCableRepairButton(AppState& app) {
+    if (!app.btnSetupVbRepair) return;
+    const int wantEnabled = app.vbCableRepairInProgress ? 0 : 1;
+    if (app.lastBtnSetupVbRepairEnabled != wantEnabled) {
+        app.lastBtnSetupVbRepairEnabled = wantEnabled;
+        EnableWindow(app.btnSetupVbRepair, app.vbCableRepairInProgress ? FALSE : TRUE);
+    }
+    const std::wstring wantText = nomi::tr(app.vbCableRepairInProgress ? nomi::StrId::BannerVbRepairBtnRepairing
+                                                                       : nomi::StrId::BannerVbRepairBtn);
+    if (app.lastBtnSetupVbRepairText != wantText) {
+        app.lastBtnSetupVbRepairText = wantText;
+        SetWindowTextW(app.btnSetupVbRepair, wantText.c_str());
+    }
+}
+
 void syncHotkeyControlFromBinding(AppState& app, const nomi::HotkeyBinding& binding) {
     app.pendingMuteHotkey = binding;
-    if (!app.hkMute) return;
-    const std::wstring text = binding.isDisabled() ? L"" : nomi::formatHotkeyBinding(binding);
-    SetWindowTextW(app.hkMute, text.c_str());
+    if (app.hkMute) {
+        const std::wstring text = binding.isDisabled() ? L"" : nomi::formatHotkeyBinding(binding);
+        SetWindowTextW(app.hkMute, text.c_str());
+    }
+    syncHotkeyActionButtons(app);
 }
 
 uint32_t readCurrentHotkeyModifiers() {
@@ -1439,16 +1699,25 @@ LRESULT CALLBACK hotkeyEditSubclassProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
             nomi::HotkeyBinding currentBinding;
             nomi::parseHotkeyString(app->config.muteHotkey, currentBinding);
             syncHotkeyControlFromBinding(*app, currentBinding);
+            setValidationHint(*app, L"");
             return 0;
         }
         case nomi::HotkeyCaptureAction::Clear:
-            syncHotkeyControlFromBinding(*app, nomi::HotkeyBinding{});
+            clearMuteHotkeyFromUi(*app);
+            return 0;
+        case nomi::HotkeyCaptureAction::Commit:
+            applyMuteHotkeyFromUi(*app);
             return 0;
         case nomi::HotkeyCaptureAction::InvalidNeedsModifier:
             setValidationHint(*app, nomi::tr(nomi::StrId::HintHotkeyNeedModifier));
             return 0;
         case nomi::HotkeyCaptureAction::Accept:
             syncHotkeyControlFromBinding(*app, captured);
+            if (captured != activeMuteHotkeyBinding(*app)) {
+                setValidationHint(*app, nomi::tr(nomi::StrId::HintHotkeyPendingApply));
+            } else {
+                setValidationHint(*app, L"");
+            }
             return 0;
         }
         break;
@@ -1497,6 +1766,7 @@ bool applyMuteHotkeyBinding(AppState& app, const nomi::HotkeyBinding& binding, b
         nomi::applyHotkeyBindingTransaction(app.muteHotkeyState, binding, doRegister, doUnregister);
 
     if (status == nomi::HotkeyApplyStatus::InvalidBinding) {
+        syncHotkeyActionButtons(app);
         if (showFeedback) {
             setValidationHint(app, nomi::tr(nomi::StrId::HintHotkeyNeedModifier));
         }
@@ -1545,6 +1815,7 @@ bool applyMuteHotkeyBinding(AppState& app, const nomi::HotkeyBinding& binding, b
     const nomi::StrId suffixId = (registerErr == ERROR_HOTKEY_ALREADY_REGISTERED)
                                      ? nomi::StrId::HintHotkeyConflictSuffix
                                      : nomi::StrId::HintHotkeyRegFailedSuffix;
+    syncHotkeyActionButtons(app);
     setValidationHint(app,
                       std::wstring(nomi::tr(nomi::StrId::HintHotkeyConflictPrefix)) + formatted + nomi::tr(suffixId));
     return false;
@@ -1951,19 +2222,21 @@ void applyAdaptiveLayout(AppState& app, bool force = false, const RECT* dpiSugge
 
     const bool watchAppMissingForBanner =
         app.lastStatus.adbReachable && app.lastStatus.hasOnlineUsbDevice && app.lastStatus.watchAppMissing;
-    const nomi::SetupBannerState expandedBanner =
-        nomi::computeSetupBannerState(app.config.mode, app.lastStatus.vbcableFound, app.lastStatus.adbMissing, false,
-                                      app.lastStatus.vbCableHealth.status, watchAppMissingForBanner);
+    const bool outputNotDefaultCapture = app.lastStatus.vbCableHealth.needsDefaultCaptureHint();
+    const nomi::SetupBannerState expandedBanner = nomi::computeSetupBannerState(
+        app.config.mode, app.lastStatus.vbcableFound, app.lastStatus.adbMissing, false,
+        app.lastStatus.vbCableHealth.status, watchAppMissingForBanner, outputNotDefaultCapture);
     if (!expandedBanner.visible) {
         app.bannerCollapseUserOverride = false;
         app.bannerCollapsed = false;
     } else if (!app.bannerCollapseUserOverride) {
-        app.bannerCollapsed = nomi::shouldDefaultBannerCollapsed(app.config.mode, duplex, expandedBanner, maxClientH,
-                                                                 monitorEnabled, wifiPaired, wifiMismatch, sensorCfg);
+        app.bannerCollapsed =
+            nomi::shouldDefaultBannerCollapsed(app.config.mode, duplex, expandedBanner, maxClientH, monitorEnabled,
+                                               wifiPaired, wifiMismatch, sensorCfg, app.showDevTelemetry);
     }
     const nomi::SetupBannerState nextBanner = nomi::computeSetupBannerState(
         app.config.mode, app.lastStatus.vbcableFound, app.lastStatus.adbMissing, app.bannerCollapsed,
-        app.lastStatus.vbCableHealth.status, watchAppMissingForBanner);
+        app.lastStatus.vbCableHealth.status, watchAppMissingForBanner, outputNotDefaultCapture);
 
     bool usbPresentChanged = nextBanner.needAdb && (app.lastStatus.usbHardwarePresent != app.lastBannerUsbPresent);
     bool watchAppBannerTextChanged =
@@ -1974,7 +2247,8 @@ void applyAdaptiveLayout(AppState& app, bool force = false, const RECT* dpiSugge
     if (!force && app.layoutInitialized && !dpiChanged && app.layoutMode == app.config.mode &&
         app.layoutDuplexActive == duplex && app.layoutMonitorEnabled == monitorEnabled &&
         app.layoutWifiPaired == wifiPaired && app.layoutWifiMismatch == wifiMismatch &&
-        app.layoutSensorPanel == sensorCfg && app.bannerState == nextBanner) {
+        app.layoutShowTelemetry == app.showDevTelemetry && app.layoutSensorPanel == sensorCfg &&
+        app.bannerState == nextBanner) {
         if ((usbPresentChanged || watchAppBannerTextChanged) && app.uiVisible && !IsIconic(app.hwnd)) {
             app.lastBannerUsbPresent = app.lastStatus.usbHardwarePresent;
             app.lastBannerWatchAppInstalling = app.lastStatus.watchAppInstalling;
@@ -1987,8 +2261,8 @@ void applyAdaptiveLayout(AppState& app, bool force = false, const RECT* dpiSugge
         return;
     }
 
-    const nomi::WindowLayout layout = nomi::computeWindowLayout(app.config.mode, duplex, nextBanner, monitorEnabled,
-                                                                wifiPaired, wifiMismatch, sensorCfg);
+    const nomi::WindowLayout layout = nomi::computeWindowLayout(
+        app.config.mode, duplex, nextBanner, monitorEnabled, wifiPaired, wifiMismatch, sensorCfg, app.showDevTelemetry);
     app.layoutInitialized = true;
     app.layoutDpi = app.dpi;
     app.layoutMode = app.config.mode;
@@ -1996,6 +2270,7 @@ void applyAdaptiveLayout(AppState& app, bool force = false, const RECT* dpiSugge
     app.layoutWifiPaired = wifiPaired;
     app.layoutWifiMismatch = wifiMismatch;
     app.layoutMonitorEnabled = monitorEnabled;
+    app.layoutShowTelemetry = app.showDevTelemetry;
     app.layoutSensorPanel = sensorCfg;
     app.bannerState = nextBanner;
     app.lastBannerUsbPresent = app.lastStatus.usbHardwarePresent;
@@ -2073,6 +2348,9 @@ void applyAdaptiveLayout(AppState& app, bool force = false, const RECT* dpiSugge
                             isWindowOrChildFocused(app.lblSpk, focused) ||
                             isWindowOrChildFocused(app.lblSpkVal, focused) ||
                             isWindowOrChildFocused(app.chkEcho, focused);
+        }
+        if (!layout.showTelemetry) {
+            hidingFocused = hidingFocused || isWindowOrChildFocused(app.chkTelemetry, focused);
         }
         if (hidingFocused) {
             HWND targetRadio = getActiveModeRadio(app);
@@ -2178,7 +2456,7 @@ void applyAdaptiveLayout(AppState& app, bool force = false, const RECT* dpiSugge
     place(app.chkEcho, layout.chkEcho, layout.showSpeaker);
     place(app.chkAutostart, layout.chkAutostart, true);
     place(app.chkMonitor, layout.chkMonitor, true);
-    place(app.chkTelemetry, layout.chkTelemetry, true);
+    place(app.chkTelemetry, layout.chkTelemetry, layout.showTelemetry);
     place(app.chkPresenceWake, layout.chkPresenceWake, true);
 
     place(app.lblMuteHotkey, layout.lblMuteHotkey, true);
@@ -2415,6 +2693,7 @@ void syncUiFromStatus(AppState& app, bool invalidateIfVisible) {
             EnableWindow(app.btnRoomEqReset, wantResetEnabled ? TRUE : FALSE);
         }
     }
+    syncVbCableRepairButton(app);
 
     applyAdaptiveLayout(app);
 
@@ -2605,6 +2884,20 @@ void applyDeviceRefreshSnapshot(AppState& app, uint64_t postedGen) {
 
     app.lastAppliedDeviceGen = snap.generation;
     applyPopulatedDeviceSnapshot(app, snap, true);
+    if (snap.vbCableRepairAttempted) {
+        app.vbCableRepairInProgress = false;
+        syncVbCableRepairButton(app);
+        if (snap.vbCableEndpointsRepaired > 0) {
+            setValidationHint(app, std::wstring(nomi::tr(nomi::StrId::HintVbRepairRepairedPrefix)) +
+                                       std::to_wstring(snap.vbCableEndpointsRepaired) +
+                                       nomi::tr(nomi::StrId::HintVbRepairRepairedSuffix));
+        } else if (FAILED(snap.vbCableRepairError)) {
+            setValidationHint(app, std::wstring(nomi::tr(nomi::StrId::HintVbRepairFailedPrefix)) +
+                                       nomi::formatHresultHex(static_cast<uint32_t>(snap.vbCableRepairError)) + L")");
+        } else {
+            setValidationHint(app, nomi::tr(nomi::StrId::HintVbRepairAlreadyHealthy));
+        }
+    }
 }
 
 void setModeFromUi(AppState& app, nomi::ModePref mode, bool updateRadios) {
@@ -2690,32 +2983,30 @@ void drawSensorTelemetryCard(HDC hdc, AppState& app) {
     HDC mem = app.sensorGdi.ensure(hdc, w, h);
     if (!mem) return;
 
+    auto& cache = app.sensorCache;
+    if (!cache.ensureResources(dpi, app.gdiplusOk, app.themeGeneration, theme)) return;
+
     RECT full{0, 0, w, h};
     FillRect(mem, &full, app.hBrBg);
 
     const float cardRad = scaleDpiF(10.0f, dpi);
-    std::unique_ptr<Gdiplus::Graphics> gpGfx;
+    std::optional<Gdiplus::Graphics> gpGfx;
     if (app.gdiplusOk) {
-        gpGfx = std::make_unique<Gdiplus::Graphics>(mem);
+        gpGfx.emplace(mem);
         gpGfx->SetSmoothingMode(Gdiplus::SmoothingModeHighQuality);
         gpGfx->SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
-        Gdiplus::GraphicsPath path;
-        addRoundedRectPath(path, 0.5f, 0.5f, static_cast<float>(w) - 1.0f, static_cast<float>(h) - 1.0f, cardRad);
-        Gdiplus::SolidBrush bgBr(toGpColor(theme.card));
-        Gdiplus::Pen borderPen(toGpColor(theme.border), std::max(1.0f, scaleDpiF(1.0f, dpi)));
-        gpGfx->FillPath(&bgBr, &path);
-        gpGfx->DrawPath(&borderPen, &path);
+        cache.gpScratchPath->Reset();
+        addRoundedRectPath(*cache.gpScratchPath, 0.5f, 0.5f, static_cast<float>(w) - 1.0f, static_cast<float>(h) - 1.0f,
+                           cardRad);
+        gpGfx->FillPath(cache.gpCardBrush.get(), cache.gpScratchPath.get());
+        gpGfx->DrawPath(cache.gpCardPen.get(), cache.gpScratchPath.get());
     } else {
-        HBRUSH brCard = CreateSolidBrush(static_cast<COLORREF>(theme.card));
-        HPEN penBorder = CreatePen(PS_SOLID, std::max(1, scaleDpi(1, dpi)), static_cast<COLORREF>(theme.border));
-        HGDIOBJ oldBr = SelectObject(mem, brCard);
-        HGDIOBJ oldPen = SelectObject(mem, penBorder);
+        HGDIOBJ oldBr = SelectObject(mem, cache.hBrCard);
+        HGDIOBJ oldPen = SelectObject(mem, cache.hPenBorder);
         int rad = scaleDpi(10, dpi);
         RoundRect(mem, 0, 0, w, h, rad, rad);
         SelectObject(mem, oldPen);
         SelectObject(mem, oldBr);
-        DeleteObject(penBorder);
-        DeleteObject(brCard);
     }
 
     const bool connected = app.lastStatus.connected;
@@ -2733,31 +3024,31 @@ void drawSensorTelemetryCard(HDC hdc, AppState& app) {
     const int valX = scaleDpi(318, dpi);
     const int valRight = w - scaleDpi(10, dpi);
 
-    auto drawTrackFill = [&](int x, int y, int bw, int bh, nomi::ColorRgb col, bool outlineIfHc) {
+    auto drawTrackFill = [&](int x, int y, int bw, int bh, SensorBrushKind kind, bool outlineIfHc) {
         if (bw <= 0 || bh <= 0) return;
         if (gpGfx) {
-            Gdiplus::GraphicsPath p;
-            addRoundedRectPath(p, static_cast<float>(x), static_cast<float>(y), static_cast<float>(bw),
-                               static_cast<float>(bh), static_cast<float>(bh) * 0.5f);
-            Gdiplus::SolidBrush br(toGpColor(col));
-            gpGfx->FillPath(&br, &p);
+            cache.gpScratchPath->Reset();
+            addRoundedRectPath(*cache.gpScratchPath, static_cast<float>(x), static_cast<float>(y),
+                               static_cast<float>(bw), static_cast<float>(bh), static_cast<float>(bh) * 0.5f);
+            gpGfx->FillPath(cache.gpBrush(kind), cache.gpScratchPath.get());
             if (outlineIfHc && theme.highContrast) {
-                Gdiplus::Pen pen(toGpColor(theme.border), 1.0f);
-                gpGfx->DrawPath(&pen, &p);
+                gpGfx->DrawPath(cache.gpHcOutlinePen.get(), cache.gpScratchPath.get());
             }
         } else {
             RECT r{x, y, x + bw, y + bh};
-            HBRUSH br = CreateSolidBrush(static_cast<COLORREF>(col));
-            FillRect(mem, &r, br);
-            DeleteObject(br);
+            FillRect(mem, &r, cache.gdiBrush(kind));
         }
     };
 
-    auto drawTick = [&](int x, int yTop, int yBot, nomi::ColorRgb col, int thickPx) {
-        RECT r{x - thickPx / 2, yTop, x + (thickPx + 1) / 2, yBot};
-        HBRUSH br = CreateSolidBrush(static_cast<COLORREF>(col));
-        FillRect(mem, &r, br);
-        DeleteObject(br);
+    auto drawTick = [&](int x, int yTop, int yBot, SensorBrushKind kind, int thickPx) {
+        if (thickPx <= 0 || yBot <= yTop) return;
+        const int left = x - thickPx / 2;
+        if (gpGfx) {
+            gpGfx->FillRectangle(cache.gpBrush(kind), left, yTop, thickPx, yBot - yTop);
+        } else {
+            RECT r{left, yTop, x + (thickPx + 1) / 2, yBot};
+            FillRect(mem, &r, cache.gdiBrush(kind));
+        }
     };
 
     auto rowLocalY = [&](const nomi::UiRect& row) -> int { return scaleDpi(row.y - pr.y, dpi); };
@@ -2771,7 +3062,7 @@ void drawSensorTelemetryCard(HDC hdc, AppState& app) {
         SetTextColor(mem, static_cast<COLORREF>(theme.subText));
         DrawTextW(mem, nomi::tr(nomi::StrId::SensorLblLight), -1, &rLbl, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
-        drawTrackFill(trackX, ty, trackW, trackH, theme.meterTrack, true);
+        drawTrackFill(trackX, ty, trackW, trackH, SensorBrushKind::Track, true);
 
         std::wstring readout = nomi::tr(nomi::StrId::SensorWaiting);
         nomi::ColorRgb valCol = theme.subText;
@@ -2780,10 +3071,11 @@ void drawSensorTelemetryCard(HDC hdc, AppState& app) {
                 return std::clamp(static_cast<float>(std::log10(1.0 + static_cast<double>(lx)) / 3.0), 0.0f, 1.0f);
             };
             int fillW = static_cast<int>(std::lround(luxToNorm(snap.currentLux) * static_cast<float>(trackW)));
-            drawTrackFill(trackX, ty, std::max(fillW, snap.currentLux > 0 ? 3 : 0), trackH, theme.accent, false);
+            drawTrackFill(trackX, ty, std::max(fillW, snap.currentLux > 0 ? 3 : 0), trackH, SensorBrushKind::Accent,
+                          false);
             int baseX =
                 trackX + static_cast<int>(std::lround(luxToNorm(snap.baselineLux) * static_cast<float>(trackW)));
-            drawTick(baseX, ty - scaleDpi(2, dpi), ty + trackH + scaleDpi(2, dpi), theme.text,
+            drawTick(baseX, ty - scaleDpi(2, dpi), ty + trackH + scaleDpi(2, dpi), SensorBrushKind::Text,
                      std::max(2, scaleDpi(2, dpi)));
             wchar_t buf[48]{};
             swprintf_s(buf, L"%u / %u lux", static_cast<unsigned>(snap.currentLux),
@@ -2804,9 +3096,9 @@ void drawSensorTelemetryCard(HDC hdc, AppState& app) {
         SetTextColor(mem, static_cast<COLORREF>(theme.subText));
         DrawTextW(mem, nomi::tr(nomi::StrId::SensorLblBaro), -1, &rLbl, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
-        drawTrackFill(trackX, ty, trackW, trackH, theme.meterTrack, true);
+        drawTrackFill(trackX, ty, trackW, trackH, SensorBrushKind::Track, true);
         const int midX = trackX + trackW / 2;
-        drawTick(midX, ty - 1, ty + trackH + 1, theme.borderControl, 1);
+        drawTick(midX, ty - 1, ty + trackH + 1, SensorBrushKind::BorderControl, 1);
 
         std::wstring readout = nomi::tr(nomi::StrId::SensorWaiting);
         nomi::ColorRgb valCol = theme.subText;
@@ -2815,17 +3107,17 @@ void drawSensorTelemetryCard(HDC hdc, AppState& app) {
             float norm = std::clamp(snap.baroDeltaPa / kFullScalePa, -1.0f, 1.0f);
             float thNorm = std::clamp(snap.baroThresholdPa / kFullScalePa, 0.05f, 0.95f);
             const bool overThreshold = std::fabs(snap.baroDeltaPa) >= snap.baroThresholdPa;
-            nomi::ColorRgb barCol = overThreshold ? theme.warn : theme.ok;
+            SensorBrushKind barKind = overThreshold ? SensorBrushKind::Warn : SensorBrushKind::Ok;
             int halfW = trackW / 2;
             int deltaPx = static_cast<int>(std::lround(std::fabs(norm) * static_cast<float>(halfW)));
             if (deltaPx > 0) {
                 int bx = (norm >= 0.0f) ? midX : (midX - deltaPx);
-                drawTrackFill(bx, ty, deltaPx, trackH, barCol, false);
+                drawTrackFill(bx, ty, deltaPx, trackH, barKind, false);
             }
             int thPx = static_cast<int>(std::lround(thNorm * static_cast<float>(halfW)));
-            drawTick(midX - thPx, ty - scaleDpi(2, dpi), ty + trackH + scaleDpi(2, dpi), theme.warn,
+            drawTick(midX - thPx, ty - scaleDpi(2, dpi), ty + trackH + scaleDpi(2, dpi), SensorBrushKind::Warn,
                      std::max(1, scaleDpi(1, dpi)));
-            drawTick(midX + thPx, ty - scaleDpi(2, dpi), ty + trackH + scaleDpi(2, dpi), theme.warn,
+            drawTick(midX + thPx, ty - scaleDpi(2, dpi), ty + trackH + scaleDpi(2, dpi), SensorBrushKind::Warn,
                      std::max(1, scaleDpi(1, dpi)));
 
             wchar_t buf[64]{};
@@ -2931,7 +3223,7 @@ void drawSensorTelemetryCard(HDC hdc, AppState& app) {
         const int progH = std::max(4, scaleDpi(5, dpi));
         const int progW = rw - padX * 2;
         if (app.roomCalBusy && progW > 8) {
-            drawTrackFill(textLeft, progY, progW, progH, theme.meterTrack, true);
+            drawTrackFill(textLeft, progY, progW, progH, SensorBrushKind::Track, true);
             const int segW = std::max(scaleDpi(36, dpi), progW * 2 / 5);
             const float phase = static_cast<float>((nowMs / 45ULL) % 40ULL) / 40.0f;
             const int travel = progW + segW;
@@ -2939,7 +3231,7 @@ void drawSensorTelemetryCard(HDC hdc, AppState& app) {
             const int clampedL = std::max(textLeft, rawX);
             const int clampedR = std::min(textLeft + progW, rawX + segW);
             if (clampedR > clampedL) {
-                drawTrackFill(clampedL, progY, clampedR - clampedL, progH, theme.accent, false);
+                drawTrackFill(clampedL, progY, clampedR - clampedL, progH, SensorBrushKind::Accent, false);
             }
         }
 
@@ -2970,12 +3262,12 @@ void drawSensorTelemetryCard(HDC hdc, AppState& app) {
             const int barW = std::max(8, cardW - barPad * 2);
             const int barY = cardY + scaleDpi(5, dpi);
             const int barH = std::max(3, scaleDpi(4, dpi));
-            drawTrackFill(barX, barY, barW, barH, theme.meterTrack, true);
+            drawTrackFill(barX, barY, barW, barH, SensorBrushKind::Track, true);
 
             const float gain = app.config.roomEqGainsDb[b];
             const float norm = std::clamp(gain / nomi::RoomEqBank::kMaxGainDb, -1.0f, 1.0f);
             const int fillW = static_cast<int>(std::lround(((norm + 1.0f) * 0.5f) * static_cast<float>(barW)));
-            const nomi::ColorRgb barCol = (gain < -0.05f) ? theme.warn : theme.accent;
+            const auto barCol = (gain < -0.05f) ? SensorBrushKind::Warn : SensorBrushKind::Accent;
             if (fillW > 0) {
                 drawTrackFill(barX, barY, fillW, barH, barCol, false);
             }
@@ -3097,6 +3389,32 @@ void drawStatusHeader(HDC hdc, const RECT& rc, AppState& app) {
     nomi::ColorRgb micBarCol = effectiveMuted ? theme.micBarMuted : theme.micBarActive;
     nomi::ColorRgb spkBarCol = theme.spkBar;
 
+    const int subY0 = scaleDpi(48, dpi);
+    const int subY1 = scaleDpi(68, dpi);
+    bool bufHealthy = false;
+    nomi::ColorRgb bufCol = theme.micBarMuted;
+    int bufBarX = 0;
+    int bufBarY = 0;
+    int bufBarW = 0;
+    int bufBarH = 0;
+    int bufFillW = 0;
+    if (st.connected) {
+        // Fixed-column visual buffer pill + tabular-anchored slots so buffer fluctuations NEVER jitter the row!
+        const bool isWireless = (st.activeTransport == nomi::ActiveTransport::WifiDuplex ||
+                                 st.activeTransport == nomi::ActiveTransport::WifiMic ||
+                                 st.activeTransport == nomi::ActiveTransport::Bluetooth);
+        const float targetMs = nomi::getBufferPresetTuning(st.bufferPreset, isWireless).targetMs;
+        const float fullScaleMs = std::max(30.0f, targetMs * 2.5f);
+        const float fillFrac = effectiveMuted ? 0.0f : std::clamp(st.bufferMs / fullScaleMs, 0.0f, 1.0f);
+        bufHealthy = !effectiveMuted && st.bufferMs >= (targetMs * 0.35f) && st.bufferMs <= (targetMs * 2.0f);
+        bufCol = effectiveMuted ? theme.micBarMuted : (bufHealthy ? theme.ok : theme.warn);
+        bufBarX = scaleDpi(132, dpi);
+        bufBarW = scaleDpi(38, dpi);
+        bufBarH = std::max(5, scaleDpi(6, dpi));
+        bufBarY = subY0 + (subY1 - subY0 - bufBarH) / 2;
+        bufFillW = static_cast<int>(std::lround(fillFrac * static_cast<float>(bufBarW)));
+    }
+
     if (app.gdiplusOk) {
         Gdiplus::Graphics gfx(mem);
         gfx.SetSmoothingMode(Gdiplus::SmoothingModeHighQuality);
@@ -3146,6 +3464,24 @@ void drawStatusHeader(HDC hdc, const RECT& rc, AppState& app) {
         if (showSpeakerMeter) {
             drawMeterFill(cache.spkMeterBy, app.smoothSpk, spkBarCol);
         }
+
+        // Connected buffer pill (reusing the single Gdiplus::Graphics instance)
+        if (st.connected) {
+            float rad = static_cast<float>(bufBarH) * 0.5f;
+            cache.gpScratchPath->Reset();
+            addRoundedRectPath(*cache.gpScratchPath, static_cast<float>(bufBarX), static_cast<float>(bufBarY),
+                               static_cast<float>(bufBarW), static_cast<float>(bufBarH), rad);
+            gfx.FillPath(cache.gpTrackBrush.get(), cache.gpScratchPath.get());
+            if (bufFillW > 0) {
+                float drawW = std::min(static_cast<float>(bufBarW),
+                                       std::max(static_cast<float>(bufFillW), static_cast<float>(bufBarH)));
+                cache.gpScratchPath->Reset();
+                addRoundedRectPath(*cache.gpScratchPath, static_cast<float>(bufBarX), static_cast<float>(bufBarY),
+                                   drawW, static_cast<float>(bufBarH), rad);
+                cache.gpMeterFillBrush->SetColor(toGpColor(bufCol));
+                gfx.FillPath(cache.gpMeterFillBrush.get(), cache.gpScratchPath.get());
+            }
+        }
     } else {
         // Clean GDI fallback when GDI+ is unavailable (reusing cached handles)
         HPEN penRing = cache.ensureGdiRingPen(ringCol, st.connected ? cache.gdiRingWConnected : cache.gdiRingWIdle);
@@ -3187,6 +3523,17 @@ void drawStatusHeader(HDC hdc, const RECT& rc, AppState& app) {
             drawGdiMeterFill(cache.gdiSpkTop, cache.gdiSpkBottom, app.smoothSpk, cache.hBrSpk);
         }
 
+        // Connected buffer pill (reusing cached GDI brushes)
+        if (st.connected) {
+            RECT rTr{bufBarX, bufBarY, bufBarX + bufBarW, bufBarY + bufBarH};
+            FillRect(mem, &rTr, cache.hBrTrack);
+            if (bufFillW > 0) {
+                RECT rFl{bufBarX, bufBarY, bufBarX + bufFillW, bufBarY + bufBarH};
+                HBRUSH hFl = effectiveMuted ? cache.hBrMicMuted : (bufHealthy ? cache.hBrBufOk : cache.hBrBufWarn);
+                FillRect(mem, &rFl, hFl);
+            }
+        }
+
         SelectObject(mem, oldPen);
         SelectObject(mem, oldBr);
     }
@@ -3203,56 +3550,7 @@ void drawStatusHeader(HDC hdc, const RECT& rc, AppState& app) {
     DrawTextW(mem, title.c_str(), -1, &rTitle, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
     SelectObject(mem, app.hFontSmall);
-    const int subY0 = scaleDpi(48, dpi);
-    const int subY1 = scaleDpi(68, dpi);
     if (st.connected) {
-        // Fixed-column visual buffer pill + tabular-anchored slots so buffer fluctuations NEVER jitter the row!
-        const bool isWireless = (st.activeTransport == nomi::ActiveTransport::WifiDuplex ||
-                                 st.activeTransport == nomi::ActiveTransport::WifiMic ||
-                                 st.activeTransport == nomi::ActiveTransport::Bluetooth);
-        const float targetMs = nomi::getBufferPresetTuning(st.bufferPreset, isWireless).targetMs;
-        const float fullScaleMs = std::max(30.0f, targetMs * 2.5f);
-        const float fillFrac = effectiveMuted ? 0.0f : std::clamp(st.bufferMs / fullScaleMs, 0.0f, 1.0f);
-        const bool bufHealthy =
-            !effectiveMuted && st.bufferMs >= (targetMs * 0.35f) && st.bufferMs <= (targetMs * 2.0f);
-        const nomi::ColorRgb bufCol = effectiveMuted ? theme.micBarMuted : (bufHealthy ? theme.ok : theme.warn);
-
-        const int barX = scaleDpi(132, dpi);
-        const int barW = scaleDpi(38, dpi);
-        const int barH = std::max(5, scaleDpi(6, dpi));
-        const int barY = subY0 + (subY1 - subY0 - barH) / 2;
-        const int fillW = static_cast<int>(std::lround(fillFrac * static_cast<float>(barW)));
-
-        if (app.gdiplusOk) {
-            Gdiplus::Graphics gfx(mem);
-            gfx.SetSmoothingMode(Gdiplus::SmoothingModeHighQuality);
-            float rad = static_cast<float>(barH) * 0.5f;
-            cache.gpScratchPath->Reset();
-            addRoundedRectPath(*cache.gpScratchPath, static_cast<float>(barX), static_cast<float>(barY),
-                               static_cast<float>(barW), static_cast<float>(barH), rad);
-            gfx.FillPath(cache.gpTrackBrush.get(), cache.gpScratchPath.get());
-            if (fillW > 0) {
-                float drawW =
-                    std::min(static_cast<float>(barW), std::max(static_cast<float>(fillW), static_cast<float>(barH)));
-                cache.gpScratchPath->Reset();
-                addRoundedRectPath(*cache.gpScratchPath, static_cast<float>(barX), static_cast<float>(barY), drawW,
-                                   static_cast<float>(barH), rad);
-                cache.gpMeterFillBrush->SetColor(toGpColor(bufCol));
-                gfx.FillPath(cache.gpMeterFillBrush.get(), cache.gpScratchPath.get());
-            }
-        } else {
-            RECT rTr{barX, barY, barX + barW, barY + barH};
-            HBRUSH hTr = CreateSolidBrush(static_cast<COLORREF>(theme.meterTrack));
-            FillRect(mem, &rTr, hTr);
-            DeleteObject(hTr);
-            if (fillW > 0) {
-                RECT rFl{barX, barY, barX + fillW, barY + barH};
-                HBRUSH hFl = CreateSolidBrush(static_cast<COLORREF>(bufCol));
-                FillRect(mem, &rFl, hFl);
-                DeleteObject(hFl);
-            }
-        }
-
         // Fixed Slot 1 numeric ms (right-aligned inside 172..224 -> zero shift on 0.0 vs 14.2 vs 100.0)
         wchar_t msBuf[24]{};
         swprintf_s(msBuf, L"%.1fms", st.bufferMs);
@@ -3432,7 +3730,7 @@ void drawSetupBanner(HDC hdc, const RECT& rc, AppState& app) {
     }
 
     auto drawTaggedLine = [&](int x, int y, int maxX, const wchar_t* prefix, const wchar_t* highlight,
-                              const wchar_t* suffix) {
+                              const wchar_t* suffix, nomi::ColorRgb highlightColor) {
         int curX = x;
         int lineH = scaleDpi(18, dpi);
         auto drawSeg = [&](const wchar_t* txt, HFONT font, nomi::ColorRgb col) {
@@ -3446,7 +3744,7 @@ void drawSetupBanner(HDC hdc, const RECT& rc, AppState& app) {
             curX = rCalc.right;
         };
         drawSeg(prefix, app.hFontBold, theme.text);
-        drawSeg(highlight, app.hFontBold, theme.warn);
+        drawSeg(highlight, app.hFontBold, highlightColor);
         drawSeg(suffix, app.hFontSmall, theme.subText);
     };
 
@@ -3458,6 +3756,7 @@ void drawSetupBanner(HDC hdc, const RECT& rc, AppState& app) {
         const wchar_t* highlight = nomi::tr(nomi::StrId::BannerVbCableMissing);
         const wchar_t* suffix = L"";
         const wchar_t* subText = nomi::tr(nomi::StrId::BannerVbCableDesc);
+        nomi::ColorRgb highlightColor = theme.warn;
 
         switch (app.bannerState.vbCableHealth) {
         case nomi::VbCableHealthStatus::MissingDriver:
@@ -3483,10 +3782,16 @@ void drawSetupBanner(HDC hdc, const RECT& rc, AppState& app) {
             subText = nomi::tr(nomi::StrId::BannerVbOutputMutedDesc);
             break;
         case nomi::VbCableHealthStatus::Healthy:
+            if (app.bannerState.needDefaultMicHint) {
+                highlight = nomi::tr(nomi::StrId::BannerVbNotDefaultMic);
+                subText = nomi::tr(nomi::StrId::BannerVbNotDefaultMicDesc);
+                highlightColor = theme.accent;
+            }
             break;
         }
 
-        drawTaggedLine(left + scaleDpi(12, dpi), rowY + scaleDpi(6, dpi), maxTextX, prefix, highlight, suffix);
+        drawTaggedLine(left + scaleDpi(12, dpi), rowY + scaleDpi(6, dpi), maxTextX, prefix, highlight, suffix,
+                       highlightColor);
         SelectObject(mem, app.hFontSmall);
         SetTextColor(mem, static_cast<COLORREF>(theme.subText));
         RECT rSub{left + scaleDpi(12, dpi), rowY + scaleDpi(25, dpi), maxTextX, rowY + scaleDpi(42, dpi)};
@@ -3497,7 +3802,7 @@ void drawSetupBanner(HDC hdc, const RECT& rc, AppState& app) {
     if (app.bannerState.needAdb) {
         drawTaggedLine(left + scaleDpi(12, dpi), rowY + scaleDpi(6, dpi), scaleDpi(294, dpi),
                        nomi::tr(nomi::StrId::BannerAdbTitle), nomi::tr(nomi::StrId::BannerAdbMissing),
-                       nomi::tr(nomi::StrId::BannerAdbUsbOnly));
+                       nomi::tr(nomi::StrId::BannerAdbUsbOnly), theme.warn);
         SelectObject(mem, app.hFontSmall);
         SetTextColor(mem, static_cast<COLORREF>(theme.subText));
         const wchar_t* adbSub = nomi::tr(app.lastStatus.usbHardwarePresent ? nomi::StrId::BannerAdbDescDock
@@ -3512,7 +3817,7 @@ void drawSetupBanner(HDC hdc, const RECT& rc, AppState& app) {
                        nomi::tr(nomi::StrId::BannerWatchAppTitle),
                        nomi::tr(app.lastStatus.watchAppInstalling ? nomi::StrId::BannerWatchAppInstalling
                                                                   : nomi::StrId::BannerWatchAppMissing),
-                       nomi::tr(nomi::StrId::BannerWatchAppUsbOneClick));
+                       nomi::tr(nomi::StrId::BannerWatchAppUsbOneClick), theme.warn);
         SelectObject(mem, app.hFontSmall);
         const bool hasInstallErr = !app.lastStatus.watchAppInstalling && !app.lastStatus.watchAppInstallError.empty();
         SetTextColor(mem, static_cast<COLORREF>(hasInstallErr ? theme.err : theme.subText));
@@ -3731,7 +4036,7 @@ void createUiControls(HWND hwnd, AppState& app) {
     app.chkPresenceWake = mkButton(ID_CHK_PRESENCE_WAKE, nomi::tr(nomi::StrId::ChkPresenceWake),
                                    WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX);
     app.chkTelemetry = mkButton(ID_CHK_TELEMETRY, nomi::tr(nomi::StrId::ChkTelemetry),
-                                WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX);
+                                WS_CHILD | (app.showDevTelemetry ? WS_VISIBLE : 0) | WS_TABSTOP | BS_AUTOCHECKBOX);
 
     if (app.config.echoInterlock) {
         SendMessageW(app.chkEcho, BM_SETCHECK, BST_CHECKED, 0);
@@ -3786,7 +4091,6 @@ void applyLanguageChange(AppState& app, nomi::AppLanguage newLang) {
     }
     setText(app.btnSetupRecheck, nomi::StrId::BannerRecheck);
     setText(app.btnSetupVbCable, nomi::StrId::BannerVbCableBtn);
-    setText(app.btnSetupVbRepair, nomi::StrId::BannerVbRepairBtn);
     setText(app.btnSetupSoundSettings, nomi::StrId::BannerSoundSettingsBtn);
     setText(app.btnSetupAdb, nomi::StrId::BannerAdbBtn);
     setText(app.btnSetupWifi, nomi::StrId::BannerWifiBtn);
@@ -3919,6 +4223,7 @@ void applyLanguageChange(AppState& app, nomi::AppLanguage newLang) {
     // Reset cached dynamic labels so syncUiFromStatus refreshes them in the new language
     app.lastBtnMuteText.clear();
     app.lastBtnSetupInstallText.clear();
+    app.lastBtnSetupVbRepairText.clear();
     app.lastBannerWatchAppError.clear();
     app.lastWifiPairStatusText.clear();
     app.lastBtnWifiRotateText.clear();
@@ -3928,6 +4233,7 @@ void applyLanguageChange(AppState& app, nomi::AppLanguage newLang) {
     app.sensorDirty.reset();
     app.trayTooltip.clear();
 
+    syncHotkeyActionButtons(app);
     syncUiFromStatus(app, true);
     if (app.hwnd) {
         InvalidateRect(app.hwnd, nullptr, TRUE);
@@ -4386,7 +4692,9 @@ void showTrayMenu(AppState& app) {
     const std::wstring muteLabel = nomi::formatTrayMuteMenuLabel(muted, app.activeMuteHotkey);
     AppendMenuW(menu, muteFlags, ID_TRAY_MUTE, muteLabel.c_str());
     AppendMenuW(menu, MF_STRING, ID_TRAY_EXPORT_DIAG, nomi::tr(nomi::StrId::TrayMenuExportDiag));
-    AppendMenuW(menu, MF_STRING, ID_TRAY_PUSH_TELEMETRY, nomi::tr(nomi::StrId::TrayMenuPushTelemetry));
+    if (app.showDevTelemetry) {
+        AppendMenuW(menu, MF_STRING, ID_TRAY_PUSH_TELEMETRY, nomi::tr(nomi::StrId::TrayMenuPushTelemetry));
+    }
 
     HMENU labMenu = CreatePopupMenu();
     AppendMenuW(labMenu, MF_STRING | (app.config.doorSentinel ? MF_CHECKED : 0), ID_TRAY_LAB_DOOR_SENTINEL,
@@ -4457,6 +4765,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             if (newDpi >= 96) {
                 app->dpi = newDpi;
                 app->headerCache.invalidateForDpi();
+                app->sensorCache.invalidateForDpi();
                 app->trackbarCache.invalidateForDpi();
                 const RECT* suggested = reinterpret_cast<const RECT*>(lParam);
                 applyAdaptiveLayout(*app, true, suggested);
@@ -4809,7 +5118,13 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 invalidateHeaderArea(*app);
             }
             if (app->currentLayout.showSensorPanel) {
-                app->lastSensorLive = app->engine.getSensorLiveSnapshot();
+                const nomi::SensorPollAction pollAction = app->sensorPollGate.evaluate(
+                    app->lastSensorStreamSent, app->lastStatus.connected, app->engine.sensorLiveSequence());
+                if (pollAction == nomi::SensorPollAction::FetchSnapshot) {
+                    app->lastSensorLive = app->engine.getSensorLiveSnapshot();
+                } else if (pollAction == nomi::SensorPollAction::ClearSnapshot) {
+                    app->lastSensorLive = nomi::SensorLiveSnapshot{};
+                }
                 const nomi::SensorVisualKey sk = nomi::computeSensorVisualKey(
                     app->lastStatus.connected, app->lastSensorLive, app->config.roomEqGainsDb.data(), nowMs,
                     app->config.roomEqEnabled, app->roomCalBusy, app->roomCalUiRev,
@@ -4822,6 +5137,11 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             KillTimer(hwnd, TIMER_AUDIO_DEBOUNCE);
             if (!app->quitting) {
                 populateDeviceCombos(*app, false);
+            }
+        } else if (wParam == TIMER_ROOM_TIMEOUT) {
+            KillTimer(hwnd, TIMER_ROOM_TIMEOUT);
+            if (app->roomCalBusy && !app->engine.pollRoomSweepTimeout() && app->engine.isRoomSweepCalibrationActive()) {
+                SetTimer(hwnd, TIMER_ROOM_TIMEOUT, 50, nullptr);
             }
         } else if (wParam == TIMER_USB_DEBOUNCE) {
             KillTimer(hwnd, TIMER_USB_DEBOUNCE);
@@ -4886,6 +5206,8 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                        isWindowOrChildFocused(app->edWifiPairCode, focused)) {
                 applyWifiPairingCodeFromUi(*app);
                 syncUiFromStatus(*app, true);
+            } else if (isWindowOrChildFocused(app->hkMute, focused)) {
+                applyMuteHotkeyFromUi(*app);
             }
             break;
         }
@@ -5107,7 +5429,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             break;
 
         case ID_CHK_TELEMETRY:
-            if (code == BN_CLICKED) {
+            if (code == BN_CLICKED && app->showDevTelemetry) {
                 bool en = (SendMessageW(app->chkTelemetry, BM_GETCHECK, 0, 0) == BST_CHECKED);
                 app->config.telemetryEnabled = en;
                 app->telemetryUploader.setEnabled(en);
@@ -5128,7 +5450,9 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             break;
 
         case ID_TRAY_PUSH_TELEMETRY:
-            app->telemetryUploader.submitSession(app->engine.captureCurrentTelemetrySummary(), true);
+            if (app->showDevTelemetry) {
+                app->telemetryUploader.submitSession(app->engine.captureCurrentTelemetrySummary(), true);
+            }
             break;
         case ID_BTN_MUTE:
         case ID_TRAY_MUTE:
@@ -5157,6 +5481,11 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             break;
 
         case ID_BTN_SETUP_VB_REPAIR: {
+            if (app->vbCableRepairInProgress) {
+                break;
+            }
+            app->vbCableRepairInProgress = true;
+            syncVbCableRepairButton(*app);
             app->latestRequestedDeviceGen = app->engine.requestVbCableRepair();
             break;
         }
@@ -5315,6 +5644,9 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             const nomi::RoomCalibrationFailure preflight = app->engine.startRoomSweepCalibration();
             if (preflight == nomi::RoomCalibrationFailure::None) {
                 app->roomCalBusy = true;
+                // The UI polling timer is suspended in the tray. Bound zero-frame sweeps too.
+                SetTimer(hwnd, TIMER_ROOM_TIMEOUT, static_cast<UINT>(nomi::RoomSweepCalibrator::kWaitTimeoutMs),
+                         nullptr);
                 app->roomCalStatusId = nomi::StrId::RoomEqStatusCalibrating;
                 app->roomCalStatusIsError = false;
                 app->roomCalStatusIsSuccess = false;
@@ -5479,6 +5811,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     }
 
     case WM_APP_ROOM_CALIBRATION: {
+        KillTimer(hwnd, TIMER_ROOM_TIMEOUT);
         auto* res = reinterpret_cast<nomi::RoomCalibrationResult*>(lParam);
         if (res) {
             if (app && !app->quitting) {
@@ -5553,15 +5886,12 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     }
 
     case WM_APP_TELEMETRY_MANUAL_DONE: {
-        auto* detail = reinterpret_cast<std::wstring*>(lParam);
-        if (detail) {
-            if (app && !app->quitting) {
-                bool ok = (wParam != 0);
-                showTrayBalloon(
-                    *app, nomi::tr(ok ? nomi::StrId::TrayTelemetryUploadedTitle : nomi::StrId::TrayTelemetryHintTitle),
-                    detail->c_str(), ok ? NIIF_INFO : NIIF_WARNING);
-            }
-            delete detail;
+        if (app && !app->quitting) {
+            const bool ok = (wParam != 0);
+            const auto status = static_cast<nomi::UploadStatus>(lParam);
+            showTrayBalloon(
+                *app, nomi::tr(ok ? nomi::StrId::TrayTelemetryUploadedTitle : nomi::StrId::TrayTelemetryHintTitle),
+                nomi::tr(nomi::telemetryUploadStatusStrId(status)), ok ? NIIF_INFO : NIIF_WARNING);
         }
         return 0;
     }
@@ -5615,6 +5945,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow) 
     enablePerMonitorV2Dpi();
 
     // Fast CLI one-shot desk-alert delivery: NomiWatchMic.exe --alert <success|error|info|door> "<text>"
+    bool cliDevTelemetry = false;
     {
         int argc = 0;
         LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
@@ -5629,6 +5960,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow) 
             if (nomi::parseDeskAlertCliArgs(cliArgs, alertReq)) {
                 return nomi::sendDeskAlertViaPipe(alertReq) ? 0 : 1;
             }
+            cliDevTelemetry = nomi::hasDevTelemetryCliFlag(cliArgs);
         }
     }
 
@@ -5683,8 +6015,11 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow) 
 
     app.configPath = nomi::getConfigDir() + L"\\config.ini";
     app.config = nomi::loadAppConfig(app.configPath);
+    app.showDevTelemetry = nomi::shouldShowDevTelemetryUi(cliDevTelemetry, app.config.telemetryWorkspaceId);
     nomi::setAppLanguagePref(app.config.language);
-    const nomi::WindowLayout initialLayout = nomi::computeWindowLayout(app.config.mode, false);
+    const nomi::WindowLayout initialLayout =
+        nomi::computeWindowLayout(app.config.mode, false, nomi::SetupBannerState{}, false, true, false,
+                                  nomi::SensorPanelConfig{}, app.showDevTelemetry);
 
     DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
     RECT wr{0, 0, scaleDpi(initialLayout.clientWidth, app.dpi), scaleDpi(initialLayout.clientHeight, app.dpi)};
@@ -5704,6 +6039,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow) 
     if (actualDpi != app.dpi) {
         app.dpi = actualDpi;
         app.headerCache.invalidateForDpi();
+        app.sensorCache.invalidateForDpi();
         app.trackbarCache.invalidateForDpi();
         updateControlFontsForDpi(app, app.dpi);
         app.layoutDpi = app.dpi;
@@ -5714,8 +6050,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow) 
     app.engine.setNotificationWindow(app.hwnd, WM_APP_STATE_CHANGED, WM_APP_AUDIO_DEVICES_CHANGED,
                                      WM_APP_DEVICES_REFRESHED);
     app.telemetryUploader.configure(
-        nomi::getConfigDir() + L"\\telemetry", app.config.telemetryEnabled, app.config.telemetryWorkspaceId,
-        app.config.telemetryContextId, app.engine.diagnosticsPtr(),
+        nomi::getConfigDir() + L"\\telemetry", app.showDevTelemetry && app.config.telemetryEnabled,
+        app.config.telemetryWorkspaceId, app.config.telemetryContextId, app.engine.diagnosticsPtr(),
         [hwnd = app.hwnd](const std::wstring& newCtxId) {
             auto* copy = new std::wstring(newCtxId);
             if (!PostMessageW(hwnd, WM_APP_TELEMETRY_CONTEXT_ID, 0, reinterpret_cast<LPARAM>(copy))) {
@@ -5723,11 +6059,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow) 
             }
         },
         [hwnd = app.hwnd](const nomi::StitchTelemetryUploader::UploadResult& res) {
-            auto* detail = new std::wstring(res.detail);
-            if (!PostMessageW(hwnd, WM_APP_TELEMETRY_MANUAL_DONE, res.uploaded ? 1 : 0,
-                              reinterpret_cast<LPARAM>(detail))) {
-                delete detail;
-            }
+            PostMessageW(hwnd, WM_APP_TELEMETRY_MANUAL_DONE, res.uploaded ? 1 : 0, static_cast<LPARAM>(res.status));
         },
         [&app]() { return app.engine.captureCurrentTelemetrySummary(); });
     app.telemetryUploader.start();
@@ -5800,6 +6132,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow) 
 
     g_app = nullptr;
     app.headerCache.release();
+    app.sensorCache.release();
     app.trackbarCache.release();
     app.headerStaticGdi.release();
     app.headerGdi.release();

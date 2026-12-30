@@ -155,6 +155,12 @@ enum class StrId : size_t {
     TrayMenuPushTelemetry,
     TrayTelemetryUploadedTitle,
     TrayTelemetryHintTitle,
+    TrayTelemetryUpdatedBody,
+    TrayTelemetryCreatedBody,
+    TrayTelemetryCliMissingBody,
+    TrayTelemetryUnauthenticatedBody,
+    TrayTelemetryMissingWorkspaceBody,
+    TrayTelemetryUploadFailedBody,
     TrayMenuExit,
 
     // Diagnostics export
@@ -188,7 +194,10 @@ enum class StrId : size_t {
     BannerVbOutputDisabledDesc,
     BannerVbOutputMuted,
     BannerVbOutputMutedDesc,
+    BannerVbNotDefaultMic,
+    BannerVbNotDefaultMicDesc,
     BannerVbRepairBtn,
+    BannerVbRepairBtnRepairing,
     BannerSoundSettingsBtn,
     BannerAdbTitle,
     BannerAdbMissing,
@@ -303,6 +312,11 @@ enum class StrId : size_t {
     HintHotkeyConflictPrefix,
     HintHotkeyConflictSuffix,
     HintHotkeyRegFailedSuffix,
+    HintHotkeyPendingApply,
+    HintVbRepairRepairedPrefix,
+    HintVbRepairRepairedSuffix,
+    HintVbRepairAlreadyHealthy,
+    HintVbRepairFailedPrefix,
 
     // Plain diagnostic errors & status footer
     ErrWasapiOpenFail,
@@ -330,6 +344,7 @@ enum class StrId : size_t {
     FooterVbInputMutedOrLow,
     FooterVbOutputDisabledOrMissing,
     FooterVbOutputMutedOrLow,
+    FooterVbNotDefaultMic,
     FooterVirtualMicReady,
 
     // Watch Lab (Hardware sensors, Acoustic EQ, Desk Alerts)
@@ -478,6 +493,15 @@ inline constexpr StrEntry kStrTable[static_cast<size_t>(StrId::Count)] = {
     {L"Push Telemetry to Loop Now", L"立即推送遥测到 Loop"},
     {L"Micwatch Telemetry Uploaded", L"Micwatch 遥测已上传"},
     {L"Micwatch Telemetry Notice", L"Micwatch 遥测提示"},
+    {L"Updated Stitch Loop telemetry snapshot.", L"已刷新 Stitch Loop 遥测快照"},
+    {L"Created and uploaded Stitch Loop telemetry snapshot.", L"已创建并上传 Stitch Loop 遥测快照"},
+    {L"Local Stitch CLI was not found. Telemetry snapshot saved locally.",
+     L"未检测到本地 Stitch CLI，遥测快照已保存在本地"},
+    {L"Stitch CLI is not signed in (run \"stitch login\" first). Snapshot saved locally.",
+     L"Stitch CLI 尚未登录（请先运行 stitch login），快照已保存在本地"},
+    {L"No telemetry_workspace_id configured in config.ini. Snapshot saved locally.",
+     L"未在 config.ini 中配置 telemetry_workspace_id，快照已保存在本地"},
+    {L"Stitch Loop upload failed. Snapshot saved locally.", L"Stitch Loop 上传失败，快照已保存在本地"},
     {L"Exit", L"退出"},
 
     // Diagnostics export
@@ -514,7 +538,11 @@ inline constexpr StrEntry kStrTable[static_cast<size_t>(StrId::Count)] = {
     {L"CABLE Output Muted / Low Vol", L"CABLE Output 静音/音量过低"},
     {L"Capture endpoint muted or near 0%; click Quick Fix for 100%",
      L"录音端点静音或音量接近 0%，点击一键修复恢复至 100%"},
+    {L"CABLE Output Not Default", L"CABLE Output 非默认麦克风"},
+    {L"Select CABLE Output in Sound Settings, or inside your call app",
+     L"可在声音设置中设为默认麦克风，或在通话软件内直接选择"},
     {L"Quick Fix", L"一键修复"},
+    {L"Repairing...", L"修复中..."},
     {L"Sound Settings", L"声音设置"},
     {L"Android ADB Tools · ", L"Android ADB 工具 · "},
     {L"Not Found", L"未找到"},
@@ -639,6 +667,11 @@ inline constexpr StrEntry kStrTable[static_cast<size_t>(StrId::Count)] = {
     {L"Hint: Global hotkey ", L"提示: 全局快捷键 "},
     {L" is in use by another app; choose another or clear.", L" 已被其他程序占用，请更换或清除"},
     {L" failed to register; choose another or clear.", L" 注册失败，请更换或清除"},
+    {L"Press Enter or click Apply to save mute hotkey.", L"按 Enter 或点击「应用」保存静音快捷键"},
+    {L"VB-Cable repaired (", L"VB-Cable 已修复 ("},
+    {L" endpoint(s) restored)", L" 个端点已恢复)"},
+    {L"VB-Cable endpoints are already healthy.", L"VB-Cable 端点状态正常，无需修复"},
+    {L"VB-Cable repair failed (hr=", L"VB-Cable 修复失败 (hr="},
 
     // Plain diagnostic errors & status footer
     {L"Failed to open audio output. Check virtual mic device or click Refresh.",
@@ -680,6 +713,8 @@ inline constexpr StrEntry kStrTable[static_cast<size_t>(StrId::Count)] = {
      L"警告: CABLE Output 录音设备已禁用或缺失，请在声音设置中启用"},
     {L"Warning: CABLE Output recording device is muted or too quiet. Click Quick Fix below.",
      L"警告: CABLE Output 录音设备已静音或音量过低，请点击下方「一键修复」"},
+    {L"Virtual mic ready; select CABLE Output in Sound Settings or your call app",
+     L"虚拟麦已就绪，请在声音设置设为默认或在通话软件内选择 CABLE Output"},
     {L"Virtual microphone ready", L"虚拟麦克风已就绪"},
 
     // Watch Lab

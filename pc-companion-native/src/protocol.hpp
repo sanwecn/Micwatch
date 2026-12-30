@@ -223,6 +223,10 @@ struct VbCableHealth {
 
     bool isDefaultCapture() const { return outputIsDefaultConsole || outputIsDefaultComm; }
 
+    bool needsDefaultCaptureHint() const {
+        return probed && status == VbCableHealthStatus::Healthy && !isDefaultCapture();
+    }
+
     bool operator==(const VbCableHealth& other) const = default;
 };
 

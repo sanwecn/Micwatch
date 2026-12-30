@@ -602,6 +602,9 @@ struct DeviceRefreshSnapshot {
     bool startEngine = false;
     bool wasVbCableFound = false;
     bool nowVbCableFound = false;
+    bool vbCableRepairAttempted = false;
+    int vbCableEndpointsRepaired = 0;
+    HRESULT vbCableRepairError = S_OK;
     std::vector<AudioDeviceInfo> outputs;
     std::vector<AudioDeviceInfo> loopbacks;
     std::vector<BtDeviceInfo> btDevices;
@@ -706,10 +709,15 @@ public:
             sendAcousticCmd(ACOUSTIC_CMD_SET_SENSOR_LIVE, enabled ? 1u : 0u, 0u);
         }
         if (!enabled) {
-            std::lock_guard<std::mutex> lk(sensorLiveMtx_);
-            watchSensorLive_ = SensorLivePacket{};
+            {
+                std::lock_guard<std::mutex> lk(sensorLiveMtx_);
+                watchSensorLive_ = SensorLivePacket{};
+            }
+            sensorLiveSeq_.fetch_add(1, std::memory_order_release);
         }
     }
+
+    uint64_t sensorLiveSequence() const noexcept { return sensorLiveSeq_.load(std::memory_order_acquire); }
 
     SensorLiveSnapshot getSensorLiveSnapshot() const {
         SensorLiveSnapshot snap{};
@@ -1501,22 +1509,35 @@ private:
             diag_.record(DiagSeverity::Warn, L"WASAPI_VBCABLE", L"VBCABLE_REPAIR_FAIL",
                          L"hr=" + formatHresultHex(static_cast<uint32_t>(res.lastError)));
         }
-        const uint64_t latestGen = deviceRefreshGen_.load(std::memory_order_acquire);
+        // An earlier queued refresh may already have published the request generation.
+        // Give repair completion its own generation so the UI cannot drop it as a duplicate.
+        const uint64_t latestGen = deviceRefreshGen_.fetch_add(1, std::memory_order_acq_rel) + 1;
         const bool shouldStart = pendingDeviceRefreshStartEngine_.exchange(false, std::memory_order_acq_rel);
-        runDeviceRefreshOnWorker(latestGen, shouldStart);
+        runDeviceRefreshOnWorker(latestGen, shouldStart, /*vbCableRepairAttempted=*/true, res.endpointsRepaired,
+                                 res.lastError);
     }
 
-    void runDeviceRefreshOnWorker(uint64_t generation, bool startEngine) {
+    void runDeviceRefreshOnWorker(uint64_t generation, bool startEngine, bool vbCableRepairAttempted = false,
+                                  int vbCableEndpointsRepaired = 0, HRESULT vbCableRepairError = S_OK) {
         DeviceRefreshSnapshot snap;
         snap.generation = generation;
         snap.startEngine = startEngine;
         snap.wasVbCableFound = vbCableFound_.load(std::memory_order_acquire);
+        snap.vbCableRepairAttempted = vbCableRepairAttempted;
+        snap.vbCableEndpointsRepaired = vbCableEndpointsRepaired;
+        snap.vbCableRepairError = vbCableRepairError;
         refreshDevices(snap.outputs, snap.loopbacks, snap.btDevices);
         snap.nowVbCableFound = vbCableFound_.load(std::memory_order_acquire);
         snap.netAdapters = listLocalIpv4Adapters();
         {
             std::lock_guard<std::mutex> lk(deviceSnapshotMtx_);
             if (generation >= latestDeviceSnapshot_.generation) {
+                if (hasDeviceSnapshot_ && latestDeviceSnapshot_.vbCableRepairAttempted &&
+                    !snap.vbCableRepairAttempted) {
+                    snap.vbCableRepairAttempted = true;
+                    snap.vbCableEndpointsRepaired = latestDeviceSnapshot_.vbCableEndpointsRepaired;
+                    snap.vbCableRepairError = latestDeviceSnapshot_.vbCableRepairError;
+                }
                 latestDeviceSnapshot_ = std::move(snap);
                 hasDeviceSnapshot_ = true;
             }
@@ -3386,8 +3407,11 @@ private:
         } else if (type == TYPE_SENSOR_LIVE && payload && payloadBytes >= SENSOR_LIVE_PAYLOAD_LEN) {
             SensorLivePacket pkt{};
             if (parseSensorLivePayload(payload, payloadBytes, pkt)) {
-                std::lock_guard<std::mutex> lk(sensorLiveMtx_);
-                watchSensorLive_ = pkt;
+                {
+                    std::lock_guard<std::mutex> lk(sensorLiveMtx_);
+                    watchSensorLive_ = pkt;
+                }
+                sensorLiveSeq_.fetch_add(1, std::memory_order_release);
             }
         } else if (type == TYPE_ACOUSTIC_CMD && payload && payloadBytes >= ACOUSTIC_CMD_PAYLOAD_LEN) {
             AcousticCmdPacket cmd{};
@@ -4379,6 +4403,7 @@ private:
     std::atomic<bool> sensorLiveStreamEnabled_{false};
     mutable std::mutex sensorLiveMtx_;
     SensorLivePacket watchSensorLive_{};
+    std::atomic<uint64_t> sensorLiveSeq_{0};
 
     std::thread adbTrackerThread_;
     std::thread adbWatchdogThread_;
