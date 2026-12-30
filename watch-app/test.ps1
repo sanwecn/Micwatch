@@ -63,6 +63,7 @@ $UiSrcFiles = @(
     (Join-Path $Root "src\com\nomi\watchmic\Skin.java"),
     (Join-Path $Root "src\com\nomi\watchmic\BridgeError.java"),
     (Join-Path $Root "src\com\nomi\watchmic\BloubCloudRenderer.java"),
+    (Join-Path $Root "src\com\nomi\watchmic\WatchOverlayView.java"),
     (Join-Path $Root "src\com\nomi\watchmic\ModePickerView.java"),
     (Join-Path $Root "src\com\nomi\watchmic\WifiPairingView.java"),
     (Join-Path $Root "src\com\nomi\watchmic\NomiFaceView.java")
