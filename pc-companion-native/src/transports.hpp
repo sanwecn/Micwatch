@@ -937,6 +937,7 @@ public:
         if (wifiDiscWakeEvent_) ResetEvent(wifiDiscWakeEvent_);
         if (wifiUplinkWakeEvent_) ResetEvent(wifiUplinkWakeEvent_);
         if (wifiDownlinkWakeEvent_) ResetEvent(wifiDownlinkWakeEvent_);
+        paused_.store(false, std::memory_order_release);
         running_.store(true, std::memory_order_release);
 
         adbTrackerThread_ = std::thread(&NomiEngine::adbTrackerLoop, this);
@@ -967,10 +968,45 @@ public:
         }
     }
 
+    bool isPaused() const { return paused_.load(std::memory_order_acquire); }
+
+    void setPaused(bool paused) {
+        if (paused_.exchange(paused, std::memory_order_acq_rel) == paused) {
+            return;
+        }
+        if (paused) {
+            usbExpectedDisconnect_.store(true, std::memory_order_release);
+            btExpectedDisconnect_.store(true, std::memory_order_release);
+            lastDisconnectExpected_.store(true, std::memory_order_release);
+            closeSocketAtomic(usbStreamSock_);
+            closeSocketAtomic(btSock_);
+            notifyUsbWake();
+            notifyAdbWatchdog(false);
+            notifyWifiWake();
+            notifyBtWake();
+            ensureControlWorkerStarted();
+            controlWorker_.enqueueCoalesced(kCoalescePause, [this]() {
+                if (paused_.load(std::memory_order_acquire)) {
+                    disconnectWifi(true);
+                }
+            });
+        } else {
+            usbKick_.fetch_add(1, std::memory_order_acq_rel);
+            wifiProbeSeq_.fetch_add(1, std::memory_order_acq_rel);
+            notifyAdbTracker();
+            notifyUsbWake();
+            notifyAdbWatchdog(isUsbAllowed(mode_.load(std::memory_order_acquire)));
+            notifyWifiWake();
+            notifyBtWake();
+        }
+        notifyStateChanged();
+    }
+
     void setMode(ModePref mode) {
         if (mode_.exchange(mode, std::memory_order_acq_rel) != mode) {
             audio_.resetNoiseSuppressor();
         }
+        const bool isPausedNow = paused_.load(std::memory_order_acquire);
         // Kick active sockets immediately so transport loops abort without blocking the UI thread
         if (mode == ModePref::Wifi || mode == ModePref::WifiMic || mode == ModePref::Bluetooth) {
             usbExpectedDisconnect_.store(true, std::memory_order_release);
@@ -980,7 +1016,7 @@ public:
             btExpectedDisconnect_.store(true, std::memory_order_release);
             closeSocketAtomic(btSock_);
         }
-        if (isUsbAllowed(mode)) {
+        if (!isPausedNow && isUsbAllowed(mode)) {
             usbKick_.fetch_add(1, std::memory_order_acq_rel);
             if (!adbReachable_.load() && !adbMissing_.load()) {
                 closeSocketAtomic(adbTrackSock_);
@@ -988,7 +1024,7 @@ public:
             }
         }
         notifyUsbWake();
-        notifyAdbWatchdog(isUsbAllowed(mode));
+        notifyAdbWatchdog(!isPausedNow && isUsbAllowed(mode));
         notifyWifiWake();
         notifyBtWake();
         ensureControlWorkerStarted();
@@ -996,6 +1032,9 @@ public:
     }
 
     void reconnectUsb() {
+        if (paused_.load(std::memory_order_acquire)) {
+            return;
+        }
         lastAdbStartAttemptMs_.store(0);
         lastAdbRecoveryMs_.store(0);
         offlineSinceMs_.store(0);
@@ -1022,7 +1061,7 @@ public:
     }
 
     void refreshUsbIfDisconnected() {
-        if (usbConnected_.load()) {
+        if (paused_.load(std::memory_order_acquire) || usbConnected_.load(std::memory_order_acquire)) {
             return;
         }
         reconnectUsb();
@@ -1242,8 +1281,9 @@ public:
         m.micPeakDbfs = micPeakDbfs_.load(std::memory_order_relaxed);
         m.micClipCount = micClipCount_.load(std::memory_order_relaxed);
         m.spkLevel = spkLevel_.load(std::memory_order_relaxed);
-        m.connected = usbConnected_.load(std::memory_order_relaxed) || wifiConnected_.load(std::memory_order_relaxed) ||
-                      btConnected_.load(std::memory_order_relaxed);
+        m.connected = !paused_.load(std::memory_order_relaxed) &&
+                      (usbConnected_.load(std::memory_order_relaxed) ||
+                       wifiConnected_.load(std::memory_order_relaxed) || btConnected_.load(std::memory_order_relaxed));
         m.muted = muted_.load(std::memory_order_relaxed);
         m.bufferMs = audio_.getBufferMs();
         m.battery = battery_.load(std::memory_order_relaxed);
@@ -1275,6 +1315,7 @@ public:
         st.underruns = dropStats.underruns;
         st.dropouts = dropStats.total();
         st.wifiUplinkPort = activeWifiUplinkPort_.load(std::memory_order_acquire);
+        st.paused = paused_.load(std::memory_order_acquire);
         st.lastDisconnectExpected = lastDisconnectExpected_.load(std::memory_order_acquire);
         {
             std::lock_guard<std::mutex> lk(wifiCryptoMtx_);
@@ -1293,6 +1334,7 @@ public:
         st.wifiKeyOp = wifiKeyOps_.getStatus();
 
         StatusCopyInput in;
+        in.paused = st.paused;
         in.usbConnected = usbConnected_.load();
         in.wifiConnected = wifiConnected_.load();
         in.wifiDuplexActive = wifiDuplexActive_.load();
@@ -1348,6 +1390,7 @@ private:
     static constexpr uint32_t kCoalesceMode = 1;
     static constexpr uint32_t kCoalesceLocalMonitor = 2;
     static constexpr uint32_t kCoalesceWifiConfig = 3;
+    static constexpr uint32_t kCoalescePause = 9;
     static constexpr uint32_t kCoalesceDeviceRefresh = 5;
     static constexpr uint32_t kCoalesceVbCableRepair = 6;
     static constexpr uint32_t kCoalesceWatchAppProbe = 7;
@@ -1548,6 +1591,10 @@ private:
     }
 
     void applyModeOnWorker() {
+        if (paused_.load(std::memory_order_acquire)) {
+            disconnectWifi(true);
+            return;
+        }
         const ModePref mode = mode_.load(std::memory_order_acquire);
         if (mode == ModePref::Usb || mode == ModePref::Bluetooth) {
             disconnectWifi(true);
@@ -2044,7 +2091,7 @@ private:
         if (totalMs <= 0) return;
         std::unique_lock<std::mutex> lk(usbWakeMtx_);
         usbWakeCv_.wait_for(lk, std::chrono::milliseconds(totalMs), [&]() {
-            return !running_.load(std::memory_order_acquire) ||
+            return !running_.load(std::memory_order_acquire) || paused_.load(std::memory_order_acquire) ||
                    usbKick_.load(std::memory_order_acquire) != observedKick;
         });
     }
@@ -2053,7 +2100,7 @@ private:
         std::unique_lock<std::mutex> lk(usbWakeMtx_);
         usbWakeCv_.wait(lk, [&]() {
             if (!running_.load(std::memory_order_acquire)) return true;
-            return isUsbAllowed(mode_.load(std::memory_order_acquire)) &&
+            return !paused_.load(std::memory_order_acquire) && isUsbAllowed(mode_.load(std::memory_order_acquire)) &&
                    hasUsbSerials_.load(std::memory_order_acquire);
         });
     }
@@ -2062,7 +2109,8 @@ private:
         auto wakePred = [&]() {
             return !running_.load(std::memory_order_acquire) ||
                    adbWatchdogSeq_.load(std::memory_order_acquire) != observedSeq ||
-                   forceAdbRestartRequested_.load(std::memory_order_acquire);
+                   (!paused_.load(std::memory_order_acquire) &&
+                    forceAdbRestartRequested_.load(std::memory_order_acquire));
         };
         std::unique_lock<std::mutex> lk(adbWatchdogMtx_);
         if (waitMs == kInfiniteWaitMs) {
@@ -2363,7 +2411,7 @@ private:
             bool scanRequested = usbHardwareScanRequested_.exchange(false, std::memory_order_acq_rel);
 
             ModePref m = mode_.load(std::memory_order_acquire);
-            if (!isUsbAllowed(m)) {
+            if (paused_.load(std::memory_order_acquire) || !isUsbAllowed(m)) {
                 ghostUsbSinceMs_.store(0, std::memory_order_release);
                 prevUsbPresent = false;
                 lastUsbPresent = false;
@@ -2499,7 +2547,8 @@ private:
         while (running_.load(std::memory_order_acquire)) {
             uint32_t kick = usbKick_.load(std::memory_order_acquire);
             ModePref m = mode_.load(std::memory_order_acquire);
-            if (!isUsbAllowed(m) || !hasUsbSerials_.load(std::memory_order_acquire)) {
+            if (paused_.load(std::memory_order_acquire) || !isUsbAllowed(m) ||
+                !hasUsbSerials_.load(std::memory_order_acquire)) {
                 waitUsbStreamReady();
                 continue;
             }
@@ -2527,6 +2576,7 @@ private:
             constexpr size_t kMaxParallelAdbProbes = 4u;
             auto isUsbProbeCancelled = [&]() {
                 if (!running_.load(std::memory_order_acquire)) return true;
+                if (paused_.load(std::memory_order_acquire)) return true;
                 ModePref curM = mode_.load(std::memory_order_acquire);
                 return !isUsbAllowed(curM);
             };
@@ -2556,7 +2606,9 @@ private:
             ULONGLONG lastHbSentMs = GetTickCount64();
 
             FramedStreamParser::Packet pkt;
-            while (running_.load() && (mode_.load() == ModePref::Auto || mode_.load() == ModePref::Usb)) {
+            while (running_.load(std::memory_order_acquire) && !paused_.load(std::memory_order_acquire) &&
+                   (mode_.load(std::memory_order_acquire) == ModePref::Auto ||
+                    mode_.load(std::memory_order_acquire) == ModePref::Usb)) {
                 if (!parser.nextPacket(s, pkt)) break;
 
                 if (!verified) {
@@ -2642,7 +2694,8 @@ private:
             if (verified) {
                 ModePref curMode = mode_.load(std::memory_order_acquire);
                 bool expected = usbExpectedDisconnect_.exchange(false, std::memory_order_acq_rel) ||
-                                !running_.load(std::memory_order_acquire) || !isUsbAllowed(curMode);
+                                !running_.load(std::memory_order_acquire) || paused_.load(std::memory_order_acquire) ||
+                                !isUsbAllowed(curMode);
                 lastDisconnectExpected_.store(expected, std::memory_order_release);
                 bool prevUsb = usbConnected_.exchange(false, std::memory_order_acq_rel);
                 if (prevUsb) {
@@ -2969,7 +3022,8 @@ private:
         while (running_.load(std::memory_order_acquire)) {
             flushPendingSaveWatchIp();
             bool hasPskOuter = isWifiPaired();
-            if (!isWifiAllowed(mode_.load(std::memory_order_acquire), usbConnected_.load(std::memory_order_acquire)) ||
+            if (paused_.load(std::memory_order_acquire) ||
+                !isWifiAllowed(mode_.load(std::memory_order_acquire), usbConnected_.load(std::memory_order_acquire)) ||
                 wifiConnected_.load(std::memory_order_acquire) || !hasPskOuter) {
                 if (wifiDiscWakeEvent_) {
                     WaitForSingleObject(wifiDiscWakeEvent_, INFINITE);
@@ -3047,7 +3101,8 @@ private:
                 }
 
                 ModePref m = mode_.load(std::memory_order_acquire);
-                bool allowWifi = isWifiAllowed(m, usbConnected_.load(std::memory_order_acquire));
+                bool allowWifi = !paused_.load(std::memory_order_acquire) &&
+                                 isWifiAllowed(m, usbConnected_.load(std::memory_order_acquire));
                 bool needDiscovery = allowWifi && !wifiConnected_.load(std::memory_order_acquire) && havePsk;
 
                 if (!needDiscovery) {
@@ -3540,7 +3595,8 @@ private:
         bool hadBindError = false;
 
         while (running_.load(std::memory_order_acquire)) {
-            if (!isWifiAllowed(mode_.load(std::memory_order_acquire), usbConnected_.load(std::memory_order_acquire))) {
+            if (paused_.load(std::memory_order_acquire) ||
+                !isWifiAllowed(mode_.load(std::memory_order_acquire), usbConnected_.load(std::memory_order_acquire))) {
                 disconnectWifi(true);
                 if (wifiUplinkWakeEvent_) {
                     WaitForSingleObject(wifiUplinkWakeEvent_, INFINITE);
@@ -3657,7 +3713,8 @@ private:
             auto processUplinkPacket = [&](const sockaddr_in& from, int n) {
                 ULONGLONG now = GetTickCount64();
                 ModePref m = mode_.load(std::memory_order_acquire);
-                bool allowWifi = isWifiAllowed(m, usbConnected_.load(std::memory_order_acquire));
+                bool allowWifi = !paused_.load(std::memory_order_acquire) &&
+                                 isWifiAllowed(m, usbConnected_.load(std::memory_order_acquire));
 
                 if (n < static_cast<int>(WIFI_CRYPTO_MIN_PACKET_LEN) || !allowWifi) {
                     if (wifiConnected_.load() && (!allowWifi || (now - lastRxMs > 6500))) {
@@ -3773,7 +3830,8 @@ private:
             while (running_.load(std::memory_order_acquire) &&
                    wifiBindSeq_.load(std::memory_order_acquire) == bindSeq) {
                 ModePref m = mode_.load(std::memory_order_acquire);
-                bool allowWifi = isWifiAllowed(m, usbConnected_.load(std::memory_order_acquire));
+                bool allowWifi = !paused_.load(std::memory_order_acquire) &&
+                                 isWifiAllowed(m, usbConnected_.load(std::memory_order_acquire));
                 if (!allowWifi) {
                     if (wifiConnected_.load(std::memory_order_acquire)) {
                         disconnectWifi(true);
@@ -3831,7 +3889,8 @@ private:
                         s, bindSeq, reinterpret_cast<char*>(rxBuf), static_cast<int>(sizeof(rxBuf)),
                         [&](const sockaddr_in& from, int n) {
                             processUplinkPacket(from, n);
-                            return isWifiAllowed(mode_.load(std::memory_order_acquire),
+                            return !paused_.load(std::memory_order_acquire) &&
+                                   isWifiAllowed(mode_.load(std::memory_order_acquire),
                                                  usbConnected_.load(std::memory_order_acquire));
                         });
                     if (fatalSockErr) {
@@ -3857,6 +3916,7 @@ private:
 
     bool isBtConnectCancelled(uint64_t expectedAddr, uint32_t expectedSeq, SOCKET expectedSock) const {
         if (!running_.load(std::memory_order_acquire)) return true;
+        if (paused_.load(std::memory_order_acquire)) return true;
         if (mode_.load(std::memory_order_acquire) != ModePref::Bluetooth) return true;
         if (btAddrAtomic_.load(std::memory_order_acquire) != expectedAddr) return true;
         if (btTargetSeq_.load(std::memory_order_acquire) != expectedSeq) return true;
@@ -3869,6 +3929,7 @@ private:
         std::unique_lock<std::mutex> lk(btWakeMtx_);
         btWakeCv_.wait_for(lk, std::chrono::milliseconds(totalMs), [&]() {
             if (!running_.load(std::memory_order_acquire)) return true;
+            if (paused_.load(std::memory_order_acquire)) return true;
             if (requireBtMode && mode_.load(std::memory_order_acquire) != ModePref::Bluetooth) return true;
             if (expectedAddr != 0) {
                 if (btAddrAtomic_.load(std::memory_order_acquire) != expectedAddr ||
@@ -3884,7 +3945,8 @@ private:
         std::unique_lock<std::mutex> lk(btWakeMtx_);
         btWakeCv_.wait(lk, [&]() {
             if (!running_.load(std::memory_order_acquire)) return true;
-            return mode_.load(std::memory_order_acquire) == ModePref::Bluetooth &&
+            return !paused_.load(std::memory_order_acquire) &&
+                   mode_.load(std::memory_order_acquire) == ModePref::Bluetooth &&
                    btAddrAtomic_.load(std::memory_order_acquire) != 0;
         });
     }
@@ -4032,7 +4094,8 @@ private:
         int consecutiveCachedFailures = 0;
 
         while (running_.load(std::memory_order_acquire)) {
-            if (mode_.load(std::memory_order_acquire) != ModePref::Bluetooth ||
+            if (paused_.load(std::memory_order_acquire) ||
+                mode_.load(std::memory_order_acquire) != ModePref::Bluetooth ||
                 btAddrAtomic_.load(std::memory_order_acquire) == 0) {
                 waitBtActive();
                 continue;
@@ -4137,7 +4200,7 @@ private:
             }
 
             FramedStreamParser::Packet pkt;
-            while (running_.load(std::memory_order_acquire) &&
+            while (running_.load(std::memory_order_acquire) && !paused_.load(std::memory_order_acquire) &&
                    mode_.load(std::memory_order_acquire) == ModePref::Bluetooth &&
                    btSock_.load(std::memory_order_acquire) == connectedSock) {
                 if (!parser.nextPacket(connectedSock, pkt)) break;
@@ -4148,7 +4211,7 @@ private:
 
             closeSocketAtomic(btSock_);
             bool expected = btExpectedDisconnect_.exchange(false, std::memory_order_acq_rel) ||
-                            !running_.load(std::memory_order_acquire) ||
+                            !running_.load(std::memory_order_acquire) || paused_.load(std::memory_order_acquire) ||
                             (mode_.load(std::memory_order_acquire) != ModePref::Bluetooth) ||
                             (btTargetSeq_.load(std::memory_order_acquire) != targetSeq);
             lastDisconnectExpected_.store(expected, std::memory_order_release);
@@ -4281,6 +4344,7 @@ private:
     std::atomic<bool> pendingWifiBindChange_{false};
     std::atomic<bool> pendingWifiManualChange_{false};
     std::atomic<bool> running_{false};
+    std::atomic<bool> paused_{false};
     std::atomic<ModePref> mode_{ModePref::Auto};
     std::atomic<ULONGLONG> lastAdbStartAttemptMs_{0};
     std::atomic<ULONGLONG> lastAdbRecoveryMs_{0};

@@ -155,6 +155,33 @@ void testFixedCopyAndNewStrIds() {
 }
 
 void testDualLanguageFormatters() {
+    // Connect / Disconnect toggle & paused strings (EN vs ZH)
+    assert(std::wstring(nomi::tr(nomi::StrId::BtnConnect, nomi::ResolvedLanguage::English)) == L"Connect");
+    assert(std::wstring(nomi::tr(nomi::StrId::BtnDisconnect, nomi::ResolvedLanguage::English)) == L"Disconnect");
+    assert(std::wstring(nomi::tr(nomi::StrId::BtnConnect, nomi::ResolvedLanguage::Chinese)) == L"连接");
+    assert(std::wstring(nomi::tr(nomi::StrId::BtnDisconnect, nomi::ResolvedLanguage::Chinese)) == L"断开");
+    assert(std::wstring(nomi::tr(nomi::StrId::TrayMenuConnect, nomi::ResolvedLanguage::English)) == L"Connect");
+    assert(std::wstring(nomi::tr(nomi::StrId::TrayMenuDisconnect, nomi::ResolvedLanguage::English)) == L"Disconnect");
+    assert(std::wstring(nomi::tr(nomi::StrId::TrayMenuConnect, nomi::ResolvedLanguage::Chinese)) == L"连接手表");
+    assert(std::wstring(nomi::tr(nomi::StrId::TrayMenuDisconnect, nomi::ResolvedLanguage::Chinese)) == L"断开连接");
+
+    nomi::EngineStatus pausedSt;
+    pausedSt.paused = true;
+    assert(nomi::formatTrayTooltip(pausedSt, 127, nomi::ResolvedLanguage::English) == L"Micwatch · Paused");
+    assert(nomi::formatTrayTooltip(pausedSt, 127, nomi::ResolvedLanguage::Chinese) == L"Micwatch · 已暂停");
+
+    nomi::StatusCopyInput pausedIn;
+    pausedIn.paused = true;
+    nomi::EngineStatus enPausedSt;
+    nomi::populatePlainStatusCopy(pausedIn, enPausedSt, nomi::ResolvedLanguage::English);
+    assert(enPausedSt.transport == L"Paused");
+    assert(!containsCjk(enPausedSt.transport) && !containsCjk(enPausedSt.detail));
+
+    nomi::EngineStatus zhPausedSt;
+    nomi::populatePlainStatusCopy(pausedIn, zhPausedSt, nomi::ResolvedLanguage::Chinese);
+    assert(zhPausedSt.transport == L"已暂停");
+    assert(containsCjk(zhPausedSt.detail));
+
     // formatDisconnectedDetail EN vs ZH
     const std::wstring enUsbNoAdb = nomi::formatDisconnectedDetail(nomi::ModePref::Usb, false, true, true, L"", L"",
                                                                    nomi::ResolvedLanguage::English);

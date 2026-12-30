@@ -251,6 +251,7 @@ inline HeaderVisualKey computeHeaderVisualKey(bool connected, bool muted, float 
 
 inline bool hasHeaderStatusChanged(const EngineStatus& prev, const EngineStatus& next) {
     if (prev.connected != next.connected) return true;
+    if (prev.paused != next.paused) return true;
     if (prev.muted != next.muted) return true;
     if (prev.duplexActive != next.duplexActive) return true;
     if (prev.battery != next.battery) return true;

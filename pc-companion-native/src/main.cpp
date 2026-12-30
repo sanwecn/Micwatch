@@ -87,6 +87,7 @@ enum ControlIds : int {
     ID_COMBO_LOOP = 107,
     ID_SLIDER_MIC = 108,
     ID_SLIDER_SPK = 109,
+    ID_BTN_CONNECT = 110,
     ID_COMBO_NOISE_SUPP = 112,
     ID_CHK_ECHO = 113,
     ID_CHK_AUTOSTART = 114,
@@ -136,6 +137,7 @@ enum ControlIds : int {
     ID_TRAY_LAB_DOOR_NOTIFY = 210,
     ID_TRAY_LAB_DOOR_MEDIA = 211,
     ID_TRAY_LAB_DOOR_BOSS = 212,
+    ID_TRAY_CONNECT = 213,
     ID_TRAY_LAB_ROOM_EQ = 214,
     ID_TRAY_LAB_ROOM_CAL = 215,
     ID_TRAY_LAB_TEST_ALERT = 216
@@ -1137,6 +1139,7 @@ struct AppState {
     nomi::TrayIconState trayIconState = nomi::TrayIconState::Idle;
     std::wstring trayTooltip;
     std::wstring lastConnectedTransport;
+    std::wstring lastBtnConnectText;
     std::wstring lastBtnMuteText;
     int lastBtnMuteEnabled = -1;
 
@@ -1238,7 +1241,7 @@ struct AppState {
     HWND lblMuteHotkey = nullptr, hkMute = nullptr, btnMuteHotkeyApply = nullptr, btnMuteHotkeyClear = nullptr;
     int lastBtnMuteHotkeyApplyEnabled = -1;
     int lastBtnMuteHotkeyClearEnabled = -1;
-    HWND btnMute = nullptr, btnRefresh = nullptr, btnExportDiag = nullptr, btnTray = nullptr;
+    HWND btnConnect = nullptr, btnMute = nullptr, btnRefresh = nullptr, btnExportDiag = nullptr, btnTray = nullptr;
     HPOWERNOTIFY hDisplayPowerNotify = nullptr;
     nomi::PresenceWakePolicy presenceWakePolicy;
     nomi::DoorSentinelPolicy doorSentinelPolicy;
@@ -2549,6 +2552,7 @@ void applyAdaptiveLayout(AppState& app, bool force = false, const RECT* dpiSugge
     place(app.btnMuteHotkeyApply, layout.btnMuteHotkeyApply, true);
     place(app.btnMuteHotkeyClear, layout.btnMuteHotkeyClear, true);
 
+    place(app.btnConnect, layout.btnConnect, true);
     place(app.btnMute, layout.btnMute, true);
     place(app.btnRefresh, layout.btnRefresh, true);
     place(app.btnExportDiag, layout.btnExportDiag, true);
@@ -2728,6 +2732,15 @@ void syncUiFromStatus(AppState& app, bool invalidateIfVisible) {
         }
     }
     syncWifiKeyActionButtons(app, GetTickCount64());
+
+    // Connect / Disconnect button label
+    if (app.btnConnect) {
+        const std::wstring wantText = nomi::tr(st.paused ? nomi::StrId::BtnConnect : nomi::StrId::BtnDisconnect);
+        if (app.lastBtnConnectText != wantText) {
+            app.lastBtnConnectText = wantText;
+            SetWindowTextW(app.btnConnect, wantText.c_str());
+        }
+    }
 
     // Mute button enabled state & label (#60)
     if (app.btnMute) {
@@ -4289,6 +4302,8 @@ void createUiControls(HWND hwnd, AppState& app) {
                                       WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON);
 
     // Bottom buttons
+    app.btnConnect = mkButton(ID_BTN_CONNECT, nomi::tr(nomi::StrId::BtnDisconnect),
+                              WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON);
     app.btnMute = mkButton(ID_BTN_MUTE, nomi::tr(nomi::StrId::BtnMuteMic),
                            WS_CHILD | WS_VISIBLE | WS_DISABLED | WS_TABSTOP | BS_PUSHBUTTON);
     app.btnRefresh = mkButton(ID_BTN_REFRESH, nomi::tr(nomi::StrId::BtnRefreshDevices),
@@ -4448,6 +4463,7 @@ void applyLanguageChange(AppState& app, nomi::AppLanguage newLang) {
     setText(app.btnTray, nomi::StrId::BtnHideToTray);
 
     // Reset cached dynamic labels so syncUiFromStatus refreshes them in the new language
+    app.lastBtnConnectText.clear();
     app.lastBtnMuteText.clear();
     app.lastBtnSetupInstallText.clear();
     app.lastBtnSetupVbRepairText.clear();
@@ -4919,11 +4935,14 @@ LRESULT drawCustomTrackbar(const NMCUSTOMDRAW& cd, AppState& app) {
 void showTrayMenu(AppState& app) {
     app.lastStatus = app.engine.getStatus();
     const bool connected = app.lastStatus.connected;
+    const bool paused = app.lastStatus.paused;
     const bool muted = connected && app.lastStatus.muted;
     const UINT muteFlags = MF_STRING | (connected ? MF_ENABLED : MF_GRAYED);
 
     HMENU menu = CreatePopupMenu();
     AppendMenuW(menu, MF_STRING, ID_TRAY_SHOW, nomi::tr(nomi::StrId::TrayMenuOpen));
+    AppendMenuW(menu, MF_STRING, ID_TRAY_CONNECT,
+                nomi::tr(paused ? nomi::StrId::TrayMenuConnect : nomi::StrId::TrayMenuDisconnect));
     const std::wstring muteLabel = nomi::formatTrayMuteMenuLabel(muted, app.activeMuteHotkey);
     AppendMenuW(menu, muteFlags, ID_TRAY_MUTE, muteLabel.c_str());
     AppendMenuW(menu, MF_STRING, ID_TRAY_EXPORT_DIAG, nomi::tr(nomi::StrId::TrayMenuExportDiag));
@@ -5175,6 +5194,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             if (nm && nm->code == NM_CUSTOMDRAW) {
                 auto* cd = reinterpret_cast<NMCUSTOMDRAW*>(lParam);
                 switch (nm->idFrom) {
+                case ID_BTN_CONNECT:
                 case ID_BTN_MUTE:
                 case ID_BTN_REFRESH:
                 case ID_BTN_EXPORT_DIAG:
@@ -5689,6 +5709,11 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             if (app->showDevTelemetry) {
                 app->telemetryUploader.submitSession(app->engine.captureCurrentTelemetrySummary(), true);
             }
+            break;
+        case ID_BTN_CONNECT:
+        case ID_TRAY_CONNECT:
+            app->engine.setPaused(!app->engine.isPaused());
+            syncUiFromStatus(*app, true);
             break;
         case ID_BTN_MUTE:
         case ID_TRAY_MUTE:

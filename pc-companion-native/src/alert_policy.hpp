@@ -40,11 +40,13 @@ constexpr TrayIconState selectTrayIconState(bool connected, bool muted, int batt
 
 class TrayAlertPolicy {
 public:
-    TrayAlertDecision update(bool connected, bool muted, int battery, bool expectedDisconnect) {
+    TrayAlertDecision update(bool connected, bool muted, int battery, bool expectedDisconnect, bool paused = false) {
+        const bool effectiveConnected = connected && !paused;
+        const bool effectiveExpected = expectedDisconnect || paused;
         TrayAlertDecision decision;
-        decision.iconState = selectTrayIconState(connected, muted, battery);
+        decision.iconState = selectTrayIconState(effectiveConnected, muted, battery);
 
-        if (connected) {
+        if (effectiveConnected) {
             if (!wasConnected_) {
                 // Re-arm low-battery alert on every fresh connection/reconnect.
                 lowBatteryArmed_ = true;
@@ -64,7 +66,7 @@ public:
             }
         } else {
             if (wasConnected_) {
-                if (!expectedDisconnect) {
+                if (!effectiveExpected) {
                     decision.triggerUnexpectedDisconnect = true;
                 }
                 wasConnected_ = false;
@@ -76,7 +78,7 @@ public:
     }
 
     TrayAlertDecision update(const EngineStatus& status) {
-        return update(status.connected, status.muted, status.battery, status.lastDisconnectExpected);
+        return update(status.connected, status.muted, status.battery, status.lastDisconnectExpected, status.paused);
     }
 
     void reset() {
@@ -94,7 +96,9 @@ private:
 inline std::wstring formatTrayTooltip(const EngineStatus& status, size_t maxChars = 127,
                                       ResolvedLanguage lang = getActiveLanguage()) {
     std::wstring tip;
-    if (!status.connected) {
+    if (status.paused) {
+        tip = tr(StrId::TrayTipPaused, lang);
+    } else if (!status.connected) {
         tip = tr(StrId::TrayTipDisconnected, lang);
     } else {
         tip = L"Micwatch · ";
