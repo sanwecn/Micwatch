@@ -936,11 +936,7 @@ public:
     static constexpr uint64_t kPeriodicUploadIntervalMs = TelemetryUploadPolicy::kDefaultIntervalMs;
 
     struct UploadResult {
-        bool savedLocally = false;
         bool uploaded = false;
-        bool stitchFound = false;
-        std::wstring localSnapshotPath;
-        std::string contextId;
         std::wstring detail;
     };
 
@@ -1077,8 +1073,8 @@ private:
                 payloadJson = store_.buildStitchContextPayloadJson();
                 if (!dir.empty()) {
                     CreateDirectoryW(dir.c_str(), nullptr);
-                    result.localSnapshotPath = dir + L"\\latest_snapshot.json";
-                    result.savedLocally = writeUtf8FileAtomic(result.localSnapshotPath, payloadJson);
+                    const std::wstring localSnapshotPath = dir + L"\\latest_snapshot.json";
+                    writeUtf8FileAtomic(localSnapshotPath, payloadJson);
                     for (const auto& line : sessionLines) {
                         if (!line.empty()) {
                             appendBoundedJsonlFile(dir + L"\\history.jsonl", line);
@@ -1096,7 +1092,6 @@ private:
             }
 
             StitchCliLocation cli = locateStitchCli();
-            result.stitchFound = cli.valid();
             if (!cli.valid()) {
                 result.detail = L"未检测到本地 Stitch CLI，遥测快照已保存在本地";
                 if (diag) {
@@ -1153,7 +1148,6 @@ private:
                 result.uploaded = true;
                 std::string returnedId = extractStitchContextIdFromJson(stdoutStr);
                 if (!returnedId.empty()) {
-                    result.contextId = returnedId;
                     std::wstring returnedIdW = utf8ToWide(returnedId);
                     {
                         std::lock_guard<std::mutex> lk(mtx_);
@@ -1162,8 +1156,6 @@ private:
                     if (onContextIdSaved && returnedIdW != contextId) {
                         onContextIdSaved(returnedIdW);
                     }
-                } else if (usedEdit) {
-                    result.contextId = wideAsciiToString(contextId);
                 }
                 result.detail = usedEdit ? L"已刷新 Stitch Loop 遥测快照" : L"已创建并上传 Stitch Loop 遥测快照";
                 if (diag) {

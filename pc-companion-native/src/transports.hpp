@@ -1636,8 +1636,7 @@ private:
         int flag = 1;
         setsockopt(s, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&flag), sizeof(flag));
 
-        u_long nonBlocking = 1;
-        bool useNonBlocking = (ioctlsocket(s, FIONBIO, &nonBlocking) == 0);
+        const bool useNonBlocking = nomi::transportSetNonBlocking(s, true);
 
         sockaddr_in addr{};
         addr.sin_family = AF_INET;
@@ -1648,31 +1647,9 @@ private:
         int rc = connect(s, reinterpret_cast<sockaddr*>(&addr), sizeof(addr));
         if (rc == 0) {
             connected = true;
-        } else if (useNonBlocking) {
-            int err = WSAGetLastError();
-            if (err == WSAEWOULDBLOCK || err == WSAEINPROGRESS) {
-                fd_set wfds;
-                fd_set efds;
-                FD_ZERO(&wfds);
-                FD_ZERO(&efds);
-                FD_SET(s, &wfds);
-                FD_SET(s, &efds);
-
-                timeval tv{};
-                int boundedMs = (timeoutMs > 0) ? timeoutMs : 500;
-                tv.tv_sec = boundedMs / 1000;
-                tv.tv_usec = (boundedMs % 1000) * 1000;
-
-                int sel = select(0, nullptr, &wfds, &efds, &tv);
-                if (sel > 0 && FD_ISSET(s, &wfds) && !FD_ISSET(s, &efds)) {
-                    int soErr = 0;
-                    int soLen = sizeof(soErr);
-                    if (getsockopt(s, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&soErr), &soLen) == 0 &&
-                        soErr == 0) {
-                        connected = true;
-                    }
-                }
-            }
+        } else if (useNonBlocking && nomi::transportIsInProgressOrWouldBlock()) {
+            const uint64_t boundedMs = static_cast<uint64_t>((timeoutMs > 0) ? timeoutMs : 500);
+            connected = (nomi::transportWaitSocketConnectSlice(s, boundedMs) == nomi::ConnectWaitStatus::Connected);
         }
 
         if (!connected) {
@@ -1681,13 +1658,10 @@ private:
         }
 
         if (useNonBlocking) {
-            u_long blocking = 0;
-            ioctlsocket(s, FIONBIO, &blocking);
+            nomi::transportSetNonBlocking(s, false);
         }
 
-        DWORD to = static_cast<DWORD>(timeoutMs);
-        setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&to), sizeof(to));
-        setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&to), sizeof(to));
+        nomi::transportSetSocketTimeouts(s, timeoutMs);
         return s;
     }
 
@@ -3844,8 +3818,7 @@ private:
             return INVALID_SOCKET;
         }
 
-        u_long nonBlocking = 1;
-        if (ioctlsocket(s, FIONBIO, &nonBlocking) != 0) {
+        if (!nomi::transportSetNonBlocking(s, true)) {
             closeSocketAtomic(btSock_);
             return INVALID_SOCKET;
         }
@@ -3859,40 +3832,20 @@ private:
         int rc = connect(s, reinterpret_cast<sockaddr*>(&sa), sizeof(sa));
         if (rc == 0) {
             connected = true;
-        } else {
-            int err = WSAGetLastError();
-            if (err == WSAEWOULDBLOCK || err == WSAEINPROGRESS) {
-                const ULONGLONG deadline = GetTickCount64() + timeoutMs;
-                while (!isBtConnectCancelled(addr, targetSeq, s)) {
-                    const ULONGLONG now = GetTickCount64();
-                    if (now >= deadline) break;
-                    const ULONGLONG remMs = deadline - now;
-                    const ULONGLONG sliceMs = (remMs < kSelectSliceMs) ? remMs : kSelectSliceMs;
+        } else if (nomi::transportIsInProgressOrWouldBlock()) {
+            const ULONGLONG deadline = GetTickCount64() + timeoutMs;
+            while (!isBtConnectCancelled(addr, targetSeq, s)) {
+                const ULONGLONG now = GetTickCount64();
+                if (now >= deadline) break;
+                const ULONGLONG remMs = deadline - now;
+                const ULONGLONG sliceMs = (remMs < kSelectSliceMs) ? remMs : kSelectSliceMs;
 
-                    fd_set wfds;
-                    fd_set efds;
-                    FD_ZERO(&wfds);
-                    FD_ZERO(&efds);
-                    FD_SET(s, &wfds);
-                    FD_SET(s, &efds);
-
-                    timeval tv{};
-                    tv.tv_sec = static_cast<long>(sliceMs / 1000ULL);
-                    tv.tv_usec = static_cast<long>((sliceMs % 1000ULL) * 1000ULL);
-
-                    int sel = select(0, nullptr, &wfds, &efds, &tv);
-                    if (isBtConnectCancelled(addr, targetSeq, s)) break;
-                    if (sel < 0) break;
-                    if (sel == 0) continue;
-
-                    int soErr = 0;
-                    int soLen = sizeof(soErr);
-                    if (getsockopt(s, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&soErr), &soLen) == 0 &&
-                        soErr == 0 && FD_ISSET(s, &wfds) && !FD_ISSET(s, &efds)) {
-                        connected = true;
-                    }
-                    break;
-                }
+                const nomi::ConnectWaitStatus waitStatus =
+                    nomi::transportWaitSocketConnectSlice(s, static_cast<uint64_t>(sliceMs));
+                if (isBtConnectCancelled(addr, targetSeq, s)) break;
+                if (waitStatus == nomi::ConnectWaitStatus::TimedOut) continue;
+                connected = (waitStatus == nomi::ConnectWaitStatus::Connected);
+                break;
             }
         }
 
@@ -3901,15 +3854,12 @@ private:
             return INVALID_SOCKET;
         }
 
-        u_long blocking = 0;
-        if (ioctlsocket(s, FIONBIO, &blocking) != 0) {
+        if (!nomi::transportSetNonBlocking(s, false)) {
             closeSocketAtomic(btSock_);
             return INVALID_SOCKET;
         }
 
-        DWORD to = 2500;
-        setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&to), sizeof(to));
-        setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&to), sizeof(to));
+        nomi::transportSetSocketTimeouts(s, 2500);
 
         if (isBtConnectCancelled(addr, targetSeq, s)) {
             closeSocketAtomic(btSock_);

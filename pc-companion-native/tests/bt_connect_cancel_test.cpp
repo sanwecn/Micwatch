@@ -5,6 +5,7 @@
 //   x86_64-w64-mingw32-g++-posix -std=c++20 -O2 -Wall -Wextra pc-companion-native/tests/bt_connect_cancel_test.cpp -o /tmp/bt_connect_cancel_test.exe -lws2_32
 
 #include "socket_test_utils.hpp"
+#include "../src/protocol.hpp"
 
 #include <atomic>
 #include <cassert>
@@ -17,8 +18,6 @@
 
 namespace {
 
-enum class ModePref { Auto, Usb, Wifi, WifiMic, Bluetooth };
-
 // Harness mirroring NomiEngine's btSock_ publication, non-blocking select() connect,
 // atomic socket close, cached channel, and bounded SDP-miss fallback logic.
 class BtConnectHarness {
@@ -29,7 +28,7 @@ public:
     static constexpr int kFallbackMaxChannel = 12;
 
     std::atomic<bool> running{false};
-    std::atomic<ModePref> mode{ModePref::Bluetooth};
+    std::atomic<nomi::ModePref> mode{nomi::ModePref::Bluetooth};
     std::atomic<nomi::TransportSocket> btSock{nomi::kInvalidTransportSocket};
     std::atomic<uint64_t> btAddrAtomic{0};
     std::atomic<uint32_t> btTargetSeq{0};
@@ -58,18 +57,9 @@ public:
 
     nomi::TransportSocket makeBlockingSelectSocket() {
 #ifdef _WIN32
-        nomi::TransportSocket srv = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-        if (srv == nomi::kInvalidTransportSocket) return nomi::kInvalidTransportSocket;
         sockaddr_in addr{};
-        addr.sin_family = AF_INET;
-        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-        addr.sin_port = 0;
-        if (bind(srv, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0 || listen(srv, 1) != 0) {
-            nomi::transportCloseSocket(srv);
-            return nomi::kInvalidTransportSocket;
-        }
-        int len = sizeof(addr);
-        getsockname(srv, reinterpret_cast<sockaddr*>(&addr), &len);
+        nomi::TransportSocket srv = nomi::test::bindLoopbackTcpListener(addr, 1);
+        if (srv == nomi::kInvalidTransportSocket) return nomi::kInvalidTransportSocket;
         nomi::TransportSocket cli = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
         if (cli == nomi::kInvalidTransportSocket ||
             connect(cli, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
@@ -118,9 +108,9 @@ public:
         closeSocketAtomic(btSock);
     }
 
-    void setMode(ModePref m) {
+    void setMode(nomi::ModePref m) {
         mode.store(m, std::memory_order_release);
-        if (m != ModePref::Bluetooth) {
+        if (m != nomi::ModePref::Bluetooth) {
             closeSocketAtomic(btSock);
         }
     }
@@ -132,7 +122,7 @@ public:
 
     bool isBtConnectCancelled(uint64_t expectedAddr, uint32_t expectedSeq, nomi::TransportSocket expectedSock) const {
         if (!running.load(std::memory_order_acquire)) return true;
-        if (mode.load(std::memory_order_acquire) != ModePref::Bluetooth) return true;
+        if (mode.load(std::memory_order_acquire) != nomi::ModePref::Bluetooth) return true;
         if (btAddrAtomic.load(std::memory_order_acquire) != expectedAddr) return true;
         if (btTargetSeq.load(std::memory_order_acquire) != expectedSeq) return true;
         if (expectedSock != nomi::kInvalidTransportSocket && btSock.load(std::memory_order_acquire) != expectedSock)
@@ -288,7 +278,7 @@ public:
 void testStopAbortLatency() {
     BtConnectHarness h;
     h.running.store(true);
-    h.mode.store(ModePref::Bluetooth);
+    h.mode.store(nomi::ModePref::Bluetooth);
     h.setBluetoothTarget(0x112233445566ULL);
     h.sdpResolver = [](uint64_t) { return 0; };
     h.socketOpener = [&h](int, uint64_t, bool& immediate, bool& stall) {
@@ -319,7 +309,7 @@ void testStopAbortLatency() {
 void testSetModeAbortLatency() {
     BtConnectHarness h;
     h.running.store(true);
-    h.mode.store(ModePref::Bluetooth);
+    h.mode.store(nomi::ModePref::Bluetooth);
     h.setBluetoothTarget(0x112233445566ULL);
     h.sdpResolver = [](uint64_t) { return 0; };
     h.socketOpener = [&h](int, uint64_t, bool& immediate, bool& stall) {
@@ -336,7 +326,7 @@ void testSetModeAbortLatency() {
     }
 
     const uint64_t t0 = nomi::transportSteadyNowMs();
-    h.setMode(ModePref::Usb);
+    h.setMode(nomi::ModePref::Usb);
     worker.join();
     const uint64_t elapsed = nomi::transportSteadyNowMs() - t0;
 
@@ -349,7 +339,7 @@ void testSetModeAbortLatency() {
 void testSetBluetoothTargetAbortAndCacheClear() {
     BtConnectHarness h;
     h.running.store(true);
-    h.mode.store(ModePref::Bluetooth);
+    h.mode.store(nomi::ModePref::Bluetooth);
     h.setBluetoothTarget(0x112233445566ULL);
     {
         std::lock_guard<std::mutex> lk(h.cfgMtx);
@@ -391,7 +381,7 @@ void testSetBluetoothTargetAbortAndCacheClear() {
 void testCachedChannelFirstAndBoundedFallbackBudget() {
     BtConnectHarness h;
     h.running.store(true);
-    h.mode.store(ModePref::Bluetooth);
+    h.mode.store(nomi::ModePref::Bluetooth);
     h.setBluetoothTarget(0x112233445566ULL);
     {
         std::lock_guard<std::mutex> lk(h.cfgMtx);
