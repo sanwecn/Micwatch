@@ -1,6 +1,5 @@
 package com.nomi.watchmic;
 
-import android.app.Notification;
 import android.media.AudioManager;
 import android.media.AudioRecord;
 import android.media.MediaRecorder;
@@ -422,11 +421,6 @@ public class UsbPeerUidAuthTest {
             TestSupport.setField(this, "wakeLock", testWakeLock);
             TestSupport.setField(this, "wifiLock", testWifiLock);
             TestSupport.setField(this, "audioManager", testAudioManager);
-        }
-
-        @Override
-        Notification buildNotification(String text) {
-            return new Notification();
         }
 
         @Override

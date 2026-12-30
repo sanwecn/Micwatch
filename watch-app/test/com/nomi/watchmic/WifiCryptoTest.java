@@ -1,6 +1,5 @@
 package com.nomi.watchmic;
 
-import android.app.Notification;
 import android.media.AudioManager;
 import android.media.AudioRecord;
 import android.net.wifi.WifiManager;
@@ -880,11 +879,6 @@ public class WifiCryptoTest {
             TestSupport.setField(this, "wakeLock", new PowerManager().createTestWakeLock());
             TestSupport.setField(this, "wifiLock", new WifiManager().createTestWifiLock());
             TestSupport.setField(this, "audioManager", new AudioManager());
-        }
-
-        @Override
-        Notification buildNotification(String text) {
-            return new Notification();
         }
 
         @Override
