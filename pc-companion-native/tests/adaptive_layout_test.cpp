@@ -878,6 +878,19 @@ void testSensorTelemetryAdaptiveLayout() {
     assert(lo3.sensorRowLight.y + lo3.sensorRowLight.h <= lo3.sensorRowBaro.y);
     assert(lo3.sensorRowBaro.y + lo3.sensorRowBaro.h <= lo3.sensorRowRoomEq.y);
     assert(lo3.sensorRowRoomEq.y + lo3.sensorRowRoomEq.h <= lo3.sensorPanelRect.y + lo3.sensorPanelRect.h);
+    assert(lo3.sensorRowRoomEq.h == kSensorPanelRoomEqHeight);
+    assert(lo3.clientWidth == kClientWidth);
+    assert(lo3.btnRoomEqCal.w > 0 && lo3.btnRoomEqCal.h > 0);
+    assert(lo3.btnRoomEqCancel.w > 0 && lo3.btnRoomEqCancel.h > 0);
+    assert(lo3.btnRoomEqReset.w > 0 && lo3.btnRoomEqReset.h > 0);
+    assert(lo3.btnRoomEqReset.x >= lo3.sensorRowRoomEq.x);
+    assert(lo3.btnRoomEqReset.x + lo3.btnRoomEqReset.w <= lo3.sensorRowRoomEq.x + lo3.sensorRowRoomEq.w);
+    assert(lo3.btnRoomEqCal.x >= lo3.sensorRowRoomEq.x);
+    assert(lo3.btnRoomEqCal.x + lo3.btnRoomEqCal.w <= lo3.sensorRowRoomEq.x + lo3.sensorRowRoomEq.w);
+    assert(lo3.btnRoomEqCancel.x == lo3.btnRoomEqCal.x && lo3.btnRoomEqCancel.w == lo3.btnRoomEqCal.w);
+    assert(lo3.btnRoomEqCal.y >= lo3.sensorRowRoomEq.y);
+    assert(lo3.btnRoomEqCal.y + lo3.btnRoomEqCal.h <= lo3.btnRoomEqReset.y);
+    assert(lo3.btnRoomEqReset.y + lo3.btnRoomEqReset.h <= lo3.sensorRowRoomEq.y + lo3.sensorRowRoomEq.h);
     assert(lo3.lblModeTitle.y > lo3.sensorPanelRect.y + lo3.sensorPanelRect.h);
 
     // Setup banner shifts cleanly below sensor panel without overlapping

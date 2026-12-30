@@ -468,6 +468,32 @@ public final class WatchStrings {
         return isZh(lang) ? "返回" : "Back";
     }
 
+    // ==================== CalibrationOverlayView ====================
+
+    public static String calibratingEqTitle() {
+        return calibratingEqTitle(activeLang);
+    }
+
+    public static String calibratingEqTitle(Lang lang) {
+        return isZh(lang) ? "正在校准 EQ" : "Calibrating EQ";
+    }
+
+    public static String calibratingEqSublabel() {
+        return calibratingEqSublabel(activeLang);
+    }
+
+    public static String calibratingEqSublabel(Lang lang) {
+        return isZh(lang) ? "正在播放 0.6s 扫频" : "Playing 0.6s sweep";
+    }
+
+    public static String calibratingEqStop() {
+        return calibratingEqStop(activeLang);
+    }
+
+    public static String calibratingEqStop(Lang lang) {
+        return isZh(lang) ? "停止" : "Stop";
+    }
+
     // ==================== RecoveryOverlayView & BridgeError ====================
 
     public static String recoveryBackBtn() {

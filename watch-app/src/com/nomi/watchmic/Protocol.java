@@ -50,6 +50,7 @@ public final class Protocol {
     public static final byte ACOUSTIC_CMD_VERSION = 0x01;
     public static final int ACOUSTIC_CMD_PAYLOAD_LEN = 4;
     public static final int ACOUSTIC_CMD_START_RIR_SWEEP = 0x01;
+    public static final int ACOUSTIC_CMD_CANCEL_RIR_SWEEP = 0x02;
     public static final int ACOUSTIC_CMD_SET_DOOR_SENTINEL = 0x03;
     public static final int ACOUSTIC_CMD_SET_SENSOR_LIVE = 0x04;
     public static final int ACOUSTIC_CMD_SET_PRESENCE_WAKE = 0x05;
@@ -57,6 +58,11 @@ public final class Protocol {
     public static final int DOOR_SENSITIVITY_MEDIUM = 0x00; // 3.2 Pa (default, wire-compatible with arg1=0)
     public static final int DOOR_SENSITIVITY_LOW = 0x01;    // 5.0 Pa
     public static final int DOOR_SENSITIVITY_HIGH = 0x02;   // 2.0 Pa
+
+    public static final int ACOUSTIC_CANCEL_REASON_USER = 0x00;
+    public static final int ACOUSTIC_CANCEL_REASON_MIC_MUTED = 0x01;
+    public static final int ACOUSTIC_CANCEL_REASON_SPEAKER_MUTED = 0x02;
+    public static final int ACOUSTIC_CANCEL_REASON_NOT_USB = 0x03;
 
     public static final byte SENSOR_LIVE_VERSION = 0x01;
     public static final int SENSOR_LIVE_PAYLOAD_LEN = 12;
@@ -299,6 +305,17 @@ public final class Protocol {
         int arg0 = data[offset + 2] & 0xFF;
         int arg1 = data[offset + 3] & 0xFF;
         return new AcousticCmdPayload(cmd, arg0, arg1);
+    }
+
+    public static int encodeAcousticCmdPayload(byte[] dst, int offset, int cmd, int arg0, int arg1) {
+        if (dst == null || offset < 0 || offset + ACOUSTIC_CMD_PAYLOAD_LEN > dst.length) {
+            throw new IllegalArgumentException("Acoustic cmd buffer too small");
+        }
+        dst[offset] = ACOUSTIC_CMD_VERSION;
+        dst[offset + 1] = (byte) clampU8(cmd);
+        dst[offset + 2] = (byte) clampU8(arg0);
+        dst[offset + 3] = (byte) clampU8(arg1);
+        return ACOUSTIC_CMD_PAYLOAD_LEN;
     }
 
     /**

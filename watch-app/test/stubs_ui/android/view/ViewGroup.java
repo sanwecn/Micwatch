@@ -1,6 +1,7 @@
 package android.view;
 
 import android.content.Context;
+import android.graphics.Canvas;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -33,6 +34,7 @@ public abstract class ViewGroup extends View {
     }
 
     public void setClipToPadding(boolean clipToPadding) {}
+    protected void dispatchDraw(Canvas canvas) {}
     public void addView(View child) { children.add(child); }
     public void addView(View child, LayoutParams params) { children.add(child); }
     public int getChildCount() { return children.size(); }

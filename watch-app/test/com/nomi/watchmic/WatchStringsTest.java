@@ -161,9 +161,15 @@ public class WatchStringsTest {
                 WatchStrings.pairingBtnUsb(en),
                 WatchStrings.pairingBtnBack(en),
                 WatchStrings.recoveryBackBtn(en),
+                WatchStrings.calibratingEqTitle(en),
+                WatchStrings.calibratingEqSublabel(en),
+                WatchStrings.calibratingEqStop(en),
         };
         for (String s : enSamples) {
             TestSupport.assertTrue("EN sample non-empty and zero CJK: " + s, s != null && !s.isEmpty() && !containsCjk(s));
         }
+        TestSupport.assertTrue("ZH calibratingEqTitle non-empty", !WatchStrings.calibratingEqTitle(zh).isEmpty());
+        TestSupport.assertTrue("ZH calibratingEqSublabel non-empty", !WatchStrings.calibratingEqSublabel(zh).isEmpty());
+        TestSupport.assertTrue("ZH calibratingEqStop non-empty", !WatchStrings.calibratingEqStop(zh).isEmpty());
     }
 }
