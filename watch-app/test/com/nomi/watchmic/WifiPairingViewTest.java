@@ -1,6 +1,7 @@
 package com.nomi.watchmic;
 
 import android.content.Context;
+import android.widget.TextView;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -30,6 +31,7 @@ public class WifiPairingViewTest {
         testDigitEntryValidationAndSubmit();
         testDeleteAndBufferZeroing();
         testCrownNavigationUsbFallbackAndCancel();
+        testTouchTargetHeights();
         System.out.println("WifiPairingViewTest: all " + passed + " assertions passed.");
     }
 
@@ -163,5 +165,17 @@ public class WifiPairingViewTest {
         assertEquals("clamps at FOCUS_BTN_BACK", WifiPairingView.FOCUS_BTN_BACK, view.getFocusedIndex());
         view.activateFocusedItem();
         assertEquals("cancel callback invoked", 1, cancelCalls[0]);
+    }
+
+    private static void testTouchTargetHeights() {
+        Context ctx = new Context();
+        WifiPairingView view = new WifiPairingView(ctx);
+        TextView[] targets = view.getFocusTargetsForTest();
+        assertEquals("all 14 focus targets present", WifiPairingView.FOCUS_COUNT, targets.length);
+        for (int i = 0; i < targets.length; i++) {
+            assertTrue("target " + i + " non-null", targets[i] != null);
+            assertTrue("target " + i + " minHeight >= 36dp", targets[i].getMinHeight() >= 36);
+            assertTrue("target " + i + " minimumHeight >= 36dp", targets[i].getMinimumHeight() >= 36);
+        }
     }
 }

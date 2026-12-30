@@ -28,6 +28,8 @@ public final class WifiPairingView extends LinearLayout {
     }
 
     static final int CODE_LENGTH = 6;
+    static final float KEY_MIN_HEIGHT_DP = 36f;
+    static final float SECONDARY_BTN_MIN_HEIGHT_DP = 36f;
     static final int FOCUS_KEY_1 = 0;
     static final int FOCUS_KEY_DELETE = 9;
     static final int FOCUS_KEY_0 = 10;
@@ -243,7 +245,9 @@ public final class WifiPairingView extends LinearLayout {
         btn.setTypeface(Typeface.DEFAULT_BOLD);
         btn.setGravity(Gravity.CENTER);
         btn.setSingleLine(true);
-        btn.setMinHeight(dp(26f));
+        int minH = dp(KEY_MIN_HEIGHT_DP);
+        btn.setMinHeight(minH);
+        btn.setMinimumHeight(minH);
         btn.setPadding(dp(2f), dp(4f), dp(2f), dp(4f));
         btn.setClickable(true);
         btn.setOnClickListener(new OnClickListener() {
@@ -265,7 +269,9 @@ public final class WifiPairingView extends LinearLayout {
         btn.setTypeface(Typeface.DEFAULT_BOLD);
         btn.setGravity(Gravity.CENTER);
         btn.setSingleLine(true);
-        btn.setMinHeight(dp(26f));
+        int minH = dp(SECONDARY_BTN_MIN_HEIGHT_DP);
+        btn.setMinHeight(minH);
+        btn.setMinimumHeight(minH);
         btn.setPadding(dp(4f), dp(4f), dp(4f), dp(4f));
         btn.setClickable(true);
         btn.setOnClickListener(new OnClickListener() {
@@ -329,6 +335,10 @@ public final class WifiPairingView extends LinearLayout {
 
     public boolean isShowingError() {
         return showingError;
+    }
+
+    TextView[] getFocusTargetsForTest() {
+        return focusTargets;
     }
 
     public void moveFocus(int delta) {

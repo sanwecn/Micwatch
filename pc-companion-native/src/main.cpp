@@ -819,6 +819,7 @@ struct AppState {
     HWND lblWifiPair = nullptr, lblWifiPairStatus = nullptr;
     HWND btnWifiRotateKey = nullptr, btnWifiUnpair = nullptr;
     HWND edWifiPairCode = nullptr, btnWifiPairRefresh = nullptr, btnWifiPairConfirm = nullptr;
+    std::wstring pendingWifiPairingCodeDisplay;
     std::wstring lastWifiPairStatusText;
     int lastBtnWifiUnpairEnabled = -1;
 
@@ -1058,40 +1059,34 @@ void applyManualWifiSettingsFromUi(AppState& app) {
     saveConfig(app);
 }
 
-std::wstring generateRandomWifiPairingCodeDisplay() {
-    constexpr uint32_t kBound = 1000000u;
-    constexpr uint32_t kLimit = (UINT32_MAX / kBound) * kBound;
-    uint32_t val = 0;
-    for (int attempt = 0; attempt < 16; ++attempt) {
-        uint8_t bytes[4]{};
-        if (!nomi::crypto_detail::fillRandomBytes(bytes, sizeof(bytes))) {
-            break;
-        }
-        uint32_t candidate = (static_cast<uint32_t>(bytes[0]) << 24) | (static_cast<uint32_t>(bytes[1]) << 16) |
-                             (static_cast<uint32_t>(bytes[2]) << 8) | static_cast<uint32_t>(bytes[3]);
-        nomi::crypto_detail::secureZero(bytes, sizeof(bytes));
-        if (candidate < kLimit) {
-            val = candidate % kBound;
-            break;
-        }
+void clearPendingWifiPairingCode(AppState& app) {
+    if (!app.pendingWifiPairingCodeDisplay.empty()) {
+        nomi::crypto_detail::secureZero(app.pendingWifiPairingCodeDisplay.data(),
+                                        app.pendingWifiPairingCodeDisplay.size() * sizeof(wchar_t));
+        app.pendingWifiPairingCodeDisplay.clear();
     }
-    char digits[7]{};
-    snprintf(digits, sizeof(digits), "%06u", val);
-    std::string raw(digits, 6);
-    std::wstring display = nomi::formatWifiPairingCodeDisplay(raw);
-    nomi::crypto_detail::secureZero(digits, sizeof(digits));
-    nomi::crypto_detail::secureZero(raw.data(), raw.size());
-    return display;
 }
 
-void ensureWifiPairingCodePopulated(AppState& app, bool forceRegenerate) {
-    if (!app.edWifiPairCode) return;
+bool generateRandomWifiPairingCodeDisplay(std::wstring& outDisplay) {
+    return nomi::generateRandomWifiPairingCodeDisplayWithRng(nomi::crypto_detail::fillRandomBytes, outDisplay);
+}
+
+bool ensureWifiPairingCodePopulated(AppState& app, bool forceRegenerate) {
+    if (!app.edWifiPairCode) return false;
     if (!forceRegenerate && GetWindowTextLengthW(app.edWifiPairCode) > 0) {
-        return;
+        return true;
     }
-    std::wstring codeDisplay = generateRandomWifiPairingCodeDisplay();
+    std::wstring codeDisplay;
+    if (!generateRandomWifiPairingCodeDisplay(codeDisplay)) {
+        if (forceRegenerate) {
+            SetWindowTextW(app.edWifiPairCode, L"");
+        }
+        setValidationHint(app, L"提示: 随机配对码生成失败，请重试或手动输入 6 位数字");
+        return false;
+    }
     SetWindowTextW(app.edWifiPairCode, codeDisplay.c_str());
     nomi::crypto_detail::secureZero(codeDisplay.data(), codeDisplay.size() * sizeof(wchar_t));
+    return true;
 }
 
 void applyWifiPairingCodeFromUi(AppState& app) {
@@ -1103,21 +1098,25 @@ void applyWifiPairingCodeFromUi(AppState& app) {
     bool valid = nomi::normalizeWifiPairingCodeInput(codeBuf, normalized);
     nomi::crypto_detail::secureZero(codeBuf, sizeof(codeBuf));
     if (!valid) {
-        setValidationHint(app, L"提示: 请输入至少 6 位配对码（数字或字母）");
+        setValidationHint(app, L"提示: 请输入 6 位数字配对码（0-9）");
         SetFocus(app.edWifiPairCode);
         return;
     }
 
     bool ok = app.engine.setWifiPairingCode(normalized);
-    nomi::crypto_detail::secureZero(normalized.data(), normalized.size());
     if (!ok) {
+        nomi::crypto_detail::secureZero(normalized.data(), normalized.size());
         setValidationHint(app, L"提示: Wi-Fi 配对码派生失败，请重试");
         SetFocus(app.edWifiPairCode);
         return;
     }
 
+    clearPendingWifiPairingCode(app);
+    app.pendingWifiPairingCodeDisplay = nomi::formatWifiPairingCodeDisplay(normalized);
+    nomi::crypto_detail::secureZero(normalized.data(), normalized.size());
+
     SetWindowTextW(app.edWifiPairCode, L"");
-    setValidationHint(app, L"Wi-Fi 配对码已生效，正在搜索手表...");
+    setValidationHint(app, L"正在等待手表输入配对码: " + app.pendingWifiPairingCodeDisplay);
 }
 
 void handleGainSliderScroll(AppState& app, HWND slider, HWND valueLabel, UINT scrollCode, float& configGain,
@@ -1570,6 +1569,10 @@ void applyAdaptiveLayout(AppState& app, bool force = false, const RECT* dpiSugge
 
 void syncUiFromStatus(AppState& app, bool invalidateIfVisible) {
     nomi::EngineStatus st = app.engine.getStatus();
+    if (!app.pendingWifiPairingCodeDisplay.empty() && nomi::shouldClearPendingWifiPairingCode(st)) {
+        clearPendingWifiPairingCode(app);
+    }
+    nomi::applyPendingWifiPairingOverlay(st, app.config.mode, app.pendingWifiPairingCodeDisplay);
     app.uiTimer.markFullRefresh(GetTickCount64());
     if (!app.hasSyncedHeaderStatus || nomi::hasHeaderStatusChanged(app.lastSyncedHeaderStatus, st)) {
         ++app.headerStatusRevision;
@@ -1601,11 +1604,8 @@ void syncUiFromStatus(AppState& app, bool invalidateIfVisible) {
 
     // Wi-Fi pairing status & unpair button enabled state
     if (app.lblWifiPairStatus) {
-        std::wstring pairText = L"未配对";
-        if (st.wifiPaired) {
-            std::wstring shortId = (st.wifiKeyIdHex.size() > 8) ? st.wifiKeyIdHex.substr(0, 8) : st.wifiKeyIdHex;
-            pairText = shortId.empty() ? L"已配对 (加密)" : (L"已配对 (" + shortId + L")");
-        }
+        std::wstring pairText =
+            nomi::formatWifiPairStatusLabel(st.wifiPaired, st.wifiKeyIdHex, app.pendingWifiPairingCodeDisplay);
         if (app.lastWifiPairStatusText != pairText) {
             app.lastWifiPairStatusText = pairText;
             SetWindowTextW(app.lblWifiPairStatus, pairText.c_str());
@@ -2067,8 +2067,9 @@ void drawStatusHeader(HDC hdc, const RECT& rc, AppState& app) {
     // Crisp ClearType text info on right side of NOMI face
     SetBkMode(mem, TRANSPARENT);
     HGDIOBJ oldFont = SelectObject(mem, app.hFontBold);
-    const bool wifiUnpairedHeader = !st.connected && st.transport == L"Wi-Fi 未配对";
-    SetTextColor(mem, st.connected ? kColOk : (wifiUnpairedHeader ? kColWarn : kColText));
+    const bool wifiAttentionHeader =
+        !st.connected && (st.transport == L"Wi-Fi 未配对" || st.transport == L"等待手表配对");
+    SetTextColor(mem, st.connected ? kColOk : (wifiAttentionHeader ? kColWarn : kColText));
     RECT rTitle{scaleDpi(132, dpi), scaleDpi(22, dpi), w - scaleDpi(26, dpi), scaleDpi(46, dpi)};
     std::wstring title = st.transport;
     if (effectiveMuted) title += L"  [已静音]";
@@ -2365,7 +2366,7 @@ void createUiControls(HWND hwnd, AppState& app) {
         mkButton(ID_BTN_WIFI_UNPAIR, L"取消配对", WS_CHILD | WS_VISIBLE | WS_DISABLED | WS_TABSTOP | BS_PUSHBUTTON);
     app.edWifiPairCode = mkEdit(ID_EDIT_WIFI_PAIR_CODE, L"", ES_CENTER);
     SendMessageW(app.edWifiPairCode, EM_SETLIMITTEXT, 24, 0);
-    SendMessageW(app.edWifiPairCode, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"6位配对码"));
+    SendMessageW(app.edWifiPairCode, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"6位数字配对码"));
     app.btnWifiPairRefresh =
         mkButton(ID_BTN_WIFI_PAIR_REFRESH, L"刷新", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON);
     app.btnWifiPairConfirm =
@@ -3069,6 +3070,10 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             if (app->currentLayout.showWifi &&
                 (isWindowOrChildFocused(app->edWifiIp, focused) || isWindowOrChildFocused(app->edWifiPort, focused))) {
                 applyManualWifiSettingsFromUi(*app);
+            } else if (app->currentLayout.showWifiUnpairedControls &&
+                       isWindowOrChildFocused(app->edWifiPairCode, focused)) {
+                applyWifiPairingCodeFromUi(*app);
+                syncUiFromStatus(*app, true);
             }
             break;
         }
@@ -3157,6 +3162,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
         case ID_BTN_WIFI_ROTATE_KEY:
             if (code == BN_CLICKED) {
+                clearPendingWifiPairingCode(*app);
                 bool usbSynced = app->engine.rotateWifiKey();
                 if (usbSynced) {
                     setValidationHint(*app, L"已轮换 Wi-Fi 密钥并通过 USB 自动同步至手表");
@@ -3169,6 +3175,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
         case ID_BTN_WIFI_UNPAIR:
             if (code == BN_CLICKED) {
+                clearPendingWifiPairingCode(*app);
                 app->engine.unpairWifi();
                 setValidationHint(*app, L"已取消 Wi-Fi 配对并清除密钥，可输入配对码或插 USB 重新配对");
                 syncUiFromStatus(*app, true);
@@ -3177,11 +3184,12 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
         case ID_BTN_WIFI_PAIR_REFRESH:
             if (code == BN_CLICKED) {
-                ensureWifiPairingCodePopulated(*app, true);
-                setValidationHint(*app, L"");
-                if (app->edWifiPairCode) {
-                    SetFocus(app->edWifiPairCode);
-                    SendMessageW(app->edWifiPairCode, EM_SETSEL, 0, -1);
+                if (ensureWifiPairingCodePopulated(*app, true)) {
+                    setValidationHint(*app, L"");
+                    if (app->edWifiPairCode) {
+                        SetFocus(app->edWifiPairCode);
+                        SendMessageW(app->edWifiPairCode, EM_SETSEL, 0, -1);
+                    }
                 }
             }
             break;
@@ -3326,6 +3334,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     case WM_DESTROY: {
         if (app) {
             app->quitting = true;
+            clearPendingWifiPairingCode(*app);
             disableLocalMonitor(*app);
             flushDirtyConfig(*app);
             app->uiTimer.onHideToTray();

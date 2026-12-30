@@ -360,20 +360,100 @@ void testPlainStatusCopyAndStructuredFields() {
         assert(containsSubstring(stPaired.detail, L"局域网搜索手表 Wi-Fi"));
     }
 
-    // Verify pairing code display formatting and validation helpers
+    // Verify pairing code display formatting and digits-only 6-digit validation helpers
     {
         assert(nomi::formatWifiPairingCodeDisplay("482915") == L"482 915");
         std::string norm;
         assert(nomi::normalizeWifiPairingCodeInput(L"482 915", norm));
         assert(norm == "482915");
-        assert(nomi::normalizeWifiPairingCodeInput(L" ab-12 34 ", norm));
-        assert(norm == "AB1234");
+        assert(nomi::normalizeWifiPairingCodeInput(L" 012-345 ", norm));
+        assert(norm == "012345");
+        // Letters, wrong lengths, and non-ASCII must be rejected to match the watch numeric keypad 1:1
+        assert(!nomi::normalizeWifiPairingCodeInput(L" ab-12 34 ", norm));
+        assert(norm.empty());
+        assert(!nomi::normalizeWifiPairingCodeInput(L"12345a", norm));
+        assert(norm.empty());
         assert(!nomi::normalizeWifiPairingCodeInput(L"12345", norm));
+        assert(norm.empty());
+        assert(!nomi::normalizeWifiPairingCodeInput(L"1234567", norm));
         assert(norm.empty());
         assert(!nomi::normalizeWifiPairingCodeInput(L"   12-34 ", norm));
         assert(norm.empty());
         assert(!nomi::normalizeWifiPairingCodeInput(L"配对码123", norm));
         assert(norm.empty());
+    }
+
+    // Verify fail-safe random pairing code generation (never silently falls back to "000000")
+    {
+        std::wstring display;
+        // Deterministic valid RNG bytes: 0x00075E4B == 482891 -> "482 891"
+        bool ok = nomi::generateRandomWifiPairingCodeDisplayWithRng(
+            [](uint8_t* dst, size_t len) {
+                assert(len == 4);
+                dst[0] = 0x00;
+                dst[1] = 0x07;
+                dst[2] = 0x5E;
+                dst[3] = 0x4B;
+                return true;
+            },
+            display);
+        assert(ok);
+        assert(display == L"482 891");
+
+        // RNG failure must return false and leave display empty (never "000 000")
+        display = L"stale";
+        bool failRng =
+            nomi::generateRandomWifiPairingCodeDisplayWithRng([](uint8_t*, size_t) { return false; }, display);
+        assert(!failRng);
+        assert(display.empty());
+
+        // Rejection-sampling exhaustion (all 0xFFFFFFFF >= kLimit) must return false and leave display empty
+        display = L"stale";
+        bool exhausted = nomi::generateRandomWifiPairingCodeDisplayWithRng(
+            [](uint8_t* dst, size_t len) {
+                for (size_t i = 0; i < len; ++i) dst[i] = 0xFF;
+                return true;
+            },
+            display);
+        assert(!exhausted);
+        assert(display.empty());
+    }
+
+    // Verify active pairing code stays visible in status header & pair label until Wi-Fi handshake completes
+    {
+        assert(nomi::formatWifiPairStatusLabel(false, L"", L"482 915") == L"未配对");
+        assert(nomi::formatWifiPairStatusLabel(true, L"ABCDEF123456", L"482 915") == L"配对码: 482 915");
+        assert(nomi::formatWifiPairStatusLabel(true, L"ABCDEF123456", L"") == L"已配对 (ABCDEF12)");
+        assert(nomi::formatWifiPairStatusLabel(true, L"", L"") == L"已配对 (加密)");
+
+        nomi::StatusCopyInput in;
+        in.mode = nomi::ModePref::Wifi;
+        in.wifiPaired = true;
+        nomi::EngineStatus st;
+        st.wifiPaired = true;
+        nomi::populatePlainStatusCopy(in, st);
+        assert(!nomi::shouldClearPendingWifiPairingCode(st));
+        nomi::applyPendingWifiPairingOverlay(st, in.mode, L"482 915");
+        assert(st.transport == L"等待手表配对");
+        assert(st.detail == L"正在等待手表输入配对码: 482 915");
+
+        // Once watch completes authenticated Wi-Fi handshake, pending code is cleared
+        nomi::EngineStatus stWifiConn;
+        stWifiConn.wifiPaired = true;
+        stWifiConn.connected = true;
+        stWifiConn.activeTransport = nomi::ActiveTransport::WifiDuplex;
+        assert(nomi::shouldClearPendingWifiPairingCode(stWifiConn));
+
+        nomi::EngineStatus stWifiMicConn;
+        stWifiMicConn.wifiPaired = true;
+        stWifiMicConn.connected = true;
+        stWifiMicConn.activeTransport = nomi::ActiveTransport::WifiMic;
+        assert(nomi::shouldClearPendingWifiPairingCode(stWifiMicConn));
+
+        // Unpairing also clears pending code
+        nomi::EngineStatus stUnpaired;
+        stUnpaired.wifiPaired = false;
+        assert(nomi::shouldClearPendingWifiPairingCode(stUnpaired));
     }
 
     std::printf("[PASS] Structured EngineStatus fields and plain Chinese status copy\n");

@@ -29,6 +29,9 @@ import android.view.WindowManager;
 import android.widget.FrameLayout;
 
 import java.util.Arrays;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 
 public class MainActivity extends Activity implements AudioBridgeService.BridgeCallback {
 
@@ -65,6 +68,12 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
     private Vibrator vibrator;
     private float crownAccum = 0f;
     private final Handler uiHandler = new Handler(Looper.getMainLooper());
+    private final ExecutorService pairingExecutor = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "WifiPairDerive");
+        t.setDaemon(true);
+        return t;
+    });
+    private boolean pairingInFlight = false;
     private boolean lastUsbDataConnected = false;
 
     static boolean shouldAutoEnterUsb(Mode mode) {
@@ -471,6 +480,8 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
     @Override
     protected void onDestroy() {
         uiHandler.removeCallbacks(delayedUsbCheck);
+        pairingExecutor.shutdownNow();
+        pairingInFlight = false;
         try { unregisterReceiver(powerReceiver); } catch (Exception ignored) {}
         if (serviceBound) {
             if (bridgeService != null) {
@@ -628,6 +639,9 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
     }
 
     private void handleWifiPairingCodeSubmitted(char[] codeDigits) {
+        if (pairingInFlight) {
+            return;
+        }
         if (codeDigits == null || codeDigits.length < WifiPairingView.CODE_LENGTH) {
             if (wifiPairingView != null) {
                 wifiPairingView.showValidationError("请输入 6 位配对码");
@@ -643,34 +657,44 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
         }
         final char[] codeCopy = Arrays.copyOf(codeDigits, codeDigits.length);
         final Mode targetMode = (pendingWifiModeAfterPairing != Mode.NONE) ? pendingWifiModeAfterPairing : Mode.WIFI;
+        pairingInFlight = true;
         if (wifiPairingView != null) {
             wifiPairingView.setBusy(true);
         }
         vibrateOneShot(18, 135);
-        new Thread(() -> {
-            boolean ok = false;
-            try {
-                ok = svc.setWifiPairingCode(new String(codeCopy));
-            } finally {
-                Arrays.fill(codeCopy, '\0');
-            }
-            final boolean pairedOk = ok;
-            runOnUiThread(() -> {
-                if (isFinishing() || isDestroyed()) return;
-                if (pairedOk) {
-                    if (isWifiPairingVisible()) {
-                        Mode enterTarget = (pendingWifiModeAfterPairing != Mode.NONE)
-                                ? pendingWifiModeAfterPairing
-                                : targetMode;
-                        pendingWifiModeAfterPairing = Mode.NONE;
-                        hideWifiPairingUi();
-                        enterMode(enterTarget);
-                    }
-                } else if (wifiPairingView != null) {
-                    wifiPairingView.showValidationError("配对码无效，请重试");
+        try {
+            pairingExecutor.execute(() -> {
+                boolean ok = false;
+                try {
+                    ok = svc.setWifiPairingCode(new String(codeCopy));
+                } finally {
+                    Arrays.fill(codeCopy, '\0');
                 }
+                final boolean pairedOk = ok;
+                runOnUiThread(() -> {
+                    pairingInFlight = false;
+                    if (isFinishing() || isDestroyed()) return;
+                    if (pairedOk) {
+                        if (isWifiPairingVisible()) {
+                            Mode enterTarget = (pendingWifiModeAfterPairing != Mode.NONE)
+                                    ? pendingWifiModeAfterPairing
+                                    : targetMode;
+                            pendingWifiModeAfterPairing = Mode.NONE;
+                            hideWifiPairingUi();
+                            enterMode(enterTarget);
+                        }
+                    } else if (wifiPairingView != null) {
+                        wifiPairingView.showValidationError("配对码无效，请重试");
+                    }
+                });
             });
-        }, "WifiPairDerive").start();
+        } catch (RejectedExecutionException e) {
+            Arrays.fill(codeCopy, '\0');
+            pairingInFlight = false;
+            if (wifiPairingView != null && !isFinishing() && !isDestroyed()) {
+                wifiPairingView.showValidationError("配对已取消，请重试");
+            }
+        }
     }
 
     private boolean isRecoveryOverlayVisible() {
