@@ -36,9 +36,11 @@ void assertNoForbiddenJargon(const std::wstring& text) {
 void verifyLayoutGeometry(nomi::ModePref mode, bool duplexActive,
                           const nomi::SetupBannerState& banner = nomi::SetupBannerState{},
                           bool localMonitorEnabled = false, bool wifiPaired = true, bool showWifiMismatch = false,
-                          bool showTelemetry = false) {
-    const nomi::WindowLayout lo = nomi::computeWindowLayout(mode, duplexActive, banner, localMonitorEnabled, wifiPaired,
-                                                            showWifiMismatch, nomi::SensorPanelConfig{}, showTelemetry);
+                          bool showTelemetry = false,
+                          const nomi::LayoutWidthHints& widthHints = nomi::LayoutWidthHints{}) {
+    const nomi::WindowLayout lo =
+        nomi::computeWindowLayout(mode, duplexActive, banner, localMonitorEnabled, wifiPaired, showWifiMismatch,
+                                  nomi::SensorPanelConfig{}, showTelemetry, widthHints);
     assert(lo.clientWidth == nomi::kClientWidth);
     assert(lo.clientHeight > lo.headerHeight);
     assert(lo.showTelemetry == showTelemetry);
@@ -362,7 +364,7 @@ void testPlainStatusCopyAndStructuredFields() {
         assert(st.connected);
         assert(st.activeTransport == nomi::ActiveTransport::WifiDuplex);
         assert(st.duplexActive);
-        assert(st.transport == L"Wi-Fi 项链");
+        assert(st.transport == L"Wi-Fi 双工");
         assert(st.diagnosticDetail == L"192.168.1.42");
         assertNoForbiddenJargon(st.transport);
         assertNoForbiddenJargon(st.detail);
@@ -945,6 +947,76 @@ void testPausedStatusCopyAndFiveButtonBar() {
     std::printf("[PASS] Paused status copy and five-button bottom bar geometry\n");
 }
 
+void testDynamicTextMeasurementWidthHints() {
+    using namespace nomi;
+
+    // Realistic widened English text-measurement hints (e.g. 125%-150% DPI English labels)
+    LayoutWidthHints enHints;
+    enHints.rbAutoW = 62;
+    enHints.rbUsbW = 98;
+    enHints.rbWifiW = 112;
+    enHints.rbWifiMicW = 90;
+    enHints.rbBtW = 94;
+    enHints.btnSetupSoundSettingsW = 114;
+    enHints.btnSetupVbRepairW = 84;
+    enHints.chkEchoW = 172;
+    enHints.chkAutostartW = 128;
+    enHints.chkMonitorW = 198;
+
+    // 1. Duplex checkboxes wrap cleanly to two columns when three columns exceed kClientWidth
+    const WindowLayout loDefDuplex = computeWindowLayout(ModePref::Wifi, false);
+    const WindowLayout loEnDuplex = computeWindowLayout(ModePref::Wifi, false, SetupBannerState{}, false, true, false,
+                                                        SensorPanelConfig{}, false, enHints);
+    assert(loDefDuplex.chkEcho.y == loDefDuplex.chkAutostart.y);
+    assert(loDefDuplex.chkAutostart.y == loDefDuplex.chkMonitor.y);
+    assert(loEnDuplex.chkEcho.y == loEnDuplex.chkAutostart.y);
+    assert(loEnDuplex.chkMonitor.y > loEnDuplex.chkEcho.y);
+    assert(loEnDuplex.chkEcho.w >= enHints.chkEchoW);
+    assert(loEnDuplex.chkAutostart.w >= enHints.chkAutostartW);
+    assert(loEnDuplex.chkMonitor.w >= enHints.chkMonitorW);
+    assert(loEnDuplex.clientHeight > loDefDuplex.clientHeight);
+
+    // 2. Setup banner Sound Settings button expands to fit measured English text without overlapping Quick Fix
+    const SetupBannerState repairBanner =
+        computeSetupBannerState(ModePref::Wifi, true, false, false, VbCableHealthStatus::InputMutedOrLowVolume);
+    const WindowLayout loRepair = computeWindowLayout(ModePref::Wifi, false, repairBanner, false, true, false,
+                                                      SensorPanelConfig{}, false, enHints);
+    assert(loRepair.showBannerVbRepair && loRepair.showBannerSoundSettings);
+    assert(loRepair.btnSetupSoundSettings.w >= enHints.btnSetupSoundSettingsW);
+    assert(loRepair.btnSetupVbRepair.w >= enHints.btnSetupVbRepairW);
+    assert(loRepair.btnSetupVbRepair.x + loRepair.btnSetupVbRepair.w < loRepair.btnSetupSoundSettings.x);
+
+    // 3. Zero overlaps across all modes, duplex states, and banners with widened English hints
+    for (ModePref m : {ModePref::Auto, ModePref::Usb, ModePref::Wifi, ModePref::WifiMic, ModePref::Bluetooth}) {
+        const auto bRepair = computeSetupBannerState(m, true, true, false, VbCableHealthStatus::InputMutedOrLowVolume);
+        const auto bSoundOnly =
+            computeSetupBannerState(m, true, true, false, VbCableHealthStatus::OutputDisabledOrMissing);
+        const auto bBoth = computeSetupBannerState(m, false, true, false);
+        verifyLayoutGeometry(m, false, SetupBannerState{}, false, true, false, false, enHints);
+        verifyLayoutGeometry(m, false, bRepair, false, true, false, false, enHints);
+        verifyLayoutGeometry(m, false, bSoundOnly, false, true, false, false, enHints);
+        verifyLayoutGeometry(m, false, bBoth, true, false, false, false, enHints);
+        if (m == ModePref::Auto || m == ModePref::Wifi) {
+            verifyLayoutGeometry(m, true, SetupBannerState{}, false, true, false, false, enHints);
+            verifyLayoutGeometry(m, true, bRepair, true, true, true, false, enHints);
+        }
+    }
+
+    // 4. Extreme wide radio button hints wrap cleanly to two rows without exceeding kClientWidth
+    LayoutWidthHints wideRadios = enHints;
+    wideRadios.rbAutoW = 72;
+    wideRadios.rbUsbW = 110;
+    wideRadios.rbWifiW = 128;
+    wideRadios.rbWifiMicW = 108;
+    wideRadios.rbBtW = 110;
+    const WindowLayout loWideRadios = computeWindowLayout(ModePref::Auto, true, SetupBannerState{}, false, true, false,
+                                                          SensorPanelConfig{}, false, wideRadios);
+    assert(loWideRadios.rbBt.y > loWideRadios.rbAuto.y);
+    verifyLayoutGeometry(ModePref::Auto, true, SetupBannerState{}, false, true, false, false, wideRadios);
+
+    std::printf("[PASS] Dynamic text-measurement width hints, button sizing, and duplex checkbox wrapping\n");
+}
+
 } // namespace
 
 int main() {
@@ -959,6 +1031,7 @@ int main() {
     testTrayMuteMenuLabelFormatting();
     testSensorTelemetryAdaptiveLayout();
     testPausedStatusCopyAndFiveButtonBar();
+    testDynamicTextMeasurementWidthHints();
     std::printf("ALL ADAPTIVE LAYOUT TESTS PASSED\n");
     return 0;
 }

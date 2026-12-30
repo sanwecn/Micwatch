@@ -2011,23 +2011,17 @@ private:
     }
 
     void notifyBtWake() {
-        {
-            std::lock_guard<std::mutex> lk(btWakeMtx_);
-        }
+        { std::lock_guard<std::mutex> lk(btWakeMtx_); }
         btWakeCv_.notify_all();
     }
 
     void notifyUsbWake() {
-        {
-            std::lock_guard<std::mutex> lk(usbWakeMtx_);
-        }
+        { std::lock_guard<std::mutex> lk(usbWakeMtx_); }
         usbWakeCv_.notify_all();
     }
 
     void notifyAdbTracker() {
-        {
-            std::lock_guard<std::mutex> lk(adbTrackerMtx_);
-        }
+        { std::lock_guard<std::mutex> lk(adbTrackerMtx_); }
         adbTrackerCv_.notify_all();
     }
 
