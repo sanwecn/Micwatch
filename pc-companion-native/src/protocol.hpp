@@ -267,6 +267,7 @@ struct WifiKeyOpStatus {
 
 struct EngineStatus {
     bool connected = false;
+    bool paused = false;
     ActiveTransport activeTransport = ActiveTransport::None;
     bool duplexActive = false;
     std::wstring transport = tr(StrId::StatusDisconnected);

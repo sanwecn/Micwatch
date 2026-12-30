@@ -154,6 +154,7 @@ struct WindowLayout {
     UiRect btnMuteHotkeyApply;
     UiRect btnMuteHotkeyClear;
 
+    UiRect btnConnect;
     UiRect btnMute;
     UiRect btnRefresh;
     UiRect btnExportDiag;
@@ -411,10 +412,11 @@ inline WindowLayout computeWindowLayout(ModePref mode, bool duplexActive,
     lo.btnMuteHotkeyClear = {392, y, 74, 24};
     y += 28;
 
-    lo.btnMute = {18, y, 104, 32};
-    lo.btnRefresh = {132, y, 104, 32};
-    lo.btnExportDiag = {246, y, 104, 32};
-    lo.btnTray = {360, y, 104, 32};
+    lo.btnConnect = {18, y, 84, 32};
+    lo.btnMute = {110, y, 84, 32};
+    lo.btnRefresh = {202, y, 84, 32};
+    lo.btnExportDiag = {294, y, 84, 32};
+    lo.btnTray = {386, y, 84, 32};
     y += 32 + 10;
 
     lo.clientHeight = y;
@@ -618,7 +620,7 @@ inline bool shouldClearPendingWifiPairingCode(const EngineStatus& st) {
 inline void applyPendingWifiPairingOverlay(EngineStatus& st, ModePref mode,
                                            const std::wstring& pendingPairingCodeDisplay,
                                            ResolvedLanguage lang = getActiveLanguage()) {
-    if (st.connected || !st.wifiPaired || pendingPairingCodeDisplay.empty()) {
+    if (st.connected || st.paused || !st.wifiPaired || pendingPairingCodeDisplay.empty()) {
         return;
     }
     if ((mode == ModePref::Wifi || mode == ModePref::WifiMic || mode == ModePref::Auto) && st.wifiError.empty()) {
@@ -628,6 +630,7 @@ inline void applyPendingWifiPairingOverlay(EngineStatus& st, ModePref mode,
 }
 
 struct StatusCopyInput {
+    bool paused = false;
     bool usbConnected = false;
     bool wifiConnected = false;
     bool wifiDuplexActive = false;
@@ -653,6 +656,18 @@ struct StatusCopyInput {
 
 inline void populatePlainStatusCopy(const StatusCopyInput& in, EngineStatus& st,
                                     ResolvedLanguage lang = getActiveLanguage()) {
+    if (in.paused) {
+        st.connected = false;
+        st.paused = true;
+        st.activeTransport = ActiveTransport::None;
+        st.duplexActive = false;
+        st.transport = tr(StrId::StatusPaused, lang);
+        st.detail = tr(StrId::DetailPaused, lang);
+        st.diagnosticDetail = L"paused";
+        return;
+    }
+    st.paused = false;
+
     if (in.usbConnected) {
         st.connected = true;
         st.activeTransport = ActiveTransport::Usb;

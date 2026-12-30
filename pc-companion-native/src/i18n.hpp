@@ -80,7 +80,9 @@ enum class StrId : size_t {
 
     // Status & transport labels
     StatusDisconnected,
+    StatusPaused,
     StatusWaitingForWatch,
+    DetailPaused,
     StatusWatchConnected,
     StatusUsbWired,
     StatusWifiDuplex,
@@ -136,6 +138,7 @@ enum class StrId : size_t {
 
     // Tray tooltip & balloons
     TrayTipDisconnected,
+    TrayTipPaused,
     TrayTipConnectedFallback,
     TrayTipMutedSuffix,
     TrayTipLowBatteryFmt,
@@ -149,6 +152,8 @@ enum class StrId : size_t {
     TrayDisconnectBodyDefault,
     TrayDisconnectBodyTransportSuffix,
     TrayMenuOpen,
+    TrayMenuConnect,
+    TrayMenuDisconnect,
     TrayMenuMute,
     TrayMenuUnmute,
     TrayMenuExportDiag,
@@ -274,6 +279,8 @@ enum class StrId : size_t {
     BtnMuteHotkeyClear,
 
     // Bottom action buttons
+    BtnConnect,
+    BtnDisconnect,
     BtnMuteMic,
     BtnUnmuteMic,
     BtnRefreshDevices,
@@ -374,7 +381,9 @@ inline constexpr StrEntry kStrTable[static_cast<size_t>(StrId::Count)] = {
 
     // Status & transport labels
     {L"Disconnected", L"未连接"},
+    {L"Paused", L"已暂停"},
     {L"Waiting for watch...", L"等待手表连接..."},
+    {L"Disconnected. Click Connect to resume.", L"已手动断开，点击「连接」恢复"},
     {L"Watch connected", L"已连接手表"},
     {L"USB Wired", L"USB 有线"},
     {L"Wi-Fi Duplex", L"Wi-Fi 项链"},
@@ -434,6 +443,7 @@ inline constexpr StrEntry kStrTable[static_cast<size_t>(StrId::Count)] = {
 
     // Tray tooltip & balloons
     {L"Micwatch · Disconnected", L"Micwatch · 未连接"},
+    {L"Micwatch · Paused", L"Micwatch · 已暂停"},
     {L"Connected", L"已连接"},
     {L" [Muted]", L" [已静音]"},
     {L" · Low Battery %d%%", L" · 低电量 %d%%"},
@@ -450,6 +460,8 @@ inline constexpr StrEntry kStrTable[static_cast<size_t>(StrId::Count)] = {
      L"手表麦克风连接意外中断，正在等待重新连接。"},
     {L" disconnected unexpectedly. Waiting to reconnect.", L" 连接意外中断，正在等待重新连接。"},
     {L"Open Micwatch", L"打开 Micwatch"},
+    {L"Connect", L"连接手表"},
+    {L"Disconnect", L"断开连接"},
     {L"Mute Mic", L"静音麦克风"},
     {L"Unmute", L"取消静音"},
     {L"Export Diagnostics", L"导出诊断报告"},
@@ -579,6 +591,8 @@ inline constexpr StrEntry kStrTable[static_cast<size_t>(StrId::Count)] = {
     {L"Clear", L"清除"},
 
     // Bottom action buttons
+    {L"Connect", L"连接"},
+    {L"Disconnect", L"断开"},
     {L"Mute Mic", L"静音麦克风"},
     {L"Unmute", L"取消静音"},
     {L"Refresh", L"刷新设备"},

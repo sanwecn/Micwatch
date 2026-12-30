@@ -251,6 +251,47 @@ void testTooltipFormattingAndConfigDefaults() {
     std::printf("[PASS] Tooltip formatting and AppConfig::flashOnDisconnect defaults\n");
 }
 
+void testPausedSuppressesDisconnectAndFormatsTooltip() {
+    nomi::TrayAlertPolicy policy;
+
+    // Connect at low battery (12%) -> triggers low battery alert once and disarms
+    nomi::EngineStatus st;
+    st.connected = true;
+    st.paused = false;
+    st.battery = 12;
+    auto d = policy.update(st);
+    assert(d.triggerLowBattery);
+    assert(!d.triggerUnexpectedDisconnect);
+    assert(d.iconState == nomi::TrayIconState::LowBattery);
+    assert(!policy.isLowBatteryArmed());
+
+    // Pause while connected (even if lastDisconnectExpected was false) -> never triggers unexpected disconnect
+    st.connected = false;
+    st.paused = true;
+    st.lastDisconnectExpected = false;
+    st.battery = -1;
+    d = policy.update(st);
+    assert(!d.triggerUnexpectedDisconnect);
+    assert(!d.triggerLowBattery);
+    assert(d.iconState == nomi::TrayIconState::Idle);
+    assert(policy.isLowBatteryArmed());
+
+    // Even if connected is transiently true while paused is true, treat as paused/idle without alerts
+    d = policy.update(true, false, 10, false, true);
+    assert(!d.triggerUnexpectedDisconnect);
+    assert(!d.triggerLowBattery);
+    assert(d.iconState == nomi::TrayIconState::Idle);
+
+    // Paused tooltip formatting in English and Chinese
+    nomi::EngineStatus pausedSt;
+    pausedSt.paused = true;
+    pausedSt.connected = false;
+    assert(nomi::formatTrayTooltip(pausedSt, 127, nomi::ResolvedLanguage::English) == L"Micwatch · Paused");
+    assert(nomi::formatTrayTooltip(pausedSt, 127, nomi::ResolvedLanguage::Chinese) == L"Micwatch · 已暂停");
+
+    std::printf("[PASS] Paused state suppresses unexpected disconnect alerts and formats paused tooltip\n");
+}
+
 } // namespace
 
 int main() {
@@ -260,6 +301,7 @@ int main() {
     testIntentionalVsUnexpectedDisconnect();
     testTrayIconStateSelection();
     testTooltipFormattingAndConfigDefaults();
+    testPausedSuppressesDisconnectAndFormatsTooltip();
     std::printf("ALL TRAY ALERT POLICY TESTS PASSED\n");
     return 0;
 }

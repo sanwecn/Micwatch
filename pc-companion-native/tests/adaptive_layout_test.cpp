@@ -70,13 +70,20 @@ void verifyLayoutGeometry(nomi::ModePref mode, bool duplexActive,
         {"hkMute", lo.hkMute},
         {"btnMuteHotkeyApply", lo.btnMuteHotkeyApply},
         {"btnMuteHotkeyClear", lo.btnMuteHotkeyClear},
+        {"btnConnect", lo.btnConnect},
         {"btnMute", lo.btnMute},
         {"btnRefresh", lo.btnRefresh},
         {"btnExportDiag", lo.btnExportDiag},
         {"btnTray", lo.btnTray},
     };
     assert(lo.hkMute.y >= lo.chkMonitor.y + lo.chkMonitor.h);
-    assert(lo.hkMute.y + lo.hkMute.h <= lo.btnMute.y);
+    assert(lo.hkMute.y + lo.hkMute.h <= lo.btnConnect.y);
+    assert(lo.btnConnect.y == lo.btnMute.y && lo.btnMute.y == lo.btnRefresh.y &&
+           lo.btnRefresh.y == lo.btnExportDiag.y && lo.btnExportDiag.y == lo.btnTray.y);
+    assert(lo.btnConnect.x + lo.btnConnect.w < lo.btnMute.x);
+    assert(lo.btnMute.x + lo.btnMute.w < lo.btnRefresh.x);
+    assert(lo.btnRefresh.x + lo.btnRefresh.w < lo.btnExportDiag.x);
+    assert(lo.btnExportDiag.x + lo.btnExportDiag.w < lo.btnTray.x);
 
     if (lo.showBanner) {
         visible.push_back({"btnSetupToggle", lo.btnSetupToggle});
@@ -875,6 +882,53 @@ void testSensorTelemetryAdaptiveLayout() {
     std::printf("[PASS] Hardware-driven adaptive sensor telemetry panel layout (0..3 sensors)\n");
 }
 
+void testPausedStatusCopyAndFiveButtonBar() {
+    // Five-button bottom bar fits cleanly inside kClientWidth with symmetric margins
+    const auto lo = nomi::computeWindowLayout(nomi::ModePref::Auto, false);
+    assert(lo.btnConnect.x == 18);
+    assert(lo.btnTray.x + lo.btnTray.w <= nomi::kClientWidth - 18);
+    assert(lo.btnConnect.h == 32 && lo.btnMute.h == 32 && lo.btnRefresh.h == 32 && lo.btnExportDiag.h == 32 &&
+           lo.btnTray.h == 32);
+
+    // Paused status copy overrides even transient connected flags and avoids jargon
+    nomi::StatusCopyInput in;
+    in.paused = true;
+    in.usbConnected = true;
+    in.wifiConnected = true;
+    in.wifiDuplexActive = true;
+    in.wifiPaired = true;
+    in.mode = nomi::ModePref::Auto;
+
+    nomi::EngineStatus enSt;
+    nomi::populatePlainStatusCopy(in, enSt, nomi::ResolvedLanguage::English);
+    assert(!enSt.connected);
+    assert(enSt.paused);
+    assert(enSt.activeTransport == nomi::ActiveTransport::None);
+    assert(!enSt.duplexActive);
+    assert(enSt.transport == L"Paused");
+    assert(enSt.detail == L"Disconnected. Click Connect to resume.");
+    assert(enSt.diagnosticDetail == L"paused");
+    assertNoForbiddenJargon(enSt.transport);
+    assertNoForbiddenJargon(enSt.detail);
+
+    // Pending Wi-Fi pairing overlay must not overwrite paused status copy
+    enSt.wifiPaired = true;
+    nomi::applyPendingWifiPairingOverlay(enSt, nomi::ModePref::Wifi, L"482 915", nomi::ResolvedLanguage::English);
+    assert(enSt.transport == L"Paused");
+    assert(enSt.detail == L"Disconnected. Click Connect to resume.");
+
+    nomi::EngineStatus zhSt;
+    nomi::populatePlainStatusCopy(in, zhSt, nomi::ResolvedLanguage::Chinese);
+    assert(!zhSt.connected);
+    assert(zhSt.paused);
+    assert(zhSt.transport == L"已暂停");
+    assert(zhSt.detail == L"已手动断开，点击「连接」恢复");
+    assertNoForbiddenJargon(zhSt.transport);
+    assertNoForbiddenJargon(zhSt.detail);
+
+    std::printf("[PASS] Paused status copy and five-button bottom bar geometry\n");
+}
+
 } // namespace
 
 int main() {
@@ -888,6 +942,7 @@ int main() {
     testPlainDiagnosticErrorMappingAndFooterPrecedence();
     testTrayMuteMenuLabelFormatting();
     testSensorTelemetryAdaptiveLayout();
+    testPausedStatusCopyAndFiveButtonBar();
     std::printf("ALL ADAPTIVE LAYOUT TESTS PASSED\n");
     return 0;
 }
