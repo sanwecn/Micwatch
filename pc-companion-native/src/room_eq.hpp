@@ -59,40 +59,7 @@ public:
         active_ = true;
     }
 
-    void setNotch(double sampleRate, double centerHz, double q) {
-        if (sampleRate <= 0.0 || centerHz <= 10.0 || centerHz >= sampleRate * 0.48 || q <= 0.1) {
-            setIdentity();
-            return;
-        }
-        const double w0 = 2.0 * kPi * centerHz / sampleRate;
-        const double cosW0 = std::cos(w0);
-        const double alpha = std::sin(w0) / (2.0 * q);
-
-        const double b0 = 1.0;
-        const double b1 = -2.0 * cosW0;
-        const double b2 = 1.0;
-        const double a0 = 1.0 + alpha;
-        const double a1 = -2.0 * cosW0;
-        const double a2 = 1.0 - alpha;
-
-        const double invA0 = 1.0 / a0;
-        b0_ = static_cast<float>(b0 * invA0);
-        b1_ = static_cast<float>(b1 * invA0);
-        b2_ = static_cast<float>(b2 * invA0);
-        a1_ = static_cast<float>(a1 * invA0);
-        a2_ = static_cast<float>(a2 * invA0);
-        active_ = true;
-    }
-
     bool isActive() const { return active_; }
-
-    inline float processSample(float x) {
-        if (!active_) return x;
-        const float y = b0_ * x + z1_;
-        z1_ = b1_ * x - a1_ * y + z2_;
-        z2_ = b2_ * x - a2_ * y;
-        return y;
-    }
 
     void processBlock(float* buf, size_t n) {
         if (!active_ || !buf || n == 0) return;
@@ -256,8 +223,6 @@ public:
         bandEnergySum_.fill(0.0);
         bandSampleCount_.fill(0);
     }
-
-    void cancel() { state_ = State::Idle; }
 
     bool isActive() const { return state_ != State::Idle; }
 
