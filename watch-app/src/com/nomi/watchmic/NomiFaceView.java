@@ -136,6 +136,7 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
     private volatile Mode mode = Mode.USB;
     private volatile boolean connected = false;
     private volatile boolean muted = false;
+    private volatile boolean wifiDuplexActive = false;
     private volatile float targetLevel = 0f;
     private volatile String localIp = "";
 
@@ -352,11 +353,15 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
         return Math.max(0f, Math.min(w, h) * 0.5f - inset);
     }
 
-    static String getGestureHintText(Mode mode) {
-        if (mode == Mode.WIFI) {
+    static String getGestureHintText(Mode mode, boolean wifiDuplexActive) {
+        if (mode == Mode.WIFI && wifiDuplexActive) {
             return "双击静音 · 长按退出 · 表冠调音量";
         }
         return "双击静音 · 长按退出 · 表冠调增益";
+    }
+
+    static String getGestureHintText(Mode mode) {
+        return getGestureHintText(mode, mode == Mode.WIFI);
     }
 
     static String getMuteBannerText(boolean muted) {
@@ -421,12 +426,20 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
 
     public void setMode(Mode mode) {
         this.mode = mode;
+        this.wifiDuplexActive = (mode == Mode.WIFI);
         this.hudExpireTime = 0L;
         this.gestureHintExpireTime = 0L;
         this.pendingOnboardingHintMs = 0L;
         this.singleTapPending = false;
         this.lastTapUpMs = 0L;
         wakeUp();
+    }
+
+    public void setWifiDuplexActive(boolean active) {
+        if (this.wifiDuplexActive != active) {
+            this.wifiDuplexActive = active;
+            wakeUp();
+        }
     }
 
     public void setLocalIp(String ip) {
@@ -1184,7 +1197,7 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
         if (!longPressActive && !hudOverlayActive) {
             if (now < gestureHintExpireTime) {
                 float hintVis = computeFadeVisibility(now, gestureHintStartTime, gestureHintExpireTime, 220f, 450f);
-                String hintText = getGestureHintText(mode);
+                String hintText = getGestureHintText(mode, wifiDuplexActive);
                 float gSize = Math.min(gestureHintTextSizePx, h * 0.068f);
                 textPaint.setTextSize(gSize);
                 float maxHintWidth = roundScreen ? (w * 0.72f) : (w * 0.90f);

@@ -103,6 +103,7 @@ public class AudioBridgeService extends Service {
         default void onBridgeErrorCleared() {}
         default void onSessionStopped(Mode stoppedMode) {}
         default void onWifiPairingChanged(boolean paired, String keyIdHex) {}
+        default void onWifiDuplexChanged(boolean duplexActive) {}
     }
 
     public class LocalBinder extends Binder {
@@ -118,6 +119,7 @@ public class AudioBridgeService extends Service {
     private volatile boolean muted = false;
     private volatile float micGain = DEFAULT_MIC_GAIN; // 6.0 .. 50.0 calibrated for Mi Watch -45dBFS MEMS mic
     private volatile boolean connected = false;
+    private volatile boolean wifiDuplexActive = false;
     private volatile BridgeError activeError = null;
     private volatile boolean activeErrorRecoverable = false;
     private volatile Mode lastFailedMode = Mode.NONE;
@@ -307,6 +309,10 @@ public class AudioBridgeService extends Service {
 
     public boolean isConnected() {
         return connected;
+    }
+
+    public boolean isWifiDuplexActive() {
+        return wifiDuplexActive;
     }
 
     public String getLocalWifiIp() {
@@ -519,11 +525,13 @@ public class AudioBridgeService extends Service {
         if (previousMode == Mode.NONE) {
             muted = false;
         }
+        wifiDuplexActive = (mode == Mode.WIFI);
         running.set(true);
 
         BridgeCallback cb = callback;
         if (cb != null) {
             cb.onMuteChanged(muted);
+            cb.onWifiDuplexChanged(wifiDuplexActive);
         }
 
         startForeground(NOTIF_ID, buildNotification(formatNotificationText(mode, connected, muted)));
@@ -689,6 +697,9 @@ public class AudioBridgeService extends Service {
         Mode stoppedMode = currentMode;
         running.set(false);
         currentMode = Mode.NONE;
+        wifiDuplexActive = false;
+        lastSpkVis = 0f;
+        lastSpkActiveMs = 0L;
         notifyConnected(false);
         notifyLevel(0f);
         notifyLocalIp("");
@@ -720,6 +731,9 @@ public class AudioBridgeService extends Service {
         sessionGen.incrementAndGet();
         running.set(false);
         currentMode = Mode.NONE;
+        wifiDuplexActive = false;
+        lastSpkVis = 0f;
+        lastSpkActiveMs = 0L;
         waitingForBluetooth.set(false);
         notifyConnected(false);
         notifyLevel(0f);
@@ -1337,13 +1351,48 @@ public class AudioBridgeService extends Service {
         return Math.min(WIFI_DISCOVERY_MAX_INTERVAL_MS, doubled);
     }
 
-    private void runWifiLoop(final int gen, final boolean duplex) {
+    private void createAndStartWifiPlayer(int sampleRate, int frameBytes, int gen) {
+        int minPlay = AudioTrack.getMinBufferSize(
+                sampleRate, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT);
+        int playBufBytes = Math.max(minPlay > 0 ? minPlay : frameBytes * 2, frameBytes * 2);
+        AudioAttributes attrs = new AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_MEDIA)
+                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                .build();
+        AudioFormat playFmt = new AudioFormat.Builder()
+                .setSampleRate(sampleRate)
+                .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                .build();
+        AudioTrack player = createWifiAudioTrack(attrs, playFmt, playBufBytes);
+        if (player == null || player.getState() != AudioTrack.STATE_INITIALIZED) {
+            throw new IllegalStateException("Wi-Fi AudioTrack not initialized");
+        }
+        Log.i(TAG, "Wi-Fi AudioTrack ready: perfMode=" + player.getPerformanceMode()
+                + " bufBytes=" + playBufBytes
+                + " bufFrames=" + player.getBufferSizeInFrames());
+        player.play();
+        synchronized (wifiPlayerLock) {
+            if (!wifiDuplexActive || !isSessionActive(gen)) {
+                try { player.stop(); } catch (Exception ignored) {}
+                try { player.release(); } catch (Exception ignored) {}
+                return;
+            }
+            wifiPlayer = player;
+        }
+    }
+
+    private void runWifiLoop(final int gen, final boolean allowDuplex) {
         final int sampleRate = Protocol.SR_WIFI;
         final int samples = Protocol.frameSamples(sampleRate, Protocol.WIRELESS_FRAME_MS);
         final int frameBytes = samples * 2;
         resetDspForRate(sampleRate, Protocol.WIRELESS_FRAME_MS);
         resetWifiCryptoSession(true);
         wifiPeerSnapshot = null;
+        if (wifiDuplexActive != allowDuplex) {
+            wifiDuplexActive = allowDuplex;
+            notifyWifiDuplexChanged(allowDuplex);
+        }
         notifyLocalIp(resolveLocalIpv4Address());
 
         AudioRecord recorder = null;
@@ -1366,7 +1415,7 @@ public class AudioBridgeService extends Service {
             discoveryThread = new Thread(() -> runWifiDiscoveryLoop(gen), "NomiWiFiDisc");
             discoveryThread.start();
 
-            downlinkThread = new Thread(() -> runWifiDownlinkLoop(gen, duplex), "NomiWiFiDown");
+            downlinkThread = new Thread(() -> runWifiDownlinkLoop(gen), "NomiWiFiDown");
             downlinkThread.start();
 
             // Pre-allocated zero-GC uplink buffers & reusable DatagramPacket
@@ -1402,6 +1451,12 @@ public class AudioBridgeService extends Service {
                         restoreAudioRouting();
                         duplexAudioRoutingActive = false;
                     }
+                    lastSpkVis = 0f;
+                    lastSpkActiveMs = 0L;
+                    if (allowDuplex && !wifiDuplexActive) {
+                        wifiDuplexActive = true;
+                        notifyWifiDuplexChanged(true);
+                    }
                     releaseWifiLock();
 
                     long idleElapsed = clockElapsedMs() - disconnectedSinceMs;
@@ -1429,8 +1484,9 @@ public class AudioBridgeService extends Service {
                 if (!wifiLockAcquired.get()) {
                     acquireWifiLockIfActive(gen);
                 }
+                boolean duplexNow = allowDuplex && wifiDuplexActive;
                 if (recorder == null) {
-                    if (duplex && !duplexAudioRoutingActive) {
+                    if (duplexNow && !duplexAudioRoutingActive) {
                         setupDuplexAudioRouting();
                         duplexAudioRoutingActive = true;
                     }
@@ -1444,30 +1500,8 @@ public class AudioBridgeService extends Service {
                         return;
                     }
                     try {
-                        if (duplex) {
-                            int minPlay = AudioTrack.getMinBufferSize(
-                                    sampleRate, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT);
-                            int playBufBytes = Math.max(minPlay > 0 ? minPlay : frameBytes * 2, frameBytes * 2);
-                            AudioAttributes attrs = new AudioAttributes.Builder()
-                                    .setUsage(AudioAttributes.USAGE_MEDIA)
-                                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                                    .build();
-                            AudioFormat playFmt = new AudioFormat.Builder()
-                                    .setSampleRate(sampleRate)
-                                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                                    .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
-                                    .build();
-                            AudioTrack player = createWifiAudioTrack(attrs, playFmt, playBufBytes);
-                            if (player == null || player.getState() != AudioTrack.STATE_INITIALIZED) {
-                                throw new IllegalStateException("Wi-Fi AudioTrack not initialized");
-                            }
-                            Log.i(TAG, "Wi-Fi AudioTrack ready: perfMode=" + player.getPerformanceMode()
-                                    + " bufBytes=" + playBufBytes
-                                    + " bufFrames=" + player.getBufferSizeInFrames());
-                            player.play();
-                            synchronized (wifiPlayerLock) {
-                                wifiPlayer = player;
-                            }
+                        if (duplexNow) {
+                            createAndStartWifiPlayer(sampleRate, frameBytes, gen);
                         }
                         recorder.startRecording();
                         setThreadPriorityQuietly(Process.THREAD_PRIORITY_URGENT_AUDIO);
@@ -1477,6 +1511,32 @@ public class AudioBridgeService extends Service {
                             failSession(gen, BridgeError.AUDIO_INIT_FAILED, true);
                         }
                         return;
+                    }
+                } else if (!duplexNow) {
+                    if (wifiPlayer != null) {
+                        releaseWifiPlayer();
+                    }
+                    if (duplexAudioRoutingActive) {
+                        restoreAudioRouting();
+                        duplexAudioRoutingActive = false;
+                    }
+                    lastSpkVis = 0f;
+                    lastSpkActiveMs = 0L;
+                } else {
+                    if (!duplexAudioRoutingActive) {
+                        setupDuplexAudioRouting();
+                        duplexAudioRoutingActive = true;
+                    }
+                    if (wifiPlayer == null) {
+                        try {
+                            createAndStartWifiPlayer(sampleRate, frameBytes, gen);
+                        } catch (RuntimeException e) {
+                            Log.e(TAG, "Wi-Fi AudioTrack re-init failed: " + e.getMessage());
+                            if (isSessionActive(gen)) {
+                                failSession(gen, BridgeError.AUDIO_INIT_FAILED, true);
+                            }
+                            return;
+                        }
                     }
                 }
 
@@ -1503,6 +1563,7 @@ public class AudioBridgeService extends Service {
                     if (peer == null) {
                         resetWifiCryptoSession(true);
                         lastSpkVis = 0f;
+                        lastSpkActiveMs = 0L;
                         notifyConnected(false);
                         notifyLevel(0f);
                     }
@@ -1517,15 +1578,34 @@ public class AudioBridgeService extends Service {
                         restoreAudioRouting();
                         duplexAudioRoutingActive = false;
                     }
+                    lastSpkVis = 0f;
+                    lastSpkActiveMs = 0L;
+                    if (allowDuplex && !wifiDuplexActive) {
+                        wifiDuplexActive = true;
+                        notifyWifiDuplexChanged(true);
+                    }
                     releaseWifiLock();
                     setThreadPriorityQuietly(Process.THREAD_PRIORITY_DEFAULT);
                     disconnectedSinceMs = clockElapsedMs();
                     continue;
                 }
 
+                duplexNow = allowDuplex && wifiDuplexActive;
+                if (!duplexNow) {
+                    if (wifiPlayer != null) {
+                        releaseWifiPlayer();
+                    }
+                    if (duplexAudioRoutingActive) {
+                        restoreAudioRouting();
+                        duplexAudioRoutingActive = false;
+                    }
+                    lastSpkVis = 0f;
+                    lastSpkActiveMs = 0L;
+                }
+
                 long sinceSpk = now - lastSpkActiveMs;
-                boolean echoSuppressed = duplex && (sinceSpk < 360L);
-                byte flags = (byte) ((muted ? Protocol.FLAG_MUTED : 0) | (duplex ? Protocol.FLAG_DUPLEX : 0));
+                boolean echoSuppressed = duplexNow && (sinceSpk < 360L);
+                byte flags = (byte) ((muted ? Protocol.FLAG_MUTED : 0) | (duplexNow ? Protocol.FLAG_DUPLEX : 0));
 
                 if (muted || echoSuppressed) {
                     // DTX during mute or speaker echo-interlock: zero radio spam & freeze AGC
@@ -1734,8 +1814,8 @@ public class AudioBridgeService extends Service {
         } catch (Exception ignored) {}
     }
 
-    private void runWifiDownlinkLoop(final int gen, final boolean duplex) {
-        if (duplex) {
+    private void runWifiDownlinkLoop(final int gen) {
+        if (currentMode == Mode.WIFI) {
             setThreadPriorityQuietly(Process.THREAD_PRIORITY_URGENT_AUDIO);
         }
         byte[] rxBuf = new byte[2048];
@@ -1776,7 +1856,7 @@ public class AudioBridgeService extends Service {
 
                 if (type == Protocol.TYPE_SPK_AUDIO && decrypted.payloadLen > 0) {
                     AudioTrack activePlayer = wifiPlayer;
-                    if (!duplex || activePlayer == null) {
+                    if (!wifiDuplexActive || activePlayer == null) {
                         // Wi-Fi mic-only mode or player not ready: never play speaker audio or trigger echo interlock
                         continue;
                     }
@@ -1975,10 +2055,29 @@ public class AudioBridgeService extends Service {
                 .build();
     }
 
+    private void notifyWifiDuplexChanged(boolean duplexActive) {
+        BridgeCallback cb = callback;
+        if (cb != null) {
+            cb.onWifiDuplexChanged(duplexActive);
+        }
+    }
+
     private void handleControlFlags(int flags) {
         boolean remoteMute = (flags & Protocol.FLAG_MUTED) != 0;
         if (remoteMute != muted) {
             setMuted(remoteMute);
+        }
+        if (currentMode == Mode.WIFI) {
+            boolean remoteDuplex = (flags & Protocol.FLAG_DUPLEX) != 0;
+            if (remoteDuplex != wifiDuplexActive) {
+                wifiDuplexActive = remoteDuplex;
+                if (!remoteDuplex) {
+                    lastSpkVis = 0f;
+                    lastSpkActiveMs = 0L;
+                    releaseWifiPlayer();
+                }
+                notifyWifiDuplexChanged(remoteDuplex);
+            }
         }
     }
 
