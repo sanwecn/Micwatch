@@ -93,6 +93,20 @@ public class PowerAndUsbGuardTest {
                 !WatchPolicy.shouldPromptWifiPairing(Mode.BLUETOOTH, false));
         TestSupport.assertTrue("Mode.NONE must not prompt Wi-Fi pairing keypad",
                 !WatchPolicy.shouldPromptWifiPairing(Mode.NONE, false));
+        TestSupport.assertTrue("Mode.WIFI must defer start while wifiPskReady is false",
+                WatchPolicy.shouldDeferWifiModeStart(Mode.WIFI, false));
+        TestSupport.assertTrue("Mode.WIFI_MIC must defer start while wifiPskReady is false",
+                WatchPolicy.shouldDeferWifiModeStart(Mode.WIFI_MIC, false));
+        TestSupport.assertTrue("Mode.WIFI must not defer start once wifiPskReady is true",
+                !WatchPolicy.shouldDeferWifiModeStart(Mode.WIFI, true));
+        TestSupport.assertTrue("Mode.WIFI_MIC must not defer start once wifiPskReady is true",
+                !WatchPolicy.shouldDeferWifiModeStart(Mode.WIFI_MIC, true));
+        TestSupport.assertTrue("Mode.USB must never defer start while wifiPskReady is false",
+                !WatchPolicy.shouldDeferWifiModeStart(Mode.USB, false));
+        TestSupport.assertTrue("Mode.BLUETOOTH must never defer start while wifiPskReady is false",
+                !WatchPolicy.shouldDeferWifiModeStart(Mode.BLUETOOTH, false));
+        TestSupport.assertTrue("Mode.NONE must never defer start while wifiPskReady is false",
+                !WatchPolicy.shouldDeferWifiModeStart(Mode.NONE, false));
         System.out.println("PASS testWifiPairingPromptPolicy");
     }
 
