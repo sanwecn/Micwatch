@@ -189,6 +189,8 @@ public class ModePickerViewTest {
 
         TextView unpairView = (TextView) getContentContainer(view).getChildAt(7);
         assertEquals("unpaired status label", "Wi-Fi 未配对 · 插 USB 自动配对", unpairView.getText().toString());
+        assertTrue("WIFI card shows 需配对 badge when unpaired", view.isWifiPairBadgeVisible(Mode.WIFI));
+        assertTrue("WIFI_MIC card shows 需配对 badge when unpaired", view.isWifiPairBadgeVisible(Mode.WIFI_MIC));
 
         view.setFocusedMode(Mode.BLUETOOTH);
         view.moveFocus(1); // index 5: keepScreenOn
@@ -203,8 +205,10 @@ public class ModePickerViewTest {
         view.activateFocusedItem();
         assertEquals("unpaired activation does not invoke unpair", 0, unpairCalls[0]);
 
-        // Set paired -> label shows short key fingerprint and activation fires callback
+        // Set paired -> label shows short key fingerprint, hides 需配对 badges, and activation fires callback
         view.setWifiPaired(true, "630DCD29");
+        assertTrue("WIFI card hides 需配对 badge when paired", !view.isWifiPairBadgeVisible(Mode.WIFI));
+        assertTrue("WIFI_MIC card hides 需配对 badge when paired", !view.isWifiPairBadgeVisible(Mode.WIFI_MIC));
         assertEquals("paired status label includes keyId", "Wi-Fi 密钥 630DCD29 · 取消配对",
                 unpairView.getText().toString());
         view.activateFocusedItem();

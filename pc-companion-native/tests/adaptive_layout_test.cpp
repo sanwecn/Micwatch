@@ -34,8 +34,8 @@ void assertNoForbiddenJargon(const std::wstring& text) {
 }
 
 void verifyLayoutGeometry(nomi::ModePref mode, bool duplexActive,
-                          const nomi::SetupBannerState& banner = nomi::SetupBannerState{}) {
-    const nomi::WindowLayout lo = nomi::computeWindowLayout(mode, duplexActive, banner);
+                          const nomi::SetupBannerState& banner = nomi::SetupBannerState{}, bool wifiPaired = true) {
+    const nomi::WindowLayout lo = nomi::computeWindowLayout(mode, duplexActive, banner, wifiPaired);
     assert(lo.clientWidth == nomi::kClientWidth);
     assert(lo.clientHeight > lo.headerHeight);
 
@@ -88,9 +88,16 @@ void verifyLayoutGeometry(nomi::ModePref mode, bool duplexActive,
         visible.push_back({"lblWifiBind", lo.lblWifiBind});
         visible.push_back({"cbWifiBind", visualCombo(lo.cbWifiBind)});
         visible.push_back({"lblWifiPair", lo.lblWifiPair});
-        visible.push_back({"lblWifiPairStatus", lo.lblWifiPairStatus});
-        visible.push_back({"btnWifiRotateKey", lo.btnWifiRotateKey});
-        visible.push_back({"btnWifiUnpair", lo.btnWifiUnpair});
+        if (lo.showWifiPairedControls) {
+            visible.push_back({"lblWifiPairStatus", lo.lblWifiPairStatus});
+            visible.push_back({"btnWifiRotateKey", lo.btnWifiRotateKey});
+            visible.push_back({"btnWifiUnpair", lo.btnWifiUnpair});
+        }
+        if (lo.showWifiUnpairedControls) {
+            visible.push_back({"edWifiPairCode", lo.edWifiPairCode});
+            visible.push_back({"btnWifiPairRefresh", lo.btnWifiPairRefresh});
+            visible.push_back({"btnWifiPairConfirm", lo.btnWifiPairConfirm});
+        }
     }
     if (lo.showSpeaker) {
         visible.push_back({"lblLoop", lo.lblLoop});
@@ -179,16 +186,34 @@ void testModeVisibilityAndLayout() {
         verifyLayoutGeometry(nomi::ModePref::Auto, true);
     }
 
-    // 6. Verify non-overlapping layout WITH 1-row and 2-row setup banners across all modes
+    // 6. Verify non-overlapping layout WITH 1-row and 2-row setup banners across all modes (paired & unpaired Wi-Fi)
     for (nomi::ModePref m : {nomi::ModePref::Auto, nomi::ModePref::Usb, nomi::ModePref::Wifi, nomi::ModePref::WifiMic,
                              nomi::ModePref::Bluetooth}) {
         auto bVb = nomi::computeSetupBannerState(m, false, false);
         auto bBoth = nomi::computeSetupBannerState(m, false, true);
-        verifyLayoutGeometry(m, false, bVb);
-        verifyLayoutGeometry(m, false, bBoth);
-        if (m == nomi::ModePref::Auto || m == nomi::ModePref::Wifi) {
-            verifyLayoutGeometry(m, true, bBoth);
+        for (bool wifiPaired : {false, true}) {
+            verifyLayoutGeometry(m, false, bVb, wifiPaired);
+            verifyLayoutGeometry(m, false, bBoth, wifiPaired);
+            if (m == nomi::ModePref::Auto || m == nomi::ModePref::Wifi) {
+                verifyLayoutGeometry(m, true, bBoth, wifiPaired);
+            }
         }
+    }
+
+    // 7. Verify unpaired Wi-Fi mode shows inline pairing controls and hides paired controls
+    {
+        auto loUnpaired = nomi::computeWindowLayout(nomi::ModePref::Wifi, false, nomi::SetupBannerState{}, false);
+        assert(loUnpaired.showWifi);
+        assert(loUnpaired.showWifiUnpairedControls);
+        assert(!loUnpaired.showWifiPairedControls);
+        assert(loUnpaired.edWifiPairCode.w > 0 && loUnpaired.btnWifiPairRefresh.w > 0 &&
+               loUnpaired.btnWifiPairConfirm.w > 0);
+
+        auto loPaired = nomi::computeWindowLayout(nomi::ModePref::Wifi, false, nomi::SetupBannerState{}, true);
+        assert(loPaired.showWifi);
+        assert(loPaired.showWifiPairedControls);
+        assert(!loPaired.showWifiUnpairedControls);
+        assert(loPaired.lblWifiPairStatus.w > 0 && loPaired.btnWifiRotateKey.w > 0 && loPaired.btnWifiUnpair.w > 0);
     }
 
     std::printf(
@@ -302,6 +327,46 @@ void testPlainStatusCopyAndStructuredFields() {
                 assertNoForbiddenJargon(st.detail);
             }
         }
+    }
+
+    // Verify unpaired Wi-Fi / Wi-Fi Mic never show active LAN search text
+    for (nomi::ModePref m : {nomi::ModePref::Wifi, nomi::ModePref::WifiMic}) {
+        nomi::StatusCopyInput in;
+        in.mode = m;
+        in.wifiPaired = false;
+        nomi::EngineStatus st;
+        nomi::populatePlainStatusCopy(in, st);
+        assert(!st.connected);
+        assert(st.transport == L"Wi-Fi 未配对");
+        assert(!containsSubstring(st.detail, L"局域网搜索"));
+        assert(containsSubstring(st.detail, L"配对码"));
+        assert(st.diagnosticDetail == L"wifi-unpaired");
+        assertNoForbiddenJargon(st.transport);
+        assertNoForbiddenJargon(st.detail);
+
+        // Once paired, normal LAN discovery copy resumes
+        in.wifiPaired = true;
+        nomi::EngineStatus stPaired;
+        nomi::populatePlainStatusCopy(in, stPaired);
+        assert(!stPaired.connected);
+        assert(stPaired.transport == L"未连接");
+        assert(containsSubstring(stPaired.detail, L"局域网搜索手表 Wi-Fi"));
+    }
+
+    // Verify pairing code display formatting and validation helpers
+    {
+        assert(nomi::formatWifiPairingCodeDisplay("482915") == L"482 915");
+        std::string norm;
+        assert(nomi::normalizeWifiPairingCodeInput(L"482 915", norm));
+        assert(norm == "482915");
+        assert(nomi::normalizeWifiPairingCodeInput(L" ab-12 34 ", norm));
+        assert(norm == "AB1234");
+        assert(!nomi::normalizeWifiPairingCodeInput(L"12345", norm));
+        assert(norm.empty());
+        assert(!nomi::normalizeWifiPairingCodeInput(L"   12-34 ", norm));
+        assert(norm.empty());
+        assert(!nomi::normalizeWifiPairingCodeInput(L"配对码123", norm));
+        assert(norm.empty());
     }
 
     std::printf("[PASS] Structured EngineStatus fields and plain Chinese status copy\n");

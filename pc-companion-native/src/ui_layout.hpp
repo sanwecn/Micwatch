@@ -29,6 +29,8 @@ struct WindowLayout {
     bool showBannerAdb = false;
     bool showBt = false;
     bool showWifi = false;
+    bool showWifiPairedControls = false;
+    bool showWifiUnpairedControls = false;
     bool showSpeaker = false;
     bool showSpeakerMeter = false;
 
@@ -68,6 +70,9 @@ struct WindowLayout {
     UiRect lblWifiPairStatus;
     UiRect btnWifiRotateKey;
     UiRect btnWifiUnpair;
+    UiRect edWifiPairCode;
+    UiRect btnWifiPairRefresh;
+    UiRect btnWifiPairConfirm;
 
     // Audio settings section
     UiRect lblAudioTitle;
@@ -112,13 +117,15 @@ inline bool shouldShowSpeakerControls(ModePref mode, bool duplexActive) {
 }
 
 inline WindowLayout computeWindowLayout(ModePref mode, bool duplexActive,
-                                        const SetupBannerState& banner = SetupBannerState{}) {
+                                        const SetupBannerState& banner = SetupBannerState{}, bool wifiPaired = true) {
     WindowLayout lo;
     lo.showBanner = banner.visible;
     lo.showBannerVbCable = banner.needVbCable;
     lo.showBannerAdb = banner.needAdb;
     lo.showBt = shouldShowBluetoothRow(mode);
     lo.showWifi = shouldShowWifiControls(mode);
+    lo.showWifiPairedControls = lo.showWifi && wifiPaired;
+    lo.showWifiUnpairedControls = lo.showWifi && !wifiPaired;
     lo.showSpeaker = shouldShowSpeakerControls(mode, duplexActive);
     lo.showSpeakerMeter = lo.showSpeaker;
     lo.headerHeight = lo.showSpeakerMeter ? kHeaderHeightDuplex : kHeaderHeightCompact;
@@ -176,9 +183,15 @@ inline WindowLayout computeWindowLayout(ModePref mode, bool duplexActive,
         y += 34;
 
         lo.lblWifiPair = {18, y + 4, 96, 20};
-        lo.lblWifiPairStatus = {118, y + 4, 150, 20};
-        lo.btnWifiRotateKey = {274, y, 92, 24};
-        lo.btnWifiUnpair = {374, y, 92, 24};
+        if (lo.showWifiPairedControls) {
+            lo.lblWifiPairStatus = {118, y + 4, 150, 20};
+            lo.btnWifiRotateKey = {274, y, 92, 24};
+            lo.btnWifiUnpair = {374, y, 92, 24};
+        } else {
+            lo.edWifiPairCode = {118, y, 148, 24};
+            lo.btnWifiPairRefresh = {274, y, 92, 24};
+            lo.btnWifiPairConfirm = {374, y, 92, 24};
+        }
         y += 34;
     }
 
@@ -301,11 +314,47 @@ inline std::vector<std::wstring> formatBluetoothDeviceLabels(const std::vector<B
     return labels;
 }
 
+constexpr size_t kMinWifiPairingCodeLength = 6;
+
+inline std::wstring formatWifiPairingCodeDisplay(const std::string& sixDigits) {
+    std::wstring out;
+    out.reserve(sixDigits.size() + 1);
+    for (size_t i = 0; i < sixDigits.size(); ++i) {
+        if (i == 3 && sixDigits.size() == 6) {
+            out.push_back(L' ');
+        }
+        out.push_back(static_cast<wchar_t>(static_cast<unsigned char>(sixDigits[i])));
+    }
+    return out;
+}
+
+inline bool normalizeWifiPairingCodeInput(const std::wstring& raw, std::string& outNormalized) {
+    outNormalized.clear();
+    outNormalized.reserve(raw.size());
+    for (wchar_t wch : raw) {
+        if (std::iswspace(wch) || wch == L'-') {
+            continue;
+        }
+        if (wch < 0x21 || wch > 0x7E) {
+            outNormalized.clear();
+            return false;
+        }
+        unsigned char uc = static_cast<unsigned char>(wch);
+        outNormalized.push_back(static_cast<char>(std::toupper(uc)));
+    }
+    if (outNormalized.size() < kMinWifiPairingCodeLength) {
+        outNormalized.clear();
+        return false;
+    }
+    return true;
+}
+
 struct StatusCopyInput {
     bool usbConnected = false;
     bool wifiConnected = false;
     bool wifiDuplexActive = false;
     bool btConnected = false;
+    bool wifiPaired = false;
     ModePref mode = ModePref::Auto;
     bool adbReachable = false;
     bool adbMissing = false;
@@ -387,6 +436,10 @@ inline void populatePlainStatusCopy(const StatusCopyInput& in, EngineStatus& st)
     } else if (in.mode == ModePref::Wifi || in.mode == ModePref::WifiMic) {
         if (!in.wifiError.empty()) {
             st.detail = in.wifiError;
+        } else if (!in.wifiPaired) {
+            st.transport = L"Wi-Fi 未配对";
+            st.detail = L"请输入 6 位配对码（或插 USB 自动配对）";
+            st.diagnosticDetail = L"wifi-unpaired";
         } else {
             if (!in.wifiManualIp.empty()) {
                 st.detail =
