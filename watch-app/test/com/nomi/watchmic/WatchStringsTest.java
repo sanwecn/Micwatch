@@ -158,9 +158,23 @@ public class WatchStringsTest {
                 WatchStrings.pairingBtnUsb(en),
                 WatchStrings.pairingBtnBack(en),
                 WatchStrings.recoveryBackBtn(en),
+                WatchStrings.deskAlertNotifChannelName(en),
+                WatchStrings.deskAlertFallback(Protocol.DESK_ALERT_SUCCESS, en),
+                WatchStrings.deskAlertFallback(Protocol.DESK_ALERT_ERROR, en),
+                WatchStrings.deskAlertFallback(Protocol.DESK_ALERT_INFO, en),
+                WatchStrings.deskAlertFallback(Protocol.DESK_ALERT_DOOR, en),
+                WatchStrings.deskAlertNotifTitle(Protocol.DESK_ALERT_ERROR, en),
         };
         for (String s : enSamples) {
             TestSupport.assertTrue("EN sample non-empty and zero CJK: " + s, s != null && !s.isEmpty() && !containsCjk(s));
         }
+        TestSupport.assertEquals("ZH desk alert fallback SUCCESS", "成功",
+                WatchStrings.deskAlertFallback(Protocol.DESK_ALERT_SUCCESS, WatchStrings.Lang.ZH));
+        TestSupport.assertEquals("ZH desk alert fallback ERROR", "错误",
+                WatchStrings.deskAlertFallback(Protocol.DESK_ALERT_ERROR, WatchStrings.Lang.ZH));
+        TestSupport.assertEquals("ZH desk alert fallback INFO", "提醒",
+                WatchStrings.deskAlertFallback(Protocol.DESK_ALERT_INFO, WatchStrings.Lang.ZH));
+        TestSupport.assertEquals("ZH desk alert fallback DOOR", "门磁",
+                WatchStrings.deskAlertFallback(Protocol.DESK_ALERT_DOOR, WatchStrings.Lang.ZH));
     }
 }

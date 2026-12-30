@@ -22,6 +22,8 @@ import android.view.SurfaceView;
 import android.view.ViewConfiguration;
 import android.view.WindowInsets;
 
+import java.util.ArrayDeque;
+
 /**
  * NIO NOMI Mate 2.0/3.0 inspired monochrome animation & gesture engine for square and round AMOLED.
  * Rendered on a dedicated SurfaceView + single-owner RenderThread (immune to ViewRootImpl
@@ -64,9 +66,34 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
     private static final long LONG_PRESS_DURATION_MS = 720L;
     private static final long IDLE_SLEEP_DELAY_MS = 45000L;
     static final long HUD_DURATION_MS = 1600L;
+    static final long DESK_ALERT_DURATION_MS = 3600L;
+    static final int MAX_DESK_ALERT_QUEUE = 8;
     static final long SINGLE_TAP_HINT_DURATION_MS = 2600L;
     static final long ONBOARDING_HINT_DURATION_MS = 4000L;
     private static final long WAVE_HELLO_DURATION_MS = 2300L;
+
+    // Semantic desk-alert pill palette (high-contrast on pure black OLED)
+    static final int BANNER_FILL_DEFAULT = 0xFF181C22;
+    static final int ALERT_FILL_SUCCESS = 0xFF121C17;
+    static final int ALERT_ACCENT_SUCCESS = 0xFF22C55E;
+    static final int ALERT_FILL_ERROR = 0xFF16181D;
+    static final int ALERT_ACCENT_ERROR = 0xFFEF4444;
+    static final int ALERT_FILL_INFO = 0xFF121820;
+    static final int ALERT_ACCENT_INFO = 0xFF38BDF8;
+    static final int ALERT_FILL_DOOR = 0xFF1E1810;
+    static final int ALERT_ACCENT_DOOR = 0xFFF59E0B;
+    private static final float ALERT_PILL_BEZEL_MARGIN_DP = 10f;
+    private static final float ALERT_PILL_TOUCH_PAD_DP = 8f;
+
+    private static final class DeskAlertItem {
+        final int kind;
+        final String label;
+
+        DeskAlertItem(int kind, String label) {
+            this.kind = kind;
+            this.label = label;
+        }
+    }
 
     static final long FRAME_INTERVAL_ACTIVE_MS = 22L;
     static final long FRAME_INTERVAL_AWAKE_IDLE_BLOUB_MS = 33L;
@@ -112,6 +139,9 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
     private final Paint textPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint bannerFillPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint bannerStrokePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint bannerDotPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint bannerBadgeFillPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint bannerBadgeTextPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint.FontMetrics tempFontMetrics = new Paint.FontMetrics();
 
     private final Path tempPath = new Path();
@@ -119,6 +149,7 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
     private final Path squircleUnitPath = new Path();
     private float cachedSquircleW = -1f, cachedSquircleH = -1f;
     private final RectF tempRect = new RectF();
+    private final RectF bannerBadgeRect = new RectF();
     private final Matrix sweepMatrix = new Matrix();
     private SweepGradient cometShader;
     private Bitmap eyeGlowSprite;
@@ -146,6 +177,36 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
     private volatile boolean hudShowBar = false;
     private volatile long hudStartTime = 0L;
     private volatile long hudExpireTime = 0L;
+
+    // Semantic desk-alert state & bounded FIFO queue (up to MAX_DESK_ALERT_QUEUE pending items)
+    private final Object alertQueueLock = new Object();
+    private final ArrayDeque<DeskAlertItem> deskAlertQueue = new ArrayDeque<>(MAX_DESK_ALERT_QUEUE);
+    private volatile boolean deskAlertActive = false;
+    private volatile int activeDeskAlertKind = 0;
+    private volatile int queuedDeskAlertCount = 0;
+
+    // Cached pill text measurement (recomputed only when label/queue/geometry changes -> 0 allocs/frame)
+    private String cachedPillRawLabel = null;
+    private int cachedPillKind = -1;
+    private int cachedPillQueueCount = -1;
+    private int cachedPillW = -1;
+    private int cachedPillH = -1;
+    private boolean cachedPillRound = false;
+    private int cachedPillChinPx = -1;
+    private String cachedPillFittedLabel = "";
+    private float cachedPillTextSize = 0f;
+    private float cachedPillFittedTextW = 0f;
+    private String cachedPillBadgeText = "";
+    private float cachedPillBadgeW = 0f;
+    private float cachedPillBadgeTextSize = 0f;
+
+    // Active alert pill hit-box for tap-to-dismiss (written by RenderThread, read by UI thread)
+    private volatile boolean alertPillHitActive = false;
+    private volatile float alertPillHitLeft = 0f;
+    private volatile float alertPillHitTop = 0f;
+    private volatile float alertPillHitRight = 0f;
+    private volatile float alertPillHitBottom = 0f;
+    private boolean pointerDownOnAlertPill = false;
 
     // Contextual bottom gesture hint (single-tap or one-time onboarding after wave-hello)
     private volatile long gestureHintStartTime = 0L;
@@ -223,6 +284,8 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
     private volatile float squareBottomMarginPx;
     private volatile float squareHudBarInsetPx;
     private volatile float roundHudArcInsetPx;
+    private volatile float alertPillBezelMarginPx;
+    private volatile float alertPillTouchPadPx;
 
     public NomiFaceView(Context context) {
         super(context);
@@ -271,11 +334,20 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
         textPaint.setTextSize(hintTextSizePx);
 
         bannerFillPaint.setStyle(Paint.Style.FILL);
-        bannerFillPaint.setColor(Color.rgb(24, 28, 34));
+        bannerFillPaint.setColor(BANNER_FILL_DEFAULT);
 
         bannerStrokePaint.setStyle(Paint.Style.STROKE);
         bannerStrokePaint.setColor(COLOR_FG);
         bannerStrokePaint.setStrokeWidth(2.2f);
+
+        bannerDotPaint.setStyle(Paint.Style.FILL);
+        bannerDotPaint.setColor(COLOR_FG);
+
+        bannerBadgeFillPaint.setStyle(Paint.Style.FILL);
+        bannerBadgeFillPaint.setColor(0xFFFFFFFF);
+
+        bannerBadgeTextPaint.setColor(0xFFFFFFFF);
+        bannerBadgeTextPaint.setTextAlign(Paint.Align.CENTER);
     }
 
     private void refreshOverlayMetrics() {
@@ -293,6 +365,8 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
         squareBottomMarginPx = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, SQUARE_BOTTOM_MARGIN_DP, dm);
         squareHudBarInsetPx = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, SQUARE_HUD_BAR_INSET_DP, dm);
         roundHudArcInsetPx = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, ROUND_HUD_ARC_INSET_DP, dm);
+        alertPillBezelMarginPx = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, ALERT_PILL_BEZEL_MARGIN_DP, dm);
+        alertPillTouchPadPx = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, ALERT_PILL_TOUCH_PAD_DP, dm);
     }
 
     static float computeDragCancelSlopPx(int scaledTouchSlopPx, float density) {
@@ -351,6 +425,97 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
         if (w <= 0 || h <= 0) return 0f;
         float inset = Math.max(Math.max(0f, arcInsetPx), Math.max(0f, strokeWidthPx) * 2f);
         return Math.max(0f, Math.min(w, h) * 0.5f - inset);
+    }
+
+    static int alertFillColor(int kind) {
+        if (kind == Protocol.DESK_ALERT_SUCCESS) return ALERT_FILL_SUCCESS;
+        if (kind == Protocol.DESK_ALERT_ERROR) return ALERT_FILL_ERROR;
+        if (kind == Protocol.DESK_ALERT_INFO) return ALERT_FILL_INFO;
+        if (kind == Protocol.DESK_ALERT_DOOR) return ALERT_FILL_DOOR;
+        return BANNER_FILL_DEFAULT;
+    }
+
+    static int alertAccentColor(int kind) {
+        if (kind == Protocol.DESK_ALERT_SUCCESS) return ALERT_ACCENT_SUCCESS;
+        if (kind == Protocol.DESK_ALERT_ERROR) return ALERT_ACCENT_ERROR;
+        if (kind == Protocol.DESK_ALERT_INFO) return ALERT_ACCENT_INFO;
+        if (kind == Protocol.DESK_ALERT_DOOR) return ALERT_ACCENT_DOOR;
+        return COLOR_FG;
+    }
+
+    /**
+     * Computes the maximum safe capsule pill width at vertical center {@code pillCy} so that
+     * the entire rounded capsule fits inside the circular display chord on round Wear OS screens.
+     */
+    static float computeAlertPillMaxWidth(
+            int w, int h, boolean isRound, float pillCy, float pillH, float bezelMarginPx) {
+        if (w <= 0 || h <= 0) return 0f;
+        float margin = Math.max(4f, bezelMarginPx);
+        float maxSquareW = Math.max(pillH * 2f, Math.min(w * 0.90f, w - 2f * margin));
+        if (!isRound) {
+            return maxSquareW;
+        }
+        float radius = Math.min(w, h) * 0.5f;
+        float capR = Math.max(1f, pillH * 0.5f);
+        float safeR = radius - margin - capR;
+        float dy = Math.abs(pillCy - h * 0.5f);
+        if (safeR <= dy) {
+            return Math.max(pillH * 1.5f, Math.min(maxSquareW, Math.min(w, h) * 0.45f));
+        }
+        float halfSpan = (float) Math.sqrt(safeR * safeR - dy * dy);
+        float chordW = 2f * (halfSpan + capR);
+        return Math.min(maxSquareW, Math.max(pillH * 2f, chordW));
+    }
+
+    static float fitPillTextSize(
+            Paint paint, String text, float baseTextSize, float minTextSize, float maxWidth) {
+        if (text == null || text.isEmpty() || maxWidth <= 0f) {
+            return baseTextSize;
+        }
+        paint.setTextSize(baseTextSize);
+        float measured = paint.measureText(text);
+        if (measured <= maxWidth || measured <= 0f) {
+            return baseTextSize;
+        }
+        float scaled = baseTextSize * (maxWidth / measured);
+        return Math.max(minTextSize, Math.min(baseTextSize, scaled));
+    }
+
+    static String ellipsizeToWidth(Paint paint, String text, float maxWidth) {
+        if (text == null || text.isEmpty() || maxWidth <= 0f) {
+            return "";
+        }
+        if (paint.measureText(text) <= maxWidth) {
+            return text;
+        }
+        final String ellipsis = "\u2026";
+        float ellipsisW = paint.measureText(ellipsis);
+        if (ellipsisW >= maxWidth) {
+            return ellipsis;
+        }
+        int lo = 0;
+        int hi = text.length();
+        while (lo < hi) {
+            int mid = (lo + hi + 1) >>> 1;
+            int cut = mid;
+            if (cut > 0 && Character.isHighSurrogate(text.charAt(cut - 1))) {
+                cut--;
+            }
+            float w = paint.measureText(text.substring(0, cut)) + ellipsisW;
+            if (w <= maxWidth) {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        int cut = lo;
+        while (cut > 0 && Character.isHighSurrogate(text.charAt(cut - 1))) {
+            cut--;
+        }
+        while (cut > 0 && text.charAt(cut - 1) == ' ') {
+            cut--;
+        }
+        return text.substring(0, cut) + ellipsis;
     }
 
     static String getGestureHintText(Mode mode, boolean wifiDuplexActive) {
@@ -427,12 +592,23 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
     public void setMode(Mode mode) {
         this.mode = mode;
         this.wifiDuplexActive = (mode == Mode.WIFI);
+        clearDeskAlertsLocked();
         this.hudExpireTime = 0L;
         this.gestureHintExpireTime = 0L;
         this.pendingOnboardingHintMs = 0L;
         this.singleTapPending = false;
         this.lastTapUpMs = 0L;
         wakeUp();
+    }
+
+    private void clearDeskAlertsLocked() {
+        synchronized (alertQueueLock) {
+            deskAlertQueue.clear();
+            deskAlertActive = false;
+            activeDeskAlertKind = 0;
+            queuedDeskAlertCount = 0;
+            alertPillHitActive = false;
+        }
     }
 
     public void setWifiDuplexActive(boolean active) {
@@ -491,7 +667,15 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
     }
 
     public void showCrownHud(String label, float progress01) {
-        long now = SystemClock.uptimeMillis();
+        showCrownHudAt(label, progress01, SystemClock.uptimeMillis());
+    }
+
+    void showCrownHudAt(String label, float progress01, long now) {
+        synchronized (alertQueueLock) {
+            this.deskAlertActive = false;
+            this.activeDeskAlertKind = 0;
+            this.alertPillHitActive = false;
+        }
         this.hudLabel = (label != null) ? label : "";
         this.hudProgress = Math.max(0f, Math.min(1f, progress01));
         this.hudShowBar = true;
@@ -502,6 +686,11 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
 
     public void showStatusBanner(String label) {
         long now = SystemClock.uptimeMillis();
+        synchronized (alertQueueLock) {
+            this.deskAlertActive = false;
+            this.activeDeskAlertKind = 0;
+            this.alertPillHitActive = false;
+        }
         this.hudLabel = (label != null) ? label : "";
         this.hudShowBar = false;
         this.hudStartTime = now;
@@ -510,45 +699,128 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
     }
 
     public void triggerDeskAlert(int kind, String label) {
-        long now = SystemClock.uptimeMillis();
+        triggerDeskAlertAt(kind, label, SystemClock.uptimeMillis());
+    }
+
+    void triggerDeskAlertAt(int kind, String label, long now) {
         String display = (label != null) ? label.trim() : "";
         if (display.isEmpty()) {
-            display = (kind == Protocol.DESK_ALERT_ERROR) ? "ERROR"
-                    : (kind == Protocol.DESK_ALERT_DOOR ? "DOOR" : "ALERT");
+            display = WatchStrings.deskAlertFallback(kind);
         }
+        synchronized (alertQueueLock) {
+            if (!deskAlertActive || now >= hudExpireTime) {
+                activateDeskAlertLocked(kind, display, now);
+            } else {
+                while (deskAlertQueue.size() >= MAX_DESK_ALERT_QUEUE) {
+                    deskAlertQueue.pollFirst();
+                }
+                deskAlertQueue.addLast(new DeskAlertItem(kind, display));
+                queuedDeskAlertCount = deskAlertQueue.size();
+            }
+        }
+        wakeUp();
+    }
+
+    private void activateDeskAlertLocked(int kind, String display, long now) {
+        this.deskAlertActive = true;
+        this.activeDeskAlertKind = kind;
+        this.queuedDeskAlertCount = deskAlertQueue.size();
         this.hudLabel = display;
         this.hudShowBar = false;
         this.hudStartTime = now;
-        this.hudExpireTime = now + 3600L;
+        this.hudExpireTime = now + DESK_ALERT_DURATION_MS;
 
         if (kind == Protocol.DESK_ALERT_SUCCESS) {
             this.waveHelloEndMs = now + WAVE_HELLO_DURATION_MS;
             this.activeExpr = EXPR_HAPPY;
             this.exprStartMs = now;
-            this.exprDurationMs = 3400L;
+            this.exprDurationMs = DESK_ALERT_DURATION_MS;
             this.nextExprMs = now + 7500L;
             this.eyeSquashVel = 3.2f;
         } else if (kind == Protocol.DESK_ALERT_ERROR) {
+            this.waveHelloEndMs = 0L;
             this.activeExpr = EXPR_CURIOUS;
             this.exprStartMs = now;
-            this.exprDurationMs = 3400L;
+            this.exprDurationMs = DESK_ALERT_DURATION_MS;
             this.nextExprMs = now + 7500L;
             this.eyeSquashVel = -2.4f;
         } else if (kind == Protocol.DESK_ALERT_DOOR) {
+            this.waveHelloEndMs = 0L;
             this.activeExpr = EXPR_CURIOUS;
             this.exprStartMs = now;
-            this.exprDurationMs = 3600L;
+            this.exprDurationMs = DESK_ALERT_DURATION_MS;
             this.nextExprMs = now + 7500L;
             this.eyeSquashVel = 3.6f;
         } else {
+            this.waveHelloEndMs = 0L;
             this.activeExpr = EXPR_WINK;
             this.exprStartMs = now;
-            this.exprDurationMs = 2600L;
+            this.exprDurationMs = DESK_ALERT_DURATION_MS;
             this.nextExprMs = now + 6500L;
             this.eyeSquashVel = 2.2f;
         }
-        wakeUp();
     }
+
+    private void advanceDeskAlertQueue(long now) {
+        synchronized (alertQueueLock) {
+            if (!deskAlertActive || now < hudExpireTime) {
+                return;
+            }
+            DeskAlertItem next = deskAlertQueue.pollFirst();
+            if (next != null) {
+                activateDeskAlertLocked(next.kind, next.label, now);
+            } else {
+                deskAlertActive = false;
+                activeDeskAlertKind = 0;
+                queuedDeskAlertCount = 0;
+                alertPillHitActive = false;
+            }
+        }
+    }
+
+    boolean dismissActiveDeskAlert() {
+        return dismissActiveDeskAlertAt(SystemClock.uptimeMillis());
+    }
+
+    boolean dismissActiveDeskAlertAt(long now) {
+        synchronized (alertQueueLock) {
+            if (!deskAlertActive || now >= hudExpireTime) {
+                return false;
+            }
+            DeskAlertItem next = deskAlertQueue.pollFirst();
+            if (next != null) {
+                activateDeskAlertLocked(next.kind, next.label, now);
+            } else {
+                deskAlertActive = false;
+                activeDeskAlertKind = 0;
+                queuedDeskAlertCount = 0;
+                hudExpireTime = 0L;
+                hudLabel = "";
+                activeExpr = EXPR_NONE;
+                alertPillHitActive = false;
+            }
+        }
+        wakeUp();
+        return true;
+    }
+
+    boolean isPointInAlertPill(float x, float y) {
+        if (!alertPillHitActive || !deskAlertActive) {
+            return false;
+        }
+        float pad = Math.max(8f, alertPillTouchPadPx);
+        return x >= (alertPillHitLeft - pad)
+                && x <= (alertPillHitRight + pad)
+                && y >= (alertPillHitTop - pad)
+                && y <= (alertPillHitBottom + pad);
+    }
+
+    // Package-private inspection helpers for deterministic JVM unit tests
+    int getActiveExprForTest() { return activeExpr; }
+    boolean isDeskAlertActiveForTest() { return deskAlertActive; }
+    int getActiveDeskAlertKindForTest() { return activeDeskAlertKind; }
+    String getHudLabelForTest() { return hudLabel; }
+    int getQueuedDeskAlertCountForTest() { return queuedDeskAlertCount; }
 
     public void scheduleOnboardingGestureHint(long durationMs) {
         if (durationMs <= 0L) return;
@@ -753,6 +1025,7 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
                 pointerDownMs = now;
                 pointerDownX = event.getX();
                 pointerDownY = event.getY();
+                pointerDownOnAlertPill = isPointInAlertPill(pointerDownX, pointerDownY);
                 return true;
 
             case MotionEvent.ACTION_MOVE:
@@ -761,6 +1034,7 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
                     float dy = event.getY() - pointerDownY;
                     if (dx * dx + dy * dy > dragCancelSlopSq) {
                         pointerDown = false;
+                        pointerDownOnAlertPill = false;
                         singleTapPending = false;
                         lastTapUpMs = 0L;
                     }
@@ -771,6 +1045,15 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
                 if (pointerDown && !longPressTriggered) {
                     long pressTime = now - pointerDownMs;
                     if (pressTime < 280L) {
+                        if (pointerDownOnAlertPill
+                                && isPointInAlertPill(event.getX(), event.getY())
+                                && dismissActiveDeskAlertAt(now)) {
+                            pointerDown = false;
+                            pointerDownOnAlertPill = false;
+                            singleTapPending = false;
+                            lastTapUpMs = 0L;
+                            return true;
+                        }
                         float dx = event.getX() - lastTapX;
                         float dy = event.getY() - lastTapY;
                         if (now - lastTapUpMs <= DOUBLE_TAP_WINDOW_MS && (dx * dx + dy * dy) < doubleTapSlopSq) {
@@ -793,10 +1076,12 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
                     }
                 }
                 pointerDown = false;
+                pointerDownOnAlertPill = false;
                 return true;
 
             case MotionEvent.ACTION_CANCEL:
                 pointerDown = false;
+                pointerDownOnAlertPill = false;
                 singleTapPending = false;
                 lastTapUpMs = 0L;
                 return true;
@@ -805,9 +1090,17 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
     }
 
     private void stepAnimation() {
-        long now = SystemClock.uptimeMillis();
+        stepAnimationAt(SystemClock.uptimeMillis());
+    }
+
+    void stepAnimationAt(long now) {
         float dt = Math.min(0.10f, Math.max(0.004f, (now - lastFrameMs) / 1000f));
         lastFrameMs = now;
+
+        // Advance FIFO desk-alert queue when active alert finishes
+        if (deskAlertActive && now >= hudExpireTime) {
+            advanceDeskAlertQueue(now);
+        }
 
         // Long-press check
         if (pointerDown && !longPressTriggered && (now - pointerDownMs) >= LONG_PRESS_DURATION_MS) {
@@ -865,10 +1158,15 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
                 && (now > hudExpireTime) && (now >= gestureHintExpireTime) && !pointerDown;
         sleepBlend = approach(sleepBlend, shouldSleep ? 1f : 0f, dt, shouldSleep ? 1.1f : 6.5f);
 
-        // Idle micro-expression scheduler (only in calm connected idle)
+        // Idle micro-expression scheduler (preserve desk-alert expression; suppress idle expressions during crown HUD)
+        boolean isDeskAlertPlaying = deskAlertActive && now < hudExpireTime;
         boolean canExpress = connected && !muted && !isAudioActive && !isWaving
                 && !shouldSleep && now > hudExpireTime;
-        if (!canExpress) {
+        if (isDeskAlertPlaying) {
+            if (activeExpr != EXPR_NONE && (now - exprStartMs) >= exprDurationMs) {
+                activeExpr = EXPR_NONE;
+            }
+        } else if (!canExpress) {
             activeExpr = EXPR_NONE;
         } else if (activeExpr == EXPR_NONE && now >= nextExprMs) {
             // Cycle cleanly through NIO NOMI's signature micro-expressions
@@ -1000,10 +1298,13 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
     }
 
     void renderFrame(Canvas canvas, int w, int h) {
+        renderFrameAt(canvas, w, h, SystemClock.uptimeMillis());
+    }
+
+    void renderFrameAt(Canvas canvas, int w, int h, long now) {
         if (w <= 0 || h <= 0) return;
         canvas.drawColor(Color.BLACK);
 
-        long now = SystemClock.uptimeMillis();
         double tSec = (now - startTimeMs) / 1000.0;
 
         // OLED anti-burn-in continuous Lissajous micro-orbit (+/- 9px X, +/- 11px Y)
@@ -1207,30 +1508,138 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
                 }
             } else if (!hudLabel.isEmpty() && !longPressActive) {
                 hudOverlayActive = true;
-                float bannerTextSize = Math.min(hintTextSizePx, h * 0.075f);
-                textPaint.setTextSize(bannerTextSize);
-                float textW = textPaint.measureText(hudLabel);
-                float pillH = Math.max(32f, bannerTextSize * 2.1f);
-                float pillW = Math.min(w * 0.76f, Math.max(pillH * 2.5f, textW + pillH));
+                String rawLabel = hudLabel;
+                boolean isDeskAlert = deskAlertActive;
+                int alertKind = isDeskAlert ? activeDeskAlertKind : 0;
+                int queuedCount = isDeskAlert ? queuedDeskAlertCount : 0;
+
+                float baseBannerTextSize = Math.min(hintTextSizePx, h * 0.075f);
+                float minBannerTextSize = Math.max(10f, baseBannerTextSize * 0.76f);
+                float pillH = Math.max(32f, baseBannerTextSize * 2.15f);
                 float safeBottomY = computeBottomTextBaselineY(
-                        w, h, roundScreen, chinInsetPx, squareBottomMarginPx, bannerTextSize);
+                        w, h, roundScreen, chinInsetPx, squareBottomMarginPx, baseBannerTextSize);
                 float pillCx = w * 0.5f;
                 float pillCy = Math.max(h * 0.72f, safeBottomY - pillH * 0.32f);
-                tempRect.set(pillCx - pillW * 0.5f, pillCy - pillH * 0.5f,
-                        pillCx + pillW * 0.5f, pillCy + pillH * 0.5f);
+                float maxPillW = computeAlertPillMaxWidth(
+                        w, h, roundScreen, pillCy, pillH, alertPillBezelMarginPx);
 
-                bannerFillPaint.setAlpha(Math.round(hudVis * 228f));
+                float horizPad = Math.max(10f, pillH * 0.34f);
+                float dotRadius = isDeskAlert ? Math.max(3.2f, pillH * 0.11f) : 0f;
+                float dotGap = isDeskAlert ? Math.max(7f, pillH * 0.22f) : 0f;
+                float dotSlotW = isDeskAlert ? (dotRadius * 2f + dotGap) : 0f;
+                float badgeGap = (queuedCount > 0) ? Math.max(6f, pillH * 0.18f) : 0f;
+                float badgeH = Math.max(16f, pillH * 0.56f);
+
+                // Recompute fitted text + badge only when content or display geometry changes (0 allocs/frame)
+                if (cachedPillRawLabel == null
+                        || !cachedPillRawLabel.equals(rawLabel)
+                        || cachedPillKind != alertKind
+                        || cachedPillQueueCount != queuedCount
+                        || cachedPillW != w
+                        || cachedPillH != h
+                        || cachedPillRound != roundScreen
+                        || cachedPillChinPx != chinInsetPx) {
+                    cachedPillRawLabel = rawLabel;
+                    cachedPillKind = alertKind;
+                    cachedPillQueueCount = queuedCount;
+                    cachedPillW = w;
+                    cachedPillH = h;
+                    cachedPillRound = roundScreen;
+                    cachedPillChinPx = chinInsetPx;
+
+                    if (queuedCount > 0) {
+                        cachedPillBadgeText = "+" + queuedCount;
+                        cachedPillBadgeTextSize = Math.max(9f, baseBannerTextSize * 0.78f);
+                        bannerBadgeTextPaint.setTextSize(cachedPillBadgeTextSize);
+                        cachedPillBadgeW = Math.max(badgeH * 1.15f,
+                                bannerBadgeTextPaint.measureText(cachedPillBadgeText) + badgeH * 0.65f);
+                    } else {
+                        cachedPillBadgeText = "";
+                        cachedPillBadgeW = 0f;
+                        cachedPillBadgeTextSize = 0f;
+                    }
+
+                    float availTextW = Math.max(24f,
+                            maxPillW - 2f * horizPad - dotSlotW - (queuedCount > 0 ? (badgeGap + cachedPillBadgeW) : 0f));
+                    cachedPillTextSize = fitPillTextSize(
+                            textPaint, rawLabel, baseBannerTextSize, minBannerTextSize, availTextW);
+                    textPaint.setTextSize(cachedPillTextSize);
+                    cachedPillFittedLabel = ellipsizeToWidth(textPaint, rawLabel, availTextW);
+                    cachedPillFittedTextW = textPaint.measureText(cachedPillFittedLabel);
+                }
+
+                float badgeSlotW = (queuedCount > 0) ? (badgeGap + cachedPillBadgeW) : 0f;
+                float contentW = dotSlotW + cachedPillFittedTextW + badgeSlotW;
+                float minPillW = Math.min(maxPillW, pillH * 2.5f);
+                float pillW = Math.min(maxPillW, Math.max(minPillW, contentW + 2f * horizPad));
+                float pillLeft = pillCx - pillW * 0.5f;
+                float pillTop = pillCy - pillH * 0.5f;
+                float pillRight = pillCx + pillW * 0.5f;
+                float pillBottom = pillCy + pillH * 0.5f;
+                tempRect.set(pillLeft, pillTop, pillRight, pillBottom);
+
+                if (isDeskAlert) {
+                    alertPillHitLeft = pillLeft;
+                    alertPillHitTop = pillTop;
+                    alertPillHitRight = pillRight;
+                    alertPillHitBottom = pillBottom;
+                    alertPillHitActive = true;
+                } else {
+                    alertPillHitActive = false;
+                }
+
+                int fillColor = alertFillColor(alertKind);
+                int accentColor = alertAccentColor(alertKind);
+
+                bannerFillPaint.setColor(fillColor);
+                bannerFillPaint.setAlpha(Math.round(hudVis * 230f));
                 canvas.drawRoundRect(tempRect, pillH * 0.5f, pillH * 0.5f, bannerFillPaint);
 
-                bannerStrokePaint.setAlpha(Math.round(hudVis * 185f));
+                bannerStrokePaint.setColor(accentColor);
+                bannerStrokePaint.setAlpha(Math.round(hudVis * (isDeskAlert ? 215f : 185f)));
                 canvas.drawRoundRect(tempRect, pillH * 0.5f, pillH * 0.5f, bannerStrokePaint);
 
-                // Zero-allocation FontMetrics query using pre-allocated scratch object
+                // Left semantic status dot (desk alerts only)
+                if (isDeskAlert) {
+                    float dotCx = pillLeft + horizPad + dotRadius;
+                    bannerDotPaint.setColor(accentColor);
+                    bannerDotPaint.setAlpha(Math.round(hudVis * 245f));
+                    canvas.drawCircle(dotCx, pillCy, dotRadius, bannerDotPaint);
+                }
+
+                // Center fitted/ellipsized label text (zero-allocation FontMetrics query)
+                float textAreaLeft = pillLeft + horizPad + dotSlotW;
+                float textAreaRight = pillRight - horizPad - badgeSlotW;
+                float textCx = (textAreaLeft + textAreaRight) * 0.5f;
+                textPaint.setTextSize(cachedPillTextSize);
                 textPaint.getFontMetrics(tempFontMetrics);
                 float textBaseline = pillCy - (tempFontMetrics.ascent + tempFontMetrics.descent) * 0.5f;
                 textPaint.setAlpha(hudAlpha);
-                canvas.drawText(hudLabel, pillCx, textBaseline, textPaint);
+                canvas.drawText(cachedPillFittedLabel, textCx, textBaseline, textPaint);
+
+                // Right compact +N queue count chip when additional alerts are queued
+                if (queuedCount > 0 && cachedPillBadgeW > 0f) {
+                    float badgeRight = pillRight - horizPad * 0.75f;
+                    float badgeLeft = badgeRight - cachedPillBadgeW;
+                    float badgeTop = pillCy - badgeH * 0.5f;
+                    float badgeBottom = pillCy + badgeH * 0.5f;
+                    bannerBadgeRect.set(badgeLeft, badgeTop, badgeRight, badgeBottom);
+
+                    bannerBadgeFillPaint.setAlpha(Math.round(hudVis * 34f));
+                    canvas.drawRoundRect(bannerBadgeRect, badgeH * 0.5f, badgeH * 0.5f, bannerBadgeFillPaint);
+
+                    bannerBadgeTextPaint.setTextSize(cachedPillBadgeTextSize);
+                    bannerBadgeTextPaint.getFontMetrics(tempFontMetrics);
+                    float badgeBaseline = pillCy - (tempFontMetrics.ascent + tempFontMetrics.descent) * 0.5f;
+                    bannerBadgeTextPaint.setAlpha(Math.round(hudVis * 185f));
+                    canvas.drawText(cachedPillBadgeText, (badgeLeft + badgeRight) * 0.5f,
+                            badgeBaseline, bannerBadgeTextPaint);
+                }
+            } else {
+                alertPillHitActive = false;
             }
+        } else {
+            alertPillHitActive = false;
         }
 
         // 6. Priority 3 & 4: Contextual Gesture Hint OR Waiting + Local IPv4 Hint (strictly mutually exclusive)

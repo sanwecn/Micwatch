@@ -5226,10 +5226,11 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         auto* req = reinterpret_cast<nomi::DeskAlertRequest*>(lParam);
         if (req) {
             if (app && !app->quitting) {
-                app->engine.sendDeskAlert(req->kind, req->utf8Label);
-                app->engine.diagnosticsPtr()->record(nomi::DiagSeverity::Info, L"ALERT", L"DESK_ALERT",
-                                                     L"kind=" + std::to_wstring(req->kind) + L" len=" +
-                                                         std::to_wstring(req->utf8Label.size()));
+                bool delivered = app->engine.sendDeskAlert(req->kind, req->utf8Label);
+                app->engine.diagnosticsPtr()->record(
+                    delivered ? nomi::DiagSeverity::Info : nomi::DiagSeverity::Warn, L"ALERT", L"DESK_ALERT",
+                    L"kind=" + std::to_wstring(req->kind) + L" len=" + std::to_wstring(req->utf8Label.size()) +
+                        (delivered ? L" status=OK" : L" status=DISCONNECTED"));
             }
             delete req;
         }
@@ -5364,7 +5365,25 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow) 
             LocalFree(argv);
             nomi::DeskAlertRequest alertReq{};
             if (nomi::parseDeskAlertCliArgs(cliArgs, alertReq)) {
-                return nomi::sendDeskAlertViaPipe(alertReq) ? 0 : 1;
+                nomi::DeskAlertPipeResult res = nomi::sendDeskAlertViaPipe(alertReq);
+                if (!res.ok()) {
+                    HANDLE hErr = GetStdHandle(STD_ERROR_HANDLE);
+                    bool attachedConsole = false;
+                    if (hErr == nullptr || hErr == INVALID_HANDLE_VALUE) {
+                        attachedConsole = (AttachConsole(ATTACH_PARENT_PROCESS) != FALSE);
+                        hErr = GetStdHandle(STD_ERROR_HANDLE);
+                    }
+                    if (hErr != nullptr && hErr != INVALID_HANDLE_VALUE) {
+                        std::string msg = res.errorMessage + "\n";
+                        DWORD written = 0;
+                        WriteFile(hErr, msg.data(), static_cast<DWORD>(msg.size()), &written, nullptr);
+                    }
+                    if (attachedConsole) {
+                        FreeConsole();
+                    }
+                    return 1;
+                }
+                return 0;
             }
         }
     }
@@ -5491,11 +5510,16 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow) 
             delete copy;
         }
     });
-    app.deskAlertServer.start([hwnd = app.hwnd](const nomi::DeskAlertRequest& req) {
-        auto* copy = new nomi::DeskAlertRequest(req);
-        if (!PostMessageW(hwnd, WM_APP_DESK_ALERT, 0, reinterpret_cast<LPARAM>(copy))) {
-            delete copy;
+    app.deskAlertServer.start([&app](const nomi::DeskAlertRequest& req) -> nomi::DeskAlertStatus {
+        if (app.quitting) {
+            return nomi::DeskAlertStatus::Disconnected;
         }
+        bool delivered = app.engine.sendDeskAlert(req.kind, req.utf8Label);
+        app.engine.diagnosticsPtr()->record(
+            delivered ? nomi::DiagSeverity::Info : nomi::DiagSeverity::Warn, L"ALERT", L"DESK_ALERT",
+            L"kind=" + std::to_wstring(req.kind) + L" len=" + std::to_wstring(req.utf8Label.size()) +
+                (delivered ? L" status=OK" : L" status=DISCONNECTED"));
+        return delivered ? nomi::DeskAlertStatus::Ok : nomi::DeskAlertStatus::Disconnected;
     });
     applyConfigToEngine(app);
     populateDeviceCombos(app, true);

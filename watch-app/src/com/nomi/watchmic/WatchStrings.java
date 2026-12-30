@@ -162,6 +162,39 @@ public final class WatchStrings {
         return isZh(lang) ? "停止" : "Stop";
     }
 
+    public static String deskAlertNotifChannelName() {
+        return deskAlertNotifChannelName(activeLang);
+    }
+
+    public static String deskAlertNotifChannelName(Lang lang) {
+        return isZh(lang) ? "NOMI 桌面提醒" : "NOMI Desk Alerts";
+    }
+
+    public static String deskAlertFallback(int kind) {
+        return deskAlertFallback(kind, activeLang);
+    }
+
+    public static String deskAlertFallback(int kind, Lang lang) {
+        if (kind == Protocol.DESK_ALERT_SUCCESS) {
+            return isZh(lang) ? "成功" : "Success";
+        }
+        if (kind == Protocol.DESK_ALERT_ERROR) {
+            return isZh(lang) ? "错误" : "Error";
+        }
+        if (kind == Protocol.DESK_ALERT_DOOR) {
+            return isZh(lang) ? "门磁" : "Door";
+        }
+        return isZh(lang) ? "提醒" : "Alert";
+    }
+
+    public static String deskAlertNotifTitle(int kind) {
+        return deskAlertNotifTitle(kind, activeLang);
+    }
+
+    public static String deskAlertNotifTitle(int kind, Lang lang) {
+        return "NOMI · " + deskAlertFallback(kind, lang);
+    }
+
     // ==================== Mode & Skin ====================
 
     public static String modeLabel(Mode mode) {

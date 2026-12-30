@@ -27,11 +27,33 @@ if ([string]::IsNullOrEmpty($cleanMsg)) {
 $payload = "$Kind|$cleanMsg`n"
 $bytes = [System.Text.Encoding]::UTF8.GetBytes($payload)
 
-$pipe = New-Object System.IO.Pipes.NamedPipeClientStream(".", "NomiWatchMic_Alert_v1", [System.IO.Pipes.PipeDirection]::Out)
+$pipe = New-Object System.IO.Pipes.NamedPipeClientStream(".", "NomiWatchMic_Alert_v1", [System.IO.Pipes.PipeDirection]::InOut)
 try {
-    $pipe.Connect($TimeoutMs)
+    try {
+        $pipe.Connect($TimeoutMs)
+    } catch {
+        [Console]::Error.WriteLine("ERR:PIPE: Failed to connect to Micwatch alert pipe ($($_.Exception.Message))")
+        exit 1
+    }
     $pipe.Write($bytes, 0, $bytes.Length)
     $pipe.Flush()
+
+    $reader = New-Object System.IO.StreamReader($pipe, [System.Text.Encoding]::UTF8, $false, 128, $true)
+    try {
+        $reply = $reader.ReadLine()
+    } finally {
+        $reader.Dispose()
+    }
+
+    if ($null -eq $reply) {
+        [Console]::Error.WriteLine("ERR:PIPE: Micwatch companion closed the alert pipe without a status reply.")
+        exit 1
+    }
+    $status = $reply.Trim()
+    if ($status -ne "OK") {
+        [Console]::Error.WriteLine("Desk alert delivery failed: $status")
+        exit 1
+    }
 } finally {
     $pipe.Dispose()
 }

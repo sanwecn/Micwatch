@@ -84,7 +84,9 @@ import java.util.concurrent.atomic.AtomicReference;
 public class AudioBridgeService extends Service {
     private static final String TAG = "NomiAudioBridge";
     private static final String CHANNEL_ID = "nomi_mic_channel";
+    static final String ALERT_CHANNEL_ID = "nomi_desk_alerts";
     private static final int NOTIF_ID = 1001;
+    static final int ALERT_NOTIF_ID = 2001;
     static final int NOTIF_REQ_OPEN_APP = 0;
     static final int NOTIF_REQ_TOGGLE_MUTE = 1002;
     static final int NOTIF_REQ_STOP_BRIDGE = 1003;
@@ -3248,10 +3250,15 @@ public class AudioBridgeService extends Service {
     }
 
     private void createNotificationChannel() {
-        NotificationChannel ch = new NotificationChannel(
-                CHANNEL_ID, WatchStrings.notifChannelName(), NotificationManager.IMPORTANCE_LOW);
         NotificationManager nm = getSystemService(NotificationManager.class);
-        if (nm != null) nm.createNotificationChannel(ch);
+        if (nm != null) {
+            NotificationChannel ch = new NotificationChannel(
+                    CHANNEL_ID, WatchStrings.notifChannelName(), NotificationManager.IMPORTANCE_LOW);
+            nm.createNotificationChannel(ch);
+            NotificationChannel alertCh = new NotificationChannel(
+                    ALERT_CHANNEL_ID, WatchStrings.deskAlertNotifChannelName(), NotificationManager.IMPORTANCE_HIGH);
+            nm.createNotificationChannel(alertCh);
+        }
     }
 
     public void refreshNotificationLanguage() {
@@ -3489,12 +3496,45 @@ public class AudioBridgeService extends Service {
         return Math.min(1.0f, (float) Math.sqrt(sumSq / samples) * 3.0f);
     }
 
-    private void handleDeskAlertPayload(byte[] data, int offset, int len) {
+    boolean isDisplayInteractive() {
+        PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+        return pm == null || pm.isInteractive();
+    }
+
+    Notification buildDeskAlertNotification(int kind, String label) {
+        String display = (label != null) ? label.trim() : "";
+        if (display.isEmpty()) {
+            display = WatchStrings.deskAlertFallback(kind);
+        }
+        Intent intent = new Intent(this, MainActivity.class);
+        PendingIntent pi = PendingIntent.getActivity(
+                this, NOTIF_REQ_OPEN_APP, intent, PendingIntent.FLAG_UPDATE_CURRENT);
+        return new Notification.Builder(this, ALERT_CHANNEL_ID)
+                .setContentTitle(WatchStrings.deskAlertNotifTitle(kind))
+                .setContentText(display)
+                .setSmallIcon(R.drawable.ic_launcher)
+                .setContentIntent(pi)
+                .setAutoCancel(true)
+                .build();
+    }
+
+    private void postDeskAlertNotification(int kind, String label) {
+        NotificationManager nm = getSystemService(NotificationManager.class);
+        if (nm == null) return;
+        NotificationChannel alertCh = new NotificationChannel(
+                ALERT_CHANNEL_ID, WatchStrings.deskAlertNotifChannelName(), NotificationManager.IMPORTANCE_HIGH);
+        nm.createNotificationChannel(alertCh);
+        nm.notify(ALERT_NOTIF_ID, buildDeskAlertNotification(kind, label));
+    }
+
+    void handleDeskAlertPayload(byte[] data, int offset, int len) {
         Protocol.DeskAlertPayload alert = Protocol.parseDeskAlertPayload(data, offset, len);
         if (alert == null) return;
         BridgeCallback cb = callback;
-        if (cb != null) {
+        if (cb != null && isDisplayInteractive()) {
             cb.onDeskAlert(alert.kind, alert.label);
+        } else {
+            postDeskAlertNotification(alert.kind, alert.label);
         }
     }
 

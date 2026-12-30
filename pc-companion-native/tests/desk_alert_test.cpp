@@ -62,6 +62,46 @@ int main() {
         assert(buf[2] == 63);
     }
 
+    // 4. Duplex pipe synchronous status replies (OK / ERR:DISCONNECTED / ERR:INVALID)
+    {
+        assert(formatDeskAlertPipeReply(DeskAlertStatus::Ok) == "OK\n");
+        assert(formatDeskAlertPipeReply(DeskAlertStatus::Disconnected) == "ERR:DISCONNECTED\n");
+        assert(formatDeskAlertPipeReply(DeskAlertStatus::Invalid) == "ERR:INVALID\n");
+
+        assert(parseDeskAlertPipeReply("OK\n") == DeskAlertStatus::Ok);
+        assert(parseDeskAlertPipeReply("OK\r\n") == DeskAlertStatus::Ok);
+        assert(parseDeskAlertPipeReply("ERR:DISCONNECTED\n") == DeskAlertStatus::Disconnected);
+        assert(parseDeskAlertPipeReply("ERR:INVALID\n") == DeskAlertStatus::Invalid);
+        assert(parseDeskAlertPipeReply("") == DeskAlertStatus::PipeError);
+        assert(parseDeskAlertPipeReply("GARBAGE") == DeskAlertStatus::PipeError);
+
+        assert(!deskAlertErrorMessage(DeskAlertStatus::Disconnected).empty());
+        assert(!deskAlertErrorMessage(DeskAlertStatus::Invalid).empty());
+        assert(deskAlertErrorMessage(DeskAlertStatus::Ok).empty());
+
+        // Connected handler returns OK
+        std::string rOk = handleDeskAlertPipeLine("success|Build OK\n", [](const DeskAlertRequest& req) {
+            assert(req.kind == DESK_ALERT_SUCCESS);
+            assert(req.utf8Label == "Build OK");
+            return DeskAlertStatus::Ok;
+        });
+        assert(rOk == "OK\n");
+
+        // Disconnected handler returns ERR:DISCONNECTED
+        std::string rDisc = handleDeskAlertPipeLine(
+            "info|Test\n", [](const DeskAlertRequest&) { return DeskAlertStatus::Disconnected; });
+        assert(rDisc == "ERR:DISCONNECTED\n");
+
+        // Blank/invalid request returns ERR:INVALID without invoking handler
+        bool handlerCalled = false;
+        std::string rInv = handleDeskAlertPipeLine("   \r\n", [&](const DeskAlertRequest&) {
+            handlerCalled = true;
+            return DeskAlertStatus::Ok;
+        });
+        assert(!handlerCalled);
+        assert(rInv == "ERR:INVALID\n");
+    }
+
     std::cout << "desk_alert_test PASSED\n";
     return 0;
 }

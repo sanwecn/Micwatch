@@ -198,33 +198,134 @@ inline bool parseDeskAlertCliArgs(const std::vector<std::wstring>& args, DeskAle
     return false;
 }
 
+enum class DeskAlertStatus {
+    Ok,
+    Disconnected,
+    Invalid,
+    PipeError,
+};
+
+struct DeskAlertPipeResult {
+    DeskAlertStatus status = DeskAlertStatus::PipeError;
+    std::string errorMessage;
+
+    bool ok() const { return status == DeskAlertStatus::Ok; }
+};
+
+inline std::string formatDeskAlertPipeReply(DeskAlertStatus status) {
+    switch (status) {
+    case DeskAlertStatus::Ok:
+        return "OK\n";
+    case DeskAlertStatus::Disconnected:
+        return "ERR:DISCONNECTED\n";
+    case DeskAlertStatus::Invalid:
+        return "ERR:INVALID\n";
+    case DeskAlertStatus::PipeError:
+    default:
+        return "ERR:PIPE\n";
+    }
+}
+
+inline DeskAlertStatus parseDeskAlertPipeReply(const std::string& rawReply) {
+    std::string s = rawReply;
+    while (!s.empty() && (s.back() == '\r' || s.back() == '\n' || s.back() == '\0' ||
+                          std::isspace(static_cast<unsigned char>(s.back())))) {
+        s.pop_back();
+    }
+    size_t start = 0;
+    while (start < s.size() && std::isspace(static_cast<unsigned char>(s[start]))) {
+        ++start;
+    }
+    s = s.substr(start);
+    if (s == "OK") {
+        return DeskAlertStatus::Ok;
+    }
+    if (s == "ERR:DISCONNECTED") {
+        return DeskAlertStatus::Disconnected;
+    }
+    if (s == "ERR:INVALID") {
+        return DeskAlertStatus::Invalid;
+    }
+    return DeskAlertStatus::PipeError;
+}
+
+inline std::string deskAlertErrorMessage(DeskAlertStatus status) {
+    switch (status) {
+    case DeskAlertStatus::Ok:
+        return "";
+    case DeskAlertStatus::Disconnected:
+        return "ERR:DISCONNECTED: No watch transport is currently connected.";
+    case DeskAlertStatus::Invalid:
+        return "ERR:INVALID: Alert payload was rejected by Micwatch companion.";
+    case DeskAlertStatus::PipeError:
+    default:
+        return "ERR:PIPE: Failed to communicate with Micwatch companion alert pipe.";
+    }
+}
+
+inline std::string handleDeskAlertPipeLine(const std::string& rawLine,
+                                           const std::function<DeskAlertStatus(const DeskAlertRequest&)>& handler) {
+    DeskAlertRequest req{};
+    if (!parseDeskAlertPipeLine(rawLine, req)) {
+        return formatDeskAlertPipeReply(DeskAlertStatus::Invalid);
+    }
+    if (!handler) {
+        return formatDeskAlertPipeReply(DeskAlertStatus::Disconnected);
+    }
+    return formatDeskAlertPipeReply(handler(req));
+}
+
 #ifdef _WIN32
 
-inline bool sendDeskAlertViaPipe(const DeskAlertRequest& req, uint32_t timeoutMs = 1500u) {
+inline DeskAlertPipeResult sendDeskAlertViaPipe(const DeskAlertRequest& req, uint32_t timeoutMs = 1500u) {
     std::string line = formatDeskAlertPipeLine(req);
-    if (line.empty()) return false;
+    if (line.empty()) {
+        return {DeskAlertStatus::Invalid, deskAlertErrorMessage(DeskAlertStatus::Invalid)};
+    }
 
     if (!WaitNamedPipeW(kDeskAlertPipeName, static_cast<DWORD>(timeoutMs))) {
-        return false;
+        return {DeskAlertStatus::PipeError, "ERR:PIPE: Micwatch companion is not running or alert pipe timed out."};
     }
-    HANDLE hPipe = CreateFileW(kDeskAlertPipeName, GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+    HANDLE hPipe = CreateFileW(kDeskAlertPipeName, GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
     if (hPipe == INVALID_HANDLE_VALUE) {
-        return false;
+        return {DeskAlertStatus::PipeError, "ERR:PIPE: Unable to open Micwatch alert pipe."};
     }
     DWORD written = 0;
     BOOL ok = WriteFile(hPipe, line.data(), static_cast<DWORD>(line.size()), &written, nullptr);
+    if (!ok || written != static_cast<DWORD>(line.size())) {
+        CloseHandle(hPipe);
+        return {DeskAlertStatus::PipeError, "ERR:PIPE: Failed to write alert request to Micwatch companion."};
+    }
     FlushFileBuffers(hPipe);
+
+    char replyBuf[128]{};
+    size_t totalRead = 0;
+    while (totalRead < sizeof(replyBuf) - 1) {
+        DWORD got = 0;
+        BOOL rdOk =
+            ReadFile(hPipe, replyBuf + totalRead, static_cast<DWORD>(sizeof(replyBuf) - 1 - totalRead), &got, nullptr);
+        if (!rdOk || got == 0) {
+            break;
+        }
+        totalRead += static_cast<size_t>(got);
+        if (std::find(replyBuf, replyBuf + totalRead, '\n') != replyBuf + totalRead) {
+            break;
+        }
+    }
     CloseHandle(hPipe);
-    return ok != FALSE && written == static_cast<DWORD>(line.size());
+
+    DeskAlertStatus status = parseDeskAlertPipeReply(std::string(replyBuf, totalRead));
+    return {status, deskAlertErrorMessage(status)};
 }
 
 /**
  * Local-only Windows Named Pipe server (PIPE_REJECT_REMOTE_CLIENTS) using overlapped I/O
  * so it consumes zero idle CPU and shuts down immediately when stop() is called.
+ * Uses PIPE_ACCESS_DUPLEX to return a synchronous single-line delivery status to callers.
  */
 class DeskAlertPipeServer {
 public:
-    using Callback = std::function<void(const DeskAlertRequest&)>;
+    using Callback = std::function<DeskAlertStatus(const DeskAlertRequest&)>;
 
     DeskAlertPipeServer() = default;
     ~DeskAlertPipeServer() { stop(); }
@@ -259,15 +360,48 @@ public:
     }
 
 private:
+    bool writeReplyOverlapped(HANDLE hPipe, HANDLE ioEvent, const std::string& reply) {
+        size_t sent = 0;
+        while (sent < reply.size() && running_.load(std::memory_order_acquire)) {
+            OVERLAPPED wov{};
+            wov.hEvent = ioEvent;
+            ResetEvent(ioEvent);
+            DWORD wrote = 0;
+            BOOL wrOk = WriteFile(hPipe, reply.data() + sent, static_cast<DWORD>(reply.size() - sent), &wrote, &wov);
+            if (!wrOk) {
+                DWORD werr = GetLastError();
+                if (werr == ERROR_IO_PENDING) {
+                    HANDLE waits[2] = {stopEvent_, ioEvent};
+                    DWORD wr = WaitForMultipleObjects(2, waits, FALSE, 500);
+                    if (wr != WAIT_OBJECT_0 + 1) {
+                        CancelIoEx(hPipe, &wov);
+                        return false;
+                    }
+                    if (!GetOverlappedResult(hPipe, &wov, &wrote, FALSE)) {
+                        return false;
+                    }
+                } else {
+                    return false;
+                }
+            }
+            if (wrote == 0) {
+                return false;
+            }
+            sent += static_cast<size_t>(wrote);
+        }
+        FlushFileBuffers(hPipe);
+        return sent == reply.size();
+    }
+
     void serveLoop() {
         HANDLE ioEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
         if (!ioEvent) {
             return;
         }
         while (running_.load(std::memory_order_acquire)) {
-            DWORD openMode = PIPE_ACCESS_INBOUND | FILE_FLAG_OVERLAPPED;
+            DWORD openMode = PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED;
             DWORD pipeMode = PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS;
-            HANDLE hPipe = CreateNamedPipeW(kDeskAlertPipeName, openMode, pipeMode, 4, 0, 512, 0, nullptr);
+            HANDLE hPipe = CreateNamedPipeW(kDeskAlertPipeName, openMode, pipeMode, 4, 512, 512, 0, nullptr);
             if (hPipe == INVALID_HANDLE_VALUE) {
                 WaitForSingleObject(stopEvent_, 500);
                 continue;
@@ -325,12 +459,9 @@ private:
                         break;
                     }
                 }
-                if (total > 0 && callback_) {
-                    DeskAlertRequest req{};
-                    if (parseDeskAlertPipeLine(std::string(buf, total), req)) {
-                        callback_(req);
-                    }
-                }
+                std::string reply = (total > 0) ? handleDeskAlertPipeLine(std::string(buf, total), callback_)
+                                                : formatDeskAlertPipeReply(DeskAlertStatus::Invalid);
+                writeReplyOverlapped(hPipe, ioEvent, reply);
             }
             DisconnectNamedPipe(hPipe);
             CloseHandle(hPipe);

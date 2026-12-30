@@ -53,3 +53,4 @@ BloubCloudRendererTest
 ModePickerViewTest
 WifiPairingViewTest
 AdaptiveFrameRateTest
+DeskAlertFaceTest

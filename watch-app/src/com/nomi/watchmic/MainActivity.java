@@ -1031,6 +1031,9 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
     public void onDeskAlert(int kind, String label) {
         runOnUiThread(() -> {
             if (isFinishing() || isDestroyed()) return;
+            if (activeMode == Mode.NONE || nomiFaceView == null) {
+                return;
+            }
             if (kind == Protocol.DESK_ALERT_SUCCESS) {
                 vibratePattern(new long[]{0, 22, 55, 38}, new int[]{0, 165, 0, 235});
             } else if (kind == Protocol.DESK_ALERT_ERROR) {
@@ -1040,9 +1043,7 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
             } else {
                 vibrateOneShot(26, 180);
             }
-            if (nomiFaceView != null && activeMode != Mode.NONE) {
-                nomiFaceView.triggerDeskAlert(kind, label);
-            }
+            nomiFaceView.triggerDeskAlert(kind, label);
         });
     }
 

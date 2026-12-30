@@ -1,10 +1,13 @@
 package com.nomi.watchmic;
 
 import android.app.Notification;
+import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.app.Service;
+import android.content.Context;
 import android.content.Intent;
+import android.os.PowerManager;
 
 import java.lang.reflect.Method;
 import java.util.ArrayList;
@@ -25,6 +28,7 @@ public class AudioBridgeNotificationTest {
 
     private static final class TestAudioBridgeService extends AudioBridgeService {
         final NotificationManager notificationManager = new NotificationManager();
+        final PowerManager powerManager = new PowerManager();
 
         @Override
         @SuppressWarnings("unchecked")
@@ -33,6 +37,14 @@ public class AudioBridgeNotificationTest {
                 return (T) notificationManager;
             }
             return super.getSystemService(serviceClass);
+        }
+
+        @Override
+        public Object getSystemService(String name) {
+            if (Context.POWER_SERVICE.equals(name)) {
+                return powerManager;
+            }
+            return super.getSystemService(name);
         }
     }
 
@@ -47,6 +59,7 @@ public class AudioBridgeNotificationTest {
         testStaleIntentsIgnoredWhenIdleOrDestroying();
         testTeardownPathsNeverRepostNotification();
         testEnglishNotificationFormattingAndLanguageRefresh();
+        testDeskAlertRoutingAndWearOsNotificationFallback();
         System.out.println("AudioBridgeNotificationTest: ALL TESTS PASSED");
     }
 
@@ -572,6 +585,96 @@ public class AudioBridgeNotificationTest {
                 0, s5.notificationManager.getNotifyCount());
 
         System.out.println("PASS testTeardownPathsNeverRepostNotification");
+    }
+
+    private static byte[] makeDeskAlertPayload(int kind, String label) {
+        byte[] utf8 = label.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        int len = Math.min(utf8.length, Protocol.DESK_ALERT_MAX_LABEL_BYTES);
+        byte[] out = new byte[Protocol.DESK_ALERT_HEADER_LEN + len];
+        out[0] = Protocol.DESK_ALERT_VERSION;
+        out[1] = (byte) kind;
+        out[2] = (byte) len;
+        System.arraycopy(utf8, 0, out, Protocol.DESK_ALERT_HEADER_LEN, len);
+        return out;
+    }
+
+    private static void testDeskAlertRoutingAndWearOsNotificationFallback() throws Exception {
+        byte[] payload = makeDeskAlertPayload(Protocol.DESK_ALERT_ERROR, "Build failed");
+        int payloadLen = payload.length;
+
+        byte[] emptyPayload = makeDeskAlertPayload(Protocol.DESK_ALERT_DOOR, "");
+        int emptyLen = emptyPayload.length;
+
+        TestAudioBridgeService service = new TestAudioBridgeService();
+        try {
+            WatchStrings.setActiveLangForTest(WatchStrings.Lang.EN);
+
+            // 1. Bound + interactive -> delivers to callback, no Wear OS notification
+            AtomicInteger cbCount = new AtomicInteger(0);
+            AtomicInteger cbKind = new AtomicInteger(0);
+            AtomicReference<String> cbLabel = new AtomicReference<>("");
+            service.setCallback(new AudioBridgeService.BridgeCallback() {
+                @Override public void onConnectionChanged(boolean connected) {}
+                @Override public void onAudioLevel(float level) {}
+                @Override public void onMuteChanged(boolean muted) {}
+                @Override
+                public void onDeskAlert(int kind, String label) {
+                    cbCount.incrementAndGet();
+                    cbKind.set(kind);
+                    cbLabel.set(label);
+                }
+            });
+            service.powerManager.interactive = true;
+            service.notificationManager.clear();
+
+            service.handleDeskAlertPayload(payload, 0, payloadLen);
+            TestSupport.assertEquals("Bound + interactive invokes callback once", 1, cbCount.get());
+            TestSupport.assertEquals("Callback receives ERROR kind", Protocol.DESK_ALERT_ERROR, cbKind.get());
+            TestSupport.assertEquals("Callback receives label", "Build failed", cbLabel.get());
+            TestSupport.assertEquals("Bound + interactive posts no notification",
+                    0, service.notificationManager.getNotifyCount());
+
+            // 2. Bound + screen off -> posts high-importance Wear OS notification, skips callback
+            service.powerManager.interactive = false;
+            service.handleDeskAlertPayload(payload, 0, payloadLen);
+            TestSupport.assertEquals("Screen off does not invoke callback", 1, cbCount.get());
+            TestSupport.assertEquals("Screen off posts Wear OS notification",
+                    1, service.notificationManager.getNotifyCount());
+            TestSupport.assertEquals("Alert notification uses dedicated ID",
+                    AudioBridgeService.ALERT_NOTIF_ID, service.notificationManager.getLastId());
+            Notification screenOffNotif = service.notificationManager.getLastNotification();
+            TestSupport.assertEquals("Alert channel ID",
+                    AudioBridgeService.ALERT_CHANNEL_ID, screenOffNotif.channelId);
+            TestSupport.assertEquals("EN alert title", "NOMI · Error", String.valueOf(screenOffNotif.contentTitle));
+            TestSupport.assertEquals("Alert text", "Build failed", String.valueOf(screenOffNotif.contentText));
+            TestSupport.assertTrue("Alert notification is autoCancel", screenOffNotif.autoCancel);
+
+            boolean foundHighChannel = false;
+            for (NotificationChannel ch : service.notificationManager.createdChannels) {
+                if (AudioBridgeService.ALERT_CHANNEL_ID.equals(ch.id)
+                        && ch.importance == NotificationManager.IMPORTANCE_HIGH) {
+                    foundHighChannel = true;
+                }
+            }
+            TestSupport.assertTrue("Dedicated high-importance alert channel created", foundHighChannel);
+
+            // 3. Unbound (callback == null) + interactive + Chinese empty label -> localized ZH notification
+            WatchStrings.setActiveLangForTest(WatchStrings.Lang.ZH);
+            service.setCallback(null);
+            service.powerManager.interactive = true;
+            service.notificationManager.clear();
+
+            service.handleDeskAlertPayload(emptyPayload, 0, emptyLen);
+            TestSupport.assertEquals("Unbound posts Wear OS notification",
+                    1, service.notificationManager.getNotifyCount());
+            Notification unboundNotif = service.notificationManager.getLastNotification();
+            TestSupport.assertEquals("ZH alert title", "NOMI · 门磁", String.valueOf(unboundNotif.contentTitle));
+            TestSupport.assertEquals("ZH empty fallback text", "门磁", String.valueOf(unboundNotif.contentText));
+        } finally {
+            WatchStrings.setLanguagePref(WatchStrings.LangPref.AUTO);
+            shutdownService(service);
+        }
+        System.out.println("PASS testDeskAlertRoutingAndWearOsNotificationFallback");
     }
 
     private static int activateSession(AudioBridgeService service, Mode mode) throws Exception {
