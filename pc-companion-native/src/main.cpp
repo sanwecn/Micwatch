@@ -17,6 +17,7 @@
 #include "theme_palette.hpp"
 #include "ui_layout.hpp"
 #include "ui_timer_policy.hpp"
+#include "win32_text_file_utils.hpp"
 
 #include <commctrl.h>
 #include <commdlg.h>
@@ -1714,15 +1715,6 @@ void flashWindowOnDisconnect(AppState& app) {
     FlashWindowEx(&fwi);
 }
 
-std::string wideToUtf8(const std::wstring& s) {
-    if (s.empty()) return "";
-    int len = WideCharToMultiByte(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), nullptr, 0, nullptr, nullptr);
-    if (len <= 0) return "";
-    std::string out(static_cast<size_t>(len), '\0');
-    WideCharToMultiByte(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), out.data(), len, nullptr, nullptr);
-    return out;
-}
-
 bool copyTextToClipboard(HWND hwnd, const std::wstring& text) {
     if (!OpenClipboard(hwnd)) return false;
     EmptyClipboard();
@@ -1776,7 +1768,7 @@ void exportDiagnosticsReport(AppState& app) {
 
     std::wstring outPath = nomi::getConfigDir() + L"\\micwatch_diagnostics.txt";
     bool saved = false;
-    std::string utf8 = wideToUtf8(report);
+    std::string utf8 = nomi::wideToUtf8(report);
     HANDLE hFile = CreateFileW(outPath.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS,
                                FILE_ATTRIBUTE_NORMAL, nullptr);
     if (hFile != INVALID_HANDLE_VALUE) {

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "protocol.hpp"
+#include "win32_text_file_utils.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -134,14 +135,7 @@ inline bool parseDeskAlertPipeLine(const std::string& rawLine, DeskAlertRequest&
 inline std::string wideToUtf8Portable(const std::wstring& w) {
     if (w.empty()) return "";
 #ifdef _WIN32
-    int len = WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
-    if (len <= 0) return "";
-    std::string out(static_cast<size_t>(len), '\0');
-    int written =
-        WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), out.data(), len, nullptr, nullptr);
-    if (written <= 0) return "";
-    out.resize(static_cast<size_t>(written));
-    return out;
+    return wideToUtf8(w);
 #else
     std::string out;
     out.reserve(w.size());

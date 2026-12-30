@@ -4,6 +4,7 @@
 #include "config.hpp"
 #include "diagnostics.hpp"
 #include "protocol.hpp"
+#include "win32_text_file_utils.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -757,24 +758,6 @@ inline StitchCliLocation selectStitchCliLocation(const StitchCliSearchEnv& env,
 
 #ifdef _WIN32
 
-inline std::wstring resolveCanonicalExistingFileWin32(const std::wstring& path) {
-    DWORD attrs = GetFileAttributesW(path.c_str());
-    if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0) {
-        return L"";
-    }
-    DWORD reqLen = GetFullPathNameW(path.c_str(), 0, nullptr, nullptr);
-    if (reqLen == 0) {
-        return L"";
-    }
-    std::wstring full(reqLen, L'\0');
-    DWORD written = GetFullPathNameW(path.c_str(), reqLen, full.data(), nullptr);
-    if (written == 0 || written >= reqLen) {
-        return L"";
-    }
-    full.resize(written);
-    return full;
-}
-
 inline std::wstring getApplicationDirectoryWin32() {
     std::wstring buf(MAX_PATH, L'\0');
     while (true) {
@@ -837,37 +820,6 @@ inline StitchCliLocation locateStitchCli() {
     }
 
     return selectStitchCliLocation(env, resolveCanonicalExistingFileWin32);
-}
-
-inline bool writeUtf8FileAtomic(const std::wstring& path, const std::string& utf8) {
-    size_t slash = path.find_last_of(L"\\/");
-    if (slash != std::wstring::npos && slash > 0) {
-        CreateDirectoryW(path.substr(0, slash).c_str(), nullptr);
-    }
-    std::wstring tmpPath = path + L".tmp";
-    HANDLE h = CreateFileW(tmpPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (h == INVALID_HANDLE_VALUE) return false;
-    size_t total = 0;
-    bool ok = true;
-    while (total < utf8.size()) {
-        DWORD wr = 0;
-        DWORD chunk = static_cast<DWORD>(std::min<size_t>(utf8.size() - total, 65536u));
-        if (!WriteFile(h, utf8.data() + total, chunk, &wr, nullptr) || wr == 0) {
-            ok = false;
-            break;
-        }
-        total += wr;
-    }
-    CloseHandle(h);
-    if (!ok) {
-        DeleteFileW(tmpPath.c_str());
-        return false;
-    }
-    if (!MoveFileExW(tmpPath.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING)) {
-        DeleteFileW(tmpPath.c_str());
-        return false;
-    }
-    return true;
 }
 
 inline void appendBoundedJsonlFile(const std::wstring& path, const std::string& line, size_t maxBytes = 131072u) {
@@ -1056,15 +1008,6 @@ public:
     }
 
 private:
-    static std::wstring utf8ToWideSimple(const std::string& s) {
-        if (s.empty()) return L"";
-        int len = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), nullptr, 0);
-        if (len <= 0) return L"";
-        std::wstring out(static_cast<size_t>(len), L'\0');
-        MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), out.data(), len);
-        return out;
-    }
-
     void workerLoop() {
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
         while (true) {
@@ -1168,9 +1111,8 @@ private:
                 continue;
             }
 
-            std::wstring effectiveWorkspace =
-                workspaceId.empty() ? utf8ToWideSimple(kDefaultStitchWorkspaceId) : workspaceId;
-            std::wstring payloadWide = utf8ToWideSimple(payloadJson);
+            std::wstring effectiveWorkspace = workspaceId.empty() ? utf8ToWide(kDefaultStitchWorkspaceId) : workspaceId;
+            std::wstring payloadWide = utf8ToWide(payloadJson);
 
             auto invokeStitch = [&](bool isEdit, const std::wstring& ctxId, DWORD& code, std::string& out) -> bool {
                 std::vector<std::wstring> args = {cli.nodeExe, cli.stitchJs};
@@ -1212,7 +1154,7 @@ private:
                 std::string returnedId = extractStitchContextIdFromJson(stdoutStr);
                 if (!returnedId.empty()) {
                     result.contextId = returnedId;
-                    std::wstring returnedIdW = utf8ToWideSimple(returnedId);
+                    std::wstring returnedIdW = utf8ToWide(returnedId);
                     {
                         std::lock_guard<std::mutex> lk(mtx_);
                         contextId_ = returnedIdW;
