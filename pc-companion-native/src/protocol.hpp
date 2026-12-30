@@ -53,6 +53,12 @@ enum class ModePref : int {
 
 enum class BufferPreset : int { Low = 0, Balanced = 1, Stable = 2 };
 
+enum class NoiseSuppressionMode : int {
+    Off = 0,
+    LegacyGate = 1,
+    Rnnoise = 2,
+};
+
 struct BufferPresetTuning {
     float targetMs = 14.0f;
     uint32_t maxLatencyMs = 83u;

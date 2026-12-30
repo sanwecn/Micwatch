@@ -52,6 +52,7 @@ struct AppConfig {
     std::wstring wifiBindIp;
     float micGain = 1.0f;
     float speakerGain = 1.0f;
+    NoiseSuppressionMode noiseSuppression = NoiseSuppressionMode::Off;
     bool noiseGate = false;
     bool echoInterlock = true;
     bool trayNoticeShown = false;
@@ -146,6 +147,54 @@ inline BufferPreset parseBufferPreset(const std::wstring& raw) {
     if (detail::equalsInsensitive(s, L"balanced") || s == L"1") return BufferPreset::Balanced;
     if (detail::equalsInsensitive(s, L"stable") || s == L"2") return BufferPreset::Stable;
     return BufferPreset::Balanced;
+}
+
+inline const wchar_t* noiseSuppressionModeToString(NoiseSuppressionMode mode) {
+    switch (mode) {
+    case NoiseSuppressionMode::Off:
+        return L"off";
+    case NoiseSuppressionMode::LegacyGate:
+        return L"legacy_gate";
+    case NoiseSuppressionMode::Rnnoise:
+        return L"rnnoise";
+    }
+    return L"off";
+}
+
+inline NoiseSuppressionMode parseNoiseSuppressionMode(const std::wstring& raw, bool* outValid = nullptr) {
+    std::wstring s = detail::trimWhitespace(raw);
+    if (detail::equalsInsensitive(s, L"off") || detail::equalsInsensitive(s, L"none") ||
+        detail::equalsInsensitive(s, L"disabled") || s == L"0") {
+        if (outValid) *outValid = true;
+        return NoiseSuppressionMode::Off;
+    }
+    if (detail::equalsInsensitive(s, L"legacy_gate") || detail::equalsInsensitive(s, L"gate") ||
+        detail::equalsInsensitive(s, L"legacy") || s == L"1") {
+        if (outValid) *outValid = true;
+        return NoiseSuppressionMode::LegacyGate;
+    }
+    if (detail::equalsInsensitive(s, L"rnnoise") || detail::equalsInsensitive(s, L"ai") ||
+        detail::equalsInsensitive(s, L"on") || s == L"2") {
+        if (outValid) *outValid = true;
+        return NoiseSuppressionMode::Rnnoise;
+    }
+    if (outValid) *outValid = false;
+    return NoiseSuppressionMode::Off;
+}
+
+inline bool parseBoolStrict(const std::wstring& raw, bool& outVal) {
+    std::wstring s = detail::trimWhitespace(raw);
+    if (s == L"1" || detail::equalsInsensitive(s, L"true") || detail::equalsInsensitive(s, L"yes") ||
+        detail::equalsInsensitive(s, L"on")) {
+        outVal = true;
+        return true;
+    }
+    if (s == L"0" || detail::equalsInsensitive(s, L"false") || detail::equalsInsensitive(s, L"no") ||
+        detail::equalsInsensitive(s, L"off")) {
+        outVal = false;
+        return true;
+    }
+    return false;
 }
 
 inline const wchar_t* appLanguageToString(AppLanguage lang) {
@@ -410,7 +459,8 @@ inline std::wstring serializeAppConfigIni(const AppConfig& cfg) {
     appendLine(L"wifi_bind_ip", cfg.wifiBindIp);
     appendLine(L"mic_gain", formatGainValue(std::clamp(cfg.micGain, kMicGainMin, kMicGainMax)));
     appendLine(L"speaker_gain", formatGainValue(std::clamp(cfg.speakerGain, kSpkGainMin, kSpkGainMax)));
-    appendLine(L"noise_gate", cfg.noiseGate ? L"1" : L"0");
+    appendLine(L"noise_suppression", noiseSuppressionModeToString(cfg.noiseSuppression));
+    appendLine(L"noise_gate", (cfg.noiseSuppression == NoiseSuppressionMode::LegacyGate) ? L"1" : L"0");
     appendLine(L"echo_interlock", cfg.echoInterlock ? L"1" : L"0");
     appendLine(L"tray_notice_shown", cfg.trayNoticeShown ? L"1" : L"0");
     appendLine(L"flash_on_disconnect", cfg.flashOnDisconnect ? L"1" : L"0");
@@ -425,6 +475,9 @@ inline AppConfig parseAppConfigIni(const std::wstring& content) {
     }
 
     bool inSettings = false;
+    bool hasNoiseSuppressionKey = false;
+    bool hasValidLegacyGate = false;
+    bool legacyGateValue = false;
     while (pos < content.size()) {
         size_t lineEnd = content.find(L'\n', pos);
         size_t nextPos = (lineEnd == std::wstring::npos) ? content.size() : lineEnd + 1;
@@ -481,8 +534,17 @@ inline AppConfig parseAppConfigIni(const std::wstring& content) {
             cfg.micGain = parseFloatClamped(val, 1.0f, kMicGainMin, kMicGainMax);
         } else if (detail::equalsInsensitive(key, L"speaker_gain")) {
             cfg.speakerGain = parseFloatClamped(val, 1.0f, kSpkGainMin, kSpkGainMax);
+        } else if (detail::equalsInsensitive(key, L"noise_suppression")) {
+            hasNoiseSuppressionKey = true;
+            cfg.noiseSuppression = parseNoiseSuppressionMode(val);
+            cfg.noiseGate = (cfg.noiseSuppression == NoiseSuppressionMode::LegacyGate);
         } else if (detail::equalsInsensitive(key, L"noise_gate")) {
-            cfg.noiseGate = parseBoolOrDefault(val, false);
+            bool parsedGate = false;
+            if (parseBoolStrict(val, parsedGate)) {
+                hasValidLegacyGate = true;
+                legacyGateValue = parsedGate;
+            }
+            cfg.noiseGate = parsedGate;
         } else if (detail::equalsInsensitive(key, L"echo_interlock")) {
             cfg.echoInterlock = parseBoolOrDefault(val, true);
         } else if (detail::equalsInsensitive(key, L"tray_notice_shown")) {
@@ -490,6 +552,13 @@ inline AppConfig parseAppConfigIni(const std::wstring& content) {
         } else if (detail::equalsInsensitive(key, L"flash_on_disconnect")) {
             cfg.flashOnDisconnect = parseBoolOrDefault(val, true);
         }
+    }
+
+    if (!hasNoiseSuppressionKey && hasValidLegacyGate) {
+        cfg.noiseSuppression = legacyGateValue ? NoiseSuppressionMode::LegacyGate : NoiseSuppressionMode::Off;
+        cfg.noiseGate = legacyGateValue;
+    } else {
+        cfg.noiseGate = (cfg.noiseSuppression == NoiseSuppressionMode::LegacyGate);
     }
 
     return cfg;
