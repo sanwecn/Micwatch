@@ -1,6 +1,5 @@
 package com.nomi.watchmic;
 
-import android.app.Notification;
 import android.content.Intent;
 import android.media.AudioManager;
 import android.media.AudioRecord;
@@ -627,11 +626,6 @@ public class AudioBridgeServiceTeardownTest {
         LocalServerSocket usbServer = new LocalServerSocket(Protocol.USB_SOCKET_NAME);
         AudioBridgeService usbHarness = new AudioBridgeService() {
             @Override
-            Notification buildNotification(String text) {
-                return new Notification();
-            }
-
-            @Override
             LocalServerSocket createUsbServerSocket(String name) {
                 return usbServer;
             }
@@ -675,11 +669,6 @@ public class AudioBridgeServiceTeardownTest {
         // 2. Wi-Fi capture path
         BlockingAudioRecord wifiRecorder = new BlockingAudioRecord();
         AudioBridgeService wifiHarness = new AudioBridgeService() {
-            @Override
-            Notification buildNotification(String text) {
-                return new Notification();
-            }
-
             @Override
             DatagramSocket createUdpBoundSocket(int port, boolean broadcast, int timeoutMs, int gen) throws IOException {
                 DatagramSocket s = new DatagramSocket(0);
@@ -814,11 +803,6 @@ public class AudioBridgeServiceTeardownTest {
         AtomicInteger serverCreates = new AtomicInteger(0);
         AudioBridgeService service = new AudioBridgeService() {
             @Override
-            Notification buildNotification(String text) {
-                return new Notification();
-            }
-
-            @Override
             LocalServerSocket createUsbServerSocket(String name) {
                 return serverCreates.getAndIncrement() == 0 ? firstServer : secondServer;
             }
@@ -856,11 +840,6 @@ public class AudioBridgeServiceTeardownTest {
         LocalServerSocket usbServer = new LocalServerSocket(Protocol.USB_SOCKET_NAME);
 
         AudioBridgeService service = new AudioBridgeService() {
-            @Override
-            Notification buildNotification(String text) {
-                return new Notification();
-            }
-
             @Override
             LocalServerSocket createUsbServerSocket(String name) {
                 return usbServer;

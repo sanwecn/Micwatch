@@ -1,6 +1,5 @@
 package com.nomi.watchmic;
 
-import android.app.Notification;
 import android.bluetooth.BluetoothAdapter;
 import android.bluetooth.BluetoothServerSocket;
 import android.media.AudioManager;
@@ -769,11 +768,6 @@ public class PowerAndUsbGuardTest {
         @Override
         long clockElapsedMs() {
             return fakeClockMs.get();
-        }
-
-        @Override
-        Notification buildNotification(String text) {
-            return new Notification();
         }
 
         @Override
