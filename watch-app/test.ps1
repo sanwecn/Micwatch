@@ -11,6 +11,12 @@ foreach ($Dir in @($ServiceOutDir, $UiOutDir)) {
     New-Item -ItemType Directory -Force -Path $Dir | Out-Null
 }
 
+$JavacXlint = "-Xlint:all,-options"
+$JavacLintHelp = (& javac --help-lint) -join "`n"
+if ($LASTEXITCODE -eq 0 -and $JavacLintHelp -match '\bthis-escape\b') {
+    $JavacXlint = "$JavacXlint,-this-escape"
+}
+
 # ==================== PHASE 1: Service & Policy JVM Tests ====================
 $ServiceStubFiles = @(Get-ChildItem -Path (Join-Path $Root "test\stubs") -Filter "*.java" -Recurse | Sort-Object FullName | ForEach-Object { $_.FullName })
 $ServiceSrcFiles = @(
@@ -49,7 +55,7 @@ $ServiceTestFiles = @($ServiceTestNames | ForEach-Object { Join-Path $Root "test
 $ServiceJavaFiles = @($ServiceStubFiles + $ServiceSrcFiles + $TestSupportFile + $ServiceTestFiles)
 
 Write-Host "[1/23] Compiling watch-app service & policy JVM tests (JDK --release 8)..."
-& javac --release 8 -encoding UTF-8 -d $ServiceOutDir @ServiceJavaFiles
+& javac --release 8 -encoding UTF-8 $JavacXlint -Werror -d $ServiceOutDir @ServiceJavaFiles
 if ($LASTEXITCODE -ne 0) {
     throw "Service test javac failed with exit code $LASTEXITCODE"
 }
@@ -91,7 +97,7 @@ $UiTestFiles = @($UiTestNames | ForEach-Object { Join-Path $Root "test\com\nomi\
 $UiJavaFiles = @($UiStubFiles + $UiSrcFiles + $TestSupportFile + $UiTestFiles)
 
 Write-Host "[$Step/23] Compiling watch-app UI & geometry JVM tests (JDK --release 8)..."
-& javac --release 8 -encoding UTF-8 -d $UiOutDir @UiJavaFiles
+& javac --release 8 -encoding UTF-8 $JavacXlint -Werror -d $UiOutDir @UiJavaFiles
 if ($LASTEXITCODE -ne 0) {
     throw "UI test javac failed with exit code $LASTEXITCODE"
 }

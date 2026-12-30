@@ -29,6 +29,11 @@ jobs:
           distribution: temurin
           java-version: "17"
 
+      - name: Set up Node.js 22
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+
       - name: Compile and run native C++20 unit tests
         shell: bash
         run: |
@@ -51,6 +56,12 @@ jobs:
         run: |
           set -euo pipefail
           bash watch-app/test.sh
+
+      - name: Run Node.js telemetry script unit tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          node --test scripts/push-telemetry-to-stitch.test.mjs
 
   pc-companion-native-build:
     name: PC Companion Native Build (Windows)
