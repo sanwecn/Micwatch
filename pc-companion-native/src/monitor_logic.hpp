@@ -104,4 +104,24 @@ inline bool shouldBlockEchoInterlock(bool wantDuplex, bool localMonitorEnabled, 
     return wantDuplex && !localMonitorEnabled && echoInterlockEnabled && recentDownlinkActive;
 }
 
+inline uint8_t buildWifiControlFlags(bool muted, bool duplexDesired) {
+    return static_cast<uint8_t>((muted ? FLAG_MUTED : 0u) | (duplexDesired ? FLAG_DUPLEX : 0u));
+}
+
+inline bool shouldWantWifiDuplex(ModePref mode, uint8_t watchUplinkFlags) {
+    return (mode != ModePref::WifiMic) && ((watchUplinkFlags & FLAG_DUPLEX) != 0u);
+}
+
+inline bool shouldKeepWifiDuplexOnMuteToggle(ModePref mode, bool wifiDuplexActive) {
+    return (mode != ModePref::WifiMic) && wifiDuplexActive;
+}
+
+inline bool shouldResendWifiDuplexCtrl(ModePref mode, uint8_t watchUplinkFlags, uint64_t nowMs, uint64_t lastCtrlSentMs,
+                                       uint64_t minIntervalMs = 500u) {
+    if (mode != ModePref::WifiMic || ((watchUplinkFlags & FLAG_DUPLEX) == 0u)) {
+        return false;
+    }
+    return (lastCtrlSentMs == 0u) || (nowMs >= lastCtrlSentMs && (nowMs - lastCtrlSentMs) >= minIntervalMs);
+}
+
 } // namespace nomi
