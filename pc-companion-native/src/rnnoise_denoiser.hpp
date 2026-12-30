@@ -32,7 +32,10 @@ public:
         +0.82094306f, -0.18178648f, +0.07882127f, -0.03499462f, +0.01351526f, -0.00379141f,
     };
 
-    void reset() { std::memset(hist_, 0, sizeof(hist_)); }
+    void reset() {
+        std::memset(hist_, 0, sizeof(hist_));
+        head_ = 0;
+    }
 
     /**
      * Upsamples inCount samples at 16 kHz into 3 * inCount samples at 48 kHz.
@@ -44,32 +47,35 @@ public:
         size_t outIdx = 0;
         for (size_t i = 0; i < inCount; ++i) {
             const float xNew = in[i];
+            const float* hist = hist_ + head_;
 
             // Phase 0: exact identity tap at index 5 (x[i - 6])
-            out[outIdx++] = hist_[5];
+            out[outIdx++] = hist[5];
 
             // Phase 1 & Phase 2: symmetric mirror 12-tap polyphase dot products
             float acc1 = kP1[kTapsPerPhase - 1] * xNew;
             float acc2 = kP2[kTapsPerPhase - 1] * xNew;
             for (size_t j = 0; j < kHistoryLen; ++j) {
-                const float h = hist_[j];
+                const float h = hist[j];
                 acc1 += kP1[j] * h;
                 acc2 += kP2[j] * h;
             }
             out[outIdx++] = acc1;
             out[outIdx++] = acc2;
 
-            for (size_t j = 0; j + 1 < kHistoryLen; ++j) {
-                hist_[j] = hist_[j + 1];
+            hist_[head_] = xNew;
+            hist_[head_ + kHistoryLen] = xNew;
+            if (++head_ == kHistoryLen) {
+                head_ = 0;
             }
-            hist_[kHistoryLen - 1] = xNew;
         }
 
         return outIdx;
     }
 
 private:
-    float hist_[kHistoryLen]{};
+    float hist_[2 * kHistoryLen]{};
+    size_t head_ = 0;
 };
 
 /**

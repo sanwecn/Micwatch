@@ -1,6 +1,8 @@
 package com.nomi.watchmic;
 
 import android.content.Intent;
+import android.hardware.SensorEventListener;
+import android.hardware.SensorManager;
 import android.media.AudioManager;
 import android.media.AudioRecord;
 import android.media.AudioTrack;
@@ -50,7 +52,9 @@ public class AudioBridgeServiceTeardownTest {
         testAdjustMicGainClampsToBounds();
         testCleanupOnWorkerExitOrderingAndDestroyingGuard();
         testWifiPeerAndDuplexTeardownHelpers();
-        testStopBridgeInternalSharedDeadlineWithFourBlockedThreads();
+        testStopBridgeInternalSharedDeadlineWithFiveBlockedThreads();
+        testOnDestroyNonBlockingWithBlockedSweepAndRegisteredSensors();
+        testStopBridgeInternalUnregistersSensorsOnceAfterSignalingStop();
         testTrackedAudioRecordStopUnblocksCaptureInStreamAndWifi();
         testMainThreadStopAndDestroyCloseImmediatelyWithoutCrossSessionRace();
         testUsbPeerPreemptionStopsRecorderAndBoundsJoin();
@@ -548,7 +552,7 @@ public class AudioBridgeServiceTeardownTest {
         System.out.println("PASS testWifiPeerAndDuplexTeardownHelpers");
     }
 
-    private static void testStopBridgeInternalSharedDeadlineWithFourBlockedThreads() throws Exception {
+    private static void testStopBridgeInternalSharedDeadlineWithFiveBlockedThreads() throws Exception {
         AudioBridgeService service = new AudioBridgeService();
         AudioManager audioManager = new AudioManager();
         audioManager.setMode(0);
@@ -566,7 +570,17 @@ public class AudioBridgeServiceTeardownTest {
         ((AtomicBoolean) TestSupport.getField(service, "running")).set(true);
         TestSupport.setField(service, "currentMode", Mode.WIFI);
 
-        CountDownLatch allStarted = new CountDownLatch(4);
+        AtomicInteger sweepTrackStops = new AtomicInteger(0);
+        AudioTrack sweepTrack = new AudioTrack() {
+            @Override
+            public void stop() {
+                sweepTrackStops.incrementAndGet();
+            }
+        };
+        TestSupport.setField(service, "sweepTxTrack", sweepTrack);
+        TestSupport.setField(service, "acousticSweepRunning", true);
+
+        CountDownLatch allStarted = new CountDownLatch(5);
         CountDownLatch releaseBlock = new CountDownLatch(1);
         AtomicInteger interruptCount = new AtomicInteger(0);
 
@@ -574,13 +588,15 @@ public class AudioBridgeServiceTeardownTest {
         Thread worker = spawnUninterruptibleBlockedThread("sd-worker", allStarted, releaseBlock, interruptCount);
         Thread downlink = spawnUninterruptibleBlockedThread("sd-down", allStarted, releaseBlock, interruptCount);
         Thread discovery = spawnUninterruptibleBlockedThread("sd-disc", allStarted, releaseBlock, interruptCount);
+        Thread sweepTx = spawnUninterruptibleBlockedThread("sd-sweep", allStarted, releaseBlock, interruptCount);
 
         TestSupport.setField(service, "usbSessionThread", usbSession);
         TestSupport.setField(service, "workerThread", worker);
         TestSupport.setField(service, "downlinkThread", downlink);
         TestSupport.setField(service, "discoveryThread", discovery);
+        TestSupport.setField(service, "sweepTxThread", sweepTx);
 
-        TestSupport.assertTrue("All 4 blocked threads should start", allStarted.await(2, TimeUnit.SECONDS));
+        TestSupport.assertTrue("All 5 blocked threads should start", allStarted.await(2, TimeUnit.SECONDS));
 
         try {
             Method stopInternal = AudioBridgeService.class.getDeclaredMethod("stopBridgeInternal");
@@ -590,31 +606,166 @@ public class AudioBridgeServiceTeardownTest {
             stopInternal.invoke(service);
             long wallMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNs);
 
-            // Regression check: sequential 1500+1500+1200+1200 = 5400 ms must NEVER return;
-            // shared 1500 ms monotonic deadline must complete within <= 1800 ms.
-            TestSupport.assertTrue("stopBridgeInternal with 4 blocked threads must finish in <= 1800 ms, was " + wallMs + " ms",
+            // Regression check: sequential joins or an extra 250 ms sweep join outside the shared deadline
+            // must NEVER push teardown past the shared 1500 ms monotonic deadline (<= 1800 ms with jitter).
+            TestSupport.assertTrue("stopBridgeInternal with 5 blocked threads must finish in <= 1800 ms, was " + wallMs + " ms",
                     wallMs <= 1800L);
             TestSupport.assertTrue("stopBridgeInternal must honor shared 1500 ms deadline (expected >= 1350 ms), was " + wallMs + " ms",
                     wallMs >= 1350L);
-            TestSupport.assertTrue("All 4 threads must have been interrupted, got " + interruptCount.get(),
-                    interruptCount.get() >= 4);
-            TestSupport.assertTrue("All 4 thread references must be cleared",
+            TestSupport.assertTrue("All 5 threads must have been interrupted, got " + interruptCount.get(),
+                    interruptCount.get() >= 5);
+            TestSupport.assertTrue("sweepTxTrack.stop() must have been called", sweepTrackStops.get() == 1);
+            TestSupport.assertTrue("All 5 thread references must be cleared",
                     TestSupport.getField(service, "usbSessionThread") == null
                             && TestSupport.getField(service, "workerThread") == null
                             && TestSupport.getField(service, "downlinkThread") == null
-                            && TestSupport.getField(service, "discoveryThread") == null);
+                            && TestSupport.getField(service, "discoveryThread") == null
+                            && TestSupport.getField(service, "sweepTxThread") == null);
+            TestSupport.assertTrue("sweepTxTrack and acousticSweepRunning must be cleared",
+                    TestSupport.getField(service, "sweepTxTrack") == null
+                            && !((Boolean) TestSupport.getField(service, "acousticSweepRunning")));
             TestSupport.assertTrue("Audio routing must be restored after shared-deadline teardown",
                     audioManager.mode == 2 && audioManager.speakerphoneOn);
             TestSupport.assertTrue("Locks must be released after shared-deadline teardown",
                     !wakeLock.isHeld() && !wifiLock.isHeld());
 
-            System.out.println("PASS testStopBridgeInternalSharedDeadlineWithFourBlockedThreads (stopBridgeInternal=" + wallMs + " ms)");
+            System.out.println("PASS testStopBridgeInternalSharedDeadlineWithFiveBlockedThreads (stopBridgeInternal=" + wallMs + " ms)");
         } finally {
             releaseBlock.countDown();
             usbSession.join(2000);
             worker.join(2000);
             downlink.join(2000);
             discovery.join(2000);
+            sweepTx.join(2000);
+            service.onDestroy();
+            ((ExecutorService) TestSupport.getField(service, "controlExecutor")).awaitTermination(5, TimeUnit.SECONDS);
+        }
+    }
+
+    private static void testOnDestroyNonBlockingWithBlockedSweepAndRegisteredSensors() throws Exception {
+        AudioBridgeService service = new AudioBridgeService();
+        final Thread mainThread = Thread.currentThread();
+        final AtomicBoolean unregisterCalledOnMainThread = new AtomicBoolean(false);
+        final AtomicInteger slowUnregisterCalls = new AtomicInteger(0);
+
+        SensorManager slowSensorManager = new SensorManager() {
+            @Override
+            public void unregisterListener(SensorEventListener listener) {
+                if (Thread.currentThread() == mainThread) {
+                    unregisterCalledOnMainThread.set(true);
+                }
+                try {
+                    Thread.sleep(120L);
+                } catch (InterruptedException ignored) {}
+                slowUnregisterCalls.incrementAndGet();
+                super.unregisterListener(listener);
+            }
+        };
+
+        AtomicInteger sweepTrackStops = new AtomicInteger(0);
+        AudioTrack sweepTrack = new AudioTrack() {
+            @Override
+            public void stop() {
+                sweepTrackStops.incrementAndGet();
+            }
+        };
+
+        TestSupport.setField(service, "sensorManager", slowSensorManager);
+        TestSupport.setField(service, "presenceSensorRegistered", true);
+        TestSupport.setField(service, "barometerRegistered", true);
+        TestSupport.setField(service, "sweepTxTrack", sweepTrack);
+        TestSupport.setField(service, "acousticSweepRunning", true);
+        ((AtomicBoolean) TestSupport.getField(service, "running")).set(true);
+        TestSupport.setField(service, "currentMode", Mode.USB);
+
+        CountDownLatch sweepStarted = new CountDownLatch(1);
+        CountDownLatch releaseSweep = new CountDownLatch(1);
+        AtomicInteger sweepInterrupts = new AtomicInteger(0);
+        Thread sweepTx = spawnUninterruptibleBlockedThread("od-sweep", sweepStarted, releaseSweep, sweepInterrupts);
+        TestSupport.setField(service, "sweepTxThread", sweepTx);
+        TestSupport.assertTrue("Blocked sweepTxThread should start", sweepStarted.await(2, TimeUnit.SECONDS));
+
+        try {
+            long startNs = System.nanoTime();
+            service.onDestroy();
+            long wallMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNs);
+
+            TestSupport.assertTrue("onDestroy() with blocked sweepTxThread and registered sensors must return in < 50 ms, was " + wallMs + " ms",
+                    wallMs < 50L);
+            TestSupport.assertTrue("onDestroy() must stop sweepTxTrack immediately", sweepTrackStops.get() == 1);
+            TestSupport.assertTrue("onDestroy() must not run SensorManager.unregisterListener on main thread",
+                    !unregisterCalledOnMainThread.get());
+
+            releaseSweep.countDown();
+            ExecutorService exec = (ExecutorService) TestSupport.getField(service, "controlExecutor");
+            TestSupport.assertTrue("controlExecutor must terminate cleanly", exec.awaitTermination(5, TimeUnit.SECONDS));
+
+            TestSupport.assertTrue("sweepTxThread must have been interrupted and joined",
+                    sweepInterrupts.get() >= 1 && !sweepTx.isAlive());
+            TestSupport.assertTrue("sweepTxThread reference must be cleared",
+                    TestSupport.getField(service, "sweepTxThread") == null);
+            TestSupport.assertTrue("Both registered sensors must be unregistered once on controlExecutor, got " + slowUnregisterCalls.get(),
+                    slowUnregisterCalls.get() == 2);
+            TestSupport.assertTrue("Sensor registration flags must be cleared",
+                    !((Boolean) TestSupport.getField(service, "presenceSensorRegistered"))
+                            && !((Boolean) TestSupport.getField(service, "barometerRegistered")));
+
+            System.out.println("PASS testOnDestroyNonBlockingWithBlockedSweepAndRegisteredSensors (onDestroy=" + wallMs + " ms)");
+        } finally {
+            releaseSweep.countDown();
+            sweepTx.join(2000);
+            ((ExecutorService) TestSupport.getField(service, "controlExecutor")).shutdownNow();
+        }
+    }
+
+    private static void testStopBridgeInternalUnregistersSensorsOnceAfterSignalingStop() throws Exception {
+        AudioBridgeService service = new AudioBridgeService();
+        SensorEventListener lightListener = (SensorEventListener) TestSupport.getField(service, "presenceLightListener");
+        SensorEventListener baroListener = (SensorEventListener) TestSupport.getField(service, "barometerListener");
+        AtomicInteger lightUnregisters = new AtomicInteger(0);
+        AtomicInteger baroUnregisters = new AtomicInteger(0);
+        AtomicBoolean runningWasFalseOnUnregister = new AtomicBoolean(true);
+
+        SensorManager trackingSensorManager = new SensorManager() {
+            @Override
+            public void unregisterListener(SensorEventListener listener) {
+                if (((AtomicBoolean) TestSupport.getField(service, "running")).get()) {
+                    runningWasFalseOnUnregister.set(false);
+                }
+                if (listener == lightListener) {
+                    lightUnregisters.incrementAndGet();
+                } else if (listener == baroListener) {
+                    baroUnregisters.incrementAndGet();
+                }
+                super.unregisterListener(listener);
+            }
+        };
+
+        TestSupport.setField(service, "sensorManager", trackingSensorManager);
+        TestSupport.setField(service, "presenceSensorRegistered", true);
+        TestSupport.setField(service, "barometerRegistered", true);
+        ((AtomicBoolean) TestSupport.getField(service, "running")).set(true);
+        TestSupport.setField(service, "currentMode", Mode.USB);
+
+        try {
+            Method stopInternal = AudioBridgeService.class.getDeclaredMethod("stopBridgeInternal");
+            stopInternal.setAccessible(true);
+            stopInternal.invoke(service);
+
+            TestSupport.assertTrue("Presence light listener must be unregistered exactly once, got " + lightUnregisters.get(),
+                    lightUnregisters.get() == 1);
+            TestSupport.assertTrue("Barometer listener must be unregistered exactly once, got " + baroUnregisters.get(),
+                    baroUnregisters.get() == 1);
+            TestSupport.assertTrue("Total SensorManager.unregisterListener calls must be 2, got " + trackingSensorManager.unregisterCalls,
+                    trackingSensorManager.unregisterCalls == 2);
+            TestSupport.assertTrue("signalStopNonBlocking() must clear running before SensorManager.unregisterListener runs",
+                    runningWasFalseOnUnregister.get());
+            TestSupport.assertTrue("Sensor registration flags must be cleared",
+                    !((Boolean) TestSupport.getField(service, "presenceSensorRegistered"))
+                            && !((Boolean) TestSupport.getField(service, "barometerRegistered")));
+
+            System.out.println("PASS testStopBridgeInternalUnregistersSensorsOnceAfterSignalingStop");
+        } finally {
             service.onDestroy();
             ((ExecutorService) TestSupport.getField(service, "controlExecutor")).awaitTermination(5, TimeUnit.SECONDS);
         }
