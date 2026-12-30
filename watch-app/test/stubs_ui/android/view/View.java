@@ -3,6 +3,7 @@ package android.view;
 import android.content.Context;
 import android.content.res.Configuration;
 import android.content.res.Resources;
+import android.graphics.Canvas;
 import android.graphics.drawable.Drawable;
 
 public class View {
@@ -83,6 +84,9 @@ public class View {
         return true;
     }
 
+    public void setWillNotDraw(boolean willNotDraw) {}
+    public void invalidate() {}
+    protected void onDraw(Canvas canvas) {}
     public void requestApplyInsets() {}
     protected void onAttachedToWindow() {}
     protected void onDetachedFromWindow() {}

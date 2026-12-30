@@ -743,13 +743,33 @@ public:
         return snap;
     }
 
-    bool startRoomSweepCalibration() {
-        if (!usbConnected_.load(std::memory_order_acquire)) {
-            return false;
+    RoomCalibrationFailure startRoomSweepCalibration() {
+        const RoomCalibrationFailure preflight = evaluateRoomCalibrationPreflight(
+            usbConnected_.load(std::memory_order_acquire), muted_.load(std::memory_order_acquire),
+            audio_.isRoomSweepCalibrationActive());
+        if (preflight != RoomCalibrationFailure::None) {
+            return preflight;
         }
         audio_.startRoomSweepCalibration();
-        return sendAcousticCmd(ACOUSTIC_CMD_START_RIR_SWEEP, 1u, 0u);
+        if (!sendAcousticCmd(ACOUSTIC_CMD_START_RIR_SWEEP, 1u, 0u)) {
+            audio_.cancelRoomSweepCalibration(RoomCalibrationFailure::SendFailed, false);
+            return RoomCalibrationFailure::SendFailed;
+        }
+        return RoomCalibrationFailure::None;
     }
+
+    bool cancelRoomSweepCalibration(RoomCalibrationFailure reason = RoomCalibrationFailure::Canceled,
+                                    bool notifyWatch = true) {
+        const bool wasActive = audio_.cancelRoomSweepCalibration(reason, true);
+        if (notifyWatch && usbConnected_.load(std::memory_order_acquire)) {
+            sendAcousticCmd(ACOUSTIC_CMD_CANCEL_RIR_SWEEP, ACOUSTIC_CANCEL_REASON_USER, 0u);
+        }
+        return wasActive;
+    }
+
+    bool pollRoomSweepTimeout() { return audio_.pollRoomSweepTimeout(); }
+
+    bool isRoomSweepCalibrationActive() const noexcept { return audio_.isRoomSweepCalibrationActive(); }
 
     bool sendDeskAlert(uint8_t kind, const std::string& utf8Label) {
         if (!isAnyTransportConnected()) {
@@ -1371,7 +1391,7 @@ private:
     static constexpr uint32_t kCoalesceVbCableRepair = 6;
     static constexpr uint32_t kCoalesceWatchAppProbe = 7;
     static constexpr uint32_t kCoalesceWatchAppInstall = 8;
-    static constexpr uint32_t kCoalesceUsbMetaProbe = 9;
+    static constexpr uint32_t kCoalesceUsbMetaProbe = 10;
 
     enum class WatchAppState : uint8_t { Unknown = 0, Installed = 1, Missing = 2 };
 
@@ -1439,6 +1459,12 @@ private:
         bool isMuted = (flags & FLAG_MUTED) != 0;
         if (muted_.exchange(isMuted) != isMuted) {
             audio_.resetNoiseSuppressor();
+            if (isMuted && audio_.isRoomSweepCalibrationActive()) {
+                audio_.cancelRoomSweepCalibration(RoomCalibrationFailure::WatchMuted, true);
+                if (usbConnected_.load(std::memory_order_acquire)) {
+                    sendAcousticCmd(ACOUSTIC_CMD_CANCEL_RIR_SWEEP, ACOUSTIC_CANCEL_REASON_MIC_MUTED, 0u);
+                }
+            }
             telemetryChanged = true;
         }
         if (telemetryChanged) {
@@ -1674,6 +1700,12 @@ private:
         }
         if (nextMuted) {
             audio_.setTelemetrySuppressed(true);
+            if (audio_.isRoomSweepCalibrationActive()) {
+                audio_.cancelRoomSweepCalibration(RoomCalibrationFailure::WatchMuted, true);
+                if (usbConnected_.load(std::memory_order_acquire)) {
+                    sendAcousticCmd(ACOUSTIC_CMD_CANCEL_RIR_SWEEP, ACOUSTIC_CANCEL_REASON_MIC_MUTED, 0u);
+                }
+            }
         }
         if (muted_.exchange(nextMuted) != nextMuted) {
             audio_.resetNoiseSuppressor();
@@ -2763,6 +2795,7 @@ private:
                 }
 
                 bool isMuted = updateWatchTelemetry(pkt.battery, pkt.flags);
+                audio_.pollRoomSweepTimeout();
 
                 handleWatchMicPacket(pkt.type, pkt.payload, pkt.payloadLen, pkt.srKhz, 48000u, false, isMuted);
             }
@@ -2784,6 +2817,7 @@ private:
                 micLevel_.store(0.0f);
                 micPeakDbfs_.store(kMicMeterFloorDbfs, std::memory_order_relaxed);
                 audio_.setTelemetrySuppressed(true);
+                audio_.cancelRoomSweepCalibration(RoomCalibrationFailure::Canceled, true);
                 audio_.clearMicBuffer();
                 audio_.resetDropoutStats();
                 resetTelemetryIfDisconnected();
@@ -3554,6 +3588,19 @@ private:
                     watchSensorLive_ = pkt;
                 }
                 sensorLiveSeq_.fetch_add(1, std::memory_order_release);
+            }
+        } else if (type == TYPE_ACOUSTIC_CMD && payload && payloadBytes >= ACOUSTIC_CMD_PAYLOAD_LEN) {
+            AcousticCmdPacket cmd{};
+            if (parseAcousticCmdPayload(payload, payloadBytes, cmd) && cmd.cmd == ACOUSTIC_CMD_CANCEL_RIR_SWEEP) {
+                RoomCalibrationFailure reason = RoomCalibrationFailure::Canceled;
+                if (cmd.arg0 == ACOUSTIC_CANCEL_REASON_MIC_MUTED) {
+                    reason = RoomCalibrationFailure::WatchMuted;
+                } else if (cmd.arg0 == ACOUSTIC_CANCEL_REASON_SPEAKER_MUTED) {
+                    reason = RoomCalibrationFailure::WatchSpeakerMuted;
+                } else if (cmd.arg0 == ACOUSTIC_CANCEL_REASON_NOT_USB) {
+                    reason = RoomCalibrationFailure::NotUsb;
+                }
+                audio_.cancelRoomSweepCalibration(reason, true);
             }
         }
     }
