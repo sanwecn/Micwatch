@@ -33,6 +33,7 @@ BarometerDoorDetectorTest
 AudioBridgeDspTest
 CrownControllerTest
 StartupStorageOffloadTest
+StreamControlReaderTest
 
 [ui_sources]
 src/com/nomi/watchmic/WatchStrings.java
