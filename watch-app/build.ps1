@@ -105,8 +105,13 @@ $UnalignedApk = Join-Path $BuildDir "app-unaligned.apk"
 if ($LASTEXITCODE -ne 0) { throw "aapt2 link failed" }
 
 Write-Host "[3/6] Compiling Java sources (JDK --release 8)..."
+$JavacXlint = "-Xlint:all,-options"
+$JavacLintHelp = (& javac --help-lint) -join "`n"
+if ($LASTEXITCODE -eq 0 -and $JavacLintHelp -match '\bthis-escape\b') {
+    $JavacXlint = "$JavacXlint,-this-escape"
+}
 $JavaFiles = @(Get-ChildItem -Path (Join-Path $Root "src"), $GenDir -Filter "*.java" -Recurse | ForEach-Object { $_.FullName })
-& javac --release 8 -encoding UTF-8 -classpath $AndroidJar -d $ClassesDir $JavaFiles
+& javac --release 8 -encoding UTF-8 $JavacXlint -Werror -classpath $AndroidJar -d $ClassesDir $JavaFiles
 if ($LASTEXITCODE -ne 0) { throw "javac failed" }
 
 Write-Host "[4/6] Converting bytecode to DEX with d8..."
