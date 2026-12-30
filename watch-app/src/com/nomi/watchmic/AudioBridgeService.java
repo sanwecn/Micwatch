@@ -41,6 +41,7 @@ import android.system.OsConstants;
 import android.system.StructPollfd;
 import android.util.Log;
 
+import java.io.BufferedInputStream;
 import java.io.Closeable;
 import java.io.DataInputStream;
 import java.io.FileDescriptor;
@@ -102,6 +103,8 @@ public class AudioBridgeService extends Service {
     static final float MIC_GAIN_MIN = 6.0f;
     static final float MIC_GAIN_MAX = 50.0f;
     static final long SPEAKER_VOLUME_CACHE_IDLE_REFRESH_MS = 5000L;
+    static final int CTRL_STREAM_BUFFER_BYTES = 1024;
+    static final int CTRL_PAYLOAD_SCRATCH_BYTES = 128;
 
     // 2049-entry (4 KiB) PCM16 tanh lookup table covering [-3.0f, 3.0f]
     private static final int TANH_LUT_SIZE = 2049;
@@ -1618,6 +1621,64 @@ public class AudioBridgeService extends Service {
         }
     }
 
+    void runStreamControlReaderLoop(
+            Closeable sockRef,
+            InputStream in,
+            int sampleRate,
+            int gen,
+            boolean allowKeySync,
+            AtomicBoolean sessionAlive,
+            long[] lastPeerRxMs) {
+        DataInputStream dis = new DataInputStream(new BufferedInputStream(in, CTRL_STREAM_BUFFER_BYTES));
+        byte[] payloadBuf = new byte[CTRL_PAYLOAD_SCRATCH_BYTES];
+        try {
+            while (isSessionActive(gen) && sessionAlive.get()) {
+                int b0 = dis.read();
+                if (b0 < 0) break;
+                if (b0 != Protocol.MAGIC_0) continue;
+                int b1 = dis.read();
+                if (b1 < 0) break;
+                if (b1 != Protocol.MAGIC_1) continue;
+                int type = dis.readUnsignedByte();
+                int flags = dis.readUnsignedByte();
+                dis.readUnsignedByte();
+                dis.readUnsignedByte();
+                int len = dis.readUnsignedShort();
+                if (len > 4096) break;
+                if (allowKeySync && type == Protocol.TYPE_KEY_SYNC && len == Protocol.WIFI_CRYPTO_KEY_LEN) {
+                    byte[] syncedKey = new byte[Protocol.WIFI_CRYPTO_KEY_LEN];
+                    dis.readFully(syncedKey);
+                    try {
+                        setWifiPsk(syncedKey);
+                    } finally {
+                        Arrays.fill(syncedKey, (byte) 0);
+                    }
+                } else if (type == Protocol.TYPE_DESK_ALERT
+                        && len >= Protocol.DESK_ALERT_HEADER_LEN
+                        && len <= payloadBuf.length) {
+                    dis.readFully(payloadBuf, 0, len);
+                    handleDeskAlertPayload(payloadBuf, 0, len);
+                } else if (type == Protocol.TYPE_ACOUSTIC_CMD
+                        && len >= Protocol.ACOUSTIC_CMD_PAYLOAD_LEN
+                        && len <= 64) {
+                    dis.readFully(payloadBuf, 0, len);
+                    handleAcousticCmdPayload(payloadBuf, 0, len, sampleRate == Protocol.SR_USB);
+                } else if (len > 0) {
+                    dis.skipBytes(len);
+                }
+                lastPeerRxMs[0] = clockElapsedMs();
+                if (type == Protocol.TYPE_CTRL) {
+                    handleControlFlags(flags);
+                }
+            }
+        } catch (IOException ignored) {
+        } finally {
+            // Peer closed or stream failed -> immediately terminate writer loop & close socket!
+            sessionAlive.set(false);
+            closeQuietly(sockRef);
+        }
+    }
+
     private void streamMicOverStreamSocket(
             final Closeable sockRef,
             InputStream in,
@@ -1630,53 +1691,10 @@ public class AudioBridgeService extends Service {
         final AtomicBoolean sessionAlive = new AtomicBoolean(true);
         final long[] lastPeerRxMs = new long[]{0L};
 
-        Thread ctrlReader = new Thread(() -> {
-            DataInputStream dis = new DataInputStream(in);
-            try {
-                while (isSessionActive(gen) && sessionAlive.get()) {
-                    int b0 = dis.read();
-                    if (b0 < 0) break;
-                    if (b0 != Protocol.MAGIC_0) continue;
-                    int b1 = dis.read();
-                    if (b1 < 0) break;
-                    if (b1 != Protocol.MAGIC_1) continue;
-                    int type = dis.readUnsignedByte();
-                    int flags = dis.readUnsignedByte();
-                    dis.readUnsignedByte();
-                    dis.readUnsignedByte();
-                    int len = dis.readUnsignedShort();
-                    if (len > 4096) break;
-                    if (allowKeySync && type == Protocol.TYPE_KEY_SYNC && len == Protocol.WIFI_CRYPTO_KEY_LEN) {
-                        byte[] syncedKey = new byte[Protocol.WIFI_CRYPTO_KEY_LEN];
-                        dis.readFully(syncedKey);
-                        try {
-                            setWifiPsk(syncedKey);
-                        } finally {
-                            Arrays.fill(syncedKey, (byte) 0);
-                        }
-                    } else if (type == Protocol.TYPE_DESK_ALERT && len >= Protocol.DESK_ALERT_HEADER_LEN && len <= 128) {
-                        byte[] alertBuf = new byte[len];
-                        dis.readFully(alertBuf);
-                        handleDeskAlertPayload(alertBuf, 0, len);
-                    } else if (type == Protocol.TYPE_ACOUSTIC_CMD && len >= Protocol.ACOUSTIC_CMD_PAYLOAD_LEN && len <= 64) {
-                        byte[] cmdBuf = new byte[len];
-                        dis.readFully(cmdBuf);
-                        handleAcousticCmdPayload(cmdBuf, 0, len, sampleRate == Protocol.SR_USB);
-                    } else if (len > 0) {
-                        dis.skipBytes(len);
-                    }
-                    lastPeerRxMs[0] = clockElapsedMs();
-                    if (type == Protocol.TYPE_CTRL) {
-                        handleControlFlags(flags);
-                    }
-                }
-            } catch (IOException ignored) {
-            } finally {
-                // Peer closed or stream failed -> immediately terminate writer loop & close socket!
-                sessionAlive.set(false);
-                closeQuietly(sockRef);
-            }
-        }, "NomiCtrlRead");
+        Thread ctrlReader = new Thread(
+                () -> runStreamControlReaderLoop(
+                        sockRef, in, sampleRate, gen, allowKeySync, sessionAlive, lastPeerRxMs),
+                "NomiCtrlRead");
         ctrlReader.start();
 
         int samples = Protocol.frameSamples(sampleRate, frameMs);
