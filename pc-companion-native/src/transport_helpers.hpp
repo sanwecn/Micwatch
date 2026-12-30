@@ -107,6 +107,44 @@ inline void transportSetSocketTimeouts(TransportSocket s, int timeoutMs) {
 #endif
 }
 
+enum class ConnectWaitStatus {
+    Connected,
+    TimedOut,
+    Failed,
+};
+
+inline ConnectWaitStatus transportWaitSocketConnectSlice(TransportSocket s, uint64_t sliceMs) {
+    if (s == kInvalidTransportSocket) return ConnectWaitStatus::Failed;
+#ifndef _WIN32
+    if (s < 0 || s >= FD_SETSIZE) return ConnectWaitStatus::Failed;
+#endif
+
+    fd_set wfds;
+    fd_set efds;
+    FD_ZERO(&wfds);
+    FD_ZERO(&efds);
+    FD_SET(s, &wfds);
+    FD_SET(s, &efds);
+
+    timeval tv{};
+    tv.tv_sec = static_cast<long>(sliceMs / 1000ULL);
+    tv.tv_usec = static_cast<long>((sliceMs % 1000ULL) * 1000ULL);
+
+#ifdef _WIN32
+    int sel = select(0, nullptr, &wfds, &efds, &tv);
+#else
+    int sel = select(static_cast<int>(s) + 1, nullptr, &wfds, &efds, &tv);
+#endif
+    if (sel < 0) return ConnectWaitStatus::Failed;
+    if (sel == 0) return ConnectWaitStatus::TimedOut;
+
+    int soErr = 0;
+    if (FD_ISSET(s, &wfds) && !FD_ISSET(s, &efds) && transportGetSocketError(s, soErr) && soErr == 0) {
+        return ConnectWaitStatus::Connected;
+    }
+    return ConnectWaitStatus::Failed;
+}
+
 /**
  * Thread-safe TTL + generation-invalidated cache for subnet broadcast targets,
  * keyed by active bindIp. Avoids repeated GetAdaptersAddresses() calls during

@@ -99,7 +99,8 @@ public final class WifiPairingView extends WatchOverlayView {
             rowLayout.setGravity(Gravity.CENTER);
             for (int col = 0; col < 3; col++) {
                 final int idx = row * 3 + col;
-                TextView keyBtn = buildKeyButton(context, KEY_LABELS[idx], idx);
+                TextView keyBtn = buildButton(
+                        context, KEY_LABELS[idx], idx, FG_PRIMARY, 13f, KEY_MIN_HEIGHT_DP, 2f);
                 LayoutParams keyLp = new LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f);
                 if (col < 2) {
                     keyLp.rightMargin = keyGap;
@@ -118,14 +119,18 @@ public final class WifiPairingView extends WatchOverlayView {
         actionRow.setOrientation(HORIZONTAL);
         actionRow.setGravity(Gravity.CENTER);
 
-        TextView usbBtn = buildSecondaryButton(context, WatchStrings.pairingBtnUsb(), FOCUS_BTN_USB);
+        TextView usbBtn = buildButton(
+                context, WatchStrings.pairingBtnUsb(), FOCUS_BTN_USB,
+                FG_SUB, 10.5f, SECONDARY_BTN_MIN_HEIGHT_DP, 4f);
         LayoutParams usbLp = new LayoutParams(0, LayoutParams.WRAP_CONTENT, 1.3f);
         usbLp.rightMargin = keyGap;
         actionRow.addView(usbBtn, usbLp);
         focusTargets[FOCUS_BTN_USB] = usbBtn;
         focusRows[FOCUS_BTN_USB] = actionRow;
 
-        TextView backBtn = buildSecondaryButton(context, WatchStrings.pairingBtnBack(), FOCUS_BTN_BACK);
+        TextView backBtn = buildButton(
+                context, WatchStrings.pairingBtnBack(), FOCUS_BTN_BACK,
+                FG_SUB, 10.5f, SECONDARY_BTN_MIN_HEIGHT_DP, 4f);
         LayoutParams backLp = new LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f);
         actionRow.addView(backBtn, backLp);
         focusTargets[FOCUS_BTN_BACK] = backBtn;
@@ -139,46 +144,27 @@ public final class WifiPairingView extends WatchOverlayView {
         updateFocusStyles();
     }
 
-    private TextView buildKeyButton(Context context, String label, final int index) {
+    private TextView buildButton(
+            Context context,
+            String label,
+            final int index,
+            int textColor,
+            float textSizeSp,
+            float minHeightDp,
+            float horizPadDp) {
         TextView btn = new TextView(context);
         btn.setText(label);
-        btn.setTextColor(FG_PRIMARY);
-        btn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
+        btn.setTextColor(textColor);
+        btn.setTextSize(TypedValue.COMPLEX_UNIT_SP, textSizeSp);
         btn.setTypeface(Typeface.DEFAULT_BOLD);
         btn.setGravity(Gravity.CENTER);
         btn.setSingleLine(true);
-        int minH = dp(KEY_MIN_HEIGHT_DP);
+        int minH = dp(minHeightDp);
         btn.setMinHeight(minH);
         btn.setMinimumHeight(minH);
-        btn.setPadding(dp(2f), dp(4f), dp(2f), dp(4f));
-        btn.setClickable(true);
-        btn.setOnClickListener(new OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                if (index != focusedIndex) {
-                    int prev = focusedIndex;
-                    focusedIndex = index;
-                    updateFocusStyle(prev);
-                    updateFocusStyle(index);
-                }
-                handleAction(index);
-            }
-        });
-        return btn;
-    }
-
-    private TextView buildSecondaryButton(Context context, String label, final int index) {
-        TextView btn = new TextView(context);
-        btn.setText(label);
-        btn.setTextColor(FG_SUB);
-        btn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
-        btn.setTypeface(Typeface.DEFAULT_BOLD);
-        btn.setGravity(Gravity.CENTER);
-        btn.setSingleLine(true);
-        int minH = dp(SECONDARY_BTN_MIN_HEIGHT_DP);
-        btn.setMinHeight(minH);
-        btn.setMinimumHeight(minH);
-        btn.setPadding(dp(4f), dp(4f), dp(4f), dp(4f));
+        int padH = dp(horizPadDp);
+        int padV = dp(4f);
+        btn.setPadding(padH, padV, padH, padV);
         btn.setClickable(true);
         btn.setOnClickListener(new OnClickListener() {
             @Override

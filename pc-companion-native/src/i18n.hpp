@@ -80,7 +80,6 @@ enum class StrId : size_t {
 
     // Status & transport labels
     StatusDisconnected,
-    StatusConnected,
     StatusWaitingForWatch,
     StatusWatchConnected,
     StatusUsbWired,
@@ -166,8 +165,6 @@ enum class StrId : size_t {
     DiagExportFailed,
 
     // Header & meters
-    HeaderSubBattFmt,
-    HeaderSubNoBattFmt,
     MeterWatchMic,
     MeterSpeakerOut,
 
@@ -377,7 +374,6 @@ inline constexpr StrEntry kStrTable[static_cast<size_t>(StrId::Count)] = {
 
     // Status & transport labels
     {L"Disconnected", L"未连接"},
-    {L"Connected", L"已连接"},
     {L"Waiting for watch...", L"等待手表连接..."},
     {L"Watch connected", L"已连接手表"},
     {L"USB Wired", L"USB 有线"},
@@ -470,8 +466,6 @@ inline constexpr StrEntry kStrTable[static_cast<size_t>(StrId::Count)] = {
     {L"Failed to export diagnostic report. Check permissions and retry.", L"导出诊断报告失败，请检查权限或重试。"},
 
     // Header & meters
-    {L"Buf %.1f ms · Drop %u | Batt %d%% | %s", L"缓冲 %.1f ms · 丢帧 %u | 电量 %d%% | %s"},
-    {L"Buf %.1f ms · Drop %u | Batt -- | %s", L"缓冲 %.1f ms · 丢帧 %u | 电量 -- | %s"},
     {L"Watch", L"手表麦"},
     {L"Spk", L"外放流"},
 

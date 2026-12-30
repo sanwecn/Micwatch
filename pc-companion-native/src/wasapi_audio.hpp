@@ -550,11 +550,6 @@ public:
         sweepCalibrator_.start(srcSampleRate_.load(std::memory_order_relaxed));
     }
 
-    void cancelRoomSweepCalibration() {
-        std::lock_guard<std::mutex> pushLock(pushMtx_);
-        sweepCalibrator_.cancel();
-    }
-
     void resetDropoutStats() {
         std::lock_guard<std::mutex> lk(telemetryMtx_);
         dropoutTracker_.reset(ring_.overflowDrops(), resampler_.underruns());

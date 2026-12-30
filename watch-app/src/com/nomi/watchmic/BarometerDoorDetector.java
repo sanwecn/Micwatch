@@ -104,10 +104,6 @@ public final class BarometerDoorDetector {
         return baselinePa;
     }
 
-    public synchronized double getNoiseMadPa() {
-        return noiseMadPa;
-    }
-
     public synchronized double getCurrentThresholdPa() {
         return Math.max(minThresholdPa, noiseMadPa * snrMultiplier);
     }

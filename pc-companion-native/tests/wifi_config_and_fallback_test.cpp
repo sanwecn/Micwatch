@@ -69,15 +69,9 @@ void testBindAdapterSelection() {
 }
 
 void testDynamicUplinkPortFallbackAndUnicastDiscovery() {
-    nomi::TransportSocket blocker = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-    assert(blocker != nomi::kInvalidTransportSocket);
     sockaddr_in blockerAddr{};
-    blockerAddr.sin_family = AF_INET;
-    blockerAddr.sin_port = htons(0);
-    inet_pton(AF_INET, "127.0.0.1", &blockerAddr.sin_addr);
-    assert(bind(blocker, reinterpret_cast<sockaddr*>(&blockerAddr), sizeof(blockerAddr)) == 0);
-    socklen_t blockerLen = sizeof(blockerAddr);
-    assert(getsockname(blocker, reinterpret_cast<sockaddr*>(&blockerAddr), &blockerLen) == 0);
+    nomi::TransportSocket blocker = nomi::test::bindLoopbackUdpSocket(blockerAddr);
+    assert(blocker != nomi::kInvalidTransportSocket);
     uint16_t occupiedPort = ntohs(blockerAddr.sin_port);
     assert(occupiedPort >= 1024);
 
@@ -96,15 +90,9 @@ void testDynamicUplinkPortFallbackAndUnicastDiscovery() {
     uint16_t fallbackPort = ntohs(uplinkAddr.sin_port);
     assert(fallbackPort >= 1024 && fallbackPort != occupiedPort);
 
-    nomi::TransportSocket watchDisc = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-    assert(watchDisc != nomi::kInvalidTransportSocket);
     sockaddr_in watchDiscAddr{};
-    watchDiscAddr.sin_family = AF_INET;
-    watchDiscAddr.sin_port = htons(0);
-    inet_pton(AF_INET, "127.0.0.1", &watchDiscAddr.sin_addr);
-    assert(bind(watchDisc, reinterpret_cast<sockaddr*>(&watchDiscAddr), sizeof(watchDiscAddr)) == 0);
-    socklen_t watchDiscLen = sizeof(watchDiscAddr);
-    assert(getsockname(watchDisc, reinterpret_cast<sockaddr*>(&watchDiscAddr), &watchDiscLen) == 0);
+    nomi::TransportSocket watchDisc = nomi::test::bindLoopbackUdpSocket(watchDiscAddr);
+    assert(watchDisc != nomi::kInvalidTransportSocket);
 
     std::string pcHello = std::string(nomi::DISCOVER_PC_PREFIX) + std::to_string(fallbackPort) + ":" +
                           std::to_string(nomi::UDP_DOWNLINK_PORT);

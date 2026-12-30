@@ -105,11 +105,6 @@ public:
         }
     }
 
-    bool isInFlight() const {
-        std::lock_guard<std::mutex> lk(mtx_);
-        return status_.inFlight;
-    }
-
     WifiKeyOpStatus getStatus() const {
         std::lock_guard<std::mutex> lk(mtx_);
         return status_;

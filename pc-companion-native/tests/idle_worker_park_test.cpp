@@ -349,15 +349,9 @@ void testEventDrivenAdbWatchdog() {
 // 4. Wi-Fi uplink event-driven wait with real loopback UDP socket
 // ---------------------------------------------------------------------------
 void testWifiEventDrivenUdpWait() {
-    nomi::TransportSocket rxSock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-    assert(rxSock != nomi::kInvalidTransportSocket);
     sockaddr_in bindAddr{};
-    bindAddr.sin_family = AF_INET;
-    bindAddr.sin_port = htons(0);
-    inet_pton(AF_INET, "127.0.0.1", &bindAddr.sin_addr);
-    assert(bind(rxSock, reinterpret_cast<sockaddr*>(&bindAddr), sizeof(bindAddr)) == 0);
-    socklen_t bindLen = sizeof(bindAddr);
-    assert(getsockname(rxSock, reinterpret_cast<sockaddr*>(&bindAddr), &bindLen) == 0);
+    nomi::TransportSocket rxSock = nomi::test::bindLoopbackUdpSocket(bindAddr);
+    assert(rxSock != nomi::kInvalidTransportSocket);
 
     std::atomic<bool> running{true};
     std::atomic<nomi::ModePref> mode{nomi::ModePref::Usb}; // Wi-Fi disallowed initially
