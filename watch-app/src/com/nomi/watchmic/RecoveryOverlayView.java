@@ -120,7 +120,7 @@ public final class RecoveryOverlayView extends WatchOverlayView {
         btn.setGravity(Gravity.CENTER);
         btn.setSingleLine(true);
         btn.setEllipsize(TextUtils.TruncateAt.END);
-        int minH = dp(MIN_TOUCH_TARGET_DP);
+        int minH = dp(40f);
         btn.setMinHeight(minH);
         btn.setMinimumHeight(minH);
         btn.setPadding(dp(8f), dp(7f), dp(8f), dp(7f));

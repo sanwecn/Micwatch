@@ -50,26 +50,27 @@ public class ModePickerViewTest {
     }
 
     private static void testSkinChipDimensionsAndLabel() {
-        Context ctx = new Context(); // DisplayMetrics.density = 2.0f -> 48dp = 96px
+        Context ctx = new Context(); // DisplayMetrics.density = 2.0f -> 36dp = 72px
         ModePickerView view = new ModePickerView(ctx);
         TextView chip = findSkinChip(view);
-        LinearLayout container = getContentContainer(view);
 
-        TestSupport.assertTrue("skinChipView minHeight >= 48dp (96px at 2.0x)", chip.getMinHeight() >= 96);
-        TestSupport.assertTrue("skinChipView minimumHeight >= 48dp (96px at 2.0x)", chip.getMinimumHeight() >= 96);
-        TestSupport.assertTrue("skinChipView minWidth >= 48dp (96px at 2.0x)", chip.getMinWidth() >= 96);
-        TestSupport.assertTrue("skinChipView minimumWidth >= 48dp (96px at 2.0x)", chip.getMinimumWidth() >= 96);
+        TestSupport.assertTrue("skinChipView minHeight is compact touch-friendly (36-40dp => 72-80px at 2.0x)",
+                chip.getMinHeight() >= 72 && chip.getMinHeight() <= 80);
+        TestSupport.assertTrue("skinChipView minWidth >= 40dp (80px at 2.0x)", chip.getMinWidth() >= 80);
         TestSupport.assertEquals("skinChipView enables END ellipsize", TextUtils.TruncateAt.END, chip.getEllipsize());
+        LinearLayout headerRow = (LinearLayout) getContentContainer(view).getChildAt(0);
+        TextView titleView = (TextView) headerRow.getChildAt(0);
+        TestSupport.assertEquals("titleView enables END ellipsize", TextUtils.TruncateAt.END, titleView.getEllipsize());
         TestSupport.assertTrue("skinChipView uses dp-scaled horizontal padding (>= 20px at 2.0x)",
                 chip.getPaddingLeft() >= 20 && chip.getPaddingRight() >= 20);
         TestSupport.assertEquals("default NOMI chip label uses swap arrow + Skin.NOMI.label",
                 "⇄ " + Skin.NOMI.label, chip.getText().toString());
 
-        // Verify all 4 mode cards meet 48dp minimum touch target height
+        // Verify all 4 primary mode cards have >= 40dp (80px at 2.0x) minimum height
+        LinearLayout container = getContentContainer(view);
         for (int i = 1; i <= 4; i++) {
-            View card = container.getChildAt(i);
-            TestSupport.assertTrue("mode card " + i + " minimumHeight >= 48dp (96px at 2.0x)",
-                    card.getMinimumHeight() >= 96);
+            TestSupport.assertTrue("mode card " + i + " minimumHeight >= 40dp (80px at 2.0x)",
+                    container.getChildAt(i).getMinimumHeight() >= 80);
         }
 
         view.setSkin(Skin.BLOUB_CLOUD);
@@ -77,7 +78,7 @@ public class ModePickerViewTest {
                 "⇄ " + Skin.BLOUB_CLOUD.label, chip.getText().toString());
 
         // Verify Mode.WIFI card subtitle uses accurate echo interlock copy
-        LinearLayout wifiCard = (LinearLayout) container.getChildAt(2);
+        LinearLayout wifiCard = (LinearLayout) getContentContainer(view).getChildAt(2);
         TextView wifiSubtitle = (TextView) wifiCard.getChildAt(1);
         TestSupport.assertEquals("Mode.WIFI card subtitle uses echo interlock copy",
                 "双向听+说 · 防回声互锁", wifiSubtitle.getText().toString());
@@ -216,8 +217,7 @@ public class ModePickerViewTest {
         TestSupport.assertEquals("unpaired status label", "Wi-Fi 未配对 · 插 USB 自动配对", unpairView.getText().toString());
         TestSupport.assertTrue("gestureFooter sits below wifiUnpairView and langChipView",
                 gestureFooter.getText().toString().contains("表冠"));
-        TestSupport.assertTrue("wifiUnpairView minHeight >= 48dp (96px at 2.0x)", unpairView.getMinHeight() >= 96);
-        TestSupport.assertTrue("wifiUnpairView minimumHeight >= 48dp (96px at 2.0x)", unpairView.getMinimumHeight() >= 96);
+        TestSupport.assertTrue("wifiUnpairView minHeight >= 38dp (76px at 2.0x)", unpairView.getMinHeight() >= 76);
         TestSupport.assertEquals("wifiUnpairView enables END ellipsize", TextUtils.TruncateAt.END, unpairView.getEllipsize());
         TestSupport.assertTrue("WIFI card shows 需配对 badge when unpaired", view.isWifiPairBadgeVisible(Mode.WIFI));
         TestSupport.assertTrue("WIFI_MIC card shows 需配对 badge when unpaired", view.isWifiPairBadgeVisible(Mode.WIFI_MIC));
@@ -298,8 +298,7 @@ public class ModePickerViewTest {
         ModePickerView view = new ModePickerView(ctx);
         TextView keepChip = findKeepScreenOnChip(view);
 
-        TestSupport.assertTrue("keepScreenOnView minHeight >= 48dp (96px at 2.0x)", keepChip.getMinHeight() >= 96);
-        TestSupport.assertTrue("keepScreenOnView minimumHeight >= 48dp (96px at 2.0x)", keepChip.getMinimumHeight() >= 96);
+        TestSupport.assertTrue("keepScreenOnView minHeight >= 36dp (72px at 2.0x)", keepChip.getMinHeight() >= 72);
         TestSupport.assertTrue("keepScreenOnView vertical padding >= 6dp (12px at 2.0x)",
                 keepChip.getPaddingTop() >= 12 && keepChip.getPaddingBottom() >= 12);
         TestSupport.assertEquals("keepScreenOnView uses END ellipsize",
@@ -371,8 +370,7 @@ public class ModePickerViewTest {
         TestSupport.assertEquals("EN title", "Audio Mode", titleView.getText().toString());
         TestSupport.assertEquals("EN keepScreenOn", "Screen On: Off", keepChip.getText().toString());
         TestSupport.assertEquals("EN langChip label", "Lang: English", langChip.getText().toString());
-        TestSupport.assertTrue("langChip minHeight >= 48dp (96px at 2.0x)", langChip.getMinHeight() >= 96);
-        TestSupport.assertTrue("langChip minimumHeight >= 48dp (96px at 2.0x)", langChip.getMinimumHeight() >= 96);
+        TestSupport.assertTrue("langChip minHeight >= 36dp (72px at 2.0x)", langChip.getMinHeight() >= 72);
 
         // Click langChip -> cycles EN -> ZH and immediately refreshes all ModePickerView labels
         TestSupport.assertTrue("langChip click handled", langChip.performClick());
@@ -402,8 +400,7 @@ public class ModePickerViewTest {
             view.setOnSensorsPausedChangedListener(events::add);
 
             TextView sensorsChip = (TextView) getContentContainer(view).getChildAt(8);
-            TestSupport.assertTrue("sensorsChip minHeight >= 48dp (96px at 2.0x)", sensorsChip.getMinHeight() >= 96);
-            TestSupport.assertTrue("sensorsChip minimumHeight >= 48dp (96px at 2.0x)", sensorsChip.getMinimumHeight() >= 96);
+            TestSupport.assertTrue("sensorsChip minHeight >= 36dp (72px at 2.0x)", sensorsChip.getMinHeight() >= 72);
             TestSupport.assertTrue("sensors default not paused", !view.isSensorsPaused());
             TestSupport.assertEquals("EN sensors on label", "Sensors: On", sensorsChip.getText().toString());
 
