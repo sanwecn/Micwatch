@@ -548,13 +548,7 @@ public class ModePickerView extends WatchOverlayView {
 
     public void setWifiPaired(boolean paired, String keyIdHex) {
         this.wifiPaired = paired;
-        if (paired && keyIdHex != null && keyIdHex.length() > 8) {
-            this.wifiKeyIdShort = keyIdHex.substring(0, 8);
-        } else if (paired && keyIdHex != null) {
-            this.wifiKeyIdShort = keyIdHex;
-        } else {
-            this.wifiKeyIdShort = "";
-        }
+        this.wifiKeyIdShort = paired ? WatchStrings.shortKeyId(keyIdHex) : "";
         if (!paired) {
             pairedPcs.clear();
             pinnedWifiPcId = "";

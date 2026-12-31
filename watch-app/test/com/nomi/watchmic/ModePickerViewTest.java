@@ -271,6 +271,17 @@ public class ModePickerViewTest {
         view.setWifiPaired(false, "");
         TestSupport.assertEquals("unpairing clamps focus away from FOCUS_WIFI_UNPAIR",
                 ModePickerView.FOCUS_KEEP_SCREEN_ON, view.getFocusedIndex());
+
+        // Long keyIdHex is truncated to 8 characters in the unpair chip label
+        view.setWifiPaired(true, "630DCD29AABBCCDD");
+        TestSupport.assertEquals("long keyIdHex truncated to 8 chars in paired label",
+                "Wi-Fi 密钥 630DCD29 · 取消配对", unpairView.getText().toString());
+        view.setWifiPaired(true, "AB12");
+        TestSupport.assertEquals("short keyIdHex preserved in paired label",
+                "Wi-Fi 密钥 AB12 · 取消配对", unpairView.getText().toString());
+        view.setWifiPaired(true, null);
+        TestSupport.assertEquals("null keyIdHex omits key suffix in paired label",
+                "Wi-Fi 密钥 · 取消配对", unpairView.getText().toString());
     }
 
     private static void testMultiPcSwitcherAddPcAndScopedForget() {

@@ -144,18 +144,6 @@ private:
     std::atomic<uint32_t> overflowDrops_{0};
 };
 
-inline uint32_t parseIpv4NetworkOrder(const std::string& ip) {
-    if (ip.empty()) return 0;
-    in_addr addr{};
-    if (inet_pton(AF_INET, ip.c_str(), &addr) != 1) {
-        return 0;
-    }
-    uint32_t netOrder = 0;
-    static_assert(sizeof(addr) >= sizeof(netOrder), "in_addr must hold 32-bit IPv4 address");
-    std::memcpy(&netOrder, &addr, sizeof(netOrder));
-    return netOrder;
-}
-
 inline bool fillIpv4Sockaddr(uint32_t ipv4NetOrder, uint16_t port, sockaddr_in& dstOut) {
     if (ipv4NetOrder == 0u || ipv4NetOrder == static_cast<uint32_t>(INADDR_NONE)) return false;
     sockaddr_in dst{};
@@ -165,29 +153,6 @@ inline bool fillIpv4Sockaddr(uint32_t ipv4NetOrder, uint16_t port, sockaddr_in& 
     dstOut = dst;
     return true;
 }
-
-/**
- * Lock-free cached IPv4 peer address in network byte order (0 = unset/invalid).
- */
-class AtomicIpv4Peer {
-public:
-    bool updateFromString(const std::string& ip) {
-        const uint32_t parsed = parseIpv4NetworkOrder(ip);
-        ipv4Net_.store(parsed, std::memory_order_release);
-        return parsed != 0;
-    }
-
-    void clear() { ipv4Net_.store(0, std::memory_order_release); }
-
-    uint32_t load() const { return ipv4Net_.load(std::memory_order_acquire); }
-
-    bool fillSockaddr(uint16_t port, sockaddr_in& dstOut) const {
-        return fillIpv4Sockaddr(ipv4Net_.load(std::memory_order_acquire), port, dstOut);
-    }
-
-private:
-    std::atomic<uint32_t> ipv4Net_{0};
-};
 
 /**
  * Enforces the 0.0045 RMS threshold, 220 ms speaker meter decay, and 350 ms heartbeat

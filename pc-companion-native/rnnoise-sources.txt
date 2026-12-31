@@ -1,0 +1,9 @@
+# Shared RNNoise C99 source manifest.
+# Consumed by pc-companion-native/build.ps1, pc-companion-native/test.sh, and pc-companion-native/test.ps1.
+# Filenames are relative to pc-companion-native/third_party/rnnoise/src/.
+celt_lpc.c
+denoise.c
+kiss_fft.c
+pitch.c
+rnn.c
+rnn_data.c

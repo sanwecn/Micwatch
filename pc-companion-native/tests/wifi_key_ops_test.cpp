@@ -190,7 +190,7 @@ void testSplitMutexNonBlockingAudioReadersDuringSlowDpapiWrite() {
     std::atomic<bool> insidePersist{false};
     std::atomic<bool> allowPersistFinish{false};
 
-    // Start slow DPAPI write in persistAndSwapWifiKey (used by setWifiPsk / rotateWifiKey / unpairWifi)
+    // Start slow DPAPI write in persistAndSwapWifiKey (used by setWifiPairingCode / rotateWifiKey / unpairWifi)
     const auto newKey = makeKey(0x42);
     std::wstring fp = nomi::wifiPskFingerprintWide(newKey);
 

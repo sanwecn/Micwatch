@@ -62,6 +62,7 @@ public class AudioBridgeServiceTeardownTest {
         testMainThreadStopAndDestroyCloseImmediatelyWithoutCrossSessionRace();
         testUsbPeerPreemptionStopsRecorderAndBoundsJoin();
         testOnDestroyUnregistersSensorsAndTerminatesSensorHandlerThread();
+        testAcousticSweepStopThreadDetachmentAndFlags();
         System.out.println("ALL TESTS PASSED");
     }
 
@@ -1097,6 +1098,168 @@ public class AudioBridgeServiceTeardownTest {
                 exec.awaitTermination(5, TimeUnit.SECONDS);
             }
         }
+    }
+
+    private static void testAcousticSweepStopThreadDetachmentAndFlags() throws Exception {
+        Method signalStop = AudioBridgeService.class.getDeclaredMethod("signalAcousticEmittersStopNonBlocking");
+        signalStop.setAccessible(true);
+        Method detachSweep = AudioBridgeService.class.getDeclaredMethod("detachSweepTxThread");
+        detachSweep.setAccessible(true);
+
+        // 1. signalAcousticEmittersStopNonBlocking must leave sweepTxThread attached for detachSweepTxThread()
+        AudioBridgeService stopSvc = new AudioBridgeService();
+        CountDownLatch stopStarted = new CountDownLatch(1);
+        CountDownLatch stopRelease = new CountDownLatch(1);
+        AtomicInteger stopInterrupts = new AtomicInteger(0);
+        Thread stopSweepThread = spawnUninterruptibleBlockedThread(
+                "sweep-stop-nonblocking", stopStarted, stopRelease, stopInterrupts);
+        TestSupport.assertTrue("Blocked sweep thread should start for signalStop",
+                stopStarted.await(2, TimeUnit.SECONDS));
+
+        AtomicInteger stopTrackStops = new AtomicInteger(0);
+        AudioTrack stopTrack = new AudioTrack() {
+            @Override
+            public void stop() {
+                stopTrackStops.incrementAndGet();
+            }
+        };
+        List<Boolean> stopCalibEvents = new ArrayList<>();
+        stopSvc.setCallback(new AudioBridgeService.BridgeCallback() {
+            @Override
+            public void onConnectionChanged(boolean connected) {}
+
+            @Override
+            public void onAudioLevel(float level) {}
+
+            @Override
+            public void onMuteChanged(boolean muted) {}
+
+            @Override
+            public void onRoomCalibrationChanged(boolean active, float progress01) {
+                stopCalibEvents.add(active);
+            }
+        });
+
+        try {
+            TestSupport.setField(stopSvc, "acousticSweepRunning", true);
+            TestSupport.setField(stopSvc, "preferUnprocessedMic", true);
+            ((AtomicBoolean) TestSupport.getField(stopSvc, "requestRecorderReopen")).set(true);
+            ((AtomicInteger) TestSupport.getField(stopSvc, "pendingAcousticCancelReason"))
+                    .set(Protocol.ACOUSTIC_CANCEL_REASON_USER);
+            TestSupport.setField(stopSvc, "sweepTxTrack", stopTrack);
+            TestSupport.setField(stopSvc, "sweepTxThread", stopSweepThread);
+
+            signalStop.invoke(stopSvc);
+
+            TestSupport.assertTrue("signalAcousticEmittersStopNonBlocking must clear acousticSweepRunning",
+                    !((Boolean) TestSupport.getField(stopSvc, "acousticSweepRunning")));
+            TestSupport.assertTrue("signalAcousticEmittersStopNonBlocking must clear preferUnprocessedMic",
+                    !((Boolean) TestSupport.getField(stopSvc, "preferUnprocessedMic")));
+            TestSupport.assertTrue("signalAcousticEmittersStopNonBlocking must clear requestRecorderReopen",
+                    !((AtomicBoolean) TestSupport.getField(stopSvc, "requestRecorderReopen")).get());
+            TestSupport.assertEquals("signalAcousticEmittersStopNonBlocking must reset pendingAcousticCancelReason",
+                    -1, ((AtomicInteger) TestSupport.getField(stopSvc, "pendingAcousticCancelReason")).get());
+            TestSupport.assertTrue("signalAcousticEmittersStopNonBlocking must stop and detach sweepTxTrack",
+                    stopTrackStops.get() == 1 && TestSupport.getField(stopSvc, "sweepTxTrack") == null);
+            TestSupport.assertTrue("signalAcousticEmittersStopNonBlocking must keep sweepTxThread attached",
+                    TestSupport.getField(stopSvc, "sweepTxThread") == stopSweepThread);
+            TestSupport.assertTrue("signalAcousticEmittersStopNonBlocking must notify calibration ended",
+                    stopCalibEvents.size() == 1 && !stopCalibEvents.get(0));
+
+            Thread detached = (Thread) detachSweep.invoke(stopSvc);
+            TestSupport.assertTrue("detachSweepTxThread must return the attached sweepTxThread",
+                    detached == stopSweepThread);
+            TestSupport.assertTrue("detachSweepTxThread must clear sweepTxThread",
+                    TestSupport.getField(stopSvc, "sweepTxThread") == null);
+        } finally {
+            stopRelease.countDown();
+            stopSweepThread.join(2000);
+            TestSupport.assertTrue("signalAcousticEmittersStopNonBlocking must interrupt sweepTxThread",
+                    stopInterrupts.get() >= 1);
+            stopSvc.onDestroy();
+            ((ExecutorService) TestSupport.getField(stopSvc, "controlExecutor")).awaitTermination(5, TimeUnit.SECONDS);
+        }
+
+        // 2. cancelAcousticSweepCalibration must detach sweepTxThread immediately and set cancel reason before notify
+        AudioBridgeService cancelSvc = new AudioBridgeService();
+        CountDownLatch cancelStarted = new CountDownLatch(1);
+        CountDownLatch cancelRelease = new CountDownLatch(1);
+        AtomicInteger cancelInterrupts = new AtomicInteger(0);
+        Thread cancelSweepThread = spawnUninterruptibleBlockedThread(
+                "sweep-cancel", cancelStarted, cancelRelease, cancelInterrupts);
+        TestSupport.assertTrue("Blocked sweep thread should start for cancel",
+                cancelStarted.await(2, TimeUnit.SECONDS));
+
+        AtomicInteger cancelTrackStops = new AtomicInteger(0);
+        AudioTrack cancelTrack = new AudioTrack() {
+            @Override
+            public void stop() {
+                cancelTrackStops.incrementAndGet();
+            }
+        };
+        List<Boolean> cancelCalibEvents = new ArrayList<>();
+        AtomicInteger reasonSeenInCallback = new AtomicInteger(-99);
+        cancelSvc.setCallback(new AudioBridgeService.BridgeCallback() {
+            @Override
+            public void onConnectionChanged(boolean connected) {}
+
+            @Override
+            public void onAudioLevel(float level) {}
+
+            @Override
+            public void onMuteChanged(boolean muted) {}
+
+            @Override
+            public void onRoomCalibrationChanged(boolean active, float progress01) {
+                try {
+                    reasonSeenInCallback.set(
+                            ((AtomicInteger) TestSupport.getField(cancelSvc, "pendingAcousticCancelReason")).get());
+                } catch (Exception e) {
+                    throw new RuntimeException(e);
+                }
+                cancelCalibEvents.add(active);
+            }
+        });
+
+        try {
+            TestSupport.setField(cancelSvc, "acousticSweepRunning", true);
+            TestSupport.setField(cancelSvc, "preferUnprocessedMic", true);
+            ((AtomicBoolean) TestSupport.getField(cancelSvc, "requestRecorderReopen")).set(false);
+            ((AtomicInteger) TestSupport.getField(cancelSvc, "pendingAcousticCancelReason")).set(-1);
+            TestSupport.setField(cancelSvc, "sweepTxTrack", cancelTrack);
+            TestSupport.setField(cancelSvc, "sweepTxThread", cancelSweepThread);
+
+            cancelSvc.cancelAcousticSweepCalibration(Protocol.ACOUSTIC_CANCEL_REASON_USER, true);
+
+            TestSupport.assertTrue("cancelAcousticSweepCalibration must clear acousticSweepRunning",
+                    !((Boolean) TestSupport.getField(cancelSvc, "acousticSweepRunning")));
+            TestSupport.assertTrue("cancelAcousticSweepCalibration must clear preferUnprocessedMic",
+                    !((Boolean) TestSupport.getField(cancelSvc, "preferUnprocessedMic")));
+            TestSupport.assertTrue("cancelAcousticSweepCalibration must set requestRecorderReopen when unprocessed",
+                    ((AtomicBoolean) TestSupport.getField(cancelSvc, "requestRecorderReopen")).get());
+            TestSupport.assertEquals("cancelAcousticSweepCalibration must set pendingAcousticCancelReason",
+                    Protocol.ACOUSTIC_CANCEL_REASON_USER,
+                    ((AtomicInteger) TestSupport.getField(cancelSvc, "pendingAcousticCancelReason")).get());
+            TestSupport.assertEquals("pendingAcousticCancelReason must be set before onRoomCalibrationChanged",
+                    Protocol.ACOUSTIC_CANCEL_REASON_USER, reasonSeenInCallback.get());
+            TestSupport.assertTrue("cancelAcousticSweepCalibration must stop and detach sweepTxTrack",
+                    cancelTrackStops.get() == 1 && TestSupport.getField(cancelSvc, "sweepTxTrack") == null);
+            TestSupport.assertTrue("cancelAcousticSweepCalibration must detach sweepTxThread immediately",
+                    TestSupport.getField(cancelSvc, "sweepTxThread") == null);
+            TestSupport.assertTrue("detachSweepTxThread after cancel must return null",
+                    detachSweep.invoke(cancelSvc) == null);
+            TestSupport.assertTrue("cancelAcousticSweepCalibration must notify calibration ended",
+                    cancelCalibEvents.size() == 1 && !cancelCalibEvents.get(0));
+        } finally {
+            cancelRelease.countDown();
+            cancelSweepThread.join(2000);
+            TestSupport.assertTrue("cancelAcousticSweepCalibration must interrupt sweepTxThread",
+                    cancelInterrupts.get() >= 1);
+            cancelSvc.onDestroy();
+            ((ExecutorService) TestSupport.getField(cancelSvc, "controlExecutor")).awaitTermination(5, TimeUnit.SECONDS);
+        }
+
+        System.out.println("PASS testAcousticSweepStopThreadDetachmentAndFlags");
     }
 
     private static final class BlockingAudioRecord extends AudioRecord {

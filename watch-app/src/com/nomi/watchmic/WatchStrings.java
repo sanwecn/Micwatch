@@ -271,6 +271,13 @@ public final class WatchStrings {
                 : ("Tap again to unpair (" + remainSec + "s)");
     }
 
+    public static String shortKeyId(String keyIdHex) {
+        if (keyIdHex == null) {
+            return "";
+        }
+        return keyIdHex.length() > 8 ? keyIdHex.substring(0, 8) : keyIdHex;
+    }
+
     public static String wifiKeyPaired(String keyIdShort) {
         return wifiKeyPaired(keyIdShort, activeLang);
     }

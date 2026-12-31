@@ -42,7 +42,6 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
     private static final int REQ_RECORD_AUDIO = 101;
     private static final int REQ_ENABLE_BLUETOOTH = 102;
     private static final String ACTION_USB_STATE = "android.hardware.usb.action.USB_STATE";
-    private static final String PREFS_NAME = "nomi_watch_prefs";
     private static final String PREF_SKIN = "skin_id";
     private static final String PREF_LAST_MODE = "last_mode";
     private static final String PREF_MIC_GAIN = "mic_gain";
@@ -122,32 +121,19 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
             serviceBound = true;
             bridgeService.setCallback(MainActivity.this);
 
-            SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+            SharedPreferences prefs = getSharedPreferences(WatchStrings.PREFS_NAME, MODE_PRIVATE);
             float savedGain = WatchPolicy.parseSavedMicGain(
                     prefs.getFloat(PREF_MIC_GAIN, AudioBridgeService.DEFAULT_MIC_GAIN));
             bridgeService.setMicGain(savedGain);
             bridgeService.setWatchSensorsPaused(sensorsPausedPref);
             boolean pskReady = bridgeService.isWifiPskReady();
+            boolean wifiPaired = bridgeService.isWifiPaired();
             wifiPairingStateInitialized = pskReady;
             if (modePickerView != null) {
                 syncModePickerKeyring(bridgeService.getPairedPcs(), bridgeService.getPinnedWifiPcId());
             }
-            if (pskReady && pendingWifiModeAfterPskReady != Mode.NONE) {
-                Mode deferred = pendingWifiModeAfterPskReady;
-                pendingWifiModeAfterPskReady = Mode.NONE;
-                if (activeMode == Mode.NONE && !isRecoveryOverlayVisible() && !isWifiPairingVisible()) {
-                    enterMode(deferred);
-                    return;
-                }
-            }
-            if (!addingAdditionalWifiPc && isWifiPairingVisible() && bridgeService.isWifiPaired()) {
-                Mode target = pendingWifiModeAfterPairing;
-                pendingWifiModeAfterPairing = Mode.NONE;
-                hideWifiPairingUi();
-                if (target != Mode.NONE) {
-                    enterMode(target);
-                    return;
-                }
+            if (resumeDeferredWifiMode(pskReady, wifiPaired, true)) {
+                return;
             }
 
             BridgeError existingError = bridgeService.getActiveError();
@@ -267,7 +253,7 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
         vibrator = getSystemService(Vibrator.class);
         hasVibrator = (vibrator != null && vibrator.hasVibrator());
 
-        SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+        SharedPreferences prefs = getSharedPreferences(WatchStrings.PREFS_NAME, MODE_PRIVATE);
         WatchStrings.LangPref savedLangPref = WatchStrings.LangPref.fromId(
                 prefs.getString(WatchStrings.PREF_LANGUAGE, WatchStrings.LangPref.AUTO.id));
         WatchStrings.setLanguagePref(savedLangPref);
@@ -308,7 +294,7 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
         modePickerView.setOnModeSelectedListener(this::enterMode);
         modePickerView.setOnSkinChangedListener(skin -> {
             activeSkin = skin;
-            getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+            getSharedPreferences(WatchStrings.PREFS_NAME, MODE_PRIVATE)
                     .edit()
                     .putString(PREF_SKIN, skin.id)
                     .apply();
@@ -320,7 +306,7 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
         modePickerView.setOnKeepScreenOnChangedListener(enabled -> {
             boolean currentUsbPlugged = isUsbPlugged();
             keepScreenOnPref = enabled;
-            getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+            getSharedPreferences(WatchStrings.PREFS_NAME, MODE_PRIVATE)
                     .edit()
                     .putBoolean(PREF_KEEP_SCREEN_ON, enabled)
                     .apply();
@@ -352,7 +338,7 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
             }
         });
         modePickerView.setOnLanguageChangedListener(langPref -> {
-            getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+            getSharedPreferences(WatchStrings.PREFS_NAME, MODE_PRIVATE)
                     .edit()
                     .putString(WatchStrings.PREF_LANGUAGE, langPref.id)
                     .apply();
@@ -375,7 +361,7 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
         });
         modePickerView.setOnSensorsPausedChangedListener(paused -> {
             sensorsPausedPref = paused;
-            getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+            getSharedPreferences(WatchStrings.PREFS_NAME, MODE_PRIVATE)
                     .edit()
                     .putBoolean(WatchStrings.PREF_SENSORS_PAUSED, paused)
                     .apply();
@@ -729,12 +715,12 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
     }
 
     private boolean hasRequestedMicPermission() {
-        return getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+        return getSharedPreferences(WatchStrings.PREFS_NAME, MODE_PRIVATE)
                 .getBoolean(PREF_MIC_PERM_REQUESTED, false);
     }
 
     private void markMicPermissionRequested() {
-        getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+        getSharedPreferences(WatchStrings.PREFS_NAME, MODE_PRIVATE)
                 .edit()
                 .putBoolean(PREF_MIC_PERM_REQUESTED, true)
                 .apply();
@@ -782,7 +768,7 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
         boolean startingFresh = (activeMode == Mode.NONE);
         activeMode = mode;
 
-        getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+        getSharedPreferences(WatchStrings.PREFS_NAME, MODE_PRIVATE)
                 .edit()
                 .putString(PREF_LAST_MODE, mode.name())
                 .apply();
@@ -792,17 +778,8 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
 
         vibrateOneShot(22, 150);
 
-        hideRecoveryOverlay();
-        hideWifiPairingUi();
-        modePickerView.setVisibility(View.GONE);
-        nomiFaceView.setSkin(activeSkin);
-        nomiFaceView.setMode(mode);
-        nomiFaceView.setConnected(false);
         boolean initialMuted = !startingFresh && bridgeService != null && bridgeService.isMuted();
-        nomiFaceView.setMuted(initialMuted);
-        nomiFaceView.setLocalIp("");
-        nomiFaceView.setVisibility(View.VISIBLE);
-        nomiFaceView.startAnimation();
+        showActiveFaceUi(mode, false, initialMuted, "", mode == Mode.WIFI);
 
         if (bridgeService != null) {
             bridgeService.startMode(mode);
@@ -854,8 +831,7 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
         return wifiPairingView != null && wifiPairingView.getVisibility() == View.VISIBLE;
     }
 
-    private void showWifiPairingUi() {
-        hideRecoveryOverlay();
+    private void hideActiveViewsForModal() {
         hideCalibrationOverlay();
         if (nomiFaceView != null) {
             nomiFaceView.stopAnimation();
@@ -864,6 +840,11 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
         if (modePickerView != null) {
             modePickerView.setVisibility(View.GONE);
         }
+    }
+
+    private void showWifiPairingUi() {
+        hideRecoveryOverlay();
+        hideActiveViewsForModal();
         if (wifiPairingView != null) {
             wifiPairingView.reset();
             wifiPairingView.setVisibility(View.VISIBLE);
@@ -953,15 +934,8 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
 
     private void showRecoveryOverlay(BridgeError error, boolean recoverable) {
         if (error == null) return;
-        hideCalibrationOverlay();
         hideWifiPairingUi();
-        if (nomiFaceView != null) {
-            nomiFaceView.stopAnimation();
-            nomiFaceView.setVisibility(View.GONE);
-        }
-        if (modePickerView != null) {
-            modePickerView.setVisibility(View.GONE);
-        }
+        hideActiveViewsForModal();
         if (recoveryOverlayView != null) {
             recoveryOverlayView.showError(error, recoverable);
             recoveryOverlayView.setVisibility(View.VISIBLE);
@@ -1033,7 +1007,7 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
     }
 
     private void persistMicGainPreference(float gain) {
-        getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+        getSharedPreferences(WatchStrings.PREFS_NAME, MODE_PRIVATE)
                 .edit()
                 .putFloat(PREF_MIC_GAIN, gain)
                 .apply();
@@ -1125,7 +1099,7 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
             nomiFaceView.setConnected(connected);
             if (connected && activeMode != Mode.NONE && !gestureHintShown) {
                 gestureHintShown = true;
-                getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+                getSharedPreferences(WatchStrings.PREFS_NAME, MODE_PRIVATE)
                         .edit()
                         .putBoolean(PREF_GESTURE_HINT_SHOWN, true)
                         .apply();
@@ -1178,17 +1152,8 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
             if (recoveryOverlayView.getCurrentError() == BridgeError.MIC_PERMISSION_DENIED) {
                 return;
             }
-            hideRecoveryOverlay();
             if (activeMode != Mode.NONE) {
-                modePickerView.setVisibility(View.GONE);
-                nomiFaceView.setSkin(activeSkin);
-                nomiFaceView.setMode(activeMode);
-                nomiFaceView.setConnected(bridgeService != null && bridgeService.isConnected());
-                nomiFaceView.setMuted(bridgeService != null && bridgeService.isMuted());
-                nomiFaceView.setWifiDuplexActive(bridgeService != null && bridgeService.isWifiDuplexActive());
-                nomiFaceView.setLocalIp(bridgeService != null ? bridgeService.getLocalWifiIp() : "");
-                nomiFaceView.setVisibility(View.VISIBLE);
-                nomiFaceView.startAnimation();
+                reattachNomiFaceFromService(activeMode);
             } else {
                 showModePickerUi();
             }
@@ -1240,28 +1205,37 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
                 modePickerView.setWifiPaired(paired, keyIdHex);
             }
             if (!initialLoad && paired && activeMode == Mode.USB && nomiFaceView != null) {
-                String shortId = (keyIdHex != null && keyIdHex.length() > 8)
-                        ? keyIdHex.substring(0, 8)
-                        : (keyIdHex != null ? keyIdHex : "");
-                nomiFaceView.showStatusBanner(WatchStrings.keySyncedBanner(shortId));
+                nomiFaceView.showStatusBanner(WatchStrings.keySyncedBanner(WatchStrings.shortKeyId(keyIdHex)));
                 vibrateOneShot(24, 180);
             }
-            if (pendingWifiModeAfterPskReady != Mode.NONE
-                    && bridgeService != null && bridgeService.isWifiPskReady()) {
-                Mode deferred = pendingWifiModeAfterPskReady;
-                pendingWifiModeAfterPskReady = Mode.NONE;
-                if (activeMode == Mode.NONE && !isRecoveryOverlayVisible() && !isWifiPairingVisible()) {
-                    enterMode(deferred);
-                    return;
-                }
+            boolean pskReady = bridgeService != null && bridgeService.isWifiPskReady();
+            resumeDeferredWifiMode(pskReady, paired, false);
+        });
+    }
+
+    private boolean resumeDeferredWifiMode(boolean pskReady, boolean paired, boolean hidePairingWhenNoTarget) {
+        if (pskReady && pendingWifiModeAfterPskReady != Mode.NONE) {
+            Mode deferred = pendingWifiModeAfterPskReady;
+            pendingWifiModeAfterPskReady = Mode.NONE;
+            if (activeMode == Mode.NONE && !isRecoveryOverlayVisible() && !isWifiPairingVisible()) {
+                enterMode(deferred);
+                return true;
             }
-            if (!addingAdditionalWifiPc && paired && isWifiPairingVisible() && pendingWifiModeAfterPairing != Mode.NONE) {
-                Mode target = pendingWifiModeAfterPairing;
+        }
+        if (!addingAdditionalWifiPc && paired && isWifiPairingVisible()) {
+            Mode target = pendingWifiModeAfterPairing;
+            if (target != Mode.NONE) {
                 pendingWifiModeAfterPairing = Mode.NONE;
                 hideWifiPairingUi();
                 enterMode(target);
+                return true;
             }
-        });
+            if (hidePairingWhenNoTarget) {
+                pendingWifiModeAfterPairing = Mode.NONE;
+                hideWifiPairingUi();
+            }
+        }
+        return false;
     }
 
     @Override
