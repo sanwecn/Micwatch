@@ -132,35 +132,6 @@ inline bool parseDeskAlertPipeLine(const std::string& rawLine, DeskAlertRequest&
     return !out.utf8Label.empty();
 }
 
-inline std::string wideToUtf8Portable(const std::wstring& w) {
-    if (w.empty()) return "";
-#ifdef _WIN32
-    return wideToUtf8(w);
-#else
-    std::string out;
-    out.reserve(w.size());
-    for (wchar_t wc : w) {
-        uint32_t cp = static_cast<uint32_t>(wc);
-        if (cp < 0x80u) {
-            out.push_back(static_cast<char>(cp));
-        } else if (cp < 0x800u) {
-            out.push_back(static_cast<char>(0xC0u | (cp >> 6)));
-            out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
-        } else if (cp < 0x10000u) {
-            out.push_back(static_cast<char>(0xE0u | (cp >> 12)));
-            out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
-            out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
-        } else {
-            out.push_back(static_cast<char>(0xF0u | (cp >> 18)));
-            out.push_back(static_cast<char>(0x80u | ((cp >> 12) & 0x3Fu)));
-            out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
-            out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
-        }
-    }
-    return out;
-#endif
-}
-
 /**
  * Parses CLI arguments for one-shot alert delivery:
  *   --alert <success|error|info|door> [label...]
@@ -176,7 +147,7 @@ inline bool parseDeskAlertCliArgs(const std::vector<std::wstring>& args, DeskAle
             }
             size_t msgStart = i + 1;
             uint8_t parsedKind = DESK_ALERT_INFO;
-            std::string firstUtf8 = wideToUtf8Portable(args[i + 1]);
+            std::string firstUtf8 = wideToUtf8(args[i + 1]);
             if (parseDeskAlertKindAscii(firstUtf8, parsedKind)) {
                 out.kind = parsedKind;
                 msgStart = i + 2;
@@ -186,7 +157,7 @@ inline bool parseDeskAlertCliArgs(const std::vector<std::wstring>& args, DeskAle
             std::string combined;
             for (size_t j = msgStart; j < args.size(); ++j) {
                 if (!combined.empty()) combined.push_back(' ');
-                combined.append(wideToUtf8Portable(args[j]));
+                combined.append(wideToUtf8(args[j]));
             }
             out.utf8Label = sanitizeDeskAlertLabelUtf8(combined);
             if (out.utf8Label.empty()) {

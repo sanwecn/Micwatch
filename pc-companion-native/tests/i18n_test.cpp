@@ -6,6 +6,7 @@
 #include "../src/i18n.hpp"
 #include "../src/setup_logic.hpp"
 #include "../src/ui_layout.hpp"
+#include "../src/win32_text_file_utils.hpp"
 
 #include <cassert>
 #include <cstdio>
@@ -326,6 +327,51 @@ void testDualLanguageFormatters() {
     std::printf("[PASS] dual-language English and Chinese formatters\n");
 }
 
+void testPortableUtf8RoundTrip() {
+    // Empty strings
+    assert(nomi::utf8ToWide("").empty());
+    assert(nomi::wideToUtf8(L"").empty());
+
+    // ASCII
+    const std::string asciiUtf8 = "Micwatch 123";
+    const std::wstring asciiWide = L"Micwatch 123";
+    assert(nomi::utf8ToWide(asciiUtf8) == asciiWide);
+    assert(nomi::wideToUtf8(asciiWide) == asciiUtf8);
+
+    // 2-byte UTF-8
+    const std::string twoByteUtf8 = "caf\xC3\xA9 \xC2\xB7 ok";
+    const std::wstring twoByteWide = L"caf\u00E9 \u00B7 ok";
+    assert(nomi::utf8ToWide(twoByteUtf8) == twoByteWide);
+    assert(nomi::wideToUtf8(twoByteWide) == twoByteUtf8);
+
+    // 3-byte CJK
+    const std::string cjkUtf8 = "Wi-Fi \xE5\x8F\x8C\xE5\xB7\xA5 \xE6\x89\x8B\xE8\xA1\xA8";
+    const std::wstring cjkWide = L"Wi-Fi 双工 手表";
+    assert(nomi::utf8ToWide(cjkUtf8) == cjkWide);
+    assert(nomi::wideToUtf8(cjkWide) == cjkUtf8);
+
+    // 4-byte supplementary plane codepoints (including U+10FFFF upper bound)
+    const std::string fourByteUtf8 = "Mic \xF0\x9F\x8E\xA4 OK";
+    const std::wstring fourByteWide = L"Mic \U0001F3A4 OK";
+    assert(nomi::utf8ToWide(fourByteUtf8) == fourByteWide);
+    assert(nomi::wideToUtf8(fourByteWide) == fourByteUtf8);
+
+    const std::string maxCpUtf8 = "\xF4\x8F\xBF\xBF";
+    const std::wstring maxCpWide = L"\U0010FFFF";
+    assert(nomi::utf8ToWide(maxCpUtf8) == maxCpWide);
+    assert(nomi::wideToUtf8(maxCpWide) == maxCpUtf8);
+
+#ifndef _WIN32
+    // Invalid UTF-8 bytes fall back to '?' without skipping trailing valid ASCII
+    assert(nomi::utf8ToWide(std::string("A\x80", 2) + "B") == L"A?B");
+    assert(nomi::utf8ToWide("A\xE4\xB8") == L"A??");
+    assert(nomi::utf8ToWide("\xFF") == L"?");
+    assert(nomi::utf8ToWide("\xF4\x90\x80\x80") == L"????");
+#endif
+
+    std::printf("[PASS] portable UTF-8 round-trip and invalid-byte fallback\n");
+}
+
 } // namespace
 
 int main() {
@@ -334,6 +380,7 @@ int main() {
     testCatalogCompletenessAndNoCjkInEnglish();
     testFixedCopyAndNewStrIds();
     testDualLanguageFormatters();
+    testPortableUtf8RoundTrip();
     std::printf("ALL I18N TESTS PASSED\n");
     return 0;
 }

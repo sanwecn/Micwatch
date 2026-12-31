@@ -1,5 +1,7 @@
 #pragma once
 
+#include "win32_text_file_utils.hpp"
+
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -829,37 +831,7 @@ inline std::string trUtf8(StrId id, ResolvedLanguage lang = getActiveLanguage())
     if (!wstr || !*wstr) {
         return {};
     }
-#ifdef _WIN32
-    const int srcLen = static_cast<int>(std::char_traits<wchar_t>::length(wstr));
-    const int needed = WideCharToMultiByte(CP_UTF8, 0, wstr, srcLen, nullptr, 0, nullptr, nullptr);
-    if (needed <= 0) {
-        return {};
-    }
-    std::string out(static_cast<size_t>(needed), '\0');
-    WideCharToMultiByte(CP_UTF8, 0, wstr, srcLen, out.data(), needed, nullptr, nullptr);
-    return out;
-#else
-    std::string out;
-    for (const wchar_t* p = wstr; *p != L'\0'; ++p) {
-        const uint32_t cp = static_cast<uint32_t>(*p);
-        if (cp < 0x80u) {
-            out.push_back(static_cast<char>(cp));
-        } else if (cp < 0x800u) {
-            out.push_back(static_cast<char>(0xC0u | (cp >> 6)));
-            out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
-        } else if (cp < 0x10000u) {
-            out.push_back(static_cast<char>(0xE0u | (cp >> 12)));
-            out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
-            out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
-        } else if (cp <= 0x10FFFFu) {
-            out.push_back(static_cast<char>(0xF0u | (cp >> 18)));
-            out.push_back(static_cast<char>(0x80u | ((cp >> 12) & 0x3Fu)));
-            out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
-            out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
-        }
-    }
-    return out;
-#endif
+    return wideToUtf8(std::wstring(wstr));
 }
 
 } // namespace nomi
