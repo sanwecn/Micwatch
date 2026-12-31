@@ -171,6 +171,13 @@ jobs:
         id: setup-android-sdk
         uses: ./.github/actions/setup-android-sdk
 
+      - name: Run Wear OS JVM unit tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          powershell -ExecutionPolicy Bypass -File watch-app/test.ps1
+          if ($LASTEXITCODE -ne 0) { throw "watch-app/test.ps1 failed with exit code $LASTEXITCODE" }
+
       - name: Decode release keystore to runner temp directory
         if: needs.preflight.outputs.dry_run != 'true'
         shell: pwsh
@@ -242,13 +249,6 @@ jobs:
           if ($verifyText -match "CN=NomiWatchMic,\s*O=Local,\s*C=CN") {
             throw "APK appears to be signed with local debug.keystore instead of the release keystore."
           }
-
-      - name: Run Wear OS JVM unit tests
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-          powershell -ExecutionPolicy Bypass -File watch-app/test.ps1
-          if ($LASTEXITCODE -ne 0) { throw "watch-app/test.ps1 failed with exit code $LASTEXITCODE" }
 
       - name: Clean up temporary release keystore
         if: always()
