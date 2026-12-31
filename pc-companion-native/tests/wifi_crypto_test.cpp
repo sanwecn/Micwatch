@@ -335,6 +335,59 @@ void testDiscoveryHmacMismatchClassificationAndTracker() {
               << std::endl;
 }
 
+void testGoodbyePacketCryptoAndBackwardCompat() {
+    // TYPE_GOODBYE is watch-to-PC only
+    assert(isValidWifiPacketType(TYPE_GOODBYE, true));
+    assert(!isValidWifiPacketType(TYPE_GOODBYE, false));
+    assert(!isValidWifiPacketType(0x7F, true));
+    assert(!isValidWifiPacketType(0x7F, false));
+
+    auto psk = hexToArray<32>("00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff");
+    auto wn = hexToArray<16>("0102030405060708090a0b0c0d0e0f10");
+    auto pn = hexToArray<16>("f0e0d0c0b0a090807060504030201000");
+
+    WifiCryptoSession watchSess;
+    WifiCryptoSession pcSess;
+    assert(watchSess.init(psk, wn, pn));
+    assert(pcSess.init(psk, wn, pn));
+
+    uint8_t wire[128]{};
+    // Downlink PC->Watch must reject TYPE_GOODBYE
+    assert(pcSess.encryptDownlink(TYPE_GOODBYE, 0, 88, 16, 1, nullptr, 0, wire, sizeof(wire)) == 0);
+
+    // Uplink Watch->PC encrypts and decrypts TYPE_GOODBYE cleanly
+    size_t wireLen =
+        watchSess.encryptUplinkForTest(TYPE_GOODBYE, FLAG_DUPLEX, 88, 16, 7, nullptr, 0, wire, sizeof(wire));
+    assert(wireLen == WIFI_CRYPTO_MIN_PACKET_LEN);
+
+    DecryptedWifiPacket dec{};
+    assert(pcSess.decryptUplink(wire, wireLen, dec));
+    assert(dec.type == TYPE_GOODBYE);
+    assert(dec.flags == FLAG_DUPLEX);
+    assert(dec.battery == 88);
+    assert(dec.srKhz == 16);
+    assert(dec.seq == 7);
+    assert(dec.payloadLen == 0);
+
+    // Replay of TYPE_GOODBYE is rejected
+    assert(!pcSess.decryptUplink(wire, wireLen, dec));
+
+    // Backward compatibility: unknown packet type (simulating newer peer) is ignored cleanly
+    // without breaking subsequent authenticated audio/heartbeat packets.
+    uint8_t unknownWire[WIFI_CRYPTO_MIN_PACKET_LEN]{};
+    unknownWire[0] = WIFI_CRYPTO_VERSION;
+    unknownWire[1] = 0x7F;
+    unknownWire[9] = 0x02;
+    assert(!pcSess.decryptUplink(unknownWire, sizeof(unknownWire), dec));
+
+    size_t hbLen = watchSess.encryptUplinkForTest(TYPE_HEARTBEAT, 0, 87, 16, 8, nullptr, 0, wire, sizeof(wire));
+    assert(hbLen == WIFI_CRYPTO_MIN_PACKET_LEN);
+    assert(pcSess.decryptUplink(wire, hbLen, dec));
+    assert(dec.type == TYPE_HEARTBEAT);
+
+    std::cout << "[PASS] TYPE_GOODBYE directional allowlist, AEAD roundtrip, and backward compatibility" << std::endl;
+}
+
 #ifdef _WIN32
 void testDpapiRoundtrip() {
     wchar_t tempPath[MAX_PATH]{};
@@ -369,6 +422,7 @@ int main() {
     testCrossLanguageWireInteropVector();
     testHandshakeAuth();
     testDiscoveryHmacMismatchClassificationAndTracker();
+    testGoodbyePacketCryptoAndBackwardCompat();
     testSessionEncryptDecryptTamperReplayAndCounterGuard();
 #ifdef _WIN32
     testDpapiRoundtrip();

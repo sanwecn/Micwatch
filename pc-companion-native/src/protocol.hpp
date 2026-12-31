@@ -30,6 +30,7 @@ constexpr uint8_t TYPE_DOOR_EVENT = 0x08;
 constexpr uint8_t TYPE_DESK_ALERT = 0x09;
 constexpr uint8_t TYPE_ACOUSTIC_CMD = 0x0A;
 constexpr uint8_t TYPE_SENSOR_LIVE = 0x0B;
+constexpr uint8_t TYPE_GOODBYE = 0x0C;
 
 constexpr uint8_t PRESENCE_WAKE_VERSION = 0x01;
 constexpr size_t PRESENCE_WAKE_PAYLOAD_LEN = 6;

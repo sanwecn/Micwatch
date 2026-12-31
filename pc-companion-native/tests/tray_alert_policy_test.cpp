@@ -292,6 +292,54 @@ void testPausedSuppressesDisconnectAndFormatsTooltip() {
     std::printf("[PASS] Paused state suppresses unexpected disconnect alerts and formats paused tooltip\n");
 }
 
+void testWatchGoodbyeSuppressesTrayWarningAcrossAllModes() {
+    const nomi::ActiveTransport modes[] = {
+        nomi::ActiveTransport::Usb,
+        nomi::ActiveTransport::WifiMic,
+        nomi::ActiveTransport::WifiDuplex,
+        nomi::ActiveTransport::Bluetooth,
+    };
+    for (nomi::ActiveTransport tx : modes) {
+        nomi::TrayAlertPolicy policy;
+        nomi::EngineStatus st;
+        st.connected = true;
+        st.activeTransport = tx;
+        st.battery = 82;
+        st.lastDisconnectExpected = false;
+
+        auto d = policy.update(st);
+        assert(!d.triggerUnexpectedDisconnect);
+        assert(d.iconState == nomi::TrayIconState::Connected);
+
+        // Watch sends TYPE_GOODBYE -> PC sets lastDisconnectExpected = true -> no tray warning balloon
+        st.connected = false;
+        st.activeTransport = nomi::ActiveTransport::None;
+        st.lastDisconnectExpected = true;
+        st.battery = -1;
+        d = policy.update(st);
+        assert(!d.triggerUnexpectedDisconnect);
+        assert(d.iconState == nomi::TrayIconState::Idle);
+
+        // Reconnect and suffer an unexpected drop -> tray warning balloon triggers
+        st.connected = true;
+        st.activeTransport = tx;
+        st.battery = 80;
+        st.lastDisconnectExpected = false;
+        d = policy.update(st);
+        assert(!d.triggerUnexpectedDisconnect);
+
+        st.connected = false;
+        st.activeTransport = nomi::ActiveTransport::None;
+        st.lastDisconnectExpected = false;
+        st.battery = -1;
+        d = policy.update(st);
+        assert(d.triggerUnexpectedDisconnect);
+    }
+
+    std::printf(
+        "[PASS] Watch-initiated goodbye suppresses tray warning balloon across USB/Wi-Fi Mic/Wi-Fi Duplex/BT\n");
+}
+
 } // namespace
 
 int main() {
@@ -302,6 +350,7 @@ int main() {
     testTrayIconStateSelection();
     testTooltipFormattingAndConfigDefaults();
     testPausedSuppressesDisconnectAndFormatsTooltip();
+    testWatchGoodbyeSuppressesTrayWarningAcrossAllModes();
     std::printf("ALL TRAY ALERT POLICY TESTS PASSED\n");
     return 0;
 }

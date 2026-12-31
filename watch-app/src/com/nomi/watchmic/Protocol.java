@@ -27,6 +27,7 @@ public final class Protocol {
     public static final byte TYPE_DESK_ALERT = 0x09;    // AI Agent / Build / Door desk alert (PC -> Watch)
     public static final byte TYPE_ACOUSTIC_CMD = 0x0A;  // Room EQ sweep / Door sentinel / live sensor control (PC -> Watch)
     public static final byte TYPE_SENSOR_LIVE = 0x0B;   // Visibility-gated 8 Hz live sensor snapshot (Watch -> PC)
+    public static final byte TYPE_GOODBYE = 0x0C;       // Graceful watch-initiated stop signal (Watch -> PC)
 
     public static final byte PRESENCE_WAKE_VERSION = 0x01;
     public static final int PRESENCE_WAKE_PAYLOAD_LEN = 6;

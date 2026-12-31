@@ -368,7 +368,7 @@ public class AudioBridgeService extends Service {
     private volatile int lastBridgeErrorOrdinal = 0xFF;
     private final AtomicInteger wifiHandshakeCount = new AtomicInteger(0);
     private volatile boolean wifiTrackLowLatency = false;
-    private volatile int appVersionCode = 7;
+    private volatile int appVersionCode = 9;
 
     private AudioManager audioManager;
     private final Object speakerVolumeLock = new Object();
@@ -1414,12 +1414,119 @@ public class AudioBridgeService extends Service {
         }
     }
 
+    DatagramSocket createGoodbyeDatagramSocket() throws IOException {
+        return new DatagramSocket();
+    }
+
+    private void dispatchGoodbyeAsync(
+            final LocalSocket usbClient,
+            final BluetoothSocket btClient,
+            final WifiPeerSnapshot wifiPeer,
+            final byte[] wifiGoodbye1,
+            final int wifiGoodbyeLen1,
+            final byte[] wifiGoodbye2,
+            final int wifiGoodbyeLen2,
+            final byte streamFlags,
+            final byte battPct) {
+        final boolean hasWifiGoodbye = (wifiPeer != null && wifiGoodbye1 != null && wifiGoodbyeLen1 > 0);
+        if (usbClient == null && btClient == null && !hasWifiGoodbye) {
+            return;
+        }
+        Thread goodbyeThread = new Thread(() -> {
+            if (usbClient != null) {
+                try {
+                    byte[] pkt = allocateStreamPacket(Protocol.TYPE_GOODBYE, Protocol.SR_USB, 0);
+                    pkt[3] = streamFlags;
+                    pkt[4] = battPct;
+                    OutputStream out = usbClient.getOutputStream();
+                    if (out != null) {
+                        out.write(pkt);
+                    }
+                } catch (Exception ignored) {
+                } finally {
+                    closeQuietly(usbClient);
+                }
+            }
+            if (btClient != null) {
+                try {
+                    byte[] pkt = allocateStreamPacket(Protocol.TYPE_GOODBYE, Protocol.SR_BT, 0);
+                    pkt[3] = streamFlags;
+                    pkt[4] = battPct;
+                    OutputStream out = btClient.getOutputStream();
+                    if (out != null) {
+                        out.write(pkt);
+                        out.flush();
+                    }
+                } catch (Exception ignored) {
+                } finally {
+                    closeQuietly(btClient);
+                }
+            }
+            if (hasWifiGoodbye) {
+                DatagramSocket ds = null;
+                try {
+                    ds = createGoodbyeDatagramSocket();
+                    if (ds != null) {
+                        DatagramPacket dp = new DatagramPacket(
+                                wifiGoodbye1, wifiGoodbyeLen1, wifiPeer.address, wifiPeer.uplinkPort);
+                        ds.send(dp);
+                        if (wifiGoodbye2 != null && wifiGoodbyeLen2 > 0) {
+                            dp.setData(wifiGoodbye2, 0, wifiGoodbyeLen2);
+                            ds.send(dp);
+                        }
+                    }
+                } catch (Exception ignored) {
+                } finally {
+                    closeQuietly(ds);
+                }
+            }
+        }, "NomiGoodbye");
+        goodbyeThread.setDaemon(true);
+        try {
+            goodbyeThread.start();
+        } catch (Throwable ignored) {
+            closeQuietly(usbClient);
+            closeQuietly(btClient);
+        }
+    }
+
     /**
      * Non-blocking stop signal safe for the Android main thread: invalidates the current session,
-     * stops any tracked AudioRecord and acoustic emitters, closes active sockets to unblock I/O,
+     * snapshots active peer handles for a best-effort async goodbye signal, stops any tracked
+     * AudioRecord and acoustic emitters, closes active server/UDP sockets to unblock I/O,
      * and interrupts worker threads without acquiring the service monitor lock or calling Thread.join().
      */
     private void signalStopNonBlocking() {
+        final boolean wasMuted = muted;
+        final boolean wasDuplex = wifiDuplexActive;
+        final byte battPct = (byte) getBatteryPercent();
+        final LocalSocket usbClient = usbClientSocket;
+        usbClientSocket = null;
+        final BluetoothSocket btClient = btClientSocket;
+        btClientSocket = null;
+        final WifiPeerSnapshot wifiPeer = wifiPeerSnapshot;
+        wifiPeerSnapshot = null;
+        final WifiCrypto.Session wifiSession = wifiCryptoSession;
+
+        final byte streamFlags = wasMuted ? Protocol.FLAG_MUTED : 0;
+        byte[] wifiGoodbye1 = null;
+        int wifiGoodbyeLen1 = -1;
+        byte[] wifiGoodbye2 = null;
+        int wifiGoodbyeLen2 = -1;
+        if (wifiPeer != null && wifiSession != null && !wifiSession.isClosed()) {
+            byte wifiFlags = (byte) ((wasMuted ? Protocol.FLAG_MUTED : 0) | (wasDuplex ? Protocol.FLAG_DUPLEX : 0));
+            wifiGoodbye1 = new byte[Protocol.WIFI_CRYPTO_MIN_PACKET_LEN];
+            wifiGoodbyeLen1 = wifiSession.encryptUplink(
+                    Protocol.TYPE_GOODBYE, wifiFlags, battPct, (byte) (Protocol.SR_WIFI / 1000),
+                    0, null, 0, 0, wifiGoodbye1);
+            if (wifiGoodbyeLen1 > 0) {
+                wifiGoodbye2 = new byte[Protocol.WIFI_CRYPTO_MIN_PACKET_LEN];
+                wifiGoodbyeLen2 = wifiSession.encryptUplink(
+                        Protocol.TYPE_GOODBYE, wifiFlags, battPct, (byte) (Protocol.SR_WIFI / 1000),
+                        1, null, 0, 0, wifiGoodbye2);
+            }
+        }
+
         sessionGen.incrementAndGet();
         running.set(false);
         currentMode = Mode.NONE;
@@ -1432,6 +1539,10 @@ public class AudioBridgeService extends Service {
 
         stopActiveAudioRecord();
         closeActiveSockets();
+        dispatchGoodbyeAsync(
+                usbClient, btClient, wifiPeer,
+                wifiGoodbye1, wifiGoodbyeLen1, wifiGoodbye2, wifiGoodbyeLen2,
+                streamFlags, battPct);
         signalAcousticEmittersStopNonBlocking();
         interruptAllWorkers();
     }

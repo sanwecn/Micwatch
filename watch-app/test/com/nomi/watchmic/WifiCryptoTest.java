@@ -270,6 +270,20 @@ public class WifiCryptoTest {
             TestSupport.assertTrue("sensor uplink round trip", n > 0
                     && pcSession.decryptUplinkForTest(wire, n, dec) && dec.type == type);
         }
+        // TYPE_GOODBYE is allowed on Watch -> PC uplink and rejected on PC -> Watch downlink
+        int goodbyeLen = watchSession.encryptUplink(
+                Protocol.TYPE_GOODBYE, Protocol.FLAG_DUPLEX, (byte) 88, (byte) 16, 47, null, 0, 0, wire);
+        TestSupport.assertTrue("goodbye uplink round trip", goodbyeLen == Protocol.WIFI_CRYPTO_MIN_PACKET_LEN
+                && pcSession.decryptUplinkForTest(wire, goodbyeLen, dec)
+                && dec.type == Protocol.TYPE_GOODBYE
+                && dec.flags == Protocol.FLAG_DUPLEX
+                && dec.battery == 88
+                && dec.payloadLen == 0);
+        TestSupport.assertTrue("goodbye rejected on downlink", pcSession.encryptDownlinkForTest(
+                Protocol.TYPE_GOODBYE, (byte) 0, (byte) 88, (byte) 16, 9, null, 0, 0, wire) == -1);
+        // Unknown packet types are rejected cleanly without breaking subsequent traffic
+        TestSupport.assertTrue("unknown uplink type rejected", watchSession.encryptUplink(
+                (byte) 0x7F, (byte) 0, (byte) 88, (byte) 16, 48, null, 0, 0, wire) == -1);
         TestSupport.assertTrue("key sync stays USB-only", watchSession.encryptUplink(
                 Protocol.TYPE_KEY_SYNC, (byte) 0, (byte) 0, (byte) 16, 0, null, 0, 0, wire) == -1
                 && pcSession.encryptDownlinkForTest(

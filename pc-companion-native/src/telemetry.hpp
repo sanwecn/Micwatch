@@ -573,6 +573,53 @@ inline std::map<std::string, uint32_t> aggregateDiagErrorCodes(const std::vector
     return counts;
 }
 
+enum class WifiUplinkExitReason : int {
+    Normal = 0,
+    WaitFailed = 1,
+    EnumEventsFailed = 2,
+    RecvFailed = 3,
+};
+
+constexpr bool isWifiUplinkExitExpected(WifiUplinkExitReason reason) {
+    return reason == WifiUplinkExitReason::Normal;
+}
+
+constexpr const wchar_t* wifiUplinkExitDiagCode(WifiUplinkExitReason reason) {
+    switch (reason) {
+    case WifiUplinkExitReason::WaitFailed:
+        return L"WIFI_UDP_WAIT_FAILED";
+    case WifiUplinkExitReason::EnumEventsFailed:
+        return L"WIFI_UDP_ENUM_FAILED";
+    case WifiUplinkExitReason::RecvFailed:
+        return L"WIFI_UDP_RECV_FAILED";
+    case WifiUplinkExitReason::Normal:
+    default:
+        return L"";
+    }
+}
+
+inline void recordUnexpectedDisconnectDiag(DiagRingBuffer& diag, ActiveTransport transport, const wchar_t* diagCode,
+                                           DiagSeverity severity, const std::wstring& detail = L"") {
+    if (!diagCode || diagCode[0] == L'\0') return;
+    const wchar_t* subsystem = L"ENGINE";
+    switch (transport) {
+    case ActiveTransport::Usb:
+        subsystem = L"USB";
+        break;
+    case ActiveTransport::WifiDuplex:
+    case ActiveTransport::WifiMic:
+        subsystem = L"WIFI";
+        break;
+    case ActiveTransport::Bluetooth:
+        subsystem = L"BT";
+        break;
+    case ActiveTransport::None:
+    default:
+        break;
+    }
+    diag.record(severity, subsystem, diagCode, detail);
+}
+
 /**
  * Deterministic scheduling policy for periodic telemetry uploads.
  * - While disabled: zero periodic wakeups (msUntilNextTick == 0).

@@ -878,6 +878,81 @@ void testDevTelemetryOptInAndUploadStatus() {
     std::printf("[PASS] devTelemetryOptInAndUploadStatus\n");
 }
 
+void testDisconnectDiagnosticsAndFatalWifiClassification() {
+    // Fatal UDP socket exit reasons must classify as unexpected disconnects with Error codes
+    assert(nomi::isWifiUplinkExitExpected(nomi::WifiUplinkExitReason::Normal));
+    assert(!nomi::isWifiUplinkExitExpected(nomi::WifiUplinkExitReason::WaitFailed));
+    assert(!nomi::isWifiUplinkExitExpected(nomi::WifiUplinkExitReason::EnumEventsFailed));
+    assert(!nomi::isWifiUplinkExitExpected(nomi::WifiUplinkExitReason::RecvFailed));
+
+    assert(std::wstring(nomi::wifiUplinkExitDiagCode(nomi::WifiUplinkExitReason::Normal)).empty());
+    assert(std::wstring(nomi::wifiUplinkExitDiagCode(nomi::WifiUplinkExitReason::WaitFailed)) ==
+           L"WIFI_UDP_WAIT_FAILED");
+    assert(std::wstring(nomi::wifiUplinkExitDiagCode(nomi::WifiUplinkExitReason::EnumEventsFailed)) ==
+           L"WIFI_UDP_ENUM_FAILED");
+    assert(std::wstring(nomi::wifiUplinkExitDiagCode(nomi::WifiUplinkExitReason::RecvFailed)) ==
+           L"WIFI_UDP_RECV_FAILED");
+
+    nomi::DiagRingBuffer diag;
+    nomi::TelemetryStore store;
+
+    auto recordAndCheckUnexpected = [&](nomi::ActiveTransport tx, const wchar_t* code, nomi::DiagSeverity sev,
+                                        const std::string& expectedKey) {
+        auto before = diag.snapshot();
+        uint64_t sinceSeq = before.empty() ? 0ULL : before.back().seq;
+        nomi::recordUnexpectedDisconnectDiag(diag, tx, code, sev, L"test");
+        auto counts = nomi::aggregateDiagErrorCodes(diag.snapshot(), sinceSeq);
+        assert(counts.size() == 1u);
+        assert(counts[expectedKey] == 1u);
+
+        nomi::TelemetrySessionSummary s;
+        s.endedAtUtc = "2026-12-31T00:00:00Z";
+        s.transport = tx;
+        s.expectedDisconnect = false;
+        s.durationSec = 40u;
+        s.pcErrorCounts = counts;
+        store.recordSession(s);
+    };
+
+    recordAndCheckUnexpected(nomi::ActiveTransport::Usb, L"USB_STREAM_DROPPED", nomi::DiagSeverity::Warn,
+                             "USB:USB_STREAM_DROPPED");
+    recordAndCheckUnexpected(nomi::ActiveTransport::WifiMic, L"WIFI_TIMEOUT", nomi::DiagSeverity::Warn,
+                             "WIFI:WIFI_TIMEOUT");
+    recordAndCheckUnexpected(nomi::ActiveTransport::WifiDuplex,
+                             nomi::wifiUplinkExitDiagCode(nomi::WifiUplinkExitReason::WaitFailed),
+                             nomi::DiagSeverity::Error, "WIFI:WIFI_UDP_WAIT_FAILED");
+    recordAndCheckUnexpected(nomi::ActiveTransport::WifiDuplex,
+                             nomi::wifiUplinkExitDiagCode(nomi::WifiUplinkExitReason::EnumEventsFailed),
+                             nomi::DiagSeverity::Error, "WIFI:WIFI_UDP_ENUM_FAILED");
+    recordAndCheckUnexpected(nomi::ActiveTransport::WifiMic,
+                             nomi::wifiUplinkExitDiagCode(nomi::WifiUplinkExitReason::RecvFailed),
+                             nomi::DiagSeverity::Error, "WIFI:WIFI_UDP_RECV_FAILED");
+    recordAndCheckUnexpected(nomi::ActiveTransport::Bluetooth, L"BT_STREAM_DROPPED", nomi::DiagSeverity::Warn,
+                             "BT:BT_STREAM_DROPPED");
+
+    // Watch-initiated goodbye records Info only -> expectedDisconnect=true, errorCodeCounts stays empty
+    {
+        auto before = diag.snapshot();
+        uint64_t sinceSeq = before.empty() ? 0ULL : before.back().seq;
+        diag.record(nomi::DiagSeverity::Info, L"USB", L"USB_WATCH_GOODBYE", L"serial=test");
+        diag.record(nomi::DiagSeverity::Info, L"WIFI", L"WIFI_WATCH_GOODBYE", L"watch initiated stop");
+        diag.record(nomi::DiagSeverity::Info, L"BT", L"BT_WATCH_GOODBYE", L"mac=00:11:22:33:44:55");
+        auto counts = nomi::aggregateDiagErrorCodes(diag.snapshot(), sinceSeq);
+        assert(counts.empty());
+    }
+
+    std::string payload = store.buildStitchContextPayloadJson("2026-12-31T01:00:00Z");
+    assert(payload.find("\"unexpectedDisconnects\":6") != std::string::npos);
+    assert(payload.find("\"USB:USB_STREAM_DROPPED\":1") != std::string::npos);
+    assert(payload.find("\"WIFI:WIFI_TIMEOUT\":1") != std::string::npos);
+    assert(payload.find("\"WIFI:WIFI_UDP_WAIT_FAILED\":1") != std::string::npos);
+    assert(payload.find("\"WIFI:WIFI_UDP_ENUM_FAILED\":1") != std::string::npos);
+    assert(payload.find("\"WIFI:WIFI_UDP_RECV_FAILED\":1") != std::string::npos);
+    assert(payload.find("\"BT:BT_STREAM_DROPPED\":1") != std::string::npos);
+
+    std::printf("[PASS] disconnectDiagnosticsAndFatalWifiClassification\n");
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -905,6 +980,7 @@ int main(int argc, char** argv) {
     testWin32UploaderStopCancelsInFlightUpload();
 #endif
     testDevTelemetryOptInAndUploadStatus();
+    testDisconnectDiagnosticsAndFatalWifiClassification();
     std::printf("ALL TELEMETRY TESTS PASSED\n");
     return 0;
 }

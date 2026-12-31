@@ -505,7 +505,8 @@ public final class WifiCrypto {
         }
         if (!watchToPc) return type == Protocol.TYPE_DESK_ALERT || type == Protocol.TYPE_ACOUSTIC_CMD;
         return type == Protocol.TYPE_TELEMETRY || type == Protocol.TYPE_PRESENCE_WAKE
-                || type == Protocol.TYPE_DOOR_EVENT || type == Protocol.TYPE_SENSOR_LIVE;
+                || type == Protocol.TYPE_DOOR_EVENT || type == Protocol.TYPE_SENSOR_LIVE
+                || type == Protocol.TYPE_GOODBYE;
     }
 
     /**

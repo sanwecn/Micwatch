@@ -1,5 +1,6 @@
 package com.nomi.watchmic;
 
+import android.bluetooth.BluetoothSocket;
 import android.content.Context;
 import android.content.Intent;
 import android.hardware.Sensor;
@@ -17,11 +18,14 @@ import android.os.HandlerThread;
 import android.os.PowerManager;
 import android.os.Process;
 
+import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.OutputStream;
 import java.io.PipedInputStream;
 import java.io.PipedOutputStream;
 import java.lang.reflect.Method;
+import java.net.DatagramPacket;
 import java.net.DatagramSocket;
 import java.net.InetAddress;
 import java.util.ArrayList;
@@ -134,6 +138,7 @@ public class AudioBridgeServiceTeardownTest {
         testUsbPeerPreemptionStopsRecorderAndBoundsJoin();
         testOnDestroyUnregistersSensorsAndTerminatesSensorHandlerThread();
         testAcousticSweepStopThreadDetachmentAndFlags();
+        testSignalStopNonBlockingSendsGoodbyeAcrossUsbBtAndWifi();
         System.out.println("ALL TESTS PASSED");
     }
 
@@ -1425,6 +1430,126 @@ public class AudioBridgeServiceTeardownTest {
         t.setDaemon(true);
         t.start();
         return t;
+    }
+
+    private static void testSignalStopNonBlockingSendsGoodbyeAcrossUsbBtAndWifi() throws Exception {
+        Method signalStop = AudioBridgeService.class.getDeclaredMethod("signalStopNonBlocking");
+        signalStop.setAccessible(true);
+
+        // 1. USB + Bluetooth + Wi-Fi Duplex goodbye without acquiring service monitor lock
+        DatagramSocket pcReceiver = new DatagramSocket(0, InetAddress.getLoopbackAddress());
+        pcReceiver.setSoTimeout(2000);
+        DatagramSocket watchUplink = new DatagramSocket(0, InetAddress.getLoopbackAddress());
+        byte[] psk = WifiCrypto.generatePsk();
+        byte[] wn = WifiCrypto.generateHandshakeNonce();
+        byte[] pn = WifiCrypto.generateHandshakeNonce();
+        WifiCrypto.Session watchSess = new WifiCrypto.Session(psk, wn, pn);
+        WifiCrypto.Session pcSess = new WifiCrypto.Session(psk, wn, pn);
+
+        AudioBridgeService service = new AudioBridgeService();
+        ByteArrayOutputStream usbOut = new ByteArrayOutputStream();
+        LocalSocket usbClient = new LocalSocket(
+                new Credentials(201, Process.SHELL_UID, Process.SHELL_UID),
+                new ByteArrayInputStream(new byte[0]),
+                usbOut);
+        BluetoothSocket btClient = new BluetoothSocket();
+
+        CountDownLatch lockHeld = new CountDownLatch(1);
+        CountDownLatch releaseLock = new CountDownLatch(1);
+        Thread lockHolder = new Thread(() -> {
+            synchronized (service) {
+                lockHeld.countDown();
+                try {
+                    releaseLock.await(5, TimeUnit.SECONDS);
+                } catch (InterruptedException ignored) {
+                }
+            }
+        }, "test-monitor-holder");
+        lockHolder.setDaemon(true);
+        lockHolder.start();
+        TestSupport.assertTrue("Monitor holder should acquire service lock", lockHeld.await(2, TimeUnit.SECONDS));
+
+        try {
+            ((AtomicBoolean) TestSupport.getField(service, "running")).set(true);
+            TestSupport.setField(service, "currentMode", Mode.WIFI);
+            TestSupport.setField(service, "muted", true);
+            TestSupport.setField(service, "wifiDuplexActive", true);
+            TestSupport.setField(service, "cachedBatteryPct", 77);
+            TestSupport.setField(service, "usbClientSocket", usbClient);
+            TestSupport.setField(service, "btClientSocket", btClient);
+            TestSupport.setField(service, "udpUplinkSocket", watchUplink);
+            TestSupport.setField(service, "wifiPeerSnapshot",
+                    new AudioBridgeService.WifiPeerSnapshot(InetAddress.getLoopbackAddress(), pcReceiver.getLocalPort()));
+            TestSupport.setField(service, "wifiCryptoSession", watchSess);
+
+            long startNs = System.nanoTime();
+            signalStop.invoke(service);
+            long wallMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNs);
+
+            TestSupport.assertTrue("signalStopNonBlocking must not block or wait for monitor lock (< 50 ms), was " + wallMs + " ms",
+                    wallMs < 50L);
+            TestSupport.assertTrue("udpUplinkSocket must be closed immediately", watchUplink.isClosed());
+            TestSupport.assertTrue("usbClientSocket field must be cleared immediately",
+                    TestSupport.getField(service, "usbClientSocket") == null);
+            TestSupport.assertTrue("btClientSocket field must be cleared immediately",
+                    TestSupport.getField(service, "btClientSocket") == null);
+
+            // Wait for async goodbye thread to write & close USB and BT client sockets
+            TestSupport.waitUntil(() -> usbClient.closed.get() && btClient.closed.get(),
+                    2000, "USB and BT client sockets should close after goodbye");
+
+            byte[] usbBytes = usbOut.toByteArray();
+            TestSupport.assertEquals("USB goodbye frame length", 8, usbBytes.length);
+            TestSupport.assertEquals("USB magic 0", Protocol.MAGIC_0, usbBytes[0]);
+            TestSupport.assertEquals("USB magic 1", Protocol.MAGIC_1, usbBytes[1]);
+            TestSupport.assertEquals("USB TYPE_GOODBYE", Protocol.TYPE_GOODBYE, usbBytes[2]);
+            TestSupport.assertEquals("USB flags", Protocol.FLAG_MUTED, usbBytes[3]);
+            TestSupport.assertEquals("USB battery", 77, usbBytes[4] & 0xFF);
+            TestSupport.assertEquals("USB srKhz", 48, usbBytes[5] & 0xFF);
+
+            byte[] btBytes = ((ByteArrayOutputStream) btClient.getOutputStream()).toByteArray();
+            TestSupport.assertEquals("BT goodbye frame length", 8, btBytes.length);
+            TestSupport.assertEquals("BT TYPE_GOODBYE", Protocol.TYPE_GOODBYE, btBytes[2]);
+            TestSupport.assertEquals("BT srKhz", 16, btBytes[5] & 0xFF);
+
+            byte[] rxBuf = new byte[128];
+            DatagramPacket dp = new DatagramPacket(rxBuf, rxBuf.length);
+            pcReceiver.receive(dp);
+            WifiCrypto.DecryptedPacket dec = new WifiCrypto.DecryptedPacket(64);
+            TestSupport.assertTrue("Wi-Fi goodbye packet must decrypt on PC session",
+                    pcSess.decryptUplinkForTest(dp.getData(), dp.getLength(), dec));
+            TestSupport.assertEquals("Wi-Fi TYPE_GOODBYE", Protocol.TYPE_GOODBYE, dec.type);
+            TestSupport.assertEquals("Wi-Fi flags carry muted+duplex",
+                    (byte) (Protocol.FLAG_MUTED | Protocol.FLAG_DUPLEX), dec.flags);
+            TestSupport.assertEquals("Wi-Fi battery", 77, dec.battery);
+            TestSupport.assertEquals("Wi-Fi payloadLen", 0, dec.payloadLen);
+
+            // 2. Backward compatibility / broken pipe: write failure still closes socket cleanly
+            LocalSocket failingUsb = new LocalSocket(
+                    new Credentials(202, Process.SHELL_UID, Process.SHELL_UID),
+                    new ByteArrayInputStream(new byte[0]),
+                    new OutputStream() {
+                        @Override
+                        public void write(int b) throws IOException {
+                            throw new IOException("Broken pipe");
+                        }
+                    });
+            TestSupport.setField(service, "usbClientSocket", failingUsb);
+            signalStop.invoke(service);
+            TestSupport.waitUntil(failingUsb.closed::get, 2000,
+                    "Failing USB socket must still be closed cleanly");
+
+            System.out.println("PASS testSignalStopNonBlockingSendsGoodbyeAcrossUsbBtAndWifi (wall=" + wallMs + " ms)");
+        } finally {
+            releaseLock.countDown();
+            lockHolder.join(2000);
+            watchSess.close();
+            pcSess.close();
+            pcReceiver.close();
+            watchUplink.close();
+            service.onDestroy();
+            ((ExecutorService) TestSupport.getField(service, "controlExecutor")).awaitTermination(5, TimeUnit.SECONDS);
+        }
     }
 
 }

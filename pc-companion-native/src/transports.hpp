@@ -828,9 +828,10 @@ public:
         out.bufferPreset = st.bufferPreset;
         out.expectedDisconnect = true;
         out.liveSnapshot = true;
-        out.overflowDrops = st.overflowDrops;
-        out.underruns = st.underruns;
-        out.dropouts = st.dropouts;
+        DropoutStats sessionDropStats = audio_.sampleSessionDropoutStats();
+        out.overflowDrops = sessionDropStats.overflowDrops;
+        out.underruns = sessionDropStats.underruns;
+        out.dropouts = sessionDropStats.total();
         out.batteryEnd = st.battery;
         const NoiseSuppressionMode ns = noiseSuppression_.load(std::memory_order_acquire);
         out.noiseSuppression = ns;
@@ -2796,6 +2797,14 @@ private:
                    (mode_.load(std::memory_order_acquire) == ModePref::Auto ||
                     mode_.load(std::memory_order_acquire) == ModePref::Usb)) {
                 if (!parser.nextPacket(s, pkt)) break;
+                if (pkt.type == TYPE_GOODBYE) {
+                    if (verified) {
+                        usbExpectedDisconnect_.store(true, std::memory_order_release);
+                        diag_.record(DiagSeverity::Info, L"USB", L"USB_WATCH_GOODBYE",
+                                     L"serial=" + utf8ToWide(connectedSerial));
+                    }
+                    break;
+                }
 
                 if (!verified) {
                     verified = true;
@@ -2874,6 +2883,10 @@ private:
                 lastDisconnectExpected_.store(expected, std::memory_order_release);
                 bool prevUsb = usbConnected_.exchange(false, std::memory_order_acq_rel);
                 if (prevUsb) {
+                    if (!expected) {
+                        recordUnexpectedDisconnectDiag(diag_, ActiveTransport::Usb, L"USB_STREAM_DROPPED",
+                                                       DiagSeverity::Warn, L"serial=" + utf8ToWide(connectedSerial));
+                    }
                     finishTelemetrySession(ActiveTransport::Usb, expected);
                 }
                 micLevel_.store(0.0f);
@@ -3518,7 +3531,8 @@ private:
         }
     }
 
-    void disconnectWifi(bool expected = false) {
+    void disconnectWifi(bool expected = false, const wchar_t* diagCode = L"WIFI_TIMEOUT",
+                        DiagSeverity diagSeverity = DiagSeverity::Warn, const std::wstring& diagMsg = L"") {
         {
             std::lock_guard<std::mutex> lk(wifiCryptoMtx_);
             if (activeWifiSession_) {
@@ -3533,7 +3547,11 @@ private:
         lastWifiDuplexCtrlMs_.store(0, std::memory_order_relaxed);
         bool duplexWasActive = wifiDuplexActive_.exchange(false);
         if (wifiConnected_.exchange(false)) {
-            finishTelemetrySession(duplexWasActive ? ActiveTransport::WifiDuplex : ActiveTransport::WifiMic, expected);
+            ActiveTransport tx = duplexWasActive ? ActiveTransport::WifiDuplex : ActiveTransport::WifiMic;
+            if (!expected && diagCode && diagCode[0] != L'\0') {
+                recordUnexpectedDisconnectDiag(diag_, tx, diagCode, diagSeverity, diagMsg);
+            }
+            finishTelemetrySession(tx, expected);
             lastDisconnectExpected_.store(expected, std::memory_order_release);
             {
                 std::lock_guard<std::mutex> lbLk(wifiLoopbackMtx_);
@@ -3582,7 +3600,7 @@ private:
         size_t wireLen = sess->encryptDownlink(type, flags, 0, 16, seq, payload, copyLen, wirePkt, sizeof(wirePkt));
         if (wireLen == 0) {
             // Counter exhausted or session closed: never fall back to cleartext; trigger fresh handshake
-            disconnectWifi(false);
+            disconnectWifi(false, L"WIFI_CRYPTO_REKEY_DROP", DiagSeverity::Warn, L"downlink encrypt failed");
             wifiProbeSeq_.fetch_add(1, std::memory_order_acq_rel);
             notifyWifiDiscWake();
             return false;
@@ -3921,6 +3939,14 @@ private:
                     return;
                 }
 
+                if (dec.type == TYPE_GOODBYE) {
+                    if (wifiConnected_.load(std::memory_order_acquire)) {
+                        diag_.record(DiagSeverity::Info, L"WIFI", L"WIFI_WATCH_GOODBYE", L"watch initiated stop");
+                        disconnectWifi(true);
+                    }
+                    return;
+                }
+
                 if (wifiPeerAddr_.load(std::memory_order_acquire) != peerAddr) {
                     setWifiPeer(peerAddr);
                 }
@@ -4006,6 +4032,9 @@ private:
                 }
             };
 
+            WifiUplinkExitReason exitReason = WifiUplinkExitReason::Normal;
+            int fatalWsaErr = 0;
+
             while (running_.load(std::memory_order_acquire) &&
                    wifiBindSeq_.load(std::memory_order_acquire) == bindSeq) {
                 ModePref m = mode_.load(std::memory_order_acquire);
@@ -4042,6 +4071,8 @@ private:
                         break;
                     }
                     if (waitRes == WSA_WAIT_FAILED) {
+                        exitReason = WifiUplinkExitReason::WaitFailed;
+                        fatalWsaErr = WSAGetLastError();
                         break;
                     }
                     if (waitRes == WSA_WAIT_TIMEOUT) {
@@ -4058,6 +4089,8 @@ private:
 
                     WSANETWORKEVENTS netEvents{};
                     if (WSAEnumNetworkEvents(s, sockEvt, &netEvents) == SOCKET_ERROR) {
+                        exitReason = WifiUplinkExitReason::EnumEventsFailed;
+                        fatalWsaErr = WSAGetLastError();
                         break;
                     }
                     if (!(netEvents.lNetworkEvents & FD_READ)) {
@@ -4073,6 +4106,8 @@ private:
                                                  usbConnected_.load(std::memory_order_acquire));
                         });
                     if (fatalSockErr) {
+                        exitReason = WifiUplinkExitReason::RecvFailed;
+                        fatalWsaErr = WSAGetLastError();
                         break;
                     }
                 } else {
@@ -4084,7 +4119,12 @@ private:
                 }
             }
 
-            disconnectWifi(true);
+            if (isWifiUplinkExitExpected(exitReason)) {
+                disconnectWifi(true);
+            } else {
+                disconnectWifi(false, wifiUplinkExitDiagCode(exitReason), DiagSeverity::Error,
+                               L"WSA=" + std::to_wstring(fatalWsaErr));
+            }
             closeSocketAtomic(wifiDownlinkSock_);
             closeSocketAtomic(wifiUplinkSock_);
             if (sockEvt != WSA_INVALID_EVENT) {
@@ -4384,6 +4424,11 @@ private:
                    mode_.load(std::memory_order_acquire) == ModePref::Bluetooth &&
                    btSock_.load(std::memory_order_acquire) == connectedSock) {
                 if (!parser.nextPacket(connectedSock, pkt)) break;
+                if (pkt.type == TYPE_GOODBYE) {
+                    btExpectedDisconnect_.store(true, std::memory_order_release);
+                    diag_.record(DiagSeverity::Info, L"BT", L"BT_WATCH_GOODBYE", L"mac=" + mac);
+                    break;
+                }
                 bool isMuted = updateWatchTelemetry(pkt.battery, pkt.flags);
 
                 handleWatchMicPacket(pkt.type, pkt.payload, pkt.payloadLen, pkt.srKhz, 16000u, true, isMuted);
@@ -4397,6 +4442,10 @@ private:
             lastDisconnectExpected_.store(expected, std::memory_order_release);
             bool wasBtConnected = btConnected_.exchange(false, std::memory_order_acq_rel);
             if (wasBtConnected) {
+                if (!expected) {
+                    recordUnexpectedDisconnectDiag(diag_, ActiveTransport::Bluetooth, L"BT_STREAM_DROPPED",
+                                                   DiagSeverity::Warn, L"mac=" + mac);
+                }
                 finishTelemetrySession(ActiveTransport::Bluetooth, expected);
             }
             micLevel_.store(0.0f);
@@ -4485,7 +4534,7 @@ private:
             diagSince = sessionDiagStartSeq_;
             cb = telemetrySessionCb_;
         }
-        DropoutStats dropStats = audio_.sampleDropoutStats(GetTickCount64());
+        DropoutStats dropStats = audio_.sampleSessionDropoutStats();
         summary.overflowDrops = dropStats.overflowDrops;
         summary.underruns = dropStats.underruns;
         summary.dropouts = dropStats.total();

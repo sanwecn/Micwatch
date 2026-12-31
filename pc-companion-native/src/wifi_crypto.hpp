@@ -670,7 +670,8 @@ inline bool isValidWifiPacketType(uint8_t type, bool watchToPc) {
         return true;
     }
     if (!watchToPc) return type == TYPE_DESK_ALERT || type == TYPE_ACOUSTIC_CMD;
-    return type == TYPE_TELEMETRY || type == TYPE_PRESENCE_WAKE || type == TYPE_DOOR_EVENT || type == TYPE_SENSOR_LIVE;
+    return type == TYPE_TELEMETRY || type == TYPE_PRESENCE_WAKE || type == TYPE_DOOR_EVENT ||
+           type == TYPE_SENSOR_LIVE || type == TYPE_GOODBYE;
 }
 
 /** Non-secret 8-char uppercase SHA-256 fingerprint of the 32-byte PSK (matches Java WifiCrypto.keyFingerprint). */

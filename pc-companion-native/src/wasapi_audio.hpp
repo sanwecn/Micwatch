@@ -591,12 +591,25 @@ public:
 
     void resetDropoutStats() {
         std::lock_guard<std::mutex> lk(telemetryMtx_);
-        dropoutTracker_.reset(ring_.overflowDrops(), resampler_.underruns());
+        const uint32_t ovf = ring_.overflowDrops();
+        const uint32_t und = resampler_.underruns();
+        dropoutTracker_.reset(ovf, und);
+        sessionDropoutTracker_.reset(ovf, und);
+        sessionOverflows_ = 0;
+        sessionUnderruns_ = 0;
     }
 
     DropoutStats sampleDropoutStats(uint64_t nowMs) {
         std::lock_guard<std::mutex> lk(telemetryMtx_);
         return dropoutTracker_.update(nowMs, ring_.overflowDrops(), resampler_.underruns());
+    }
+
+    DropoutStats sampleSessionDropoutStats() {
+        std::lock_guard<std::mutex> lk(telemetryMtx_);
+        DropoutStats stats = sessionDropoutTracker_.sample(ring_.overflowDrops(), resampler_.underruns());
+        sessionOverflows_ = stats.overflowDrops;
+        sessionUnderruns_ = stats.underruns;
+        return stats;
     }
 
     // Feed incoming watch mic PCM16 mono into WASAPI output & optional monitor ring buffers (zero allocations)
@@ -1523,6 +1536,9 @@ private:
     AudioRingBuffer monitorRing_;
     DriftResampler resampler_;
     RollingDropoutTracker dropoutTracker_;
+    SessionDropoutTracker sessionDropoutTracker_;
+    uint32_t sessionOverflows_ = 0;
+    uint32_t sessionUnderruns_ = 0;
     RnnoiseDenoiser denoiser_;
     void invokeRoomCalibrationCallback(const RoomCalibrationResult& res) {
         std::function<void(const RoomCalibrationResult&)> cb;

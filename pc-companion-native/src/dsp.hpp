@@ -307,6 +307,40 @@ private:
 };
 
 /**
+ * Allocation-free monotonic cumulative session dropout tracker.
+ * Anchors to AudioRingBuffer::overflowDrops() and DriftResampler::underruns()
+ * so session telemetry preserves every dropout even across >= 30s tray-hide gaps.
+ */
+class SessionDropoutTracker {
+public:
+    void reset(uint32_t currentOverflows = 0, uint32_t currentUnderruns = 0) {
+        lastOverflows_ = currentOverflows;
+        lastUnderruns_ = currentUnderruns;
+        sessionOverflows_ = 0;
+        sessionUnderruns_ = 0;
+    }
+
+    DropoutStats sample(uint32_t totalOverflows, uint32_t totalUnderruns) {
+        uint32_t deltaOvf = (totalOverflows >= lastOverflows_) ? (totalOverflows - lastOverflows_) : totalOverflows;
+        uint32_t deltaUnd = (totalUnderruns >= lastUnderruns_) ? (totalUnderruns - lastUnderruns_) : totalUnderruns;
+        lastOverflows_ = totalOverflows;
+        lastUnderruns_ = totalUnderruns;
+        sessionOverflows_ += deltaOvf;
+        sessionUnderruns_ += deltaUnd;
+        return DropoutStats{sessionOverflows_, sessionUnderruns_};
+    }
+
+    uint32_t sessionOverflows() const { return sessionOverflows_; }
+    uint32_t sessionUnderruns() const { return sessionUnderruns_; }
+
+private:
+    uint32_t lastOverflows_ = 0;
+    uint32_t lastUnderruns_ = 0;
+    uint32_t sessionOverflows_ = 0;
+    uint32_t sessionUnderruns_ = 0;
+};
+
+/**
  * 7-tap half-band anti-aliasing FIR low-pass filter + decimation for 48kHz -> 16kHz downlink.
  * Eliminates high-frequency aliasing harshness when sending PC audio to the 16kHz watch speaker.
  */
