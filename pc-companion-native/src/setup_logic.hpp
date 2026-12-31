@@ -26,6 +26,7 @@ struct SetupBannerState {
     VbCableHealthStatus vbCableHealth = VbCableHealthStatus::Healthy;
     bool needAdb = false;
     bool needWatchApp = false;
+    bool needBtPairing = false;
     int missingCount = 0;
     bool visible = false;
     bool collapsed = false;
@@ -41,10 +42,15 @@ inline bool modeRequiresAdb(ModePref mode) {
     return mode == ModePref::Auto || mode == ModePref::Usb;
 }
 
+inline bool modeRequiresBtPairing(ModePref mode) {
+    return mode == ModePref::Bluetooth;
+}
+
 inline SetupBannerState computeSetupBannerState(ModePref mode, bool vbCableFound, bool adbMissing,
                                                 bool collapsed = false,
                                                 VbCableHealthStatus vbHealth = VbCableHealthStatus::Healthy,
-                                                bool watchAppMissing = false, bool outputNotDefaultCapture = false) {
+                                                bool watchAppMissing = false, bool outputNotDefaultCapture = false,
+                                                bool btPairingMissing = false) {
     SetupBannerState st;
     if (vbHealth == VbCableHealthStatus::InputDisabled) {
         st.needSoundSettings = true;
@@ -76,7 +82,9 @@ inline SetupBannerState computeSetupBannerState(ModePref mode, bool vbCableFound
     }
     st.needAdb = adbMissing && modeRequiresAdb(mode);
     st.needWatchApp = watchAppMissing && !adbMissing && modeRequiresAdb(mode);
-    st.missingCount = (st.hasVbCableRow() ? 1 : 0) + (st.needAdb ? 1 : 0) + (st.needWatchApp ? 1 : 0);
+    st.needBtPairing = btPairingMissing && modeRequiresBtPairing(mode);
+    st.missingCount =
+        (st.hasVbCableRow() ? 1 : 0) + (st.needAdb ? 1 : 0) + (st.needWatchApp ? 1 : 0) + (st.needBtPairing ? 1 : 0);
     st.visible = (st.missingCount > 0);
     if (st.visible) {
         st.collapsed = collapsed;

@@ -48,6 +48,7 @@ struct LayoutWidthHints {
     int rbBtW = 0;
     int btnSetupSoundSettingsW = 0;
     int btnSetupVbRepairW = 0;
+    int btnSetupBtSettingsW = 0;
     int chkEchoW = 0;
     int chkAutostartW = 0;
     int chkMonitorW = 0;
@@ -70,6 +71,7 @@ struct WindowLayout {
     bool showBannerSoundSettings = false;
     bool showBannerAdb = false;
     bool showBannerWatchApp = false;
+    bool showBannerBtPairing = false;
     bool showUsb = false;
     bool showBt = false;
     bool showWifi = false;
@@ -112,6 +114,7 @@ struct WindowLayout {
     UiRect btnSetupAdb;
     UiRect btnSetupWifi;
     UiRect btnSetupInstallApk;
+    UiRect btnSetupBtSettings;
 
     // Mode section
     UiRect lblModeTitle;
@@ -290,6 +293,7 @@ computeWindowLayout(ModePref mode, bool duplexActive, const SetupBannerState& ba
     lo.showBannerSoundSettings = banner.visible && !banner.collapsed && banner.needSoundSettings;
     lo.showBannerAdb = banner.visible && !banner.collapsed && banner.needAdb;
     lo.showBannerWatchApp = banner.visible && !banner.collapsed && banner.needWatchApp;
+    lo.showBannerBtPairing = banner.visible && !banner.collapsed && banner.needBtPairing;
     lo.showUsb = shouldShowUsbRow(mode);
     lo.showBt = shouldShowBluetoothRow(mode);
     lo.showWifi = shouldShowWifiControls(mode);
@@ -371,6 +375,13 @@ computeWindowLayout(ModePref mode, bool duplexActive, const SetupBannerState& ba
         }
         if (lo.showBannerWatchApp) {
             lo.btnSetupInstallApk = {354, rowY + 10, 110, 26};
+            rowY += kSetupBannerRowHeight;
+        }
+        if (lo.showBannerBtPairing) {
+            constexpr int kBannerBtnRight = 464;
+            const int btW = std::clamp(std::max(110, widthHints.btnSetupBtSettingsW), 110, 160);
+            lo.btnSetupBtSettings = {kBannerBtnRight - btW, rowY + 10, btW, 26};
+            rowY += kSetupBannerRowHeight;
         }
 
         y = lo.bannerTop + lo.bannerHeight + kSetupBannerGapBelow;
@@ -612,7 +623,8 @@ inline bool shouldDefaultBannerCollapsed(ModePref mode, bool duplexActive, const
     }
     const SetupBannerState expanded = computeSetupBannerState(
         mode, !banner.needVbCable && banner.vbCableHealth != VbCableHealthStatus::InputDisabled, banner.needAdb,
-        /*collapsed=*/false, banner.vbCableHealth, banner.needWatchApp, banner.needDefaultMicHint);
+        /*collapsed=*/false, banner.vbCableHealth, banner.needWatchApp, banner.needDefaultMicHint,
+        banner.needBtPairing);
     const WindowLayout expandedLayout =
         computeWindowLayout(mode, duplexActive, expanded, localMonitorEnabled, wifiPaired, showWifiMismatch,
                             sensorPanel, showTelemetry, widthHints, noiseSuppression);
@@ -848,6 +860,7 @@ struct StatusCopyInput {
     std::wstring wifiError;
     bool wifiPortFallbackActive = false;
     uint16_t wifiUplinkPort = UDP_UPLINK_PORT;
+    bool hasPairedBtDevice = true;
     std::wstring btMacStr;
 };
 
@@ -955,7 +968,12 @@ inline void populatePlainStatusCopy(const StatusCopyInput& in, EngineStatus& st,
             }
         }
     } else if (in.mode == ModePref::Bluetooth) {
-        st.detail = tr(StrId::DetailWaitingBtWatch, lang);
+        if (!in.hasPairedBtDevice) {
+            st.detail = tr(StrId::DetailBtNoDevices, lang);
+            st.diagnosticDetail = L"bt-list-empty";
+        } else {
+            st.detail = tr(StrId::DetailWaitingBtWatch, lang);
+        }
     } else {
         if (in.hasUsbDevice) {
             if (in.watchAppInstalling) {

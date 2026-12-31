@@ -118,6 +118,9 @@ void verifyLayoutGeometry(nomi::ModePref mode, bool duplexActive,
     if (lo.showBannerWatchApp) {
         visible.push_back({"btnSetupInstallApk", lo.btnSetupInstallApk});
     }
+    if (lo.showBannerBtPairing) {
+        visible.push_back({"btnSetupBtSettings", lo.btnSetupBtSettings});
+    }
     if (lo.showUsb) {
         visible.push_back({"lblUsb", lo.lblUsb});
         visible.push_back({"cbUsb", visualCombo(lo.cbUsb)});
@@ -300,11 +303,22 @@ void testModeVisibilityAndLayout() {
             nomi::computeSetupBannerState(m, false, true, false, nomi::VbCableHealthStatus::InputDisabled);
         auto bSoundOnly =
             nomi::computeSetupBannerState(m, true, true, false, nomi::VbCableHealthStatus::OutputDisabledOrMissing);
+        auto bBtPairing = nomi::computeSetupBannerState(m, true, false, false, nomi::VbCableHealthStatus::Healthy,
+                                                        false, false, /*btPairingMissing=*/true);
+        auto bVbBtPairing = nomi::computeSetupBannerState(m, false, false, false, nomi::VbCableHealthStatus::Healthy,
+                                                          false, false, /*btPairingMissing=*/true);
+        auto bBtPairingCollapsed = nomi::computeSetupBannerState(m, false, false, /*collapsed=*/true,
+                                                                 nomi::VbCableHealthStatus::Healthy, false, false,
+                                                                 /*btPairingMissing=*/true);
         const bool expectWatchRow = (m == nomi::ModePref::Auto || m == nomi::ModePref::Usb);
+        const bool expectBtRow = (m == nomi::ModePref::Bluetooth);
         assert(nomi::computeWindowLayout(m, false, bWatch).showBannerWatchApp == expectWatchRow);
         assert(nomi::computeWindowLayout(m, false, bVbWatch).showBannerWatchApp == expectWatchRow);
         assert(nomi::computeWindowLayout(m, false, bRepairWatch).showBannerWatchApp == expectWatchRow);
         assert(!nomi::computeWindowLayout(m, false, bWatchCollapsed).showBannerWatchApp);
+        assert(nomi::computeWindowLayout(m, false, bBtPairing).showBannerBtPairing == expectBtRow);
+        assert(nomi::computeWindowLayout(m, false, bVbBtPairing).showBannerBtPairing == expectBtRow);
+        assert(!nomi::computeWindowLayout(m, false, bBtPairingCollapsed).showBannerBtPairing);
         for (bool wifiPaired : {false, true}) {
             verifyLayoutGeometry(m, false, bVb, false, wifiPaired);
             verifyLayoutGeometry(m, false, bBoth, false, wifiPaired);
@@ -316,6 +330,9 @@ void testModeVisibilityAndLayout() {
             verifyLayoutGeometry(m, false, bRepairWatch, false, wifiPaired);
             verifyLayoutGeometry(m, false, bInputDisabled, false, wifiPaired);
             verifyLayoutGeometry(m, false, bSoundOnly, false, wifiPaired);
+            verifyLayoutGeometry(m, false, bBtPairing, false, wifiPaired);
+            verifyLayoutGeometry(m, false, bVbBtPairing, false, wifiPaired);
+            verifyLayoutGeometry(m, false, bBtPairingCollapsed, false, wifiPaired);
             if (m == nomi::ModePref::Auto || m == nomi::ModePref::Wifi) {
                 verifyLayoutGeometry(m, true, bBoth, false, wifiPaired);
                 verifyLayoutGeometry(m, true, bCollapsed, false, wifiPaired);
@@ -605,6 +622,29 @@ void testPlainStatusCopyAndStructuredFields() {
         assertNoForbiddenJargon(stInstalling.detail);
     }
 
+    // Verify unpaired vs paired Bluetooth plain status copy and diagnosticDetail
+    {
+        nomi::StatusCopyInput in;
+        in.mode = nomi::ModePref::Bluetooth;
+        in.hasPairedBtDevice = false;
+        nomi::EngineStatus stUnpaired;
+        nomi::populatePlainStatusCopy(in, stUnpaired);
+        assert(!stUnpaired.connected);
+        assert(stUnpaired.detail == nomi::tr(nomi::StrId::DetailBtNoDevices, nomi::ResolvedLanguage::Chinese));
+        assert(stUnpaired.diagnosticDetail == L"bt-list-empty");
+        assertNoForbiddenJargon(stUnpaired.transport);
+        assertNoForbiddenJargon(stUnpaired.detail);
+
+        in.hasPairedBtDevice = true;
+        nomi::EngineStatus stPaired;
+        nomi::populatePlainStatusCopy(in, stPaired);
+        assert(!stPaired.connected);
+        assert(stPaired.detail == nomi::tr(nomi::StrId::DetailWaitingBtWatch, nomi::ResolvedLanguage::Chinese));
+        assert(stPaired.diagnosticDetail.empty());
+        assertNoForbiddenJargon(stPaired.transport);
+        assertNoForbiddenJargon(stPaired.detail);
+    }
+
     std::printf("[PASS] Structured EngineStatus fields and plain Chinese status copy\n");
 }
 
@@ -856,6 +896,16 @@ void testCollapsibleBannerAndWorkAreaClamping() {
         nomi::shouldDefaultBannerCollapsed(nomi::ModePref::Auto, false, bAutoVbWatch, loAutoVbWatch.clientHeight - 1));
     assert(!nomi::shouldDefaultBannerCollapsed(nomi::ModePref::Auto, false, bAutoVbWatch, loAutoVbWatch.clientHeight));
 
+    // Bluetooth pairing row accounted for by auto-collapse check
+    const auto bBtVbPair = nomi::computeSetupBannerState(nomi::ModePref::Bluetooth, false, false, /*collapsed=*/false,
+                                                         nomi::VbCableHealthStatus::Healthy, false, false,
+                                                         /*btPairingMissing=*/true);
+    const auto loBtVbPair = nomi::computeWindowLayout(nomi::ModePref::Bluetooth, false, bBtVbPair, false);
+    assert(loBtVbPair.showBannerBtPairing);
+    assert(
+        nomi::shouldDefaultBannerCollapsed(nomi::ModePref::Bluetooth, false, bBtVbPair, loBtVbPair.clientHeight - 1));
+    assert(!nomi::shouldDefaultBannerCollapsed(nomi::ModePref::Bluetooth, false, bBtVbPair, loBtVbPair.clientHeight));
+
     // Local monitor row accounted for by auto-collapse check
     const auto loMonExpanded = nomi::computeWindowLayout(nomi::ModePref::Usb, false, bAutoBoth, true);
     assert(nomi::shouldDefaultBannerCollapsed(nomi::ModePref::Usb, false, bAutoBoth, loMonExpanded.clientHeight - 1,
@@ -1018,6 +1068,7 @@ void testDynamicTextMeasurementWidthHints() {
     enHints.rbBtW = 94;
     enHints.btnSetupSoundSettingsW = 114;
     enHints.btnSetupVbRepairW = 84;
+    enHints.btnSetupBtSettingsW = 132;
     enHints.chkEchoW = 172;
     enHints.chkAutostartW = 128;
     enHints.chkMonitorW = 198;
@@ -1044,6 +1095,16 @@ void testDynamicTextMeasurementWidthHints() {
     assert(loRepair.btnSetupSoundSettings.w >= enHints.btnSetupSoundSettingsW);
     assert(loRepair.btnSetupVbRepair.w >= enHints.btnSetupVbRepairW);
     assert(loRepair.btnSetupVbRepair.x + loRepair.btnSetupVbRepair.w < loRepair.btnSetupSoundSettings.x);
+
+    // 2b. Setup banner Bluetooth Settings button expands to fit measured English text within banner bounds
+    const SetupBannerState btBanner = computeSetupBannerState(ModePref::Bluetooth, false, false, false,
+                                                              VbCableHealthStatus::Healthy, false, false, true);
+    const WindowLayout loBtBanner = computeWindowLayout(ModePref::Bluetooth, false, btBanner, false, true, false,
+                                                        SensorPanelConfig{}, false, enHints);
+    assert(loBtBanner.showBannerBtPairing);
+    assert(loBtBanner.btnSetupBtSettings.w >= enHints.btnSetupBtSettingsW);
+    assert(loBtBanner.btnSetupBtSettings.x + loBtBanner.btnSetupBtSettings.w <= 464);
+    verifyLayoutGeometry(ModePref::Bluetooth, false, btBanner, false, true, false, false, enHints);
 
     // 3. Zero overlaps across all modes, duplex states, and banners with widened English hints
     for (ModePref m : {ModePref::Auto, ModePref::Usb, ModePref::Wifi, ModePref::WifiMic, ModePref::Bluetooth}) {

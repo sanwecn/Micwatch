@@ -216,6 +216,52 @@ void testSetupBannerStates() {
         assert(nonUsbWatch.layoutOffsetY == 0);
     }
 
+    // Bluetooth pairing missing: shown only in Bluetooth mode
+    {
+        auto btOnly = nomi::computeSetupBannerState(nomi::ModePref::Bluetooth, true, false, /*collapsed=*/false,
+                                                    nomi::VbCableHealthStatus::Healthy, /*watchAppMissing=*/false,
+                                                    /*outputNotDefaultCapture=*/false, /*btPairingMissing=*/true);
+        assert(btOnly.visible);
+        assert(!btOnly.needVbCable);
+        assert(!btOnly.needAdb);
+        assert(!btOnly.needWatchApp);
+        assert(btOnly.needBtPairing);
+        assert(btOnly.missingCount == 1);
+        assert(btOnly.bannerHeight ==
+               nomi::kSetupBannerHeaderHeight + nomi::kSetupBannerRowHeight + nomi::kSetupBannerBottomPad);
+        assert(btOnly.layoutOffsetY == btOnly.bannerHeight + nomi::kSetupBannerGapBelow);
+
+        auto btAndVb = nomi::computeSetupBannerState(nomi::ModePref::Bluetooth, false, false, /*collapsed=*/false,
+                                                     nomi::VbCableHealthStatus::Healthy, /*watchAppMissing=*/false,
+                                                     /*outputNotDefaultCapture=*/false, /*btPairingMissing=*/true);
+        assert(btAndVb.visible);
+        assert(btAndVb.needVbCable);
+        assert(btAndVb.needBtPairing);
+        assert(btAndVb.missingCount == 2);
+        assert(btAndVb.bannerHeight ==
+               nomi::kSetupBannerHeaderHeight + 2 * nomi::kSetupBannerRowHeight + nomi::kSetupBannerBottomPad);
+
+        auto btCollapsed = nomi::computeSetupBannerState(nomi::ModePref::Bluetooth, false, false, /*collapsed=*/true,
+                                                         nomi::VbCableHealthStatus::Healthy, /*watchAppMissing=*/false,
+                                                         /*outputNotDefaultCapture=*/false, /*btPairingMissing=*/true);
+        assert(btCollapsed.visible && btCollapsed.collapsed);
+        assert(btCollapsed.needVbCable && btCollapsed.needBtPairing);
+        assert(btCollapsed.missingCount == 2);
+        assert(btCollapsed.bannerHeight == nomi::kSetupBannerHeaderHeight);
+
+        for (nomi::ModePref m :
+             {nomi::ModePref::Auto, nomi::ModePref::Usb, nomi::ModePref::Wifi, nomi::ModePref::WifiMic}) {
+            auto nonBt = nomi::computeSetupBannerState(m, true, false, /*collapsed=*/false,
+                                                       nomi::VbCableHealthStatus::Healthy, /*watchAppMissing=*/false,
+                                                       /*outputNotDefaultCapture=*/false, /*btPairingMissing=*/true);
+            assert(!nonBt.visible);
+            assert(!nonBt.needBtPairing);
+            assert(nonBt.missingCount == 0);
+            assert(nonBt.bannerHeight == 0);
+            assert(nonBt.layoutOffsetY == 0);
+        }
+    }
+
     std::printf("[PASS] setup banner visibility, collapsed summary, and layout offset states\n");
 }
 
