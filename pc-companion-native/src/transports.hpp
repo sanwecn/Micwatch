@@ -1824,6 +1824,34 @@ private:
         }
     }
 
+    // Caller must hold audioStateTransitionMtx_.
+    void activateTransportSessionLocked(ActiveTransport transport, uint64_t sessionGen,
+                                        bool applyInitialPacketState = false, int initialBattery = -1,
+                                        bool initialMuted = false) {
+        lastDisconnectExpected_.store(false, std::memory_order_release);
+        if (applyInitialPacketState) {
+            battery_.store(initialBattery, std::memory_order_release);
+            muted_.store(initialMuted, std::memory_order_release);
+        }
+        audio_.clearMicBuffer();
+        audio_.resetDropoutStats();
+        audio_.setTelemetrySuppressed(false);
+        const int startBattery = applyInitialPacketState ? initialBattery : battery_.load(std::memory_order_relaxed);
+        beginTelemetrySession(transport, startBattery, sessionGen);
+    }
+
+    // Caller must hold audioStateTransitionMtx_ after transportOwnership_.release(...) returns true.
+    void finalizeReleasedSessionLocked(ActiveTransport transport, bool expected, uint64_t sessionGen) {
+        finishTelemetrySession(transport, expected, sessionGen);
+        lastDisconnectExpected_.store(expected, std::memory_order_release);
+        micLevel_.store(0.0f);
+        micPeakDbfs_.store(kMicMeterFloorDbfs, std::memory_order_relaxed);
+        audio_.setTelemetrySuppressed(true);
+        audio_.clearMicBuffer();
+        audio_.resetDropoutStats();
+        resetTelemetryIfDisconnected();
+    }
+
     void syncWatchSensorStateOnConnect() {
         const bool presenceWake = presenceWakeEnabled_.load(std::memory_order_acquire);
         sendAcousticCmd(ACOUSTIC_CMD_SET_PRESENCE_WAKE, presenceWake ? 1u : 0u, 0u);
@@ -2891,14 +2919,10 @@ private:
                         if (!isTransportStillActive(usbToken)) {
                             usbConnectAborted = true;
                         } else {
-                            lastDisconnectExpected_.store(false, std::memory_order_release);
-                            battery_.store(static_cast<int>(pkt.battery), std::memory_order_release);
-                            muted_.store((pkt.flags & FLAG_MUTED) != 0, std::memory_order_release);
-                            audio_.clearMicBuffer();
-                            audio_.resetDropoutStats();
-                            audio_.setTelemetrySuppressed(false);
-                            beginTelemetrySession(ActiveTransport::Usb, static_cast<int>(pkt.battery),
-                                                  usbToken.sessionGen);
+                            activateTransportSessionLocked(ActiveTransport::Usb, usbToken.sessionGen,
+                                                           /*applyInitialPacketState=*/true,
+                                                           static_cast<int>(pkt.battery),
+                                                           (pkt.flags & FLAG_MUTED) != 0);
                         }
                     }
                     if (usbConnectAborted) {
@@ -2951,14 +2975,7 @@ private:
                     std::lock_guard<std::mutex> transitionLk(audioStateTransitionMtx_);
                     releasedOwnership = transportOwnership_.release(usbToken);
                     if (releasedOwnership) {
-                        finishTelemetrySession(ActiveTransport::Usb, expected, usbToken.sessionGen);
-                        lastDisconnectExpected_.store(expected, std::memory_order_release);
-                        micLevel_.store(0.0f);
-                        micPeakDbfs_.store(kMicMeterFloorDbfs, std::memory_order_relaxed);
-                        audio_.setTelemetrySuppressed(true);
-                        audio_.clearMicBuffer();
-                        audio_.resetDropoutStats();
-                        resetTelemetryIfDisconnected();
+                        finalizeReleasedSessionLocked(ActiveTransport::Usb, expected, usbToken.sessionGen);
                     }
                 }
                 if (releasedOwnership) {
@@ -3055,7 +3072,7 @@ private:
         std::shared_ptr<WifiCryptoSession> session;
     };
 
-    void applyWifiPskWithPersistence(const std::array<uint8_t, WIFI_CRYPTO_KEY_LEN>& psk, bool notifyState) {
+    std::wstring persistAndApplyWifiPsk(const std::array<uint8_t, WIFI_CRYPTO_KEY_LEN>& psk, bool clearKeySyncPending) {
         std::wstring fp = wifiPskFingerprintWide(psk);
         std::array<uint8_t, WIFI_CRYPTO_HS_NONCE_LEN> nextPcNonce{};
         crypto_detail::fillRandomBytes(nextPcNonce.data(), nextPcNonce.size());
@@ -3064,15 +3081,22 @@ private:
             [&]() {
                 wifiPsk_ = psk;
                 wifiPskReady_.store(true, std::memory_order_release);
-                wifiPskFingerprint_ = std::move(fp);
+                wifiPskFingerprint_ = fp;
                 resetWifiCryptoSessionLocked();
-                wifiKeySyncPending_.store(false, std::memory_order_release);
+                if (clearKeySyncPending) {
+                    wifiKeySyncPending_.store(false, std::memory_order_release);
+                }
                 wifiPcNonce_ = nextPcNonce;
             });
         crypto_detail::secureZero(nextPcNonce.data(), nextPcNonce.size());
         disconnectWifi(true);
         wifiProbeSeq_.fetch_add(1, std::memory_order_acq_rel);
         notifyWifiDiscWake();
+        return fp;
+    }
+
+    void applyWifiPskWithPersistence(const std::array<uint8_t, WIFI_CRYPTO_KEY_LEN>& psk, bool notifyState) {
+        (void)persistAndApplyWifiPsk(psk, /*clearKeySyncPending=*/true);
         if (notifyState) {
             notifyStateChanged();
         }
@@ -3096,22 +3120,7 @@ private:
         if (!crypto_detail::fillRandomBytes(nextPsk.bytes.data(), nextPsk.bytes.size())) {
             return false;
         }
-        std::array<uint8_t, WIFI_CRYPTO_HS_NONCE_LEN> nextPcNonce{};
-        crypto_detail::fillRandomBytes(nextPcNonce.data(), nextPcNonce.size());
-        std::wstring fp = wifiPskFingerprintWide(nextPsk.bytes);
-        persistAndSwapWifiKey(
-            wifiKeyPersistMtx_, wifiCryptoMtx_, [&]() { saveWifiPskDpapi(getConfigDir(), nextPsk.bytes); },
-            [&]() {
-                wifiPsk_ = nextPsk.bytes;
-                wifiPskReady_.store(true, std::memory_order_release);
-                wifiPskFingerprint_ = fp;
-                resetWifiCryptoSessionLocked();
-                wifiPcNonce_ = nextPcNonce;
-            });
-        crypto_detail::secureZero(nextPcNonce.data(), nextPcNonce.size());
-        disconnectWifi(true);
-        wifiProbeSeq_.fetch_add(1, std::memory_order_acq_rel);
-        notifyWifiDiscWake();
+        const std::wstring fp = persistAndApplyWifiPsk(nextPsk.bytes, /*clearKeySyncPending=*/false);
 
         bool usbSynced = false;
         SOCKET sUsb = usbStreamSock_.load(std::memory_order_acquire);
@@ -3625,14 +3634,7 @@ private:
             const auto wifiToken = transportOwnership_.current();
             releasedOwnership = isWifiTransport(wifiToken.transport) && transportOwnership_.release(wifiToken);
             if (releasedOwnership) {
-                finishTelemetrySession(wifiToken.transport, expected, wifiToken.sessionGen);
-                lastDisconnectExpected_.store(expected, std::memory_order_release);
-                audio_.setTelemetrySuppressed(true);
-                audio_.clearMicBuffer();
-                audio_.resetDropoutStats();
-                micLevel_.store(0.0f);
-                micPeakDbfs_.store(kMicMeterFloorDbfs, std::memory_order_relaxed);
-                resetTelemetryIfDisconnected();
+                finalizeReleasedSessionLocked(wifiToken.transport, expected, wifiToken.sessionGen);
             }
         }
         if (wasWifiConnected || releasedOwnership) {
@@ -4040,13 +4042,9 @@ private:
                         if (!wifiToken.valid()) return;
                         newlyClaimed = true;
                         wifiConnected_.store(true, std::memory_order_release);
-                        lastDisconnectExpected_.store(false, std::memory_order_release);
-                        battery_.store(static_cast<int>(batt), std::memory_order_release);
-                        muted_.store((flags & FLAG_MUTED) != 0, std::memory_order_release);
-                        audio_.clearMicBuffer();
-                        audio_.resetDropoutStats();
-                        audio_.setTelemetrySuppressed(false);
-                        beginTelemetrySession(desiredWifi, static_cast<int>(batt), wifiToken.sessionGen);
+                        activateTransportSessionLocked(desiredWifi, wifiToken.sessionGen,
+                                                       /*applyInitialPacketState=*/true, static_cast<int>(batt),
+                                                       (flags & FLAG_MUTED) != 0);
                     }
                     duplexChanged = wifiDuplexActive_.exchange(wantDuplex, std::memory_order_acq_rel) != wantDuplex;
                 }
@@ -4508,13 +4506,8 @@ private:
                     btConnectAborted = true;
                     (void)transportOwnership_.release(btToken);
                 } else {
-                    lastDisconnectExpected_.store(false, std::memory_order_release);
                     prevBt = btConnected_.exchange(true, std::memory_order_acq_rel);
-                    audio_.clearMicBuffer();
-                    audio_.resetDropoutStats();
-                    audio_.setTelemetrySuppressed(false);
-                    beginTelemetrySession(ActiveTransport::Bluetooth, battery_.load(std::memory_order_relaxed),
-                                          btToken.sessionGen);
+                    activateTransportSessionLocked(ActiveTransport::Bluetooth, btToken.sessionGen);
                 }
             }
             if (btConnectAborted) {
@@ -4565,14 +4558,7 @@ private:
                 std::lock_guard<std::mutex> transitionLk(audioStateTransitionMtx_);
                 releasedOwnership = transportOwnership_.release(btToken);
                 if (releasedOwnership) {
-                    finishTelemetrySession(ActiveTransport::Bluetooth, expected, btToken.sessionGen);
-                    lastDisconnectExpected_.store(expected, std::memory_order_release);
-                    micLevel_.store(0.0f);
-                    micPeakDbfs_.store(kMicMeterFloorDbfs, std::memory_order_relaxed);
-                    audio_.setTelemetrySuppressed(true);
-                    audio_.clearMicBuffer();
-                    audio_.resetDropoutStats();
-                    resetTelemetryIfDisconnected();
+                    finalizeReleasedSessionLocked(ActiveTransport::Bluetooth, expected, btToken.sessionGen);
                 }
             }
             if (wasBtConnected || releasedOwnership) {
