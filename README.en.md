@@ -69,7 +69,8 @@ Download `NomiWatchMic.exe` and `NomiWatchMic.apk` (with `SHA256SUMS.txt`) from 
 - **USB Wired (48 kHz · 10 ms frames)**: Dock the watch on USB and launch Micwatch. It connects automatically over an authenticated abstract socket (`localabstract:nomi_watchmic_usb` with `SO_PEERCRED` UID verification) and automatically syncs a 256-bit Wi-Fi pairing key for future wireless use.
 - **Wi-Fi (16 kHz Duplex or Mic-Only · AES-256-GCM)**:
   - If you already connected over USB once, simply select **Wi-Fi** or **Wi-Fi Mic** on the watch.
-  - Otherwise, switch the PC companion to **Wi-Fi** to view the 6-digit pairing code and enter the same 6 digits on the watch keypad. If the PC pairing changes later, the watch displays an interactive **Re-pair** recovery screen.
+  - Otherwise, switch the PC companion to **Wi-Fi** to view the 6-digit pairing code and enter the same 6 digits on the watch keypad. Both sides display a verifiable 8-character pairing fingerprint (short ID) so you can confirm they match or unpair independently from the Mode Picker.
+  - In the prebuilt **v1.8.1** release (`e203f58`), a Wi-Fi key mismatch shows a status banner on the watch face (unpair/re-pair from the Mode Picker if needed). On the **`main` branch** (unreleased), mismatch handling is upgraded to an interactive, non-destructive **Re-pair** recovery screen that shows the watch's current short pairing ID and keeps the existing pairing intact until a valid new 6-digit code is committed.
 - **Bluetooth (Offline Mic-Only)**: Pair your watch with Windows Bluetooth, then select **Bluetooth** on both sides.
 
 ---
@@ -85,7 +86,7 @@ Download `NomiWatchMic.exe` and `NomiWatchMic.apk` (with `SHA256SUMS.txt`) from 
 ### 2. Dual Skins & Bilingual Watch UI
 - **NOMI** and **Bloub Cloud** skins with round and square Wear OS display support, adaptive low frame rates while idle, and automatic SurfaceView self-healing.
 - **Full English & Simplified Chinese UI** (`WatchStrings` on watch, `i18n.hpp` on PC) with automatic OS locale detection and instant in-app switching (`Auto / English / 中文`).
-- **Structured Error Recovery (`RecoveryOverlayView`)**: Actionable on-watch recovery for first-time or permanent mic permission denial, Bluetooth off/permission errors, missing system settings activities (with manual step-by-step guidance), audio/network failures, and one-tap Wi-Fi re-pairing.
+- **Structured Error Recovery (`RecoveryOverlayView`)**: Actionable on-watch recovery for permanent mic permission denial, Bluetooth off/unavailable, and audio/network failures. *(Enhanced on `main`, unreleased)*: first-time mic permission retry, Bluetooth permission error recovery, manual settings guidance when a watch ROM lacks system settings intents, and non-destructive Wi-Fi mismatch re-pairing with verifiable short pairing ID display.
 
 ### 3. Watch Lab & Audio Enhancements
 - **Optional Embedded RNNoise AI Denoiser**: Static C99 RNNoise built into `NomiWatchMic.exe` (default Off for 0 ms extra latency; switchable to RNNoise AI or classic noise gate).
@@ -108,14 +109,14 @@ Micwatch/
 ├── .github/workflows/          # Multi-OS CI (Linux/Windows tests + APK/EXE), Lint/Cppcheck, signed Releases
 ├── docs/images/                # Hero banner and real-device screenshots
 ├── AGENTS.md                   # Exact local build, test, and guardrail instructions
-├── watch-app/                  # Zero-dependency Wear OS / Android (API 26+) Java app (v1.8.1)
+├── watch-app/                  # Zero-dependency Wear OS / Android (API 26+) Java app (main branch)
 │   ├── src/com/nomi/watchmic/  # MainActivity, AudioBridgeService, WifiCrypto, WifiKeyStore, WatchStrings,
 │   │                           # NomiFaceView, BloubCloudRenderer, ModePickerView, WifiPairingView,
 │   │                           # RecoveryOverlayView, CalibrationOverlayView, DoorAlertActivity, sensors
 │   ├── test/                   # 27 standalone JVM test suites (no Android SDK required)
 │   ├── test.sh / test.ps1      # Cross-platform watch-app JVM test runner (driven by test/test-manifest.txt)
 │   └── build.ps1               # Command-line APK build & signing script
-├── pc-companion-native/        # Native C++20 Windows companion (single-file .exe, v1.8.1)
+├── pc-companion-native/        # Native C++20 Windows companion (single-file .exe, main branch)
 │   ├── src/                    # GDI+ UI, transports, AES-256-GCM crypto, WASAPI, DSP, RNNoise, Room EQ, Watch Lab, i18n
 │   ├── tests/                  # 29 portable C++20 unit test suites
 │   ├── test.sh / test.ps1      # Cross-platform native C++20 test runner

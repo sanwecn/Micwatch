@@ -226,11 +226,11 @@ public class ModePickerViewTest {
         view.activateFocusedItem();
         TestSupport.assertEquals("unpaired activation does not invoke unpair", 0, unpairCalls[0]);
 
-        // Set paired -> label shows plain-language paired state without raw hex keyId, hides 需配对 badges, and focus can reach FOCUS_WIFI_UNPAIR
+        // Set paired -> label shows verifiable short pairing ID, hides 需配对 badges, and focus can reach FOCUS_WIFI_UNPAIR
         view.setWifiPaired(true, "630DCD29");
         TestSupport.assertTrue("WIFI card hides 需配对 badge when paired", !view.isWifiPairBadgeVisible(Mode.WIFI));
         TestSupport.assertTrue("WIFI_MIC card hides 需配对 badge when paired", !view.isWifiPairBadgeVisible(Mode.WIFI_MIC));
-        TestSupport.assertEquals("paired status label uses plain language without raw hex keyId", "Wi-Fi 已配对 · 取消配对",
+        TestSupport.assertEquals("paired status label retains verifiable short pairing ID", "Wi-Fi 已配对 630DCD29 · 取消配对",
                 unpairView.getText().toString());
         view.moveFocus(1); // index 6: wifiUnpair
         TestSupport.assertEquals("focus reaches FOCUS_WIFI_UNPAIR when paired",
@@ -247,7 +247,7 @@ public class ModePickerViewTest {
         // Moving focus away disarms safely
         view.moveFocus(-1);
         TestSupport.assertTrue("moving focus away disarms unpair", !view.isWifiUnpairArmed());
-        TestSupport.assertEquals("normal label restored after disarm", "Wi-Fi 已配对 · 取消配对",
+        TestSupport.assertEquals("normal label restored after disarm", "Wi-Fi 已配对 630DCD29 · 取消配对",
                 unpairView.getText().toString());
 
         // Arm again, let 4s expire -> must not invoke unpair on next tap (re-arms instead)
@@ -271,15 +271,15 @@ public class ModePickerViewTest {
         TestSupport.assertEquals("unpairing clamps focus away from FOCUS_WIFI_UNPAIR",
                 ModePickerView.FOCUS_KEEP_SCREEN_ON, view.getFocusedIndex());
 
-        // Paired label never exposes raw hex keyId regardless of length or null
+        // Long keyIdHex is truncated to 8 characters in the unpair chip label; null omits suffix
         view.setWifiPaired(true, "630DCD29AABBCCDD");
-        TestSupport.assertEquals("long keyIdHex not leaked into paired label",
-                "Wi-Fi 已配对 · 取消配对", unpairView.getText().toString());
+        TestSupport.assertEquals("long keyIdHex truncated to 8 chars in paired label",
+                "Wi-Fi 已配对 630DCD29 · 取消配对", unpairView.getText().toString());
         view.setWifiPaired(true, "AB12");
-        TestSupport.assertEquals("short keyIdHex not leaked into paired label",
-                "Wi-Fi 已配对 · 取消配对", unpairView.getText().toString());
+        TestSupport.assertEquals("short keyIdHex preserved in paired label",
+                "Wi-Fi 已配对 AB12 · 取消配对", unpairView.getText().toString());
         view.setWifiPaired(true, null);
-        TestSupport.assertEquals("null keyIdHex uses plain paired label",
+        TestSupport.assertEquals("null keyIdHex omits suffix in paired label",
                 "Wi-Fi 已配对 · 取消配对", unpairView.getText().toString());
     }
 
@@ -724,14 +724,22 @@ public class ModePickerViewTest {
             TestSupport.assertEquals("BT permission primary action dispatched",
                     BridgeError.BLUETOOTH_PERMISSION_DENIED, primaryActions.get(primaryActions.size() - 1));
 
-            // WIFI_KEY_MISMATCH primary action (one-tap re-pair)
+            // WIFI_KEY_MISMATCH primary action with verifiable short pairing ID
             WatchStrings.setActiveLangForTest(WatchStrings.Lang.ZH);
-            overlay.showError(BridgeError.WIFI_KEY_MISMATCH, true);
+            overlay.showWifiKeyMismatch("630DCD29AABBCCDD");
+            TestSupport.assertEquals("WIFI_KEY_MISMATCH stores 8-char short pairing ID",
+                    "630DCD29", overlay.getWifiKeyIdShort());
+            TestSupport.assertTrue("ZH Wi-Fi mismatch message displays verifiable short ID",
+                    messageView.getText().toString().contains("630DCD29"));
             TestSupport.assertEquals("ZH Wi-Fi mismatch action is 重新配对",
                     WatchStrings.errorAction(BridgeError.WIFI_KEY_MISMATCH, WatchStrings.Lang.ZH),
                     primaryBtn.getText().toString());
             TestSupport.assertTrue("WIFI_KEY_MISMATCH primary button visible",
                     primaryBtn.getVisibility() == View.VISIBLE);
+            WatchStrings.setActiveLangForTest(WatchStrings.Lang.EN);
+            overlay.refreshLanguage();
+            TestSupport.assertTrue("EN Wi-Fi mismatch message preserves verifiable short ID after refresh",
+                    messageView.getText().toString().contains("630DCD29"));
             TestSupport.assertTrue("primaryBtn click handled for WIFI_KEY_MISMATCH", primaryBtn.performClick());
             TestSupport.assertEquals("WIFI_KEY_MISMATCH primary action dispatched",
                     BridgeError.WIFI_KEY_MISMATCH, primaryActions.get(primaryActions.size() - 1));

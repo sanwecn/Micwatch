@@ -49,9 +49,11 @@
 
 前往 **[GitHub 最新发布页](https://github.com/sanwecn/Micwatch/releases/latest)** 直接下载预编译双端安装包（含 `SHA256SUMS.txt` 校验），或按文末说明一键从源码编译：
 
-> **v1.8.1 升级与安全配对说明**：从 v1.7.0 或更早版本升级至 **v1.8.1** 时，请同步更新手表 APK 与 Windows EXE，以确保双向传感器同步、桌面提醒、气压计推门哨兵及 USB 房间 EQ 校准正常工作。USB 通道采用带 `SO_PEERCRED` UID 鉴权的抽象本地套接字（`localabstract:nomi_watchmic_usb`），Wi-Fi UDP 采用双向认证 + HKDF-SHA256 + 逐包 AES-256-GCM 加密传输。首次使用 Wi-Fi 模式前，支持以下两种方式完成配对：
+> **v1.8.1 升级与安全配对说明**：从 v1.7.0 或更早版本升级至 **v1.8.1** 时，请同步更新手表 APK 与 Windows EXE，以确保双向传感器同步、桌面提醒、气压计推门哨兵及 USB 房间 EQ 校准正常工作。USB 通道采用带 `SO_PEERCRED` UID 鉴权的抽象本地套接字（`localabstract:nomi_watchmic_usb`），Wi-Fi UDP 采用双向认证 + HKDF-SHA256 + 逐包 AES-256-GCM 加密传输。首次使用 Wi-Fi 模式前，支持以下两种方式完成配对（**双端均支持在界面查看 8 位配对指纹/短标识以便核对，并支持独立确认取消配对或轮换密钥**）：
 > 1. **免 ADB 6 位配对码配对**：在 Windows 客户端切至 Wi-Fi 模式查看/输入 6 位配对码，并在手表端选择 Wi-Fi 模式后于配对键盘输入相同 6 位码，双端本地派生一致的 256-bit 加密密钥并立即开始局域网直连。
 > 2. **USB 一次插线自动同步**：将手表插一次 USB 底座连接，即可通过安全通道自动同步随机 256-bit Wi-Fi 密钥，后续切至 Wi-Fi 无需手动输入配对码。
+>
+> 注：预编译 **v1.8.1**（`e203f58`）在检测到 Wi-Fi 校验不匹配时会在手表表盘顶部弹出状态横幅提示；**`main` 分支（未发布）** 新增了交互式错误恢复增强（首次录音拒权重试、蓝牙权限异常恢复、系统设置跳转失败手动指引，以及保留旧配对且可核对当前短标识的非破坏性 Wi-Fi 重配界面）。
 
 - **`NomiWatchMic.exe`**：Windows 原生 C++20 单文件绿软，无需 Python / 运行库，双击即用（支持 `--minimized` 静默托盘自启、PerMonitorV2 高分屏深色界面、WASAPI 设备热插拔、Wi-Fi AES-256-GCM 加密与 DPAPI 密钥管理、三档缓冲预设与丢帧统计、本机试音监听、防啸叫门控与一键导出诊断报告）。
 - **`NomiWatchMic.apk`**：小米手表 / Wear OS (API 26+) 安装包，内置 **NOMI** 与 **Bloub 云朵** 双皮肤、圆/方表盘适配、手势提示与错误恢复覆盖层、USB 抽象套接字鉴权、Wi-Fi AES-256-GCM 加密与 Keystore 密钥存储、无线省电门控及「仅 USB 底座 / 用户设置常亮」策略。将 `NomiWatchMic.apk` 放在 `NomiWatchMic.exe` 同目录（或点击弹窗选择 APK）后，插上 USB 底座即可在 Windows 伴侣顶部引导栏点击 **「安装手表端」** 一键完成安装、授予录音权限并启动，也支持手动执行 `adb install -r NomiWatchMic.apk`。
@@ -126,7 +128,7 @@ flowchart LR
   - **实时音频提权 & 低延迟外放**：音频收发线程提升至 `THREAD_PRIORITY_URGENT_AUDIO`（nice `-19`），`WakeLock` 续期下放后台线程且通过无锁 `WifiPeerSnapshot` 消除音频热路径锁竞争；Wi-Fi 双向外放采用 `AudioTrack.Builder` + `PERFORMANCE_MODE_LOW_LATENCY`（失败自动回退）。
   - **USB 抽象本地套接字鉴权**：USB 模式采用 `localabstract:nomi_watchmic_usb`（`LocalServerSocket`）并通过 `SO_PEERCRED` 仅放行 `adbd`（`SHELL_UID` / `root`），配合 Android 9 `Os.poll`、`Os.shutdown` 与 `shutdownInput/Output` 彻底杜绝本地非授权 App 窃听及关闭阻塞。
   - **Wi-Fi 逐包 AES-256-GCM + Android Keystore**：v2 双向 HMAC 认证握手 + HKDF-SHA256 独立会话密钥 + 64 包无符号防重放窗口 + Peer-IP 锁定；256-bit PSK 经 Android Keystore AES-256-GCM 封装持久化（含 Wear OS 9 Keymaster 异常别名重建与 `MODE_PRIVATE` 兜底）。
-  - **无线省电门控 & 结构化错误恢复**：断连期间自动释放音频硬件与 `WifiLock`、指数退避广播并在空闲超时后退出；内置 `BridgeError` 结构化异常体系与 `RecoveryOverlayView` 交互恢复页，覆盖首次/永久录音拒权、蓝牙权限异常、蓝牙关闭自动恢复、系统设置跳转失败手动指引与 Wi-Fi 配对失效一键重配；完整中英双语界面（`WatchStrings`）；常亮策略坚持「仅 USB 底座 / 用户设置常亮」且只在 `onCreate()` 一次性设置，杜绝 Wear OS 9 SurfaceFlinger BufferQueue 泄漏。
+  - **无线省电门控 & 结构化错误恢复**：断连期间自动释放音频硬件与 `WifiLock`、指数退避广播并在空闲超时后退出；内置 `BridgeError` 结构化异常体系、`AudioRecord` 3 次重试、蓝牙开启自动恢复与 `RecoveryOverlayView` 交互恢复页，并支持完整中英双语界面（`WatchStrings`）（**`main` 分支新增**：首次录音拒权重试、蓝牙权限异常恢复、系统设置跳转失败手动指引，以及展示当前配对短标识且不破坏原配对的 Wi-Fi 校验不匹配重配流程）；常亮策略坚持「仅 USB 底座 / 用户设置常亮」且只在 `onCreate()` 一次性设置，杜绝 Wear OS 9 SurfaceFlinger BufferQueue 泄漏。
   - **自适应低帧率 & 降温护屏**：预计算 81 点圆角超椭圆 LUT 与静态云朵 `Path` 缓存；断连/静默/静音自适应降至低帧率，`onPause`/`onStop` 自动停止后台渲染（保持独立 `SurfaceView` + 毫秒级画布自愈看门狗）。
 
 ### 4. 真机实测对比（Windows 11 + 小米手表 Wear 3100）
@@ -157,7 +159,7 @@ Micwatch/
 ├── .github/workflows/          # 多平台 CI（Linux/Windows 单测+APK/EXE）、Lint/Cppcheck 与签名 Release 流水线
 ├── docs/images/                # Hero 展示图与手表双皮肤 / PC 实机截图
 ├── AGENTS.md                   # 本地编译、测试验证命令与平台红线规范
-├── watch-app/                  # 原生零依赖 Wear OS / Android (API 26+) 手表端 Java 源码 (v1.8.1)
+├── watch-app/                  # 原生零依赖 Wear OS / Android (API 26+) 手表端 Java 源码（main 分支）
 │   ├── src/com/nomi/watchmic/
 │   │   ├── MainActivity.java        # 四模调度、皮肤/常亮/语言/传感器记忆、USB 检测、表冠/马达交互与恢复页
 │   │   ├── AudioBridgeService.java  # USB localabstract(UID鉴权) / Wi-Fi AES-256-GCM / BT SPP + DSP / 传感器 / 省电门控
@@ -168,7 +170,7 @@ Micwatch/
 │   │   ├── ModePickerView.java      # 方/圆表模式选择页、皮肤/常亮/语言/传感器开关与 Wi-Fi 配对管理
 │   │   ├── WifiPairingView.java     # 6 位 Wi-Fi 配对码数字键盘（触控 + 表冠焦点导航）
 │   │   ├── CalibrationOverlayView.java # USB 房间 EQ 校准进度覆盖层
-│   │   ├── RecoveryOverlayView.java # 录音/蓝牙权限、音频/网络/Wi-Fi 配对失效结构化恢复覆盖层
+│   │   ├── RecoveryOverlayView.java # 录音/蓝牙权限、音频/网络/Wi-Fi 校验不匹配结构化恢复覆盖层（部分为 main 新增）
 │   │   ├── DoorAlertActivity.java / DoorAlertSound.java # 推门提醒全屏闪烁与自定义提示音乐播放
 │   │   ├── PresenceLightDetector.java / BarometerDoorDetector.java # 环境光在席唤醒与气压计推门哨兵
 │   │   ├── WatchStrings.java / WatchOverlayView.java / MicGainDebouncer.java
@@ -176,7 +178,7 @@ Micwatch/
 │   ├── test/                        # 27 套无 SDK 独立 JVM 单测（服务/策略 21 套 + UI/几何 6 套）
 │   ├── test.ps1 / test.sh           # 跨平台手表端单测入口（由 test/test-manifest.txt 统一驱动）
 │   └── build.ps1                    # 一键命令行编译、打包、签名 APK（无需 Android Studio）
-├── pc-companion-native/        # 原生 C++20 Windows 伴侣（单文件 .exe，v1.8.1）
+├── pc-companion-native/        # 原生 C++20 Windows 伴侣（单文件 .exe，main 分支）
 │   ├── src/
 │   │   ├── main.cpp                 # PerMonitorV2 深色 GDI+ 面板、自适应布局、双语 UI、手表实验室与托盘告警
 │   │   ├── transports.hpp           # ADB 5037 直连(localabstract) / WinUSB 自愈 / Wi-Fi 加密 / 蓝牙并发探测

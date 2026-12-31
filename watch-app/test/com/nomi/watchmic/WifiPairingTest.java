@@ -26,6 +26,7 @@ public class WifiPairingTest {
         testSinglePassSnapshotPrecedenceAndBroadcastDeduplication();
         testWifiStartupAndFirstDiscoveryTickSingleSnapshotAndPacketReuse();
         testSnapshotCacheTtlExpiryAndSendFailureInvalidation();
+        testNonDestructiveWifiRepairCancelInvalidAndRestoreMode();
         System.out.println("WifiPairingTest: all " + TestSupport.passedCount() + " assertions passed.");
     }
 
@@ -246,6 +247,77 @@ public class WifiPairingTest {
                     Collections.singletonList(bcast3), s3.broadcastAddresses);
         } finally {
             sock.close();
+            service.onDestroy();
+        }
+    }
+
+    private static void testNonDestructiveWifiRepairCancelInvalidAndRestoreMode() {
+        AudioBridgeService service = new AudioBridgeService();
+        ServiceTestSupport.wireServiceHandles(service);
+        WatchPolicy.WifiRepairFlow flow = new WatchPolicy.WifiRepairFlow();
+        try {
+            // Establish initial Wi-Fi pairing with code "123456"
+            TestSupport.assertTrue("initial pairing code succeeds", service.setWifiPairingCode("123456"));
+            TestSupport.assertTrue("service reports paired after initial code", service.isWifiPaired());
+            String origFp = service.getWifiKeyIdHex();
+            TestSupport.assertTrue("initial fingerprint is 8-char non-empty hex",
+                    origFp != null && origFp.length() == 8);
+
+            // 1. Enter non-destructive re-pair from Mode.WIFI_MIC -> cancel -> original pairing preserved
+            Mode repairTarget = flow.beginForMode(Mode.WIFI_MIC);
+            TestSupport.assertEquals("re-pair target preserves WIFI_MIC", Mode.WIFI_MIC, repairTarget);
+            service.stopBridge(); // MainActivity stops bridge without calling unpairWifi()
+            TestSupport.assertTrue("entering re-pair does not clear existing pairing", service.isWifiPaired());
+            TestSupport.assertEquals("entering re-pair preserves original key fingerprint",
+                    origFp, service.getWifiKeyIdHex());
+
+            flow.clear(); // User presses Back / Cancel on WifiPairingView
+            TestSupport.assertEquals("cancel clears pending target mode", Mode.NONE, flow.getPendingTargetMode());
+            TestSupport.assertTrue("canceling re-pair preserves original pairing", service.isWifiPaired());
+            TestSupport.assertEquals("canceling re-pair preserves original key fingerprint",
+                    origFp, service.getWifiKeyIdHex());
+
+            // 2. Enter re-pair from Mode.WIFI_MIC -> submit invalid inputs -> original pairing & target mode preserved
+            TestSupport.assertEquals("re-pair starts for WIFI_MIC", Mode.WIFI_MIC, flow.beginForMode(Mode.WIFI_MIC));
+            TestSupport.assertTrue("short code rejected", !service.setWifiPairingCode("123"));
+            TestSupport.assertEquals("failed submission does not enter mode",
+                    Mode.NONE, flow.onSubmissionCompleted(false, true, Mode.WIFI_MIC));
+            TestSupport.assertTrue("hyphenated short code rejected", !service.setWifiPairingCode("12-34 "));
+            TestSupport.assertEquals("failed hyphenated submission does not enter mode",
+                    Mode.NONE, flow.onSubmissionCompleted(false, true, Mode.WIFI_MIC));
+            TestSupport.assertTrue("empty code rejected", !service.setWifiPairingCode(""));
+            TestSupport.assertTrue("null code rejected", !service.setWifiPairingCode(null));
+            TestSupport.assertEquals("pending WIFI_MIC target preserved after invalid attempts",
+                    Mode.WIFI_MIC, flow.getPendingTargetMode());
+            TestSupport.assertTrue("invalid submissions preserve original pairing", service.isWifiPaired());
+            TestSupport.assertEquals("invalid submissions preserve original key fingerprint",
+                    origFp, service.getWifiKeyIdHex());
+
+            // 3. Submit valid new 6-digit code -> replaces key and restores original Mode.WIFI_MIC
+            TestSupport.assertTrue("valid new pairing code succeeds", service.setWifiPairingCode("654321"));
+            String newFp = service.getWifiKeyIdHex();
+            TestSupport.assertTrue("new fingerprint differs from original",
+                    newFp != null && newFp.length() == 8 && !newFp.equals(origFp));
+            Mode resumedFromCallback = flow.consumeOnPairingChanged(service.isWifiPaired(), true);
+            TestSupport.assertEquals("valid code resumes original WIFI_MIC mode", Mode.WIFI_MIC, resumedFromCallback);
+            TestSupport.assertEquals("pending target cleared after resume", Mode.NONE, flow.getPendingTargetMode());
+            // Subsequent UI callback sees pairing view already hidden -> no duplicate mode entry
+            TestSupport.assertEquals("duplicate completion callback is a no-op when pairing UI is hidden",
+                    Mode.NONE, flow.onSubmissionCompleted(true, false, Mode.WIFI_MIC));
+
+            // 4. Enter re-pair from Mode.WIFI -> valid new code via onSubmissionCompleted restores Mode.WIFI
+            TestSupport.assertEquals("re-pair starts for WIFI", Mode.WIFI, flow.beginForMode(Mode.WIFI));
+            TestSupport.assertTrue("second valid code succeeds", service.setWifiPairingCode("246810"));
+            TestSupport.assertEquals("valid code restores Mode.WIFI",
+                    Mode.WIFI, flow.onSubmissionCompleted(true, true, Mode.WIFI));
+            TestSupport.assertEquals("pending target cleared after WIFI restore", Mode.NONE, flow.getPendingTargetMode());
+
+            // 5. Independent explicit unpairWifi() still clears pairing
+            service.unpairWifi();
+            TestSupport.assertTrue("explicit unpairWifi clears paired state", !service.isWifiPaired());
+            TestSupport.assertEquals("explicit unpairWifi clears fingerprint", "", service.getWifiKeyIdHex());
+        } finally {
+            service.stopBridge();
             service.onDestroy();
         }
     }

@@ -183,6 +183,8 @@ public class WatchStringsTest {
                 WatchStrings.micPermissionRetryAction(en),
                 WatchStrings.manualAppSettingsGuide(en),
                 WatchStrings.manualBluetoothSettingsGuide(en),
+                WatchStrings.wifiKeyMismatchMessage("630DCD29", en),
+                WatchStrings.wifiKeyMismatchMessage("", en),
         };
         for (String s : enSamples) {
             TestSupport.assertTrue("EN sample non-empty and zero CJK: " + s, s != null && !s.isEmpty() && !containsCjk(s));
@@ -201,23 +203,33 @@ public class WatchStringsTest {
                 WatchStrings.micPermissionRetryAction(zh),
                 WatchStrings.manualAppSettingsGuide(zh),
                 WatchStrings.manualBluetoothSettingsGuide(zh),
+                WatchStrings.wifiKeyMismatchMessage("630DCD29", zh),
+                WatchStrings.wifiKeyMismatchMessage("", zh),
         };
         for (String s : zhSamples) {
             TestSupport.assertTrue("ZH sample non-empty: " + s, s != null && !s.isEmpty());
         }
 
-        // Plain-language copy checks (no cryptography/acoustics jargon or raw hex key IDs)
+        // Plain-language copy checks while retaining verifiable short pairing IDs for watch/PC comparison
         TestSupport.assertTrue("EN WIFI subtitle removes Echo interlock",
                 !WatchStrings.modeSubtitle(Mode.WIFI, en).contains("Echo interlock"));
         TestSupport.assertTrue("ZH WIFI subtitle removes 防回声互锁",
                 !WatchStrings.modeSubtitle(Mode.WIFI, zh).contains("互锁"));
-        TestSupport.assertTrue("ZH wifiKeyPaired hides raw hex keyId",
-                !WatchStrings.wifiKeyPaired("630DCD29", zh).contains("630DCD29"));
-        TestSupport.assertTrue("EN wifiKeyPaired hides raw hex keyId",
-                !WatchStrings.wifiKeyPaired("630DCD29", en).contains("630DCD29"));
-        TestSupport.assertTrue("ZH keySyncedBanner hides raw hex keyId",
+        TestSupport.assertTrue("ZH wifiKeyPaired retains verifiable short pairing ID",
+                WatchStrings.wifiKeyPaired("630DCD29", zh).contains("630DCD29"));
+        TestSupport.assertTrue("EN wifiKeyPaired retains verifiable short pairing ID",
+                WatchStrings.wifiKeyPaired("630DCD29", en).contains("630DCD29"));
+        TestSupport.assertTrue("ZH wifiKeyMismatchMessage retains verifiable short pairing ID",
+                WatchStrings.wifiKeyMismatchMessage("630DCD29AABBCCDD", zh).contains("630DCD29"));
+        TestSupport.assertTrue("EN wifiKeyMismatchMessage retains verifiable short pairing ID",
+                WatchStrings.wifiKeyMismatchMessage("630DCD29AABBCCDD", en).contains("630DCD29"));
+        TestSupport.assertTrue("ZH WIFI_KEY_MISMATCH message avoids asserting PC pairing changed as certainty",
+                !WatchStrings.errorMessage(BridgeError.WIFI_KEY_MISMATCH, zh).contains("已变更"));
+        TestSupport.assertTrue("EN WIFI_KEY_MISMATCH message avoids asserting PC pairing changed as certainty",
+                !WatchStrings.errorMessage(BridgeError.WIFI_KEY_MISMATCH, en).contains("PC pairing changed"));
+        TestSupport.assertTrue("ZH keySyncedBanner stays concise on home face",
                 !WatchStrings.keySyncedBanner("12345678", zh).contains("12345678"));
-        TestSupport.assertTrue("EN keySyncedBanner hides raw hex keyId",
+        TestSupport.assertTrue("EN keySyncedBanner stays concise on home face",
                 !WatchStrings.keySyncedBanner("12345678", en).contains("12345678"));
         TestSupport.assertTrue("ZH pairingHintDeriving removes 派生",
                 !WatchStrings.pairingHintDeriving(zh).contains("派生"));

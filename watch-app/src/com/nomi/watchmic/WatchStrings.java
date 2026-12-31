@@ -283,9 +283,11 @@ public final class WatchStrings {
     }
 
     public static String wifiKeyPaired(String keyIdShort, Lang lang) {
+        String shortId = shortKeyId(keyIdShort);
+        String suffix = shortId.isEmpty() ? "" : (" " + shortId);
         return isZh(lang)
-                ? "Wi-Fi 已配对 · 取消配对"
-                : "Wi-Fi Paired · Unpair";
+                ? ("Wi-Fi 已配对" + suffix + " · 取消配对")
+                : ("Wi-Fi Paired" + suffix + " · Unpair");
     }
 
     public static String wifiUnpairedHint() {
@@ -574,6 +576,22 @@ public final class WatchStrings {
                 : "Could not open Bluetooth prompt. Turn on Bluetooth in Quick Settings or Watch Settings.";
     }
 
+    public static String wifiKeyMismatchMessage(String keyIdShort) {
+        return wifiKeyMismatchMessage(keyIdShort, activeLang);
+    }
+
+    public static String wifiKeyMismatchMessage(String keyIdShort, Lang lang) {
+        String shortId = shortKeyId(keyIdShort);
+        if (!shortId.isEmpty()) {
+            return isZh(lang)
+                    ? ("配对校验未通过（当前标识 " + shortId + "），可核对电脑端标识或重新配对")
+                    : ("Pairing check failed (ID " + shortId + "). Compare with PC or re-pair.");
+        }
+        return isZh(lang)
+                ? "配对校验未通过，可核对电脑端配对标识或重新配对"
+                : "Pairing check failed. Compare with PC ID or re-pair.";
+    }
+
     public static String errorTitle(BridgeError error) {
         return errorTitle(error, activeLang);
     }
@@ -594,7 +612,7 @@ public final class WatchStrings {
             case BLUETOOTH_PERMISSION_DENIED:
                 return isZh(lang) ? "需要蓝牙权限" : "Bluetooth Permission Needed";
             case WIFI_KEY_MISMATCH:
-                return isZh(lang) ? "Wi-Fi 配对已失效" : "Wi-Fi Pairing Mismatch";
+                return isZh(lang) ? "Wi-Fi 配对不匹配" : "Wi-Fi Pairing Mismatch";
             default:
                 return "";
         }
@@ -632,9 +650,7 @@ public final class WatchStrings {
                         ? "请前往应用设置开启蓝牙权限后重试"
                         : "Enable Bluetooth permission in app settings, then retry";
             case WIFI_KEY_MISMATCH:
-                return isZh(lang)
-                        ? "电脑端配对信息已变更，请重新配对后继续连接"
-                        : "PC pairing changed. Re-pair to reconnect.";
+                return wifiKeyMismatchMessage("", lang);
             default:
                 return "";
         }

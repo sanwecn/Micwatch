@@ -36,6 +36,7 @@ public final class RecoveryOverlayView extends WatchOverlayView {
     private BridgeError currentError;
     private boolean micPermissionRetryPrompt = false;
     private ManualGuide manualGuide = ManualGuide.NONE;
+    private String wifiKeyIdShort = "";
     private boolean primaryVisible = false;
     private int focusedIndex = BTN_BACK;
     private Listener listener;
@@ -146,11 +147,16 @@ public final class RecoveryOverlayView extends WatchOverlayView {
         return manualGuide;
     }
 
+    public String getWifiKeyIdShort() {
+        return wifiKeyIdShort;
+    }
+
     public void showError(BridgeError error, boolean recoverable) {
         if (error == null) return;
         this.currentError = error;
         this.micPermissionRetryPrompt = false;
         this.manualGuide = ManualGuide.NONE;
+        this.wifiKeyIdShort = "";
         applyCurrentErrorPresentation(recoverable);
     }
 
@@ -158,6 +164,15 @@ public final class RecoveryOverlayView extends WatchOverlayView {
         this.currentError = BridgeError.MIC_PERMISSION_DENIED;
         this.micPermissionRetryPrompt = !permanentlyDenied;
         this.manualGuide = ManualGuide.NONE;
+        this.wifiKeyIdShort = "";
+        applyCurrentErrorPresentation(true);
+    }
+
+    public void showWifiKeyMismatch(String keyIdHex) {
+        this.currentError = BridgeError.WIFI_KEY_MISMATCH;
+        this.micPermissionRetryPrompt = false;
+        this.manualGuide = ManualGuide.NONE;
+        this.wifiKeyIdShort = WatchStrings.shortKeyId(keyIdHex);
         applyCurrentErrorPresentation(true);
     }
 
@@ -195,6 +210,9 @@ public final class RecoveryOverlayView extends WatchOverlayView {
         }
         if (isMicPermissionRetryPrompt()) {
             return WatchStrings.micPermissionRetryMessage();
+        }
+        if (currentError == BridgeError.WIFI_KEY_MISMATCH) {
+            return WatchStrings.wifiKeyMismatchMessage(wifiKeyIdShort);
         }
         return (currentError != null) ? currentError.getMessage() : "";
     }

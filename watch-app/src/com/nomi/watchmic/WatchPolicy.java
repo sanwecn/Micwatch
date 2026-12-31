@@ -160,4 +160,45 @@ final class WatchPolicy {
     static Mode resolveWifiRepairTargetMode(Mode activeMode) {
         return (activeMode == Mode.WIFI_MIC) ? Mode.WIFI_MIC : Mode.WIFI;
     }
+
+    /**
+     * Tracks the pending Wi-Fi mode across non-destructive pairing / re-pairing flows.
+     * Existing pairing credentials remain untouched until a valid 6-digit code is committed.
+     */
+    static final class WifiRepairFlow {
+        private Mode pendingTargetMode = Mode.NONE;
+
+        Mode beginForMode(Mode requestedMode) {
+            pendingTargetMode = resolveWifiRepairTargetMode(requestedMode);
+            return pendingTargetMode;
+        }
+
+        Mode getPendingTargetMode() {
+            return pendingTargetMode;
+        }
+
+        void clear() {
+            pendingTargetMode = Mode.NONE;
+        }
+
+        Mode onSubmissionCompleted(boolean pairedOk, boolean pairingUiVisible, Mode fallbackTarget) {
+            if (!pairedOk || !pairingUiVisible) {
+                return Mode.NONE;
+            }
+            Mode enterTarget = (pendingTargetMode != Mode.NONE)
+                    ? pendingTargetMode
+                    : resolveWifiRepairTargetMode(fallbackTarget);
+            pendingTargetMode = Mode.NONE;
+            return enterTarget;
+        }
+
+        Mode consumeOnPairingChanged(boolean paired, boolean pairingUiVisible) {
+            if (!paired || !pairingUiVisible || pendingTargetMode == Mode.NONE) {
+                return Mode.NONE;
+            }
+            Mode target = pendingTargetMode;
+            pendingTargetMode = Mode.NONE;
+            return target;
+        }
+    }
 }
