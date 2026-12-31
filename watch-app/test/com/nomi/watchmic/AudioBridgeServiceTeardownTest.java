@@ -1138,6 +1138,10 @@ public class AudioBridgeServiceTeardownTest {
                     detached == stopSweepThread);
             TestSupport.assertTrue("detachSweepTxThread must clear sweepTxThread",
                     TestSupport.getField(stopSvc, "sweepTxThread") == null);
+            // Keep the worker blocked until it has observed the interrupt. Releasing first
+            // can make await() return normally before the worker records InterruptedException.
+            TestSupport.waitUntil(() -> stopInterrupts.get() >= 1, 2000,
+                    "sweep worker must observe the stop interrupt before release");
         } finally {
             stopRelease.countDown();
             stopSweepThread.join(2000);
@@ -1217,6 +1221,10 @@ public class AudioBridgeServiceTeardownTest {
                     detachSweep.invoke(cancelSvc) == null);
             TestSupport.assertTrue("cancelAcousticSweepCalibration must notify calibration ended",
                     cancelCalibEvents.size() == 1 && !cancelCalibEvents.get(0));
+            // Keep the worker blocked until it has observed the interrupt. Releasing first
+            // can make await() return normally before the worker records InterruptedException.
+            TestSupport.waitUntil(() -> cancelInterrupts.get() >= 1, 2000,
+                    "sweep worker must observe the cancel interrupt before release");
         } finally {
             cancelRelease.countDown();
             cancelSweepThread.join(2000);
