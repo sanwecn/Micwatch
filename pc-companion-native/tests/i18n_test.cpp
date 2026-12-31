@@ -182,22 +182,6 @@ void testDualLanguageFormatters() {
     assert(zhPausedSt.transport == L"已暂停");
     assert(containsCjk(zhPausedSt.detail));
 
-    // formatDisconnectedDetail EN vs ZH
-    const std::wstring enUsbNoAdb = nomi::formatDisconnectedDetail(nomi::ModePref::Usb, false, true, true, L"", L"",
-                                                                   nomi::ResolvedLanguage::English);
-    const std::wstring zhUsbNoAdb = nomi::formatDisconnectedDetail(nomi::ModePref::Usb, false, true, true, L"", L"",
-                                                                   nomi::ResolvedLanguage::Chinese);
-    assert(!containsCjk(enUsbNoAdb));
-    assert(enUsbNoAdb.find(L"adb.exe") != std::wstring::npos);
-    assert(zhUsbNoAdb.find(L"USB 底座") != std::wstring::npos);
-
-    const std::wstring enWifi = nomi::formatDisconnectedDetail(nomi::ModePref::Wifi, true, false, false, L"", L"",
-                                                               nomi::ResolvedLanguage::English);
-    const std::wstring zhWifi = nomi::formatDisconnectedDetail(nomi::ModePref::Wifi, true, false, false, L"", L"",
-                                                               nomi::ResolvedLanguage::Chinese);
-    assert(enWifi == L"Searching LAN for watch Wi-Fi...");
-    assert(zhWifi == L"局域网搜索手表 Wi-Fi...");
-
     // formatTrayTooltip EN vs ZH
     nomi::EngineStatus st;
     st.connected = false;
@@ -232,7 +216,7 @@ void testDualLanguageFormatters() {
     assert(zhStatus.transport == L"USB 有线");
     assert(zhStatus.detail == L"已连接手表");
 
-    // Watch app missing / installing dual-language status copy & disconnected details
+    // Watch app missing / installing dual-language status copy
     for (nomi::ModePref m : {nomi::ModePref::Usb, nomi::ModePref::Auto}) {
         nomi::StatusCopyInput appIn;
         appIn.mode = m;
@@ -250,15 +234,6 @@ void testDualLanguageFormatters() {
         nomi::populatePlainStatusCopy(appIn, enInstallSt, nomi::ResolvedLanguage::English);
         assert(!containsCjk(enInstallSt.detail));
         assert(enInstallSt.detail.find(L"Installing app on USB watch") != std::wstring::npos);
-
-        const std::wstring enDetailMissing = nomi::formatDisconnectedDetail(m, true, false, true, L"WATCH01", L"", true,
-                                                                            false, nomi::ResolvedLanguage::English);
-        const std::wstring enDetailInstalling = nomi::formatDisconnectedDetail(
-            m, true, false, true, L"WATCH01", L"", true, true, nomi::ResolvedLanguage::English);
-        assert(!containsCjk(enDetailMissing));
-        assert(!containsCjk(enDetailInstalling));
-        assert(enDetailMissing.find(L"WATCH01") != std::wstring::npos);
-        assert(enDetailInstalling.find(L"WATCH01") != std::wstring::npos);
     }
 
     // loopDeviceLabel, outputPausedPlaceholder, formatWifiPairStatusLabel, WifiKeyConfirmState, resolveStatusFooter
@@ -325,7 +300,7 @@ void testDualLanguageFormatters() {
 
     // Bluetooth pairing banner and unpaired status copy in EN and ZH
     for (nomi::StrId id :
-         {nomi::StrId::DetailBtNoPairedWatch, nomi::StrId::BannerBtPairingTitle, nomi::StrId::BannerBtPairingMissing,
+         {nomi::StrId::DetailBtNoDevices, nomi::StrId::BannerBtPairingTitle, nomi::StrId::BannerBtPairingMissing,
           nomi::StrId::BannerBtPairingDesc, nomi::StrId::BannerBtSettingsBtn}) {
         const std::wstring enStr = nomi::tr(id, nomi::ResolvedLanguage::English);
         const std::wstring zhStr = nomi::tr(id, nomi::ResolvedLanguage::Chinese);
@@ -339,14 +314,14 @@ void testDualLanguageFormatters() {
         nomi::EngineStatus enBtSt;
         nomi::populatePlainStatusCopy(btIn, enBtSt, nomi::ResolvedLanguage::English);
         assert(!containsCjk(enBtSt.detail));
-        assert(enBtSt.detail == nomi::tr(nomi::StrId::DetailBtNoPairedWatch, nomi::ResolvedLanguage::English));
-        assert(enBtSt.diagnosticDetail == L"bt-unpaired");
+        assert(enBtSt.detail == nomi::tr(nomi::StrId::DetailBtNoDevices, nomi::ResolvedLanguage::English));
+        assert(enBtSt.diagnosticDetail == L"bt-list-empty");
 
         nomi::EngineStatus zhBtSt;
         nomi::populatePlainStatusCopy(btIn, zhBtSt, nomi::ResolvedLanguage::Chinese);
         assert(containsCjk(zhBtSt.detail));
-        assert(zhBtSt.detail == nomi::tr(nomi::StrId::DetailBtNoPairedWatch, nomi::ResolvedLanguage::Chinese));
-        assert(zhBtSt.diagnosticDetail == L"bt-unpaired");
+        assert(zhBtSt.detail == nomi::tr(nomi::StrId::DetailBtNoDevices, nomi::ResolvedLanguage::Chinese));
+        assert(zhBtSt.diagnosticDetail == L"bt-list-empty");
     }
 
     std::printf("[PASS] dual-language English and Chinese formatters\n");

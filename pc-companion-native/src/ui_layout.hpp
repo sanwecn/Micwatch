@@ -972,8 +972,8 @@ inline void populatePlainStatusCopy(const StatusCopyInput& in, EngineStatus& st,
         }
     } else if (in.mode == ModePref::Bluetooth) {
         if (!in.hasPairedBtDevice) {
-            st.detail = tr(StrId::DetailBtNoPairedWatch, lang);
-            st.diagnosticDetail = L"bt-unpaired";
+            st.detail = tr(StrId::DetailBtNoDevices, lang);
+            st.diagnosticDetail = L"bt-list-empty";
         } else {
             st.detail = tr(StrId::DetailWaitingBtWatch, lang);
         }

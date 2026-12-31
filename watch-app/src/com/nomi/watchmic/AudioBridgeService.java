@@ -2168,6 +2168,22 @@ public class AudioBridgeService extends Service {
         return false;
     }
 
+    private static final class WifiPeerAudioState {
+        AudioRecord recorder;
+        boolean duplexAudioRoutingActive;
+        boolean peerWasActive;
+        long disconnectedSinceMs;
+    }
+
+    private void resetWifiPeerAudioState(WifiPeerAudioState state, boolean allowDuplex) {
+        cleanupWifiPeerAudio(state.recorder, state.duplexAudioRoutingActive, allowDuplex);
+        state.recorder = null;
+        state.duplexAudioRoutingActive = false;
+        state.peerWasActive = false;
+        state.disconnectedSinceMs = clockElapsedMs();
+        wakeWifiDiscoverySocket();
+    }
+
     private void cleanupWifiPeerAudio(AudioRecord recorder, boolean duplexAudioRoutingActive, boolean allowDuplex) {
         if (recorder != null || wifiPlayer != null) {
             releaseWifiRecorder(recorder);
@@ -2288,8 +2304,7 @@ public class AudioBridgeService extends Service {
         }
         notifyLocalIp(getWifiNetworkSnapshot(true).localIpv4);
 
-        AudioRecord recorder = null;
-        boolean duplexAudioRoutingActive = false;
+        WifiPeerAudioState peerState = new WifiPeerAudioState();
 
         try {
             if (!awaitWifiPskReady(gen)) {
@@ -2341,8 +2356,7 @@ public class AudioBridgeService extends Service {
             int wifiAudioReadErrors = 0;
             int wifiHandshakesAtStart = wifiHandshakeCount.get();
             long lastDtxHbMs = 0L;
-            long disconnectedSinceMs = clockElapsedMs();
-            boolean peerWasActive = false;
+            peerState.disconnectedSinceMs = clockElapsedMs();
 
             while (isSessionActive(gen)) {
                 maybeRenewWakeLock(gen);
@@ -2350,17 +2364,15 @@ public class AudioBridgeService extends Service {
                 WifiCrypto.Session session = wifiCryptoSession;
 
                 if (peer == null || session == null || session.isClosed()) {
-                    if (peerWasActive || recorder != null || duplexAudioRoutingActive || wifiLockAcquired.get()) {
-                        cleanupWifiPeerAudio(recorder, duplexAudioRoutingActive, allowDuplex);
-                        recorder = null;
-                        duplexAudioRoutingActive = false;
-                        peerWasActive = false;
-                        disconnectedSinceMs = clockElapsedMs();
-                        wakeWifiDiscoverySocket();
+                    if (peerState.peerWasActive
+                            || peerState.recorder != null
+                            || peerState.duplexAudioRoutingActive
+                            || wifiLockAcquired.get()) {
+                        resetWifiPeerAudioState(peerState, allowDuplex);
                     }
 
                     long idleNow = clockElapsedMs();
-                    long idleElapsed = idleNow - disconnectedSinceMs;
+                    long idleElapsed = idleNow - peerState.disconnectedSinceMs;
                     if (idleElapsed >= wifiIdleTimeoutMs) {
                         Log.i(TAG, "Wi-Fi disconnected idle timeout reached (" + idleElapsed + "ms)");
                         break;
@@ -2369,7 +2381,7 @@ public class AudioBridgeService extends Service {
                         WifiCrypto.Session curSess = wifiCryptoSession;
                         if (isSessionActive(gen)
                                 && (wifiPeerSnapshot == null || curSess == null || curSess.isClosed())) {
-                            long waitMs = computeWifiIdleWaitMs(clockElapsedMs(), disconnectedSinceMs);
+                            long waitMs = computeWifiIdleWaitMs(clockElapsedMs(), peerState.disconnectedSinceMs);
                             if (waitMs <= 0L) {
                                 break;
                             }
@@ -2381,21 +2393,21 @@ public class AudioBridgeService extends Service {
                     continue;
                 }
 
-                peerWasActive = true;
+                peerState.peerWasActive = true;
 
                 // Peer is active: lazily acquire Wi-Fi lock once and initialize audio hardware with retry
                 if (!wifiLockAcquired.get()) {
                     acquireWifiLockIfActive(gen);
                 }
                 boolean duplexNow = allowDuplex && wifiDuplexActive;
-                if (recorder == null) {
-                    if (duplexNow && !duplexAudioRoutingActive) {
+                if (peerState.recorder == null) {
+                    if (duplexNow && !peerState.duplexAudioRoutingActive) {
                         setupDuplexAudioRouting();
-                        duplexAudioRoutingActive = true;
+                        peerState.duplexAudioRoutingActive = true;
                     }
                     resetDspForRate(sampleRate, Protocol.WIRELESS_FRAME_MS);
-                    recorder = createWifiAudioRecord(sampleRate, frameBytes, gen);
-                    if (recorder == null) {
+                    peerState.recorder = createWifiAudioRecord(sampleRate, frameBytes, gen);
+                    if (peerState.recorder == null) {
                         Log.e(TAG, "Wi-Fi AudioRecord init failed for " + sampleRate + "Hz");
                         if (isSessionActive(gen)) {
                             failSession(gen, BridgeError.AUDIO_INIT_FAILED, true);
@@ -2408,7 +2420,7 @@ public class AudioBridgeService extends Service {
                         } else {
                             wifiTrackLowLatency = false;
                         }
-                        if (!startAndTrackActiveRecorder(recorder, gen, null)) {
+                        if (!startAndTrackActiveRecorder(peerState.recorder, gen, null)) {
                             return;
                         }
                         wifiSessionStartMs = clockElapsedMs();
@@ -2427,11 +2439,12 @@ public class AudioBridgeService extends Service {
                         return;
                     }
                 } else if (!duplexNow) {
-                    duplexAudioRoutingActive = teardownWifiDuplexPlayback(duplexAudioRoutingActive);
+                    peerState.duplexAudioRoutingActive =
+                            teardownWifiDuplexPlayback(peerState.duplexAudioRoutingActive);
                 } else {
-                    if (!duplexAudioRoutingActive) {
+                    if (!peerState.duplexAudioRoutingActive) {
                         setupDuplexAudioRouting();
-                        duplexAudioRoutingActive = true;
+                        peerState.duplexAudioRoutingActive = true;
                     }
                     if (wifiPlayer == null) {
                         try {
@@ -2446,7 +2459,7 @@ public class AudioBridgeService extends Service {
                     }
                 }
 
-                int read = readExactShorts(recorder, pcmShorts, samples, gen, null);
+                int read = readExactShorts(peerState.recorder, pcmShorts, samples, gen, null);
                 if (read <= 0) {
                     if (read < 0) wifiAudioReadErrors++;
                     break;
@@ -2479,18 +2492,14 @@ public class AudioBridgeService extends Service {
 
                 if (peer == null || session == null || session.isClosed()) {
                     // Peer timed out after 6.5s or session closed: immediately release audio hardware & Wi-Fi lock
-                    cleanupWifiPeerAudio(recorder, duplexAudioRoutingActive, allowDuplex);
-                    recorder = null;
-                    duplexAudioRoutingActive = false;
-                    peerWasActive = false;
-                    disconnectedSinceMs = clockElapsedMs();
-                    wakeWifiDiscoverySocket();
+                    resetWifiPeerAudioState(peerState, allowDuplex);
                     continue;
                 }
 
                 duplexNow = allowDuplex && wifiDuplexActive;
                 if (!duplexNow) {
-                    duplexAudioRoutingActive = teardownWifiDuplexPlayback(duplexAudioRoutingActive);
+                    peerState.duplexAudioRoutingActive =
+                            teardownWifiDuplexPlayback(peerState.duplexAudioRoutingActive);
                 }
 
                 long sinceSpk = now - lastSpkActiveMs;
@@ -2588,9 +2597,9 @@ public class AudioBridgeService extends Service {
             }
         } finally {
             setThreadPriorityQuietly(Process.THREAD_PRIORITY_DEFAULT);
-            releaseWifiRecorder(recorder);
+            releaseWifiRecorder(peerState.recorder);
             releaseWifiPlayer();
-            if (duplexAudioRoutingActive) {
+            if (peerState.duplexAudioRoutingActive) {
                 restoreAudioRouting();
             }
             releaseWifiLock();
@@ -3225,7 +3234,7 @@ public class AudioBridgeService extends Service {
     private AudioTrack createWifiAudioTrack(AudioAttributes attrs, AudioFormat format, int bufferSizeInBytes) {
         AudioTrack track = null;
         try {
-            track = buildWifiAudioTrack(attrs, format, bufferSizeInBytes, AudioTrack.PERFORMANCE_MODE_LOW_LATENCY);
+            track = buildStreamingAudioTrack(attrs, format, bufferSizeInBytes, AudioTrack.PERFORMANCE_MODE_LOW_LATENCY);
             if (track.getState() == AudioTrack.STATE_INITIALIZED) {
                 return track;
             }
@@ -3239,7 +3248,8 @@ public class AudioBridgeService extends Service {
             try { track.release(); } catch (Exception ignored) {}
         }
 
-        AudioTrack fallback = buildWifiAudioTrack(attrs, format, bufferSizeInBytes, AudioTrack.PERFORMANCE_MODE_NONE);
+        AudioTrack fallback = buildStreamingAudioTrack(
+                attrs, format, bufferSizeInBytes, AudioTrack.PERFORMANCE_MODE_NONE);
         int fallbackState = fallback.getState();
         if (fallbackState != AudioTrack.STATE_INITIALIZED) {
             try { fallback.release(); } catch (Exception ignored) {}
@@ -3248,7 +3258,7 @@ public class AudioBridgeService extends Service {
         return fallback;
     }
 
-    private AudioTrack buildWifiAudioTrack(
+    private AudioTrack buildStreamingAudioTrack(
             AudioAttributes attrs, AudioFormat format, int bufferSizeInBytes, int performanceMode) {
         return new AudioTrack.Builder()
                 .setAudioAttributes(attrs)
@@ -4068,18 +4078,33 @@ public class AudioBridgeService extends Service {
     }
 
     void cancelAcousticSweepCalibration(int reason, boolean notifyPc) {
+        stopAcousticSweepNonBlocking(true, true, notifyPc, reason);
+    }
+
+    private void stopAcousticSweepNonBlocking(
+            boolean reopenRecorderIfUnprocessed,
+            boolean detachThread,
+            boolean updateCancelReason,
+            int cancelReason) {
         boolean wasRunning;
         Thread sweepJoin;
         AudioTrack sweepTrack;
         synchronized (acousticEmitterLock) {
             wasRunning = acousticSweepRunning;
             acousticSweepRunning = false;
-            if (preferUnprocessedMic) {
+            if (reopenRecorderIfUnprocessed) {
+                if (preferUnprocessedMic) {
+                    preferUnprocessedMic = false;
+                    requestRecorderReopen.set(true);
+                }
+            } else {
                 preferUnprocessedMic = false;
-                requestRecorderReopen.set(true);
+                requestRecorderReopen.set(false);
             }
             sweepJoin = sweepTxThread;
-            sweepTxThread = null;
+            if (detachThread) {
+                sweepTxThread = null;
+            }
             sweepTrack = sweepTxTrack;
             sweepTxTrack = null;
         }
@@ -4089,8 +4114,8 @@ public class AudioBridgeService extends Service {
         if (sweepJoin != null && sweepJoin != Thread.currentThread()) {
             interruptQuietly(sweepJoin);
         }
-        if (notifyPc) {
-            pendingAcousticCancelReason.set(reason);
+        if (updateCancelReason) {
+            pendingAcousticCancelReason.set(cancelReason);
         }
         if (wasRunning) {
             notifyRoomCalibrationChanged(false, 0f);
@@ -4129,7 +4154,6 @@ public class AudioBridgeService extends Service {
             if (!watchSensorsPaused && barometerRegistered && barometerDoorDetector.isInitialized()) {
                 sFlags |= Protocol.SENSOR_LIVE_HAS_BARO;
                 baroDeltaDpa = (int) Math.round(barometerDoorDetector.getCurrentDeltaPa() * 10.0);
-                baroThreshDpa = (int) Math.round(barometerDoorDetector.getCurrentThresholdPa() * 10.0);
                 double baseHpa = barometerDoorDetector.getBaselinePa() / 100.0;
                 baroBaseOffset = (int) Math.max(0L, Math.min(65535L, Math.round((baseHpa - 800.0) * 100.0)));
             }
@@ -4219,14 +4243,7 @@ public class AudioBridgeService extends Service {
                 .setSampleRate(Protocol.SR_USB)
                 .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
                 .build();
-        return new AudioTrack.Builder()
-                .setAudioAttributes(attrs)
-                .setAudioFormat(fmt)
-                .setBufferSizeInBytes(bufferBytes)
-                .setTransferMode(AudioTrack.MODE_STREAM)
-                .setSessionId(AudioManager.AUDIO_SESSION_ID_GENERATE)
-                .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_NONE)
-                .build();
+        return buildStreamingAudioTrack(attrs, fmt, bufferBytes, AudioTrack.PERFORMANCE_MODE_NONE);
     }
 
     private void startAcousticSweepPlayback() {
@@ -4353,25 +4370,7 @@ public class AudioBridgeService extends Service {
         pcPresenceWakeKnown = false;
         pcPresenceWakeRequested = false;
         pendingAcousticCancelReason.set(-1);
-        boolean wasSweepRunning;
-        Thread sweepThread;
-        AudioTrack sweepTrack;
-        synchronized (acousticEmitterLock) {
-            wasSweepRunning = acousticSweepRunning;
-            acousticSweepRunning = false;
-            preferUnprocessedMic = false;
-            requestRecorderReopen.set(false);
-            sweepThread = sweepTxThread;
-            sweepTrack = sweepTxTrack;
-            sweepTxTrack = null;
-        }
-        if (sweepTrack != null) {
-            try { sweepTrack.stop(); } catch (Exception ignored) {}
-        }
-        interruptQuietly(sweepThread);
-        if (wasSweepRunning) {
-            notifyRoomCalibrationChanged(false, 0f);
-        }
+        stopAcousticSweepNonBlocking(false, false, false, -1);
     }
 
     private Thread detachSweepTxThread() {

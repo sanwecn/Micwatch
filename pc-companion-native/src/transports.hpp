@@ -706,12 +706,6 @@ public:
                         doorSentinelSensitivityToWireByte(sensitivity));
     }
 
-    void setDoorSentinelEnabled(bool enabled) {
-        doorSentinelEnabled_.store(enabled, std::memory_order_release);
-        const uint8_t sens = doorSentinelSensitivity_.load(std::memory_order_acquire);
-        sendAcousticCmd(ACOUSTIC_CMD_SET_DOOR_SENTINEL, enabled ? 1u : 0u, sens);
-    }
-
     void setSensorLiveStreamEnabled(bool enabled) {
         bool prev = sensorLiveStreamEnabled_.exchange(enabled, std::memory_order_acq_rel);
         if (prev != enabled || enabled) {
@@ -1216,11 +1210,6 @@ public:
     void setBufferPreset(BufferPreset preset) { audio_.setBufferPreset(preset); }
 
     bool isWifiPaired() const { return wifiPskReady_.load(std::memory_order_acquire); }
-
-    bool setWifiPsk(const std::array<uint8_t, WIFI_CRYPTO_KEY_LEN>& psk) {
-        applyWifiPskWithPersistence(psk, /*notifyState=*/true);
-        return true;
-    }
 
     /**
      * Derives a 256-bit Wi-Fi PSK from a validated 6-digit pairing code and persists it
@@ -2228,17 +2217,23 @@ private:
     }
 
     void notifyBtWake() {
-        { std::lock_guard<std::mutex> lk(btWakeMtx_); }
+        {
+            std::lock_guard<std::mutex> lk(btWakeMtx_);
+        }
         btWakeCv_.notify_all();
     }
 
     void notifyUsbWake() {
-        { std::lock_guard<std::mutex> lk(usbWakeMtx_); }
+        {
+            std::lock_guard<std::mutex> lk(usbWakeMtx_);
+        }
         usbWakeCv_.notify_all();
     }
 
     void notifyAdbTracker() {
-        { std::lock_guard<std::mutex> lk(adbTrackerMtx_); }
+        {
+            std::lock_guard<std::mutex> lk(adbTrackerMtx_);
+        }
         adbTrackerCv_.notify_all();
     }
 

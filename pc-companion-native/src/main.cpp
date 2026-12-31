@@ -117,6 +117,7 @@ enum ControlIds : int {
     ID_BTN_SETUP_VB_REPAIR = 138,
     ID_BTN_SETUP_SOUND_SETTINGS = 139,
     ID_BTN_SETUP_INSTALL_APK = 140,
+    ID_BTN_SETUP_BT_SETTINGS = 152,
     ID_HOTKEY_MUTE = 141,
     ID_BTN_MUTE_HOTKEY_APPLY = 142,
     ID_BTN_MUTE_HOTKEY_CLEAR = 143,
@@ -126,7 +127,6 @@ enum ControlIds : int {
     ID_BTN_ROOM_EQ_CANCEL = 147,
     ID_BTN_ROOM_EQ_RESET = 148,
     ID_COMBO_USB = 149,
-    ID_BTN_SETUP_BT_SETTINGS = 150,
     ID_TRAY_SHOW = 201,
     ID_TRAY_MUTE = 202,
     ID_TRAY_EXIT = 203,
@@ -2335,7 +2335,7 @@ void applyAdaptiveLayout(AppState& app, bool force = false, const RECT* dpiSugge
     const bool watchAppMissingForBanner =
         app.lastStatus.adbReachable && app.lastStatus.hasOnlineUsbDevice && app.lastStatus.watchAppMissing;
     const bool outputNotDefaultCapture = app.lastStatus.vbCableHealth.needsDefaultCaptureHint();
-    const bool btPairingMissing = app.btDevices.empty();
+    const bool btPairingMissing = app.btDevices.empty() && !app.lastStatus.connected;
     const nomi::SetupBannerState expandedBanner = nomi::computeSetupBannerState(
         app.config.mode, app.lastStatus.vbcableFound, app.lastStatus.adbMissing, false,
         app.lastStatus.vbCableHealth.status, watchAppMissingForBanner, outputNotDefaultCapture, btPairingMissing);
@@ -5785,7 +5785,6 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     mode = nomi::NoiseSuppressionMode::LegacyGate;
                 }
                 app->config.noiseSuppression = mode;
-                app->config.noiseGate = (mode == nomi::NoiseSuppressionMode::LegacyGate);
                 app->engine.setNoiseSuppression(mode);
                 saveConfig(*app);
             }

@@ -616,8 +616,8 @@ void testPlainStatusCopyAndStructuredFields() {
         nomi::EngineStatus stUnpaired;
         nomi::populatePlainStatusCopy(in, stUnpaired);
         assert(!stUnpaired.connected);
-        assert(stUnpaired.detail == nomi::tr(nomi::StrId::DetailBtNoPairedWatch, nomi::ResolvedLanguage::Chinese));
-        assert(stUnpaired.diagnosticDetail == L"bt-unpaired");
+        assert(stUnpaired.detail == nomi::tr(nomi::StrId::DetailBtNoDevices, nomi::ResolvedLanguage::Chinese));
+        assert(stUnpaired.diagnosticDetail == L"bt-list-empty");
         assertNoForbiddenJargon(stUnpaired.transport);
         assertNoForbiddenJargon(stUnpaired.detail);
 
