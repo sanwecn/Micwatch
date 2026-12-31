@@ -73,7 +73,6 @@ struct AppConfig {
     float micGain = 1.0f;
     float speakerGain = 1.0f;
     NoiseSuppressionMode noiseSuppression = NoiseSuppressionMode::Off;
-    bool noiseGate = false;
     bool echoInterlock = true;
     bool trayNoticeShown = false;
     bool flashOnDisconnect = true;
@@ -915,14 +914,12 @@ inline AppConfig parseAppConfigIni(const std::wstring& content) {
         } else if (detail::equalsInsensitive(key, L"noise_suppression")) {
             hasNoiseSuppressionKey = true;
             cfg.noiseSuppression = parseNoiseSuppressionMode(val);
-            cfg.noiseGate = (cfg.noiseSuppression == NoiseSuppressionMode::LegacyGate);
         } else if (detail::equalsInsensitive(key, L"noise_gate")) {
             bool parsedGate = false;
             if (parseBoolStrict(val, parsedGate)) {
                 hasValidLegacyGate = true;
                 legacyGateValue = parsedGate;
             }
-            cfg.noiseGate = parsedGate;
         } else if (detail::equalsInsensitive(key, L"echo_interlock")) {
             cfg.echoInterlock = parseBoolOrDefault(val, true);
         } else if (detail::equalsInsensitive(key, L"tray_notice_shown")) {
@@ -954,9 +951,6 @@ inline AppConfig parseAppConfigIni(const std::wstring& content) {
 
     if (!hasNoiseSuppressionKey && hasValidLegacyGate) {
         cfg.noiseSuppression = legacyGateValue ? NoiseSuppressionMode::LegacyGate : NoiseSuppressionMode::Off;
-        cfg.noiseGate = legacyGateValue;
-    } else {
-        cfg.noiseGate = (cfg.noiseSuppression == NoiseSuppressionMode::LegacyGate);
     }
 
     return cfg;

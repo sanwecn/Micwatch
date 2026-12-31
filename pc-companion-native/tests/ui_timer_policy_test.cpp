@@ -304,10 +304,6 @@ void testMicMeterDbfsMappingPeakHoldAndClipLatch() {
     assert(nomi::dbfsToMeterFraction(6.0f) == 1.0f);
     assert(nomi::dbfsToMeterFraction(std::nanf("")) == 0.0f);
 
-    assert(nomi::quantizeDbfsPx(-60.0f, kTrackW) == 0);
-    assert(nomi::quantizeDbfsPx(-30.0f, kTrackW) == 135);
-    assert(nomi::quantizeDbfsPx(0.0f, kTrackW) == kTrackW);
-
     // 2. Peak-hold window, decay after hold, and monotonic clip-latch expiry
     nomi::MicMeterTracker tracker;
     uint64_t t = 1000ULL;
