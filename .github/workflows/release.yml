@@ -237,6 +237,13 @@ jobs:
             throw "APK appears to be signed with local debug.keystore instead of the release keystore."
           }
 
+      - name: Run Wear OS JVM unit tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          powershell -ExecutionPolicy Bypass -File watch-app/test.ps1
+          if ($LASTEXITCODE -ne 0) { throw "watch-app/test.ps1 failed with exit code $LASTEXITCODE" }
+
       - name: Clean up temporary release keystore
         if: always()
         shell: pwsh
@@ -267,12 +274,38 @@ jobs:
       - name: Set up LLVM-MinGW UCRT toolchain
         uses: ./.github/actions/setup-llvm-mingw
 
+      - name: Set up Node.js 22
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+
+      - name: Run Node.js telemetry script unit tests on Windows
+        shell: pwsh
+        run: node --test scripts/push-telemetry-to-stitch.test.mjs
+
       - name: Build PC Companion EXE
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
           powershell -ExecutionPolicy Bypass -File pc-companion-native/build.ps1
           if ($LASTEXITCODE -ne 0) { throw "pc-companion-native/build.ps1 failed with exit code $LASTEXITCODE" }
+
+          $OutExe = "pc-companion-native/dist/NomiWatchMic.exe"
+          if (-not (Test-Path $OutExe)) {
+            throw "Expected build output missing: $OutExe"
+          }
+          $Size = (Get-Item $OutExe).Length
+          if ($Size -le 0) {
+            throw "Expected non-empty build output: $OutExe"
+          }
+          Write-Host "Verified $OutExe ($Size bytes)"
+
+      - name: Compile and run native C++20 unit tests on Windows
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          powershell -ExecutionPolicy Bypass -File pc-companion-native/test.ps1
+          if ($LASTEXITCODE -ne 0) { throw "pc-companion-native/test.ps1 failed with exit code $LASTEXITCODE" }
 
       - name: Upload PC Companion EXE artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
