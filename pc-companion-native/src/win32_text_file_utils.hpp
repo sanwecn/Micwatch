@@ -36,7 +36,7 @@ inline std::wstring utf8ToWide(const std::string& s) {
         if (c < 0x80u) {
             cp = c;
             ++i;
-        } else if ((c & 0xE0u) == 0xC0u && i + 1 < s.size() &&
+        } else if (c >= 0xC2u && c <= 0xDFu && i + 1 < s.size() &&
                    (static_cast<unsigned char>(s[i + 1]) & 0xC0u) == 0x80u) {
             cp = (static_cast<uint32_t>(c & 0x1Fu) << 6) |
                  static_cast<uint32_t>(static_cast<unsigned char>(s[i + 1]) & 0x3Fu);
@@ -47,7 +47,12 @@ inline std::wstring utf8ToWide(const std::string& s) {
             cp = (static_cast<uint32_t>(c & 0x0Fu) << 12) |
                  (static_cast<uint32_t>(static_cast<unsigned char>(s[i + 1]) & 0x3Fu) << 6) |
                  static_cast<uint32_t>(static_cast<unsigned char>(s[i + 2]) & 0x3Fu);
-            i += 3;
+            if (cp < 0x800u || (cp >= 0xD800u && cp <= 0xDFFFu)) {
+                cp = L'?';
+                ++i;
+            } else {
+                i += 3;
+            }
         } else if ((c & 0xF8u) == 0xF0u && i + 3 < s.size() &&
                    (static_cast<unsigned char>(s[i + 1]) & 0xC0u) == 0x80u &&
                    (static_cast<unsigned char>(s[i + 2]) & 0xC0u) == 0x80u &&
@@ -56,7 +61,7 @@ inline std::wstring utf8ToWide(const std::string& s) {
                  (static_cast<uint32_t>(static_cast<unsigned char>(s[i + 1]) & 0x3Fu) << 12) |
                  (static_cast<uint32_t>(static_cast<unsigned char>(s[i + 2]) & 0x3Fu) << 6) |
                  static_cast<uint32_t>(static_cast<unsigned char>(s[i + 3]) & 0x3Fu);
-            if (cp > 0x10FFFFu) {
+            if (cp < 0x10000u || cp > 0x10FFFFu) {
                 cp = L'?';
                 ++i;
             } else {
@@ -104,6 +109,9 @@ inline std::string wideToUtf8(const std::wstring& s) {
                     ++i;
                 }
             }
+        }
+        if ((cp >= 0xD800u && cp <= 0xDFFFu) || cp > 0x10FFFFu) {
+            cp = '?';
         }
         if (cp < 0x80u) {
             out.push_back(static_cast<char>(cp));

@@ -341,6 +341,11 @@ void testPortableUtf8RoundTrip() {
     assert(nomi::utf8ToWide(std::string("A\x80", 2) + "B") == L"A?B");
     assert(nomi::utf8ToWide("A\xE4\xB8") == L"A??");
     assert(nomi::utf8ToWide("\xFF") == L"?");
+    assert(nomi::utf8ToWide("\xC0\x80") == L"??");
+    assert(nomi::utf8ToWide("\xE0\x80\x80") == L"???");
+    assert(nomi::utf8ToWide("\xED\xA0\x80") == L"???");
+    assert(nomi::utf8ToWide("\xF0\x80\x80\x80") == L"????");
+    assert(nomi::wideToUtf8(std::wstring(1, static_cast<wchar_t>(0xD800))) == "?");
     assert(nomi::utf8ToWide("\xF4\x90\x80\x80") == L"????");
 #endif
 
