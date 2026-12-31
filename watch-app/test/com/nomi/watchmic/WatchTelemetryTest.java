@@ -95,7 +95,7 @@ public class WatchTelemetryTest {
         TestSupport.assertEquals("120s", 120, readU16BE(pkt, 6));
         TestSupport.assertEquals("25% DTX = 250 permille", 250, readU16BE(pkt, 12));
         TestSupport.assertEquals("battery drop 85 -> 79 = 6%", 6, pkt[19] & 0xFF);
-        TestSupport.assertEquals("appVersionCode", 7, readU16BE(pkt, 22));
+        TestSupport.assertEquals("appVersionCode", 9, readU16BE(pkt, 22));
     }
 
     private static void testSensorCapabilitiesWirelessLightGatingAndWatchOptOut() throws Exception {
