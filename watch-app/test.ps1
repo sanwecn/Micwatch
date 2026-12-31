@@ -69,8 +69,9 @@ $TotalSteps = $TotalSuites + 2
 # ==================== PHASE 1: Service & Policy JVM Tests ====================
 $ServiceStubFiles = @(Get-ChildItem -Path (Join-Path $Root "test\stubs") -Filter "*.java" -Recurse | Sort-Object FullName | ForEach-Object { $_.FullName })
 $TestSupportFile = Join-Path $Root "test\com\nomi\watchmic\TestSupport.java"
+$ServiceTestSupportFile = Join-Path $Root "test\com\nomi\watchmic\ServiceTestSupport.java"
 $ServiceTestFiles = @($ServiceTestNames | ForEach-Object { Join-Path $Root "test\com\nomi\watchmic\$_.java" })
-$ServiceJavaFiles = @($ServiceStubFiles + $ServiceSrcFiles + $TestSupportFile + $ServiceTestFiles)
+$ServiceJavaFiles = @($ServiceStubFiles + $ServiceSrcFiles + $TestSupportFile + $ServiceTestSupportFile + $ServiceTestFiles)
 
 Write-Host "[1/$TotalSteps] Compiling watch-app service & policy JVM tests (JDK --release 8)..."
 & javac --release 8 -encoding UTF-8 $JavacXlint -Werror -d $ServiceOutDir @ServiceJavaFiles

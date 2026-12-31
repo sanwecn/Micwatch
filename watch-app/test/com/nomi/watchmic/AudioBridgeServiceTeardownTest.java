@@ -73,19 +73,17 @@ public class AudioBridgeServiceTeardownTest {
     private static long runBlockedThreadsTeardown(boolean enforceAssertions) throws Exception {
         AudioBridgeService service = new AudioBridgeService();
 
-        AudioManager audioManager = new AudioManager();
+        ServiceTestSupport.ServiceHandles handles = ServiceTestSupport.wireServiceHandles(service);
+        AudioManager audioManager = handles.audioManager;
         audioManager.setMode(0);
         audioManager.setSpeakerphoneOn(false);
-        PowerManager.WakeLock wakeLock = new PowerManager().createTestWakeLock();
+        PowerManager.WakeLock wakeLock = handles.wakeLock;
         wakeLock.acquire();
-        WifiManager.WifiLock wifiLock = new WifiManager().createTestWifiLock();
+        WifiManager.WifiLock wifiLock = handles.wifiLock;
         wifiLock.acquire();
 
-        TestSupport.setField(service, "audioManager", audioManager);
         TestSupport.setField(service, "savedAudioMode", 3);
         TestSupport.setField(service, "savedSpeakerphone", true);
-        TestSupport.setField(service, "wakeLock", wakeLock);
-        TestSupport.setField(service, "wifiLock", wifiLock);
         ((AtomicBoolean) TestSupport.getField(service, "running")).set(true);
         TestSupport.setField(service, "currentMode", Mode.WIFI);
 
@@ -170,17 +168,15 @@ public class AudioBridgeServiceTeardownTest {
 
     private static void testOnDestroyInterruptsAndJoinsCleanly() throws Exception {
         AudioBridgeService service = new AudioBridgeService();
-        AudioManager audioManager = new AudioManager();
-        PowerManager.WakeLock wakeLock = new PowerManager().createTestWakeLock();
+        ServiceTestSupport.ServiceHandles handles = ServiceTestSupport.wireServiceHandles(service);
+        AudioManager audioManager = handles.audioManager;
+        PowerManager.WakeLock wakeLock = handles.wakeLock;
         wakeLock.acquire();
-        WifiManager.WifiLock wifiLock = new WifiManager().createTestWifiLock();
+        WifiManager.WifiLock wifiLock = handles.wifiLock;
         wifiLock.acquire();
 
-        TestSupport.setField(service, "audioManager", audioManager);
         TestSupport.setField(service, "savedAudioMode", 2);
         TestSupport.setField(service, "savedSpeakerphone", true);
-        TestSupport.setField(service, "wakeLock", wakeLock);
-        TestSupport.setField(service, "wifiLock", wifiLock);
         ((AtomicBoolean) TestSupport.getField(service, "running")).set(true);
         TestSupport.setField(service, "currentMode", Mode.USB);
 
@@ -213,8 +209,7 @@ public class AudioBridgeServiceTeardownTest {
 
     private static void testPostDestroyGuardsAndStopDeduplication() throws Exception {
         AudioBridgeService service = new AudioBridgeService();
-        AudioManager audioManager = new AudioManager();
-        TestSupport.setField(service, "audioManager", audioManager);
+        AudioManager audioManager = ServiceTestSupport.wireAudioManager(service);
 
         // Hold controlExecutor briefly so repeated stopBridge() calls queue up and deduplicate
         ExecutorService exec = (ExecutorService) TestSupport.getField(service, "controlExecutor");
@@ -254,10 +249,8 @@ public class AudioBridgeServiceTeardownTest {
 
     private static void testConcurrentStartModeAndOnDestroy() throws Exception {
         AudioBridgeService service = new AudioBridgeService();
-        PowerManager.WakeLock wakeLock = new PowerManager().createTestWakeLock();
-        WifiManager.WifiLock wifiLock = new WifiManager().createTestWifiLock();
-        TestSupport.setField(service, "wakeLock", wakeLock);
-        TestSupport.setField(service, "wifiLock", wifiLock);
+        PowerManager.WakeLock wakeLock = ServiceTestSupport.wireWakeLock(service);
+        WifiManager.WifiLock wifiLock = ServiceTestSupport.wireWifiLock(service);
 
         ExecutorService exec = (ExecutorService) TestSupport.getField(service, "controlExecutor");
         CountDownLatch blockerEntered = new CountDownLatch(1);
@@ -290,13 +283,11 @@ public class AudioBridgeServiceTeardownTest {
 
     private static void testOnDestroyDoesNotContendWithInFlightStopBridgeInternal() throws Exception {
         AudioBridgeService service = new AudioBridgeService();
-        AudioManager audioManager = new AudioManager();
-        PowerManager.WakeLock wakeLock = new PowerManager().createTestWakeLock();
+        AudioManager audioManager = ServiceTestSupport.wireAudioManager(service);
+        PowerManager.WakeLock wakeLock = ServiceTestSupport.wireWakeLock(service);
         wakeLock.acquire();
-        TestSupport.setField(service, "audioManager", audioManager);
         TestSupport.setField(service, "savedAudioMode", 1);
         TestSupport.setField(service, "savedSpeakerphone", true);
-        TestSupport.setField(service, "wakeLock", wakeLock);
         ((AtomicBoolean) TestSupport.getField(service, "running")).set(true);
         TestSupport.setField(service, "currentMode", Mode.USB);
 
@@ -353,19 +344,17 @@ public class AudioBridgeServiceTeardownTest {
         AudioBridgeService service = new AudioBridgeService();
         DatagramSocket udpUplink = new DatagramSocket(0);
         try {
-            AudioManager audioManager = new AudioManager();
+            ServiceTestSupport.ServiceHandles handles = ServiceTestSupport.wireServiceHandles(service);
+            AudioManager audioManager = handles.audioManager;
             audioManager.setMode(0);
             audioManager.setSpeakerphoneOn(false);
-            PowerManager.WakeLock wakeLock = new PowerManager().createTestWakeLock();
+            PowerManager.WakeLock wakeLock = handles.wakeLock;
             wakeLock.acquire();
-            WifiManager.WifiLock wifiLock = new WifiManager().createTestWifiLock();
+            WifiManager.WifiLock wifiLock = handles.wifiLock;
             wifiLock.acquire();
 
-            TestSupport.setField(service, "audioManager", audioManager);
             TestSupport.setField(service, "savedAudioMode", 3);
             TestSupport.setField(service, "savedSpeakerphone", true);
-            TestSupport.setField(service, "wakeLock", wakeLock);
-            TestSupport.setField(service, "wifiLock", wifiLock);
             ((AtomicBoolean) TestSupport.getField(service, "wifiLockAcquired")).set(true);
             TestSupport.setField(service, "udpUplinkSocket", udpUplink);
             TestSupport.setField(service, "wifiPeerSnapshot",
@@ -382,16 +371,7 @@ public class AudioBridgeServiceTeardownTest {
             AtomicReference<Mode> stoppedModeRef = new AtomicReference<>();
             AtomicInteger sessionStoppedCalls = new AtomicInteger(0);
 
-            service.setCallback(new AudioBridgeService.BridgeCallback() {
-                @Override
-                public void onConnectionChanged(boolean connected) {}
-
-                @Override
-                public void onAudioLevel(float level) {}
-
-                @Override
-                public void onMuteChanged(boolean muted) {}
-
+            service.setCallback(new ServiceTestSupport.BridgeCallbackAdapter() {
                 @Override
                 public void onLocalIpChanged(String ip) {
                     localIps.add(ip);
@@ -447,16 +427,14 @@ public class AudioBridgeServiceTeardownTest {
     private static void testWifiPeerAndDuplexTeardownHelpers() throws Exception {
         AudioBridgeService service = new AudioBridgeService();
         try {
-            AudioManager audioManager = new AudioManager();
+            AudioManager audioManager = ServiceTestSupport.wireAudioManager(service);
             audioManager.setMode(0);
             audioManager.setSpeakerphoneOn(false);
-            WifiManager.WifiLock wifiLock = new WifiManager().createTestWifiLock();
+            WifiManager.WifiLock wifiLock = ServiceTestSupport.wireWifiLock(service);
             wifiLock.acquire();
 
-            TestSupport.setField(service, "audioManager", audioManager);
             TestSupport.setField(service, "savedAudioMode", 2);
             TestSupport.setField(service, "savedSpeakerphone", true);
-            TestSupport.setField(service, "wifiLock", wifiLock);
             ((AtomicBoolean) TestSupport.getField(service, "wifiLockAcquired")).set(true);
 
             AtomicInteger playerStopCalls = new AtomicInteger(0);
@@ -513,16 +491,7 @@ public class AudioBridgeServiceTeardownTest {
             TestSupport.setField(service, "wifiDuplexActive", false);
 
             List<Boolean> duplexEvents = new ArrayList<>();
-            service.setCallback(new AudioBridgeService.BridgeCallback() {
-                @Override
-                public void onConnectionChanged(boolean connected) {}
-
-                @Override
-                public void onAudioLevel(float level) {}
-
-                @Override
-                public void onMuteChanged(boolean muted) {}
-
+            service.setCallback(new ServiceTestSupport.BridgeCallbackAdapter() {
                 @Override
                 public void onWifiDuplexChanged(boolean duplexActive) {
                     duplexEvents.add(duplexActive);
@@ -558,19 +527,17 @@ public class AudioBridgeServiceTeardownTest {
 
     private static void testStopBridgeInternalSharedDeadlineWithFiveBlockedThreads() throws Exception {
         AudioBridgeService service = new AudioBridgeService();
-        AudioManager audioManager = new AudioManager();
+        ServiceTestSupport.ServiceHandles handles = ServiceTestSupport.wireServiceHandles(service);
+        AudioManager audioManager = handles.audioManager;
         audioManager.setMode(0);
         audioManager.setSpeakerphoneOn(false);
-        PowerManager.WakeLock wakeLock = new PowerManager().createTestWakeLock();
+        PowerManager.WakeLock wakeLock = handles.wakeLock;
         wakeLock.acquire();
-        WifiManager.WifiLock wifiLock = new WifiManager().createTestWifiLock();
+        WifiManager.WifiLock wifiLock = handles.wifiLock;
         wifiLock.acquire();
 
-        TestSupport.setField(service, "audioManager", audioManager);
         TestSupport.setField(service, "savedAudioMode", 2);
         TestSupport.setField(service, "savedSpeakerphone", true);
-        TestSupport.setField(service, "wakeLock", wakeLock);
-        TestSupport.setField(service, "wifiLock", wifiLock);
         ((AtomicBoolean) TestSupport.getField(service, "running")).set(true);
         TestSupport.setField(service, "currentMode", Mode.WIFI);
 

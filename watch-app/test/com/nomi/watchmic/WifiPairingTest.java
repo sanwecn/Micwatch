@@ -1,9 +1,5 @@
 package com.nomi.watchmic;
 
-import android.media.AudioManager;
-import android.net.wifi.WifiManager;
-import android.os.PowerManager;
-
 import java.io.IOException;
 import java.net.DatagramPacket;
 import java.net.DatagramSocket;
@@ -46,17 +42,10 @@ public class WifiPairingTest {
 
     private static void testBridgeCallbackDefaultOnLocalIpChanged() {
         AtomicReference<String> received = new AtomicReference<>("unset");
-        AudioBridgeService.BridgeCallback legacyCb = new AudioBridgeService.BridgeCallback() {
-            @Override public void onConnectionChanged(boolean connected) {}
-            @Override public void onAudioLevel(float level) {}
-            @Override public void onMuteChanged(boolean muted) {}
-        };
+        AudioBridgeService.BridgeCallback legacyCb = new ServiceTestSupport.BridgeCallbackAdapter();
         legacyCb.onLocalIpChanged("192.168.1.50"); // must not throw
 
-        AudioBridgeService.BridgeCallback ipCb = new AudioBridgeService.BridgeCallback() {
-            @Override public void onConnectionChanged(boolean connected) {}
-            @Override public void onAudioLevel(float level) {}
-            @Override public void onMuteChanged(boolean muted) {}
+        AudioBridgeService.BridgeCallback ipCb = new ServiceTestSupport.BridgeCallbackAdapter() {
             @Override public void onLocalIpChanged(String ip) { received.set(ip); }
         };
         ipCb.onLocalIpChanged("10.0.0.42");
@@ -158,10 +147,7 @@ public class WifiPairingTest {
         TestSupport.setField(service, "wifiPsk", testPsk);
 
         AtomicReference<String> notifiedIp = new AtomicReference<>("");
-        service.setCallback(new AudioBridgeService.BridgeCallback() {
-            @Override public void onConnectionChanged(boolean connected) {}
-            @Override public void onAudioLevel(float level) {}
-            @Override public void onMuteChanged(boolean muted) {}
+        service.setCallback(new ServiceTestSupport.BridgeCallbackAdapter() {
             @Override public void onLocalIpChanged(String ip) { notifiedIp.set(ip); }
         });
 
@@ -286,18 +272,13 @@ public class WifiPairingTest {
     }
 
     private static final class TestableSnapshotWifiService extends AudioBridgeService {
-        final PowerManager.WakeLock testWakeLock = new PowerManager().createTestWakeLock();
-        final WifiManager.WifiLock testWifiLock = new WifiManager().createTestWifiLock();
-        final AudioManager testAudioManager = new AudioManager();
         final AtomicLong fakeClockMs = new AtomicLong(0L);
         final AtomicInteger snapshotQueryCalls = new AtomicInteger(0);
         final AtomicReference<WifiNetworkSnapshot> nextSnapshot = new AtomicReference<>(WifiNetworkSnapshot.EMPTY);
         volatile RecordingDatagramSocket discoverySocket;
 
-        TestableSnapshotWifiService() throws Exception {
-            TestSupport.setField(this, "wakeLock", testWakeLock);
-            TestSupport.setField(this, "wifiLock", testWifiLock);
-            TestSupport.setField(this, "audioManager", testAudioManager);
+        TestableSnapshotWifiService() {
+            ServiceTestSupport.wireServiceHandles(this);
         }
 
         @Override

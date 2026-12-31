@@ -207,13 +207,12 @@ public class CrownControllerTest {
         SystemClock.setElapsedRealtimeForTest(10_000L);
         AudioBridgeService service = new AudioBridgeService();
         try {
-            AudioManager audioManager = new AudioManager();
+            AudioManager audioManager = ServiceTestSupport.wireAudioManager(service);
             audioManager.streamMaxVolume = 20;
             audioManager.streamVolume = 0;
             audioManager.trackedMainThread = Thread.currentThread();
             VolumeRecordingCallback cb = new VolumeRecordingCallback();
             service.setCallback(cb);
-            TestSupport.setField(service, "audioManager", audioManager);
 
             // Background cache warm-up must NOT spuriously emit a HUD callback
             service.scheduleSpeakerVolumeCacheRefresh();
@@ -277,11 +276,10 @@ public class CrownControllerTest {
         SystemClock.setElapsedRealtimeForTest(20_000L);
         AudioBridgeService service = new AudioBridgeService();
         try {
-            AudioManager audioManager = new AudioManager();
+            AudioManager audioManager = ServiceTestSupport.wireAudioManager(service);
             audioManager.streamMaxVolume = 15;
             audioManager.streamVolume = 15;
             audioManager.trackedMainThread = Thread.currentThread();
-            TestSupport.setField(service, "audioManager", audioManager);
 
             service.scheduleSpeakerVolumeCacheRefresh();
             TestSupport.waitUntil(() -> audioManager.getStreamVolumeCalls.get() == 1, 2000L, "cache warm at max");
@@ -345,13 +343,12 @@ public class CrownControllerTest {
         SystemClock.setElapsedRealtimeForTest(30_000L);
         AudioBridgeService service = new AudioBridgeService();
         try {
-            AudioManager audioManager = new AudioManager();
+            AudioManager audioManager = ServiceTestSupport.wireAudioManager(service);
             audioManager.streamMaxVolume = 15;
             audioManager.streamVolume = 5;
             audioManager.trackedMainThread = Thread.currentThread();
             VolumeRecordingCallback cb = new VolumeRecordingCallback();
             service.setCallback(cb);
-            TestSupport.setField(service, "audioManager", audioManager);
 
             service.scheduleSpeakerVolumeCacheRefresh();
             TestSupport.waitUntil(() -> audioManager.getStreamVolumeCalls.get() == 1, 2000L, "initial warm at 5");
@@ -387,13 +384,12 @@ public class CrownControllerTest {
         SystemClock.setElapsedRealtimeForTest(40_000L);
         AudioBridgeService service = new AudioBridgeService();
         try {
-            AudioManager audioManager = new AudioManager();
+            AudioManager audioManager = ServiceTestSupport.wireAudioManager(service);
             audioManager.streamMaxVolume = 15;
             audioManager.streamVolume = 15;
             audioManager.trackedMainThread = Thread.currentThread();
             VolumeRecordingCallback cb = new VolumeRecordingCallback();
             service.setCallback(cb);
-            TestSupport.setField(service, "audioManager", audioManager);
 
             // Warm cache at max boundary (15/15)
             service.scheduleSpeakerVolumeCacheRefresh();
@@ -436,10 +432,9 @@ public class CrownControllerTest {
     private static void testSpeakerVolumeDispatchPostDestroyIsNonBlockingAndSafe() throws Exception {
         SystemClock.setElapsedRealtimeForTest(50_000L);
         AudioBridgeService service = new AudioBridgeService();
-        AudioManager audioManager = new AudioManager();
+        AudioManager audioManager = ServiceTestSupport.wireAudioManager(service);
         audioManager.streamMaxVolume = 15;
         audioManager.streamVolume = 7;
-        TestSupport.setField(service, "audioManager", audioManager);
 
         long startMs = System.nanoTime();
         service.onDestroy();

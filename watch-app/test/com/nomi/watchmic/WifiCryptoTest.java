@@ -1,9 +1,6 @@
 package com.nomi.watchmic;
 
-import android.media.AudioManager;
 import android.media.AudioRecord;
-import android.net.wifi.WifiManager;
-import android.os.PowerManager;
 
 import java.io.IOException;
 import java.net.DatagramPacket;
@@ -282,10 +279,7 @@ public class WifiCryptoTest {
             final int[] callbackCount = new int[]{0};
             final boolean[] lastPaired = new boolean[]{false};
             final String[] lastKeyId = new String[]{""};
-            svc.setCallback(new AudioBridgeService.BridgeCallback() {
-                @Override public void onConnectionChanged(boolean connected) {}
-                @Override public void onAudioLevel(float level) {}
-                @Override public void onMuteChanged(boolean muted) {}
+            svc.setCallback(new ServiceTestSupport.BridgeCallbackAdapter() {
                 @Override
                 public void onWifiPairingChanged(boolean paired, String keyIdHex) {
                     callbackCount[0]++;
@@ -375,13 +369,7 @@ public class WifiCryptoTest {
                 service.recordWifiHmacMismatch("192.168.1.10", 3000L));
         service.resetWifiHmacMismatch();
 
-        service.setCallback(new AudioBridgeService.BridgeCallback() {
-            @Override
-            public void onConnectionChanged(boolean connected) {}
-            @Override
-            public void onAudioLevel(float level) {}
-            @Override
-            public void onMuteChanged(boolean muted) {}
+        service.setCallback(new ServiceTestSupport.BridgeCallbackAdapter() {
             @Override
             public void onBridgeError(BridgeError error, boolean recoverable) {
                 observedError[0] = error;
@@ -604,16 +592,7 @@ public class WifiCryptoTest {
 
             final java.util.List<Boolean> duplexCallbacks =
                     java.util.Collections.synchronizedList(new java.util.ArrayList<>());
-            service.setCallback(new AudioBridgeService.BridgeCallback() {
-                @Override
-                public void onConnectionChanged(boolean connected) {}
-
-                @Override
-                public void onAudioLevel(float level) {}
-
-                @Override
-                public void onMuteChanged(boolean muted) {}
-
+            service.setCallback(new ServiceTestSupport.BridgeCallbackAdapter() {
                 @Override
                 public void onWifiDuplexChanged(boolean duplexActive) {
                     duplexCallbacks.add(duplexActive);
@@ -725,16 +704,7 @@ public class WifiCryptoTest {
             service.setWifiPsk(psk);
 
             final AtomicInteger duplexEnabledCount = new AtomicInteger(0);
-            service.setCallback(new AudioBridgeService.BridgeCallback() {
-                @Override
-                public void onConnectionChanged(boolean connected) {}
-
-                @Override
-                public void onAudioLevel(float level) {}
-
-                @Override
-                public void onMuteChanged(boolean muted) {}
-
+            service.setCallback(new ServiceTestSupport.BridgeCallbackAdapter() {
                 @Override
                 public void onWifiDuplexChanged(boolean duplexActive) {
                     if (duplexActive) {
@@ -879,12 +849,10 @@ public class WifiCryptoTest {
         private final DatagramSocket fixedDiscSock;
         private final AtomicInteger bindCall = new AtomicInteger(0);
 
-        LoopbackToneAudioBridgeService(DatagramSocket downSock, DatagramSocket discSock) throws Exception {
+        LoopbackToneAudioBridgeService(DatagramSocket downSock, DatagramSocket discSock) {
             this.fixedDownSock = downSock;
             this.fixedDiscSock = discSock;
-            TestSupport.setField(this, "wakeLock", new PowerManager().createTestWakeLock());
-            TestSupport.setField(this, "wifiLock", new WifiManager().createTestWifiLock());
-            TestSupport.setField(this, "audioManager", new AudioManager());
+            ServiceTestSupport.wireServiceHandles(this);
         }
 
         @Override

@@ -5,7 +5,6 @@ import android.graphics.Canvas;
 import android.view.Surface;
 import android.view.SurfaceHolder;
 
-import java.lang.reflect.Field;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
@@ -270,12 +269,12 @@ public class AdaptiveFrameRateTest {
         view.setConnected(false);
 
         // Settle gaze/tilt so disconnected waiting runs at steady disconnected tier
-        setFloatField(view, "gazeX", 0.25f);
-        setFloatField(view, "targetGazeX", 0.25f);
-        setFloatField(view, "gazeY", -0.18f);
-        setFloatField(view, "targetGazeY", -0.18f);
-        setFloatField(view, "headTilt", -3.8f);
-        setFloatField(view, "targetHeadTilt", -3.8f);
+        TestSupport.setField(view, "gazeX", 0.25f);
+        TestSupport.setField(view, "targetGazeX", 0.25f);
+        TestSupport.setField(view, "gazeY", -0.18f);
+        TestSupport.setField(view, "targetGazeY", -0.18f);
+        TestSupport.setField(view, "headTilt", -3.8f);
+        TestSupport.setField(view, "targetHeadTilt", -3.8f);
 
         view.surfaceCreated(fakeHolder);
         view.startAnimation();
@@ -320,11 +319,5 @@ public class AdaptiveFrameRateTest {
             TestSupport.assertTrue("Alert expression must expire",
                     (Integer) TestSupport.getField(view, "activeExpr") == NomiFaceView.EXPR_NONE);
         }
-    }
-
-    private static void setFloatField(Object target, String fieldName, float value) throws Exception {
-        Field f = target.getClass().getDeclaredField(fieldName);
-        f.setAccessible(true);
-        f.setFloat(target, value);
     }
 }

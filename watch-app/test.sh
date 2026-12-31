@@ -99,6 +99,7 @@ done < <(find "$SCRIPT_DIR/test/stubs" -type f -name '*.java' | sort)
 SERVICE_FILES+=(
     "${SERVICE_SRC_FILES[@]}"
     "$SCRIPT_DIR/test/com/nomi/watchmic/TestSupport.java"
+    "$SCRIPT_DIR/test/com/nomi/watchmic/ServiceTestSupport.java"
 )
 
 for test_name in "${SERVICE_TESTS[@]}"; do

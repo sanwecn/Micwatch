@@ -1,13 +1,10 @@
 package com.nomi.watchmic;
 
-import android.media.AudioManager;
 import android.media.AudioRecord;
 import android.media.MediaRecorder;
 import android.net.Credentials;
 import android.net.LocalServerSocket;
 import android.net.LocalSocket;
-import android.net.wifi.WifiManager;
-import android.os.PowerManager;
 import android.os.Process;
 
 import java.io.ByteArrayInputStream;
@@ -78,19 +75,13 @@ public class UsbPeerUidAuthTest {
     private static void testShellUidAcceptedAndStreamsAudioAndHandlesCtrl() throws Exception {
         TestableUsbService service = new TestableUsbService();
         CountDownLatch connectedLatch = new CountDownLatch(1);
-        service.setCallback(new AudioBridgeService.BridgeCallback() {
+        service.setCallback(new ServiceTestSupport.BridgeCallbackAdapter() {
             @Override
             public void onConnectionChanged(boolean connected) {
                 if (connected) {
                     connectedLatch.countDown();
                 }
             }
-
-            @Override
-            public void onAudioLevel(float level) {}
-
-            @Override
-            public void onMuteChanged(boolean muted) {}
         });
 
         try {
@@ -144,19 +135,13 @@ public class UsbPeerUidAuthTest {
 
         TestableUsbService service = new TestableUsbService();
         CountDownLatch connectedLatch = new CountDownLatch(1);
-        service.setCallback(new AudioBridgeService.BridgeCallback() {
+        service.setCallback(new ServiceTestSupport.BridgeCallbackAdapter() {
             @Override
             public void onConnectionChanged(boolean connected) {
                 if (connected) {
                     connectedLatch.countDown();
                 }
             }
-
-            @Override
-            public void onAudioLevel(float level) {}
-
-            @Override
-            public void onMuteChanged(boolean muted) {}
         });
 
         try {
@@ -182,19 +167,13 @@ public class UsbPeerUidAuthTest {
     private static void testUnauthorizedAppUidRejectedWithoutPreemptingActiveShellSession() throws Exception {
         TestableUsbService service = new TestableUsbService();
         CountDownLatch connectedLatch = new CountDownLatch(1);
-        service.setCallback(new AudioBridgeService.BridgeCallback() {
+        service.setCallback(new ServiceTestSupport.BridgeCallbackAdapter() {
             @Override
             public void onConnectionChanged(boolean connected) {
                 if (connected) {
                     connectedLatch.countDown();
                 }
             }
-
-            @Override
-            public void onAudioLevel(float level) {}
-
-            @Override
-            public void onMuteChanged(boolean muted) {}
         });
 
         try {
@@ -267,19 +246,13 @@ public class UsbPeerUidAuthTest {
     private static void testMissingAndErrorCredentialsRejectedWithoutPreempting() throws Exception {
         TestableUsbService service = new TestableUsbService();
         CountDownLatch connectedLatch = new CountDownLatch(1);
-        service.setCallback(new AudioBridgeService.BridgeCallback() {
+        service.setCallback(new ServiceTestSupport.BridgeCallbackAdapter() {
             @Override
             public void onConnectionChanged(boolean connected) {
                 if (connected) {
                     connectedLatch.countDown();
                 }
             }
-
-            @Override
-            public void onAudioLevel(float level) {}
-
-            @Override
-            public void onMuteChanged(boolean muted) {}
         });
 
         try {
@@ -411,16 +384,11 @@ public class UsbPeerUidAuthTest {
     }
 
     private static class TestableUsbService extends AudioBridgeService {
-        final PowerManager.WakeLock testWakeLock = new PowerManager().createTestWakeLock();
-        final WifiManager.WifiLock testWifiLock = new WifiManager().createTestWifiLock();
-        final AudioManager testAudioManager = new AudioManager();
         final AtomicReference<LocalServerSocket> lastServerSocket = new AtomicReference<>();
         final List<LocalServerSocket> createdServers = Collections.synchronizedList(new ArrayList<>());
 
-        TestableUsbService() throws Exception {
-            TestSupport.setField(this, "wakeLock", testWakeLock);
-            TestSupport.setField(this, "wifiLock", testWifiLock);
-            TestSupport.setField(this, "audioManager", testAudioManager);
+        TestableUsbService() {
+            ServiceTestSupport.wireServiceHandles(this);
         }
 
         @Override
