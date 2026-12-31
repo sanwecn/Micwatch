@@ -214,7 +214,7 @@ $ClassesListPath = Join-Path $BuildDir "classes.list"
 
 Push-Location $ClassesDirFull
 try {
-    & jar -J-Duser.timezone=UTC cfM $ClassesJar "@$ClassesListPath"
+    & jar "-J-Duser.timezone=UTC" cfM $ClassesJar "@$ClassesListPath"
     if ($LASTEXITCODE -ne 0) { throw "jar cf classes.jar failed" }
 } finally {
     Pop-Location
@@ -228,7 +228,7 @@ $ClassesDexPath = Join-Path $DexDir "classes.dex"
 (Get-Item -LiteralPath $UnalignedApk).LastWriteTimeUtc = $SourceDateUtc
 Push-Location $DexDir
 try {
-    & jar -J-Duser.timezone=UTC uf $UnalignedApk "classes.dex"
+    & jar "-J-Duser.timezone=UTC" uf $UnalignedApk "classes.dex"
     if ($LASTEXITCODE -ne 0) { throw "jar uf failed" }
 } finally {
     Pop-Location
