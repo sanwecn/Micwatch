@@ -460,16 +460,19 @@ public class DesktopCaptureRecoveryTest {
     }
 
     private static void testWifiDuplexDefersRoutingDuringVoipAndRecoversOnSameSession() throws Exception {
+        CountDownLatch wifiReady = new CountDownLatch(1);
         CountDownLatch waitingInVoip = new CountDownLatch(1);
         CountDownLatch replacementEntered = new CountDownLatch(1);
         AtomicInteger wifiRecorderOpens = new AtomicInteger(0);
         AtomicInteger streamRecorderOpens = new AtomicInteger(0);
+        AtomicReference<AudioRecord> brokenRef = new AtomicReference<>();
 
         AudioManager am = new AudioManager() {
             @Override
             public int getMode() {
                 int current = mode;
-                if (current == MODE_IN_COMMUNICATION && wifiRecorderOpens.get() >= 1) {
+                AudioRecord b = brokenRef.get();
+                if (current == MODE_IN_COMMUNICATION && b != null && b.released.get()) {
                     waitingInVoip.countDown();
                 }
                 return current;
@@ -484,6 +487,7 @@ public class DesktopCaptureRecoveryTest {
                 return AudioRecord.ERROR_DEAD_OBJECT;
             }
         };
+        brokenRef.set(broken);
         AudioRecord replacement = new AudioRecord(MediaRecorder.AudioSource.MIC, AudioRecord.STATE_INITIALIZED) {
             @Override
             public int read(short[] pcm, int offset, int count) {
@@ -502,6 +506,9 @@ public class DesktopCaptureRecoveryTest {
             DatagramSocket createUdpBoundSocket(int port, boolean broadcast, int timeoutMs, int gen) throws IOException {
                 DatagramSocket s = new DatagramSocket(0);
                 s.setSoTimeout(timeoutMs);
+                if (port == Protocol.UDP_DISCOVERY_PORT) {
+                    wifiReady.countDown();
+                }
                 return s;
             }
 
@@ -533,7 +540,8 @@ public class DesktopCaptureRecoveryTest {
         try (DatagramSocket pcUplinkReceiver = new DatagramSocket(0, InetAddress.getLoopbackAddress())) {
             pcUplinkReceiver.setSoTimeout(100);
             svc.startMode(Mode.WIFI);
-            TestSupport.waitUntil(() -> svc.getCurrentMode() == Mode.WIFI, 2000, "Mode.WIFI should start");
+            TestSupport.assertTrue("Mode.WIFI must initialize sockets before peer injection",
+                    wifiReady.await(3, TimeUnit.SECONDS));
             int gen = ((AtomicInteger) TestSupport.getField(svc, "sessionGen")).get();
 
             TestSupport.setField(svc, "wifiCryptoSession", watchSession);
