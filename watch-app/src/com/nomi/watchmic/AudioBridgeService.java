@@ -4444,6 +4444,50 @@ public class AudioBridgeService extends Service {
         return buildStreamingAudioTrack(attrs, fmt, bufferBytes, AudioTrack.PERFORMANCE_MODE_NONE);
     }
 
+    static byte[] synthesizeRirSweepPcm16Le(int sr) {
+        final int markerN = (int) Math.round(0.060 * sr);
+        final int gapN = (int) Math.round(0.040 * sr);
+        final int sweepN = (int) Math.round(0.600 * sr);
+        final int tailN = (int) Math.round(0.080 * sr);
+        final int totalN = markerN + gapN + sweepN + tailN;
+        byte[] pcmBytes = new byte[totalN * 2];
+
+        final double amp = 0.22 * 32767.0;
+        final int fadeN = 240; // 5 ms cosine fade-in/out prevents speaker clicks
+        final double fadeStep = Math.PI / fadeN;
+        final double markerOmega = 2.0 * Math.PI * 4000.0 / sr;
+        // 4 kHz start marker
+        for (int i = 0; i < markerN; i++) {
+            double env = 1.0;
+            if (i < fadeN) env = 0.5 - 0.5 * Math.cos(fadeStep * i);
+            else if (i > markerN - fadeN) env = 0.5 - 0.5 * Math.cos(fadeStep * (markerN - i));
+            int v = (int) Math.round(amp * env * Math.sin(markerOmega * i));
+            pcmBytes[i * 2] = (byte) (v & 0xFF);
+            pcmBytes[i * 2 + 1] = (byte) ((v >> 8) & 0xFF);
+        }
+        // 600 ms log-sine sweep 250 Hz -> 12,000 Hz
+        final double f0 = 250.0;
+        final double f1 = 12000.0;
+        final double dur = 0.600;
+        final double logRatio = Math.log(f1 / f0);
+        final double phaseScale = 2.0 * Math.PI * (dur * f0 / logRatio);
+        final double expStep = Math.exp(logRatio / (dur * sr));
+        final int sweepStart = markerN + gapN;
+        double expVal = 1.0;
+        for (int i = 0; i < sweepN; i++) {
+            double phase = phaseScale * (expVal - 1.0);
+            expVal *= expStep;
+            double env = 1.0;
+            if (i < fadeN) env = 0.5 - 0.5 * Math.cos(fadeStep * i);
+            else if (i > sweepN - fadeN) env = 0.5 - 0.5 * Math.cos(fadeStep * (sweepN - i));
+            int v = (int) Math.round(amp * env * Math.sin(phase));
+            int idx = (sweepStart + i) * 2;
+            pcmBytes[idx] = (byte) (v & 0xFF);
+            pcmBytes[idx + 1] = (byte) ((v >> 8) & 0xFF);
+        }
+        return pcmBytes;
+    }
+
     private void startAcousticSweepPlayback() {
         synchronized (acousticEmitterLock) {
             if (acousticSweepRunning) return;
@@ -4466,41 +4510,7 @@ public class AudioBridgeService extends Service {
                     notifyRoomCalibrationChanged(true, 0.15f);
 
                     final int sr = Protocol.SR_USB;
-                    final int markerN = (int) Math.round(0.060 * sr);
-                    final int gapN = (int) Math.round(0.040 * sr);
-                    final int sweepN = (int) Math.round(0.600 * sr);
-                    final int tailN = (int) Math.round(0.080 * sr);
-                    final int totalN = markerN + gapN + sweepN + tailN;
-                    byte[] pcmBytes = new byte[totalN * 2];
-
-                    final double amp = 0.22 * 32767.0;
-                    final int fadeN = 240; // 5 ms cosine fade-in/out prevents speaker clicks
-                    // 4 kHz start marker
-                    for (int i = 0; i < markerN; i++) {
-                        double env = 1.0;
-                        if (i < fadeN) env = 0.5 - 0.5 * Math.cos(Math.PI * i / fadeN);
-                        else if (i > markerN - fadeN) env = 0.5 - 0.5 * Math.cos(Math.PI * (markerN - i) / fadeN);
-                        int v = (int) Math.round(amp * env * Math.sin(2.0 * Math.PI * 4000.0 * i / sr));
-                        pcmBytes[i * 2] = (byte) (v & 0xFF);
-                        pcmBytes[i * 2 + 1] = (byte) ((v >> 8) & 0xFF);
-                    }
-                    // 600 ms log-sine sweep 250 Hz -> 12,000 Hz
-                    final double f0 = 250.0;
-                    final double f1 = 12000.0;
-                    final double dur = 0.600;
-                    final double kConst = dur * f0 / Math.log(f1 / f0);
-                    final int sweepStart = markerN + gapN;
-                    for (int i = 0; i < sweepN; i++) {
-                        double tt = i / (double) sr;
-                        double phase = 2.0 * Math.PI * kConst * (Math.exp(tt * Math.log(f1 / f0) / dur) - 1.0);
-                        double env = 1.0;
-                        if (i < fadeN) env = 0.5 - 0.5 * Math.cos(Math.PI * i / fadeN);
-                        else if (i > sweepN - fadeN) env = 0.5 - 0.5 * Math.cos(Math.PI * (sweepN - i) / fadeN);
-                        int v = (int) Math.round(amp * env * Math.sin(phase));
-                        int idx = (sweepStart + i) * 2;
-                        pcmBytes[idx] = (byte) (v & 0xFF);
-                        pcmBytes[idx + 1] = (byte) ((v >> 8) & 0xFF);
-                    }
+                    byte[] pcmBytes = synthesizeRirSweepPcm16Le(sr);
 
                     int minBuf = AudioTrack.getMinBufferSize(
                             sr, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT);
