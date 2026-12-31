@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstring>
 #include <iterator>
+#include <map>
 #include <mutex>
 #include <string>
 #include <utility>
@@ -790,6 +791,365 @@ inline std::string sanitizeUsbModelName(const std::string& raw) {
         --end;
     }
     return cleaned.substr(start, end - start);
+}
+
+inline constexpr const char* kUsbMetaSeparator = "__MICWATCH_META_SEP__";
+
+/**
+ * Builds a single `adb shell` command that fetches `ro.build.characteristics`
+ * and `ro.product.model` separated by a sentinel line so each USB device only
+ * requires one ADB shell round trip.
+ */
+inline std::string buildUsbMetadataShellCommand() {
+    return std::string("getprop ro.build.characteristics; echo ") + kUsbMetaSeparator + "; getprop ro.product.model";
+}
+
+/**
+ * Parses the combined output of `buildUsbMetadataShellCommand()`.
+ * Returns false if the sentinel line is missing; an empty `ro.product.model`
+ * after a valid sentinel succeeds with an empty model string.
+ */
+inline bool parseUsbMetadataShellOutput(const std::string& serial, const std::string& rawOutput,
+                                        UsbDeviceInfo& outInfo) {
+    if (serial.empty()) return false;
+    const size_t sepLen = std::strlen(kUsbMetaSeparator);
+    size_t pos = 0;
+    while (pos <= rawOutput.size()) {
+        const size_t nl = rawOutput.find('\n', pos);
+        const size_t lineEnd = (nl == std::string::npos) ? rawOutput.size() : nl;
+        size_t trimmedEnd = lineEnd;
+        while (trimmedEnd > pos && rawOutput[trimmedEnd - 1] == '\r') {
+            --trimmedEnd;
+        }
+        if ((trimmedEnd - pos) == sepLen && rawOutput.compare(pos, sepLen, kUsbMetaSeparator) == 0) {
+            const std::string charsRaw = rawOutput.substr(0, pos);
+            const std::string modelRaw = (nl == std::string::npos) ? std::string() : rawOutput.substr(nl + 1);
+            outInfo.serial = serial;
+            outInfo.model = sanitizeUsbModelName(modelRaw);
+            outInfo.isWatch = isWearOsCharacteristics(charsRaw);
+            return true;
+        }
+        if (nl == std::string::npos) {
+            break;
+        }
+        pos = nl + 1;
+    }
+    return false;
+}
+
+/**
+ * Per-serial progressive retry backoff for failed USB metadata probes.
+ * Starts at 2 s and doubles up to a 30 s cap to prevent repeated waterfalls on
+ * every `host:track-devices` event for unresponsive devices.
+ */
+class UsbMetaProbeBackoff {
+public:
+    static constexpr uint64_t kInitialBackoffMs = 2000ULL;
+    static constexpr uint64_t kMaxBackoffMs = 30000ULL;
+
+    bool shouldSkip(const std::string& serial, uint64_t nowMs = transportSteadyNowMs()) const {
+        auto it = entries_.find(serial);
+        return it != entries_.end() && nowMs < it->second.retryAfterMs;
+    }
+
+    uint64_t recordFailure(const std::string& serial, uint64_t nowMs = transportSteadyNowMs()) {
+        Entry& entry = entries_[serial];
+        ++entry.failures;
+        const uint32_t shift = (entry.failures > 1u) ? std::min<uint32_t>(entry.failures - 1u, 4u) : 0u;
+        const uint64_t delayMs = std::min<uint64_t>(kInitialBackoffMs << shift, kMaxBackoffMs);
+        entry.retryAfterMs = nowMs + delayMs;
+        return delayMs;
+    }
+
+    void clearSerial(const std::string& serial) { entries_.erase(serial); }
+
+    void retainOnly(const std::vector<std::string>& onlineSerials) {
+        for (auto it = entries_.begin(); it != entries_.end();) {
+            if (std::find(onlineSerials.begin(), onlineSerials.end(), it->first) == onlineSerials.end()) {
+                it = entries_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+
+    void clear() { entries_.clear(); }
+    bool empty() const { return entries_.empty(); }
+    size_t size() const { return entries_.size(); }
+
+private:
+    struct Entry {
+        uint32_t failures = 0;
+        uint64_t retryAfterMs = 0;
+    };
+
+    std::map<std::string, Entry> entries_;
+};
+
+/**
+ * Bounded parallel non-blocking ADB USB metadata prober.
+ *
+ * Probes attached ADB serials concurrently (up to maxConcurrency, default 4)
+ * with a single combined `adb shell` query per device and a per-device timeout
+ * (default 1500 ms). Invokes `onDeviceResult(serial, ok, info)` immediately as
+ * each slot reaches clean EOF or fails, without waiting for slower slots.
+ */
+template <typename IsCancelledFn, typename OnDeviceResultFn>
+void probeUsbMetadataBatchParallel(const std::vector<std::string>& serials, uint16_t adbPort,
+                                   IsCancelledFn&& isCancelled, OnDeviceResultFn&& onDeviceResult,
+                                   uint64_t perDeviceTimeoutMs = 1500ULL, size_t maxConcurrency = 4u) {
+    constexpr uint64_t kSelectSliceMs = 50ULL;
+    constexpr size_t kMaxOutputBytes = 2048u;
+#ifdef _WIN32
+    constexpr int kSendFlags = 0;
+#else
+    constexpr int kSendFlags = MSG_NOSIGNAL;
+#endif
+
+    if (serials.empty() || isCancelled()) {
+        return;
+    }
+
+    const size_t concurrency = (maxConcurrency > 0) ? maxConcurrency : 1u;
+    const std::string shellReq = formatAdbRequest("shell:" + buildUsbMetadataShellCommand());
+
+    enum class Phase {
+        Connecting,
+        SendingTransport,
+        ReadingTransportResp,
+        SendingShell,
+        ReadingShellResp,
+        ReadingOutput,
+    };
+
+    struct MetaSlot {
+        TransportSocket sock = kInvalidTransportSocket;
+        std::string serial;
+        Phase phase = Phase::Connecting;
+        std::string txBuf;
+        size_t txPos = 0;
+        char rxBuf[4]{};
+        size_t rxPos = 0;
+        std::string output;
+        uint64_t deadlineMs = 0;
+    };
+
+    std::vector<MetaSlot> active;
+    active.reserve(concurrency);
+
+    auto closeAllActive = [&]() {
+        for (auto& slot : active) {
+            if (slot.sock != kInvalidTransportSocket) {
+                transportCloseSocket(slot.sock);
+                slot.sock = kInvalidTransportSocket;
+            }
+        }
+        active.clear();
+    };
+
+    auto openSlot = [&](const std::string& serial, MetaSlot& out) -> bool {
+        if (serial.empty()) return false;
+        TransportSocket s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        if (s == kInvalidTransportSocket) return false;
+
+        const int flag = 1;
+        setsockopt(s, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&flag), sizeof(flag));
+        if (!transportSetNonBlocking(s, true)) {
+            transportCloseSocket(s);
+            return false;
+        }
+
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(adbPort);
+        inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+
+        int rc = connect(s, reinterpret_cast<sockaddr*>(&addr), sizeof(addr));
+        if (rc != 0 && !transportIsInProgressOrWouldBlock()) {
+            transportCloseSocket(s);
+            return false;
+        }
+
+        out.sock = s;
+        out.serial = serial;
+        out.txBuf = formatAdbRequest("host:transport:" + serial);
+        out.txPos = 0;
+        out.rxPos = 0;
+        out.output.clear();
+        out.phase = (rc == 0) ? Phase::SendingTransport : Phase::Connecting;
+        out.deadlineMs = transportSteadyNowMs() + perDeviceTimeoutMs;
+        return true;
+    };
+
+    size_t nextIdx = 0;
+    while (!isCancelled()) {
+        while (active.size() < concurrency && nextIdx < serials.size() && !isCancelled()) {
+            const std::string& serial = serials[nextIdx++];
+            MetaSlot slot;
+            if (openSlot(serial, slot)) {
+                active.push_back(std::move(slot));
+            } else if (!isCancelled()) {
+                onDeviceResult(serial, false, UsbDeviceInfo{});
+            }
+        }
+
+        if (active.empty()) {
+            if (nextIdx >= serials.size()) break;
+            continue;
+        }
+
+        const uint64_t now = transportSteadyNowMs();
+        auto nearestIt = std::min_element(active.begin(), active.end(), [](const MetaSlot& a, const MetaSlot& b) {
+            return a.deadlineMs < b.deadlineMs;
+        });
+        const uint64_t nearestDeadline = nearestIt->deadlineMs;
+        uint64_t waitMs = (nearestDeadline > now) ? (nearestDeadline - now) : 0ULL;
+        if (waitMs > kSelectSliceMs) waitMs = kSelectSliceMs;
+
+        fd_set rfds;
+        fd_set wfds;
+        fd_set efds;
+        FD_ZERO(&rfds);
+        FD_ZERO(&wfds);
+        FD_ZERO(&efds);
+#ifndef _WIN32
+        TransportSocket maxFd = 0;
+#endif
+        for (const auto& slot : active) {
+            FD_SET(slot.sock, &efds);
+            if (slot.phase == Phase::Connecting || slot.phase == Phase::SendingTransport ||
+                slot.phase == Phase::SendingShell) {
+                FD_SET(slot.sock, &wfds);
+            } else {
+                FD_SET(slot.sock, &rfds);
+            }
+#ifndef _WIN32
+            if (slot.sock > maxFd) maxFd = slot.sock;
+#endif
+        }
+
+        timeval tv{};
+        tv.tv_sec = static_cast<long>(waitMs / 1000ULL);
+        tv.tv_usec = static_cast<long>((waitMs % 1000ULL) * 1000ULL);
+
+#ifdef _WIN32
+        int sel = select(0, &rfds, &wfds, &efds, &tv);
+#else
+        int sel = select(static_cast<int>(maxFd) + 1, &rfds, &wfds, &efds, &tv);
+#endif
+        if (isCancelled()) {
+            closeAllActive();
+            return;
+        }
+        if (sel < 0) {
+#ifndef _WIN32
+            if (errno == EINTR) continue;
+#endif
+            closeAllActive();
+            return;
+        }
+
+        const uint64_t afterNow = transportSteadyNowMs();
+        for (size_t i = 0; i < active.size();) {
+            auto& slot = active[i];
+            const TransportSocket s = slot.sock;
+            bool failed = false;
+            bool cleanEof = false;
+
+            if (sel > 0) {
+                if (FD_ISSET(s, &efds)) {
+                    failed = true;
+                } else if (slot.phase == Phase::Connecting && FD_ISSET(s, &wfds)) {
+                    int soErr = 0;
+                    if (!transportGetSocketError(s, soErr) || soErr != 0) {
+                        failed = true;
+                    } else {
+                        slot.phase = Phase::SendingTransport;
+                    }
+                }
+
+                if (!failed && (slot.phase == Phase::SendingTransport || slot.phase == Phase::SendingShell) &&
+                    FD_ISSET(s, &wfds)) {
+                    int n = send(s, slot.txBuf.data() + slot.txPos, static_cast<int>(slot.txBuf.size() - slot.txPos),
+                                 kSendFlags);
+                    if (n > 0) {
+                        slot.txPos += static_cast<size_t>(n);
+                        if (slot.txPos == slot.txBuf.size()) {
+                            slot.rxPos = 0;
+                            slot.phase = (slot.phase == Phase::SendingTransport) ? Phase::ReadingTransportResp
+                                                                                 : Phase::ReadingShellResp;
+                        }
+                    } else if (n == 0 || !transportIsInProgressOrWouldBlock()) {
+                        failed = true;
+                    }
+                }
+
+                if (!failed && (slot.phase == Phase::ReadingTransportResp || slot.phase == Phase::ReadingShellResp) &&
+                    FD_ISSET(s, &rfds)) {
+                    int n = recv(s, slot.rxBuf + slot.rxPos, static_cast<int>(4u - slot.rxPos), 0);
+                    if (n > 0) {
+                        slot.rxPos += static_cast<size_t>(n);
+                        if (slot.rxPos == 4u) {
+                            if (std::memcmp(slot.rxBuf, "OKAY", 4) != 0) {
+                                failed = true;
+                            } else if (slot.phase == Phase::ReadingTransportResp) {
+                                slot.txBuf = shellReq;
+                                slot.txPos = 0;
+                                slot.phase = Phase::SendingShell;
+                            } else {
+                                slot.phase = Phase::ReadingOutput;
+                            }
+                        }
+                    } else if (n == 0 || !transportIsInProgressOrWouldBlock()) {
+                        failed = true;
+                    }
+                }
+
+                if (!failed && slot.phase == Phase::ReadingOutput && FD_ISSET(s, &rfds)) {
+                    char buf[256];
+                    int n = recv(s, buf, static_cast<int>(sizeof(buf)), 0);
+                    if (n > 0) {
+                        if (slot.output.size() + static_cast<size_t>(n) > kMaxOutputBytes) {
+                            failed = true;
+                        } else {
+                            slot.output.append(buf, static_cast<size_t>(n));
+                        }
+                    } else if (n == 0) {
+                        cleanEof = true;
+                    } else if (!transportIsInProgressOrWouldBlock()) {
+                        failed = true;
+                    }
+                }
+            }
+
+            if (cleanEof) {
+                std::string finishedSerial = std::move(slot.serial);
+                std::string finishedOutput = std::move(slot.output);
+                transportCloseSocket(s);
+                active.erase(active.begin() + static_cast<std::ptrdiff_t>(i));
+
+                UsbDeviceInfo info;
+                const bool ok = parseUsbMetadataShellOutput(finishedSerial, finishedOutput, info);
+                if (!isCancelled()) {
+                    onDeviceResult(finishedSerial, ok, info);
+                }
+                continue;
+            }
+
+            if (failed || afterNow >= slot.deadlineMs) {
+                std::string failedSerial = std::move(slot.serial);
+                transportCloseSocket(s);
+                active.erase(active.begin() + static_cast<std::ptrdiff_t>(i));
+                if (!isCancelled()) {
+                    onDeviceResult(failedSerial, false, UsbDeviceInfo{});
+                }
+                continue;
+            }
+            ++i;
+        }
+    }
+
+    closeAllActive();
 }
 
 struct UsbTargetResolution {
