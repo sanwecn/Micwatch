@@ -208,13 +208,7 @@ public class StreamControlReaderTest {
             final List<AlertRecord> alertEvents = new ArrayList<>();
             final AtomicReference<String> syncedFingerprint = new AtomicReference<>(null);
 
-            service.setCallback(new AudioBridgeService.BridgeCallback() {
-                @Override
-                public void onConnectionChanged(boolean connected) {}
-
-                @Override
-                public void onAudioLevel(float level) {}
-
+            service.setCallback(new ServiceTestSupport.BridgeCallbackAdapter() {
                 @Override
                 public void onMuteChanged(boolean muted) {
                     muteEvents.add(muted);
@@ -299,13 +293,7 @@ public class StreamControlReaderTest {
         try {
             final AtomicInteger keySyncCallbacks = new AtomicInteger(0);
             final List<Boolean> muteEvents = new ArrayList<>();
-            service.setCallback(new AudioBridgeService.BridgeCallback() {
-                @Override
-                public void onConnectionChanged(boolean connected) {}
-
-                @Override
-                public void onAudioLevel(float level) {}
-
+            service.setCallback(new ServiceTestSupport.BridgeCallbackAdapter() {
                 @Override
                 public void onMuteChanged(boolean muted) {
                     muteEvents.add(muted);
@@ -350,13 +338,7 @@ public class StreamControlReaderTest {
         try {
             final List<Boolean> muteEvents = new ArrayList<>();
             final List<AlertRecord> alertEvents = new ArrayList<>();
-            service.setCallback(new AudioBridgeService.BridgeCallback() {
-                @Override
-                public void onConnectionChanged(boolean connected) {}
-
-                @Override
-                public void onAudioLevel(float level) {}
-
+            service.setCallback(new ServiceTestSupport.BridgeCallbackAdapter() {
                 @Override
                 public void onMuteChanged(boolean muted) {
                     muteEvents.add(muted);
@@ -400,13 +382,7 @@ public class StreamControlReaderTest {
         AudioBridgeService service = createActiveService(gen, Mode.USB);
         try {
             final List<Boolean> muteEvents = new ArrayList<>();
-            service.setCallback(new AudioBridgeService.BridgeCallback() {
-                @Override
-                public void onConnectionChanged(boolean connected) {}
-
-                @Override
-                public void onAudioLevel(float level) {}
-
+            service.setCallback(new ServiceTestSupport.BridgeCallbackAdapter() {
                 @Override
                 public void onMuteChanged(boolean muted) {
                     muteEvents.add(muted);
@@ -441,13 +417,7 @@ public class StreamControlReaderTest {
         final int genPipe = 11;
         AudioBridgeService pipeService = createActiveService(genPipe, Mode.USB);
         final CountDownLatch mutedLatch = new CountDownLatch(1);
-        pipeService.setCallback(new AudioBridgeService.BridgeCallback() {
-            @Override
-            public void onConnectionChanged(boolean connected) {}
-
-            @Override
-            public void onAudioLevel(float level) {}
-
+        pipeService.setCallback(new ServiceTestSupport.BridgeCallbackAdapter() {
             @Override
             public void onMuteChanged(boolean muted) {
                 if (muted) {
@@ -487,16 +457,7 @@ public class StreamControlReaderTest {
         final int genBatch = 12;
         AudioBridgeService batchService = createActiveService(genBatch, Mode.BLUETOOTH);
         final List<AlertRecord> alerts = new ArrayList<>();
-        batchService.setCallback(new AudioBridgeService.BridgeCallback() {
-            @Override
-            public void onConnectionChanged(boolean connected) {}
-
-            @Override
-            public void onAudioLevel(float level) {}
-
-            @Override
-            public void onMuteChanged(boolean muted) {}
-
+        batchService.setCallback(new ServiceTestSupport.BridgeCallbackAdapter() {
             @Override
             public void onDeskAlert(int kind, String label) {
                 alerts.add(new AlertRecord(kind, label));

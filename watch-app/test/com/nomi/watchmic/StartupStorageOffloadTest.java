@@ -92,10 +92,7 @@ public class StartupStorageOffloadTest {
             seeder.start();
             seeder.join(2000);
 
-            svc.setCallback(new AudioBridgeService.BridgeCallback() {
-                @Override public void onConnectionChanged(boolean connected) {}
-                @Override public void onAudioLevel(float level) {}
-                @Override public void onMuteChanged(boolean muted) {}
+            svc.setCallback(new ServiceTestSupport.BridgeCallbackAdapter() {
                 @Override
                 public void onWifiPairingChanged(boolean paired, String keyIdHex) {
                     callbackPaired.set(paired);
@@ -190,10 +187,7 @@ public class StartupStorageOffloadTest {
             TestSupport.setField(svc, "wifiPeerSnapshot",
                     new AudioBridgeService.WifiPeerSnapshot(InetAddress.getLoopbackAddress(), 19679));
 
-            svc.setCallback(new AudioBridgeService.BridgeCallback() {
-                @Override public void onConnectionChanged(boolean connected) {}
-                @Override public void onAudioLevel(float level) {}
-                @Override public void onMuteChanged(boolean muted) {}
+            svc.setCallback(new ServiceTestSupport.BridgeCallbackAdapter() {
                 @Override
                 public void onWifiPairingChanged(boolean paired, String keyIdHex) {
                     if (!paired && "".equals(keyIdHex)) {

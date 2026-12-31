@@ -2,11 +2,7 @@ package com.nomi.watchmic;
 
 import android.bluetooth.BluetoothAdapter;
 import android.bluetooth.BluetoothServerSocket;
-import android.media.AudioManager;
-import android.media.AudioRecord;
 import android.media.AudioTrack;
-import android.net.wifi.WifiManager;
-import android.os.PowerManager;
 
 import java.io.IOException;
 import java.lang.reflect.Method;
@@ -22,7 +18,6 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
-import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 
 /**
@@ -360,9 +355,9 @@ public class AdaptiveTimeoutRegressionTest {
             int usedTimeout = serverSocket.lastAcceptTimeoutMs.get();
             // Wait briefly when crossing WakeLock renewal boundary so async controlExecutor completes renewal
             if (service.fakeClockMs.get() >= AudioBridgeService.WAKE_LOCK_RENEW_INTERVAL_MS
-                    && ((AtomicBoolean) getFieldUnchecked(service, "wakeLockRenewPending")).get()) {
+                    && ((AtomicBoolean) TestSupport.getField(service, "wakeLockRenewPending")).get()) {
                 long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(500);
-                while (((AtomicBoolean) getFieldUnchecked(service, "wakeLockRenewPending")).get()
+                while (((AtomicBoolean) TestSupport.getField(service, "wakeLockRenewPending")).get()
                         && System.nanoTime() < deadline) {
                     try {
                         Thread.sleep(2);
@@ -379,13 +374,7 @@ public class AdaptiveTimeoutRegressionTest {
 
         CountDownLatch stoppedLatch = new CountDownLatch(1);
         AtomicReference<Mode> stoppedModeRef = new AtomicReference<>();
-        service.setCallback(new AudioBridgeService.BridgeCallback() {
-            @Override
-            public void onConnectionChanged(boolean connected) {}
-            @Override
-            public void onAudioLevel(float level) {}
-            @Override
-            public void onMuteChanged(boolean muted) {}
+        service.setCallback(new ServiceTestSupport.BridgeCallbackAdapter() {
             @Override
             public void onSessionStopped(Mode stoppedMode) {
                 stoppedModeRef.set(stoppedMode);
@@ -536,14 +525,6 @@ public class AdaptiveTimeoutRegressionTest {
         }
     }
 
-    private static Object getFieldUnchecked(Object target, String name) {
-        try {
-            return TestSupport.getField(target, name);
-        } catch (Exception e) {
-            throw new RuntimeException(e);
-        }
-    }
-
     private static final class CountingDatagramSocket extends DatagramSocket {
         final AtomicInteger timeoutExceptions = new AtomicInteger(0);
         final AtomicInteger receivedPackets = new AtomicInteger(0);
@@ -573,32 +554,13 @@ public class AdaptiveTimeoutRegressionTest {
         }
     }
 
-    private static final class AdaptiveTestService extends AudioBridgeService {
-        final PowerManager.WakeLock testWakeLock = new PowerManager().createTestWakeLock();
-        final WifiManager.WifiLock testWifiLock = new WifiManager().createTestWifiLock();
-        final AudioManager testAudioManager = new AudioManager();
-        final AtomicLong fakeClockMs = new AtomicLong(0L);
+    private static final class AdaptiveTestService extends ServiceTestSupport.BaseTestableAudioBridgeService {
         final AtomicInteger downlinkRequestedTimeoutMs = new AtomicInteger(-1);
-        final List<Long> broadcastTimestamps = Collections.synchronizedList(new ArrayList<>());
         volatile CountingDatagramSocket downlinkSocket;
         volatile CountingDatagramSocket discoverySocket;
-        volatile BluetoothAdapter bluetoothAdapter;
-        volatile boolean allowWifiAudioRecord = false;
 
-        AdaptiveTestService() throws Exception {
-            TestSupport.setField(this, "wakeLock", testWakeLock);
-            TestSupport.setField(this, "wifiLock", testWifiLock);
-            TestSupport.setField(this, "audioManager", testAudioManager);
-        }
-
-        @Override
-        long clockElapsedMs() {
-            return fakeClockMs.get();
-        }
-
-        @Override
-        BluetoothAdapter getBluetoothAdapter() {
-            return bluetoothAdapter;
+        AdaptiveTestService() {
+            super(5L);
         }
 
         @Override
@@ -615,29 +577,6 @@ public class AdaptiveTimeoutRegressionTest {
                 discoverySocket = sock;
             }
             return sock;
-        }
-
-        @Override
-        AudioRecord createWifiAudioRecord(int sampleRate, int frameBytes, int gen) {
-            if (!allowWifiAudioRecord) {
-                throw new AssertionError("AudioRecord should not be created while disconnected");
-            }
-            return new AudioRecord(0, AudioRecord.STATE_INITIALIZED) {
-                @Override
-                public int read(short[] audioData, int offsetInShorts, int sizeInShorts) {
-                    try {
-                        Thread.sleep(5);
-                    } catch (InterruptedException e) {
-                        return 0;
-                    }
-                    return sizeInShorts;
-                }
-            };
-        }
-
-        @Override
-        void sendDiscoveryBroadcast() {
-            broadcastTimestamps.add(clockElapsedMs());
         }
     }
 }

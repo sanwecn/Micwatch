@@ -80,17 +80,15 @@ public class AudioBridgeServiceErrorTest {
         RecordingCallback cb = new RecordingCallback();
         service.setCallback(cb);
 
-        AudioManager audioManager = new AudioManager();
-        PowerManager.WakeLock wakeLock = new PowerManager().createTestWakeLock();
+        ServiceTestSupport.ServiceHandles handles = ServiceTestSupport.wireServiceHandles(service);
+        AudioManager audioManager = handles.audioManager;
+        PowerManager.WakeLock wakeLock = handles.wakeLock;
         wakeLock.acquire();
-        WifiManager.WifiLock wifiLock = new WifiManager().createTestWifiLock();
+        WifiManager.WifiLock wifiLock = handles.wifiLock;
         wifiLock.acquire();
 
-        TestSupport.setField(service, "audioManager", audioManager);
         TestSupport.setField(service, "savedAudioMode", 2);
         TestSupport.setField(service, "savedSpeakerphone", true);
-        TestSupport.setField(service, "wakeLock", wakeLock);
-        TestSupport.setField(service, "wifiLock", wifiLock);
         ((AtomicBoolean) TestSupport.getField(service, "running")).set(true);
         ((AtomicInteger) TestSupport.getField(service, "sessionGen")).set(7);
         TestSupport.setField(service, "currentMode", Mode.WIFI);
@@ -132,14 +130,12 @@ public class AudioBridgeServiceErrorTest {
         RecordingCallback cb = new RecordingCallback();
         service.setCallback(cb);
 
-        PowerManager.WakeLock wakeLock = new PowerManager().createTestWakeLock();
+        PowerManager.WakeLock wakeLock = ServiceTestSupport.wireWakeLock(service);
         wakeLock.acquire();
-        WifiManager.WifiLock wifiLock = new WifiManager().createTestWifiLock();
+        WifiManager.WifiLock wifiLock = ServiceTestSupport.wireWifiLock(service);
         wifiLock.acquire();
         DatagramSocket udpUplink = new DatagramSocket(0);
 
-        TestSupport.setField(service, "wakeLock", wakeLock);
-        TestSupport.setField(service, "wifiLock", wifiLock);
         TestSupport.setField(service, "udpUplinkSocket", udpUplink);
         ((AtomicBoolean) TestSupport.getField(service, "running")).set(true);
         ((AtomicInteger) TestSupport.getField(service, "sessionGen")).set(10);
@@ -167,9 +163,8 @@ public class AudioBridgeServiceErrorTest {
         RecordingCallback cb = new RecordingCallback();
         service.setCallback(cb);
 
-        PowerManager.WakeLock wakeLock = new PowerManager().createTestWakeLock();
+        PowerManager.WakeLock wakeLock = ServiceTestSupport.wireWakeLock(service);
         wakeLock.acquire();
-        TestSupport.setField(service, "wakeLock", wakeLock);
         ((AtomicBoolean) TestSupport.getField(service, "running")).set(true);
         ((AtomicInteger) TestSupport.getField(service, "sessionGen")).set(4);
         TestSupport.setField(service, "currentMode", Mode.WIFI_MIC);
@@ -257,9 +252,8 @@ public class AudioBridgeServiceErrorTest {
         RecordingCallback cb = new RecordingCallback();
         service.setCallback(cb);
 
-        PowerManager.WakeLock wakeLock = new PowerManager().createTestWakeLock();
+        PowerManager.WakeLock wakeLock = ServiceTestSupport.wireWakeLock(service);
         wakeLock.acquire();
-        TestSupport.setField(service, "wakeLock", wakeLock);
         ((AtomicBoolean) TestSupport.getField(service, "running")).set(true);
         ((AtomicInteger) TestSupport.getField(service, "sessionGen")).set(3);
         TestSupport.setField(service, "currentMode", Mode.BLUETOOTH);
@@ -287,8 +281,7 @@ public class AudioBridgeServiceErrorTest {
         fakeAdapter.enabled = false;
         final CountDownLatch restartedLatch = new CountDownLatch(1);
         final List<Mode> restartedModes = new ArrayList<>();
-        final PowerManager.WakeLock wakeLock = new PowerManager().createTestWakeLock();
-        wakeLock.acquire();
+        final PowerManager.WakeLock[] wakeLockHolder = new PowerManager.WakeLock[1];
         final AtomicBoolean wakeLockAlreadyReleasedAtRegister = new AtomicBoolean(false);
         final AtomicBoolean stopForegroundAlreadyCalledAtRegister = new AtomicBoolean(false);
         final AtomicBoolean errorAlreadyDispatchedAtRegister = new AtomicBoolean(false);
@@ -305,7 +298,7 @@ public class AudioBridgeServiceErrorTest {
             public Intent registerReceiver(BroadcastReceiver receiver, IntentFilter filter) {
                 // Verify ordering invariant: locks released, foreground stopped, and error dispatched
                 // BEFORE registering btStateReceiver so an immediate STATE_ON can never be clobbered!
-                wakeLockAlreadyReleasedAtRegister.set(!wakeLock.isHeld());
+                wakeLockAlreadyReleasedAtRegister.set(!wakeLockHolder[0].isHeld());
                 stopForegroundAlreadyCalledAtRegister.set(stopForegroundCalls.get() == 1);
                 errorAlreadyDispatchedAtRegister.set(cb.errors.size() == 1
                         && cb.errors.get(0) == BridgeError.BLUETOOTH_DISABLED);
@@ -320,7 +313,9 @@ public class AudioBridgeServiceErrorTest {
         };
         service.setCallback(cb);
 
-        TestSupport.setField(service, "wakeLock", wakeLock);
+        PowerManager.WakeLock wakeLock = ServiceTestSupport.wireWakeLock(service);
+        wakeLock.acquire();
+        wakeLockHolder[0] = wakeLock;
         ((AtomicBoolean) TestSupport.getField(service, "running")).set(true);
         ((AtomicInteger) TestSupport.getField(service, "sessionGen")).set(5);
         TestSupport.setField(service, "currentMode", Mode.BLUETOOTH);

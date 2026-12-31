@@ -388,13 +388,7 @@ public class AudioBridgeNotificationTest {
             AtomicReference<Mode> modeObservedInStopCallback = new AtomicReference<>();
             AtomicInteger stopCallbackCount = new AtomicInteger(0);
 
-            service.setCallback(new AudioBridgeService.BridgeCallback() {
-                @Override
-                public void onConnectionChanged(boolean connected) {}
-
-                @Override
-                public void onAudioLevel(float level) {}
-
+            service.setCallback(new ServiceTestSupport.BridgeCallbackAdapter() {
                 @Override
                 public void onMuteChanged(boolean muted) {
                     muteEvents.add(muted);
@@ -468,13 +462,7 @@ public class AudioBridgeNotificationTest {
         try {
             AtomicInteger muteCallbacks = new AtomicInteger(0);
             AtomicInteger stopCallbacks = new AtomicInteger(0);
-            service.setCallback(new AudioBridgeService.BridgeCallback() {
-                @Override
-                public void onConnectionChanged(boolean connected) {}
-
-                @Override
-                public void onAudioLevel(float level) {}
-
+            service.setCallback(new ServiceTestSupport.BridgeCallbackAdapter() {
                 @Override
                 public void onMuteChanged(boolean muted) {
                     muteCallbacks.incrementAndGet();

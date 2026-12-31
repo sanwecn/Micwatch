@@ -3,6 +3,7 @@
 # Paths are POSIX relative paths rooted at watch-app/.
 
 [service_sources]
+test/com/nomi/watchmic/ServiceTestSupport.java
 src/com/nomi/watchmic/WatchStrings.java
 src/com/nomi/watchmic/Mode.java
 src/com/nomi/watchmic/Skin.java

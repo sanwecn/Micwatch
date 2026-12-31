@@ -2,10 +2,7 @@ package com.nomi.watchmic;
 
 import android.bluetooth.BluetoothAdapter;
 import android.bluetooth.BluetoothServerSocket;
-import android.media.AudioManager;
 import android.media.AudioRecord;
-import android.net.wifi.WifiManager;
-import android.os.PowerManager;
 
 import java.io.IOException;
 import java.net.DatagramPacket;
@@ -19,7 +16,6 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
-import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 
 /**
@@ -295,13 +291,7 @@ public class PowerAndUsbGuardTest {
 
         List<Boolean> muteEvents = Collections.synchronizedList(new ArrayList<>());
 
-        service.setCallback(new AudioBridgeService.BridgeCallback() {
-            @Override
-            public void onConnectionChanged(boolean connected) {}
-
-            @Override
-            public void onAudioLevel(float level) {}
-
+        service.setCallback(new ServiceTestSupport.BridgeCallbackAdapter() {
             @Override
             public void onMuteChanged(boolean muted) {
                 muteEvents.add(muted);
@@ -363,16 +353,7 @@ public class PowerAndUsbGuardTest {
 
         CountDownLatch stoppedLatch = new CountDownLatch(1);
         AtomicReference<Mode> stoppedModeRef = new AtomicReference<>();
-        service.setCallback(new AudioBridgeService.BridgeCallback() {
-            @Override
-            public void onConnectionChanged(boolean connected) {}
-
-            @Override
-            public void onAudioLevel(float level) {}
-
-            @Override
-            public void onMuteChanged(boolean muted) {}
-
+        service.setCallback(new ServiceTestSupport.BridgeCallbackAdapter() {
             @Override
             public void onSessionStopped(Mode stoppedMode) {
                 stoppedModeRef.set(stoppedMode);
@@ -420,16 +401,7 @@ public class PowerAndUsbGuardTest {
         CountDownLatch errorLatch = new CountDownLatch(1);
         AtomicReference<BridgeError> receivedError = new AtomicReference<>();
         AtomicInteger stoppedCount = new AtomicInteger(0);
-        service.setCallback(new AudioBridgeService.BridgeCallback() {
-            @Override
-            public void onConnectionChanged(boolean connected) {}
-
-            @Override
-            public void onAudioLevel(float level) {}
-
-            @Override
-            public void onMuteChanged(boolean muted) {}
-
+        service.setCallback(new ServiceTestSupport.BridgeCallbackAdapter() {
             @Override
             public void onBridgeError(BridgeError error, boolean recoverable) {
                 receivedError.set(error);
@@ -476,16 +448,7 @@ public class PowerAndUsbGuardTest {
 
         CountDownLatch stoppedLatch = new CountDownLatch(1);
         AtomicReference<Mode> stoppedModeRef = new AtomicReference<>();
-        service.setCallback(new AudioBridgeService.BridgeCallback() {
-            @Override
-            public void onConnectionChanged(boolean connected) {}
-
-            @Override
-            public void onAudioLevel(float level) {}
-
-            @Override
-            public void onMuteChanged(boolean muted) {}
-
+        service.setCallback(new ServiceTestSupport.BridgeCallbackAdapter() {
             @Override
             public void onSessionStopped(Mode stoppedMode) {
                 stoppedModeRef.set(stoppedMode);
@@ -860,33 +823,14 @@ public class PowerAndUsbGuardTest {
         System.out.println("PASS testStaleSessionAndDestroyGuardAsyncWakeLockRenewal");
     }
 
-    private static class TestableAudioBridgeService extends AudioBridgeService {
-        final PowerManager.WakeLock testWakeLock = new PowerManager().createTestWakeLock();
-        final WifiManager.WifiLock testWifiLock = new WifiManager().createTestWifiLock();
-        final AudioManager testAudioManager = new AudioManager();
-        final AtomicLong fakeClockMs = new AtomicLong(0L);
+    private static class TestableAudioBridgeService extends ServiceTestSupport.BaseTestableAudioBridgeService {
         final AtomicInteger audioRecordCreateCalls = new AtomicInteger(0);
         final AtomicInteger dspCalls = new AtomicInteger(0);
         final AtomicInteger boundDownlinkPort = new AtomicInteger(0);
-        final List<Long> broadcastTimestamps = Collections.synchronizedList(new ArrayList<>());
-        volatile BluetoothAdapter bluetoothAdapter = null;
         volatile boolean failWifiSocketBind = false;
-        volatile boolean allowWifiAudioRecord = false;
 
-        TestableAudioBridgeService() throws Exception {
-            TestSupport.setField(this, "wakeLock", testWakeLock);
-            TestSupport.setField(this, "wifiLock", testWifiLock);
-            TestSupport.setField(this, "audioManager", testAudioManager);
-        }
-
-        @Override
-        long clockElapsedMs() {
-            return fakeClockMs.get();
-        }
-
-        @Override
-        BluetoothAdapter getBluetoothAdapter() {
-            return bluetoothAdapter;
+        TestableAudioBridgeService() {
+            super(2L);
         }
 
         @Override
@@ -908,31 +852,13 @@ public class PowerAndUsbGuardTest {
         @Override
         AudioRecord createWifiAudioRecord(int sampleRate, int frameBytes, int gen) {
             audioRecordCreateCalls.incrementAndGet();
-            if (!allowWifiAudioRecord) {
-                throw new AssertionError("AudioRecord should not be created while disconnected");
-            }
-            return new AudioRecord(0, AudioRecord.STATE_INITIALIZED) {
-                @Override
-                public int read(short[] audioData, int offsetInShorts, int sizeInShorts) {
-                    try {
-                        Thread.sleep(2);
-                    } catch (InterruptedException e) {
-                        return 0;
-                    }
-                    return sizeInShorts;
-                }
-            };
+            return super.createWifiAudioRecord(sampleRate, frameBytes, gen);
         }
 
         @Override
         float processShortsToLeBytes(short[] src, int samples, byte[] dst, int dstOffset, float baseGain, float postScale) {
             dspCalls.incrementAndGet();
             return 0f;
-        }
-
-        @Override
-        void sendDiscoveryBroadcast() {
-            broadcastTimestamps.add(clockElapsedMs());
         }
     }
 
