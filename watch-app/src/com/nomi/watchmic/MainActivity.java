@@ -483,7 +483,15 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
      * without interrupting the active audio bridge.
      */
     private void hotSwapNomiSurface() {
-        if (activeMode == Mode.NONE || isRecoveryOverlayVisible() || isFinishing() || isDestroyed()) return;
+        if (!WatchPolicy.shouldResumeFaceAnimation(
+                activeMode,
+                isRecoveryOverlayVisible(),
+                isWifiPairingVisible(),
+                isCalibrationOverlayVisible())
+                || isFinishing()
+                || isDestroyed()) {
+            return;
+        }
         NomiFaceView oldView = nomiFaceView;
         if (oldView != null) {
             oldView.setGestureListener(null);
@@ -571,14 +579,18 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
             enterMode(m);
             return;
         }
-        if (isRecoveryOverlayVisible() || isWifiPairingVisible()) {
+        boolean recoveryVisible = isRecoveryOverlayVisible();
+        boolean wifiPairingVisible = isWifiPairingVisible();
+        boolean calibrationVisible = isCalibrationOverlayVisible();
+        if (recoveryVisible || wifiPairingVisible || calibrationVisible) {
             if (nomiFaceView != null) {
                 nomiFaceView.stopAnimation();
                 nomiFaceView.setVisibility(View.GONE);
             }
             return;
         }
-        if (WatchPolicy.shouldResumeFaceAnimation(activeMode, isRecoveryOverlayVisible())
+        if (WatchPolicy.shouldResumeFaceAnimation(
+                        activeMode, recoveryVisible, wifiPairingVisible, calibrationVisible)
                 && nomiFaceView != null) {
             nomiFaceView.setVisibility(View.VISIBLE);
             nomiFaceView.wakeUp();
@@ -779,7 +791,7 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
 
     private void showModePickerUi() {
         hideRecoveryOverlay();
-        hideCalibrationOverlay();
+        hideCalibrationOverlay(false);
         hideWifiPairingUi();
         nomiFaceView.stopAnimation();
         nomiFaceView.setVisibility(View.GONE);
@@ -793,6 +805,7 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
     private void showOrUpdateCalibrationOverlay(float progress01) {
         if (calibrationOverlayView == null) return;
         if (calibrationOverlayView.getVisibility() != View.VISIBLE) {
+            hideActiveViewsForModal();
             calibrationOverlayView.show(progress01);
             calibrationOverlayView.setVisibility(View.VISIBLE);
         } else {
@@ -801,8 +814,27 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
     }
 
     private void hideCalibrationOverlay() {
+        hideCalibrationOverlay(true);
+    }
+
+    private void hideCalibrationOverlay(boolean restoreFaceIfActive) {
+        boolean wasVisible = isCalibrationOverlayVisible();
         if (calibrationOverlayView != null && calibrationOverlayView.getVisibility() != View.GONE) {
             calibrationOverlayView.setVisibility(View.GONE);
+        }
+        if (restoreFaceIfActive
+                && wasVisible
+                && !isFinishing()
+                && !isDestroyed()
+                && WatchPolicy.shouldResumeFaceAnimation(
+                        activeMode,
+                        isRecoveryOverlayVisible(),
+                        isWifiPairingVisible(),
+                        isCalibrationOverlayVisible())
+                && nomiFaceView != null) {
+            nomiFaceView.setVisibility(View.VISIBLE);
+            nomiFaceView.wakeUp();
+            nomiFaceView.startAnimation();
         }
     }
 
@@ -811,7 +843,7 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
     }
 
     private void hideActiveViewsForModal() {
-        hideCalibrationOverlay();
+        hideCalibrationOverlay(false);
         if (nomiFaceView != null) {
             nomiFaceView.stopAnimation();
             nomiFaceView.setVisibility(View.GONE);

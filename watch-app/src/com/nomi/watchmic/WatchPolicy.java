@@ -21,7 +21,18 @@ final class WatchPolicy {
     }
 
     static boolean shouldResumeFaceAnimation(Mode activeMode, boolean recoveryOverlayVisible) {
-        return activeMode != null && activeMode != Mode.NONE && !recoveryOverlayVisible;
+        return shouldResumeFaceAnimation(activeMode, recoveryOverlayVisible, false, false);
+    }
+
+    static boolean shouldResumeFaceAnimation(Mode activeMode,
+                                             boolean recoveryOverlayVisible,
+                                             boolean wifiPairingVisible,
+                                             boolean calibrationOverlayVisible) {
+        return activeMode != null
+                && activeMode != Mode.NONE
+                && !recoveryOverlayVisible
+                && !wifiPairingVisible
+                && !calibrationOverlayVisible;
     }
 
     static boolean shouldPromptWifiPairing(Mode mode, boolean wifiPaired) {
