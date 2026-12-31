@@ -27,8 +27,6 @@ jobs:
     outputs:
       release_tag: ${{ steps.validate.outputs.release_tag }}
       dry_run: ${{ steps.validate.outputs.dry_run }}
-      version_name: ${{ steps.validate.outputs.version_name }}
-      version_code: ${{ steps.validate.outputs.version_code }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -139,8 +137,6 @@ jobs:
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
               fh.write(f"release_tag={release_tag}\n")
               fh.write(f"dry_run={'true' if dry_run else 'false'}\n")
-              fh.write(f"version_name={version_name}\n")
-              fh.write(f"version_code={version_code}\n")
           PY
 
   test:
