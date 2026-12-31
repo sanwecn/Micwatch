@@ -73,7 +73,7 @@ _INT_LITERAL_TOKEN_RE = re.compile(
     r"\b(0[xX][0-9a-fA-F_]+|\d[\d_]*)(?:[uUlL]{1,3})?\b"
 )
 
-_PACKET_TYPE_TOKEN_RE = re.compile(r"\b(?:Protocol\.)?(TYPE_[A-Z0-9_]+)\b")
+_ORDINAL_CALL_RE = re.compile(r"\.\s*(ordinal)\s*\(")
 
 
 @dataclass(frozen=True)
@@ -136,9 +136,128 @@ def _strip_comments(text: str) -> str:
 def _strip_comments_and_strings(text: str) -> str:
     def _repl(match: re.Match[str]) -> str:
         tok = match.group(0)
-        return "\n" * tok.count("\n")
+        nl_count = tok.count("\n")
+        return "\n" * nl_count if nl_count else " "
 
     return _COMMENT_OR_STRING_RE.sub(_repl, text)
+
+
+def _extract_paren_block(text: str, open_paren_idx: int) -> tuple[str, int]:
+    """Return (inner_text, index_after_close_paren) for balanced '(...)'."""
+    if open_paren_idx < 0 or open_paren_idx >= len(text) or text[open_paren_idx] != "(":
+        raise ValueError("Expected '(' at start of parenthesized expression.")
+    depth = 0
+    i = open_paren_idx
+    n = len(text)
+    in_str: str | None = None
+    while i < n:
+        ch = text[i]
+        if in_str is not None:
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == in_str:
+                in_str = None
+        else:
+            if ch in ('"', "'"):
+                in_str = ch
+            elif ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0:
+                    return text[open_paren_idx + 1 : i], i + 1
+        i += 1
+    raise ValueError("Unclosed '(' while parsing expression.")
+
+
+def _strip_outer_parens(expr: str) -> str:
+    """Strip redundant outer balanced parentheses around an entire expression."""
+    s = expr.strip()
+    while s.startswith("(") and s.endswith(")"):
+        try:
+            inner, end_idx = _extract_paren_block(s, 0)
+        except ValueError:
+            break
+        if end_idx == len(s):
+            s = inner.strip()
+        else:
+            break
+    return s
+
+
+def _split_top_level_or(expr: str, path: Path, branch_name: str) -> list[str]:
+    """Split expr on top-level '||' operators while checking balanced parentheses."""
+    parts: list[str] = []
+    depth = 0
+    start = 0
+    i = 0
+    n = len(expr)
+    while i < n:
+        ch = expr[i]
+        if ch == "(":
+            depth += 1
+            i += 1
+        elif ch == ")":
+            depth -= 1
+            if depth < 0:
+                raise ValueError(
+                    f"{path}: unbalanced ')' in isValidWifiPacketType {branch_name} branch: {expr!r}."
+                )
+            i += 1
+        elif depth == 0 and expr[i : i + 2] == "||":
+            parts.append(expr[start:i])
+            i += 2
+            start = i
+        else:
+            i += 1
+    if depth != 0:
+        raise ValueError(
+            f"{path}: unbalanced '(' in isValidWifiPacketType {branch_name} branch: {expr!r}."
+        )
+    parts.append(expr[start:])
+    return parts
+
+
+def _parse_packet_type_disjunction(
+    expr: str,
+    path: Path,
+    branch_name: str,
+    type_param: str,
+) -> frozenset[str]:
+    """Parse a strict disjunction ('||') of '<type_param> == [Protocol.]TYPE_*' clauses."""
+    s = _strip_outer_parens(expr)
+    if not s:
+        raise ValueError(
+            f"{path}: empty condition in isValidWifiPacketType {branch_name} branch."
+        )
+
+    parts = _split_top_level_or(s, path, branch_name)
+    if len(parts) > 1:
+        result: set[str] = set()
+        for part in parts:
+            result.update(_parse_packet_type_disjunction(part, path, branch_name, type_param))
+        return frozenset(result)
+
+    clause = parts[0].strip()
+    escaped_param = re.escape(type_param)
+    lhs_match = re.fullmatch(
+        rf"{escaped_param}\s*==\s*(?:Protocol\.)?(TYPE_[A-Z0-9_]+)",
+        clause,
+    )
+    if lhs_match:
+        return frozenset({lhs_match.group(1)})
+    rhs_match = re.fullmatch(
+        rf"(?:Protocol\.)?(TYPE_[A-Z0-9_]+)\s*==\s*{escaped_param}",
+        clause,
+    )
+    if rhs_match:
+        return frozenset({rhs_match.group(1)})
+
+    raise ValueError(
+        f"{path}: unsupported condition in isValidWifiPacketType {branch_name} branch: {clause!r}; "
+        f"expected disjunction ('||') of '{type_param} == TYPE_*' equality checks."
+    )
 
 
 def _extract_brace_block(text: str, open_brace_idx: int) -> str:
@@ -370,38 +489,72 @@ def parse_java_wifi_crypto_params(path: Path) -> dict[str, ConstantValue]:
 
 def parse_wifi_packet_type_whitelist(path: Path) -> PacketTypeWhitelist:
     cleaned = _strip_comments(_read_text(path))
-    fn_match = re.search(r"\bisValidWifiPacketType\s*\([^)]*\)\s*\{", cleaned)
+    fn_match = re.search(r"\bisValidWifiPacketType\s*\(([^)]*)\)\s*\{", cleaned)
     if not fn_match:
         raise ValueError(f"{path}: could not find isValidWifiPacketType(...) function.")
-    body = _extract_brace_block(cleaned, fn_match.end() - 1)
 
-    both_match = re.search(r"\bif\s*\(([^)]+)\)\s*\{\s*return\s+true\s*;\s*\}", body)
-    if not both_match:
+    params = [p.strip() for p in fn_match.group(1).split(",") if p.strip()]
+    if len(params) != 2:
         raise ValueError(
-            f"{path}: isValidWifiPacketType is missing bidirectional 'if (...) {{ return true; }}' branch."
+            f"{path}: isValidWifiPacketType must take 2 parameters (type, watchToPc), got {fn_match.group(1)!r}."
         )
-    both_types = frozenset(_PACKET_TYPE_TOKEN_RE.findall(both_match.group(1)))
+    param_names: list[str] = []
+    for param in params:
+        name_match = re.search(r"([A-Za-z_][A-Za-z0-9_]*)\s*$", param)
+        if not name_match:
+            raise ValueError(
+                f"{path}: could not parse parameter name from {param!r} in isValidWifiPacketType."
+            )
+        param_names.append(name_match.group(1))
+    type_param, dir_param = param_names
 
-    remainder = body[both_match.end() :]
-    p2w_match = re.search(r"\bif\s*\(\s*!\s*watchToPc\s*\)\s*(?:\{\s*)?return\s+([^;]+);", remainder)
-    if not p2w_match:
+    body = _extract_brace_block(cleaned, fn_match.end() - 1).strip()
+
+    # Branch 1: bidirectional 'if (<cond>) { return true; }' (or without braces)
+    both_if = re.match(r"if\s*\(", body)
+    if not both_if:
         raise ValueError(
-            f"{path}: isValidWifiPacketType is missing PC->Watch 'if (!watchToPc) return ...;' branch."
+            f"{path}: isValidWifiPacketType must start with bidirectional 'if (...) {{ return true; }}' branch."
         )
-    p2w_types = frozenset(_PACKET_TYPE_TOKEN_RE.findall(p2w_match.group(1)))
+    both_cond, pos = _extract_paren_block(body, both_if.end() - 1)
+    both_ret = re.match(r"\s*(?:\{\s*return\s+true\s*;\s*\}|return\s+true\s*;)", body[pos:])
+    if not both_ret:
+        raise ValueError(
+            f"{path}: isValidWifiPacketType bidirectional branch must return true."
+        )
+    both_types = _parse_packet_type_disjunction(both_cond, path, "bidirectional", type_param)
 
-    tail = remainder[p2w_match.end() :]
-    w2p_match = re.search(r"\breturn\s+([^;]+);", tail)
+    # Branch 2: PC->Watch 'if (!watchToPc) return <cond>;' (or with braces)
+    remainder = body[pos + both_ret.end() :].lstrip()
+    p2w_if = re.match(r"if\s*\(", remainder)
+    if not p2w_if:
+        raise ValueError(
+            f"{path}: isValidWifiPacketType is missing PC->Watch 'if (!{dir_param}) return ...;' branch."
+        )
+    dir_cond, pos2 = _extract_paren_block(remainder, p2w_if.end() - 1)
+    if not re.fullmatch(rf"!\s*{re.escape(dir_param)}", _strip_outer_parens(dir_cond)):
+        raise ValueError(
+            f"{path}: isValidWifiPacketType PC->Watch branch condition must be '!{dir_param}', got {dir_cond!r}."
+        )
+    p2w_ret = re.match(
+        r"\s*(?:\{\s*return\s+([^;]+);\s*\}|return\s+([^;]+);)",
+        remainder[pos2:],
+    )
+    if not p2w_ret:
+        raise ValueError(
+            f"{path}: isValidWifiPacketType PC->Watch branch must return a packet-type condition."
+        )
+    p2w_cond = p2w_ret.group(1) if p2w_ret.group(1) is not None else p2w_ret.group(2)
+    p2w_types = _parse_packet_type_disjunction(p2w_cond, path, f"PC->Watch (!{dir_param})", type_param)
+
+    # Branch 3: Watch->PC 'return <cond>;' with no unexpected trailing statements
+    tail = remainder[pos2 + p2w_ret.end() :].strip()
+    w2p_match = re.fullmatch(r"return\s+([^;]+);", tail)
     if not w2p_match:
         raise ValueError(
-            f"{path}: isValidWifiPacketType is missing Watch->PC 'return ...;' branch."
+            f"{path}: isValidWifiPacketType must end with Watch->PC 'return ...;' branch, got {tail!r}."
         )
-    w2p_types = frozenset(_PACKET_TYPE_TOKEN_RE.findall(w2p_match.group(1)))
-
-    if not both_types or not p2w_types or not w2p_types:
-        raise ValueError(
-            f"{path}: isValidWifiPacketType must declare non-empty packet type sets for all 3 direction branches."
-        )
+    w2p_types = _parse_packet_type_disjunction(w2p_match.group(1), path, f"Watch->PC ({dir_param})", type_param)
 
     return PacketTypeWhitelist(both=both_types, p2w=p2w_types, w2p=w2p_types)
 
@@ -473,8 +626,9 @@ def parse_cpp_telemetry_switch(path: Path, func_name: str) -> SwitchMapping:
 def find_ordinal_calls(path: Path) -> list[int]:
     stripped = _strip_comments_and_strings(_read_text(path))
     lines: list[int] = []
-    for lineno, line in enumerate(stripped.splitlines(), start=1):
-        if re.search(r"\.\s*ordinal\s*\(", line):
+    for match in _ORDINAL_CALL_RE.finditer(stripped):
+        lineno = stripped.count("\n", 0, match.start(1)) + 1
+        if lineno not in lines:
             lines.append(lineno)
     return lines
 

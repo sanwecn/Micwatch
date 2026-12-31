@@ -252,37 +252,41 @@ class CheckProtocolParityTests(unittest.TestCase):
             paths[key] = path
         return paths
 
+    def _run_cli(self, paths: dict[str, Path]) -> tuple[int, str, str]:
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            code = check_protocol_parity.main(
+                [
+                    "--cpp-protocol",
+                    str(paths["cpp_protocol"]),
+                    "--java-protocol",
+                    str(paths["java_protocol"]),
+                    "--cpp-wifi-crypto",
+                    str(paths["cpp_wifi_crypto"]),
+                    "--java-wifi-crypto",
+                    str(paths["java_wifi_crypto"]),
+                    "--java-mode",
+                    str(paths["java_mode"]),
+                    "--java-bridge-error",
+                    str(paths["java_bridge_error"]),
+                    "--cpp-telemetry",
+                    str(paths["cpp_telemetry"]),
+                    "--java-audio-bridge-service",
+                    str(paths["java_audio_bridge_service"]),
+                ]
+            )
+        return code, stdout.getvalue(), stderr.getvalue()
+
     def test_matching_fixture_passes_cli(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             paths = self._write_fixture(tmpdir)
-            stdout = io.StringIO()
-            stderr = io.StringIO()
-            with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
-                code = check_protocol_parity.main(
-                    [
-                        "--cpp-protocol",
-                        str(paths["cpp_protocol"]),
-                        "--java-protocol",
-                        str(paths["java_protocol"]),
-                        "--cpp-wifi-crypto",
-                        str(paths["cpp_wifi_crypto"]),
-                        "--java-wifi-crypto",
-                        str(paths["java_wifi_crypto"]),
-                        "--java-mode",
-                        str(paths["java_mode"]),
-                        "--java-bridge-error",
-                        str(paths["java_bridge_error"]),
-                        "--cpp-telemetry",
-                        str(paths["cpp_telemetry"]),
-                        "--java-audio-bridge-service",
-                        str(paths["java_audio_bridge_service"]),
-                    ]
-                )
-            self.assertEqual(code, 0, msg=stderr.getvalue())
-            self.assertIn("Protocol parity OK", stdout.getvalue())
-            self.assertIn("9 Wi-Fi crypto params", stdout.getvalue())
-            self.assertIn("10 packet types across 3 direction rules", stdout.getvalue())
-            self.assertEqual(stderr.getvalue(), "")
+            code, stdout, stderr = self._run_cli(paths)
+            self.assertEqual(code, 0, msg=stderr)
+            self.assertIn("Protocol parity OK", stdout)
+            self.assertIn("9 Wi-Fi crypto params", stdout)
+            self.assertIn("10 packet types across 3 direction rules", stdout)
+            self.assertEqual(stderr, "")
 
     def test_single_side_protocol_constant_drift_fails(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -368,6 +372,67 @@ class CheckProtocolParityTests(unittest.TestCase):
                     self.assertEqual(len(errors), 1)
                     self.assertIn(branch_name, errors[0])
 
+    def test_wifi_packet_type_unsupported_condition_fails(self) -> None:
+        cases = [
+            (
+                "java_p2w_and_instead_of_or",
+                {
+                    "java_wifi_crypto": _java_wifi_crypto_fixture(
+                        p2w_expr="type == Protocol.TYPE_DESK_ALERT && type == Protocol.TYPE_ACOUSTIC_CMD"
+                    )
+                },
+                "unsupported condition",
+            ),
+            (
+                "cpp_both_and_instead_of_or",
+                {
+                    "cpp_wifi_crypto": _cpp_wifi_crypto_fixture(
+                        both_expr="type == TYPE_MIC_AUDIO && type == TYPE_SPK_AUDIO || type == TYPE_CTRL || type == TYPE_HEARTBEAT"
+                    )
+                },
+                "unsupported condition",
+            ),
+            (
+                "java_w2p_not_equal",
+                {
+                    "java_wifi_crypto": _java_wifi_crypto_fixture(
+                        w2p_expr="type != Protocol.TYPE_TELEMETRY || type == Protocol.TYPE_PRESENCE_WAKE || type == Protocol.TYPE_DOOR_EVENT || type == Protocol.TYPE_SENSOR_LIVE"
+                    )
+                },
+                "unsupported condition",
+            ),
+            (
+                "java_p2w_negated_disjunction",
+                {
+                    "java_wifi_crypto": _java_wifi_crypto_fixture(
+                        p2w_expr="!(type == Protocol.TYPE_DESK_ALERT || type == Protocol.TYPE_ACOUSTIC_CMD)"
+                    )
+                },
+                "unsupported condition",
+            ),
+            (
+                "java_flipped_watch_to_pc_guard",
+                {
+                    "java_wifi_crypto": _java_wifi_crypto_fixture().replace(
+                        "if (!watchToPc)",
+                        "if (watchToPc)",
+                    )
+                },
+                "must be '!watchToPc'",
+            ),
+        ]
+        for label, overrides, expected_msg in cases:
+            with self.subTest(case=label):
+                with tempfile.TemporaryDirectory() as tmpdir:
+                    paths = self._write_fixture(tmpdir, **overrides)
+                    with self.assertRaises(ValueError) as ctx:
+                        check_protocol_parity.check_protocol_parity(**paths)
+                    self.assertIn(expected_msg, str(ctx.exception))
+                    code, stdout, stderr = self._run_cli(paths)
+                    self.assertEqual(code, 1)
+                    self.assertEqual(stdout, "")
+                    self.assertIn(expected_msg, stderr)
+
     def test_telemetry_mode_wire_code_mismatch_fails(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             paths = self._write_fixture(tmpdir, java_mode=_java_mode_fixture(wifi_code=9))
@@ -389,6 +454,68 @@ class CheckProtocolParityTests(unittest.TestCase):
             self.assertEqual(len(errors), 1)
             self.assertIn("Enum.ordinal()", errors[0])
             self.assertIn("L6", errors[0])
+
+    def test_multiline_ordinal_regression_in_audio_bridge_service_fails(self) -> None:
+        cases = [
+            (
+                "dot_then_newline_ordinal",
+                (
+                    "package com.nomi.watchmic;\n"
+                    "public class AudioBridgeService {\n"
+                    "    // comment with mode.ordinal()\n"
+                    '    private static final String NOTE = "mode.\\nordinal()";\n'
+                    "    int encode(Mode mode, BridgeError error) {\n"
+                    "        int modeCode = (mode != null) ? mode.\n"
+                    "                ordinal() : 0;\n"
+                    "        return modeCode + error.wireCode;\n"
+                    "    }\n"
+                    "}\n"
+                ),
+                "L7",
+            ),
+            (
+                "dot_comment_newline_ordinal",
+                (
+                    "package com.nomi.watchmic;\n"
+                    "public class AudioBridgeService {\n"
+                    "    // comment\n"
+                    '    private static final String NOTE = "safe";\n'
+                    "    int encode(Mode mode, BridgeError error) {\n"
+                    "        int modeCode = (mode != null) ? mode. // split across comment\n"
+                    "                /* block comment */\n"
+                    "                ordinal() : 0;\n"
+                    "        return modeCode + error.wireCode;\n"
+                    "    }\n"
+                    "}\n"
+                ),
+                "L8",
+            ),
+            (
+                "newline_before_dot_ordinal",
+                (
+                    "package com.nomi.watchmic;\n"
+                    "public class AudioBridgeService {\n"
+                    "    // comment\n"
+                    '    private static final String NOTE = "safe";\n'
+                    "    int encode(Mode mode, BridgeError error) {\n"
+                    "        int modeCode = (mode != null) ? mode\n"
+                    "                .ordinal() : 0;\n"
+                    "        return modeCode + error.wireCode;\n"
+                    "    }\n"
+                    "}\n"
+                ),
+                "L7",
+            ),
+        ]
+        for label, java_src, expected_line in cases:
+            with self.subTest(case=label):
+                with tempfile.TemporaryDirectory() as tmpdir:
+                    paths = self._write_fixture(tmpdir, java_audio_bridge=java_src)
+                    code, stdout, stderr = self._run_cli(paths)
+                    self.assertEqual(code, 1)
+                    self.assertEqual(stdout, "")
+                    self.assertIn("Enum.ordinal()", stderr)
+                    self.assertIn(expected_line, stderr)
 
     def test_repository_files_are_in_sync(self) -> None:
         stdout = io.StringIO()
