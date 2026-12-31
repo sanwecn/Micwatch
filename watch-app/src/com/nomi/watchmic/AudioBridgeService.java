@@ -208,8 +208,12 @@ public class AudioBridgeService extends Service {
         t.setDaemon(true);
         return t;
     });
+    private static final long NO_USB_SESSION_TOKEN = 0L;
     private volatile Thread workerThread;
     private volatile Thread usbSessionThread;
+    private volatile AtomicBoolean usbSessionAlive;
+    private final AtomicLong usbSessionToken = new AtomicLong(0L);
+    private final ThreadLocal<Long> currentUsbSessionToken = new ThreadLocal<>();
     private volatile Thread downlinkThread;
     private volatile Thread discoveryThread;
 
@@ -1134,6 +1138,10 @@ public class AudioBridgeService extends Service {
         try {
             controlExecutor.execute(() -> {
                 if (destroying.get() || currentMode != Mode.USB) return;
+                AtomicBoolean activeUsbAlive = usbSessionAlive;
+                if (activeUsbAlive != null) {
+                    activeUsbAlive.set(false);
+                }
                 LocalSocket sock = usbClientSocket;
                 if (sock != null) {
                     closeQuietly(sock);
@@ -1144,6 +1152,22 @@ public class AudioBridgeService extends Service {
 
     private boolean isSessionActive(int gen) {
         return running.get() && sessionGen.get() == gen;
+    }
+
+    private boolean isUsbSessionTokenActive(long sessionToken) {
+        return sessionToken == NO_USB_SESSION_TOKEN || usbSessionToken.get() == sessionToken;
+    }
+
+    private long getCurrentThreadUsbSessionToken() {
+        Long token = currentUsbSessionToken.get();
+        return token != null ? token.longValue() : NO_USB_SESSION_TOKEN;
+    }
+
+    private boolean isStreamSessionAlive(int gen, AtomicBoolean sessionAlive, long sessionToken) {
+        return isSessionActive(gen)
+                && (sessionAlive == null || sessionAlive.get())
+                && isUsbSessionTokenActive(sessionToken)
+                && !Thread.currentThread().isInterrupted();
     }
 
     private synchronized void startModeInternal(Mode mode) {
@@ -1284,8 +1308,13 @@ public class AudioBridgeService extends Service {
     }
 
     private boolean startAndTrackActiveRecorder(AudioRecord recorder, int gen, AtomicBoolean sessionAlive) {
+        return startAndTrackActiveRecorder(recorder, gen, sessionAlive, NO_USB_SESSION_TOKEN);
+    }
+
+    boolean startAndTrackActiveRecorder(
+            AudioRecord recorder, int gen, AtomicBoolean sessionAlive, long sessionToken) {
         synchronized (activeRecorderLock) {
-            if (!isSessionActive(gen) || (sessionAlive != null && !sessionAlive.get())) {
+            if (!isStreamSessionAlive(gen, sessionAlive, sessionToken)) {
                 return false;
             }
             recorder.startRecording();
@@ -1315,6 +1344,11 @@ public class AudioBridgeService extends Service {
     }
 
     private void closeActiveSockets() {
+        AtomicBoolean activeUsbAlive = usbSessionAlive;
+        usbSessionAlive = null;
+        if (activeUsbAlive != null) {
+            activeUsbAlive.set(false);
+        }
         LocalSocket usbClient = usbClientSocket;
         usbClientSocket = null;
         closeQuietly(usbClient);
@@ -1566,6 +1600,12 @@ public class AudioBridgeService extends Service {
                         }
 
                         // Preempt any stale/half-open prior USB client immediately so new PC connections NEVER deadlock!
+                        AtomicBoolean prevAlive = usbSessionAlive;
+                        usbSessionAlive = null;
+                        if (prevAlive != null) {
+                            prevAlive.set(false);
+                        }
+                        final long sessionToken = usbSessionToken.incrementAndGet();
                         LocalSocket prevSock = usbClientSocket;
                         Thread prevSession = usbSessionThread;
                         if (prevSock != null) {
@@ -1580,6 +1620,8 @@ public class AudioBridgeService extends Service {
                             break;
                         }
 
+                        final AtomicBoolean sessionAlive = new AtomicBoolean(true);
+                        usbSessionAlive = sessionAlive;
                         usbClientSocket = sock;
 
                         Thread session = new Thread(() -> {
@@ -1592,11 +1634,16 @@ public class AudioBridgeService extends Service {
                                         Protocol.SR_USB,
                                         Protocol.USB_FRAME_MS,
                                         gen,
-                                        true);
+                                        true,
+                                        sessionAlive,
+                                        sessionToken);
                             } catch (Exception e) {
                                 Log.w(TAG, "USB session err: " + e.getMessage());
                             } finally {
                                 closeQuietly(sock);
+                                if (usbSessionAlive == sessionAlive) {
+                                    usbSessionAlive = null;
+                                }
                                 if (usbClientSocket == sock) {
                                     usbClientSocket = null;
                                     if (isSessionActive(gen)) {
@@ -1791,7 +1838,9 @@ public class AudioBridgeService extends Service {
                             Protocol.SR_BT,
                             Protocol.WIRELESS_FRAME_MS,
                             gen,
-                            false);
+                            false,
+                            new AtomicBoolean(true),
+                            NO_USB_SESSION_TOKEN);
 
                     closeQuietly(sock);
                     btClientSocket = null;
@@ -1893,9 +1942,11 @@ public class AudioBridgeService extends Service {
             int sampleRate,
             int frameMs,
             final int gen,
-            final boolean allowKeySync) {
+            final boolean allowKeySync,
+            final AtomicBoolean sessionAliveArg,
+            final long sessionToken) {
         resetDspForRate(sampleRate, frameMs);
-        final AtomicBoolean sessionAlive = new AtomicBoolean(true);
+        final AtomicBoolean sessionAlive = sessionAliveArg != null ? sessionAliveArg : new AtomicBoolean(true);
         final long[] lastPeerRxMs = new long[]{0L};
 
         Thread ctrlReader = new Thread(
@@ -1909,24 +1960,27 @@ public class AudioBridgeService extends Service {
 
         AudioRecord recorder = null;
         DesktopCapture desktop = new DesktopCapture(audioManager);
+        if (sessionToken != NO_USB_SESSION_TOKEN) {
+            currentUsbSessionToken.set(sessionToken);
+        }
         try {
             setThreadPriorityQuietly(Process.THREAD_PRIORITY_URGENT_AUDIO);
             recorder = createAudioRecordWithRetry(sampleRate, frameBytes, gen, sessionAlive);
             if (recorder == null) {
                 Log.e(TAG, "AudioRecord init failed for " + sampleRate + "Hz");
-                if (isSessionActive(gen) && sessionAlive.get()) {
+                if (isStreamSessionAlive(gen, sessionAlive, sessionToken)) {
                     failSession(gen, BridgeError.AUDIO_INIT_FAILED, true);
                 }
                 return;
             }
 
             try {
-                if (!startAndTrackActiveRecorder(recorder, gen, sessionAlive)) {
+                if (!startAndTrackActiveRecorder(recorder, gen, sessionAlive, sessionToken)) {
                     return;
                 }
             } catch (RuntimeException e) {
                 Log.e(TAG, "AudioRecord startRecording failed: " + e.getMessage());
-                if (isSessionActive(gen) && sessionAlive.get()) {
+                if (isStreamSessionAlive(gen, sessionAlive, sessionToken)) {
                     failSession(gen, BridgeError.AUDIO_INIT_FAILED, true);
                 }
                 return;
@@ -1962,7 +2016,7 @@ public class AudioBridgeService extends Service {
             // every call, stalling 10ms USB audio frames to >10.7ms and causing AudioFlinger overflows.
             final boolean shouldFlush = !(sockRef instanceof LocalSocket);
 
-            while (isSessionActive(gen) && sessionAlive.get()) {
+            while (isStreamSessionAlive(gen, sessionAlive, sessionToken)) {
                 if (requestRecorderReopen.compareAndSet(true, false)) {
                     // Send a heartbeat so PC suppresses dropout counting during the brief UNPROCESSED switch
                     hbPacket[3] = muted ? Protocol.FLAG_MUTED : 0;
@@ -1971,21 +2025,21 @@ public class AudioBridgeService extends Service {
                     if (shouldFlush) out.flush();
                     stopAndReleaseRecorder(recorder);
                     recorder = createAudioRecordWithRetry(sampleRate, frameBytes, gen, sessionAlive);
-                    if (recorder == null || !startAndTrackActiveRecorder(recorder, gen, sessionAlive)) {
+                    if (recorder == null || !startAndTrackActiveRecorder(recorder, gen, sessionAlive, sessionToken)) {
                         break;
                     }
                 }
                 boolean desktopMode = currentMode == Mode.USB;
                 desktop.updateFocus(desktopMode && !muted);
                 int read = readExactShorts(recorder, pcmShorts, samples, gen, sessionAlive);
-                if (!isSessionActive(gen) || !sessionAlive.get()) break;
+                if (!isStreamSessionAlive(gen, sessionAlive, sessionToken)) break;
                 if (desktopMode && desktop.needsReopen(read, pcmShorts, frameMs)) {
                     audioReadErrors++;
                     stopAndReleaseRecorder(recorder);
                     recorder = null;
                     // Preserve the authenticated connection if telephony holds
                     // the device longer than the normal recorder retry budget.
-                    while (isSessionActive(gen) && sessionAlive.get() && desktop.callOwnsRoute()) {
+                    while (isStreamSessionAlive(gen, sessionAlive, sessionToken) && desktop.callOwnsRoute()) {
                         long tick = clockElapsedMs();
                         if (lastPeerRxMs[0] > 0 && tick - lastPeerRxMs[0] > 6500L) break;
                         if (tick - lastDtxHbMs >= DTX_HEARTBEAT_MS) {
@@ -1995,9 +2049,11 @@ public class AudioBridgeService extends Service {
                             if (shouldFlush) out.flush();
                             lastDtxHbMs = tick;
                         }
-                        sleepQuietly(100);
+                        if (!sleepInterruptibly(100)) break;
                     }
-                    recorder = reopenDesktopRecorder(sampleRate, frameBytes, frameMs, gen, sessionAlive);
+                    if (!isStreamSessionAlive(gen, sessionAlive, sessionToken)) break;
+                    recorder = reopenDesktopRecorder(
+                            sampleRate, frameBytes, frameMs, gen, sessionAlive, sessionToken);
                     if (recorder == null) break;
                     continue;
                 }
@@ -2100,12 +2156,19 @@ public class AudioBridgeService extends Service {
             Log.i(TAG, "Stream socket ended: " + e.getMessage());
         } finally {
             setThreadPriorityQuietly(Process.THREAD_PRIORITY_DEFAULT);
-            desktop.updateFocus(false);
             sessionAlive.set(false);
             closeQuietly(sockRef);
             interruptAndJoinQuietly(ctrlReader, CTRL_READER_JOIN_TIMEOUT_MS);
             stopAndReleaseRecorder(recorder);
-            notifyLevel(0f);
+            boolean ownsSharedSessionState = isUsbSessionTokenActive(sessionToken)
+                    || (!isSessionActive(gen) && usbSessionAlive == null);
+            if (ownsSharedSessionState) {
+                desktop.updateFocus(false);
+                notifyLevel(0f);
+            }
+            if (sessionToken != NO_USB_SESSION_TOKEN) {
+                currentUsbSessionToken.remove();
+            }
         }
     }
 
@@ -3234,8 +3297,8 @@ public class AudioBridgeService extends Service {
         // Generous kernel overrun cushion (~160 ms USB / ~320 ms wireless) with zero added latency
         // because readExactShorts() still drains each 10ms/20ms frame immediately as it arrives.
         int bufSize = Math.max(minBuf > 0 ? minBuf * 4 : frameBytes * 16, frameBytes * 16);
-        for (int attempt = 0; attempt < 3 && isSessionActive(gen)
-                && (sessionAlive == null || sessionAlive.get()); attempt++) {
+        long sessionToken = getCurrentThreadUsbSessionToken();
+        for (int attempt = 0; attempt < 3 && isStreamSessionAlive(gen, sessionAlive, sessionToken); attempt++) {
             AudioRecord candidate = null;
             if (preferUnprocessedMic && sampleRate == Protocol.SR_USB) {
                 candidate = tryInstantiateInitializedAudioRecord(
@@ -3253,7 +3316,9 @@ public class AudioBridgeService extends Service {
                 return candidate;
             }
             if (attempt < 2) {
-                sleepQuietly(120);
+                if (!sleepInterruptibly(120)) {
+                    return null;
+                }
             }
         }
         return null;
@@ -3448,32 +3513,55 @@ public class AudioBridgeService extends Service {
 
     AudioRecord reopenDesktopRecorder(int sampleRate, int frameBytes, int frameMs, int gen,
                                      AtomicBoolean sessionAlive) {
+        return reopenDesktopRecorder(
+                sampleRate, frameBytes, frameMs, gen, sessionAlive, NO_USB_SESSION_TOKEN);
+    }
+
+    AudioRecord reopenDesktopRecorder(int sampleRate, int frameBytes, int frameMs, int gen,
+                                     AtomicBoolean sessionAlive, long sessionToken) {
         // Replace only the invalid recorder. Keep the socket, Wi-Fi peer,
         // sequence numbers and key material in the current session.
-        for (int attempt = 0; attempt < 3; ++attempt) {
-            if (!isSessionActive(gen) || (sessionAlive != null && !sessionAlive.get())) return null;
-            if (attempt > 0) sleepQuietly(80L * attempt);
-            if (!isSessionActive(gen) || (sessionAlive != null && !sessionAlive.get())) return null;
-            AudioRecord next = sampleRate == Protocol.SR_USB
-                    ? createAudioRecordWithRetry(sampleRate, frameBytes, gen, sessionAlive)
-                    : createWifiAudioRecord(sampleRate, frameBytes, gen);
-            if (next == null) continue;
-            try {
-                if (startAndTrackActiveRecorder(next, gen, sessionAlive)) {
-                    resetDspForRate(sampleRate, frameMs);
-                    return next;
-                }
-            } catch (RuntimeException e) {
-                Log.w(TAG, "Recorder not available after route change");
-            }
-            stopAndReleaseRecorder(next);
+        Long prevThreadToken = currentUsbSessionToken.get();
+        boolean boundToken = sessionToken != NO_USB_SESSION_TOKEN
+                && (prevThreadToken == null || prevThreadToken.longValue() != sessionToken);
+        if (boundToken) {
+            currentUsbSessionToken.set(sessionToken);
         }
-        return null;
+        try {
+            for (int attempt = 0; attempt < 3; ++attempt) {
+                if (!isStreamSessionAlive(gen, sessionAlive, sessionToken)) return null;
+                if (attempt > 0 && !sleepInterruptibly(80L * attempt)) return null;
+                if (!isStreamSessionAlive(gen, sessionAlive, sessionToken)) return null;
+                AudioRecord next = sampleRate == Protocol.SR_USB
+                        ? createAudioRecordWithRetry(sampleRate, frameBytes, gen, sessionAlive)
+                        : createWifiAudioRecord(sampleRate, frameBytes, gen);
+                if (next == null) continue;
+                try {
+                    if (startAndTrackActiveRecorder(next, gen, sessionAlive, sessionToken)) {
+                        resetDspForRate(sampleRate, frameMs);
+                        return next;
+                    }
+                } catch (RuntimeException e) {
+                    Log.w(TAG, "Recorder not available after route change");
+                }
+                stopAndReleaseRecorder(next);
+            }
+            return null;
+        } finally {
+            if (boundToken) {
+                if (prevThreadToken != null) {
+                    currentUsbSessionToken.set(prevThreadToken);
+                } else {
+                    currentUsbSessionToken.remove();
+                }
+            }
+        }
     }
 
     private int readExactShorts(AudioRecord recorder, short[] buf, int count, int gen, AtomicBoolean sessionAlive) {
         int off = 0;
-        while (off < count && isSessionActive(gen) && (sessionAlive == null || sessionAlive.get())) {
+        while (off < count && isSessionActive(gen) && (sessionAlive == null || sessionAlive.get())
+                && !Thread.currentThread().isInterrupted()) {
             int n;
             try {
                 n = recorder.read(buf, off, count - off);
@@ -4588,7 +4676,17 @@ public class AudioBridgeService extends Service {
         return SystemClock.elapsedRealtime();
     }
 
+    private static boolean sleepInterruptibly(long ms) {
+        try {
+            Thread.sleep(ms);
+            return true;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return false;
+        }
+    }
+
     private static void sleepQuietly(long ms) {
-        try { Thread.sleep(ms); } catch (InterruptedException ignored) {}
+        sleepInterruptibly(ms);
     }
 }
