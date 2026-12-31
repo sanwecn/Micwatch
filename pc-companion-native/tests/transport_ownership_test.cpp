@@ -681,6 +681,10 @@ void testWifiSubTransportUpdatePreservesGeneration() {
 
     assert(h.wifiProcessDecryptedUplink(/*wantDuplex=*/true, 320u, 0.40f));
     const uint64_t gen = h.ownership.sessionGen();
+    auto owner = h.ownership.current();
+    assert(!h.ownership.updateTransportPreservingGen(owner, ActiveTransport::Usb));
+    assert(!h.ownership.updateTransportPreservingGen(owner, ActiveTransport::Bluetooth));
+    assert(h.ownership.isOwnedBy(owner));
     assert(h.ownership.activeTransport() == ActiveTransport::WifiDuplex);
 
     // Switch to WifiMic mode: sub-transport updates in-place preserving sessionGen

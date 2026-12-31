@@ -159,7 +159,7 @@ public:
      * while preserving the same monotonic sessionGen.
      */
     bool updateTransportPreservingGen(TransportOwnershipToken& token, ActiveTransport nextTransport) noexcept {
-        if (!token.valid() || nextTransport == ActiveTransport::None) {
+        if (!token.valid() || !isWifiTransport(token.transport) || !isWifiTransport(nextTransport)) {
             return false;
         }
         if (token.transport == nextTransport) {
