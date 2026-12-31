@@ -599,6 +599,139 @@ void testHeaderStatusDefaultCaptureTransitions() {
     std::printf("[PASS] header status default capture transitions\n");
 }
 
+void testCommonVirtualAudioDriverDetection() {
+    // Base VB-Cable vs non-base virtual drivers vs physical devices
+    assert(nomi::isBaseVbCableInputName(L"CABLE Input (VB-Audio Virtual Cable)"));
+    assert(nomi::isVirtualAudioRenderDeviceName(L"CABLE Input (VB-Audio Virtual Cable)"));
+
+    assert(!nomi::isBaseVbCableInputName(L"VoiceMeeter Input (VB-Audio VoiceMeeter VAIO)"));
+    assert(nomi::isVirtualAudioRenderDeviceName(L"VoiceMeeter Input (VB-Audio VoiceMeeter VAIO)"));
+    assert(nomi::isVirtualAudioRenderDeviceName(L"VoiceMeeter Aux Input (VB-Audio VoiceMeeter AUX VAIO)"));
+
+    assert(!nomi::isBaseVbCableInputName(L"Line 1 (Virtual Audio Cable)"));
+    assert(nomi::isVirtualAudioRenderDeviceName(L"Line 1 (Virtual Audio Cable)"));
+
+    assert(!nomi::isBaseVbCableInputName(L"SteelSeries Sonar - Gaming (SteelSeries Sonar Virtual Audio Device)"));
+    assert(
+        nomi::isVirtualAudioRenderDeviceName(L"SteelSeries Sonar - Gaming (SteelSeries Sonar Virtual Audio Device)"));
+
+    assert(!nomi::isBaseVbCableInputName(L"CABLE-A Input (VB-Audio Cable A)"));
+    assert(nomi::isVirtualAudioRenderDeviceName(L"CABLE-A Input (VB-Audio Cable A)"));
+    assert(!nomi::isBaseVbCableInputName(L"CABLE-B Input (VB-Audio Cable B)"));
+    assert(nomi::isVirtualAudioRenderDeviceName(L"CABLE-B Input (VB-Audio Cable B)"));
+    assert(nomi::isVirtualAudioRenderDeviceName(L"CABLE-C Input"));
+    assert(nomi::isVirtualAudioRenderDeviceName(L"CABLE-D Input"));
+    assert(nomi::isVirtualAudioRenderDeviceName(L"Hi-Fi Cable Input (VB-Audio Hi-Fi Cable)"));
+
+    assert(!nomi::isBaseVbCableInputName(L"Speakers (Realtek(R) Audio)"));
+    assert(!nomi::isVirtualAudioRenderDeviceName(L"Speakers (Realtek(R) Audio)"));
+    assert(!nomi::isVirtualAudioRenderDeviceName(L"Headphones (Arctis 7 Game)"));
+    assert(!nomi::isVirtualAudioRenderDeviceName(L"HDMI Monitor Audio"));
+
+    // resolveOutputSelection and resolveAutoRefreshOutputSelection across common virtual drivers
+    const std::vector<std::wstring> virtualDriverNames = {
+        L"VoiceMeeter Input (VB-Audio VoiceMeeter VAIO)",
+        L"Line 1 (Virtual Audio Cable)",
+        L"SteelSeries Sonar - Gaming (SteelSeries Sonar Virtual Audio Device)",
+        L"CABLE-A Input (VB-Audio Cable A)",
+        L"CABLE-B Input (VB-Audio Cable B)",
+    };
+
+    for (const auto& driverName : virtualDriverNames) {
+        std::vector<nomi::AudioDeviceInfo> outputs = {
+            {L"{spk}", L"Speakers (Realtek Audio)", true},
+            {L"{virt}", driverName, false},
+            {L"{hdmi}", L"HDMI Monitor Audio", false},
+        };
+
+        assert(nomi::resolveOutputSelection(outputs, L"") == 1);
+        assert(nomi::resolveOutputSelection(outputs, L"{stale}") == 1);
+        assert(nomi::resolveOutputSelection(outputs, L"{spk}") == 0);
+        assert(nomi::findVbCableOutputIndex(outputs) == 1);
+
+        int hotplugSel = nomi::resolveAutoRefreshOutputSelection(outputs, L"", L"", /*wasVbCableFound=*/false,
+                                                                 /*nowVbCableFound=*/true);
+        assert(hotplugSel == 1);
+        assert(outputs[hotplugSel].id == L"{virt}");
+    }
+
+    // When both base VB-Cable and another virtual driver exist, prefer base CABLE Input
+    {
+        std::vector<nomi::AudioDeviceInfo> outputs = {
+            {L"{spk}", L"Speakers (Realtek Audio)", true},
+            {L"{vm}", L"VoiceMeeter Input (VB-Audio VoiceMeeter VAIO)", false},
+            {L"{vbc}", L"CABLE Input (VB-Audio Virtual Cable)", false},
+            {L"{sonar}", L"SteelSeries Sonar - Chat (SteelSeries Sonar Virtual Audio Device)", false},
+        };
+
+        assert(nomi::resolveOutputSelection(outputs, L"") == 2);
+        assert(nomi::findVbCableOutputIndex(outputs) == 2);
+        int hotplugSel = nomi::resolveAutoRefreshOutputSelection(outputs, L"", L"", /*wasVbCableFound=*/false,
+                                                                 /*nowVbCableFound=*/true);
+        assert(hotplugSel == 2);
+        assert(outputs[hotplugSel].id == L"{vbc}");
+    }
+
+    // Physical-only device list keeps returning -1 so Micwatch never auto-routes to speakers
+    {
+        std::vector<nomi::AudioDeviceInfo> physicalOnly = {
+            {L"{spk}", L"Speakers (Realtek Audio)", true},
+            {L"{hs}", L"Headphones (Arctis 7 Game)", false},
+        };
+        assert(nomi::resolveOutputSelection(physicalOnly, L"") == -1);
+        assert(nomi::findVbCableOutputIndex(physicalOnly) == -1);
+        assert(nomi::resolveAutoRefreshOutputSelection(physicalOnly, L"", L"", false, false) == -1);
+    }
+
+    // Non-base virtual driver active (vbcableFound=true, health.probed=false, Healthy):
+    // banner stays hidden and footer reports ready without false warnings or non-default mic hint
+    {
+        nomi::VbCableHealth unprobedHealthy;
+        assert(!unprobedHealthy.probed);
+        assert(unprobedHealthy.status == nomi::VbCableHealthStatus::Healthy);
+        assert(!unprobedHealthy.needsDefaultCaptureHint());
+
+        auto banner =
+            nomi::computeSetupBannerState(nomi::ModePref::Auto, /*vbCableFound=*/true, /*adbMissing=*/false,
+                                          /*collapsed=*/false, unprobedHealthy.status,
+                                          /*watchAppMissing=*/false, unprobedHealthy.needsDefaultCaptureHint());
+        assert(!banner.visible);
+        assert(!banner.needVbCable);
+        assert(!banner.needDefaultMicHint);
+        assert(!banner.hasVbCableRow());
+
+        for (nomi::ResolvedLanguage lang : {nomi::ResolvedLanguage::Chinese, nomi::ResolvedLanguage::English}) {
+            nomi::EngineStatus st;
+            st.vbcableFound = true;
+            st.vbCableHealth = unprobedHealthy;
+            auto footer = nomi::resolveStatusFooter(st, L"", false, lang);
+            assert(footer.tone == nomi::StatusFooterTone::Subtle);
+            assert(footer.text == nomi::tr(nomi::StrId::FooterVirtualMicReady, lang));
+        }
+    }
+
+    // Physical-only (vbcableFound=false, MissingDriver): banner shows MissingDriver and footer warns
+    {
+        auto banner = nomi::computeSetupBannerState(nomi::ModePref::Wifi, /*vbCableFound=*/false, /*adbMissing=*/false,
+                                                    /*collapsed=*/false, nomi::VbCableHealthStatus::MissingDriver);
+        assert(banner.visible);
+        assert(banner.needVbCable);
+        assert(banner.vbCableHealth == nomi::VbCableHealthStatus::MissingDriver);
+
+        for (nomi::ResolvedLanguage lang : {nomi::ResolvedLanguage::Chinese, nomi::ResolvedLanguage::English}) {
+            nomi::EngineStatus st;
+            st.vbcableFound = false;
+            st.vbCableHealth.probed = true;
+            st.vbCableHealth.status = nomi::VbCableHealthStatus::MissingDriver;
+            auto footer = nomi::resolveStatusFooter(st, L"", false, lang);
+            assert(footer.tone == nomi::StatusFooterTone::Warning);
+            assert(footer.text == nomi::tr(nomi::StrId::FooterNoVbCablePhysical, lang));
+        }
+    }
+
+    std::printf("[PASS] common virtual audio driver detection and setup gating\n");
+}
+
 } // namespace
 
 int main() {
@@ -611,6 +744,7 @@ int main() {
     testVbCableHealthClassification();
     testSetupBannerAndFooterHealthStates();
     testHeaderStatusDefaultCaptureTransitions();
+    testCommonVirtualAudioDriverDetection();
     std::printf("ALL SETUP GATING TESTS PASSED\n");
     return 0;
 }

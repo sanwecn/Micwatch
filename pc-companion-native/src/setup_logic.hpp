@@ -106,12 +106,16 @@ inline int deviceIndexToOutputComboIndex(int deviceIndex, bool hasPlaceholder) {
 }
 
 inline int findVbCableOutputIndex(const std::vector<AudioDeviceInfo>& outputs) {
+    int virtualFallback = -1;
     for (size_t i = 0; i < outputs.size(); ++i) {
-        if (containsInsensitive(outputs[i].name, L"cable input")) {
+        if (isBaseVbCableInputName(outputs[i].name)) {
             return static_cast<int>(i);
         }
+        if (virtualFallback < 0 && isVirtualAudioRenderDeviceName(outputs[i].name)) {
+            virtualFallback = static_cast<int>(i);
+        }
     }
-    return -1;
+    return virtualFallback;
 }
 
 /**

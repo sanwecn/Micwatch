@@ -206,7 +206,6 @@ public:
         outLoopbacks.clear();
         outVbCableFound = false;
         VbCableHealth health;
-        health.probed = true;
 
         HRESULT hrCo = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
         bool didInit = SUCCEEDED(hrCo);
@@ -216,6 +215,7 @@ public:
                                     reinterpret_cast<void**>(&enumerator))) ||
             !enumerator) {
             if (didInit) CoUninitialize();
+            health.probed = true;
             health.status = classifyVbCableHealth(health);
             if (outHealth) *outHealth = health;
             return;
@@ -226,20 +226,6 @@ public:
         if (SUCCEEDED(enumerator->GetDefaultAudioEndpoint(eRender, eConsole, &defDev)) && defDev) {
             defaultRenderId = getDeviceIdString(defDev);
             defDev->Release();
-        }
-
-        std::wstring defaultCaptureConsoleId;
-        IMMDevice* defCapConsole = nullptr;
-        if (SUCCEEDED(enumerator->GetDefaultAudioEndpoint(eCapture, eConsole, &defCapConsole)) && defCapConsole) {
-            defaultCaptureConsoleId = getDeviceIdString(defCapConsole);
-            defCapConsole->Release();
-        }
-
-        std::wstring defaultCaptureCommId;
-        IMMDevice* defCapComm = nullptr;
-        if (SUCCEEDED(enumerator->GetDefaultAudioEndpoint(eCapture, eCommunications, &defCapComm)) && defCapComm) {
-            defaultCaptureCommId = getDeviceIdString(defCapComm);
-            defCapComm->Release();
         }
 
         IMMDeviceCollection* col = nullptr;
@@ -255,21 +241,21 @@ public:
                 info.name = getDeviceFriendlyName(dev);
                 info.isDefault = (info.id == defaultRenderId);
 
-                bool isVbCable =
-                    containsInsensitive(info.name, L"cable input") || containsInsensitive(info.name, L"vb-audio");
-                if (containsInsensitive(info.name, L"cable input")) {
+                const bool isBaseVbCable = isBaseVbCableInputName(info.name);
+                const bool isVirtualRender = isVirtualAudioRenderDeviceName(info.name);
+                if (isVirtualRender) {
                     outVbCableFound = true;
-                    if (!health.inputActive) {
-                        health.inputFound = true;
-                        health.inputActive = true;
-                        probeEndpointVolume(dev, health.inputMuteKnown, health.inputMuted, health.inputVolumeKnown,
-                                            health.inputVolumeScalar);
-                    }
+                }
+                if (isBaseVbCable && !health.inputActive) {
+                    health.inputFound = true;
+                    health.inputActive = true;
+                    probeEndpointVolume(dev, health.inputMuteKnown, health.inputMuted, health.inputVolumeKnown,
+                                        health.inputVolumeScalar);
                 }
 
                 outOutputs.push_back(info);
-                // Never list VB-Cable as a loopback capture source (prevents acoustic self-loop)
-                if (!isVbCable) {
+                // Never list virtual audio render devices as loopback capture sources (prevents acoustic self-loop)
+                if (!isVirtualRender) {
                     outLoopbacks.push_back(info);
                 }
                 dev->Release();
@@ -277,7 +263,10 @@ public:
             col->Release();
         }
 
-        if (!health.inputActive) {
+        // Only probe disabled base CABLE Input when no active virtual audio driver was found.
+        // If another virtual driver (e.g. Voicemeeter) is active while base VB-Cable is disabled,
+        // do not block setup with InputDisabled.
+        if (!outVbCableFound && !health.inputActive) {
             IMMDeviceCollection* disabledRenderCol = nullptr;
             if (SUCCEEDED(enumerator->EnumAudioEndpoints(eRender, DEVICE_STATE_DISABLED, &disabledRenderCol)) &&
                 disabledRenderCol) {
@@ -288,7 +277,7 @@ public:
                     if (FAILED(disabledRenderCol->Item(i, &dev)) || !dev) continue;
                     std::wstring name = getDeviceFriendlyName(dev);
                     dev->Release();
-                    if (containsInsensitive(name, L"cable input")) {
+                    if (isBaseVbCableInputName(name)) {
                         health.inputFound = true;
                         health.inputActive = false;
                         break;
@@ -298,47 +287,67 @@ public:
             }
         }
 
-        IMMDeviceCollection* capCol = nullptr;
-        if (SUCCEEDED(enumerator->EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE | DEVICE_STATE_DISABLED, &capCol)) &&
-            capCol) {
-            UINT count = 0;
-            capCol->GetCount(&count);
-            for (UINT i = 0; i < count; ++i) {
-                IMMDevice* dev = nullptr;
-                if (FAILED(capCol->Item(i, &dev)) || !dev) continue;
+        if (health.inputFound) {
+            std::wstring defaultCaptureConsoleId;
+            IMMDevice* defCapConsole = nullptr;
+            if (SUCCEEDED(enumerator->GetDefaultAudioEndpoint(eCapture, eConsole, &defCapConsole)) && defCapConsole) {
+                defaultCaptureConsoleId = getDeviceIdString(defCapConsole);
+                defCapConsole->Release();
+            }
 
-                std::wstring name = getDeviceFriendlyName(dev);
-                if (containsInsensitive(name, L"cable output")) {
-                    DWORD devState = 0;
-                    bool isActive = SUCCEEDED(dev->GetState(&devState)) && (devState == DEVICE_STATE_ACTIVE);
-                    if (!health.outputFound || (!health.outputActive && isActive)) {
-                        std::wstring id = getDeviceIdString(dev);
-                        health.outputFound = true;
-                        health.outputActive = isActive;
-                        health.outputIsDefaultConsole =
-                            isActive && !defaultCaptureConsoleId.empty() && (id == defaultCaptureConsoleId);
-                        health.outputIsDefaultComm =
-                            isActive && !defaultCaptureCommId.empty() && (id == defaultCaptureCommId);
-                        if (isActive) {
-                            probeEndpointVolume(dev, health.outputMuteKnown, health.outputMuted,
-                                                health.outputVolumeKnown, health.outputVolumeScalar);
-                        } else {
-                            health.outputMuteKnown = false;
-                            health.outputMuted = false;
-                            health.outputVolumeKnown = false;
-                            health.outputVolumeScalar = 1.0f;
+            std::wstring defaultCaptureCommId;
+            IMMDevice* defCapComm = nullptr;
+            if (SUCCEEDED(enumerator->GetDefaultAudioEndpoint(eCapture, eCommunications, &defCapComm)) && defCapComm) {
+                defaultCaptureCommId = getDeviceIdString(defCapComm);
+                defCapComm->Release();
+            }
+
+            IMMDeviceCollection* capCol = nullptr;
+            if (SUCCEEDED(
+                    enumerator->EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE | DEVICE_STATE_DISABLED, &capCol)) &&
+                capCol) {
+                UINT count = 0;
+                capCol->GetCount(&count);
+                for (UINT i = 0; i < count; ++i) {
+                    IMMDevice* dev = nullptr;
+                    if (FAILED(capCol->Item(i, &dev)) || !dev) continue;
+
+                    std::wstring name = getDeviceFriendlyName(dev);
+                    if (containsInsensitive(name, L"cable output")) {
+                        DWORD devState = 0;
+                        bool isActive = SUCCEEDED(dev->GetState(&devState)) && (devState == DEVICE_STATE_ACTIVE);
+                        if (!health.outputFound || (!health.outputActive && isActive)) {
+                            std::wstring id = getDeviceIdString(dev);
+                            health.outputFound = true;
+                            health.outputActive = isActive;
+                            health.outputIsDefaultConsole =
+                                isActive && !defaultCaptureConsoleId.empty() && (id == defaultCaptureConsoleId);
+                            health.outputIsDefaultComm =
+                                isActive && !defaultCaptureCommId.empty() && (id == defaultCaptureCommId);
+                            if (isActive) {
+                                probeEndpointVolume(dev, health.outputMuteKnown, health.outputMuted,
+                                                    health.outputVolumeKnown, health.outputVolumeScalar);
+                            } else {
+                                health.outputMuteKnown = false;
+                                health.outputMuted = false;
+                                health.outputVolumeKnown = false;
+                                health.outputVolumeScalar = 1.0f;
+                            }
                         }
                     }
+                    dev->Release();
                 }
-                dev->Release();
+                capCol->Release();
             }
-            capCol->Release();
         }
 
         enumerator->Release();
         if (didInit) CoUninitialize();
 
-        health.status = classifyVbCableHealth(health);
+        if (health.inputFound || !outVbCableFound) {
+            health.probed = true;
+            health.status = classifyVbCableHealth(health);
+        }
         if (outHealth) *outHealth = health;
     }
 

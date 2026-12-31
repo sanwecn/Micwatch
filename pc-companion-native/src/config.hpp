@@ -746,6 +746,18 @@ inline int resolveBindAdapterSelection(const std::vector<NetAdapterInfo>& adapte
     return -1;
 }
 
+inline bool isBaseVbCableInputName(const std::wstring& name) {
+    return containsInsensitive(name, L"cable input");
+}
+
+inline bool isVirtualAudioRenderDeviceName(const std::wstring& name) {
+    return isBaseVbCableInputName(name) || containsInsensitive(name, L"cable-a input") ||
+           containsInsensitive(name, L"cable-b input") || containsInsensitive(name, L"cable-c input") ||
+           containsInsensitive(name, L"cable-d input") || containsInsensitive(name, L"hi-fi cable") ||
+           containsInsensitive(name, L"voicemeeter") || containsInsensitive(name, L"vb-audio") ||
+           containsInsensitive(name, L"virtual audio cable") || containsInsensitive(name, L"steelseries sonar");
+}
+
 inline int resolveOutputSelection(const std::vector<AudioDeviceInfo>& outputs, const std::wstring& preferredId) {
     if (outputs.empty()) return -1;
     if (!preferredId.empty()) {
@@ -755,14 +767,19 @@ inline int resolveOutputSelection(const std::vector<AudioDeviceInfo>& outputs, c
             }
         }
     }
-    // Never default to physical speakers when VB-Cable is absent (prevents acoustic feedback).
-    int fallback = -1;
+    // Never default to physical speakers when no virtual audio driver is present (prevents acoustic feedback).
+    // Prefer base VB-Cable ("cable input") so full pair health diagnostics stay active, then fall back to any
+    // recognized virtual audio render endpoint.
+    int baseVbCableFallback = -1;
+    int virtualFallback = -1;
     for (size_t i = 0; i < outputs.size(); ++i) {
-        if (containsInsensitive(outputs[i].name, L"cable input")) {
-            fallback = static_cast<int>(i);
+        if (isBaseVbCableInputName(outputs[i].name)) {
+            baseVbCableFallback = static_cast<int>(i);
+        } else if (virtualFallback < 0 && isVirtualAudioRenderDeviceName(outputs[i].name)) {
+            virtualFallback = static_cast<int>(i);
         }
     }
-    return fallback;
+    return (baseVbCableFallback >= 0) ? baseVbCableFallback : virtualFallback;
 }
 
 inline int resolveLoopbackSelection(const std::vector<AudioDeviceInfo>& loopbacks, const std::wstring& preferredId) {
