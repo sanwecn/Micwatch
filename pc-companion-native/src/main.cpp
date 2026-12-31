@@ -5755,7 +5755,6 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     mode = nomi::NoiseSuppressionMode::LegacyGate;
                 }
                 app->config.noiseSuppression = mode;
-                app->config.noiseGate = (mode == nomi::NoiseSuppressionMode::LegacyGate);
                 app->engine.setNoiseSuppression(mode);
                 saveConfig(*app);
             }
