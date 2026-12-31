@@ -713,6 +713,8 @@ struct SensorRenderCache {
 
     // Persistent GDI+ resources (explicitly reset before GdiplusShutdown)
     std::unique_ptr<Gdiplus::SolidBrush> gpCardBrush;
+    std::unique_ptr<Gdiplus::SolidBrush> gpSubCardBrush;
+    std::unique_ptr<Gdiplus::SolidBrush> gpBandBgBrush;
     std::unique_ptr<Gdiplus::SolidBrush> gpTrackBrush;
     std::unique_ptr<Gdiplus::SolidBrush> gpAccentBrush;
     std::unique_ptr<Gdiplus::SolidBrush> gpOkBrush;
@@ -725,6 +727,7 @@ struct SensorRenderCache {
 
     // Persistent GDI fallback resources
     HBRUSH hBrCard = nullptr;
+    HBRUSH hBrSubCard = nullptr;
     HBRUSH hBrTrack = nullptr;
     HBRUSH hBrAccent = nullptr;
     HBRUSH hBrOk = nullptr;
@@ -745,6 +748,8 @@ struct SensorRenderCache {
         if (gdiplusOk) {
             releaseGdi();
             ensureGpBrush(gpCardBrush, theme.card);
+            ensureGpBrush(gpSubCardBrush, theme.control);
+            ensureGpBrush(gpBandBgBrush, theme.bg);
             ensureGpBrush(gpTrackBrush, theme.meterTrack);
             ensureGpBrush(gpAccentBrush, theme.accent);
             ensureGpBrush(gpOkBrush, theme.ok);
@@ -759,13 +764,15 @@ struct SensorRenderCache {
             ensureGpPen(gpCardPen, theme.border, borderW);
             ensureGpPen(gpHcOutlinePen, theme.border, 1.0f);
 
-            if (!gpCardBrush || !gpTrackBrush || !gpAccentBrush || !gpOkBrush || !gpWarnBrush || !gpTextBrush ||
-                !gpBorderControlBrush || !gpCardPen || !gpHcOutlinePen || !gpScratchPath) {
+            if (!gpCardBrush || !gpSubCardBrush || !gpBandBgBrush || !gpTrackBrush || !gpAccentBrush || !gpOkBrush ||
+                !gpWarnBrush || !gpTextBrush || !gpBorderControlBrush || !gpCardPen || !gpHcOutlinePen ||
+                !gpScratchPath) {
                 return false;
             }
         } else {
             releaseGdiplus();
             replaceGdiBrush(hBrCard, theme.card);
+            replaceGdiBrush(hBrSubCard, theme.control);
             replaceGdiBrush(hBrTrack, theme.meterTrack);
             replaceGdiBrush(hBrAccent, theme.accent);
             replaceGdiBrush(hBrOk, theme.ok);
@@ -774,8 +781,8 @@ struct SensorRenderCache {
             replaceGdiBrush(hBrBorderControl, theme.borderControl);
             replaceGdiPen(hPenBorder, std::max(1, scaleDpi(1, dpi)), theme.border);
 
-            if (!hBrCard || !hBrTrack || !hBrAccent || !hBrOk || !hBrWarn || !hBrText || !hBrBorderControl ||
-                !hPenBorder) {
+            if (!hBrCard || !hBrSubCard || !hBrTrack || !hBrAccent || !hBrOk || !hBrWarn || !hBrText ||
+                !hBrBorderControl || !hPenBorder) {
                 return false;
             }
         }
@@ -832,11 +839,14 @@ struct SensorRenderCache {
         gpOkBrush.reset();
         gpAccentBrush.reset();
         gpTrackBrush.reset();
+        gpBandBgBrush.reset();
+        gpSubCardBrush.reset();
         gpCardBrush.reset();
     }
 
     void releaseGdi() {
         releaseGdiObject(hBrCard);
+        releaseGdiObject(hBrSubCard);
         releaseGdiObject(hBrTrack);
         releaseGdiObject(hBrAccent);
         releaseGdiObject(hBrOk);
@@ -3378,18 +3388,14 @@ void drawSensorTelemetryCard(HDC hdc, AppState& app) {
 
         // Inner sub-card surface matching approved dark theme
         if (gpGfx) {
-            Gdiplus::GraphicsPath p;
-            addRoundedRectPath(p, static_cast<float>(rx), static_cast<float>(ry), static_cast<float>(rw),
-                               static_cast<float>(rh), scaleDpiF(7.0f, dpi));
-            Gdiplus::SolidBrush subBg(toGpColor(theme.control));
-            Gdiplus::Pen subBorder(toGpColor(theme.border), std::max(1.0f, scaleDpiF(1.0f, dpi)));
-            gpGfx->FillPath(&subBg, &p);
-            gpGfx->DrawPath(&subBorder, &p);
+            cache.gpScratchPath->Reset();
+            addRoundedRectPath(*cache.gpScratchPath, static_cast<float>(rx), static_cast<float>(ry),
+                               static_cast<float>(rw), static_cast<float>(rh), scaleDpiF(7.0f, dpi));
+            gpGfx->FillPath(cache.gpSubCardBrush.get(), cache.gpScratchPath.get());
+            gpGfx->DrawPath(cache.gpCardPen.get(), cache.gpScratchPath.get());
         } else {
             RECT rSub{rx, ry, rx + rw, ry + rh};
-            HBRUSH brSub = CreateSolidBrush(static_cast<COLORREF>(theme.control));
-            FillRect(mem, &rSub, brSub);
-            DeleteObject(brSub);
+            FillRect(mem, &rSub, cache.hBrSubCard);
         }
 
         const int textLeft = rx + padX;
@@ -3483,13 +3489,11 @@ void drawSensorTelemetryCard(HDC hdc, AppState& app) {
         for (size_t b = 0; b < nomi::RoomEqBank::kNumBands; ++b) {
             const int cx = textLeft + static_cast<int>(b) * (cardW + cardGap);
             if (gpGfx) {
-                Gdiplus::GraphicsPath p;
-                addRoundedRectPath(p, static_cast<float>(cx), static_cast<float>(cardY), static_cast<float>(cardW),
-                                   static_cast<float>(cardH), scaleDpiF(4.0f, dpi));
-                Gdiplus::SolidBrush bBg(toGpColor(theme.bg));
-                Gdiplus::Pen bPen(toGpColor(theme.border), 1.0f);
-                gpGfx->FillPath(&bBg, &p);
-                gpGfx->DrawPath(&bPen, &p);
+                cache.gpScratchPath->Reset();
+                addRoundedRectPath(*cache.gpScratchPath, static_cast<float>(cx), static_cast<float>(cardY),
+                                   static_cast<float>(cardW), static_cast<float>(cardH), scaleDpiF(4.0f, dpi));
+                gpGfx->FillPath(cache.gpBandBgBrush.get(), cache.gpScratchPath.get());
+                gpGfx->DrawPath(cache.gpHcOutlinePen.get(), cache.gpScratchPath.get());
             }
             const int barPad = scaleDpi(6, dpi);
             const int barX = cx + barPad;
@@ -5525,33 +5529,45 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         if (app) {
             RECT rc{};
             GetClientRect(hwnd, &rc);
-            int headerBottom = scaleDpi(app->currentLayout.headerHeight, app->dpi);
-            if (ps.rcPaint.top < headerBottom) {
+            const int paintTop = static_cast<int>(ps.rcPaint.top);
+            const int paintBottom = static_cast<int>(ps.rcPaint.bottom);
+            const int headerBottom = scaleDpi(app->currentLayout.headerHeight, app->dpi);
+            if (nomi::paintBandIntersects(paintTop, paintBottom, 0, headerBottom)) {
                 drawStatusHeader(hdc, rc, *app);
             }
-            if (app->currentLayout.showSensorPanel && ps.rcPaint.bottom > headerBottom) {
+            if (app->currentLayout.showSensorPanel) {
                 const int spTop = scaleDpi(app->currentLayout.sensorPanelTop, app->dpi);
-                const int spBot =
-                    scaleDpi(app->currentLayout.sensorPanelTop + app->currentLayout.sensorPanelHeight, app->dpi);
-                if (ps.rcPaint.bottom > spTop && ps.rcPaint.top < spBot) {
+                const int spBot = spTop + scaleDpi(app->currentLayout.sensorPanelHeight, app->dpi);
+                if (nomi::paintBandIntersects(paintTop, paintBottom, spTop, spBot)) {
                     drawSensorTelemetryCard(hdc, *app);
                 }
             }
-            if (app->bannerState.visible && ps.rcPaint.bottom > headerBottom) {
-                drawSetupBanner(hdc, rc, *app);
+            if (app->bannerState.visible) {
+                const int bannerTop = scaleDpi(app->currentLayout.bannerTop, app->dpi);
+                const int bannerBot = bannerTop + scaleDpi(app->currentLayout.bannerHeight, app->dpi);
+                if (nomi::paintBandIntersects(paintTop, paintBottom, bannerTop, bannerBot)) {
+                    drawSetupBanner(hdc, rc, *app);
+                }
             }
-            if (app->currentLayout.showWifiMismatch && ps.rcPaint.bottom > headerBottom) {
-                drawWifiMismatchStrip(hdc, *app);
+            if (app->currentLayout.showWifiMismatch) {
+                const nomi::UiRect& sr = app->currentLayout.wifiMismatchStrip;
+                const int stripTop = scaleDpi(sr.y, app->dpi);
+                const int stripBot = scaleDpi(sr.y + sr.h, app->dpi);
+                if (nomi::paintBandIntersects(paintTop, paintBottom, stripTop, stripBot)) {
+                    drawWifiMismatchStrip(hdc, *app);
+                }
             }
-            if (app->currentLayout.showMonitorAccent && ps.rcPaint.bottom > headerBottom) {
-                const int barX = scaleDpi(12, app->dpi);
-                const int barW = std::max(2, scaleDpi(2, app->dpi));
+            if (app->currentLayout.showMonitorAccent) {
                 const int barTop = scaleDpi(app->currentLayout.cbMonitorDev.y + 2, app->dpi);
                 const int barBottom =
                     scaleDpi(app->currentLayout.slMonitorVol.y + app->currentLayout.slMonitorVol.h - 2, app->dpi);
-                RECT rAccent{barX, barTop, barX + barW, barBottom};
-                SetDCBrushColor(hdc, static_cast<COLORREF>(app->theme.accent));
-                FillRect(hdc, &rAccent, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+                if (nomi::paintBandIntersects(paintTop, paintBottom, barTop, barBottom)) {
+                    const int barX = scaleDpi(12, app->dpi);
+                    const int barW = std::max(2, scaleDpi(2, app->dpi));
+                    RECT rAccent{barX, barTop, barX + barW, barBottom};
+                    SetDCBrushColor(hdc, static_cast<COLORREF>(app->theme.accent));
+                    FillRect(hdc, &rAccent, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+                }
             }
         }
         EndPaint(hwnd, &ps);
