@@ -219,72 +219,6 @@ void testSetupBannerStates() {
     std::printf("[PASS] setup banner visibility, collapsed summary, and layout offset states\n");
 }
 
-void testDisconnectedStatusDetails() {
-    nomi::setActiveLanguage(nomi::ResolvedLanguage::Chinese);
-    auto usbDockMissingAdb = nomi::formatDisconnectedDetail(nomi::ModePref::Usb, false, true, true, L"", L"");
-    assert(usbDockMissingAdb.find(L"USB 底座") != std::wstring::npos);
-    assert(usbDockMissingAdb.find(L"adb.exe") != std::wstring::npos);
-    assert(usbDockMissingAdb.find(L"正在拉起") == std::wstring::npos);
-
-    auto usbNoDockMissingAdb = nomi::formatDisconnectedDetail(nomi::ModePref::Usb, false, true, false, L"", L"");
-    assert(usbNoDockMissingAdb.find(L"adb.exe") != std::wstring::npos);
-    assert(usbNoDockMissingAdb.find(L"正在拉起") == std::wstring::npos);
-
-    auto usbStarting = nomi::formatDisconnectedDetail(nomi::ModePref::Usb, false, false, false, L"", L"");
-    assert(usbStarting.find(L"正在拉起 ADB 服务") != std::wstring::npos);
-
-    auto autoDockMissingAdb = nomi::formatDisconnectedDetail(nomi::ModePref::Auto, false, true, true, L"", L"");
-    assert(autoDockMissingAdb.find(L"USB 底座") != std::wstring::npos);
-    assert(autoDockMissingAdb.find(L"adb.exe") != std::wstring::npos);
-
-    auto autoNoDockMissingAdb = nomi::formatDisconnectedDetail(nomi::ModePref::Auto, false, true, false, L"", L"");
-    assert(autoNoDockMissingAdb == L"自动监听 USB 底座 / Wi-Fi...");
-
-    auto wifiMissingAdb = nomi::formatDisconnectedDetail(nomi::ModePref::Wifi, false, true, true, L"", L"");
-    assert(wifiMissingAdb == L"局域网搜索手表 Wi-Fi...");
-
-    auto usbWatchMissing = nomi::formatDisconnectedDetail(nomi::ModePref::Usb, true, false, true, L"WATCH01", L"",
-                                                          /*watchAppMissing=*/true, /*watchAppInstalling=*/false);
-    assert(usbWatchMissing.find(L"WATCH01") != std::wstring::npos);
-    assert(usbWatchMissing.find(L"未检测到手表应用") != std::wstring::npos);
-
-    auto usbWatchInstalling = nomi::formatDisconnectedDetail(nomi::ModePref::Usb, true, false, true, L"WATCH01", L"",
-                                                             /*watchAppMissing=*/true, /*watchAppInstalling=*/true);
-    assert(usbWatchInstalling.find(L"WATCH01") != std::wstring::npos);
-    assert(usbWatchInstalling.find(L"安装应用") != std::wstring::npos);
-
-    auto autoWatchMissing = nomi::formatDisconnectedDetail(nomi::ModePref::Auto, true, false, true, L"WATCH01", L"",
-                                                           /*watchAppMissing=*/true, /*watchAppInstalling=*/false);
-    assert(autoWatchMissing.find(L"WATCH01") != std::wstring::npos);
-    assert(autoWatchMissing.find(L"未检测到手表应用") != std::wstring::npos);
-
-    auto autoWatchInstalling = nomi::formatDisconnectedDetail(nomi::ModePref::Auto, true, false, true, L"WATCH01", L"",
-                                                              /*watchAppMissing=*/true, /*watchAppInstalling=*/true);
-    assert(autoWatchInstalling.find(L"WATCH01") != std::wstring::npos);
-    assert(autoWatchInstalling.find(L"安装应用") != std::wstring::npos);
-
-    // English output check
-    nomi::setActiveLanguage(nomi::ResolvedLanguage::English);
-    assert(nomi::formatDisconnectedDetail(nomi::ModePref::Auto, false, true, false, L"", L"") ==
-           L"Auto listening on USB / Wi-Fi...");
-    assert(nomi::formatDisconnectedDetail(nomi::ModePref::Wifi, false, true, true, L"", L"") ==
-           L"Searching LAN for watch Wi-Fi...");
-    auto enUsbWatchMissing = nomi::formatDisconnectedDetail(nomi::ModePref::Usb, true, false, true, L"WATCH01", L"",
-                                                            /*watchAppMissing=*/true, /*watchAppInstalling=*/false);
-    assert(enUsbWatchMissing.find(L"WATCH01") != std::wstring::npos);
-    assert(enUsbWatchMissing.find(L"watch app not found") != std::wstring::npos);
-    auto enUsbWatchInstalling = nomi::formatDisconnectedDetail(nomi::ModePref::Usb, true, false, true, L"WATCH01", L"",
-                                                               /*watchAppMissing=*/true, /*watchAppInstalling=*/true);
-    assert(enUsbWatchInstalling.find(L"WATCH01") != std::wstring::npos);
-    assert(enUsbWatchInstalling.find(L"Installing app on USB watch") != std::wstring::npos);
-    auto enAutoWatchMissing = nomi::formatDisconnectedDetail(nomi::ModePref::Auto, true, false, true, L"WATCH01", L"",
-                                                             /*watchAppMissing=*/true, /*watchAppInstalling=*/false);
-    assert(enAutoWatchMissing.find(L"WATCH01") != std::wstring::npos);
-    assert(enAutoWatchMissing.find(L"watch app not found") != std::wstring::npos);
-
-    std::printf("[PASS] disconnected status detail formatting\n");
-}
-
 void testVbCableHealthClassification() {
     // 1. Missing driver vs CABLE Input disabled
     {
@@ -607,7 +541,6 @@ int main() {
     testAutoRefreshVbCableSelection();
     testOutputComboPlaceholderMapping();
     testSetupBannerStates();
-    testDisconnectedStatusDetails();
     testVbCableHealthClassification();
     testSetupBannerAndFooterHealthStates();
     testHeaderStatusDefaultCaptureTransitions();

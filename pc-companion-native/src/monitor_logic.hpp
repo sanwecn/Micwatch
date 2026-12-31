@@ -185,20 +185,6 @@ inline void processAndTeeWatchMicPcm(const int16_t* pcm, size_t samples, uint32_
 }
 
 /**
- * Legacy overload preserving boolean noiseGate parameter for existing callers and tests.
- */
-inline void processAndTeeWatchMicPcm(const int16_t* pcm, size_t samples, uint32_t srcRate, bool isWirelessMode,
-                                     float boost, bool noiseGate, float& gateGain, float* pushScratch,
-                                     AudioRingBuffer& primaryRing, AudioRingBuffer& monitorRing, bool teeToMonitor,
-                                     float& outMicLevel, BufferPreset preset = BufferPreset::Balanced,
-                                     bool pushToPrimary = true) {
-    processAndTeeWatchMicPcm(pcm, samples, srcRate, isWirelessMode, boost,
-                             noiseGate ? NoiseSuppressionMode::LegacyGate : NoiseSuppressionMode::Off, gateGain,
-                             pushScratch, primaryRing, monitorRing, teeToMonitor, outMicLevel, preset, pushToPrimary,
-                             nullptr, nullptr);
-}
-
-/**
  * Policy helpers governing Wi-Fi duplex WASAPI loopback pause/resume, keepalive
  * heartbeats, and echo interlock while local speaker monitoring is active.
  */

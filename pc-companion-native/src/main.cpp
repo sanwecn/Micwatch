@@ -89,6 +89,7 @@ enum ControlIds : int {
     ID_SLIDER_SPK = 109,
     ID_BTN_CONNECT = 110,
     ID_COMBO_NOISE_SUPP = 112,
+    ID_SLIDER_NOISE_LEVEL = 153,
     ID_CHK_ECHO = 113,
     ID_CHK_AUTOSTART = 114,
     ID_BTN_MUTE = 115,
@@ -126,7 +127,6 @@ enum ControlIds : int {
     ID_BTN_ROOM_EQ_CANCEL = 147,
     ID_BTN_ROOM_EQ_RESET = 148,
     ID_COMBO_USB = 149,
-    ID_SLIDER_NOISE_LEVEL = 150,
     ID_TRAY_SHOW = 201,
     ID_TRAY_MUTE = 202,
     ID_TRAY_EXIT = 203,
@@ -2003,21 +2003,6 @@ void applyWifiPairingCodeFromUi(AppState& app) {
     app.wifiKeyConfirm.disarm();
 }
 
-void handleGainSliderScroll(AppState& app, HWND slider, HWND valueLabel, UINT scrollCode, float& configGain,
-                            void (nomi::NomiEngine::*setEngineGain)(float)) {
-    int pos = static_cast<int>(SendMessageW(slider, TBM_GETPOS, 0, 0));
-    float val = pos / 10.0f;
-    configGain = val;
-    app.configDirty = true;
-    (app.engine.*setEngineGain)(val);
-    wchar_t buf[16];
-    swprintf_s(buf, L"%.1fx", val);
-    SetWindowTextW(valueLabel, buf);
-    if (scrollCode == TB_ENDTRACK) {
-        saveConfig(app);
-    }
-}
-
 void syncNoiseLevelControl(AppState& app) {
     if (app.lblNoiseLevel) {
         SetWindowTextW(app.lblNoiseLevel, nomi::noiseLevelLabel(app.config.noiseSuppression));
@@ -2067,6 +2052,21 @@ void handleNoiseLevelSliderScroll(AppState& app, UINT scrollCode) {
         swprintf_s(buf, L"%d%%", clampedPos);
         SetWindowTextW(app.lblNoiseLevelVal, buf);
     }
+    if (scrollCode == TB_ENDTRACK) {
+        saveConfig(app);
+    }
+}
+
+void handleGainSliderScroll(AppState& app, HWND slider, HWND valueLabel, UINT scrollCode, float& configGain,
+                            void (nomi::NomiEngine::*setEngineGain)(float)) {
+    int pos = static_cast<int>(SendMessageW(slider, TBM_GETPOS, 0, 0));
+    float val = pos / 10.0f;
+    configGain = val;
+    app.configDirty = true;
+    (app.engine.*setEngineGain)(val);
+    wchar_t buf[16];
+    swprintf_s(buf, L"%.1fx", val);
+    SetWindowTextW(valueLabel, buf);
     if (scrollCode == TB_ENDTRACK) {
         saveConfig(app);
     }
@@ -5437,9 +5437,9 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                         return drawCustomRadioOrCheck(*cd, *app, false);
                     }
                     break;
+                case ID_SLIDER_NOISE_LEVEL:
                 case ID_SLIDER_MIC:
                 case ID_SLIDER_SPK:
-                case ID_SLIDER_NOISE_LEVEL:
                     return drawCustomTrackbar(*cd, *app);
                 default:
                     break;
@@ -5604,14 +5604,14 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         if (!app) break;
         HWND src = reinterpret_cast<HWND>(lParam);
         UINT scrollCode = LOWORD(wParam);
-        if (src == app->slMic) {
+        if (src == app->slNoiseLevel) {
+            handleNoiseLevelSliderScroll(*app, scrollCode);
+        } else if (src == app->slMic) {
             handleGainSliderScroll(*app, app->slMic, app->lblMicVal, scrollCode, app->config.micGain,
                                    &nomi::NomiEngine::setMicGain);
         } else if (src == app->slSpk) {
             handleGainSliderScroll(*app, app->slSpk, app->lblSpkVal, scrollCode, app->config.speakerGain,
                                    &nomi::NomiEngine::setSpeakerGain);
-        } else if (src == app->slNoiseLevel) {
-            handleNoiseLevelSliderScroll(*app, scrollCode);
         }
         return 0;
     }
@@ -5828,7 +5828,6 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     mode = nomi::NoiseSuppressionMode::LegacyGate;
                 }
                 app->config.noiseSuppression = mode;
-                app->config.noiseGate = (mode == nomi::NoiseSuppressionMode::LegacyGate);
                 app->engine.setNoiseSuppression(mode);
                 syncNoiseLevelControl(*app);
                 applyAdaptiveLayout(*app);

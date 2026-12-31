@@ -31,16 +31,6 @@
 
 namespace nomi {
 
-constexpr int kMicSliderMin = 5;
-constexpr int kMicSliderMax = 40;
-constexpr float kMicGainMin = 0.5f;
-constexpr float kMicGainMax = 4.0f;
-
-constexpr int kSpkSliderMin = 2;
-constexpr int kSpkSliderMax = 20;
-constexpr float kSpkGainMin = 0.2f;
-constexpr float kSpkGainMax = 2.0f;
-
 constexpr int kRnnoiseStrengthSliderMin = 0;
 constexpr int kRnnoiseStrengthSliderMax = 100;
 constexpr float kRnnoiseStrengthMin = 0.0f;
@@ -52,6 +42,16 @@ constexpr int kLegacyGateSliderMax = 80;
 constexpr float kLegacyGateThresholdMin = 0.005f;
 constexpr float kLegacyGateThresholdMax = 0.080f;
 constexpr float kLegacyGateThresholdDefault = 0.015f;
+
+constexpr int kMicSliderMin = 5;
+constexpr int kMicSliderMax = 40;
+constexpr float kMicGainMin = 0.5f;
+constexpr float kMicGainMax = 4.0f;
+
+constexpr int kSpkSliderMin = 2;
+constexpr int kSpkSliderMax = 20;
+constexpr float kSpkGainMin = 0.2f;
+constexpr float kSpkGainMax = 2.0f;
 
 constexpr uint16_t kWifiPortMin = 1024;
 constexpr uint16_t kWifiPortMax = 65535;
@@ -87,7 +87,6 @@ struct AppConfig {
     NoiseSuppressionMode noiseSuppression = NoiseSuppressionMode::Off;
     float rnnoiseStrength = kRnnoiseStrengthDefault;
     float legacyGateThreshold = kLegacyGateThresholdDefault;
-    bool noiseGate = false;
     bool echoInterlock = true;
     bool trayNoticeShown = false;
     bool flashOnDisconnect = true;
@@ -298,14 +297,6 @@ inline float parseFloatClamped(const std::wstring& raw, float defaultVal, float 
     return std::clamp(v, minVal, maxVal);
 }
 
-inline int micGainToSliderPos(float gain) {
-    return detail::gainToSliderPos(gain, kMicGainMin, kMicGainMax, kMicSliderMin, kMicSliderMax);
-}
-
-inline int speakerGainToSliderPos(float gain) {
-    return detail::gainToSliderPos(gain, kSpkGainMin, kSpkGainMax, kSpkSliderMin, kSpkSliderMax);
-}
-
 inline int rnnoiseStrengthToSliderPos(float strength) {
     float clamped = std::isfinite(strength) ? std::clamp(strength, kRnnoiseStrengthMin, kRnnoiseStrengthMax)
                                             : kRnnoiseStrengthDefault;
@@ -327,12 +318,6 @@ inline float sliderPosToLegacyGateThreshold(int pos) {
     return static_cast<float>(std::clamp(pos, kLegacyGateSliderMin, kLegacyGateSliderMax)) / 1000.0f;
 }
 
-inline std::wstring formatGainValue(float gain) {
-    wchar_t buf[32]{};
-    std::swprintf(buf, std::size(buf), L"%.1f", gain);
-    return std::wstring(buf);
-}
-
 inline std::wstring formatRnnoiseStrengthValue(float strength) {
     float clamped = std::isfinite(strength) ? std::clamp(strength, kRnnoiseStrengthMin, kRnnoiseStrengthMax)
                                             : kRnnoiseStrengthDefault;
@@ -346,6 +331,20 @@ inline std::wstring formatLegacyGateThresholdValue(float threshold) {
                                              : kLegacyGateThresholdDefault;
     wchar_t buf[32]{};
     std::swprintf(buf, std::size(buf), L"%.3f", clamped);
+    return std::wstring(buf);
+}
+
+inline int micGainToSliderPos(float gain) {
+    return detail::gainToSliderPos(gain, kMicGainMin, kMicGainMax, kMicSliderMin, kMicSliderMax);
+}
+
+inline int speakerGainToSliderPos(float gain) {
+    return detail::gainToSliderPos(gain, kSpkGainMin, kSpkGainMax, kSpkSliderMin, kSpkSliderMax);
+}
+
+inline std::wstring formatGainValue(float gain) {
+    wchar_t buf[32]{};
+    std::swprintf(buf, std::size(buf), L"%.1f", gain);
     return std::wstring(buf);
 }
 
@@ -968,7 +967,6 @@ inline AppConfig parseAppConfigIni(const std::wstring& content) {
         } else if (detail::equalsInsensitive(key, L"noise_suppression")) {
             hasNoiseSuppressionKey = true;
             cfg.noiseSuppression = parseNoiseSuppressionMode(val);
-            cfg.noiseGate = (cfg.noiseSuppression == NoiseSuppressionMode::LegacyGate);
         } else if (detail::equalsInsensitive(key, L"rnnoise_strength")) {
             cfg.rnnoiseStrength =
                 parseFloatClamped(val, kRnnoiseStrengthDefault, kRnnoiseStrengthMin, kRnnoiseStrengthMax);
@@ -981,7 +979,6 @@ inline AppConfig parseAppConfigIni(const std::wstring& content) {
                 hasValidLegacyGate = true;
                 legacyGateValue = parsedGate;
             }
-            cfg.noiseGate = parsedGate;
         } else if (detail::equalsInsensitive(key, L"echo_interlock")) {
             cfg.echoInterlock = parseBoolOrDefault(val, true);
         } else if (detail::equalsInsensitive(key, L"tray_notice_shown")) {
@@ -1013,9 +1010,6 @@ inline AppConfig parseAppConfigIni(const std::wstring& content) {
 
     if (!hasNoiseSuppressionKey && hasValidLegacyGate) {
         cfg.noiseSuppression = legacyGateValue ? NoiseSuppressionMode::LegacyGate : NoiseSuppressionMode::Off;
-        cfg.noiseGate = legacyGateValue;
-    } else {
-        cfg.noiseGate = (cfg.noiseSuppression == NoiseSuppressionMode::LegacyGate);
     }
 
     return cfg;
