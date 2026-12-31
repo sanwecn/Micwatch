@@ -167,6 +167,78 @@ public final class WatchStrings {
         return isZh(lang) ? "停止" : "Stop";
     }
 
+    // ==================== Watch-Face Complication ====================
+
+    public enum ComplicationStatus {
+        IDLE,
+        WAITING,
+        LIVE,
+        MUTED
+    }
+
+    public static String complicationShortTitle() {
+        return complicationShortTitle(activeLang);
+    }
+
+    public static String complicationShortTitle(Lang lang) {
+        return isZh(lang) ? "麦克风" : "Mic";
+    }
+
+    public static String complicationShortLabel(ComplicationStatus status) {
+        return complicationShortLabel(status, activeLang);
+    }
+
+    public static String complicationShortLabel(ComplicationStatus status, Lang lang) {
+        ComplicationStatus safe = (status != null) ? status : ComplicationStatus.IDLE;
+        switch (safe) {
+            case LIVE:
+                return isZh(lang) ? "采集中" : "Live";
+            case MUTED:
+                return isZh(lang) ? "已静音" : "Muted";
+            case WAITING:
+                return isZh(lang) ? "等待" : "Wait";
+            case IDLE:
+            default:
+                return isZh(lang) ? "待机" : "Idle";
+        }
+    }
+
+    public static String complicationLongLabel(Mode mode, boolean connected, boolean muted) {
+        return complicationLongLabel(mode, connected, muted, activeLang);
+    }
+
+    public static String complicationLongLabel(Mode mode, boolean connected, boolean muted, Lang lang) {
+        if (mode == null || mode == Mode.NONE) {
+            return isZh(lang) ? "NOMI 麦克风 · 待机" : "NOMI Mic · Idle";
+        }
+        if (muted) {
+            return mode.getLabel(lang) + notifMutedSuffix(lang);
+        }
+        if (connected) {
+            return mode.getLabel(lang) + notifLiveSuffix(lang);
+        }
+        return mode.getWaitingLabel(lang);
+    }
+
+    public static String complicationContentDescription(ComplicationStatus status) {
+        return complicationContentDescription(status, activeLang);
+    }
+
+    public static String complicationContentDescription(ComplicationStatus status, Lang lang) {
+        ComplicationStatus safe = (status != null) ? status : ComplicationStatus.IDLE;
+        switch (safe) {
+            case LIVE:
+                return isZh(lang) ? "NOMI 麦克风采集中，点击静音" : "NOMI Mic live. Tap to mute.";
+            case MUTED:
+                return isZh(lang) ? "NOMI 麦克风已静音，点击取消静音" : "NOMI Mic muted. Tap to unmute.";
+            case WAITING:
+                return isZh(lang) ? "NOMI 麦克风等待连接，点击切换静音" : "NOMI Mic waiting. Tap to toggle mute.";
+            case IDLE:
+            default:
+                return isZh(lang) ? "NOMI 麦克风待机，点击开始" : "NOMI Mic idle. Tap to start.";
+        }
+    }
+
     // ==================== Mode & Skin ====================
 
     public static String modeLabel(Mode mode) {

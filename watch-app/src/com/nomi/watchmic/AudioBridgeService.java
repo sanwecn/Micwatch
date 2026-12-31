@@ -1,5 +1,6 @@
 package com.nomi.watchmic;
 
+import android.Manifest;
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
@@ -14,6 +15,7 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.SharedPreferences;
+import android.content.pm.PackageManager;
 import android.graphics.drawable.Icon;
 import android.hardware.Sensor;
 import android.hardware.SensorEvent;
@@ -98,8 +100,11 @@ public class AudioBridgeService extends Service {
     static final int NOTIF_REQ_OPEN_APP = 0;
     static final int NOTIF_REQ_TOGGLE_MUTE = 1002;
     static final int NOTIF_REQ_STOP_BRIDGE = 1003;
+    static final int COMPLICATION_REQ_TAP = 1004;
+    static final int COMPLICATION_REQ_OPEN_APP = 1005;
     static final String ACTION_TOGGLE_MUTE = "com.nomi.watchmic.action.TOGGLE_MUTE";
     static final String ACTION_STOP_BRIDGE = "com.nomi.watchmic.action.STOP_BRIDGE";
+    static final String ACTION_COMPLICATION_TAP = "com.nomi.watchmic.action.COMPLICATION_TAP";
     private static final long DTX_HEARTBEAT_MS = 350L;
     static final long TELEMETRY_INITIAL_DELAY_MS = 1000L;
     static final long TELEMETRY_INTERVAL_MS = 15_000L;
@@ -196,6 +201,13 @@ public class AudioBridgeService extends Service {
     private float hpPrevOut = 0f;
     private float agcEnv = 0.005f;
     private float[] hpScratchBuf = new float[1024];
+
+    private final Object complicationStateLock = new Object();
+    private Mode lastComplicationMode = Mode.NONE;
+    private boolean lastComplicationConnected = false;
+    private boolean lastComplicationMuted = false;
+    private WatchStrings.Lang lastComplicationLang = null;
+    private Boolean lastComplicationWifiPaired = null;
 
     private final AtomicBoolean running = new AtomicBoolean(false);
     private final AtomicBoolean destroying = new AtomicBoolean(false);
@@ -519,12 +531,44 @@ public class AudioBridgeService extends Service {
     public int onStartCommand(Intent intent, int flags, int startId) {
         String action = (intent != null) ? intent.getAction() : null;
         if (destroying.get()) {
-            return ACTION_STOP_BRIDGE.equals(action) ? START_NOT_STICKY : START_STICKY;
+            return (ACTION_STOP_BRIDGE.equals(action) || ACTION_COMPLICATION_TAP.equals(action))
+                    ? START_NOT_STICKY
+                    : START_STICKY;
         }
         if (ACTION_TOGGLE_MUTE.equals(action)) {
             if (running.get() && currentMode != null && currentMode != Mode.NONE) {
                 toggleMute();
             }
+            return START_STICKY;
+        }
+        if (ACTION_COMPLICATION_TAP.equals(action)) {
+            if (running.get() && currentMode != null && currentMode != Mode.NONE) {
+                toggleMute();
+                return START_STICKY;
+            }
+            SharedPreferences prefs = getSharedPreferences(WatchStrings.PREFS_NAME, MODE_PRIVATE);
+            Mode savedMode = MicComplicationState.loadSavedMode(prefs);
+            boolean hasMicPerm = checkSelfPermission(Manifest.permission.RECORD_AUDIO)
+                    == PackageManager.PERMISSION_GRANTED;
+            boolean wifiPaired = wifiPskReady.get()
+                    ? hasWifiPsk()
+                    : (prefs != null && prefs.getBoolean(MicComplicationState.PREF_COMPLICATION_WIFI_PAIRED, false));
+            MicComplicationState.TapAction tapAction = MicComplicationState.resolveTapAction(
+                    currentMode, savedMode, hasMicPerm, wifiPaired);
+            if (tapAction == MicComplicationState.TapAction.OPEN_MAIN_FOR_SETUP) {
+                startForeground(NOTIF_ID, buildNotification(WatchStrings.appName(), false));
+                stopForeground(STOP_FOREGROUND_REMOVE);
+                stopSelf(startId);
+                Intent launchIntent = new Intent(this, MainActivity.class);
+                launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                launchIntent.putExtra(MainActivity.EXTRA_COMPLICATION_START_MODE, savedMode.name());
+                startActivity(launchIntent);
+                return START_NOT_STICKY;
+            }
+            startForeground(NOTIF_ID, buildNotification(
+                    formatNotificationText(savedMode, false, false, hasActiveWatchSensors(),
+                            WatchStrings.getActiveLang()), false));
+            startMode(savedMode);
             return START_STICKY;
         }
         if (ACTION_STOP_BRIDGE.equals(action)) {
@@ -690,6 +734,7 @@ public class AudioBridgeService extends Service {
             markWifiPskReady(loadLatch);
         }
         if (!destroying.get() && wifiPskMutationEpoch.get() == loadEpoch) {
+            publishComplicationWifiPaired(pairedNow);
             notifyWifiPairingChanged(pairedNow, keyIdNow);
         }
     }
@@ -753,6 +798,7 @@ public class AudioBridgeService extends Service {
                     if (!store.savePsk(copy)) {
                         Log.w(TAG, "Wi-Fi PSK active in memory but failed to persist to storage");
                     }
+                    publishComplicationWifiPaired(true);
                 });
             } catch (RejectedExecutionException ignored) {}
         }
@@ -830,6 +876,7 @@ public class AudioBridgeService extends Service {
             notifyConnected(false);
         }
         if (!destroying.get()) {
+            publishComplicationWifiPaired(false);
             notifyWifiPairingChanged(false, "");
         }
     }
@@ -888,6 +935,9 @@ public class AudioBridgeService extends Service {
         BridgeCallback cb = callback;
         if (cb != null) cb.onMuteChanged(m);
         refreshForegroundNotification();
+        if (!destroying.get()) {
+            publishComplicationState(false);
+        }
     }
 
     public boolean toggleMute() {
@@ -1175,6 +1225,7 @@ public class AudioBridgeService extends Service {
         startForeground(NOTIF_ID, buildNotification(
                 formatNotificationText(mode, connected, isMuted, hasActiveWatchSensors(),
                         WatchStrings.getActiveLang()), isMuted));
+        publishComplicationState(false);
         acquireWakeLockIfActive(gen);
 
         if (mode == Mode.USB) {
@@ -1452,6 +1503,7 @@ public class AudioBridgeService extends Service {
         downlinkThread = null;
         discoveryThread = null;
         completeSessionTeardown(true);
+        publishComplicationState(false);
     }
 
     private void completeSessionTeardown(boolean clearLocalIp) {
@@ -3498,6 +3550,9 @@ public class AudioBridgeService extends Service {
         BridgeCallback cb = callback;
         if (cb != null) cb.onConnectionChanged(conn);
         refreshForegroundNotification();
+        if (!destroying.get()) {
+            publishComplicationState(false);
+        }
     }
 
     private void notifyLevel(float level) {
@@ -3635,6 +3690,49 @@ public class AudioBridgeService extends Service {
     public void refreshNotificationLanguage() {
         createNotificationChannel();
         refreshForegroundNotification();
+        if (!destroying.get()) {
+            publishComplicationState(true);
+        }
+    }
+
+    private void publishComplicationState(boolean forceLanguageRefresh) {
+        Mode mode = currentMode;
+        if (mode == null) {
+            mode = Mode.NONE;
+        }
+        boolean conn = (mode != Mode.NONE) && connected;
+        boolean mute = (mode != Mode.NONE) && muted;
+        WatchStrings.Lang lang = WatchStrings.getActiveLang();
+        synchronized (complicationStateLock) {
+            boolean changed = (mode != lastComplicationMode)
+                    || (conn != lastComplicationConnected)
+                    || (mute != lastComplicationMuted)
+                    || (forceLanguageRefresh && lang != lastComplicationLang);
+            if (!changed) {
+                return;
+            }
+            lastComplicationMode = mode;
+            lastComplicationConnected = conn;
+            lastComplicationMuted = mute;
+            lastComplicationLang = lang;
+        }
+        SharedPreferences prefs = getSharedPreferences(WatchStrings.PREFS_NAME, MODE_PRIVATE);
+        MicComplicationState.saveStatusSnapshot(prefs, mode, conn, mute);
+        MicComplicationUpdater.requestUpdateAll(this);
+    }
+
+    private void publishComplicationWifiPaired(boolean paired) {
+        synchronized (complicationStateLock) {
+            if (lastComplicationWifiPaired != null && lastComplicationWifiPaired.booleanValue() == paired) {
+                return;
+            }
+            lastComplicationWifiPaired = paired;
+        }
+        SharedPreferences prefs = getSharedPreferences(WatchStrings.PREFS_NAME, MODE_PRIVATE);
+        MicComplicationState.saveWifiPaired(prefs, paired);
+        if (!destroying.get() && (currentMode == null || currentMode == Mode.NONE)) {
+            MicComplicationUpdater.requestUpdateAll(this);
+        }
     }
 
     static String formatNotificationText(Mode mode, boolean isConnected, boolean isMuted) {

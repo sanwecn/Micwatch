@@ -39,6 +39,7 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
 
     private static final int REQ_RECORD_AUDIO = 101;
     private static final int REQ_ENABLE_BLUETOOTH = 102;
+    static final String EXTRA_COMPLICATION_START_MODE = "com.nomi.watchmic.extra.START_MODE";
     private static final String ACTION_USB_STATE = "android.hardware.usb.action.USB_STATE";
     private static final String PREFS_NAME = "nomi_watch_prefs";
     private static final String PREF_SKIN = "skin_id";
@@ -66,6 +67,7 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
     private Mode pendingModeAfterPermission = Mode.NONE;
     private Mode pendingWifiModeAfterPairing = Mode.NONE;
     private Mode pendingWifiModeAfterPskReady = Mode.NONE;
+    private Mode pendingModeFromComplication = Mode.NONE;
     private boolean wifiPairingStateInitialized = false;
     private boolean keepScreenOnPref = false;
     private boolean sensorsPausedPref = false;
@@ -181,6 +183,10 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
                         modePickerView.setFocusedMode(activeMode);
                     }
                     enterMode(activeMode);
+                } else if (pendingModeFromComplication != Mode.NONE) {
+                    Mode requested = pendingModeFromComplication;
+                    pendingModeFromComplication = Mode.NONE;
+                    enterMode(requested);
                 } else if (WatchPolicy.shouldAutoEnterUsb(activeMode, isRecoveryOverlayVisible(), suppressAutoUsb)
                         && isUsbPlugged()) {
                     enterMode(Mode.USB);
@@ -352,6 +358,8 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
             }
             if (bridgeService != null) {
                 bridgeService.refreshNotificationLanguage();
+            } else {
+                MicComplicationUpdater.requestUpdateAll(this);
             }
         });
         modePickerView.setOnSensorsPausedChangedListener(paused -> {
@@ -452,8 +460,20 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
         registerReceiver(powerReceiver, pf);
 
         // Request mic permission upfront if needed (never pre-mark PREF_MIC_PERM_REQUESTED)
+        Mode complicationRequestedMode = extractComplicationStartMode(getIntent());
+        if (complicationRequestedMode != Mode.NONE && activeMode == Mode.NONE) {
+            if (modePickerView != null) {
+                modePickerView.setFocusedMode(complicationRequestedMode);
+            }
+            if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                pendingModeAfterPermission = complicationRequestedMode;
+            } else {
+                pendingModeFromComplication = complicationRequestedMode;
+            }
+        }
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-            if (WatchPolicy.shouldAutoEnterUsb(activeMode, isRecoveryOverlayVisible(), suppressAutoUsb)
+            if (pendingModeAfterPermission == Mode.NONE
+                    && WatchPolicy.shouldAutoEnterUsb(activeMode, isRecoveryOverlayVisible(), suppressAutoUsb)
                     && usbPlugged) {
                 pendingModeAfterPermission = Mode.USB;
             }
@@ -465,6 +485,35 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
                 requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, REQ_RECORD_AUDIO);
             }
         }
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        Mode requested = extractComplicationStartMode(intent);
+        if (requested != Mode.NONE && activeMode == Mode.NONE) {
+            if (bridgeService != null) {
+                enterMode(requested);
+            } else if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                pendingModeAfterPermission = requested;
+                if (isMicPermissionPermanentlyDenied()) {
+                    showRecoveryOverlay(BridgeError.MIC_PERMISSION_DENIED, true);
+                } else {
+                    requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, REQ_RECORD_AUDIO);
+                }
+            } else {
+                pendingModeFromComplication = requested;
+            }
+        }
+    }
+
+    private static Mode extractComplicationStartMode(Intent intent) {
+        if (intent == null) {
+            return Mode.NONE;
+        }
+        return WatchPolicy.parseSavedMode(
+                intent.getStringExtra(EXTRA_COMPLICATION_START_MODE), Mode.NONE);
     }
 
     private NomiFaceView createNomiFaceView() {

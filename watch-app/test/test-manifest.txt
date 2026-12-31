@@ -14,10 +14,16 @@ src/com/nomi/watchmic/WifiCrypto.java
 src/com/nomi/watchmic/WifiKeyStore.java
 src/com/nomi/watchmic/PresenceLightDetector.java
 src/com/nomi/watchmic/BarometerDoorDetector.java
+src/android/support/wearable/complications/ComplicationText.java
+src/android/support/wearable/complications/ComplicationData.java
+src/com/nomi/watchmic/MicComplicationState.java
+src/com/nomi/watchmic/MicComplicationUpdater.java
+src/com/nomi/watchmic/MicComplicationProviderService.java
 src/com/nomi/watchmic/AudioBridgeService.java
 
 [service_tests]
 WatchStringsTest
+MicComplicationTest
 BatteryPercentTest
 AudioBridgeServiceTeardownTest
 PowerAndUsbGuardTest

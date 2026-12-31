@@ -1,6 +1,9 @@
 package android.content;
 
+import android.content.pm.PackageManager;
+
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -16,6 +19,28 @@ public abstract class Context {
     public final List<BroadcastReceiver> registeredReceivers = new ArrayList<>();
     public final AtomicInteger registerReceiverCalls = new AtomicInteger(0);
     public final AtomicInteger unregisterReceiverCalls = new AtomicInteger(0);
+    public final List<Intent> sentBroadcasts = Collections.synchronizedList(new ArrayList<Intent>());
+    public final List<Intent> startedActivities = Collections.synchronizedList(new ArrayList<Intent>());
+
+    public String getPackageName() {
+        return "com.nomi.watchmic";
+    }
+
+    public int checkSelfPermission(String permission) {
+        return PackageManager.PERMISSION_GRANTED;
+    }
+
+    public void sendBroadcast(Intent intent) {
+        if (intent != null) {
+            sentBroadcasts.add(intent);
+        }
+    }
+
+    public void startActivity(Intent intent) {
+        if (intent != null) {
+            startedActivities.add(intent);
+        }
+    }
 
     public synchronized SharedPreferences getSharedPreferences(String name, int mode) {
         SharedPreferences prefs = sharedPrefs.get(name);
