@@ -60,22 +60,8 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          $RnnoiseObjs = @()
-          foreach ($f in @("celt_lpc.c", "denoise.c", "kiss_fft.c", "pitch.c", "rnn.c", "rnn_data.c")) {
-            $Obj = Join-Path $env:RUNNER_TEMP ("rnnoise_" + [System.IO.Path]::GetFileNameWithoutExtension($f) + ".o")
-            $RnnoiseObjs += $Obj
-            & clang -std=gnu99 -O2 -D_USE_MATH_DEFINES -Ipc-companion-native/third_party/rnnoise/include -Ipc-companion-native/third_party/rnnoise/src -c "pc-companion-native/third_party/rnnoise/src/$f" -o $Obj
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          }
-          $Tests = Get-ChildItem -Path "pc-companion-native/tests" -Filter "*_test.cpp" | Sort-Object Name
-          foreach ($t in $Tests) {
-            $TestExe = Join-Path $env:RUNNER_TEMP "$($t.BaseName).exe"
-            Write-Host "=== Compiling & running $($t.Name) ==="
-            & clang++ -std=c++20 -O2 -Wall -Wextra -Werror -Ipc-companion-native/third_party/rnnoise/include $t.FullName @RnnoiseObjs -o $TestExe -lws2_32 -lbcrypt -lcrypt32
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            & $TestExe
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          }
+          powershell -ExecutionPolicy Bypass -File pc-companion-native/test.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Upload NomiWatchMic.exe artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
