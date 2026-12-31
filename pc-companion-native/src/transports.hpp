@@ -933,7 +933,6 @@ public:
             std::lock_guard<std::mutex> lbLk(wifiLoopbackMtx_);
             wifiLoopbackRunning_ = false;
         }
-        audio_.setMonitorDevice(loopbackDeviceId);
         audio_.start(outputDeviceId);
         // Zero overhead in USB/BT: WASAPI Loopback is only started while Wi-Fi necklace mode is connected!
         wifiDownlinkQueue_.clear();
@@ -1104,23 +1103,14 @@ public:
             loopbackDeviceId_ = devId;
         }
         audio_.setLoopbackDevice(devId);
-        audio_.setMonitorDevice(devId);
     }
+
+    void setMonitorDevice(const std::wstring& devId) { audio_.setMonitorDevice(devId); }
 
     void setLocalMonitor(bool enabled) {
-        std::wstring lbId;
-        {
-            std::lock_guard<std::mutex> lk(cfgMtx_);
-            lbId = loopbackDeviceId_;
-        }
-        setLocalMonitor(enabled, lbId);
-    }
-
-    void setLocalMonitor(bool enabled, const std::wstring& monitorDeviceId) {
         ensureControlWorkerStarted();
-        controlWorker_.enqueueCoalesced(kCoalesceLocalMonitor, [this, enabled, monitorDeviceId]() {
-            applyLocalMonitorOnWorker(enabled, monitorDeviceId);
-        });
+        controlWorker_.enqueueCoalesced(kCoalesceLocalMonitor,
+                                        [this, enabled]() { applyLocalMonitorOnWorker(enabled); });
     }
 
     void setUsbTargetSerial(const std::string& serial) {
@@ -1199,6 +1189,7 @@ public:
 
     void setMicGain(float g) { micGain_.store(std::clamp(g, 0.2f, 4.0f)); }
     void setSpeakerGain(float g) { audio_.speakerGain.store(std::clamp(g, 0.1f, 2.5f)); }
+    void setMonitorGain(float g) { audio_.monitorGain.store(clampMonitorGain(g), std::memory_order_relaxed); }
     void setNoiseSuppression(NoiseSuppressionMode mode) {
         if (noiseSuppression_.exchange(mode, std::memory_order_acq_rel) != mode) {
             audio_.resetNoiseSuppressor();
@@ -1679,7 +1670,7 @@ private:
         }
     }
 
-    void applyLocalMonitorOnWorker(bool enabled, const std::wstring& monitorDeviceId) {
+    void applyLocalMonitorOnWorker(bool enabled) {
         std::lock_guard<std::mutex> opLk(monitorOpMtx_);
         if (!enabled) {
             if (!localMonitorEnabled_.load(std::memory_order_acquire) && !audio_.isMonitorRunning()) {
@@ -1708,7 +1699,7 @@ private:
             sendWifiHeartbeat();
             lastDownlinkSentMs_.store(GetTickCount64(), std::memory_order_relaxed);
         }
-        audio_.startMonitor(monitorDeviceId);
+        audio_.startMonitor();
         notifyStateChanged();
     }
 

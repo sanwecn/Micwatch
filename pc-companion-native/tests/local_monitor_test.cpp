@@ -433,6 +433,77 @@ void testMicPeakDbfsAndClipDetection() {
     std::printf("[PASS] Pre-clip peak dBFS and clip detection across bypass, boost, LegacyGate, and RNNoise\n");
 }
 
+void testMonitorGainScalingWithoutAlteringPrimaryRing() {
+    // 1. Clamping edge cases
+    assert(approxEq(nomi::clampMonitorGain(-0.5f), 0.0f));
+    assert(approxEq(nomi::clampMonitorGain(0.0f), 0.0f));
+    assert(approxEq(nomi::clampMonitorGain(0.5f), 0.5f));
+    assert(approxEq(nomi::clampMonitorGain(1.0f), 1.0f));
+    assert(approxEq(nomi::clampMonitorGain(2.5f), 1.0f));
+    assert(approxEq(nomi::clampMonitorGain(std::nanf("")), 0.0f));
+    assert(approxEq(nomi::clampMonitorGain(INFINITY), 0.0f));
+
+    // 2. Float & int16 monitor sample scaling at 0% (mute), 50%, 100% (unity), and >1.0 clamped
+    assert(approxEq(nomi::scaleMonitorSampleFloat(0.8f, 0.0f), 0.0f));
+    assert(approxEq(nomi::scaleMonitorSampleFloat(-0.8f, 0.0f), 0.0f));
+    assert(nomi::scaleMonitorSampleInt16(0.8f, 0.0f) == 0);
+    assert(nomi::scaleMonitorSampleInt16(-0.8f, 0.0f) == 0);
+
+    assert(approxEq(nomi::scaleMonitorSampleFloat(0.8f, 0.5f), 0.4f));
+    assert(approxEq(nomi::scaleMonitorSampleFloat(-0.8f, 0.5f), -0.4f));
+    assert(nomi::scaleMonitorSampleInt16(0.8f, 0.5f) == static_cast<int16_t>(0.4f * 32767.0f));
+    assert(nomi::scaleMonitorSampleInt16(-0.8f, 0.5f) == static_cast<int16_t>(-0.4f * 32767.0f));
+
+    assert(approxEq(nomi::scaleMonitorSampleFloat(0.8f, 1.0f), 0.8f));
+    assert(approxEq(nomi::scaleMonitorSampleFloat(0.8f, 3.0f), 0.8f));
+    assert(approxEq(nomi::scaleMonitorSampleFloat(1.5f, 1.0f), 1.0f));
+    assert(approxEq(nomi::scaleMonitorSampleFloat(-1.5f, 1.0f), -1.0f));
+    assert(nomi::scaleMonitorSampleInt16(0.8f, 1.0f) == static_cast<int16_t>(0.8f * 32767.0f));
+    assert(nomi::scaleMonitorSampleInt16(1.5f, 1.0f) == 32767);
+    assert(nomi::scaleMonitorSampleInt16(-1.5f, 1.0f) == -32767);
+
+    // 3. Verify monitor render scaling does not alter primaryRing samples even with high micGain boost
+    nomi::AudioRingBuffer primaryRing;
+    nomi::AudioRingBuffer monitorRing;
+    float scratch[2048]{};
+    float gateGain = 1.0f;
+    float micLevel = 0.0f;
+
+    int16_t pcm[480]{};
+    for (size_t i = 0; i < 480; ++i) {
+        float s = 0.35f * std::sin(2.0f * 3.14159265f * 440.0f * static_cast<float>(i) / 48000.0f);
+        pcm[i] = static_cast<int16_t>(s * 32767.0f);
+    }
+
+    nomi::processAndTeeWatchMicPcm(pcm, 480, 48000, false, 4.0f, nomi::NoiseSuppressionMode::Off, gateGain, scratch,
+                                   primaryRing, monitorRing, true, micLevel);
+    assert(primaryRing.available() == 480);
+    assert(monitorRing.available() == 480);
+
+    std::vector<float> primaryBefore(480);
+    for (size_t i = 0; i < 480; ++i) {
+        primaryBefore[i] = primaryRing.peekAt(i);
+    }
+
+    // Pull monitor samples and scale at 0% and 25%: primaryRing remains completely untouched
+    float monScaledZeroPeak = 0.0f;
+    float monScaledQuarterPeak = 0.0f;
+    float primaryPeak = 0.0f;
+    for (size_t i = 0; i < 480; ++i) {
+        float m = monitorRing.peekAt(i);
+        float p = primaryRing.peekAt(i);
+        assert(approxEq(p, primaryBefore[i], 1e-6f));
+        monScaledZeroPeak = std::max(monScaledZeroPeak, std::fabs(nomi::scaleMonitorSampleFloat(m, 0.0f)));
+        monScaledQuarterPeak = std::max(monScaledQuarterPeak, std::fabs(nomi::scaleMonitorSampleFloat(m, 0.25f)));
+        primaryPeak = std::max(primaryPeak, std::fabs(p));
+    }
+    assert(monScaledZeroPeak == 0.0f);
+    assert(primaryPeak > 0.7f);
+    assert(approxEq(monScaledQuarterPeak, primaryPeak * 0.25f, 1e-4f));
+
+    std::printf("[PASS] Monitor gain scaling (0%%, 50%%, 100%%, clamping) without altering primaryRing\n");
+}
+
 } // namespace
 
 int main() {
@@ -440,6 +511,7 @@ int main() {
     testDuplicateDeviceSuppression();
     testWifiDuplexLoopbackPauseAndResume();
     testMicPeakDbfsAndClipDetection();
+    testMonitorGainScalingWithoutAlteringPrimaryRing();
     std::printf("ALL LOCAL MONITOR TESTS PASSED\n");
     return 0;
 }

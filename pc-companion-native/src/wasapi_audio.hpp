@@ -458,13 +458,13 @@ public:
         if (monitorWakeEvent_) SetEvent(monitorWakeEvent_);
     }
 
-    void startMonitor(const std::wstring& monitorDeviceId) {
+    void startMonitor() {
         std::lock_guard<std::mutex> monLk(monitorMtx_);
         stopMonitorLocked();
         bool initialSuppressed = false;
         {
             std::lock_guard<std::mutex> lk(cfgMtx_);
-            monitorDeviceId_ = monitorDeviceId;
+            // Use the latest endpoint, even if it changed while startup was queued.
             initialSuppressed = shouldSuppressMonitorEndpoint(outputDeviceId_, monitorDeviceId_);
         }
         monitorRing_.clear();
@@ -687,6 +687,7 @@ public:
     bool isOutputPaused() const { return outputPaused_.load(std::memory_order_relaxed); }
 
     std::atomic<float> speakerGain{1.0f};
+    std::atomic<float> monitorGain{1.0f};
 
 private:
     static bool isFloatFormat(const WAVEFORMATEX* wf) {
@@ -1412,10 +1413,11 @@ private:
                     float tgtMs = targetBufferMs_.load(std::memory_order_relaxed);
                     resampler.pull(monitorRing_, monoBuf, avail, srcRate, dstRate, tgtMs, false);
 
+                    const float monGain = clampMonitorGain(monitorGain.load(std::memory_order_relaxed));
                     if (useFloat) {
                         float* out = reinterpret_cast<float*>(pData);
                         for (UINT32 f = 0; f < avail; ++f) {
-                            float s = monoBuf[f];
+                            float s = scaleMonitorSampleFloat(monoBuf[f], monGain);
                             for (uint16_t c = 0; c < dstCh; ++c) {
                                 *out++ = (c < 2) ? s : 0.0f;
                             }
@@ -1423,7 +1425,7 @@ private:
                     } else {
                         int16_t* out = reinterpret_cast<int16_t*>(pData);
                         for (UINT32 f = 0; f < avail; ++f) {
-                            int16_t s = static_cast<int16_t>(std::clamp(monoBuf[f], -1.0f, 1.0f) * 32767.0f);
+                            int16_t s = scaleMonitorSampleInt16(monoBuf[f], monGain);
                             for (uint16_t c = 0; c < dstCh; ++c) {
                                 *out++ = (c < 2) ? s : 0;
                             }
