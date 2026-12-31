@@ -506,6 +506,7 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
             fresh.setMuted(bridgeService.isMuted());
             fresh.setLocalIp(bridgeService.getLocalWifiIp());
             fresh.setWifiDuplexActive(bridgeService.isWifiDuplexActive());
+            fresh.setVersionMismatchActive(bridgeService.isVersionIncompatibleActive());
         }
         nomiFaceView = fresh;
         int overlayIdx = root.indexOfChild(recoveryOverlayView);
@@ -677,6 +678,8 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
             nomiFaceView.setMuted(muted);
             nomiFaceView.setLocalIp(localIp);
             nomiFaceView.setWifiDuplexActive(duplexActive);
+            nomiFaceView.setVersionMismatchActive(
+                    bridgeService != null && bridgeService.isVersionIncompatibleActive());
             nomiFaceView.setVisibility(View.VISIBLE);
             nomiFaceView.startAnimation();
         }
@@ -1279,6 +1282,17 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
                 showOrUpdateCalibrationOverlay(progress01);
             } else {
                 hideCalibrationOverlay();
+            }
+        });
+    }
+
+    @Override
+    public void onVersionCompatibilityChanged(boolean incompatible, int packetType, int actualVersion) {
+        runOnUiThread(() -> {
+            if (isFinishing() || isDestroyed() || nomiFaceView == null) return;
+            nomiFaceView.setVersionMismatchActive(incompatible);
+            if (incompatible && activeMode != Mode.NONE) {
+                nomiFaceView.showStatusBanner(WatchStrings.versionMismatchBanner());
             }
         });
     }

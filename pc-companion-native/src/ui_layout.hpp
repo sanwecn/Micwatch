@@ -49,6 +49,7 @@ struct LayoutWidthHints {
     int btnSetupSoundSettingsW = 0;
     int btnSetupVbRepairW = 0;
     int btnSetupBtSettingsW = 0;
+    int btnSetupUpdateWatchW = 0;
     int chkEchoW = 0;
     int chkAutostartW = 0;
     int chkMonitorW = 0;
@@ -72,6 +73,8 @@ struct WindowLayout {
     bool showBannerAdb = false;
     bool showBannerWatchApp = false;
     bool showBannerBtPairing = false;
+    bool showBannerVersionCompat = false;
+    bool showBannerUpdateWatchBtn = false;
     bool showUsb = false;
     bool showBt = false;
     bool showWifi = false;
@@ -115,6 +118,7 @@ struct WindowLayout {
     UiRect btnSetupWifi;
     UiRect btnSetupInstallApk;
     UiRect btnSetupBtSettings;
+    UiRect btnSetupUpdateWatch;
 
     // Mode section
     UiRect lblModeTitle;
@@ -294,6 +298,8 @@ computeWindowLayout(ModePref mode, bool duplexActive, const SetupBannerState& ba
     lo.showBannerAdb = banner.visible && !banner.collapsed && banner.needAdb;
     lo.showBannerWatchApp = banner.visible && !banner.collapsed && banner.needWatchApp;
     lo.showBannerBtPairing = banner.visible && !banner.collapsed && banner.needBtPairing;
+    lo.showBannerVersionCompat = banner.visible && !banner.collapsed && banner.needVersionCompat;
+    lo.showBannerUpdateWatchBtn = lo.showBannerVersionCompat && banner.canOneClickUpdateWatch;
     lo.showUsb = shouldShowUsbRow(mode);
     lo.showBt = shouldShowBluetoothRow(mode);
     lo.showWifi = shouldShowWifiControls(mode);
@@ -381,6 +387,14 @@ computeWindowLayout(ModePref mode, bool duplexActive, const SetupBannerState& ba
             constexpr int kBannerBtnRight = 464;
             const int btW = std::clamp(std::max(110, widthHints.btnSetupBtSettingsW), 110, 160);
             lo.btnSetupBtSettings = {kBannerBtnRight - btW, rowY + 10, btW, 26};
+            rowY += kSetupBannerRowHeight;
+        }
+        if (lo.showBannerVersionCompat) {
+            if (lo.showBannerUpdateWatchBtn) {
+                constexpr int kBannerBtnRight = 464;
+                const int updW = std::clamp(std::max(110, widthHints.btnSetupUpdateWatchW), 110, 150);
+                lo.btnSetupUpdateWatch = {kBannerBtnRight - updW, rowY + 10, updW, 26};
+            }
             rowY += kSetupBannerRowHeight;
         }
 
@@ -623,8 +637,8 @@ inline bool shouldDefaultBannerCollapsed(ModePref mode, bool duplexActive, const
     }
     const SetupBannerState expanded = computeSetupBannerState(
         mode, !banner.needVbCable && banner.vbCableHealth != VbCableHealthStatus::InputDisabled, banner.needAdb,
-        /*collapsed=*/false, banner.vbCableHealth, banner.needWatchApp, banner.needDefaultMicHint,
-        banner.needBtPairing);
+        /*collapsed=*/false, banner.vbCableHealth, banner.needWatchApp, banner.needDefaultMicHint, banner.needBtPairing,
+        banner.versionCompat, banner.canOneClickUpdateWatch);
     const WindowLayout expandedLayout =
         computeWindowLayout(mode, duplexActive, expanded, localMonitorEnabled, wifiPaired, showWifiMismatch,
                             sensorPanel, showTelemetry, widthHints, noiseSuppression);
@@ -852,6 +866,7 @@ struct StatusCopyInput {
     bool hasUsbDevice = false;
     bool watchAppMissing = false;
     bool watchAppInstalling = false;
+    WatchVersionCompatibility watchVersionCompat = WatchVersionCompatibility::Compatible;
     std::wstring activeUsbSerial;
     std::wstring firstUsbSerial;
     std::wstring usbDiagState;
@@ -883,7 +898,15 @@ inline void populatePlainStatusCopy(const StatusCopyInput& in, EngineStatus& st,
         st.activeTransport = ActiveTransport::Usb;
         st.duplexActive = false;
         st.transport = tr(StrId::StatusUsbWired, lang);
-        st.detail = tr(StrId::StatusWatchConnected, lang);
+        if (in.watchVersionCompat == WatchVersionCompatibility::WatchTooOld) {
+            st.detail = tr(StrId::StatusConnectedWatchOutdated, lang);
+        } else if (in.watchVersionCompat == WatchVersionCompatibility::PcTooOld) {
+            st.detail = tr(StrId::StatusConnectedPcOutdated, lang);
+        } else if (in.watchVersionCompat == WatchVersionCompatibility::ExtensionVersionMismatch) {
+            st.detail = tr(StrId::StatusConnectedExtMismatch, lang);
+        } else {
+            st.detail = tr(StrId::StatusWatchConnected, lang);
+        }
         st.diagnosticDetail = in.activeUsbSerial.empty() ? L"usb" : (L"usb:" + in.activeUsbSerial);
         return;
     }
@@ -893,7 +916,16 @@ inline void populatePlainStatusCopy(const StatusCopyInput& in, EngineStatus& st,
         st.activeTransport = in.wifiDuplexActive ? ActiveTransport::WifiDuplex : ActiveTransport::WifiMic;
         st.duplexActive = in.wifiDuplexActive;
         st.transport = tr(in.wifiDuplexActive ? StrId::StatusWifiDuplex : StrId::StatusWifiMicOnly, lang);
-        st.detail = tr(in.wifiDuplexActive ? StrId::StatusWifiDuplexConnected : StrId::StatusWifiMicConnected, lang);
+        if (in.watchVersionCompat == WatchVersionCompatibility::WatchTooOld) {
+            st.detail = tr(StrId::StatusConnectedWatchOutdated, lang);
+        } else if (in.watchVersionCompat == WatchVersionCompatibility::PcTooOld) {
+            st.detail = tr(StrId::StatusConnectedPcOutdated, lang);
+        } else if (in.watchVersionCompat == WatchVersionCompatibility::ExtensionVersionMismatch) {
+            st.detail = tr(StrId::StatusConnectedExtMismatch, lang);
+        } else {
+            st.detail =
+                tr(in.wifiDuplexActive ? StrId::StatusWifiDuplexConnected : StrId::StatusWifiMicConnected, lang);
+        }
         st.diagnosticDetail = in.wifiPeerIp;
         if (in.wifiUplinkPort != 0 && in.wifiUplinkPort != UDP_UPLINK_PORT) {
             if (!st.diagnosticDetail.empty()) {

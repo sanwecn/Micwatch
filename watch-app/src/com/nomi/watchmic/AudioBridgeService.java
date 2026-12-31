@@ -164,6 +164,7 @@ public class AudioBridgeService extends Service {
         default void onSpeakerVolumeChanged(float volume01) {}
         default void onDeskAlert(int kind, String label) {}
         default void onRoomCalibrationChanged(boolean active, float progress01) {}
+        default void onVersionCompatibilityChanged(boolean incompatible, int packetType, int actualVersion) {}
     }
 
     public class LocalBinder extends Binder {
@@ -356,6 +357,9 @@ public class AudioBridgeService extends Service {
     private final Map<String, MismatchPeerEntry> wifiMismatchPeers = new HashMap<>();
     private volatile boolean wifiMismatchPeersNonEmpty = false;
     private volatile boolean wifiKeyMismatchHintActive = false;
+    private volatile boolean versionIncompatibleActive = false;
+    private volatile int versionIncompatiblePacketType = 0;
+    private volatile int versionIncompatibleActualVersion = 0;
 
     private static final class MismatchPeerEntry {
         long lastMismatchMs;
@@ -613,6 +617,18 @@ public class AudioBridgeService extends Service {
 
     public boolean isWifiKeyMismatchHintActive() {
         return wifiKeyMismatchHintActive;
+    }
+
+    public boolean isVersionIncompatibleActive() {
+        return versionIncompatibleActive;
+    }
+
+    public int getVersionIncompatiblePacketType() {
+        return versionIncompatiblePacketType;
+    }
+
+    public int getVersionIncompatibleActualVersion() {
+        return versionIncompatibleActualVersion;
     }
 
     public String getLocalWifiIp() {
@@ -1952,17 +1968,22 @@ public class AudioBridgeService extends Service {
                         Arrays.fill(syncedKey, (byte) 0);
                     }
                 } else if (type == Protocol.TYPE_DESK_ALERT
-                        && len >= Protocol.DESK_ALERT_HEADER_LEN
+                        && len >= 1
                         && len <= payloadBuf.length) {
                     dis.readFully(payloadBuf, 0, len);
                     handleDeskAlertPayload(payloadBuf, 0, len);
                 } else if (type == Protocol.TYPE_ACOUSTIC_CMD
-                        && len >= Protocol.ACOUSTIC_CMD_PAYLOAD_LEN
+                        && len >= 1
                         && len <= 64) {
                     dis.readFully(payloadBuf, 0, len);
                     handleAcousticCmdPayload(payloadBuf, 0, len, sampleRate == Protocol.SR_USB);
-                } else if (len > 0) {
-                    dis.skipBytes(len);
+                } else {
+                    if (len > 0) {
+                        dis.skipBytes(len);
+                    }
+                    if (allowKeySync && !Protocol.isKnownPcToWatchType(type)) {
+                        reportVersionIncompatibleOnce(type, -1);
+                    }
                 }
                 lastPeerRxMs.set(clockElapsedMs());
                 if (type == Protocol.TYPE_HEARTBEAT && peerHeartbeatArmed != null) {
@@ -3360,14 +3381,16 @@ public class AudioBridgeService extends Service {
                     writeWifiSpeakerFrame(activePlayer, decrypted.payload, 0, decrypted.payloadLen, nowMs);
                 } else if (type == Protocol.TYPE_CTRL) {
                     handleControlFlags(flags);
-                } else if (type == Protocol.TYPE_DESK_ALERT && decrypted.payloadLen >= Protocol.DESK_ALERT_HEADER_LEN) {
+                } else if (type == Protocol.TYPE_DESK_ALERT && decrypted.payloadLen >= 1) {
                     handleDeskAlertPayload(decrypted.payload, 0, decrypted.payloadLen);
-                } else if (type == Protocol.TYPE_ACOUSTIC_CMD && decrypted.payloadLen >= Protocol.ACOUSTIC_CMD_PAYLOAD_LEN) {
+                } else if (type == Protocol.TYPE_ACOUSTIC_CMD && decrypted.payloadLen >= 1) {
                     handleAcousticCmdPayload(decrypted.payload, 0, decrypted.payloadLen, false);
                 } else if (type == Protocol.TYPE_HEARTBEAT) {
                     if (nowMs - lastSpkAudioMs > SPK_VIS_STALE_MS) {
                         lastSpkVis = 0f;
                     }
+                } else if (!Protocol.isKnownPcToWatchType(type & 0xFF)) {
+                    reportVersionIncompatibleOnce(type & 0xFF, -1);
                 }
             } catch (SocketTimeoutException ignored) {
             } catch (IOException e) {
@@ -4008,7 +4031,11 @@ public class AudioBridgeService extends Service {
     }
 
     private void notifyConnected(boolean conn) {
+        boolean wasConnected = this.connected;
         this.connected = conn;
+        if (!conn || !wasConnected) {
+            clearVersionIncompatibleState();
+        }
         BridgeCallback cb = callback;
         if (cb != null) cb.onConnectionChanged(conn);
         refreshForegroundNotification();
@@ -4136,6 +4163,33 @@ public class AudioBridgeService extends Service {
         BridgeCallback cb = callback;
         if (cb != null) {
             cb.onWifiKeyMismatchHint(active);
+        }
+    }
+
+    void reportVersionIncompatibleOnce(int packetType, int actualVersion) {
+        if (this.versionIncompatibleActive) {
+            return;
+        }
+        this.versionIncompatibleActive = true;
+        this.versionIncompatiblePacketType = packetType;
+        this.versionIncompatibleActualVersion = actualVersion;
+        Log.w(TAG, "Protocol version mismatch: packetType=" + packetType + " actualVersion=" + actualVersion);
+        BridgeCallback cb = callback;
+        if (cb != null) {
+            cb.onVersionCompatibilityChanged(true, packetType, actualVersion);
+        }
+    }
+
+    void clearVersionIncompatibleState() {
+        boolean wasActive = this.versionIncompatibleActive;
+        this.versionIncompatibleActive = false;
+        this.versionIncompatiblePacketType = 0;
+        this.versionIncompatibleActualVersion = 0;
+        if (wasActive) {
+            BridgeCallback cb = callback;
+            if (cb != null) {
+                cb.onVersionCompatibilityChanged(false, 0, 0);
+            }
         }
     }
 
@@ -4525,18 +4579,27 @@ public class AudioBridgeService extends Service {
         return Math.min(1.0f, (float) Math.sqrt(sumSq / samples) * 3.0f);
     }
 
-    private void handleDeskAlertPayload(byte[] data, int offset, int len) {
-        Protocol.DeskAlertPayload alert = Protocol.parseDeskAlertPayload(data, offset, len);
-        if (alert == null) return;
+    void handleDeskAlertPayload(byte[] data, int offset, int len) {
+        Protocol.DeskAlertParseResult res = Protocol.parseDeskAlertPayloadDetailed(data, offset, len);
+        if (res.isVersionMismatch()) {
+            reportVersionIncompatibleOnce(Protocol.TYPE_DESK_ALERT, res.actualVersion);
+            return;
+        }
+        if (!res.isOk()) return;
         BridgeCallback cb = callback;
         if (cb != null) {
-            cb.onDeskAlert(alert.kind, alert.label);
+            cb.onDeskAlert(res.payload.kind, res.payload.label);
         }
     }
 
     void handleAcousticCmdPayload(byte[] data, int offset, int len, boolean usb48kSession) {
-        Protocol.AcousticCmdPayload cmd = Protocol.parseAcousticCmdPayload(data, offset, len);
-        if (cmd == null) return;
+        Protocol.AcousticCmdParseResult res = Protocol.parseAcousticCmdPayloadDetailed(data, offset, len);
+        if (res.isVersionMismatch()) {
+            reportVersionIncompatibleOnce(Protocol.TYPE_ACOUSTIC_CMD, res.actualVersion);
+            return;
+        }
+        if (!res.isOk()) return;
+        Protocol.AcousticCmdPayload cmd = res.payload;
         if (cmd.cmd == Protocol.ACOUSTIC_CMD_SET_DOOR_SENTINEL) {
             boolean enable = (cmd.arg0 != 0);
             doorSentinelEnabled = enable;

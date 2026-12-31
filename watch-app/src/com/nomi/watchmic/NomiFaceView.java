@@ -146,6 +146,7 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
     private volatile boolean hudShowBar = false;
     private volatile long hudStartTime = 0L;
     private volatile long hudExpireTime = 0L;
+    private volatile boolean versionMismatchActive = false;
     private volatile long deskAlertUntilMs;
 
     // Contextual bottom gesture hint (single-tap or one-time onboarding after wave-hello)
@@ -443,6 +444,17 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
         }
     }
 
+    public void setVersionMismatchActive(boolean active) {
+        if (this.versionMismatchActive != active) {
+            this.versionMismatchActive = active;
+            wakeUp();
+        }
+    }
+
+    public boolean isVersionMismatchActive() {
+        return versionMismatchActive;
+    }
+
     public void setLocalIp(String ip) {
         String normalized = (ip != null) ? ip : "";
         if (!normalized.equals(this.localIp)) {
@@ -459,6 +471,9 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
     public void setConnected(boolean connected) {
         if (this.connected != connected) {
             this.connected = connected;
+            if (!connected) {
+                this.versionMismatchActive = false;
+            }
             if (connected) {
                 // Friendly NIO NOMI wave-hello gesture on connection
                 waveHelloEndMs = SystemClock.uptimeMillis() + WAVE_HELLO_DURATION_MS;
@@ -1284,6 +1299,20 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
                     textPaint.setTextSize(hintSize);
                     canvas.drawText(waitingText, hintX, hintY, textPaint);
                 }
+            } else if (versionMismatchActive) {
+                String mismatchText = WatchStrings.versionMismatchHint();
+                float mSize = Math.min(gestureHintTextSizePx, h * 0.068f);
+                textPaint.setTextSize(mSize);
+                float maxHintWidth = roundScreen ? (w * 0.72f) : (w * 0.90f);
+                float measuredW = textPaint.measureText(mismatchText);
+                if (measuredW > maxHintWidth && measuredW > 0f) {
+                    mSize *= (maxHintWidth / measuredW);
+                    textPaint.setTextSize(mSize);
+                }
+                float mY = computeBottomTextBaselineY(
+                        w, h, roundScreen, chinInsetPx, squareBottomMarginPx, mSize);
+                textPaint.setAlpha(185);
+                canvas.drawText(mismatchText, w * 0.5f, mY, textPaint);
             }
         }
     }

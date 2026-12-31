@@ -501,6 +501,22 @@ public final class WatchStrings {
         return isZh(lang) ? "停止" : "Stop";
     }
 
+    public static String versionMismatchBanner() {
+        return versionMismatchBanner(activeLang);
+    }
+
+    public static String versionMismatchBanner(Lang lang) {
+        return isZh(lang) ? "请同步更新 PC 端" : "Update PC App";
+    }
+
+    public static String versionMismatchHint() {
+        return versionMismatchHint(activeLang);
+    }
+
+    public static String versionMismatchHint(Lang lang) {
+        return isZh(lang) ? "PC 版本不匹配 · 部分功能降级" : "PC version mismatch · Limited";
+    }
+
     // ==================== RecoveryOverlayView & BridgeError ====================
 
     public static String recoveryBackBtn() {

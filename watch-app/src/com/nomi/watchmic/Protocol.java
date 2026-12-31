@@ -75,6 +75,8 @@ public final class Protocol {
 
     public static final byte TELEMETRY_VERSION = 0x01;
     public static final int TELEMETRY_PAYLOAD_LEN = 24;
+    public static final int MIN_COMPATIBLE_WATCH_VERSION_CODE = 8; // v1.8.0 extension protocol baseline
+    public static final int EXPECTED_WATCH_VERSION_CODE = 9;       // v1.8.1 current companion target
     public static final int TELEMETRY_FLAG_MUTED = 0x01;
     public static final int TELEMETRY_FLAG_DUPLEX = 0x02;
     public static final int TELEMETRY_FLAG_LOW_LATENCY_TRACK = 0x04;
@@ -239,6 +241,21 @@ public final class Protocol {
         return DOOR_EVENT_PAYLOAD_LEN;
     }
 
+    public enum PayloadParseError {
+        NONE,
+        MALFORMED,
+        VERSION_MISMATCH
+    }
+
+    public static boolean isKnownPcToWatchType(int type) {
+        return type == TYPE_SPK_AUDIO
+                || type == TYPE_CTRL
+                || type == TYPE_HEARTBEAT
+                || type == TYPE_KEY_SYNC
+                || type == TYPE_DESK_ALERT
+                || type == TYPE_ACOUSTIC_CMD;
+    }
+
     public static final class DeskAlertPayload {
         public final int kind;
         public final String label;
@@ -249,24 +266,53 @@ public final class Protocol {
         }
     }
 
+    public static final class DeskAlertParseResult {
+        public final DeskAlertPayload payload;
+        public final PayloadParseError error;
+        public final int actualVersion;
+        public final int expectedVersion;
+
+        public DeskAlertParseResult(
+                DeskAlertPayload payload, PayloadParseError error, int actualVersion, int expectedVersion) {
+            this.payload = payload;
+            this.error = error;
+            this.actualVersion = actualVersion;
+            this.expectedVersion = expectedVersion;
+        }
+
+        public boolean isOk() {
+            return error == PayloadParseError.NONE && payload != null;
+        }
+
+        public boolean isVersionMismatch() {
+            return error == PayloadParseError.VERSION_MISMATCH;
+        }
+    }
+
     /**
-     * Parses a PC -> Watch TYPE_DESK_ALERT payload:
+     * Parses a PC -> Watch TYPE_DESK_ALERT payload while distinguishing protocol version byte
+     * mismatch from malformed/truncated payloads:
      *   [0] version (0x01), [1] kind (1..4), [2] labelLen (0..64), [3..] UTF-8 text.
      */
-    public static DeskAlertPayload parseDeskAlertPayload(byte[] data, int offset, int len) {
-        if (data == null || offset < 0 || len < DESK_ALERT_HEADER_LEN || offset + len > data.length) {
-            return null;
+    public static DeskAlertParseResult parseDeskAlertPayloadDetailed(byte[] data, int offset, int len) {
+        if (data == null || offset < 0 || len < 1 || offset + len > data.length) {
+            return new DeskAlertParseResult(null, PayloadParseError.MALFORMED, -1, DESK_ALERT_VERSION & 0xFF);
         }
-        if (data[offset] != DESK_ALERT_VERSION) {
-            return null;
+        int version = data[offset] & 0xFF;
+        if (version != (DESK_ALERT_VERSION & 0xFF)) {
+            return new DeskAlertParseResult(
+                    null, PayloadParseError.VERSION_MISMATCH, version, DESK_ALERT_VERSION & 0xFF);
+        }
+        if (len < DESK_ALERT_HEADER_LEN) {
+            return new DeskAlertParseResult(null, PayloadParseError.MALFORMED, version, DESK_ALERT_VERSION & 0xFF);
         }
         int kind = data[offset + 1] & 0xFF;
         if (kind < DESK_ALERT_SUCCESS || kind > DESK_ALERT_DOOR) {
-            return null;
+            return new DeskAlertParseResult(null, PayloadParseError.MALFORMED, version, DESK_ALERT_VERSION & 0xFF);
         }
         int labelLen = data[offset + 2] & 0xFF;
         if (labelLen > DESK_ALERT_MAX_LABEL_BYTES || DESK_ALERT_HEADER_LEN + labelLen > len) {
-            return null;
+            return new DeskAlertParseResult(null, PayloadParseError.MALFORMED, version, DESK_ALERT_VERSION & 0xFF);
         }
         String raw = new String(
                 data, offset + DESK_ALERT_HEADER_LEN, labelLen, java.nio.charset.StandardCharsets.UTF_8);
@@ -279,7 +325,19 @@ public final class Protocol {
                 clean.append(' ');
             }
         }
-        return new DeskAlertPayload(kind, clean.toString().trim());
+        return new DeskAlertParseResult(
+                new DeskAlertPayload(kind, clean.toString().trim()),
+                PayloadParseError.NONE,
+                version,
+                DESK_ALERT_VERSION & 0xFF);
+    }
+
+    /**
+     * Parses a PC -> Watch TYPE_DESK_ALERT payload:
+     *   [0] version (0x01), [1] kind (1..4), [2] labelLen (0..64), [3..] UTF-8 text.
+     */
+    public static DeskAlertPayload parseDeskAlertPayload(byte[] data, int offset, int len) {
+        return parseDeskAlertPayloadDetailed(data, offset, len).payload;
     }
 
     public static final class AcousticCmdPayload {
@@ -294,17 +352,53 @@ public final class Protocol {
         }
     }
 
-    public static AcousticCmdPayload parseAcousticCmdPayload(byte[] data, int offset, int len) {
-        if (data == null || offset < 0 || len < ACOUSTIC_CMD_PAYLOAD_LEN || offset + len > data.length) {
-            return null;
+    public static final class AcousticCmdParseResult {
+        public final AcousticCmdPayload payload;
+        public final PayloadParseError error;
+        public final int actualVersion;
+        public final int expectedVersion;
+
+        public AcousticCmdParseResult(
+                AcousticCmdPayload payload, PayloadParseError error, int actualVersion, int expectedVersion) {
+            this.payload = payload;
+            this.error = error;
+            this.actualVersion = actualVersion;
+            this.expectedVersion = expectedVersion;
         }
-        if (data[offset] != ACOUSTIC_CMD_VERSION) {
-            return null;
+
+        public boolean isOk() {
+            return error == PayloadParseError.NONE && payload != null;
+        }
+
+        public boolean isVersionMismatch() {
+            return error == PayloadParseError.VERSION_MISMATCH;
+        }
+    }
+
+    public static AcousticCmdParseResult parseAcousticCmdPayloadDetailed(byte[] data, int offset, int len) {
+        if (data == null || offset < 0 || len < 1 || offset + len > data.length) {
+            return new AcousticCmdParseResult(null, PayloadParseError.MALFORMED, -1, ACOUSTIC_CMD_VERSION & 0xFF);
+        }
+        int version = data[offset] & 0xFF;
+        if (version != (ACOUSTIC_CMD_VERSION & 0xFF)) {
+            return new AcousticCmdParseResult(
+                    null, PayloadParseError.VERSION_MISMATCH, version, ACOUSTIC_CMD_VERSION & 0xFF);
+        }
+        if (len < ACOUSTIC_CMD_PAYLOAD_LEN) {
+            return new AcousticCmdParseResult(null, PayloadParseError.MALFORMED, version, ACOUSTIC_CMD_VERSION & 0xFF);
         }
         int cmd = data[offset + 1] & 0xFF;
         int arg0 = data[offset + 2] & 0xFF;
         int arg1 = data[offset + 3] & 0xFF;
-        return new AcousticCmdPayload(cmd, arg0, arg1);
+        return new AcousticCmdParseResult(
+                new AcousticCmdPayload(cmd, arg0, arg1),
+                PayloadParseError.NONE,
+                version,
+                ACOUSTIC_CMD_VERSION & 0xFF);
+    }
+
+    public static AcousticCmdPayload parseAcousticCmdPayload(byte[] data, int offset, int len) {
+        return parseAcousticCmdPayloadDetailed(data, offset, len).payload;
     }
 
     public static int encodeAcousticCmdPayload(byte[] dst, int offset, int cmd, int arg0, int arg1) {

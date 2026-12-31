@@ -27,6 +27,9 @@ struct SetupBannerState {
     bool needAdb = false;
     bool needWatchApp = false;
     bool needBtPairing = false;
+    bool needVersionCompat = false;
+    WatchVersionCompatibility versionCompat = WatchVersionCompatibility::Compatible;
+    bool canOneClickUpdateWatch = false;
     int missingCount = 0;
     bool visible = false;
     bool collapsed = false;
@@ -46,11 +49,12 @@ inline bool modeRequiresBtPairing(ModePref mode) {
     return mode == ModePref::Bluetooth;
 }
 
-inline SetupBannerState computeSetupBannerState(ModePref mode, bool vbCableFound, bool adbMissing,
-                                                bool collapsed = false,
-                                                VbCableHealthStatus vbHealth = VbCableHealthStatus::Healthy,
-                                                bool watchAppMissing = false, bool outputNotDefaultCapture = false,
-                                                bool btPairingMissing = false) {
+inline SetupBannerState
+computeSetupBannerState(ModePref mode, bool vbCableFound, bool adbMissing, bool collapsed = false,
+                        VbCableHealthStatus vbHealth = VbCableHealthStatus::Healthy, bool watchAppMissing = false,
+                        bool outputNotDefaultCapture = false, bool btPairingMissing = false,
+                        WatchVersionCompatibility versionCompat = WatchVersionCompatibility::Compatible,
+                        bool canOneClickUpdateWatch = false) {
     SetupBannerState st;
     if (vbHealth == VbCableHealthStatus::InputDisabled) {
         st.needSoundSettings = true;
@@ -83,8 +87,15 @@ inline SetupBannerState computeSetupBannerState(ModePref mode, bool vbCableFound
     st.needAdb = adbMissing && modeRequiresAdb(mode);
     st.needWatchApp = watchAppMissing && !adbMissing && modeRequiresAdb(mode);
     st.needBtPairing = btPairingMissing && modeRequiresBtPairing(mode);
-    st.missingCount =
-        (st.hasVbCableRow() ? 1 : 0) + (st.needAdb ? 1 : 0) + (st.needWatchApp ? 1 : 0) + (st.needBtPairing ? 1 : 0);
+    if (!st.needWatchApp && isVersionIncompatible(versionCompat)) {
+        st.needVersionCompat = true;
+        st.versionCompat = versionCompat;
+        st.canOneClickUpdateWatch =
+            canOneClickUpdateWatch && (versionCompat == WatchVersionCompatibility::WatchTooOld ||
+                                       versionCompat == WatchVersionCompatibility::ExtensionVersionMismatch);
+    }
+    st.missingCount = (st.hasVbCableRow() ? 1 : 0) + (st.needAdb ? 1 : 0) + (st.needWatchApp ? 1 : 0) +
+                      (st.needBtPairing ? 1 : 0) + (st.needVersionCompat ? 1 : 0);
     st.visible = (st.missingCount > 0);
     if (st.visible) {
         st.collapsed = collapsed;

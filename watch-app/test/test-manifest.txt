@@ -40,6 +40,7 @@ StartupStorageOffloadTest
 StreamControlReaderTest
 DesktopCaptureRecoveryTest
 WifiDuplexRecoveryTest
+VersionCompatibilityTest
 
 [ui_sources]
 src/com/nomi/watchmic/WatchStrings.java

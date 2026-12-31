@@ -1422,14 +1422,23 @@ public:
             st.wifiError = wifiError_;
             in.wifiError = wifiError_;
             const bool usbReadyForAppCheck = st.adbReachable && in.hasUsbDevice && !in.usbConnected;
+            const bool usbReadyForAppInstall = st.adbReachable && in.hasUsbDevice;
             st.watchAppMissing = usbReadyForAppCheck && (watchAppState_ == WatchAppState::Missing) &&
                                  !resolveApkInstallTarget(usbDevices_, usbTargetSerial_).empty();
-            st.watchAppInstallError = (usbReadyForAppCheck && watchAppInstallErrorId_ != StrId::Count)
+            st.watchAppInstallError = (usbReadyForAppInstall && watchAppInstallErrorId_ != StrId::Count)
                                           ? std::wstring(tr(watchAppInstallErrorId_))
                                           : L"";
         }
+        {
+            std::lock_guard<std::mutex> lk(telemetryMtx_);
+            st.watchVersionCode = versionCompat_.watchVersionCode();
+            st.watchVersionKnown = versionCompat_.watchVersionKnown();
+            st.watchVersionCompat = versionCompat_.compatibility();
+            st.incompatibleExtensionPackets = versionCompat_.incompatibleExtensionPackets();
+        }
         in.watchAppMissing = st.watchAppMissing;
         in.watchAppInstalling = st.watchAppInstalling;
+        in.watchVersionCompat = st.watchVersionCompat;
         {
             std::lock_guard<std::mutex> lk(cfgMtx_);
             in.btMacStr = btMacStr_;
@@ -1818,6 +1827,10 @@ private:
         if (!isAnyTransportConnected()) {
             muted_.store(false);
             battery_.store(-1);
+            {
+                std::lock_guard<std::mutex> lk(telemetryMtx_);
+                versionCompat_.reset();
+            }
             std::lock_guard<std::mutex> lk(sensorLiveMtx_);
             watchSensorLive_ = SensorLivePacket{};
             sensorLiveSeq_.fetch_add(1, std::memory_order_release);
@@ -2275,6 +2288,10 @@ private:
             }
         }
         if (probed == WatchAppState::Installed) {
+            {
+                std::lock_guard<std::mutex> lk(telemetryMtx_);
+                versionCompat_.reset();
+            }
             diag_.record(DiagSeverity::Info, L"USB", L"WATCH_APP_INSTALLED", L"serial=" + wSerial);
             usbKick_.fetch_add(1, std::memory_order_acq_rel);
             notifyUsbWake();
@@ -3719,7 +3736,7 @@ private:
             if (parseWatchTelemetryPayload(payload, payloadBytes, snap)) {
                 recordWatchTelemetrySnapshot(snap);
             }
-        } else if (type == TYPE_PRESENCE_WAKE && payload && payloadBytes >= PRESENCE_WAKE_PAYLOAD_LEN) {
+        } else if (type == TYPE_PRESENCE_WAKE) {
             PresenceWakeEvent ev{};
             if (parsePresenceWakePayload(payload, payloadBytes, ev)) {
                 std::function<void(const PresenceWakeEvent&)> cb;
@@ -3730,8 +3747,10 @@ private:
                 if (cb) {
                     cb(ev);
                 }
+            } else {
+                recordIncompatibleExtensionPacket(type, payload, payloadBytes);
             }
-        } else if (type == TYPE_DOOR_EVENT && payload && payloadBytes >= DOOR_EVENT_PAYLOAD_LEN) {
+        } else if (type == TYPE_DOOR_EVENT) {
             DoorPressureEvent ev{};
             if (parseDoorEventPayload(payload, payloadBytes, ev)) {
                 std::function<void(const DoorPressureEvent&)> cb;
@@ -3742,8 +3761,10 @@ private:
                 if (cb) {
                     cb(ev);
                 }
+            } else {
+                recordIncompatibleExtensionPacket(type, payload, payloadBytes);
             }
-        } else if (type == TYPE_SENSOR_LIVE && payload && payloadBytes >= SENSOR_LIVE_PAYLOAD_LEN) {
+        } else if (type == TYPE_SENSOR_LIVE) {
             SensorLivePacket pkt{};
             if (parseSensorLivePayload(payload, payloadBytes, pkt)) {
                 {
@@ -3751,19 +3772,25 @@ private:
                     watchSensorLive_ = pkt;
                 }
                 sensorLiveSeq_.fetch_add(1, std::memory_order_release);
+            } else {
+                recordIncompatibleExtensionPacket(type, payload, payloadBytes);
             }
-        } else if (type == TYPE_ACOUSTIC_CMD && payload && payloadBytes >= ACOUSTIC_CMD_PAYLOAD_LEN) {
+        } else if (type == TYPE_ACOUSTIC_CMD) {
             AcousticCmdPacket cmd{};
-            if (parseAcousticCmdPayload(payload, payloadBytes, cmd) && cmd.cmd == ACOUSTIC_CMD_CANCEL_RIR_SWEEP) {
-                RoomCalibrationFailure reason = RoomCalibrationFailure::Canceled;
-                if (cmd.arg0 == ACOUSTIC_CANCEL_REASON_MIC_MUTED) {
-                    reason = RoomCalibrationFailure::WatchMuted;
-                } else if (cmd.arg0 == ACOUSTIC_CANCEL_REASON_SPEAKER_MUTED) {
-                    reason = RoomCalibrationFailure::WatchSpeakerMuted;
-                } else if (cmd.arg0 == ACOUSTIC_CANCEL_REASON_NOT_USB) {
-                    reason = RoomCalibrationFailure::NotUsb;
+            if (parseAcousticCmdPayload(payload, payloadBytes, cmd)) {
+                if (cmd.cmd == ACOUSTIC_CMD_CANCEL_RIR_SWEEP) {
+                    RoomCalibrationFailure reason = RoomCalibrationFailure::Canceled;
+                    if (cmd.arg0 == ACOUSTIC_CANCEL_REASON_MIC_MUTED) {
+                        reason = RoomCalibrationFailure::WatchMuted;
+                    } else if (cmd.arg0 == ACOUSTIC_CANCEL_REASON_SPEAKER_MUTED) {
+                        reason = RoomCalibrationFailure::WatchSpeakerMuted;
+                    } else if (cmd.arg0 == ACOUSTIC_CANCEL_REASON_NOT_USB) {
+                        reason = RoomCalibrationFailure::NotUsb;
+                    }
+                    audio_.cancelRoomSweepCalibration(reason, true);
                 }
-                audio_.cancelRoomSweepCalibration(reason, true);
+            } else {
+                recordIncompatibleExtensionPacket(type, payload, payloadBytes);
             }
         }
     }
@@ -4595,6 +4622,7 @@ private:
         sessionPresenceDisplayWakes_ = 0;
         sessionWatchTelemetryReceived_ = false;
         sessionLatestWatchTelemetry_ = WatchTelemetrySnapshot{};
+        versionCompat_.reset();
         sessionDiagStartSeq_ = lastSeq;
     }
 
@@ -4610,9 +4638,42 @@ private:
     }
 
     void recordWatchTelemetrySnapshot(const WatchTelemetrySnapshot& snap) {
-        std::lock_guard<std::mutex> lk(telemetryMtx_);
-        sessionLatestWatchTelemetry_ = snap;
-        sessionWatchTelemetryReceived_ = true;
+        WatchVersionCompatObservation obs;
+        {
+            std::lock_guard<std::mutex> lk(telemetryMtx_);
+            sessionLatestWatchTelemetry_ = snap;
+            sessionWatchTelemetryReceived_ = true;
+            obs = versionCompat_.observeTelemetryVersion(snap.watchVersionCode);
+        }
+        if (obs.newlyReported) {
+            const wchar_t* code =
+                (obs.compat == WatchVersionCompatibility::PcTooOld) ? L"PC_VERSION_TOO_OLD" : L"WATCH_VERSION_TOO_OLD";
+            const std::wstring detail = L"watchVersionCode=" + std::to_wstring(snap.watchVersionCode) + L" min=" +
+                                        std::to_wstring(MIN_COMPATIBLE_WATCH_VERSION_CODE) + L" expected=" +
+                                        std::to_wstring(EXPECTED_WATCH_VERSION_CODE);
+            diag_.record(DiagSeverity::Warn, L"PROTO", code, detail);
+        }
+        if (obs.stateChanged) {
+            notifyStateChanged();
+        }
+    }
+
+    void recordIncompatibleExtensionPacket(uint8_t type, const uint8_t* payload, size_t payloadBytes) {
+        WatchVersionCompatObservation obs;
+        {
+            std::lock_guard<std::mutex> lk(telemetryMtx_);
+            obs = versionCompat_.observeIncompatibleExtensionPacket();
+        }
+        if (obs.newlyReported) {
+            const uint32_t verByte = (payload && payloadBytes > 0) ? static_cast<uint32_t>(payload[0]) : 0xFFFFu;
+            const std::wstring detail = L"type=" + std::to_wstring(type) + L" ver=" +
+                                        (verByte <= 0xFFu ? std::to_wstring(verByte) : std::wstring(L"none")) +
+                                        L" len=" + std::to_wstring(payloadBytes);
+            diag_.record(DiagSeverity::Warn, L"PROTO", L"EXT_PROTO_VERSION_MISMATCH", detail);
+        }
+        if (obs.stateChanged) {
+            notifyStateChanged();
+        }
     }
 
     void finishTelemetrySession(ActiveTransport transport, bool expectedDisconnect, uint64_t sessionGen) {
@@ -4686,6 +4747,7 @@ private:
     uint32_t sessionPresenceDisplayWakes_ = 0;
     bool sessionWatchTelemetryReceived_ = false;
     WatchTelemetrySnapshot sessionLatestWatchTelemetry_{};
+    WatchVersionCompatibilityTracker versionCompat_;
     uint64_t sessionDiagStartSeq_ = 0;
     std::atomic<uint32_t> telemetryFrameCounter_{0};
     std::atomic<bool> presenceWakeEnabled_{true};

@@ -78,6 +78,8 @@ constexpr uint8_t SENSOR_LIVE_PAUSED_ON_WATCH = 0x20;
 
 constexpr uint8_t TELEMETRY_VERSION = 0x01;
 constexpr size_t TELEMETRY_PAYLOAD_LEN = 24;
+constexpr uint16_t MIN_COMPATIBLE_WATCH_VERSION_CODE = 8; // v1.8.0 extension protocol baseline
+constexpr uint16_t EXPECTED_WATCH_VERSION_CODE = 9;       // v1.8.1 current companion target
 constexpr uint8_t TELEMETRY_FLAG_MUTED = 0x01;
 constexpr uint8_t TELEMETRY_FLAG_DUPLEX = 0x02;
 constexpr uint8_t TELEMETRY_FLAG_LOW_LATENCY_TRACK = 0x04;
@@ -383,6 +385,98 @@ struct WifiKeyOpStatus {
     bool operator==(const WifiKeyOpStatus& other) const = default;
 };
 
+enum class WatchVersionCompatibility : uint8_t {
+    Compatible = 0,
+    WatchTooOld = 1,
+    PcTooOld = 2,
+    ExtensionVersionMismatch = 3,
+};
+
+inline WatchVersionCompatibility evaluateWatchVersionCompatibility(uint16_t watchVersionCode) {
+    if (watchVersionCode == 0u || watchVersionCode < MIN_COMPATIBLE_WATCH_VERSION_CODE) {
+        return WatchVersionCompatibility::WatchTooOld;
+    }
+    if (watchVersionCode > EXPECTED_WATCH_VERSION_CODE) {
+        return WatchVersionCompatibility::PcTooOld;
+    }
+    return WatchVersionCompatibility::Compatible;
+}
+
+inline bool isVersionIncompatible(WatchVersionCompatibility compat) {
+    return compat != WatchVersionCompatibility::Compatible;
+}
+
+struct WatchVersionCompatObservation {
+    WatchVersionCompatibility compat = WatchVersionCompatibility::Compatible;
+    bool newlyReported = false;
+    bool stateChanged = false;
+};
+
+class WatchVersionCompatibilityTracker {
+public:
+    void reset() {
+        watchVersionCode_ = 0;
+        watchVersionKnown_ = false;
+        compat_ = WatchVersionCompatibility::Compatible;
+        incompatibleExtensionPackets_ = 0;
+        telemetryMismatchReported_ = false;
+        extensionMismatchReported_ = false;
+    }
+
+    WatchVersionCompatObservation observeTelemetryVersion(uint16_t versionCode) {
+        WatchVersionCompatObservation obs;
+        const WatchVersionCompatibility prevCompat = compat_;
+        const bool prevKnown = watchVersionKnown_;
+        const uint16_t prevCode = watchVersionCode_;
+
+        watchVersionKnown_ = true;
+        watchVersionCode_ = versionCode;
+        const WatchVersionCompatibility eval = evaluateWatchVersionCompatibility(versionCode);
+        if (eval == WatchVersionCompatibility::WatchTooOld || eval == WatchVersionCompatibility::PcTooOld) {
+            compat_ = eval;
+            if (!telemetryMismatchReported_) {
+                telemetryMismatchReported_ = true;
+                obs.newlyReported = true;
+            }
+        } else if (incompatibleExtensionPackets_ == 0u) {
+            compat_ = WatchVersionCompatibility::Compatible;
+        }
+        obs.compat = compat_;
+        obs.stateChanged =
+            (compat_ != prevCompat) || (watchVersionKnown_ != prevKnown) || (watchVersionCode_ != prevCode);
+        return obs;
+    }
+
+    WatchVersionCompatObservation observeIncompatibleExtensionPacket() {
+        WatchVersionCompatObservation obs;
+        const WatchVersionCompatibility prevCompat = compat_;
+        ++incompatibleExtensionPackets_;
+        if (compat_ == WatchVersionCompatibility::Compatible) {
+            compat_ = WatchVersionCompatibility::ExtensionVersionMismatch;
+        }
+        if (!extensionMismatchReported_) {
+            extensionMismatchReported_ = true;
+            obs.newlyReported = true;
+        }
+        obs.compat = compat_;
+        obs.stateChanged = (compat_ != prevCompat) || obs.newlyReported;
+        return obs;
+    }
+
+    uint16_t watchVersionCode() const noexcept { return watchVersionCode_; }
+    bool watchVersionKnown() const noexcept { return watchVersionKnown_; }
+    WatchVersionCompatibility compatibility() const noexcept { return compat_; }
+    uint32_t incompatibleExtensionPackets() const noexcept { return incompatibleExtensionPackets_; }
+
+private:
+    uint16_t watchVersionCode_ = 0;
+    bool watchVersionKnown_ = false;
+    WatchVersionCompatibility compat_ = WatchVersionCompatibility::Compatible;
+    uint32_t incompatibleExtensionPackets_ = 0;
+    bool telemetryMismatchReported_ = false;
+    bool extensionMismatchReported_ = false;
+};
+
 struct EngineStatus {
     bool connected = false;
     bool paused = false;
@@ -419,6 +513,10 @@ struct EngineStatus {
     bool watchAppMissing = false;
     bool watchAppInstalling = false;
     std::wstring watchAppInstallError;
+    uint16_t watchVersionCode = 0;
+    bool watchVersionKnown = false;
+    WatchVersionCompatibility watchVersionCompat = WatchVersionCompatibility::Compatible;
+    uint32_t incompatibleExtensionPackets = 0;
     bool outputPaused = false;
     bool localMonitorActive = false;
     bool localMonitorSuppressed = false;

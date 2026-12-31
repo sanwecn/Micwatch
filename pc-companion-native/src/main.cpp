@@ -120,6 +120,7 @@ enum ControlIds : int {
     ID_BTN_SETUP_SOUND_SETTINGS = 139,
     ID_BTN_SETUP_INSTALL_APK = 140,
     ID_BTN_SETUP_BT_SETTINGS = 152,
+    ID_BTN_SETUP_UPDATE_WATCH = 153,
     ID_HOTKEY_MUTE = 141,
     ID_BTN_MUTE_HOTKEY_APPLY = 142,
     ID_BTN_MUTE_HOTKEY_CLEAR = 143,
@@ -1129,6 +1130,7 @@ struct AppState {
     bool lastBannerUsbPresent = false;
     bool lastBannerWatchAppInstalling = false;
     std::wstring lastBannerWatchAppError;
+    nomi::WatchVersionCompatibility lastBannerVersionCompat = nomi::WatchVersionCompatibility::Compatible;
     nomi::WindowLayout currentLayout;
 
     // Controls metadata (for font & DPI updates)
@@ -1137,9 +1139,11 @@ struct AppState {
     // Setup banner buttons
     HWND btnSetupToggle = nullptr, btnSetupRecheck = nullptr, btnSetupVbCable = nullptr, btnSetupVbRepair = nullptr,
          btnSetupSoundSettings = nullptr, btnSetupAdb = nullptr, btnSetupWifi = nullptr, btnSetupInstallApk = nullptr,
-         btnSetupBtSettings = nullptr;
+         btnSetupBtSettings = nullptr, btnSetupUpdateWatch = nullptr;
     int lastBtnSetupInstallEnabled = -1;
     std::wstring lastBtnSetupInstallText;
+    int lastBtnSetupUpdateWatchEnabled = -1;
+    std::wstring lastBtnSetupUpdateWatchText;
     bool vbCableRepairInProgress = false;
     int lastBtnSetupVbRepairEnabled = -1;
     std::wstring lastBtnSetupVbRepairText;
@@ -2331,6 +2335,9 @@ nomi::LayoutWidthHints measureLayoutWidthHints(const AppState& app) {
     hints.btnSetupSoundSettingsW = smallBtnW(nomi::StrId::BannerSoundSettingsBtn);
     hints.btnSetupVbRepairW = smallBtnW(nomi::StrId::BannerVbRepairBtn);
     hints.btnSetupBtSettingsW = smallBtnW(nomi::StrId::BannerBtSettingsBtn);
+    hints.btnSetupUpdateWatchW = std::max(smallBtnW(nomi::StrId::BannerVersionUpdateBtn),
+                                          std::max(smallBtnW(nomi::StrId::BannerVersionUpdatingBtn),
+                                                   smallBtnW(nomi::StrId::BannerVersionRetryUpdateBtn)));
 
     hints.chkEchoW = radioOrCheckW(nomi::StrId::ChkEchoInterlock);
     hints.chkAutostartW = radioOrCheckW(nomi::StrId::ChkAutostart);
@@ -2371,9 +2378,13 @@ void applyAdaptiveLayout(AppState& app, bool force = false, const RECT* dpiSugge
         app.lastStatus.adbReachable && app.lastStatus.hasOnlineUsbDevice && app.lastStatus.watchAppMissing;
     const bool outputNotDefaultCapture = app.lastStatus.vbCableHealth.needsDefaultCaptureHint();
     const bool btPairingMissing = app.btDevices.empty() && !app.lastStatus.connected;
+    const bool canOneClickUpdateWatch =
+        app.lastStatus.adbReachable && app.lastStatus.hasOnlineUsbDevice &&
+        !nomi::resolveApkInstallTarget(app.lastStatus.usbDevices, nomi::wideToUtf8(app.config.usbSerial)).empty();
     const nomi::SetupBannerState expandedBanner = nomi::computeSetupBannerState(
         app.config.mode, app.lastStatus.vbcableFound, app.lastStatus.adbMissing, false,
-        app.lastStatus.vbCableHealth.status, watchAppMissingForBanner, outputNotDefaultCapture, btPairingMissing);
+        app.lastStatus.vbCableHealth.status, watchAppMissingForBanner, outputNotDefaultCapture, btPairingMissing,
+        app.lastStatus.watchVersionCompat, canOneClickUpdateWatch);
     if (!expandedBanner.visible) {
         app.bannerCollapseUserOverride = false;
         app.bannerCollapsed = false;
@@ -2384,12 +2395,14 @@ void applyAdaptiveLayout(AppState& app, bool force = false, const RECT* dpiSugge
     }
     const nomi::SetupBannerState nextBanner = nomi::computeSetupBannerState(
         app.config.mode, app.lastStatus.vbcableFound, app.lastStatus.adbMissing, app.bannerCollapsed,
-        app.lastStatus.vbCableHealth.status, watchAppMissingForBanner, outputNotDefaultCapture, btPairingMissing);
+        app.lastStatus.vbCableHealth.status, watchAppMissingForBanner, outputNotDefaultCapture, btPairingMissing,
+        app.lastStatus.watchVersionCompat, canOneClickUpdateWatch);
 
     bool usbPresentChanged = nextBanner.needAdb && (app.lastStatus.usbHardwarePresent != app.lastBannerUsbPresent);
-    bool watchAppBannerTextChanged =
-        nextBanner.needWatchApp && (app.lastStatus.watchAppInstalling != app.lastBannerWatchAppInstalling ||
-                                    app.lastStatus.watchAppInstallError != app.lastBannerWatchAppError);
+    bool watchAppBannerTextChanged = (nextBanner.needWatchApp || nextBanner.needVersionCompat) &&
+                                     (app.lastStatus.watchAppInstalling != app.lastBannerWatchAppInstalling ||
+                                      app.lastStatus.watchAppInstallError != app.lastBannerWatchAppError ||
+                                      app.lastStatus.watchVersionCompat != app.lastBannerVersionCompat);
 
     if (!force && app.layoutInitialized && !dpiChanged && !langChanged && app.layoutMode == app.config.mode &&
         app.layoutDuplexActive == duplex && app.layoutMonitorEnabled == monitorEnabled &&
@@ -2400,6 +2413,7 @@ void applyAdaptiveLayout(AppState& app, bool force = false, const RECT* dpiSugge
             app.lastBannerUsbPresent = app.lastStatus.usbHardwarePresent;
             app.lastBannerWatchAppInstalling = app.lastStatus.watchAppInstalling;
             app.lastBannerWatchAppError = app.lastStatus.watchAppInstallError;
+            app.lastBannerVersionCompat = app.lastStatus.watchVersionCompat;
             RECT rBanner{scaleDpi(14, app.dpi), scaleDpi(app.currentLayout.bannerTop, app.dpi),
                          scaleDpi(nomi::kClientWidth - 14, app.dpi),
                          scaleDpi(app.currentLayout.bannerTop + app.currentLayout.bannerHeight, app.dpi)};
@@ -2426,6 +2440,7 @@ void applyAdaptiveLayout(AppState& app, bool force = false, const RECT* dpiSugge
     app.lastBannerUsbPresent = app.lastStatus.usbHardwarePresent;
     app.lastBannerWatchAppInstalling = app.lastStatus.watchAppInstalling;
     app.lastBannerWatchAppError = app.lastStatus.watchAppInstallError;
+    app.lastBannerVersionCompat = app.lastStatus.watchVersionCompat;
     app.currentLayout = layout;
     app.headerCache.backbufferValid = false;
     app.headerDirty.reset();
@@ -2466,6 +2481,9 @@ void applyAdaptiveLayout(AppState& app, bool force = false, const RECT* dpiSugge
         }
         if (!layout.showBannerBtPairing) {
             hidingFocused = hidingFocused || isWindowOrChildFocused(app.btnSetupBtSettings, focused);
+        }
+        if (!layout.showBannerUpdateWatchBtn) {
+            hidingFocused = hidingFocused || isWindowOrChildFocused(app.btnSetupUpdateWatch, focused);
         }
         if (!layout.showUsb) {
             hidingFocused = hidingFocused || isWindowOrChildFocused(app.cbUsb, focused) ||
@@ -2560,6 +2578,7 @@ void applyAdaptiveLayout(AppState& app, bool force = false, const RECT* dpiSugge
     place(app.btnSetupWifi, layout.btnSetupWifi, layout.showBannerAdb);
     place(app.btnSetupInstallApk, layout.btnSetupInstallApk, layout.showBannerWatchApp);
     place(app.btnSetupBtSettings, layout.btnSetupBtSettings, layout.showBannerBtPairing);
+    place(app.btnSetupUpdateWatch, layout.btnSetupUpdateWatch, layout.showBannerUpdateWatchBtn);
 
     place(app.lblModeTitle, layout.lblModeTitle, true);
     place(app.lblLanguage, layout.lblLanguage, true);
@@ -2893,6 +2912,21 @@ void syncUiFromStatus(AppState& app, bool invalidateIfVisible) {
         if (app.lastBtnSetupInstallText != wantText) {
             app.lastBtnSetupInstallText = wantText;
             SetWindowTextW(app.btnSetupInstallApk, wantText.c_str());
+        }
+    }
+    if (app.btnSetupUpdateWatch) {
+        const int wantEnabled = st.watchAppInstalling ? 0 : 1;
+        if (app.lastBtnSetupUpdateWatchEnabled != wantEnabled) {
+            app.lastBtnSetupUpdateWatchEnabled = wantEnabled;
+            EnableWindow(app.btnSetupUpdateWatch, st.watchAppInstalling ? FALSE : TRUE);
+        }
+        const std::wstring wantText = nomi::tr(st.watchAppInstalling ? nomi::StrId::BannerVersionUpdatingBtn
+                                                                     : (!st.watchAppInstallError.empty()
+                                                                            ? nomi::StrId::BannerVersionRetryUpdateBtn
+                                                                            : nomi::StrId::BannerVersionUpdateBtn));
+        if (app.lastBtnSetupUpdateWatchText != wantText) {
+            app.lastBtnSetupUpdateWatchText = wantText;
+            SetWindowTextW(app.btnSetupUpdateWatch, wantText.c_str());
         }
     }
 
@@ -4284,6 +4318,42 @@ void drawSetupBanner(HDC hdc, const RECT& rc, AppState& app) {
         rowY += rowH;
     }
 
+    if (app.bannerState.needVersionCompat) {
+        int maxTextXLogical = nomi::kClientWidth - 26;
+        if (app.currentLayout.showBannerUpdateWatchBtn && app.currentLayout.btnSetupUpdateWatch.w > 0) {
+            maxTextXLogical = app.currentLayout.btnSetupUpdateWatch.x - 6;
+        }
+        const int maxTextX = scaleDpi(std::max(120, maxTextXLogical), dpi);
+        const bool isUpdating = app.lastStatus.watchAppInstalling;
+        const bool hasInstallErr =
+            !isUpdating && !app.lastStatus.watchAppInstallError.empty() && app.bannerState.canOneClickUpdateWatch;
+        const wchar_t* highlight = nomi::tr(nomi::StrId::BannerVersionWatchTooOld);
+        const wchar_t* subText =
+            nomi::tr(app.bannerState.canOneClickUpdateWatch ? nomi::StrId::BannerVersionWatchTooOldUsbDesc
+                                                            : nomi::StrId::BannerVersionWatchTooOldWifiDesc);
+        if (isUpdating) {
+            highlight = nomi::tr(nomi::StrId::BannerVersionUpdating);
+            subText = nomi::tr(nomi::StrId::BannerVersionUpdatingDesc);
+        } else if (app.bannerState.versionCompat == nomi::WatchVersionCompatibility::PcTooOld) {
+            highlight = nomi::tr(nomi::StrId::BannerVersionPcTooOld);
+            subText = nomi::tr(nomi::StrId::BannerVersionPcTooOldDesc);
+        } else if (app.bannerState.versionCompat == nomi::WatchVersionCompatibility::ExtensionVersionMismatch) {
+            highlight = nomi::tr(nomi::StrId::BannerVersionExtMismatch);
+            subText = nomi::tr(app.bannerState.canOneClickUpdateWatch ? nomi::StrId::BannerVersionExtMismatchUsbDesc
+                                                                      : nomi::StrId::BannerVersionExtMismatchWifiDesc);
+        }
+        if (hasInstallErr) {
+            subText = app.lastStatus.watchAppInstallError.c_str();
+        }
+        drawTaggedLine(left + scaleDpi(12, dpi), rowY + scaleDpi(6, dpi), maxTextX,
+                       nomi::tr(nomi::StrId::BannerVersionTitle), highlight, L"", theme.warn);
+        SelectObject(mem, app.hFontSmall);
+        SetTextColor(mem, static_cast<COLORREF>(hasInstallErr ? theme.err : theme.subText));
+        RECT rSub{left + scaleDpi(12, dpi), rowY + scaleDpi(25, dpi), maxTextX, rowY + scaleDpi(42, dpi)};
+        DrawTextW(mem, subText, -1, &rSub, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        rowY += rowH;
+    }
+
     BitBlt(hdc, 0, top, w, h, mem, 0, 0, SRCCOPY);
     if (oldFont && oldFont != HGDI_ERROR) SelectObject(mem, oldFont);
 }
@@ -4368,6 +4438,8 @@ void createUiControls(HWND hwnd, AppState& app) {
                                       WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON, FontKind::Small);
     app.btnSetupBtSettings = mkButton(ID_BTN_SETUP_BT_SETTINGS, nomi::tr(nomi::StrId::BannerBtSettingsBtn),
                                       WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON, FontKind::Small);
+    app.btnSetupUpdateWatch = mkButton(ID_BTN_SETUP_UPDATE_WATCH, nomi::tr(nomi::StrId::BannerVersionUpdateBtn),
+                                       WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON, FontKind::Small);
 
     // Mode Section + compact language selector
     app.lblModeTitle = mkLabel(nomi::tr(nomi::StrId::ModeSectionTitle), FontKind::Bold);
@@ -4716,6 +4788,7 @@ void applyLanguageChange(AppState& app, nomi::AppLanguage newLang) {
     app.lastBtnConnectText.clear();
     app.lastBtnMuteText.clear();
     app.lastBtnSetupInstallText.clear();
+    app.lastBtnSetupUpdateWatchText.clear();
     app.lastBtnSetupVbRepairText.clear();
     app.lastBannerWatchAppError.clear();
     app.lastWifiPairStatusText.clear();
@@ -5553,6 +5626,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 case ID_BTN_SETUP_ADB:
                 case ID_BTN_SETUP_WIFI:
                 case ID_BTN_SETUP_INSTALL_APK:
+                case ID_BTN_SETUP_UPDATE_WATCH:
                     if (cd->dwDrawStage == CDDS_PREPAINT) {
                         return drawCustomPushButton(*cd, *app, true, ButtonSurface::BannerBody);
                     }
@@ -6134,7 +6208,8 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             }
             break;
 
-        case ID_BTN_SETUP_INSTALL_APK: {
+        case ID_BTN_SETUP_INSTALL_APK:
+        case ID_BTN_SETUP_UPDATE_WATCH: {
             if (app->lastStatus.watchAppInstalling) {
                 break;
             }
