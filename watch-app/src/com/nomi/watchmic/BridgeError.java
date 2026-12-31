@@ -5,15 +5,17 @@ package com.nomi.watchmic;
  * to the watch RecoveryOverlayView.
  */
 public enum BridgeError {
-    MIC_PERMISSION_DENIED(true),
-    BLUETOOTH_UNAVAILABLE(false),
-    BLUETOOTH_DISABLED(true),
-    AUDIO_INIT_FAILED(true),
-    NETWORK_BIND_FAILED(true);
+    MIC_PERMISSION_DENIED(0, true),
+    BLUETOOTH_UNAVAILABLE(1, false),
+    BLUETOOTH_DISABLED(2, true),
+    AUDIO_INIT_FAILED(3, true),
+    NETWORK_BIND_FAILED(4, true);
 
+    public final int wireCode;
     public final boolean defaultRecoverable;
 
-    BridgeError(boolean defaultRecoverable) {
+    BridgeError(int wireCode, boolean defaultRecoverable) {
+        this.wireCode = wireCode;
         this.defaultRecoverable = defaultRecoverable;
     }
 
