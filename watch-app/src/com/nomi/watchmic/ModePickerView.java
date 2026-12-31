@@ -621,6 +621,7 @@ public class ModePickerView extends WatchOverlayView {
             updateFocusStyle(prev);
             updateFocusStyle(next);
             scrollFocusedItemIntoView();
+            syncAccessibilityFocus(getFocusedAccessibilityTargetView());
         }
     }
 
@@ -701,6 +702,13 @@ public class ModePickerView extends WatchOverlayView {
             return cards[cardIdx];
         }
         return null;
+    }
+
+    private View getFocusedAccessibilityTargetView() {
+        if (focusedIndex == FOCUS_SKIN) {
+            return skinChipView;
+        }
+        return getFocusedTargetView();
     }
 
     private void scrollFocusedItemIntoView() {

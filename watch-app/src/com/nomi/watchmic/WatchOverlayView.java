@@ -8,6 +8,7 @@ import android.util.DisplayMetrics;
 import android.view.Gravity;
 import android.view.View;
 import android.view.WindowInsets;
+import android.view.accessibility.AccessibilityEvent;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
@@ -188,6 +189,15 @@ abstract class WatchOverlayView extends LinearLayout {
         pendingScrollTarget = target;
         scrollView.removeCallbacks(scrollToTargetRunnable);
         scrollView.post(scrollToTargetRunnable);
+    }
+
+    protected void syncAccessibilityFocus(View target) {
+        if (target == null) return;
+        if (!target.isFocusable()) {
+            target.setFocusable(true);
+        }
+        target.requestFocus();
+        target.sendAccessibilityEvent(AccessibilityEvent.TYPE_VIEW_FOCUSED);
     }
 
     protected void applyRoundedBackground(

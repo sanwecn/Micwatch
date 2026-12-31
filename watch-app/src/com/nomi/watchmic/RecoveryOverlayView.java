@@ -39,6 +39,7 @@ public final class RecoveryOverlayView extends WatchOverlayView {
 
         TextView badgeView = new TextView(context);
         badgeView.setText("!");
+        badgeView.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
         badgeView.setTextColor(FG_PRIMARY);
         badgeView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f);
         badgeView.setTypeface(Typeface.DEFAULT_BOLD);
@@ -148,6 +149,15 @@ public final class RecoveryOverlayView extends WatchOverlayView {
         }
         updateFocusStyles();
         scrollFocusedButtonIntoView();
+        String title = error.getTitle();
+        String message = error.getMessage();
+        String announcement = (message != null && !message.isEmpty())
+                ? (title + (WatchStrings.isZh() ? "，" : ". ") + message)
+                : title;
+        if (announcement != null && !announcement.isEmpty()) {
+            announceForAccessibility(announcement);
+        }
+        syncAccessibilityFocus(primaryVisible ? primaryButton : backButton);
     }
 
     public void refreshLanguage() {
@@ -180,6 +190,7 @@ public final class RecoveryOverlayView extends WatchOverlayView {
             focusedIndex = next;
             updateFocusStyles();
             scrollFocusedButtonIntoView();
+            syncAccessibilityFocus((primaryVisible && focusedIndex == BTN_PRIMARY) ? primaryButton : backButton);
         }
     }
 

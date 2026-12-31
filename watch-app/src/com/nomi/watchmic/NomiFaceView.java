@@ -13,14 +13,17 @@ import android.graphics.RadialGradient;
 import android.graphics.RectF;
 import android.graphics.Shader;
 import android.graphics.SweepGradient;
+import android.os.Bundle;
 import android.os.SystemClock;
 import android.util.DisplayMetrics;
 import android.util.TypedValue;
 import android.view.MotionEvent;
 import android.view.SurfaceHolder;
 import android.view.SurfaceView;
+import android.view.View;
 import android.view.ViewConfiguration;
 import android.view.WindowInsets;
+import android.view.accessibility.AccessibilityNodeInfo;
 
 /**
  * NIO NOMI Mate 2.0/3.0 inspired monochrome animation & gesture engine for square and round AMOLED.
@@ -34,6 +37,9 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
         void onLongPressBackToModes();
         void onSurfaceWedged();
     }
+
+    static final int ACTION_ID_TOGGLE_MUTE = 0x01000001;
+    static final int ACTION_ID_BACK_TO_MODES = 0x01000002;
 
     // Idle micro-expression catalog
     static final int EXPR_NONE = 0;
@@ -230,6 +236,36 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
         getHolder().setFormat(PixelFormat.RGBA_8888);
         getHolder().addCallback(this);
         setFocusable(true);
+        setClickable(true);
+        setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_YES);
+        setAccessibilityDelegate(new View.AccessibilityDelegate() {
+            @Override
+            public void onInitializeAccessibilityNodeInfo(View host, AccessibilityNodeInfo info) {
+                super.onInitializeAccessibilityNodeInfo(host, info);
+                info.setContentDescription(buildAccessibilitySummary());
+                info.setClickable(true);
+                info.setLongClickable(true);
+                info.addAction(new AccessibilityNodeInfo.AccessibilityAction(
+                        ACTION_ID_TOGGLE_MUTE, WatchStrings.a11yActionToggleMute(muted)));
+                info.addAction(new AccessibilityNodeInfo.AccessibilityAction(
+                        ACTION_ID_BACK_TO_MODES, WatchStrings.a11yActionBackToModes()));
+            }
+
+            @Override
+            public boolean performAccessibilityAction(View host, int action, Bundle args) {
+                if (action == AccessibilityNodeInfo.ACTION_CLICK || action == ACTION_ID_TOGGLE_MUTE) {
+                    return performClick();
+                }
+                if (action == AccessibilityNodeInfo.ACTION_LONG_CLICK || action == ACTION_ID_BACK_TO_MODES) {
+                    wakeUp();
+                    if (gestureListener != null) {
+                        gestureListener.onLongPressBackToModes();
+                    }
+                    return true;
+                }
+                return super.performAccessibilityAction(host, action, args);
+            }
+        });
 
         DisplayMetrics dm = context.getResources().getDisplayMetrics();
         ViewConfiguration vc = ViewConfiguration.get(context);
@@ -469,6 +505,7 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
                 pendingOnboardingHintMs = 0L;
             }
             wakeUp();
+            announceStateChange();
         }
     }
 
@@ -481,6 +518,7 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
             this.muted = muted;
             if (muted) activeExpr = EXPR_NONE;
             wakeUp();
+            announceForAccessibility(WatchStrings.muteBanner(muted));
         }
     }
 
@@ -547,6 +585,27 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
         this.exprDurationMs = 3600L;
         this.deskAlertUntilMs = now + exprDurationMs;
         wakeUp();
+        announceForAccessibility(display);
+    }
+
+    String buildAccessibilitySummary() {
+        String sep = WatchStrings.isZh() ? "，" : ", ";
+        StringBuilder sb = new StringBuilder();
+        sb.append(WatchStrings.modeLabel(mode));
+        sb.append(sep);
+        sb.append(connected ? WatchStrings.a11yStatusConnected() : WatchStrings.a11yStatusWaiting());
+        sb.append(sep);
+        sb.append(muted ? WatchStrings.a11yStatusMuted() : WatchStrings.a11yStatusUnmuted());
+        long now = SystemClock.uptimeMillis();
+        String activeHud = hudLabel;
+        if (activeHud != null && !activeHud.isEmpty() && now < hudExpireTime) {
+            sb.append(sep).append(activeHud);
+        }
+        return sb.toString();
+    }
+
+    private void announceStateChange() {
+        announceForAccessibility(buildAccessibilitySummary());
     }
 
     public void scheduleOnboardingGestureHint(long durationMs) {
@@ -743,6 +802,16 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
     }
 
     @Override
+    public boolean performClick() {
+        super.performClick();
+        wakeUp();
+        if (gestureListener != null) {
+            gestureListener.onDoubleTapMute();
+        }
+        return true;
+    }
+
+    @Override
     public boolean onTouchEvent(MotionEvent event) {
         long now = SystemClock.uptimeMillis();
         switch (event.getActionMasked()) {
@@ -776,10 +845,7 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
                             lastTapUpMs = 0L;
                             singleTapPending = false;
                             gestureHintExpireTime = 0L;
-                            wakeUp();
-                            if (gestureListener != null) {
-                                gestureListener.onDoubleTapMute();
-                            }
+                            performClick();
                         } else {
                             lastTapUpMs = now;
                             lastTapX = event.getX();

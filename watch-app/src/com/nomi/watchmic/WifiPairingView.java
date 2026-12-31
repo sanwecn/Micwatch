@@ -166,6 +166,12 @@ public final class WifiPairingView extends WatchOverlayView {
         int padV = dp(4f);
         btn.setPadding(padH, padV, padH, padV);
         btn.setClickable(true);
+        btn.setFocusable(true);
+        if (index == FOCUS_KEY_DELETE) {
+            btn.setContentDescription(WatchStrings.a11yKeyDelete());
+        } else if (index == FOCUS_KEY_CONFIRM) {
+            btn.setContentDescription(WatchStrings.a11yKeyConfirm());
+        }
         btn.setOnClickListener(new OnClickListener() {
             @Override
             public void onClick(View v) {
@@ -203,12 +209,19 @@ public final class WifiPairingView extends WatchOverlayView {
         if (titleView != null) {
             titleView.setText(WatchStrings.pairingTitle());
         }
+        if (focusTargets[FOCUS_KEY_DELETE] != null) {
+            focusTargets[FOCUS_KEY_DELETE].setContentDescription(WatchStrings.a11yKeyDelete());
+        }
+        if (focusTargets[FOCUS_KEY_CONFIRM] != null) {
+            focusTargets[FOCUS_KEY_CONFIRM].setContentDescription(WatchStrings.a11yKeyConfirm());
+        }
         if (focusTargets[FOCUS_BTN_USB] != null) {
             focusTargets[FOCUS_BTN_USB].setText(WatchStrings.pairingBtnUsb());
         }
         if (focusTargets[FOCUS_BTN_BACK] != null) {
             focusTargets[FOCUS_BTN_BACK].setText(WatchStrings.pairingBtnBack());
         }
+        updateCodeDisplay();
         if (busy) {
             setHint(WatchStrings.pairingHintDeriving(), false);
         } else if (!showingError) {
@@ -231,7 +244,9 @@ public final class WifiPairingView extends WatchOverlayView {
 
     public void showValidationError(String message) {
         busy = false;
-        setHint(message != null ? message : WatchStrings.pairingErrSixDigits(), true);
+        String resolved = message != null ? message : WatchStrings.pairingErrSixDigits();
+        setHint(resolved, true);
+        announceForAccessibility(resolved);
     }
 
     public int getDigitCount() {
@@ -269,6 +284,7 @@ public final class WifiPairingView extends WatchOverlayView {
             updateFocusStyle(prev);
             updateFocusStyle(next);
             scrollFocusedItemIntoView();
+            syncAccessibilityFocus(focusTargets[next]);
         }
     }
 
@@ -356,6 +372,16 @@ public final class WifiPairingView extends WatchOverlayView {
             sb.append(i < digitCount ? digits[i] : '_');
         }
         codeDisplayView.setText(sb.toString());
+        StringBuilder desc = new StringBuilder();
+        desc.append(WatchStrings.a11yCodeProgress(digitCount, CODE_LENGTH));
+        if (digitCount > 0) {
+            desc.append(": ");
+            for (int i = 0; i < digitCount; i++) {
+                if (i > 0) desc.append(' ');
+                desc.append(digits[i]);
+            }
+        }
+        codeDisplayView.setContentDescription(desc.toString());
     }
 
     private void updateFocusStyle(int index) {

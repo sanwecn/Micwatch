@@ -10,6 +10,7 @@ import android.os.Looper;
 import android.os.SystemClock;
 import android.text.TextUtils;
 import android.view.Gravity;
+import android.view.View;
 import android.view.WindowManager;
 import android.widget.LinearLayout;
 import android.widget.TextView;
@@ -20,6 +21,8 @@ public final class DoorAlertActivity extends Activity {
     private final DoorAlertSound sound = new DoorAlertSound();
     private LinearLayout panel;
     private TextView detail;
+    private String alertTitleText;
+    private String alertHintText;
     private long startedAt;
 
     @Override
@@ -34,12 +37,14 @@ public final class DoorAlertActivity extends Activity {
         panel.setKeepScreenOn(true);
         panel.setOrientation(LinearLayout.VERTICAL);
         panel.setGravity(Gravity.CENTER);
+        panel.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_ASSERTIVE);
         panel.setOnClickListener(v -> dismiss());
-        boolean zh = WatchStrings.isZh();
-        TextView title = addLine(zh ? "推门提醒" : "Door alert", 26);
+        alertTitleText = WatchStrings.a11yDoorAlertTitle();
+        alertHintText = WatchStrings.a11yDoorAlertHint();
+        TextView title = addLine(alertTitleText, 26);
         title.setTypeface(Typeface.DEFAULT_BOLD);
         detail = addLine("", 15);
-        TextView hint = addLine(zh ? "轻触停止" : "Tap to stop", 12);
+        TextView hint = addLine(alertHintText, 12);
         hint.setPadding(0, Math.round(12 * getResources().getDisplayMetrics().density), 0, 0);
         setContentView(panel);
         showAlert(getIntent());
@@ -65,7 +70,26 @@ public final class DoorAlertActivity extends Activity {
 
     private void showAlert(Intent intent) {
         handler.removeCallbacksAndMessages(null);
-        detail.setText(intent.getStringExtra(Intent.EXTRA_TEXT));
+        String detailText = (intent != null) ? intent.getStringExtra(Intent.EXTRA_TEXT) : null;
+        detail.setText(detailText);
+        String sep = WatchStrings.isZh() ? "，" : ". ";
+        StringBuilder a11y = new StringBuilder();
+        if (alertTitleText != null && !alertTitleText.isEmpty()) {
+            a11y.append(alertTitleText);
+        }
+        if (detailText != null && !detailText.trim().isEmpty()) {
+            if (a11y.length() > 0) a11y.append(sep);
+            a11y.append(detailText.trim());
+        }
+        if (alertHintText != null && !alertHintText.isEmpty()) {
+            if (a11y.length() > 0) a11y.append(sep);
+            a11y.append(alertHintText);
+        }
+        String announcement = a11y.toString();
+        panel.setContentDescription(announcement);
+        if (!announcement.isEmpty()) {
+            panel.announceForAccessibility(announcement);
+        }
         startedAt = SystemClock.elapsedRealtime();
         pulse();
         sound.play(this);

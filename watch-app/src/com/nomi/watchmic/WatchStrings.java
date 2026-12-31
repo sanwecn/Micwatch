@@ -585,4 +585,96 @@ public final class WatchStrings {
                 return null;
         }
     }
+
+    // ==================== Accessibility ====================
+
+    public static String a11yKeyDelete() {
+        return a11yKeyDelete(activeLang);
+    }
+
+    public static String a11yKeyDelete(Lang lang) {
+        return isZh(lang) ? "删除" : "Delete";
+    }
+
+    public static String a11yKeyConfirm() {
+        return a11yKeyConfirm(activeLang);
+    }
+
+    public static String a11yKeyConfirm(Lang lang) {
+        return isZh(lang) ? "确认" : "Confirm";
+    }
+
+    public static String a11yCodeProgress(int count, int total) {
+        return a11yCodeProgress(count, total, activeLang);
+    }
+
+    public static String a11yCodeProgress(int count, int total, Lang lang) {
+        return isZh(lang)
+                ? ("已输入 " + count + " / " + total + " 位")
+                : (count + " of " + total + " digits entered");
+    }
+
+    public static String a11yActionToggleMute(boolean muted) {
+        return a11yActionToggleMute(muted, activeLang);
+    }
+
+    public static String a11yActionToggleMute(boolean muted, Lang lang) {
+        return notifActionMute(muted, lang);
+    }
+
+    public static String a11yActionBackToModes() {
+        return a11yActionBackToModes(activeLang);
+    }
+
+    public static String a11yActionBackToModes(Lang lang) {
+        return isZh(lang) ? "返回模式选择" : "Back to Modes";
+    }
+
+    public static String a11yStatusConnected() {
+        return a11yStatusConnected(activeLang);
+    }
+
+    public static String a11yStatusConnected(Lang lang) {
+        return isZh(lang) ? "已连接" : "Connected";
+    }
+
+    public static String a11yStatusWaiting() {
+        return a11yStatusWaiting(activeLang);
+    }
+
+    public static String a11yStatusWaiting(Lang lang) {
+        return isZh(lang) ? "等待连接" : "Waiting for connection";
+    }
+
+    public static String a11yStatusMuted() {
+        return a11yStatusMuted(activeLang);
+    }
+
+    public static String a11yStatusMuted(Lang lang) {
+        return isZh(lang) ? "已静音" : "Muted";
+    }
+
+    public static String a11yStatusUnmuted() {
+        return a11yStatusUnmuted(activeLang);
+    }
+
+    public static String a11yStatusUnmuted(Lang lang) {
+        return isZh(lang) ? "拾音中" : "Mic live";
+    }
+
+    public static String a11yDoorAlertTitle() {
+        return a11yDoorAlertTitle(activeLang);
+    }
+
+    public static String a11yDoorAlertTitle(Lang lang) {
+        return isZh(lang) ? "推门提醒" : "Door alert";
+    }
+
+    public static String a11yDoorAlertHint() {
+        return a11yDoorAlertHint(activeLang);
+    }
+
+    public static String a11yDoorAlertHint(Lang lang) {
+        return isZh(lang) ? "轻触停止" : "Tap to stop";
+    }
 }

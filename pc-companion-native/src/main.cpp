@@ -6,6 +6,7 @@
 #endif
 
 #include "transports.hpp"
+#include "accessibility_logic.hpp"
 #include "config.hpp"
 #include "alert_policy.hpp"
 #include "desk_alert.hpp"
@@ -72,6 +73,10 @@ constexpr UINT kAudioDeviceDebounceMs = 300;
 constexpr UINT kUsbDeviceDebounceMs = 200;
 constexpr int HOTKEY_ID_MUTE = 1;
 constexpr UINT_PTR kHotkeyEditSubclassId = 1;
+constexpr UINT_PTR kA11yProxySubclassId = 2;
+#ifndef EVENT_OBJECT_LIVEREGIONCHANGED
+constexpr DWORD EVENT_OBJECT_LIVEREGIONCHANGED = 0x8019;
+#endif
 #ifndef MOD_NOREPEAT
 constexpr UINT MOD_NOREPEAT = 0x4000;
 #endif
@@ -131,6 +136,10 @@ enum ControlIds : int {
     ID_COMBO_USB = 149,
     ID_COMBO_MONITOR = 150,
     ID_SLIDER_MONITOR = 151,
+    ID_A11Y_STATUS_HEADER = 154,
+    ID_A11Y_SETUP_BANNER = 155,
+    ID_A11Y_WIFI_MISMATCH = 156,
+    ID_A11Y_SENSOR_TELEMETRY = 157,
     ID_TRAY_SHOW = 201,
     ID_TRAY_MUTE = 202,
     ID_TRAY_EXIT = 203,
@@ -1208,6 +1217,17 @@ struct AppState {
     int lastBtnMuteHotkeyApplyEnabled = -1;
     int lastBtnMuteHotkeyClearEnabled = -1;
     HWND btnConnect = nullptr, btnMute = nullptr, btnRefresh = nullptr, btnExportDiag = nullptr, btnTray = nullptr;
+
+    // Invisible read-only STATIC accessibility proxies mirroring the 4 GDI-painted regions
+    HWND a11yStatusHeader = nullptr;
+    HWND a11ySetupBanner = nullptr;
+    HWND a11yWifiMismatch = nullptr;
+    HWND a11ySensorTelemetry = nullptr;
+    std::wstring lastA11yStatusHeader;
+    std::wstring lastA11ySetupBanner;
+    std::wstring lastA11yWifiMismatch;
+    std::wstring lastA11ySensorTelemetry;
+    nomi::LiveRegionAnnouncer a11yAnnouncer;
     HPOWERNOTIFY hDisplayPowerNotify = nullptr;
     nomi::PresenceWakePolicy presenceWakePolicy;
     nomi::DoorSentinelPolicy doorSentinelPolicy;
@@ -2267,6 +2287,72 @@ bool isWindowOrChildFocused(HWND target, HWND focused) {
     return target != nullptr && focused != nullptr && (focused == target || IsChild(target, focused));
 }
 
+LRESULT CALLBACK a11yProxySubclassProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam, UINT_PTR uIdSubclass,
+                                       DWORD_PTR /*dwRefData*/) {
+    switch (msg) {
+    case WM_ERASEBKGND:
+        return 1;
+    case WM_PAINT: {
+        PAINTSTRUCT ps{};
+        BeginPaint(hwnd, &ps);
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+    case WM_NCHITTEST:
+        return HTTRANSPARENT;
+    case WM_NCDESTROY:
+        RemoveWindowSubclass(hwnd, a11yProxySubclassProc, uIdSubclass);
+        break;
+    default:
+        break;
+    }
+    return DefSubclassProc(hwnd, msg, wParam, lParam);
+}
+
+void syncAccessibilityProxies(AppState& app) {
+    if (!app.hwnd) return;
+    const auto& st = app.lastStatus;
+    const uint64_t nowMs = GetTickCount64();
+    const bool effectiveMuted = st.connected && st.muted;
+    const bool showValidationHint = !app.validationHint.empty() && nowMs < app.validationHintUntilMs;
+    const nomi::StatusFooterDisplay footer = nomi::resolveStatusFooter(st, app.validationHint, showValidationHint);
+
+    auto updateProxyText = [](HWND ctl, std::wstring& cached, const std::wstring& nextText) -> bool {
+        if (!ctl || cached == nextText) return false;
+        cached = nextText;
+        SetWindowTextW(ctl, nextText.c_str());
+        if (IsWindowVisible(ctl)) {
+            NotifyWinEvent(EVENT_OBJECT_NAMECHANGE, ctl, OBJID_CLIENT, CHILDID_SELF);
+        }
+        return true;
+    };
+
+    const std::wstring headerText = nomi::buildStatusHeaderA11yText(st, footer, effectiveMuted);
+    updateProxyText(app.a11yStatusHeader, app.lastA11yStatusHeader, headerText);
+
+    const std::wstring bannerText = nomi::buildSetupBannerA11yText(app.bannerState, st);
+    updateProxyText(app.a11ySetupBanner, app.lastA11ySetupBanner, bannerText);
+
+    const std::wstring mismatchText = nomi::buildWifiMismatchA11yText(app.currentLayout.showWifiMismatch);
+    updateProxyText(app.a11yWifiMismatch, app.lastA11yWifiMismatch, mismatchText);
+
+    const std::wstring sensorText = nomi::buildSensorTelemetryA11yText(
+        app.currentLayout.showSensorPanel, app.currentLayout.sensorPanel, app.lastSensorLive, st, app.roomCalBusy,
+        app.roomCalStatusId, app.config.roomEqEnabled, app.config.roomEqGainsDb);
+    updateProxyText(app.a11ySensorTelemetry, app.lastA11ySensorTelemetry, sensorText);
+
+    const nomi::LiveRegionNotifyDecision notify =
+        app.a11yAnnouncer.evaluate(st.connected, effectiveMuted, app.currentLayout.showWifiMismatch, footer, nowMs);
+    if (IsWindowVisible(app.hwnd)) {
+        if (notify.notifyStatusHeader && app.a11yStatusHeader) {
+            NotifyWinEvent(EVENT_OBJECT_LIVEREGIONCHANGED, app.a11yStatusHeader, OBJID_CLIENT, CHILDID_SELF);
+        }
+        if (notify.notifyWifiMismatch && app.a11yWifiMismatch && IsWindowVisible(app.a11yWifiMismatch)) {
+            NotifyWinEvent(EVENT_OBJECT_LIVEREGIONCHANGED, app.a11yWifiMismatch, OBJID_CLIENT, CHILDID_SELF);
+        }
+    }
+}
+
 bool isLocalMonitorChecked(const AppState& app) {
     return app.chkMonitor != nullptr && (SendMessageW(app.chkMonitor, BM_GETCHECK, 0, 0) == BST_CHECKED);
 }
@@ -2440,83 +2526,108 @@ void applyAdaptiveLayout(AppState& app, bool force = false, const RECT* dpiSugge
         SetWindowTextW(app.lblLoop, nomi::loopDeviceLabel(true));
     }
 
-    // Move keyboard focus to active mode radio before hiding any focused control
+    // Move keyboard focus safely before hiding any focused control (preferring sibling button for Room EQ cal toggle)
+    HWND deferredFocusTarget = nullptr;
     HWND focused = GetFocus();
     if (focused && IsWindowVisible(app.hwnd)) {
-        bool hidingFocused = false;
-        if (!layout.showBanner) {
-            hidingFocused = hidingFocused || isWindowOrChildFocused(app.btnSetupToggle, focused) ||
-                            isWindowOrChildFocused(app.btnSetupRecheck, focused);
+        nomi::FocusedControlKind focusedKind = nomi::FocusedControlKind::Other;
+        if (isWindowOrChildFocused(app.btnRoomEqCal, focused)) {
+            focusedKind = nomi::FocusedControlKind::RoomEqCal;
+        } else if (isWindowOrChildFocused(app.btnRoomEqCancel, focused)) {
+            focusedKind = nomi::FocusedControlKind::RoomEqCancel;
+        } else if (isWindowOrChildFocused(app.btnRoomEqReset, focused)) {
+            focusedKind = nomi::FocusedControlKind::RoomEqReset;
+        } else if (isWindowOrChildFocused(app.slNoiseLevel, focused) ||
+                   isWindowOrChildFocused(app.lblNoiseLevel, focused) ||
+                   isWindowOrChildFocused(app.lblNoiseLevelVal, focused)) {
+            focusedKind = nomi::FocusedControlKind::NoiseLevel;
+        } else {
+            bool hidingFocused = false;
+            if (!layout.showBanner) {
+                hidingFocused = hidingFocused || isWindowOrChildFocused(app.btnSetupToggle, focused) ||
+                                isWindowOrChildFocused(app.btnSetupRecheck, focused);
+            }
+            if (!layout.showBannerVbCable) {
+                hidingFocused = hidingFocused || isWindowOrChildFocused(app.btnSetupVbCable, focused);
+            }
+            if (!layout.showBannerVbRepair) {
+                hidingFocused = hidingFocused || isWindowOrChildFocused(app.btnSetupVbRepair, focused);
+            }
+            if (!layout.showBannerSoundSettings) {
+                hidingFocused = hidingFocused || isWindowOrChildFocused(app.btnSetupSoundSettings, focused);
+            }
+            if (!layout.showBannerAdb) {
+                hidingFocused = hidingFocused || isWindowOrChildFocused(app.btnSetupAdb, focused) ||
+                                isWindowOrChildFocused(app.btnSetupWifi, focused);
+            }
+            if (!layout.showBannerWatchApp) {
+                hidingFocused = hidingFocused || isWindowOrChildFocused(app.btnSetupInstallApk, focused);
+            }
+            if (!layout.showBannerBtPairing) {
+                hidingFocused = hidingFocused || isWindowOrChildFocused(app.btnSetupBtSettings, focused);
+            }
+            if (!layout.showUsb) {
+                hidingFocused = hidingFocused || isWindowOrChildFocused(app.cbUsb, focused) ||
+                                isWindowOrChildFocused(app.lblUsb, focused);
+            }
+            if (!layout.showBt) {
+                hidingFocused = hidingFocused || isWindowOrChildFocused(app.cbBt, focused) ||
+                                isWindowOrChildFocused(app.lblBt, focused);
+            }
+            if (!layout.showWifi) {
+                hidingFocused = hidingFocused || isWindowOrChildFocused(app.edWifiIp, focused) ||
+                                isWindowOrChildFocused(app.edWifiPort, focused) ||
+                                isWindowOrChildFocused(app.btnWifiApply, focused) ||
+                                isWindowOrChildFocused(app.cbWifiBind, focused);
+            }
+            if (!layout.showWifiPairedControls) {
+                hidingFocused = hidingFocused || isWindowOrChildFocused(app.btnWifiRotateKey, focused) ||
+                                isWindowOrChildFocused(app.btnWifiUnpair, focused);
+            }
+            if (!layout.showWifiMismatch) {
+                hidingFocused = hidingFocused || isWindowOrChildFocused(app.btnWifiMismatchUsb, focused);
+            }
+            if (!layout.showWifiUnpairedControls) {
+                hidingFocused = hidingFocused || isWindowOrChildFocused(app.edWifiPairCode, focused) ||
+                                isWindowOrChildFocused(app.btnWifiPairRefresh, focused) ||
+                                isWindowOrChildFocused(app.btnWifiPairConfirm, focused);
+            }
+            if (!layout.showLoopDevice) {
+                hidingFocused = hidingFocused || isWindowOrChildFocused(app.cbLoop, focused) ||
+                                isWindowOrChildFocused(app.lblLoop, focused);
+            }
+            if (!layout.showSpeaker) {
+                hidingFocused = hidingFocused || isWindowOrChildFocused(app.slSpk, focused) ||
+                                isWindowOrChildFocused(app.lblSpk, focused) ||
+                                isWindowOrChildFocused(app.lblSpkVal, focused) ||
+                                isWindowOrChildFocused(app.chkEcho, focused);
+            }
+            if (!layout.showMonitorControls) {
+                hidingFocused = hidingFocused || isWindowOrChildFocused(app.cbMonitorDev, focused) ||
+                                isWindowOrChildFocused(app.lblMonitorDev, focused) ||
+                                isWindowOrChildFocused(app.slMonitorVol, focused) ||
+                                isWindowOrChildFocused(app.lblMonitorVol, focused) ||
+                                isWindowOrChildFocused(app.lblMonitorVolVal, focused);
+            }
+            if (!layout.showTelemetry) {
+                hidingFocused = hidingFocused || isWindowOrChildFocused(app.chkTelemetry, focused);
+            }
+            if (hidingFocused) {
+                focusedKind = nomi::FocusedControlKind::OtherHiddenControl;
+            }
         }
-        if (!layout.showBannerVbCable) {
-            hidingFocused = hidingFocused || isWindowOrChildFocused(app.btnSetupVbCable, focused);
-        }
-        if (!layout.showBannerVbRepair) {
-            hidingFocused = hidingFocused || isWindowOrChildFocused(app.btnSetupVbRepair, focused);
-        }
-        if (!layout.showBannerSoundSettings) {
-            hidingFocused = hidingFocused || isWindowOrChildFocused(app.btnSetupSoundSettings, focused);
-        }
-        if (!layout.showBannerAdb) {
-            hidingFocused = hidingFocused || isWindowOrChildFocused(app.btnSetupAdb, focused) ||
-                            isWindowOrChildFocused(app.btnSetupWifi, focused);
-        }
-        if (!layout.showBannerWatchApp) {
-            hidingFocused = hidingFocused || isWindowOrChildFocused(app.btnSetupInstallApk, focused);
-        }
-        if (!layout.showBannerBtPairing) {
-            hidingFocused = hidingFocused || isWindowOrChildFocused(app.btnSetupBtSettings, focused);
-        }
-        if (!layout.showUsb) {
-            hidingFocused = hidingFocused || isWindowOrChildFocused(app.cbUsb, focused) ||
-                            isWindowOrChildFocused(app.lblUsb, focused);
-        }
-        if (!layout.showBt) {
-            hidingFocused = hidingFocused || isWindowOrChildFocused(app.cbBt, focused) ||
-                            isWindowOrChildFocused(app.lblBt, focused);
-        }
-        if (!layout.showWifi) {
-            hidingFocused = hidingFocused || isWindowOrChildFocused(app.edWifiIp, focused) ||
-                            isWindowOrChildFocused(app.edWifiPort, focused) ||
-                            isWindowOrChildFocused(app.btnWifiApply, focused) ||
-                            isWindowOrChildFocused(app.cbWifiBind, focused);
-        }
-        if (!layout.showWifiPairedControls) {
-            hidingFocused = hidingFocused || isWindowOrChildFocused(app.btnWifiRotateKey, focused) ||
-                            isWindowOrChildFocused(app.btnWifiUnpair, focused);
-        }
-        if (!layout.showWifiMismatch) {
-            hidingFocused = hidingFocused || isWindowOrChildFocused(app.btnWifiMismatchUsb, focused);
-        }
-        if (!layout.showWifiUnpairedControls) {
-            hidingFocused = hidingFocused || isWindowOrChildFocused(app.edWifiPairCode, focused) ||
-                            isWindowOrChildFocused(app.btnWifiPairRefresh, focused) ||
-                            isWindowOrChildFocused(app.btnWifiPairConfirm, focused);
-        }
-        if (!layout.showLoopDevice) {
-            hidingFocused = hidingFocused || isWindowOrChildFocused(app.cbLoop, focused) ||
-                            isWindowOrChildFocused(app.lblLoop, focused);
-        }
-        if (!layout.showSpeaker) {
-            hidingFocused = hidingFocused || isWindowOrChildFocused(app.slSpk, focused) ||
-                            isWindowOrChildFocused(app.lblSpk, focused) ||
-                            isWindowOrChildFocused(app.lblSpkVal, focused) ||
-                            isWindowOrChildFocused(app.chkEcho, focused);
-        }
-        if (!layout.showMonitorControls) {
-            hidingFocused = hidingFocused || isWindowOrChildFocused(app.cbMonitorDev, focused) ||
-                            isWindowOrChildFocused(app.lblMonitorDev, focused) ||
-                            isWindowOrChildFocused(app.slMonitorVol, focused) ||
-                            isWindowOrChildFocused(app.lblMonitorVol, focused) ||
-                            isWindowOrChildFocused(app.lblMonitorVolVal, focused);
-        }
-        if (!layout.showTelemetry) {
-            hidingFocused = hidingFocused || isWindowOrChildFocused(app.chkTelemetry, focused);
-        }
-        if (hidingFocused) {
-            HWND targetRadio = getActiveModeRadio(app);
-            if (targetRadio) {
-                SetFocus(targetRadio);
+
+        const nomi::FocusMigrationTarget migration = nomi::resolveFocusTargetOnLayoutHide(
+            focusedKind, layout.sensorPanel.showRoomEq, app.roomCalBusy, layout.showNoiseLevel);
+        if (migration != nomi::FocusMigrationTarget::KeepCurrent) {
+            if (migration == nomi::FocusMigrationTarget::RoomEqCancel) {
+                deferredFocusTarget = app.btnRoomEqCancel;
+            } else if (migration == nomi::FocusMigrationTarget::RoomEqCal) {
+                deferredFocusTarget = app.btnRoomEqCal;
+            }
+            HWND fallbackRadio = getActiveModeRadio(app);
+            if (fallbackRadio) {
+                SetFocus(fallbackRadio);
             }
         }
     }
@@ -2527,7 +2638,7 @@ void applyAdaptiveLayout(AppState& app, bool force = false, const RECT* dpiSugge
         SendMessageW(app.hwnd, WM_SETREDRAW, FALSE, 0);
     }
 
-    HDWP hdwp = BeginDeferWindowPos(64);
+    HDWP hdwp = BeginDeferWindowPos(72);
     auto place = [&](HWND ctl, const nomi::UiRect& r, bool show) {
         if (!ctl) return;
         UINT flags =
@@ -2645,9 +2756,21 @@ void applyAdaptiveLayout(AppState& app, bool force = false, const RECT* dpiSugge
     place(app.btnExportDiag, layout.btnExportDiag, true);
     place(app.btnTray, layout.btnTray, true);
 
+    place(app.a11yStatusHeader, nomi::UiRect{0, 0, layout.clientWidth, layout.headerHeight}, true);
+    place(app.a11ySetupBanner,
+          nomi::UiRect{14, layout.bannerTop, std::max(0, layout.clientWidth - 28), layout.bannerHeight},
+          layout.showBanner);
+    place(app.a11yWifiMismatch, layout.wifiMismatchStrip, layout.showWifiMismatch);
+    place(app.a11ySensorTelemetry, layout.sensorPanelRect, layout.showSensorPanel);
+
     if (hdwp) {
         EndDeferWindowPos(hdwp);
     }
+
+    if (deferredFocusTarget && IsWindowVisible(deferredFocusTarget) && IsWindowEnabled(deferredFocusTarget)) {
+        SetFocus(deferredFocusTarget);
+    }
+    syncAccessibilityProxies(app);
 
     RECT wr{0, 0, scaleDpi(layout.clientWidth, dpi), scaleDpi(layout.clientHeight, dpi)};
     adjustWindowRectForDpi(wr, style, exStyle, dpi);
@@ -2920,6 +3043,7 @@ void syncUiFromStatus(AppState& app, bool invalidateIfVisible) {
     syncVbCableRepairButton(app);
 
     applyAdaptiveLayout(app);
+    syncAccessibilityProxies(app);
 
     if (invalidateIfVisible && app.uiVisible && app.hwnd) {
         invalidateHeaderArea(app);
@@ -4554,6 +4678,23 @@ void createUiControls(HWND hwnd, AppState& app) {
                                  WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON);
     app.btnTray =
         mkButton(ID_BTN_TRAY, nomi::tr(nomi::StrId::BtnHideToTray), WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON);
+
+    auto mkA11yProxy = [&](int id) {
+        HWND ctl = CreateWindowExW(WS_EX_TRANSPARENT, L"STATIC", L"", WS_CHILD | SS_LEFT, 0, 0, 0, 0, hwnd,
+                                   reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), app.hInst, nullptr);
+        if (ctl) {
+            HRGN emptyRgn = CreateRectRgn(0, 0, 0, 0);
+            if (emptyRgn && SetWindowRgn(ctl, emptyRgn, FALSE) == 0) {
+                DeleteObject(emptyRgn);
+            }
+            SetWindowSubclass(ctl, a11yProxySubclassProc, kA11yProxySubclassId, 0);
+        }
+        return ctl;
+    };
+    app.a11yStatusHeader = mkA11yProxy(ID_A11Y_STATUS_HEADER);
+    app.a11ySetupBanner = mkA11yProxy(ID_A11Y_SETUP_BANNER);
+    app.a11yWifiMismatch = mkA11yProxy(ID_A11Y_WIFI_MISMATCH);
+    app.a11ySensorTelemetry = mkA11yProxy(ID_A11Y_SENSOR_TELEMETRY);
 }
 
 void applyLanguageChange(AppState& app, nomi::AppLanguage newLang) {
@@ -5713,6 +5854,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     app->lastStatus.activeTransport == nomi::ActiveTransport::Usb, app->lastStatus.muted);
                 if (app->sensorDirty.shouldRepaint(sk)) {
                     invalidateSensorPanelArea(*app);
+                    syncAccessibilityProxies(*app);
                 }
             }
         } else if (wParam == TIMER_AUDIO_DEBOUNCE) {
