@@ -27,11 +27,47 @@ if ([string]::IsNullOrEmpty($cleanMsg)) {
 $payload = "$Kind|$cleanMsg`n"
 $bytes = [System.Text.Encoding]::UTF8.GetBytes($payload)
 
-$pipe = New-Object System.IO.Pipes.NamedPipeClientStream(".", "NomiWatchMic_Alert_v1", [System.IO.Pipes.PipeDirection]::Out)
+$sw = [System.Diagnostics.Stopwatch]::StartNew()
+$pipe = New-Object System.IO.Pipes.NamedPipeClientStream(".", "NomiWatchMic_Alert_v1", [System.IO.Pipes.PipeDirection]::InOut)
 try {
-    $pipe.Connect($TimeoutMs)
+    try {
+        $pipe.Connect($TimeoutMs)
+    } catch [System.TimeoutException] {
+        [Console]::Error.WriteLine("Micwatch alert failed: timed out connecting to Micwatch companion pipe (timeout=${TimeoutMs}ms).")
+        exit 1
+    } catch {
+        [Console]::Error.WriteLine("Micwatch alert failed: unable to connect to Micwatch companion ($($_.Exception.Message)).")
+        exit 1
+    }
+
     $pipe.Write($bytes, 0, $bytes.Length)
     $pipe.Flush()
+
+    $reader = New-Object System.IO.StreamReader($pipe, [System.Text.Encoding]::UTF8, $false, 256, $true)
+    try {
+        $remainingMs = [Math]::Max(1, $TimeoutMs - [int]$sw.ElapsedMilliseconds)
+        $readTask = $reader.ReadLineAsync()
+        if (-not $readTask.Wait($remainingMs)) {
+            [Console]::Error.WriteLine("Micwatch alert failed: timed out waiting for receipt (timeout=${TimeoutMs}ms).")
+            exit 1
+        }
+        $reply = $readTask.Result
+    } finally {
+        $reader.Dispose()
+    }
+
+    if ($null -eq $reply) {
+        [Console]::Error.WriteLine("Micwatch alert failed: companion closed pipe without receipt.")
+        exit 1
+    }
+
+    $trimmed = $reply.Trim()
+    if ($trimmed -eq "OK") {
+        exit 0
+    }
+
+    [Console]::Error.WriteLine("Micwatch alert failed: $trimmed")
+    exit 1
 } finally {
     $pipe.Dispose()
 }

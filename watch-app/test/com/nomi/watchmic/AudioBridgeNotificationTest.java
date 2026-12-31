@@ -1,10 +1,12 @@
 package com.nomi.watchmic;
 
 import android.app.Notification;
+import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.app.Service;
 import android.content.Intent;
+import android.os.Vibrator;
 
 import java.lang.reflect.Method;
 import java.util.ArrayList;
@@ -25,12 +27,16 @@ public class AudioBridgeNotificationTest {
 
     private static final class TestAudioBridgeService extends AudioBridgeService {
         final NotificationManager notificationManager = new NotificationManager();
+        final Vibrator vibrator = new Vibrator();
 
         @Override
         @SuppressWarnings("unchecked")
         public <T> T getSystemService(Class<T> serviceClass) {
             if (serviceClass == NotificationManager.class) {
                 return (T) notificationManager;
+            }
+            if (serviceClass == Vibrator.class) {
+                return (T) vibrator;
             }
             return super.getSystemService(serviceClass);
         }
@@ -48,6 +54,7 @@ public class AudioBridgeNotificationTest {
         testTeardownPathsNeverRepostNotification();
         testEnglishNotificationFormattingAndLanguageRefresh();
         testActiveSensorNotificationIndicatorAndWatchOptOut();
+        testAlertChannelAndBackgroundDeskAlertFallback();
         System.out.println("AudioBridgeNotificationTest: ALL TESTS PASSED");
     }
 
@@ -139,6 +146,102 @@ public class AudioBridgeNotificationTest {
             shutdownService(service);
         }
         System.out.println("PASS testActiveSensorNotificationIndicatorAndWatchOptOut");
+    }
+
+    private static byte[] encodeDeskAlert(int kind, String label) {
+        byte[] labelBytes = label.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        byte[] payload = new byte[3 + labelBytes.length];
+        payload[0] = Protocol.DESK_ALERT_VERSION;
+        payload[1] = (byte) kind;
+        payload[2] = (byte) labelBytes.length;
+        System.arraycopy(labelBytes, 0, payload, 3, labelBytes.length);
+        return payload;
+    }
+
+    private static void testAlertChannelAndBackgroundDeskAlertFallback() throws Exception {
+        WatchStrings.setActiveLangForTest(WatchStrings.Lang.ZH);
+        TestAudioBridgeService service = new TestAudioBridgeService();
+        try {
+            // 1. Verify high-priority alert channel is created alongside low-priority foreground channel
+            service.refreshNotificationLanguage();
+            boolean sawLowChannel = false;
+            boolean sawHighAlertChannel = false;
+            for (NotificationChannel ch : service.notificationManager.createdChannels) {
+                if ("nomi_mic_channel".equals(ch.id) && ch.importance == NotificationManager.IMPORTANCE_LOW) {
+                    sawLowChannel = true;
+                }
+                if (AudioBridgeService.ALERT_CHANNEL_ID.equals(ch.id)
+                        && ch.importance == NotificationManager.IMPORTANCE_HIGH) {
+                    sawHighAlertChannel = true;
+                }
+            }
+            TestSupport.assertTrue("Low-priority foreground channel must be created", sawLowChannel);
+            TestSupport.assertTrue("High-priority alert channel must be created", sawHighAlertChannel);
+
+            // 2. When callback == null, TYPE_DESK_ALERT posts high-priority notification and vibrates
+            service.setCallback(null);
+            service.notificationManager.clear();
+            service.vibrator.clear();
+
+            byte[] doorPayload = encodeDeskAlert(Protocol.DESK_ALERT_DOOR, "DOOR -6.5Pa");
+            service.handleDeskAlertPayload(doorPayload, 0, doorPayload.length);
+            TestSupport.assertEquals("Background door alert should post 1 notification",
+                    1, service.notificationManager.getNotifyCount());
+            TestSupport.assertEquals("Background alert should use ALERT_NOTIF_ID",
+                    AudioBridgeService.ALERT_NOTIF_ID, service.notificationManager.getLastId());
+            Notification doorNotif = service.notificationManager.getLastNotification();
+            TestSupport.assertEquals("Background alert must use ALERT_CHANNEL_ID",
+                    AudioBridgeService.ALERT_CHANNEL_ID, doorNotif.channelId);
+            TestSupport.assertEquals("Door alert title should match ZH", "推门提醒", String.valueOf(doorNotif.contentTitle));
+            TestSupport.assertEquals("Door alert body should match label", "DOOR -6.5Pa", String.valueOf(doorNotif.contentText));
+            TestSupport.assertTrue("Background alert should be autoCancel", doorNotif.autoCancel);
+            TestSupport.assertTrue("Background alert should launch MainActivity",
+                    doorNotif.contentIntent != null && !doorNotif.contentIntent.isService
+                            && doorNotif.contentIntent.intent.componentClass == MainActivity.class);
+            TestSupport.assertEquals("Background door alert should trigger vibration", 1, service.vibrator.getVibrateCount());
+            TestSupport.assertTrue("Door vibration should be waveform", service.vibrator.getLastEffect().isWaveform);
+
+            // Info alert uses one-shot vibration and localized title
+            byte[] infoPayload = encodeDeskAlert(Protocol.DESK_ALERT_INFO, "Build finished");
+            service.handleDeskAlertPayload(infoPayload, 0, infoPayload.length);
+            TestSupport.assertEquals("Background info alert should post notification",
+                    2, service.notificationManager.getNotifyCount());
+            TestSupport.assertEquals("Info alert title should match ZH",
+                    "桌面提醒", String.valueOf(service.notificationManager.getLastNotification().contentTitle));
+            TestSupport.assertEquals("Info alert should vibrate", 2, service.vibrator.getVibrateCount());
+            TestSupport.assertTrue("Info vibration should be one-shot", !service.vibrator.getLastEffect().isWaveform);
+
+            // 3. When callback != null, forward to callback without posting duplicate background notification
+            service.notificationManager.clear();
+            service.vibrator.clear();
+            AtomicInteger cbKind = new AtomicInteger(-1);
+            AtomicReference<String> cbLabel = new AtomicReference<>();
+            service.setCallback(new ServiceTestSupport.BridgeCallbackAdapter() {
+                @Override
+                public void onDeskAlert(int kind, String label) {
+                    cbKind.set(kind);
+                    cbLabel.set(label);
+                }
+            });
+            byte[] okPayload = encodeDeskAlert(Protocol.DESK_ALERT_SUCCESS, "Tests passed");
+            service.handleDeskAlertPayload(okPayload, 0, okPayload.length);
+            TestSupport.assertEquals("Foreground callback should receive kind", Protocol.DESK_ALERT_SUCCESS, cbKind.get());
+            TestSupport.assertEquals("Foreground callback should receive label", "Tests passed", cbLabel.get());
+            TestSupport.assertEquals("Foreground alert must not post duplicate background notification",
+                    0, service.notificationManager.getNotifyCount());
+            TestSupport.assertEquals("Foreground alert must not duplicate service vibration",
+                    0, service.vibrator.getVibrateCount());
+
+            // 4. When destroying == true, suppress background alert notification
+            service.setCallback(null);
+            ((AtomicBoolean) TestSupport.getField(service, "destroying")).set(true);
+            service.handleDeskAlertPayload(doorPayload, 0, doorPayload.length);
+            TestSupport.assertEquals("Destroying service must not post background alert notification",
+                    0, service.notificationManager.getNotifyCount());
+        } finally {
+            shutdownService(service);
+        }
+        System.out.println("PASS testAlertChannelAndBackgroundDeskAlertFallback");
     }
 
     private static void testFormatNotificationTextAllStates() {

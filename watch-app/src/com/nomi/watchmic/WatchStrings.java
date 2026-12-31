@@ -585,4 +585,71 @@ public final class WatchStrings {
                 return null;
         }
     }
+
+    // ==================== Desk & Door Alerts ====================
+
+    public static String alertNotifChannelName() {
+        return alertNotifChannelName(activeLang);
+    }
+
+    public static String alertNotifChannelName(Lang lang) {
+        return isZh(lang) ? "NOMI 提醒告警" : "NOMI Alerts";
+    }
+
+    public static String deskAlertNotifTitle(int kind) {
+        return deskAlertNotifTitle(kind, activeLang);
+    }
+
+    public static String deskAlertNotifTitle(int kind, Lang lang) {
+        if (kind == Protocol.DESK_ALERT_DOOR) {
+            return doorAlertTitle(lang);
+        }
+        if (kind == Protocol.DESK_ALERT_SUCCESS) {
+            return isZh(lang) ? "任务完成" : "Task Complete";
+        }
+        if (kind == Protocol.DESK_ALERT_ERROR) {
+            return isZh(lang) ? "异常提醒" : "Error Alert";
+        }
+        return isZh(lang) ? "桌面提醒" : "Desk Alert";
+    }
+
+    public static String doorAlertTitle() {
+        return doorAlertTitle(activeLang);
+    }
+
+    public static String doorAlertTitle(Lang lang) {
+        return isZh(lang) ? "推门提醒" : "Door alert";
+    }
+
+    public static String doorAlertStopButton() {
+        return doorAlertStopButton(activeLang);
+    }
+
+    public static String doorAlertStopButton(Lang lang) {
+        return isZh(lang) ? "停止提醒" : "Stop alert";
+    }
+
+    public static String doorAlertAudioSystemFallback() {
+        return doorAlertAudioSystemFallback(activeLang);
+    }
+
+    public static String doorAlertAudioSystemFallback(Lang lang) {
+        return isZh(lang) ? "系统音降级" : "System sound fallback";
+    }
+
+    public static String doorAlertAudioToneFallback() {
+        return doorAlertAudioToneFallback(activeLang);
+    }
+
+    public static String doorAlertAudioToneFallback(Lang lang) {
+        return isZh(lang) ? "系统音降级 (蜂鸣)" : "System tone fallback";
+    }
+
+    public static String doorAlertAudioSilent() {
+        return doorAlertAudioSilent(activeLang);
+    }
+
+    public static String doorAlertAudioSilent(Lang lang) {
+        return isZh(lang) ? "无声模式" : "Silent mode";
+    }
 }

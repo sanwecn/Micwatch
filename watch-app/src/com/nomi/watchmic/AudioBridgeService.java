@@ -39,6 +39,8 @@ import android.os.Looper;
 import android.os.PowerManager;
 import android.os.Process;
 import android.os.SystemClock;
+import android.os.VibrationEffect;
+import android.os.Vibrator;
 import android.system.ErrnoException;
 import android.system.Os;
 import android.system.OsConstants;
@@ -96,10 +98,13 @@ import java.util.function.LongSupplier;
 public class AudioBridgeService extends Service {
     private static final String TAG = "NomiAudioBridge";
     private static final String CHANNEL_ID = "nomi_mic_channel";
+    static final String ALERT_CHANNEL_ID = "nomi_desk_alert_channel";
     private static final int NOTIF_ID = 1001;
+    static final int ALERT_NOTIF_ID = 1004;
     static final int NOTIF_REQ_OPEN_APP = 0;
     static final int NOTIF_REQ_TOGGLE_MUTE = 1002;
     static final int NOTIF_REQ_STOP_BRIDGE = 1003;
+    static final int NOTIF_REQ_OPEN_ALERT = 1004;
     static final String ACTION_TOGGLE_MUTE = "com.nomi.watchmic.action.TOGGLE_MUTE";
     static final String ACTION_STOP_BRIDGE = "com.nomi.watchmic.action.STOP_BRIDGE";
     private static final long DTX_HEARTBEAT_MS = 350L;
@@ -4140,10 +4145,14 @@ public class AudioBridgeService extends Service {
     }
 
     private void createNotificationChannel() {
+        NotificationManager nm = getSystemService(NotificationManager.class);
+        if (nm == null) return;
         NotificationChannel ch = new NotificationChannel(
                 CHANNEL_ID, WatchStrings.notifChannelName(), NotificationManager.IMPORTANCE_LOW);
-        NotificationManager nm = getSystemService(NotificationManager.class);
-        if (nm != null) nm.createNotificationChannel(ch);
+        nm.createNotificationChannel(ch);
+        NotificationChannel alertCh = new NotificationChannel(
+                ALERT_CHANNEL_ID, WatchStrings.alertNotifChannelName(), NotificationManager.IMPORTANCE_HIGH);
+        nm.createNotificationChannel(alertCh);
     }
 
     public void refreshNotificationLanguage() {
@@ -4525,12 +4534,59 @@ public class AudioBridgeService extends Service {
         return Math.min(1.0f, (float) Math.sqrt(sumSq / samples) * 3.0f);
     }
 
-    private void handleDeskAlertPayload(byte[] data, int offset, int len) {
+    void handleDeskAlertPayload(byte[] data, int offset, int len) {
         Protocol.DeskAlertPayload alert = Protocol.parseDeskAlertPayload(data, offset, len);
         if (alert == null) return;
         BridgeCallback cb = callback;
         if (cb != null) {
             cb.onDeskAlert(alert.kind, alert.label);
+            return;
+        }
+        postBackgroundDeskAlert(alert.kind, alert.label);
+    }
+
+    private void postBackgroundDeskAlert(int kind, String label) {
+        if (destroying.get()) return;
+        String title = WatchStrings.deskAlertNotifTitle(kind);
+        String body = (label != null) ? label.trim() : "";
+        if (body.isEmpty()) {
+            body = title;
+        }
+        NotificationManager nm = getSystemService(NotificationManager.class);
+        if (nm != null) {
+            Intent intent = new Intent(this, MainActivity.class);
+            PendingIntent pi = PendingIntent.getActivity(
+                    this, NOTIF_REQ_OPEN_ALERT, intent, PendingIntent.FLAG_UPDATE_CURRENT);
+            Notification notif = new Notification.Builder(this, ALERT_CHANNEL_ID)
+                    .setContentTitle(title)
+                    .setContentText(body)
+                    .setSmallIcon(R.drawable.ic_launcher)
+                    .setContentIntent(pi)
+                    .setAutoCancel(true)
+                    .build();
+            nm.notify(ALERT_NOTIF_ID, notif);
+        }
+        vibrateForDeskAlert(kind);
+    }
+
+    private void vibrateForDeskAlert(int kind) {
+        try {
+            Vibrator vibrator = getSystemService(Vibrator.class);
+            if (vibrator == null || !vibrator.hasVibrator()) return;
+            if (kind == Protocol.DESK_ALERT_SUCCESS) {
+                vibrator.vibrate(VibrationEffect.createWaveform(
+                        new long[]{0, 22, 55, 38}, new int[]{0, 165, 0, 235}, -1));
+            } else if (kind == Protocol.DESK_ALERT_ERROR) {
+                vibrator.vibrate(VibrationEffect.createWaveform(
+                        new long[]{0, 42, 48, 42, 48, 60}, new int[]{0, 240, 0, 240, 0, 255}, -1));
+            } else if (kind == Protocol.DESK_ALERT_DOOR) {
+                vibrator.vibrate(VibrationEffect.createWaveform(
+                        new long[]{0, 55, 45, 55}, new int[]{0, 255, 0, 255}, -1));
+            } else {
+                vibrator.vibrate(VibrationEffect.createOneShot(26, 180));
+            }
+        } catch (RuntimeException e) {
+            Log.w(TAG, "Background alert vibration failed: " + e);
         }
     }
 

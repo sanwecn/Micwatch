@@ -35,6 +35,7 @@
 #include "adb_path.hpp"
 #include "config.hpp"
 #include "control_worker.hpp"
+#include "desk_alert.hpp"
 #include "diagnostics.hpp"
 #include "door_music.hpp"
 #include "idle_wait_policy.hpp"
@@ -781,17 +782,26 @@ public:
 
     bool isRoomSweepCalibrationActive() const noexcept { return audio_.isRoomSweepCalibrationActive(); }
 
-    bool sendDeskAlert(uint8_t kind, const std::string& utf8Label) {
+    DeskAlertStatus sendDeskAlertDetailed(uint8_t kind, const std::string& utf8Label) {
         if (!isAnyTransportConnected()) {
-            return false;
+            return DeskAlertStatus::Disconnected;
+        }
+        uint8_t testPayload[DESK_ALERT_HEADER_LEN + DESK_ALERT_MAX_LABEL_BYTES]{};
+        if (encodeDeskAlertPayload(kind, utf8Label, testPayload, sizeof(testPayload)) == 0) {
+            return DeskAlertStatus::Invalid;
         }
         ensureControlWorkerStarted();
-        return controlWorker_.enqueue([this, kind, utf8Label]() {
+        const bool enqueued = controlWorker_.enqueue([this, kind, utf8Label]() {
             uint8_t payload[DESK_ALERT_HEADER_LEN + DESK_ALERT_MAX_LABEL_BYTES]{};
             size_t len = encodeDeskAlertPayload(kind, utf8Label, payload, sizeof(payload));
             if (len == 0) return;
             sendPayloadToActiveWatchOnWorker(TYPE_DESK_ALERT, payload, static_cast<uint16_t>(len));
         });
+        return enqueued ? DeskAlertStatus::Ok : DeskAlertStatus::QueueFull;
+    }
+
+    bool sendDeskAlert(uint8_t kind, const std::string& utf8Label) {
+        return sendDeskAlertDetailed(kind, utf8Label) == DeskAlertStatus::Ok;
     }
 
     bool sendAcousticCmd(uint8_t cmd, uint8_t arg0, uint8_t arg1) {

@@ -62,6 +62,65 @@ int main() {
         assert(buf[2] == 63);
     }
 
+    // 4. Pipe reply formatting & parsing round-trips
+    {
+        const DeskAlertStatus statuses[] = {
+            DeskAlertStatus::Ok,      DeskAlertStatus::Disconnected, DeskAlertStatus::QueueFull,
+            DeskAlertStatus::Invalid, DeskAlertStatus::Timeout,      DeskAlertStatus::ServerUnavailable,
+            DeskAlertStatus::IoError,
+        };
+        for (DeskAlertStatus st : statuses) {
+            std::string wire = formatDeskAlertPipeReply(st);
+            assert(!wire.empty() && wire.back() == '\n');
+            assert(parseDeskAlertPipeReply(wire) == st);
+            assert(deskAlertStatusReasonAscii(st)[0] != '\0');
+            assert(deskAlertStatusReasonWide(st)[0] != L'\0');
+        }
+        assert(parseDeskAlertPipeReply("OK\r\n") == DeskAlertStatus::Ok);
+        assert(parseDeskAlertPipeReply("  ERR:DISCONNECTED \r\n") == DeskAlertStatus::Disconnected);
+        assert(parseDeskAlertPipeReply("") == DeskAlertStatus::IoError);
+        assert(parseDeskAlertPipeReply("ERR:UNKNOWN\n") == DeskAlertStatus::IoError);
+        DeskAlertSendResult errRes{DeskAlertStatus::Disconnected, "ERR:DISCONNECTED"};
+        std::string errMsg = formatDeskAlertCliError(errRes);
+        assert(errMsg.find("watch_disconnected") != std::string::npos);
+        assert(errMsg.find("ERR:DISCONNECTED") != std::string::npos);
+    }
+
+#ifdef _WIN32
+    // 5. Bidirectional named pipe round-trip (Windows CI)
+    {
+        DeskAlertPipeServer server;
+        DeskAlertStatus nextReply = DeskAlertStatus::Ok;
+        DeskAlertRequest lastReq{};
+        server.start([&](const DeskAlertRequest& req) -> DeskAlertStatus {
+            lastReq = req;
+            return nextReply;
+        });
+
+        DeskAlertRequest okReq{DESK_ALERT_INFO, "Connected test"};
+        DeskAlertSendResult r1 = sendDeskAlertViaPipeEx(okReq, 1500u);
+        assert(r1.ok());
+        assert(r1.status == DeskAlertStatus::Ok);
+        assert(r1.rawReply == "OK");
+        assert(lastReq.kind == DESK_ALERT_INFO);
+        assert(lastReq.utf8Label == "Connected test");
+
+        nextReply = DeskAlertStatus::Disconnected;
+        DeskAlertSendResult r2 = sendDeskAlertViaPipeEx(DeskAlertRequest{DESK_ALERT_DOOR, "Door test"}, 1500u);
+        assert(!r2.ok());
+        assert(r2.status == DeskAlertStatus::Disconnected);
+        assert(r2.rawReply == "ERR:DISCONNECTED");
+
+        nextReply = DeskAlertStatus::QueueFull;
+        DeskAlertSendResult r3 = sendDeskAlertViaPipeEx(DeskAlertRequest{DESK_ALERT_ERROR, "Queue test"}, 1500u);
+        assert(!r3.ok());
+        assert(r3.status == DeskAlertStatus::QueueFull);
+        assert(r3.rawReply == "ERR:QUEUE_FULL");
+
+        server.stop();
+    }
+#endif
+
     std::cout << "desk_alert_test PASSED\n";
     return 0;
 }

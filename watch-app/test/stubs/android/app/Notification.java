@@ -7,12 +7,14 @@ import java.util.ArrayList;
 import java.util.List;
 
 public class Notification {
+    public String channelId;
     public CharSequence contentTitle;
     public CharSequence contentText;
     public int smallIcon;
     public PendingIntent contentIntent;
     public boolean ongoing;
     public boolean onlyAlertOnce;
+    public boolean autoCancel;
     public final List<Action> actions = new ArrayList<>();
 
     public static class Action {
@@ -50,7 +52,9 @@ public class Notification {
     public static class Builder {
         private final Notification notification = new Notification();
 
-        public Builder(Context context, String channelId) {}
+        public Builder(Context context, String channelId) {
+            notification.channelId = channelId;
+        }
 
         public Builder setContentTitle(CharSequence title) {
             notification.contentTitle = title;
@@ -79,6 +83,11 @@ public class Notification {
 
         public Builder setOnlyAlertOnce(boolean onlyAlertOnce) {
             notification.onlyAlertOnce = onlyAlertOnce;
+            return this;
+        }
+
+        public Builder setAutoCancel(boolean autoCancel) {
+            notification.autoCancel = autoCancel;
             return this;
         }
 
