@@ -254,6 +254,27 @@ public class WifiCryptoTest {
         byte[] cleartextCtrl = new byte[]{Protocol.TYPE_CTRL, Protocol.FLAG_MUTED, 0, 16, 0, 1};
         TestSupport.assertTrue("cleartext 6-byte packet rejected", !pcSession.decryptUplinkForTest(cleartextCtrl, cleartextCtrl.length, dec));
 
+        // The PC synchronizes sensor settings as soon as Wi-Fi connects.
+        byte[] cmd = new byte[Protocol.ACOUSTIC_CMD_PAYLOAD_LEN];
+        Protocol.encodeAcousticCmdPayload(cmd, 0, Protocol.ACOUSTIC_CMD_SET_SENSOR_LIVE, 1, 0);
+        for (byte type : new byte[]{Protocol.TYPE_ACOUSTIC_CMD, Protocol.TYPE_DESK_ALERT}) {
+            int n = pcSession.encryptDownlinkForTest(type, (byte) 0, (byte) 0, (byte) 16, 8, cmd, 0, cmd.length, wire);
+            TestSupport.assertTrue("downlink command round trip", n == Protocol.WIFI_CRYPTO_MIN_PACKET_LEN + cmd.length
+                    && watchSession.decryptDownlink(wire, n, dec) && dec.type == type
+                    && dec.payloadLen == cmd.length && Arrays.equals(cmd, Arrays.copyOf(dec.payload, dec.payloadLen)));
+        }
+        for (byte type : new byte[]{Protocol.TYPE_SENSOR_LIVE, Protocol.TYPE_PRESENCE_WAKE,
+                Protocol.TYPE_DOOR_EVENT, Protocol.TYPE_TELEMETRY}) {
+            int n = watchSession.encryptUplink(type, (byte) 0, (byte) 91, (byte) 16, 46,
+                    pcm, 0, Protocol.SENSOR_LIVE_PAYLOAD_LEN, wire);
+            TestSupport.assertTrue("sensor uplink round trip", n > 0
+                    && pcSession.decryptUplinkForTest(wire, n, dec) && dec.type == type);
+        }
+        TestSupport.assertTrue("key sync stays USB-only", watchSession.encryptUplink(
+                Protocol.TYPE_KEY_SYNC, (byte) 0, (byte) 0, (byte) 16, 0, null, 0, 0, wire) == -1
+                && pcSession.encryptDownlinkForTest(
+                Protocol.TYPE_KEY_SYNC, (byte) 0, (byte) 0, (byte) 16, 0, null, 0, 0, wire) == -1);
+
         watchSession.close();
         pcSession.close();
     }

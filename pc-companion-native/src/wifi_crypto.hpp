@@ -664,8 +664,13 @@ private:
 
 } // namespace crypto_detail
 
-inline bool isValidWifiPacketType(uint8_t type) {
-    return type == TYPE_MIC_AUDIO || type == TYPE_SPK_AUDIO || type == TYPE_CTRL || type == TYPE_HEARTBEAT;
+inline bool isValidWifiPacketType(uint8_t type, bool watchToPc) {
+    // Sensor state is synced immediately after connection. TYPE_KEY_SYNC stays USB-only.
+    if (type == TYPE_MIC_AUDIO || type == TYPE_SPK_AUDIO || type == TYPE_CTRL || type == TYPE_HEARTBEAT) {
+        return true;
+    }
+    if (!watchToPc) return type == TYPE_DESK_ALERT || type == TYPE_ACOUSTIC_CMD;
+    return type == TYPE_TELEMETRY || type == TYPE_PRESENCE_WAKE || type == TYPE_DOOR_EVENT || type == TYPE_SENSOR_LIVE;
 }
 
 /** Non-secret 8-char uppercase SHA-256 fingerprint of the 32-byte PSK (matches Java WifiCrypto.keyFingerprint). */
@@ -1098,7 +1103,7 @@ public:
 private:
     size_t encryptDirectional(bool watchToPc, uint8_t type, uint8_t flags, uint8_t battery, uint8_t srKhz, uint16_t seq,
                               const uint8_t* payload, size_t payloadLen, uint8_t* outWireBuf, size_t outBufCap) {
-        if (!isValidWifiPacketType(type) || !outWireBuf || payloadLen > 1024u) return 0;
+        if (!isValidWifiPacketType(type, watchToPc) || !outWireBuf || payloadLen > 1024u) return 0;
         const size_t plainLen = WIFI_CRYPTO_INNER_HEADER_LEN + payloadLen;
         const size_t totalLen = WIFI_CRYPTO_HEADER_LEN + plainLen + WIFI_CRYPTO_TAG_LEN;
         if (outBufCap < totalLen) return 0;
@@ -1137,7 +1142,7 @@ private:
         if (!wireBuf || wireLen < WIFI_CRYPTO_MIN_PACKET_LEN) return false;
         if (wireBuf[0] != WIFI_CRYPTO_VERSION) return false;
         const uint8_t type = wireBuf[1];
-        if (!isValidWifiPacketType(type)) return false;
+        if (!isValidWifiPacketType(type, watchToPc)) return false;
 
         const size_t ctLen = wireLen - WIFI_CRYPTO_HEADER_LEN - WIFI_CRYPTO_TAG_LEN;
         if (ctLen < WIFI_CRYPTO_INNER_HEADER_LEN) return false;

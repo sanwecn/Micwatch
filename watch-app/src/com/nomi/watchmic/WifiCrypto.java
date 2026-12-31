@@ -497,11 +497,15 @@ public final class WifiCrypto {
         return watchNonce;
     }
 
-    public static boolean isValidWifiPacketType(byte type) {
-        return type == Protocol.TYPE_MIC_AUDIO
-                || type == Protocol.TYPE_SPK_AUDIO
-                || type == Protocol.TYPE_CTRL
-                || type == Protocol.TYPE_HEARTBEAT;
+    // Match the desktop's sensor and alert messages. TYPE_KEY_SYNC stays USB-only.
+    private static boolean isValidWifiPacketType(byte type, boolean watchToPc) {
+        if (type == Protocol.TYPE_MIC_AUDIO || type == Protocol.TYPE_SPK_AUDIO
+                || type == Protocol.TYPE_CTRL || type == Protocol.TYPE_HEARTBEAT) {
+            return true;
+        }
+        if (!watchToPc) return type == Protocol.TYPE_DESK_ALERT || type == Protocol.TYPE_ACOUSTIC_CMD;
+        return type == Protocol.TYPE_TELEMETRY || type == Protocol.TYPE_PRESENCE_WAKE
+                || type == Protocol.TYPE_DOOR_EVENT || type == Protocol.TYPE_SENSOR_LIVE;
     }
 
     /**
@@ -696,7 +700,7 @@ public final class WifiCrypto {
                 int payloadOff,
                 int payloadLen,
                 byte[] outWireBuf) {
-            if (closed || !isValidWifiPacketType(type) || payloadLen < 0) {
+            if (closed || !isValidWifiPacketType(type, watchToPc) || payloadLen < 0) {
                 return -1;
             }
             int plainLen = Protocol.WIFI_CRYPTO_INNER_HEADER_LEN + payloadLen;
@@ -767,7 +771,7 @@ public final class WifiCrypto {
                 return false;
             }
             byte type = wireBuf[1];
-            if (!isValidWifiPacketType(type)) {
+            if (!isValidWifiPacketType(type, watchToPc)) {
                 return false;
             }
             int ctAndTagLen = wireLen - Protocol.WIFI_CRYPTO_HEADER_LEN;

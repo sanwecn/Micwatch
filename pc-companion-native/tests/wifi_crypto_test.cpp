@@ -240,6 +240,25 @@ void testSessionEncryptDecryptTamperReplayAndCounterGuard() {
     assert(dec.flags == FLAG_MUTED);
     assert(dec.seq == 7);
 
+    // Connecting sends sensor controls before the next audio frame.
+    uint8_t cmd[ACOUSTIC_CMD_PAYLOAD_LEN]{};
+    encodeAcousticCmdPayload(ACOUSTIC_CMD_SET_SENSOR_LIVE, 1, 0, cmd, sizeof(cmd));
+    for (auto type : {TYPE_ACOUSTIC_CMD, TYPE_DESK_ALERT}) {
+        dlLen = pcSession.encryptDownlink(type, 0, 0, 16, 8, cmd, sizeof(cmd), dlWire, sizeof(dlWire));
+        assert(dlLen == WIFI_CRYPTO_MIN_PACKET_LEN + sizeof(cmd));
+        assert(watchSession.decryptDownlinkForTest(dlWire, dlLen, dec));
+        assert(dec.type == type && dec.payloadLen == sizeof(cmd) && std::memcmp(dec.payload, cmd, sizeof(cmd)) == 0);
+        assert(!isValidWifiPacketType(type, true));
+    }
+    for (auto type : {TYPE_SENSOR_LIVE, TYPE_PRESENCE_WAKE, TYPE_DOOR_EVENT, TYPE_TELEMETRY}) {
+        wireLen =
+            watchSession.encryptUplinkForTest(type, 0, 91, 16, 46, pcm, SENSOR_LIVE_PAYLOAD_LEN, wire, sizeof(wire));
+        assert(wireLen == WIFI_CRYPTO_MIN_PACKET_LEN + SENSOR_LIVE_PAYLOAD_LEN);
+        assert(pcSession.decryptUplink(wire, wireLen, dec) && dec.type == type);
+        assert(!isValidWifiPacketType(type, false));
+    }
+    assert(!isValidWifiPacketType(TYPE_KEY_SYNC, true) && !isValidWifiPacketType(TYPE_KEY_SYNC, false));
+
     // Counter exhaustion guard
     pcSession.setTxCounterForTest(WIFI_CRYPTO_MAX_COUNTER);
     assert(pcSession.encryptDownlink(TYPE_HEARTBEAT, 0, 0, 16, 8, nullptr, 0, dlWire, sizeof(dlWire)) == 0);
