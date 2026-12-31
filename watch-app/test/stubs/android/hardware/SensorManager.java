@@ -17,6 +17,8 @@ public class SensorManager {
     public Sensor lightNonWakeSensor;
     public Sensor pressureSensor;
     public Sensor lastRegisteredSensor;
+    public int lastSamplingPeriodUs = -1;
+    public int lastMaxReportLatencyUs = -1;
     public final List<SensorEventListener> registeredListeners = new ArrayList<>();
     public final Map<SensorEventListener, Handler> registeredHandlers = new HashMap<>();
     public int registerCalls = 0;
@@ -40,13 +42,24 @@ public class SensorManager {
     }
 
     public boolean registerListener(SensorEventListener listener, Sensor sensor, int samplingPeriodUs) {
-        return registerListener(listener, sensor, samplingPeriodUs, null);
+        return registerListener(listener, sensor, samplingPeriodUs, 0, null);
     }
 
     public boolean registerListener(SensorEventListener listener, Sensor sensor, int samplingPeriodUs, Handler handler) {
+        return registerListener(listener, sensor, samplingPeriodUs, 0, handler);
+    }
+
+    public boolean registerListener(
+            SensorEventListener listener,
+            Sensor sensor,
+            int samplingPeriodUs,
+            int maxReportLatencyUs,
+            Handler handler) {
         if (listener == null || sensor == null) return false;
         registerCalls++;
         lastRegisteredSensor = sensor;
+        lastSamplingPeriodUs = samplingPeriodUs;
+        lastMaxReportLatencyUs = maxReportLatencyUs;
         if (handler != null) {
             registerWithHandlerCalls++;
             registeredHandlers.put(listener, handler);
