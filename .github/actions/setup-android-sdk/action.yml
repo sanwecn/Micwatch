@@ -16,27 +16,14 @@ inputs:
     default: "tools/android-sdk"
 
 outputs:
-  sdk-dir:
-    description: Resolved absolute path to the provisioned Android SDK directory
-    value: ${{ steps.provision-android-sdk.outputs.sdk-dir }}
-  api-level:
-    description: Pinned Android API level
-    value: ${{ steps.provision-android-sdk.outputs.api-level }}
-  build-tools-version:
-    description: Pinned Android build-tools version
-    value: ${{ steps.provision-android-sdk.outputs.build-tools-version }}
   apksigner-path:
     description: Resolved absolute path to the pinned apksigner.bat executable
     value: ${{ steps.provision-android-sdk.outputs.apksigner-path }}
-  cache-hit:
-    description: Whether the Android SDK was restored from cache
-    value: ${{ steps.cache-android-sdk.outputs.cache-hit }}
 
 runs:
   using: composite
   steps:
     - name: Cache Android SDK
-      id: cache-android-sdk
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ${{ inputs.sdk-dir }}
@@ -136,12 +123,7 @@ runs:
         Write-Host "  aapt2: $Aapt2"
         Write-Host "  apksigner: $ApkSigner"
 
-        @(
-          "sdk-dir=$SdkDir"
-          "api-level=$ApiLevel"
-          "build-tools-version=$BuildToolsVersion"
-          "apksigner-path=$ApkSigner"
-        ) | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+        "apksigner-path=$ApkSigner" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
 
         @(
           "ANDROID_SDK_ROOT=$SdkDir"

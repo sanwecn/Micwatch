@@ -66,48 +66,62 @@ $UiTestNames = @($ManifestSections["ui_tests"].ToArray())
 $TotalSuites = $ServiceTestNames.Count + $UiTestNames.Count
 $TotalSteps = $TotalSuites + 2
 
-# ==================== PHASE 1: Service & Policy JVM Tests ====================
-$ServiceStubFiles = @(Get-ChildItem -Path (Join-Path $Root "test\stubs") -Filter "*.java" -Recurse | Sort-Object FullName | ForEach-Object { $_.FullName })
 $TestSupportFile = Join-Path $Root "test\com\nomi\watchmic\TestSupport.java"
-$ServiceTestSupportFile = Join-Path $Root "test\com\nomi\watchmic\ServiceTestSupport.java"
-$ServiceTestFiles = @($ServiceTestNames | ForEach-Object { Join-Path $Root "test\com\nomi\watchmic\$_.java" })
-$ServiceJavaFiles = @($ServiceStubFiles + $ServiceSrcFiles + $TestSupportFile + $ServiceTestSupportFile + $ServiceTestFiles)
 
-Write-Host "[1/$TotalSteps] Compiling watch-app service & policy JVM tests (JDK --release 8)..."
-& javac --release 8 -encoding UTF-8 $JavacXlint -Werror -d $ServiceOutDir @ServiceJavaFiles
-if ($LASTEXITCODE -ne 0) {
-    throw "Service test javac failed with exit code $LASTEXITCODE"
-}
+function Invoke-TestPhase {
+    param(
+        [string]$StubFolder,
+        [string]$OutDir,
+        [string]$PhaseLabel,
+        [string]$ErrorPrefix,
+        [string[]]$SrcFiles,
+        [string[]]$TestNames,
+        [int]$Step
+    )
 
-$Step = 2
-foreach ($TestName in $ServiceTestNames) {
-    Write-Host "[$Step/$TotalSteps] Running $TestName..."
-    & java -cp $ServiceOutDir "com.nomi.watchmic.$TestName"
+    $StubFiles = @(Get-ChildItem -Path (Join-Path $Root $StubFolder) -Filter "*.java" -Recurse | Sort-Object FullName | ForEach-Object { $_.FullName })
+    $TestFiles = @($TestNames | ForEach-Object { Join-Path $Root "test\com\nomi\watchmic\$_.java" })
+    $JavaFiles = @($StubFiles + $SrcFiles + $TestSupportFile + $TestFiles)
+
+    Write-Host "[$Step/$TotalSteps] Compiling $PhaseLabel (JDK --release 8)..."
+    & javac --release 8 -encoding UTF-8 $JavacXlint -Werror -d $OutDir @JavaFiles | Out-Host
     if ($LASTEXITCODE -ne 0) {
-        throw "$TestName failed with exit code $LASTEXITCODE"
+        throw "$ErrorPrefix javac failed with exit code $LASTEXITCODE"
     }
     $Step++
+
+    foreach ($TestName in $TestNames) {
+        Write-Host "[$Step/$TotalSteps] Running $TestName..."
+        & java -cp $OutDir "com.nomi.watchmic.$TestName" | Out-Host
+        if ($LASTEXITCODE -ne 0) {
+            throw "$TestName failed with exit code $LASTEXITCODE"
+        }
+        $Step++
+    }
+
+    return $Step
 }
+
+$Step = 1
+
+# ==================== PHASE 1: Service & Policy JVM Tests ====================
+$Step = Invoke-TestPhase `
+    -StubFolder "test\stubs" `
+    -OutDir $ServiceOutDir `
+    -PhaseLabel "watch-app service & policy JVM tests" `
+    -ErrorPrefix "Service test" `
+    -SrcFiles $ServiceSrcFiles `
+    -TestNames $ServiceTestNames `
+    -Step $Step
 
 # ==================== PHASE 2: UI, Renderer & Geometry JVM Tests ====================
-$UiStubFiles = @(Get-ChildItem -Path (Join-Path $Root "test\stubs_ui") -Filter "*.java" -Recurse | Sort-Object FullName | ForEach-Object { $_.FullName })
-$UiTestFiles = @($UiTestNames | ForEach-Object { Join-Path $Root "test\com\nomi\watchmic\$_.java" })
-$UiJavaFiles = @($UiStubFiles + $UiSrcFiles + $TestSupportFile + $UiTestFiles)
-
-Write-Host "[$Step/$TotalSteps] Compiling watch-app UI & geometry JVM tests (JDK --release 8)..."
-& javac --release 8 -encoding UTF-8 $JavacXlint -Werror -d $UiOutDir @UiJavaFiles
-if ($LASTEXITCODE -ne 0) {
-    throw "UI test javac failed with exit code $LASTEXITCODE"
-}
-$Step++
-
-foreach ($TestName in $UiTestNames) {
-    Write-Host "[$Step/$TotalSteps] Running $TestName..."
-    & java -cp $UiOutDir "com.nomi.watchmic.$TestName"
-    if ($LASTEXITCODE -ne 0) {
-        throw "$TestName failed with exit code $LASTEXITCODE"
-    }
-    $Step++
-}
+$Step = Invoke-TestPhase `
+    -StubFolder "test\stubs_ui" `
+    -OutDir $UiOutDir `
+    -PhaseLabel "watch-app UI & geometry JVM tests" `
+    -ErrorPrefix "UI test" `
+    -SrcFiles $UiSrcFiles `
+    -TestNames $UiTestNames `
+    -Step $Step
 
 Write-Host "ALL $TotalSuites WATCH-APP JVM TEST SUITES PASSED!"

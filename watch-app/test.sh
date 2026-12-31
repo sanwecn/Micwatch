@@ -70,75 +70,78 @@ while IFS= read -r line || [ -n "$line" ]; do
     esac
 done < "$MANIFEST_FILE"
 
-if [[ ${#SERVICE_SRC_FILES[@]} -eq 0 ]]; then
-    echo "Error: Required section '[service_sources]' is missing or empty in: $MANIFEST_FILE" >&2
-    exit 1
-fi
-if [[ ${#SERVICE_TESTS[@]} -eq 0 ]]; then
-    echo "Error: Required section '[service_tests]' is missing or empty in: $MANIFEST_FILE" >&2
-    exit 1
-fi
-if [[ ${#UI_SRC_FILES[@]} -eq 0 ]]; then
-    echo "Error: Required section '[ui_sources]' is missing or empty in: $MANIFEST_FILE" >&2
-    exit 1
-fi
-if [[ ${#UI_TESTS[@]} -eq 0 ]]; then
-    echo "Error: Required section '[ui_tests]' is missing or empty in: $MANIFEST_FILE" >&2
-    exit 1
-fi
+for section_count in \
+    "service_sources:${#SERVICE_SRC_FILES[@]}" \
+    "service_tests:${#SERVICE_TESTS[@]}" \
+    "ui_sources:${#UI_SRC_FILES[@]}" \
+    "ui_tests:${#UI_TESTS[@]}"; do
+    section="${section_count%%:*}"
+    count="${section_count#*:}"
+    if [[ "$count" -eq 0 ]]; then
+        echo "Error: Required section '[$section]' is missing or empty in: $MANIFEST_FILE" >&2
+        exit 1
+    fi
+done
 
 TOTAL_SUITES=$(( ${#SERVICE_TESTS[@]} + ${#UI_TESTS[@]} ))
 TOTAL_STEPS=$(( TOTAL_SUITES + 2 ))
 
-# ==================== PHASE 1: Service & Policy JVM Tests ====================
-SERVICE_FILES=()
-while IFS= read -r file; do
-    SERVICE_FILES+=("$file")
-done < <(find "$SCRIPT_DIR/test/stubs" -type f -name '*.java' | sort)
+run_test_phase() {
+    local stub_dir="$1"
+    local out_dir="$2"
+    local phase_label="$3"
+    local src_count="$4"
+    shift 4
 
-SERVICE_FILES+=(
-    "${SERVICE_SRC_FILES[@]}"
-    "$SCRIPT_DIR/test/com/nomi/watchmic/TestSupport.java"
-    "$SCRIPT_DIR/test/com/nomi/watchmic/ServiceTestSupport.java"
-)
+    local src_files=("${@:1:$src_count}")
+    shift "$src_count"
+    local test_names=("$@")
 
-for test_name in "${SERVICE_TESTS[@]}"; do
-    SERVICE_FILES+=("$SCRIPT_DIR/test/com/nomi/watchmic/${test_name}.java")
-done
+    local java_files=()
+    local file
+    while IFS= read -r file; do
+        java_files+=("$file")
+    done < <(find "$stub_dir" -type f -name '*.java' | sort)
 
-echo "[1/${TOTAL_STEPS}] Compiling watch-app service & policy JVM tests (JDK --release 8)..."
-javac "${JAVAC_FLAGS[@]}" -d "$SERVICE_OUT_DIR" "${SERVICE_FILES[@]}"
+    java_files+=(
+        "${src_files[@]}"
+        "$SCRIPT_DIR/test/com/nomi/watchmic/TestSupport.java"
+    )
 
-STEP=2
-for test_name in "${SERVICE_TESTS[@]}"; do
-    echo "[${STEP}/${TOTAL_STEPS}] Running ${test_name}..."
-    java -cp "$SERVICE_OUT_DIR" "com.nomi.watchmic.${test_name}"
+    local test_name
+    for test_name in "${test_names[@]}"; do
+        java_files+=("$SCRIPT_DIR/test/com/nomi/watchmic/${test_name}.java")
+    done
+
+    echo "[${STEP}/${TOTAL_STEPS}] Compiling ${phase_label} (JDK --release 8)..."
+    javac "${JAVAC_FLAGS[@]}" -d "$out_dir" "${java_files[@]}"
     STEP=$((STEP + 1))
-done
+
+    for test_name in "${test_names[@]}"; do
+        echo "[${STEP}/${TOTAL_STEPS}] Running ${test_name}..."
+        java -cp "$out_dir" "com.nomi.watchmic.${test_name}"
+        STEP=$((STEP + 1))
+    done
+}
+
+STEP=1
+
+# ==================== PHASE 1: Service & Policy JVM Tests ====================
+run_test_phase \
+    "$SCRIPT_DIR/test/stubs" \
+    "$SERVICE_OUT_DIR" \
+    "watch-app service & policy JVM tests" \
+    "${#SERVICE_SRC_FILES[@]}" \
+    "${SERVICE_SRC_FILES[@]}" \
+    "${SERVICE_TESTS[@]}"
 
 # ==================== PHASE 2: UI, Renderer & Geometry JVM Tests ====================
-UI_FILES=()
-while IFS= read -r file; do
-    UI_FILES+=("$file")
-done < <(find "$SCRIPT_DIR/test/stubs_ui" -type f -name '*.java' | sort)
-
-UI_FILES+=(
-    "${UI_SRC_FILES[@]}"
-    "$SCRIPT_DIR/test/com/nomi/watchmic/TestSupport.java"
-)
-
-for test_name in "${UI_TESTS[@]}"; do
-    UI_FILES+=("$SCRIPT_DIR/test/com/nomi/watchmic/${test_name}.java")
-done
-
-echo "[${STEP}/${TOTAL_STEPS}] Compiling watch-app UI & geometry JVM tests (JDK --release 8)..."
-javac "${JAVAC_FLAGS[@]}" -d "$UI_OUT_DIR" "${UI_FILES[@]}"
-STEP=$((STEP + 1))
-
-for test_name in "${UI_TESTS[@]}"; do
-    echo "[${STEP}/${TOTAL_STEPS}] Running ${test_name}..."
-    java -cp "$UI_OUT_DIR" "com.nomi.watchmic.${test_name}"
-    STEP=$((STEP + 1))
-done
+run_test_phase \
+    "$SCRIPT_DIR/test/stubs_ui" \
+    "$UI_OUT_DIR" \
+    "watch-app UI & geometry JVM tests" \
+    "${#UI_SRC_FILES[@]}" \
+    "${UI_SRC_FILES[@]}" \
+    "${UI_TESTS[@]}"
 
 echo "ALL ${TOTAL_SUITES} WATCH-APP JVM TEST SUITES PASSED!"
