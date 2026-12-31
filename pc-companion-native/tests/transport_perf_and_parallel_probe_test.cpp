@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <map>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -19,10 +20,14 @@
 namespace {
 
 using nomi::BtConnectPlanResult;
+using nomi::buildUsbMetadataShellCommand;
 using nomi::ConnectWaitStatus;
 using nomi::kInvalidTransportSocket;
+using nomi::kUsbMetaSeparator;
+using nomi::parseUsbMetadataShellOutput;
 using nomi::probeAdbCandidatesParallel;
 using nomi::probeChannelsParallel;
+using nomi::probeUsbMetadataBatchParallel;
 using nomi::runBtConnectPlan;
 using nomi::SubnetBroadcastCache;
 using nomi::transportCloseSocket;
@@ -31,6 +36,8 @@ using nomi::transportSetNonBlocking;
 using nomi::TransportSocket;
 using nomi::transportSteadyNowMs;
 using nomi::transportWaitSocketConnectSlice;
+using nomi::UsbDeviceInfo;
+using nomi::UsbMetaProbeBackoff;
 using nomi::WifiDiscoveryBackoff;
 using nomi::test::sleepMs;
 
@@ -811,6 +818,373 @@ uint64_t testConcurrentAdbProbing() {
     return threeUnresponsiveElapsed;
 }
 
+void testUsbMetadataParsingAndBackoff() {
+    const std::string cmd = buildUsbMetadataShellCommand();
+    assert(cmd.find("getprop ro.build.characteristics") != std::string::npos);
+    assert(cmd.find(kUsbMetaSeparator) != std::string::npos);
+    assert(cmd.find("getprop ro.product.model") != std::string::npos);
+
+    UsbDeviceInfo info;
+    // Wear OS watch with CRLF line endings
+    assert(parseUsbMetadataShellOutput(
+        "watch-1", std::string("nosdcard,watch\r\n") + kUsbMetaSeparator + "\r\nPixel Watch 2\r\n", info));
+    assert(info.serial == "watch-1");
+    assert(info.isWatch);
+    assert(info.model == "Pixel Watch 2");
+
+    // Phone with LF line endings
+    assert(parseUsbMetadataShellOutput("phone-1", std::string("default\n") + kUsbMetaSeparator + "\nPixel 8\n", info));
+    assert(info.serial == "phone-1");
+    assert(!info.isWatch);
+    assert(info.model == "Pixel 8");
+
+    // Empty ro.product.model with valid sentinel must succeed with empty model
+    assert(parseUsbMetadataShellOutput("watch-empty", std::string("watch\n") + kUsbMetaSeparator + "\n", info));
+    assert(info.serial == "watch-empty");
+    assert(info.isWatch);
+    assert(info.model.empty());
+
+    assert(parseUsbMetadataShellOutput("watch-empty-no-nl", std::string("watch\n") + kUsbMetaSeparator, info));
+    assert(info.serial == "watch-empty-no-nl");
+    assert(info.isWatch);
+    assert(info.model.empty());
+
+    // Missing sentinel must fail
+    assert(!parseUsbMetadataShellOutput("broken-1", "watch\nPixel Watch 2\n", info));
+    assert(!parseUsbMetadataShellOutput("broken-2", "", info));
+    assert(
+        !parseUsbMetadataShellOutput("broken-3", std::string("watch") + kUsbMetaSeparator + "\nPixel Watch\n", info));
+
+    // Progressive retry backoff: 2s -> 4s -> 8s -> 16s -> 30s (capped)
+    UsbMetaProbeBackoff backoff;
+    uint64_t now = 10000ULL;
+    assert(!backoff.shouldSkip("bad-1", now));
+    assert(backoff.recordFailure("bad-1", now) == 2000ULL);
+    assert(backoff.shouldSkip("bad-1", now + 1999ULL));
+    assert(!backoff.shouldSkip("bad-1", now + 2000ULL));
+
+    now += 2000ULL;
+    assert(backoff.recordFailure("bad-1", now) == 4000ULL);
+    assert(backoff.shouldSkip("bad-1", now + 3999ULL));
+    assert(!backoff.shouldSkip("bad-1", now + 4000ULL));
+
+    now += 4000ULL;
+    assert(backoff.recordFailure("bad-1", now) == 8000ULL);
+    now += 8000ULL;
+    assert(backoff.recordFailure("bad-1", now) == 16000ULL);
+    now += 16000ULL;
+    assert(backoff.recordFailure("bad-1", now) == 30000ULL);
+    now += 30000ULL;
+    assert(backoff.recordFailure("bad-1", now) == 30000ULL);
+
+    // retainOnly drops disconnected serials while keeping online ones
+    backoff.recordFailure("bad-2", now);
+    backoff.retainOnly({"bad-1"});
+    assert(backoff.shouldSkip("bad-1", now + 1000ULL));
+    assert(!backoff.shouldSkip("bad-2", now + 1000ULL));
+
+    // clearSerial resets immediately
+    backoff.clearSerial("bad-1");
+    assert(!backoff.shouldSkip("bad-1", now + 1000ULL));
+    assert(backoff.empty());
+
+    std::printf("[PASS] USB metadata shell output parsing and UsbMetaProbeBackoff progression\n");
+}
+
+class MockAdbMetadataServer {
+public:
+    explicit MockAdbMetadataServer(int slowDelayMs) : slowDelayMs_(slowDelayMs) {
+        listenSock_ = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        assert(listenSock_ != kInvalidTransportSocket);
+        const int reuse = 1;
+        setsockopt(listenSock_, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&reuse), sizeof(reuse));
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(0);
+        inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+        assert(bind(listenSock_, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+        assert(listen(listenSock_, 32) == 0);
+#ifdef _WIN32
+        int len = static_cast<int>(sizeof(addr));
+#else
+        socklen_t len = static_cast<socklen_t>(sizeof(addr));
+#endif
+        assert(getsockname(listenSock_, reinterpret_cast<sockaddr*>(&addr), &len) == 0);
+        port_ = ntohs(addr.sin_port);
+        running_.store(true);
+        acceptThread_ = std::thread(&MockAdbMetadataServer::acceptLoop, this);
+    }
+
+    ~MockAdbMetadataServer() { stop(); }
+
+    uint16_t port() const { return port_; }
+
+    int connectionCount(const std::string& serial) const {
+        std::lock_guard<std::mutex> lk(statsMtx_);
+        auto it = connCounts_.find(serial);
+        return (it != connCounts_.end()) ? it->second : 0;
+    }
+
+    void stop() {
+        if (!running_.exchange(false)) return;
+        transportCloseSocket(listenSock_);
+        listenSock_ = kInvalidTransportSocket;
+        if (acceptThread_.joinable()) acceptThread_.join();
+        std::vector<std::thread> toJoin;
+        {
+            std::lock_guard<std::mutex> lk(workerMtx_);
+            toJoin.swap(workers_);
+        }
+        for (auto& t : toJoin) {
+            if (t.joinable()) t.join();
+        }
+    }
+
+private:
+    static bool readAdbFrame(TransportSocket s, std::string& outReq) {
+        char lenHex[5]{};
+        if (!recvExactTest(s, lenHex, 4)) return false;
+        unsigned long len = std::strtoul(lenHex, nullptr, 16);
+        if (len > 4096) return false;
+        outReq.assign(len, '\0');
+        if (len > 0 && !recvExactTest(s, outReq.data(), len)) return false;
+        return true;
+    }
+
+    void handleClient(TransportSocket cli) {
+        std::string req1;
+        if (!readAdbFrame(cli, req1)) {
+            transportCloseSocket(cli);
+            return;
+        }
+        const std::string prefix = "host:transport:";
+        if (req1.rfind(prefix, 0) != 0) {
+            sendAllTest(cli, "FAIL", 4);
+            transportCloseSocket(cli);
+            return;
+        }
+        const std::string serial = req1.substr(prefix.size());
+        {
+            std::lock_guard<std::mutex> lk(statsMtx_);
+            connCounts_[serial] += 1;
+        }
+
+        if (serial.rfind("slow-", 0) == 0) {
+            sendAllTest(cli, "OKAY", 4);
+            std::string req2;
+            if (readAdbFrame(cli, req2)) {
+                sendAllTest(cli, "OKAY", 4);
+                const uint64_t deadline = transportSteadyNowMs() + static_cast<uint64_t>(slowDelayMs_);
+                while (running_.load() && transportSteadyNowMs() < deadline) {
+                    fd_set rfds;
+                    FD_ZERO(&rfds);
+                    FD_SET(cli, &rfds);
+                    timeval tv{};
+                    tv.tv_sec = 0;
+                    tv.tv_usec = 20000;
+#ifdef _WIN32
+                    int sel = select(0, &rfds, nullptr, nullptr, &tv);
+#else
+                    int sel = select(static_cast<int>(cli) + 1, &rfds, nullptr, nullptr, &tv);
+#endif
+                    if (sel > 0) {
+                        char tmp = 0;
+                        if (recv(cli, &tmp, 1, 0) <= 0) break;
+                    }
+                }
+            }
+            transportCloseSocket(cli);
+            return;
+        }
+
+        sendAllTest(cli, "OKAY", 4);
+        std::string req2;
+        const std::string expectedShell = "shell:" + buildUsbMetadataShellCommand();
+        if (!readAdbFrame(cli, req2) || req2 != expectedShell) {
+            sendAllTest(cli, "FAIL", 4);
+            transportCloseSocket(cli);
+            return;
+        }
+
+        sendAllTest(cli, "OKAY", 4);
+        std::string payload;
+        if (serial == "watch-fast") {
+            payload = std::string("nosdcard,watch\r\n") + kUsbMetaSeparator + "\r\nPixel Watch 3\r\n";
+        } else if (serial == "phone-fast") {
+            payload = std::string("default\n") + kUsbMetaSeparator + "\nPixel 9\n";
+        } else if (serial == "watch-empty-model") {
+            payload = std::string("watch\n") + kUsbMetaSeparator + "\n";
+        } else if (serial == "broken-no-sep") {
+            payload = "watch\nPixel Watch\n";
+        }
+        if (!payload.empty()) {
+            sendAllTest(cli, payload.data(), payload.size());
+        }
+        transportCloseSocket(cli);
+    }
+
+    void acceptLoop() {
+        while (running_.load()) {
+            TransportSocket cli = accept(listenSock_, nullptr, nullptr);
+            if (cli == kInvalidTransportSocket) {
+                if (!running_.load()) break;
+                sleepMs(10);
+                continue;
+            }
+            std::lock_guard<std::mutex> lk(workerMtx_);
+            workers_.emplace_back(&MockAdbMetadataServer::handleClient, this, cli);
+        }
+    }
+
+    int slowDelayMs_ = 2500;
+    TransportSocket listenSock_ = kInvalidTransportSocket;
+    uint16_t port_ = 0;
+    std::atomic<bool> running_{false};
+    std::thread acceptThread_;
+    std::mutex workerMtx_;
+    std::vector<std::thread> workers_;
+    mutable std::mutex statsMtx_;
+    std::map<std::string, int> connCounts_;
+};
+
+void testParallelUsbMetadataProbing() {
+    MockAdbMetadataServer server(2500);
+
+    // Subtest A: 3 slow devices precede the watch -> watch callback fires immediately (< 1000 ms)
+    // and each device uses exactly 1 ADB shell connection.
+    {
+        std::vector<std::string> serials = {"slow-1", "slow-2", "slow-3", "watch-fast"};
+        std::map<std::string, UsbDeviceInfo> resolved;
+        std::vector<std::string> failed;
+        uint64_t watchResolvedMs = UINT64_MAX;
+        const uint64_t t0 = transportSteadyNowMs();
+
+        probeUsbMetadataBatchParallel(
+            serials, server.port(), []() { return false; },
+            [&](const std::string& serial, bool ok, const UsbDeviceInfo& info) {
+                if (ok) {
+                    resolved[serial] = info;
+                    if (serial == "watch-fast") {
+                        watchResolvedMs = transportSteadyNowMs() - t0;
+                    }
+                } else {
+                    failed.push_back(serial);
+                }
+            },
+            350ULL, 4u);
+
+        assert(watchResolvedMs < 1000ULL);
+        assert(resolved.size() == 1u);
+        assert(resolved["watch-fast"].isWatch);
+        assert(resolved["watch-fast"].model == "Pixel Watch 3");
+        assert(failed.size() == 3u);
+        for (const auto& s : serials) {
+            assert(server.connectionCount(s) == 1);
+        }
+
+        std::printf(
+            "[PASS] Parallel USB metadata probe (3 slow + watch): watch resolved in %llu ms with 1 shell conn/device\n",
+            static_cast<unsigned long long>(watchResolvedMs));
+    }
+
+    // Subtest B: Empty model with valid sentinel succeeds; missing sentinel fails; phone parsed cleanly
+    {
+        std::vector<std::string> serials = {"phone-fast", "watch-empty-model", "broken-no-sep"};
+        std::map<std::string, UsbDeviceInfo> resolved;
+        std::vector<std::string> failed;
+
+        probeUsbMetadataBatchParallel(
+            serials, server.port(), []() { return false; },
+            [&](const std::string& serial, bool ok, const UsbDeviceInfo& info) {
+                if (ok) {
+                    resolved[serial] = info;
+                } else {
+                    failed.push_back(serial);
+                }
+            },
+            1500ULL, 4u);
+
+        assert(resolved.size() == 2u);
+        assert(!resolved["phone-fast"].isWatch);
+        assert(resolved["phone-fast"].model == "Pixel 9");
+        assert(resolved["watch-empty-model"].isWatch);
+        assert(resolved["watch-empty-model"].model.empty());
+        assert(failed.size() == 1u && failed[0] == "broken-no-sep");
+        for (const auto& s : serials) {
+            assert(server.connectionCount(s) == 1);
+        }
+
+        std::printf("[PASS] Parallel USB metadata probe: empty model accepted, missing sentinel rejected\n");
+    }
+
+    // Subtest C: Failure backoff suppresses immediate retries on subsequent tracker events
+    {
+        UsbMetaProbeBackoff backoff;
+        std::vector<std::string> online = {"slow-backoff", "watch-fast"};
+        std::map<std::string, UsbDeviceInfo> cache;
+
+        auto runPass = [&](uint64_t nowMs) {
+            std::vector<std::string> pending;
+            for (const auto& s : online) {
+                if (cache.find(s) == cache.end() && !backoff.shouldSkip(s, nowMs)) {
+                    pending.push_back(s);
+                }
+            }
+            probeUsbMetadataBatchParallel(
+                pending, server.port(), []() { return false; },
+                [&](const std::string& serial, bool ok, const UsbDeviceInfo& info) {
+                    if (ok) {
+                        backoff.clearSerial(serial);
+                        cache[serial] = info;
+                    } else {
+                        backoff.recordFailure(serial, nowMs);
+                    }
+                },
+                150ULL, 4u);
+        };
+
+        const uint64_t tStart = transportSteadyNowMs();
+        runPass(tStart);
+        assert(server.connectionCount("slow-backoff") == 1);
+        assert(cache.count("watch-fast") == 1u);
+
+        // Immediate retry (500 ms later) must be suppressed by 2 s backoff
+        runPass(tStart + 500ULL);
+        assert(server.connectionCount("slow-backoff") == 1);
+
+        // After disconnect/replug (clearSerial), retry happens immediately
+        backoff.clearSerial("slow-backoff");
+        runPass(tStart + 600ULL);
+        assert(server.connectionCount("slow-backoff") == 2);
+
+        std::printf("[PASS] Parallel USB metadata probe: failure backoff suppresses immediate retries\n");
+    }
+
+    // Subtest D: Cancellation aborts active select() slots within 200 ms without reporting failures
+    {
+        std::vector<std::string> serials = {"slow-cancel-1", "slow-cancel-2", "slow-cancel-3"};
+        std::atomic<bool> cancelled{false};
+        std::atomic<int> callbacks{0};
+        std::thread worker([&]() {
+            probeUsbMetadataBatchParallel(
+                serials, server.port(), [&]() { return cancelled.load(std::memory_order_acquire); },
+                [&](const std::string&, bool, const UsbDeviceInfo&) { callbacks.fetch_add(1); }, 2500ULL, 4u);
+        });
+        sleepMs(60);
+        const uint64_t t0 = transportSteadyNowMs();
+        cancelled.store(true, std::memory_order_release);
+        worker.join();
+        const uint64_t abortMs = transportSteadyNowMs() - t0;
+
+        assert(abortMs < 200ULL);
+        assert(callbacks.load() == 0);
+        std::printf("[PASS] Parallel USB metadata probe abort latency: %llu ms (limit < 200 ms)\n",
+                    static_cast<unsigned long long>(abortMs));
+    }
+
+    server.stop();
+}
+
 void runBeforeAfterBenchmarks(uint64_t measuredParallelAdbMs) {
     // 1. Simulated 60-second idle Wi-Fi discovery window
     constexpr uint64_t kWindowMs = 60000ULL;
@@ -876,6 +1250,8 @@ int main() {
     testBtCacheFirstAndFallbackPlan();
     testParallelRfcommDiscoveryAndAbortLatency();
     uint64_t adbElapsedMs = testConcurrentAdbProbing();
+    testUsbMetadataParsingAndBackoff();
+    testParallelUsbMetadataProbing();
     runBeforeAfterBenchmarks(adbElapsedMs);
 
     std::printf("\nALL TRANSPORT PERF AND PARALLEL PROBE TESTS PASSED\n");

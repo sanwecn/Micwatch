@@ -310,9 +310,11 @@ void verifyTransportsWatchAppWorkerRouting() {
     ss << in.rdbuf();
     const std::string src = ss.str();
 
-    // Dedicated watch-app worker member and lazy starter must exist in NomiEngine
+    // Dedicated watch-app and USB metadata worker members and lazy starters must exist in NomiEngine
     assert(src.find("ControlWorker watchAppWorker_;") != std::string::npos);
     assert(src.find("void ensureWatchAppWorkerStarted()") != std::string::npos);
+    assert(src.find("ControlWorker usbMetaWorker_;") != std::string::npos);
+    assert(src.find("void ensureUsbMetaWorkerStarted()") != std::string::npos);
 
     auto extractSnippet = [&](const std::string& anchor, size_t maxLen) {
         const size_t pos = src.find(anchor);
@@ -334,16 +336,28 @@ void verifyTransportsWatchAppWorkerRouting() {
     assert(probeFn.find("controlWorker_.enqueueCoalesced") == std::string::npos);
     assert(probeFn.find("ensureControlWorkerStarted()") == std::string::npos);
 
-    // NomiEngine::stop() must stop both workers after signalTransportShutdown()
+    // scheduleUsbMetadataProbe must route to usbMetaWorker_, never watchAppWorker_ or controlWorker_
+    const std::string metaProbeFn = extractSnippet("void scheduleUsbMetadataProbe(", 700);
+    assert(metaProbeFn.find("ensureUsbMetaWorkerStarted();") != std::string::npos);
+    assert(metaProbeFn.find("usbMetaWorker_.enqueueCoalesced(kCoalesceUsbMetaProbe") != std::string::npos);
+    assert(metaProbeFn.find("watchAppWorker_.enqueueCoalesced") == std::string::npos);
+    assert(metaProbeFn.find("ensureWatchAppWorkerStarted()") == std::string::npos);
+    assert(metaProbeFn.find("controlWorker_.enqueueCoalesced") == std::string::npos);
+    assert(metaProbeFn.find("ensureControlWorkerStarted()") == std::string::npos);
+
+    // NomiEngine::stop() must stop all workers after signalTransportShutdown()
     const std::string stopFn = extractSnippet("void stop() {", 500);
     const size_t sigPos = stopFn.find("signalTransportShutdown();");
     const size_t ctrlStopPos = stopFn.find("controlWorker_.stop();");
     const size_t watchStopPos = stopFn.find("watchAppWorker_.stop();");
+    const size_t metaStopPos = stopFn.find("usbMetaWorker_.stop();");
     assert(sigPos != std::string::npos);
     assert(ctrlStopPos != std::string::npos);
     assert(watchStopPos != std::string::npos);
+    assert(metaStopPos != std::string::npos);
     assert(sigPos < ctrlStopPos);
     assert(sigPos < watchStopPos);
+    assert(sigPos < metaStopPos);
 }
 
 void testDedicatedWatchAppWorkerPreventsControlStall() {
