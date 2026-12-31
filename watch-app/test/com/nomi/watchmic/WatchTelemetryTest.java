@@ -336,6 +336,7 @@ public class WatchTelemetryTest {
 
             // 2. Hardware timestamp conversion during batched bursts (frozen wall clock) + final-value delivery
             sm.pressureSensor.setFifoMaxEventCount(64);
+            TestSupport.setField(svc, "sensorLiveStreamEnabled", true);
             TestSupport.setField(svc, "doorSentinelEnabled", true);
             TestSupport.setField(svc, "connected", true);
             ((java.util.concurrent.atomic.AtomicBoolean) TestSupport.getField(svc, "running")).set(true);
