@@ -606,10 +606,15 @@ public:
     int totalConnections() const { return totalConnections_.load(); }
 
     void stop() {
-        if (!running_.exchange(false)) return;
-        transportCloseSocket(listenSock_);
+        const bool wasRunning = running_.exchange(false);
+        if (listenSock_ != kInvalidTransportSocket) {
+            transportCloseSocket(listenSock_);
+        }
+        if (wasRunning && acceptThread_.joinable()) {
+            acceptThread_.join();
+        }
         listenSock_ = kInvalidTransportSocket;
-        if (acceptThread_.joinable()) acceptThread_.join();
+        if (!wasRunning) return;
         std::vector<std::thread> toJoin;
         {
             std::lock_guard<std::mutex> lk(workerMtx_);
@@ -623,7 +628,7 @@ public:
 protected:
     void start() {
         running_.store(true);
-        acceptThread_ = std::thread(&MockAdbServerBase::acceptLoop, this);
+        acceptThread_ = std::thread(&MockAdbServerBase::acceptLoop, this, listenSock_);
     }
 
     static bool readAdbFrame(TransportSocket s, std::string& outReq) {
@@ -677,9 +682,9 @@ private:
         transportCloseSocket(cli);
     }
 
-    void acceptLoop() {
+    void acceptLoop(TransportSocket listenSock) {
         while (running_.load()) {
-            TransportSocket cli = accept(listenSock_, nullptr, nullptr);
+            TransportSocket cli = accept(listenSock, nullptr, nullptr);
             if (cli == kInvalidTransportSocket) {
                 if (!running_.load()) break;
                 sleepMs(10);
@@ -839,22 +844,24 @@ uint64_t testConcurrentAdbProbing() {
                     static_cast<unsigned long long>(abortMs));
     }
 
-    // Subtest D: Empty serial candidates are rejected without opening sockets
+    // Subtest D: Empty serial candidates are rejected without opening sockets.
+    // Use a dedicated server so cancelled connections from Subtest C cannot
+    // race into this subtest's connection count.
     {
-        const int connBeforeEmptyOnly = server.totalConnections();
+        MockAdbServer emptySerialServer("watch-serial-ok", 2500);
         auto [emptySock, emptySerial] =
-            probeAdbCandidatesParallel({""}, server.port(), 19678, []() { return false; }, 500ULL, 4u);
+            probeAdbCandidatesParallel({""}, emptySerialServer.port(), 19678, []() { return false; }, 500ULL, 4u);
         assert(emptySock == kInvalidTransportSocket);
         assert(emptySerial.empty());
-        assert(server.totalConnections() == connBeforeEmptyOnly);
+        assert(emptySerialServer.totalConnections() == 0);
 
-        const int connBeforeMixed = server.totalConnections();
         auto [mixedSock, mixedSerial] = probeAdbCandidatesParallel(
-            {"", "watch-serial-ok"}, server.port(), 19678, []() { return false; }, 500ULL, 4u);
+            {"", "watch-serial-ok"}, emptySerialServer.port(), 19678, []() { return false; }, 500ULL, 4u);
         assert(mixedSock != kInvalidTransportSocket);
         assert(mixedSerial == "watch-serial-ok");
         transportCloseSocket(mixedSock);
-        assert(server.totalConnections() == connBeforeMixed + 1);
+        assert(emptySerialServer.totalConnections() == 1);
+        emptySerialServer.stop();
         std::printf("[PASS] Concurrent ADB probe skips empty serial candidates without opening connections\n");
     }
 
@@ -1129,14 +1136,16 @@ void testParallelUsbMetadataProbing() {
                     static_cast<unsigned long long>(abortMs));
     }
 
-    // Subtest E: Empty serial candidate reports failure immediately without opening a connection
+    // Subtest E: Empty serial candidate reports failure immediately without opening a connection.
+    // Use a dedicated server so cancelled connections from Subtest D cannot
+    // race into this subtest's connection count.
     {
-        const int totalBefore = server.totalConnections();
+        MockAdbMetadataServer emptySerialServer(2500);
         std::map<std::string, UsbDeviceInfo> resolved;
         std::vector<std::string> failed;
 
         probeUsbMetadataBatchParallel(
-            {"", "watch-fast"}, server.port(), []() { return false; },
+            {"", "watch-fast"}, emptySerialServer.port(), []() { return false; },
             [&](const std::string& serial, bool ok, const UsbDeviceInfo& info) {
                 if (ok) {
                     resolved[serial] = info;
@@ -1150,8 +1159,10 @@ void testParallelUsbMetadataProbing() {
         assert(resolved.size() == 1u);
         assert(resolved["watch-fast"].isWatch);
         assert(resolved["watch-fast"].model == "Pixel Watch 3");
-        assert(server.connectionCount("") == 0);
-        assert(server.totalConnections() == totalBefore + 1);
+        assert(emptySerialServer.connectionCount("") == 0);
+        assert(emptySerialServer.connectionCount("watch-fast") == 1);
+        assert(emptySerialServer.totalConnections() == 1);
+        emptySerialServer.stop();
         std::printf("[PASS] Parallel USB metadata probe rejects empty serial without opening a connection\n");
     }
 
