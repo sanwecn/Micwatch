@@ -148,10 +148,6 @@ inline float dbfsToMeterFraction(float dbfs) noexcept {
     return (dbfs - kMicMeterMinDbfs) / (kMicMeterMaxDbfs - kMicMeterMinDbfs);
 }
 
-inline int quantizeDbfsPx(float dbfs, int trackWidthPx) noexcept {
-    return quantizeMeterWidthPx(dbfsToMeterFraction(dbfs), trackWidthPx);
-}
-
 struct MicMeterTracker {
     float displayDbfs = kMicMeterMinDbfs;
     float peakHoldDbfs = kMicMeterMinDbfs;
