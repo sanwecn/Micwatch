@@ -9,6 +9,9 @@ public class AudioManager {
     public static final int AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE = 4;
     public static final int AUDIOFOCUS_GAIN = 1;
     public static final int AUDIOFOCUS_REQUEST_FAILED = 0;
+    public static final int AUDIOFOCUS_REQUEST_GRANTED = 1;
+    public static final int AUDIOFOCUS_REQUEST_DELAYED = 2;
+    public static final int AUDIOFOCUS_LOSS = -1;
     public static final int AUDIOFOCUS_LOSS_TRANSIENT = -2;
     public interface OnAudioFocusChangeListener { void onAudioFocusChange(int change); }
     public int focusCalls;
