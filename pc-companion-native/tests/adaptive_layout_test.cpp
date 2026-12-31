@@ -1083,6 +1083,10 @@ void testNoiseLevelSliderConditionalLayout() {
         assert(loGate.clientHeight == loOff.clientHeight + 30);
         assert(loRnn.slNoiseLevel.y > loRnn.cbNoiseSupp.y);
         assert(loRnn.slMic.y > loRnn.slNoiseLevel.y);
+        verifyLayoutGeometry(m, true, SetupBannerState{}, true, true, false, true, LayoutWidthHints{},
+                             NoiseSuppressionMode::Rnnoise);
+        verifyLayoutGeometry(m, false, SetupBannerState{}, true, true, false, false, LayoutWidthHints{},
+                             NoiseSuppressionMode::LegacyGate);
 
         verifyLayoutGeometry(m, false, SetupBannerState{}, false, true, false, false, LayoutWidthHints{},
                              NoiseSuppressionMode::Off);
