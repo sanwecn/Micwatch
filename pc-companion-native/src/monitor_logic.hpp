@@ -76,7 +76,8 @@ inline void processAndTeeWatchMicPcm(const int16_t* pcm, size_t samples, uint32_
                                      float& outMicLevel, BufferPreset preset = BufferPreset::Balanced,
                                      bool pushToPrimary = true, RnnoiseDenoiser* denoiser = nullptr,
                                      uint32_t* outEffectiveRate = nullptr, RoomEqBank* roomEq = nullptr,
-                                     MicMeterSample* outMeter = nullptr) {
+                                     MicMeterSample* outMeter = nullptr, float rnnoiseStrength = 1.0f,
+                                     float gateThreshold = 0.015f) {
     if (!pcm || !pushScratch || samples == 0) {
         if (outEffectiveRate) *outEffectiveRate = srcRate;
         if (outMeter) *outMeter = MicMeterSample{};
@@ -94,7 +95,8 @@ inline void processAndTeeWatchMicPcm(const int16_t* pcm, size_t samples, uint32_
 
     if (noiseMode == NoiseSuppressionMode::Rnnoise && denoiser && denoiser->isReady() &&
         (srcRate == RnnoiseDenoiser::kTargetRate || srcRate == RnnoiseDenoiser::kWirelessRate)) {
-        outSamples = denoiser->processPcm16(pcm, samples, srcRate, pushScratch, kScratchCap, effectiveRate);
+        outSamples =
+            denoiser->processPcm16(pcm, samples, srcRate, pushScratch, kScratchCap, effectiveRate, rnnoiseStrength);
         if (outSamples == 0) {
             outMicLevel = 0.0f;
             if (outEffectiveRate) *outEffectiveRate = effectiveRate;
@@ -148,7 +150,9 @@ inline void processAndTeeWatchMicPcm(const int16_t* pcm, size_t samples, uint32_
         meterPeakAbs = preClipPeakAbs;
         rms = std::sqrt(sumSq / static_cast<float>(samples));
         if (noiseMode == NoiseSuppressionMode::LegacyGate) {
-            float targetG = (rms > 0.015f) ? 1.0f : 0.08f;
+            const float effectiveThreshold =
+                std::isfinite(gateThreshold) ? std::clamp(gateThreshold, 0.005f, 0.080f) : 0.015f;
+            float targetG = (rms > effectiveThreshold) ? 1.0f : 0.08f;
             gateGain += (targetG - gateGain) * (targetG > gateGain ? 0.55f : 0.10f);
             if (std::fabs(gateGain - 1.0f) > 1e-4f) {
                 for (size_t i = 0; i < samples; ++i) {

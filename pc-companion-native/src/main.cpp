@@ -126,6 +126,7 @@ enum ControlIds : int {
     ID_BTN_ROOM_EQ_CANCEL = 147,
     ID_BTN_ROOM_EQ_RESET = 148,
     ID_COMBO_USB = 149,
+    ID_SLIDER_NOISE_LEVEL = 150,
     ID_TRAY_SHOW = 201,
     ID_TRAY_MUTE = 202,
     ID_TRAY_EXIT = 203,
@@ -1170,6 +1171,7 @@ struct AppState {
     bool layoutWifiMismatch = false;
     bool layoutMonitorEnabled = false;
     bool layoutShowTelemetry = false;
+    nomi::NoiseSuppressionMode layoutNoiseSuppression = nomi::NoiseSuppressionMode::Off;
     nomi::SensorPanelConfig layoutSensorPanel;
     nomi::SetupBannerState bannerState;
     bool bannerCollapsed = false;
@@ -1244,6 +1246,7 @@ struct AppState {
     HWND lblLoop = nullptr, cbLoop = nullptr;
     HWND lblBufferPreset = nullptr, cbBufferPreset = nullptr;
     HWND lblNoiseSupp = nullptr, cbNoiseSupp = nullptr;
+    HWND lblNoiseLevel = nullptr, slNoiseLevel = nullptr, lblNoiseLevelVal = nullptr;
     HWND lblMic = nullptr, slMic = nullptr, lblMicVal = nullptr;
     HWND lblSpk = nullptr, slSpk = nullptr, lblSpkVal = nullptr;
     HWND chkEcho = nullptr, chkAutostart = nullptr, chkMonitor = nullptr, chkPresenceWake = nullptr,
@@ -1544,6 +1547,8 @@ void applyConfigToEngine(AppState& app) {
     app.engine.setMicGain(app.config.micGain);
     app.engine.setSpeakerGain(app.config.speakerGain);
     app.engine.setNoiseSuppression(app.config.noiseSuppression);
+    app.engine.setRnnoiseStrength(app.config.rnnoiseStrength);
+    app.engine.setLegacyGateThreshold(app.config.legacyGateThreshold);
     app.engine.setEchoInterlock(app.config.echoInterlock);
     app.engine.setRoomEqConfig(app.config.roomEqEnabled, app.config.roomEqGainsDb);
     app.doorSentinelPolicy.setEnabled(app.config.doorSentinel);
@@ -2013,6 +2018,60 @@ void handleGainSliderScroll(AppState& app, HWND slider, HWND valueLabel, UINT sc
     }
 }
 
+void syncNoiseLevelControl(AppState& app) {
+    if (app.lblNoiseLevel) {
+        SetWindowTextW(app.lblNoiseLevel, nomi::noiseLevelLabel(app.config.noiseSuppression));
+    }
+    if (!app.slNoiseLevel || !app.lblNoiseLevelVal) {
+        return;
+    }
+    if (app.config.noiseSuppression == nomi::NoiseSuppressionMode::LegacyGate) {
+        int pos = nomi::legacyGateThresholdToSliderPos(app.config.legacyGateThreshold);
+        app.config.legacyGateThreshold = nomi::sliderPosToLegacyGateThreshold(pos);
+        SendMessageW(app.slNoiseLevel, TBM_SETRANGE, TRUE,
+                     MAKELPARAM(nomi::kLegacyGateSliderMin, nomi::kLegacyGateSliderMax));
+        SendMessageW(app.slNoiseLevel, TBM_SETPOS, TRUE, pos);
+        SetWindowTextW(app.lblNoiseLevelVal,
+                       nomi::formatLegacyGateThresholdValue(app.config.legacyGateThreshold).c_str());
+    } else {
+        int pos = nomi::rnnoiseStrengthToSliderPos(app.config.rnnoiseStrength);
+        app.config.rnnoiseStrength = nomi::sliderPosToRnnoiseStrength(pos);
+        SendMessageW(app.slNoiseLevel, TBM_SETRANGE, TRUE,
+                     MAKELPARAM(nomi::kRnnoiseStrengthSliderMin, nomi::kRnnoiseStrengthSliderMax));
+        SendMessageW(app.slNoiseLevel, TBM_SETPOS, TRUE, pos);
+        wchar_t buf[16]{};
+        swprintf_s(buf, L"%d%%", pos);
+        SetWindowTextW(app.lblNoiseLevelVal, buf);
+    }
+    InvalidateRect(app.slNoiseLevel, nullptr, FALSE);
+}
+
+void handleNoiseLevelSliderScroll(AppState& app, UINT scrollCode) {
+    if (!app.slNoiseLevel || !app.lblNoiseLevelVal) {
+        return;
+    }
+    int pos = static_cast<int>(SendMessageW(app.slNoiseLevel, TBM_GETPOS, 0, 0));
+    if (app.config.noiseSuppression == nomi::NoiseSuppressionMode::LegacyGate) {
+        float threshold = nomi::sliderPosToLegacyGateThreshold(pos);
+        app.config.legacyGateThreshold = threshold;
+        app.configDirty = true;
+        app.engine.setLegacyGateThreshold(threshold);
+        SetWindowTextW(app.lblNoiseLevelVal, nomi::formatLegacyGateThresholdValue(threshold).c_str());
+    } else if (app.config.noiseSuppression == nomi::NoiseSuppressionMode::Rnnoise) {
+        int clampedPos = std::clamp(pos, nomi::kRnnoiseStrengthSliderMin, nomi::kRnnoiseStrengthSliderMax);
+        float strength = nomi::sliderPosToRnnoiseStrength(clampedPos);
+        app.config.rnnoiseStrength = strength;
+        app.configDirty = true;
+        app.engine.setRnnoiseStrength(strength);
+        wchar_t buf[16]{};
+        swprintf_s(buf, L"%d%%", clampedPos);
+        SetWindowTextW(app.lblNoiseLevelVal, buf);
+    }
+    if (scrollCode == TB_ENDTRACK) {
+        saveConfig(app);
+    }
+}
+
 void showFirstTrayNotice(AppState& app) {
     if (!app.trayAdded || app.config.trayNoticeShown) return;
     NOTIFYICONDATAW info = app.nid;
@@ -2339,9 +2398,9 @@ void applyAdaptiveLayout(AppState& app, bool force = false, const RECT* dpiSugge
         app.bannerCollapseUserOverride = false;
         app.bannerCollapsed = false;
     } else if (!app.bannerCollapseUserOverride) {
-        app.bannerCollapsed = nomi::shouldDefaultBannerCollapsed(app.config.mode, duplex, expandedBanner, maxClientH,
-                                                                 monitorEnabled, wifiPaired, wifiMismatch, sensorCfg,
-                                                                 app.showDevTelemetry, app.layoutWidthHints);
+        app.bannerCollapsed = nomi::shouldDefaultBannerCollapsed(
+            app.config.mode, duplex, expandedBanner, maxClientH, monitorEnabled, wifiPaired, wifiMismatch, sensorCfg,
+            app.showDevTelemetry, app.layoutWidthHints, app.config.noiseSuppression);
     }
     const nomi::SetupBannerState nextBanner = nomi::computeSetupBannerState(
         app.config.mode, app.lastStatus.vbcableFound, app.lastStatus.adbMissing, app.bannerCollapsed,
@@ -2355,8 +2414,8 @@ void applyAdaptiveLayout(AppState& app, bool force = false, const RECT* dpiSugge
     if (!force && app.layoutInitialized && !dpiChanged && !langChanged && app.layoutMode == app.config.mode &&
         app.layoutDuplexActive == duplex && app.layoutMonitorEnabled == monitorEnabled &&
         app.layoutWifiPaired == wifiPaired && app.layoutWifiMismatch == wifiMismatch &&
-        app.layoutShowTelemetry == app.showDevTelemetry && app.layoutSensorPanel == sensorCfg &&
-        app.bannerState == nextBanner) {
+        app.layoutShowTelemetry == app.showDevTelemetry && app.layoutNoiseSuppression == app.config.noiseSuppression &&
+        app.layoutSensorPanel == sensorCfg && app.bannerState == nextBanner) {
         if ((usbPresentChanged || watchAppBannerTextChanged) && app.uiVisible && !IsIconic(app.hwnd)) {
             app.lastBannerUsbPresent = app.lastStatus.usbHardwarePresent;
             app.lastBannerWatchAppInstalling = app.lastStatus.watchAppInstalling;
@@ -2371,7 +2430,7 @@ void applyAdaptiveLayout(AppState& app, bool force = false, const RECT* dpiSugge
 
     const nomi::WindowLayout layout =
         nomi::computeWindowLayout(app.config.mode, duplex, nextBanner, monitorEnabled, wifiPaired, wifiMismatch,
-                                  sensorCfg, app.showDevTelemetry, app.layoutWidthHints);
+                                  sensorCfg, app.showDevTelemetry, app.layoutWidthHints, app.config.noiseSuppression);
     app.layoutInitialized = true;
     app.layoutDpi = app.dpi;
     app.layoutLanguage = activeLang;
@@ -2381,6 +2440,7 @@ void applyAdaptiveLayout(AppState& app, bool force = false, const RECT* dpiSugge
     app.layoutWifiMismatch = wifiMismatch;
     app.layoutMonitorEnabled = monitorEnabled;
     app.layoutShowTelemetry = app.showDevTelemetry;
+    app.layoutNoiseSuppression = app.config.noiseSuppression;
     app.layoutSensorPanel = sensorCfg;
     app.bannerState = nextBanner;
     app.lastBannerUsbPresent = app.lastStatus.usbHardwarePresent;
@@ -2557,6 +2617,10 @@ void applyAdaptiveLayout(AppState& app, bool force = false, const RECT* dpiSugge
 
     place(app.lblNoiseSupp, layout.lblNoiseSupp, true);
     place(app.cbNoiseSupp, layout.cbNoiseSupp, true);
+
+    place(app.lblNoiseLevel, layout.lblNoiseLevel, layout.showNoiseLevel);
+    place(app.slNoiseLevel, layout.slNoiseLevel, layout.showNoiseLevel);
+    place(app.lblNoiseLevelVal, layout.lblNoiseLevelVal, layout.showNoiseLevel);
 
     place(app.lblMic, layout.lblMic, true);
     place(app.slMic, layout.slMic, true);
@@ -4325,6 +4389,11 @@ void createUiControls(HWND hwnd, AppState& app) {
     }
     SendMessageW(app.cbNoiseSupp, CB_SETCURSEL, nsIdx, 0);
 
+    app.lblNoiseLevel = mkLabel(nomi::noiseLevelLabel(app.config.noiseSuppression));
+    app.slNoiseLevel = mkSlider(ID_SLIDER_NOISE_LEVEL);
+    app.lblNoiseLevelVal = mkLabel(L"");
+    syncNoiseLevelControl(app);
+
     // Gain sliders
     int micPos = nomi::micGainToSliderPos(app.config.micGain);
     app.config.micGain = micPos / 10.0f;
@@ -4528,6 +4597,7 @@ void applyLanguageChange(AppState& app, nomi::AppLanguage newLang) {
         }
         SendMessageW(app.cbNoiseSupp, CB_SETCURSEL, curNs, 0);
     }
+    syncNoiseLevelControl(app);
     setText(app.lblMic, nomi::StrId::LblMicGain);
     setText(app.lblSpk, nomi::StrId::LblSpeakerVol);
     setText(app.chkEcho, nomi::StrId::ChkEchoInterlock);
@@ -5369,6 +5439,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     break;
                 case ID_SLIDER_MIC:
                 case ID_SLIDER_SPK:
+                case ID_SLIDER_NOISE_LEVEL:
                     return drawCustomTrackbar(*cd, *app);
                 default:
                     break;
@@ -5539,6 +5610,8 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         } else if (src == app->slSpk) {
             handleGainSliderScroll(*app, app->slSpk, app->lblSpkVal, scrollCode, app->config.speakerGain,
                                    &nomi::NomiEngine::setSpeakerGain);
+        } else if (src == app->slNoiseLevel) {
+            handleNoiseLevelSliderScroll(*app, scrollCode);
         }
         return 0;
     }
@@ -5757,6 +5830,8 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 app->config.noiseSuppression = mode;
                 app->config.noiseGate = (mode == nomi::NoiseSuppressionMode::LegacyGate);
                 app->engine.setNoiseSuppression(mode);
+                syncNoiseLevelControl(*app);
+                applyAdaptiveLayout(*app);
                 saveConfig(*app);
             }
             break;
@@ -6432,9 +6507,9 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow) 
     app.config = nomi::loadAppConfig(app.configPath);
     app.showDevTelemetry = nomi::shouldShowDevTelemetryUi(cliDevTelemetry, app.config.telemetryWorkspaceId);
     nomi::setAppLanguagePref(app.config.language);
-    const nomi::WindowLayout initialLayout =
-        nomi::computeWindowLayout(app.config.mode, false, nomi::SetupBannerState{}, false, true, false,
-                                  nomi::SensorPanelConfig{}, app.showDevTelemetry);
+    const nomi::WindowLayout initialLayout = nomi::computeWindowLayout(
+        app.config.mode, false, nomi::SetupBannerState{}, false, true, false, nomi::SensorPanelConfig{},
+        app.showDevTelemetry, nomi::LayoutWidthHints{}, app.config.noiseSuppression);
 
     DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
     RECT wr{0, 0, scaleDpi(initialLayout.clientWidth, app.dpi), scaleDpi(initialLayout.clientHeight, app.dpi)};

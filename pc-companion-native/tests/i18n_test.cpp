@@ -323,6 +323,16 @@ void testDualLanguageFormatters() {
     assert(std::wstring(nomi::tr(nomi::StrId::TrayTelemetryMissingWorkspaceBody, nomi::ResolvedLanguage::English))
                .find(L"telemetry_workspace_id") != std::wstring::npos);
 
+    // Noise suppression strength & gate threshold localized labels
+    assert(std::wstring(nomi::tr(nomi::StrId::LblNoiseStrength, nomi::ResolvedLanguage::English)) == L"Strength:");
+    assert(std::wstring(nomi::tr(nomi::StrId::LblNoiseStrength, nomi::ResolvedLanguage::Chinese)) == L"降噪强度:");
+    assert(std::wstring(nomi::tr(nomi::StrId::LblGateThreshold, nomi::ResolvedLanguage::English)) == L"Threshold:");
+    assert(std::wstring(nomi::tr(nomi::StrId::LblGateThreshold, nomi::ResolvedLanguage::Chinese)) == L"门限阈值:");
+    assert(std::wstring(nomi::noiseLevelLabel(nomi::NoiseSuppressionMode::Rnnoise, nomi::ResolvedLanguage::English)) ==
+           L"Strength:");
+    assert(std::wstring(nomi::noiseLevelLabel(nomi::NoiseSuppressionMode::LegacyGate,
+                                              nomi::ResolvedLanguage::Chinese)) == L"门限阈值:");
+
     std::printf("[PASS] dual-language English and Chinese formatters\n");
 }
 

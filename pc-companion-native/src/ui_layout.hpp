@@ -81,6 +81,7 @@ struct WindowLayout {
     bool showMonitorAccent = false;
     bool showSensorPanel = false;
     bool showTelemetry = false;
+    bool showNoiseLevel = false;
     SensorPanelConfig sensorPanel{};
 
     int headerHeight = kHeaderHeightCompact;
@@ -160,6 +161,10 @@ struct WindowLayout {
     UiRect lblNoiseSupp;
     UiRect cbNoiseSupp;
 
+    UiRect lblNoiseLevel;
+    UiRect slNoiseLevel;
+    UiRect lblNoiseLevelVal;
+
     UiRect lblMic;
     UiRect slMic;
     UiRect lblMicVal;
@@ -210,6 +215,15 @@ inline const wchar_t* loopDeviceLabel(bool showSpeaker, ResolvedLanguage lang = 
     return showSpeaker ? tr(StrId::LblLoopbackSource, lang) : tr(StrId::LblMonitorOutput, lang);
 }
 
+inline bool shouldShowNoiseLevelSlider(NoiseSuppressionMode mode) {
+    return mode != NoiseSuppressionMode::Off;
+}
+
+inline const wchar_t* noiseLevelLabel(NoiseSuppressionMode mode, ResolvedLanguage lang = getActiveLanguage()) {
+    return (mode == NoiseSuppressionMode::LegacyGate) ? tr(StrId::LblGateThreshold, lang)
+                                                      : tr(StrId::LblNoiseStrength, lang);
+}
+
 inline int computeMaxClientHeightLogical(int workAreaHeightPx, int nonClientHeightPx, unsigned int dpi) {
     if (workAreaHeightPx <= 0 || dpi == 0) return 0;
     const int maxClientPx = std::max(0, workAreaHeightPx - std::max(0, nonClientHeightPx));
@@ -255,9 +269,11 @@ inline WindowLayout
 computeWindowLayout(ModePref mode, bool duplexActive, const SetupBannerState& banner = SetupBannerState{},
                     bool localMonitorEnabled = false, bool wifiPaired = true, bool showWifiMismatch = false,
                     const SensorPanelConfig& sensorPanel = SensorPanelConfig{}, bool showTelemetry = false,
-                    const LayoutWidthHints& widthHints = LayoutWidthHints{}) {
+                    const LayoutWidthHints& widthHints = LayoutWidthHints{},
+                    NoiseSuppressionMode noiseSuppression = NoiseSuppressionMode::Off) {
     WindowLayout lo;
     lo.showTelemetry = showTelemetry;
+    lo.showNoiseLevel = shouldShowNoiseLevelSlider(noiseSuppression);
     lo.showBanner = banner.visible;
     lo.bannerCollapsed = banner.visible && banner.collapsed;
     lo.showBannerVbCable = banner.visible && !banner.collapsed && banner.needVbCable;
@@ -452,6 +468,13 @@ computeWindowLayout(ModePref mode, bool duplexActive, const SetupBannerState& ba
     lo.cbNoiseSupp = {118, y, 348, 160};
     y += 30;
 
+    if (lo.showNoiseLevel) {
+        lo.lblNoiseLevel = {18, y + 4, 96, 20};
+        lo.slNoiseLevel = {118, y, 285, 26};
+        lo.lblNoiseLevelVal = {410, y + 4, 56, 20};
+        y += 30;
+    }
+
     lo.lblMic = {18, y + 4, 96, 20};
     lo.slMic = {118, y, 285, 26};
     lo.lblMicVal = {410, y + 4, 56, 20};
@@ -561,7 +584,8 @@ inline bool shouldDefaultBannerCollapsed(ModePref mode, bool duplexActive, const
                                          bool showWifiMismatch = false,
                                          const SensorPanelConfig& sensorPanel = SensorPanelConfig{},
                                          bool showTelemetry = false,
-                                         const LayoutWidthHints& widthHints = LayoutWidthHints{}) {
+                                         const LayoutWidthHints& widthHints = LayoutWidthHints{},
+                                         NoiseSuppressionMode noiseSuppression = NoiseSuppressionMode::Off) {
     if (!banner.visible || maxClientHeight <= 0) {
         return false;
     }
@@ -570,7 +594,7 @@ inline bool shouldDefaultBannerCollapsed(ModePref mode, bool duplexActive, const
         /*collapsed=*/false, banner.vbCableHealth, banner.needWatchApp, banner.needDefaultMicHint);
     const WindowLayout expandedLayout =
         computeWindowLayout(mode, duplexActive, expanded, localMonitorEnabled, wifiPaired, showWifiMismatch,
-                            sensorPanel, showTelemetry, widthHints);
+                            sensorPanel, showTelemetry, widthHints, noiseSuppression);
     return expandedLayout.clientHeight > maxClientHeight;
 }
 

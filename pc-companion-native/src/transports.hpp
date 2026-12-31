@@ -1210,6 +1210,14 @@ public:
             audio_.resetNoiseSuppressor();
         }
     }
+    void setRnnoiseStrength(float strength) {
+        rnnoiseStrength_.store(std::isfinite(strength) ? std::clamp(strength, 0.0f, 1.0f) : 1.0f,
+                               std::memory_order_relaxed);
+    }
+    void setLegacyGateThreshold(float threshold) {
+        legacyGateThreshold_.store(std::isfinite(threshold) ? std::clamp(threshold, 0.005f, 0.080f) : 0.015f,
+                                   std::memory_order_relaxed);
+    }
     void setEchoInterlock(bool en) { echoInterlock_.store(en); }
     void setBufferPreset(BufferPreset preset) { audio_.setBufferPreset(preset); }
 
@@ -3610,7 +3618,9 @@ private:
             MicMeterSample meter{};
             audio_.pushWatchMicPcm(reinterpret_cast<const int16_t*>(payload), payloadBytes / 2, sr, wirelessBuffer,
                                    micGain_.load(std::memory_order_relaxed),
-                                   noiseSuppression_.load(std::memory_order_relaxed), lvl, &meter);
+                                   noiseSuppression_.load(std::memory_order_relaxed), lvl, &meter,
+                                   rnnoiseStrength_.load(std::memory_order_relaxed),
+                                   legacyGateThreshold_.load(std::memory_order_relaxed));
             micLevel_.store(lvl, std::memory_order_relaxed);
             micPeakDbfs_.store(meter.peakDbfs, std::memory_order_relaxed);
             if (meter.clipped) {
@@ -4578,6 +4588,8 @@ private:
     std::atomic<float> spkLevel_{0.0f};
     std::atomic<float> micGain_{1.0f};
     std::atomic<NoiseSuppressionMode> noiseSuppression_{NoiseSuppressionMode::Off};
+    std::atomic<float> rnnoiseStrength_{1.0f};
+    std::atomic<float> legacyGateThreshold_{0.015f};
     std::atomic<bool> echoInterlock_{true};
     std::atomic<bool> localMonitorEnabled_{false};
 
