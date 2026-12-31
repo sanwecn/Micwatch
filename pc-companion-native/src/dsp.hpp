@@ -91,7 +91,7 @@ private:
 /**
  * PI-controlled crystal clock-drift micro-resampler.
  * Smoothly matches watch crystal to Windows WASAPI crystal within +/-0.15% (inaudible),
- * guaranteeing 24/7 continuous USB operation with zero periodic pops or underruns.
+ * tracking the mean fill across render and capture clock differences.
  */
 class DriftResampler {
 public:
@@ -103,7 +103,7 @@ public:
     }
 
     float pull(AudioRingBuffer& rb, float* dstMono, size_t outCount, uint32_t srcRate, uint32_t dstRate, float targetMs,
-               bool countUnderruns = true) {
+               bool countUnderruns = true, bool primeToTarget = false) {
         if (srcRate == 0 || dstRate == 0) {
             std::memset(dstMono, 0, outCount * sizeof(float));
             return 0.0f;
@@ -113,7 +113,13 @@ public:
         double targetSamples = (static_cast<double>(srcRate) * targetMs) / 1000.0;
 
         if (!primed_) {
-            double primeSamples = std::max(64.0, targetSamples * 0.85);
+            // A coalesced callback can request more than the normal priming
+            // threshold. Wait for one complete pull including interpolation
+            // lookahead rather than playing a partial frame and starving.
+            const double firstPull = std::ceil(static_cast<double>(outCount) * srcRate / dstRate * 1.0015) + 1;
+            // Startup on a bursty link is the only chance to build the full
+            // jitter reserve without inserting silence during playback.
+            const double primeSamples = std::max({64.0, targetSamples * (primeToTarget ? 1.0 : 0.85), firstPull});
             if (static_cast<double>(avail) < primeSamples) {
                 // Smooth fade to zero while waiting / during DTX mute
                 float lastSample = lastSample_;
@@ -173,6 +179,7 @@ public:
                 if (idx0 + 1 >= avail) {
                     // Buffer depleted (watch entered DTX mute or brief gap): smooth fade-out
                     primed_ = false;
+                    integral_ = 0.0; // Do not carry the depleted session's drift into re-priming.
                     if (countUnderruns) {
                         underruns_.fetch_add(1, std::memory_order_relaxed);
                     }

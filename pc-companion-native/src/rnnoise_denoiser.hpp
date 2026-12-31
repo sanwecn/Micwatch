@@ -79,6 +79,98 @@ private:
     size_t head_ = 0;
 };
 
+// On band-limited input RNNoise can leave steady noise at unity gain even
+// while its voice detector reports silence. Limit only that residual, using
+// the dry frame aligned with the 10 ms overlap-add output as the reference.
+class StationaryNoiseLimiter {
+public:
+    void reset() { *this = {}; }
+
+    static constexpr size_t kSamples = 480;
+    void apply(const float* dry, float* wet, float vad) {
+        float inputPower = 0.0f;
+        float outputPower = 0.0f;
+        for (size_t i = 0; i < kSamples; ++i) {
+            inputPower += dry[i] * dry[i];
+            outputPower += wet[i] * wet[i];
+        }
+        // Track 200 ms of log energy. A speech onset or a change in level
+        // immediately opens the limiter, even if the VAD is late.
+        const float level = 10.0f * std::log10(1.0f + inputPower / kSamples);
+        levels_[next_] = level;
+        next_ = (next_ + 1) % kFrames;
+        filled_ = std::min(kFrames, filled_ + 1);
+        float mean = 0.0f;
+        for (float db : levels_) mean += db;
+        mean /= kFrames;
+        float variance = 0.0f;
+        for (float db : levels_) variance += (db - mean) * (db - mean);
+        variance /= kFrames;
+
+        // Protect sustained vowels even when the neural VAD misses them.
+        // Conversely, band-limited broadband noise sometimes pins VAD near
+        // unity. Require a longer unvoiced, steady interval in that case.
+        const bool voiced = updatePitch(dry);
+        const bool stationary = filled_ == kFrames && variance < 4.0f && std::fabs(level - mean) < 5.0f;
+        const bool speech = vad >= 0.4f;
+        const bool onset = speech && !prevSpeech_;
+        prevSpeech_ = speech;
+        steadyFrames_ = stationary && !voiced && !onset ? std::min(30u, steadyFrames_ + 1) : 0;
+        if (voiced || std::fabs(level - mean) > 5.0f || (speech && steadyFrames_ < 30))
+            speechHold_ = 12;
+        else if (speechHold_ > 0)
+            --speechHold_;
+        float target = 1.0f;
+        if (stationary && speechHold_ == 0 && outputPower > 0.0f) {
+            // Cap the residual at -15 dB relative to input. Do not compound
+            // suppression if the neural filter already did enough.
+            target = std::min(1.0f, 0.178f * std::sqrt(inputPower / outputPower));
+        }
+        const float end = gain_ + (target - gain_) * (target > gain_ ? 1.0f : 0.25f);
+        const float step = (end - gain_) / kSamples;
+        for (size_t i = 0; i < kSamples; ++i) {
+            wet[i] *= gain_ + step * (i + 1);
+        }
+        gain_ = end;
+    }
+
+private:
+    // Normalized autocorrelation on a 20 ms window at 8 kHz. A six-sample
+    // box filter before decimation is used only for detection.
+    bool updatePitch(const float* dry) {
+        std::memmove(history_, history_ + 80, 240 * sizeof(float));
+        float energy = 0;
+        for (size_t i = 0; i < 80; ++i) {
+            float sum = 0;
+            for (size_t j = 0; j < 6; ++j) sum += dry[6 * i + j];
+            history_[240 + i] = sum / 6;
+        }
+        const float* window = history_ + 160;
+        for (size_t i = 0; i < 160; ++i) energy += window[i] * window[i];
+        if (energy < 160) return false;
+        for (int lag = 16; lag <= 128; ++lag) {
+            const float* delayed = window - lag;
+            float cross = 0, delayedEnergy = 0;
+            for (size_t i = 0; i < 160; ++i) {
+                cross += window[i] * delayed[i];
+                delayedEnergy += delayed[i] * delayed[i];
+            }
+            if (cross > 0 && cross * cross > 0.55f * 0.55f * energy * delayedEnergy) return true;
+        }
+        return false;
+    }
+
+    float history_[320]{};
+    bool prevSpeech_ = false;
+    unsigned steadyFrames_ = 0;
+    static constexpr size_t kFrames = 20;
+    float levels_[kFrames]{};
+    size_t next_ = 0;
+    size_t filled_ = 0;
+    unsigned speechHold_ = 0;
+    float gain_ = 1.0f;
+};
+
 /**
  * Pre-allocated, zero-streaming-allocation RNNoise wrapper supporting:
  * - 48 kHz 480-sample USB frames directly (zero extra buffering)
@@ -108,6 +200,13 @@ public:
 
     bool isReady() const { return state_ != nullptr; }
 
+    void setWifiMicOnly(bool enabled) {
+        if (enabled != wifiMicOnly_) {
+            limiter_.reset();
+            wifiMicOnly_ = enabled;
+        }
+    }
+
     /**
      * Resets RNNoise internal GRU/spectral state, 3x upsampler history, and staging buffer
      * with zero heap allocations.
@@ -117,6 +216,7 @@ public:
             rnnoise_reset(state_);
         }
         upsampler3x_.reset();
+        limiter_.reset();
         stagedCount_ = 0;
         std::memset(prevDryFrame_, 0, sizeof(prevDryFrame_));
     }
@@ -217,7 +317,8 @@ private:
 
     void processDryScratchBlended(float* outNormalized, size_t toCopy, float wetGain) {
         constexpr float kInv32768 = 1.0f / 32768.0f;
-        rnnoise_process_frame(state_, frameScratch_, dryFrameScratch_);
+        const float vad = rnnoise_process_frame(state_, frameScratch_, dryFrameScratch_);
+        if (wifiMicOnly_) limiter_.apply(prevDryFrame_, frameScratch_, vad);
         if (wetGain >= 0.9999f) {
             for (size_t i = 0; i < toCopy; ++i) {
                 outNormalized[i] = frameScratch_[i] * kInv32768;
@@ -232,6 +333,8 @@ private:
     }
 
     DenoiseState* state_ = nullptr;
+    StationaryNoiseLimiter limiter_;
+    bool wifiMicOnly_ = false;
     Upsampler3x upsampler3x_;
     float in16kScratch_[kMaxUpsampleIn]{};
     float up48kScratch_[kMaxUpsampleIn * 3]{};

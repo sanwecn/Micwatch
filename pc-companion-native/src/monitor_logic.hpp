@@ -96,7 +96,7 @@ inline void processAndTeeWatchMicPcm(const int16_t* pcm, size_t samples, uint32_
                                      bool pushToPrimary = true, RnnoiseDenoiser* denoiser = nullptr,
                                      uint32_t* outEffectiveRate = nullptr, RoomEqBank* roomEq = nullptr,
                                      MicMeterSample* outMeter = nullptr, float rnnoiseStrength = 1.0f,
-                                     float gateThreshold = 0.015f) {
+                                     float gateThreshold = 0.015f, bool batchedUsb = false) {
     if (!pcm || !pushScratch || samples == 0) {
         if (outEffectiveRate) *outEffectiveRate = srcRate;
         if (outMeter) *outMeter = MicMeterSample{};
@@ -194,7 +194,7 @@ inline void processAndTeeWatchMicPcm(const int16_t* pcm, size_t samples, uint32_
         outMeter->clipped = (preClipPeakAbs >= kMicClipThreshold);
     }
     size_t cap = std::min<size_t>(AudioRingBuffer::kCap - 1024u,
-                                  computeMaxLatencySamples(preset, effectiveRate, isWirelessMode));
+                                  computeMaxLatencySamples(preset, effectiveRate, isWirelessMode, batchedUsb));
     if (pushToPrimary) {
         primaryRing.push(pushScratch, outSamples, cap);
     }

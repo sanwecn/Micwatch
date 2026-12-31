@@ -20,6 +20,7 @@ import android.hardware.SensorEvent;
 import android.hardware.SensorEventListener;
 import android.hardware.SensorManager;
 import android.media.AudioAttributes;
+import android.media.AudioFocusRequest;
 import android.media.AudioFormat;
 import android.media.AudioManager;
 import android.media.AudioRecord;
@@ -381,7 +382,8 @@ public class AudioBridgeService extends Service {
     private boolean speakerVolumeRefreshNeeded = false;
     private boolean speakerVolumeHudNotifyPending = false;
     private long lastSpeakerVolumeActivityMs = 0L;
-    private int savedAudioMode = AudioManager.MODE_NORMAL;
+    // Null until this service actually changes the route for duplex playback.
+    private Integer savedAudioMode;
     private boolean savedSpeakerphone = false;
     private final Object lockStateMonitor = new Object();
     private final AtomicBoolean wakeLockRenewPending = new AtomicBoolean(false);
@@ -1906,6 +1908,7 @@ public class AudioBridgeService extends Service {
         int frameBytes = samples * 2;
 
         AudioRecord recorder = null;
+        DesktopCapture desktop = new DesktopCapture(audioManager);
         try {
             setThreadPriorityQuietly(Process.THREAD_PRIORITY_URGENT_AUDIO);
             recorder = createAudioRecordWithRetry(sampleRate, frameBytes, gen, sessionAlive);
@@ -1972,7 +1975,32 @@ public class AudioBridgeService extends Service {
                         break;
                     }
                 }
+                boolean desktopMode = currentMode == Mode.USB;
+                desktop.updateFocus(desktopMode && !muted);
                 int read = readExactShorts(recorder, pcmShorts, samples, gen, sessionAlive);
+                if (!isSessionActive(gen) || !sessionAlive.get()) break;
+                if (desktopMode && desktop.needsReopen(read, pcmShorts, frameMs)) {
+                    audioReadErrors++;
+                    stopAndReleaseRecorder(recorder);
+                    recorder = null;
+                    // Preserve the authenticated connection if telephony holds
+                    // the device longer than the normal recorder retry budget.
+                    while (isSessionActive(gen) && sessionAlive.get() && desktop.callOwnsRoute()) {
+                        long tick = clockElapsedMs();
+                        if (lastPeerRxMs[0] > 0 && tick - lastPeerRxMs[0] > 6500L) break;
+                        if (tick - lastDtxHbMs >= DTX_HEARTBEAT_MS) {
+                            hbPacket[3] = muted ? Protocol.FLAG_MUTED : 0;
+                            hbPacket[4] = battPct;
+                            out.write(hbPacket);
+                            if (shouldFlush) out.flush();
+                            lastDtxHbMs = tick;
+                        }
+                        sleepQuietly(100);
+                    }
+                    recorder = reopenDesktopRecorder(sampleRate, frameBytes, frameMs, gen, sessionAlive);
+                    if (recorder == null) break;
+                    continue;
+                }
                 if (read <= 0) {
                     if (read < 0) audioReadErrors++;
                     break;
@@ -2072,6 +2100,7 @@ public class AudioBridgeService extends Service {
             Log.i(TAG, "Stream socket ended: " + e.getMessage());
         } finally {
             setThreadPriorityQuietly(Process.THREAD_PRIORITY_DEFAULT);
+            desktop.updateFocus(false);
             sessionAlive.set(false);
             closeQuietly(sockRef);
             interruptAndJoinQuietly(ctrlReader, CTRL_READER_JOIN_TIMEOUT_MS);
@@ -2305,6 +2334,7 @@ public class AudioBridgeService extends Service {
         notifyLocalIp(getWifiNetworkSnapshot(true).localIpv4);
 
         WifiPeerAudioState peerState = new WifiPeerAudioState();
+        DesktopCapture desktop = new DesktopCapture(audioManager);
 
         try {
             if (!awaitWifiPskReady(gen)) {
@@ -2368,6 +2398,7 @@ public class AudioBridgeService extends Service {
                             || peerState.recorder != null
                             || peerState.duplexAudioRoutingActive
                             || wifiLockAcquired.get()) {
+                        desktop.updateFocus(false);
                         resetWifiPeerAudioState(peerState, allowDuplex);
                     }
 
@@ -2459,7 +2490,39 @@ public class AudioBridgeService extends Service {
                     }
                 }
 
+                boolean desktopMode = !duplexNow && currentMode == Mode.WIFI_MIC;
+                desktop.updateFocus(desktopMode && !muted);
                 int read = readExactShorts(peerState.recorder, pcmShorts, samples, gen, null);
+                if (!isSessionActive(gen)) break;
+                if (desktopMode && desktop.needsReopen(read, pcmShorts, Protocol.WIRELESS_FRAME_MS)) {
+                    wifiAudioReadErrors++;
+                    releaseWifiRecorder(peerState.recorder);
+                    peerState.recorder = null;
+                    while (isSessionActive(gen) && peer == wifiPeerSnapshot && session == wifiCryptoSession
+                            && !session.isClosed() && desktop.callOwnsRoute()) {
+                        long tick = clockElapsedMs();
+                        if (tick - lastWifiPeerSeenMs > wifiPeerTimeoutMs) break;
+                        if (tick - lastDtxHbMs >= DTX_HEARTBEAT_MS) {
+                            seq = (seq + 1) & 0xFFFF;
+                            byte heartbeatFlags = muted ? Protocol.FLAG_MUTED : 0;
+                            if (!sendEncryptedWifiUplink(session, peer, Protocol.TYPE_HEARTBEAT, heartbeatFlags,
+                                    battPct, sampleRate, seq, null, 0, wirePkt, hbDp, true)) break;
+                            lastDtxHbMs = tick;
+                        }
+                        sleepQuietly(100);
+                    }
+                    if (!isSessionActive(gen)) break;
+                    if (peer != wifiPeerSnapshot || session != wifiCryptoSession || session.isClosed()
+                            || clockElapsedMs() - lastWifiPeerSeenMs > wifiPeerTimeoutMs) {
+                        desktop.updateFocus(false);
+                        resetWifiPeerAudioState(peerState, allowDuplex);
+                        continue;
+                    }
+                    peerState.recorder = reopenDesktopRecorder(
+                            sampleRate, frameBytes, Protocol.WIRELESS_FRAME_MS, gen, null);
+                    if (peerState.recorder == null) break;
+                    continue;
+                }
                 if (read <= 0) {
                     if (read < 0) wifiAudioReadErrors++;
                     break;
@@ -2492,6 +2555,7 @@ public class AudioBridgeService extends Service {
 
                 if (peer == null || session == null || session.isClosed()) {
                     // Peer timed out after 6.5s or session closed: immediately release audio hardware & Wi-Fi lock
+                    desktop.updateFocus(false);
                     resetWifiPeerAudioState(peerState, allowDuplex);
                     continue;
                 }
@@ -2597,6 +2661,7 @@ public class AudioBridgeService extends Service {
             }
         } finally {
             setThreadPriorityQuietly(Process.THREAD_PRIORITY_DEFAULT);
+            desktop.updateFocus(false);
             releaseWifiRecorder(peerState.recorder);
             releaseWifiPlayer();
             if (peerState.duplexAudioRoutingActive) {
@@ -3120,22 +3185,28 @@ public class AudioBridgeService extends Service {
         noiseFloorUpAlpha = Math.min(0.01f, frameMs / 4500.0f);
     }
 
-    private void setupDuplexAudioRouting() {
-        if (audioManager == null) return;
+    private synchronized void setupDuplexAudioRouting() {
+        if (audioManager == null || savedAudioMode != null) return;
         try {
-            savedAudioMode = audioManager.getMode();
+            int mode = audioManager.getMode();
+            if (mode == AudioManager.MODE_IN_CALL || mode == AudioManager.MODE_RINGTONE) return;
             savedSpeakerphone = audioManager.isSpeakerphoneOn();
             audioManager.setMode(AudioManager.MODE_NORMAL);
+            savedAudioMode = mode;
         } catch (Exception e) {
             Log.w(TAG, "Audio routing error: " + e.getMessage());
         }
     }
 
-    private void restoreAudioRouting() {
-        if (audioManager == null) return;
+    private synchronized void restoreAudioRouting() {
+        if (audioManager == null || savedAudioMode == null) return;
+        int previous = savedAudioMode;
+        savedAudioMode = null;
         try {
+            // Another owner (for example Telecom) may have taken over.
+            if (audioManager.getMode() != AudioManager.MODE_NORMAL) return;
             audioManager.setSpeakerphoneOn(savedSpeakerphone);
-            audioManager.setMode(savedAudioMode);
+            audioManager.setMode(previous);
         } catch (Exception ignored) {}
     }
 
@@ -3297,14 +3368,122 @@ public class AudioBridgeService extends Service {
         }
     }
 
+    // Owned by one streaming worker. Focus is advisory. Never change system
+    // DND, ringer, routing or volume, or try to take focus back during a call.
+    static final class DesktopCapture {
+        private final AudioManager manager;
+        private AudioFocusRequest request;
+        private boolean requested;
+        private final AtomicBoolean resumed = new AtomicBoolean();
+        private int checkSilenceMs;
+        private int attempts;
+
+        DesktopCapture(AudioManager manager) {
+            this.manager = manager;
+        }
+
+        void updateFocus(boolean capture) {
+            if (manager == null || requested == capture) return;
+            requested = capture;
+            if (!capture) {
+                if (request != null) {
+                    try { manager.abandonAudioFocusRequest(request); }
+                    catch (RuntimeException e) { Log.w(TAG, "Focus release failed"); }
+                    request = null;
+                }
+                resumed.set(false);
+                checkSilenceMs = 0;
+                return;
+            }
+            try {
+                AudioFocusRequest candidate = new AudioFocusRequest.Builder(
+                        AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE)
+                        .setAudioAttributes(new AudioAttributes.Builder()
+                                .setUsage(AudioAttributes.USAGE_MEDIA)
+                                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())
+                        .setAcceptsDelayedFocusGain(true)
+                        .setOnAudioFocusChangeListener(change -> {
+                            if (change == AudioManager.AUDIOFOCUS_GAIN) resumed.set(true);
+                        }).build();
+                int result = manager.requestAudioFocus(candidate);
+                if (result != AudioManager.AUDIOFOCUS_REQUEST_FAILED) request = candidate;
+            } catch (RuntimeException e) {
+                Log.w(TAG, "Desktop capture continuing without audio focus");
+            }
+        }
+
+        // Only consulted after a real read failure. A notification taking
+        // focus alone must never pause a healthy input stream.
+        boolean callOwnsRoute() {
+            if (manager == null) return false;
+            try {
+                int mode = manager.getMode();
+                return mode == AudioManager.MODE_RINGTONE || mode == AudioManager.MODE_IN_CALL
+                        || mode == AudioManager.MODE_IN_COMMUNICATION;
+            } catch (RuntimeException unavailable) {
+                return false;
+            }
+        }
+
+        boolean needsReopen(int read, short[] pcm, int frameMs) {
+            if (read <= 0) {
+                if (read == AudioRecord.ERROR_BAD_VALUE) return false;
+                return ++attempts <= 3;
+            }
+            attempts = 0;
+            // A route change can leave a running recorder stuck at digital
+            // zero. Check once on focus return, never gate ordinary quiet audio.
+            if (resumed.getAndSet(false)) checkSilenceMs = 300;
+            if (checkSilenceMs <= 0) return false;
+            for (short sample : pcm) {
+                if (sample != 0) {
+                    checkSilenceMs = 0;
+                    return false;
+                }
+            }
+            checkSilenceMs -= frameMs;
+            return checkSilenceMs <= 0;
+        }
+    }
+
+    AudioRecord reopenDesktopRecorder(int sampleRate, int frameBytes, int frameMs, int gen,
+                                     AtomicBoolean sessionAlive) {
+        // Replace only the invalid recorder. Keep the socket, Wi-Fi peer,
+        // sequence numbers and key material in the current session.
+        for (int attempt = 0; attempt < 3; ++attempt) {
+            if (!isSessionActive(gen) || (sessionAlive != null && !sessionAlive.get())) return null;
+            if (attempt > 0) sleepQuietly(80L * attempt);
+            if (!isSessionActive(gen) || (sessionAlive != null && !sessionAlive.get())) return null;
+            AudioRecord next = sampleRate == Protocol.SR_USB
+                    ? createAudioRecordWithRetry(sampleRate, frameBytes, gen, sessionAlive)
+                    : createWifiAudioRecord(sampleRate, frameBytes, gen);
+            if (next == null) continue;
+            try {
+                if (startAndTrackActiveRecorder(next, gen, sessionAlive)) {
+                    resetDspForRate(sampleRate, frameMs);
+                    return next;
+                }
+            } catch (RuntimeException e) {
+                Log.w(TAG, "Recorder not available after route change");
+            }
+            stopAndReleaseRecorder(next);
+        }
+        return null;
+    }
+
     private int readExactShorts(AudioRecord recorder, short[] buf, int count, int gen, AtomicBoolean sessionAlive) {
         int off = 0;
         while (off < count && isSessionActive(gen) && (sessionAlive == null || sessionAlive.get())) {
-            int n = recorder.read(buf, off, count - off);
+            int n;
+            try {
+                n = recorder.read(buf, off, count - off);
+            } catch (IllegalStateException e) {
+                return AudioRecord.ERROR_INVALID_OPERATION;
+            }
             if (n <= 0) return n;
             off += n;
         }
-        return off;
+        return off == count ? off : 0;
     }
 
     /**
@@ -3345,7 +3524,16 @@ public class AudioBridgeService extends Service {
         float maxAllowed = Math.min(55.0f, baseGain * 1.8f);
         float minAllowed = Math.max(2.0f, baseGain * 0.25f);
         float effGain = Math.max(minAllowed, Math.min(maxAllowed, targetGain));
-        if (rawRms < 0.0005f) {
+        final Mode mode = currentMode;
+        final boolean wifiMicOnly = mode == Mode.WIFI_MIC || (mode == Mode.WIFI && !wifiDuplexActive);
+        if (wifiMicOnly) {
+            // With 20 ms mic-only frames the old hard knee could alternate
+            // between 0.5x and 1.8x gain on adjacent frames of steady noise.
+            // Keep the quiet cap and blend continuously into the normal AGC.
+            float quietGain = Math.min(effGain, baseGain * 0.5f);
+            float t = Math.min(1f, Math.max(0f, (rawRms - 0.0004f) / 0.0008f));
+            effGain = quietGain + (effGain - quietGain) * t * t * (3f - 2f * t);
+        } else if (rawRms < 0.0005f) {
             effGain = Math.min(effGain, baseGain * 0.5f);
         }
 
@@ -3362,7 +3550,17 @@ public class AudioBridgeService extends Service {
         final float lutGain = effGain * (TANH_LUT_SCALE * inv32768);
         final float lutMid = TANH_LUT_MID + 0.5f;
         int o = dstOffset;
-        if (postScale == 1.0f) {
+        if ((mode == Mode.USB || wifiMicOnly) && rawRms < 0.0012f && postScale == 1.0f) {
+            // Adjacent LUT entries around zero are 96 PCM counts apart.
+            // Interpolate quiet mic frames so soft consonants do not round to silence.
+            for (int s = 0; s < samples; s++) {
+                float pos = Math.max(0f, Math.min((float) TANH_LUT_MAX_IDX, hpBuf[s] * lutGain + TANH_LUT_MID));
+                int idx = Math.min((int) pos, TANH_LUT_MAX_IDX - 1);
+                int outS = Math.round(lut[idx] + (pos - idx) * (lut[idx + 1] - lut[idx]));
+                dst[o++] = (byte) (outS & 0xFF);
+                dst[o++] = (byte) ((outS >> 8) & 0xFF);
+            }
+        } else if (postScale == 1.0f) {
             for (int s = 0; s < samples; s++) {
                 int idx = Math.max(0, Math.min(TANH_LUT_MAX_IDX, (int) (hpBuf[s] * lutGain + lutMid)));
                 int outS = lut[idx];

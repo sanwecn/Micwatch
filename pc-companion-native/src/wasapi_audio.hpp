@@ -9,6 +9,7 @@
 #include <ksmedia.h>
 
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <functional>
 #include <mutex>
@@ -601,7 +602,7 @@ public:
     // Feed incoming watch mic PCM16 mono into WASAPI output & optional monitor ring buffers (zero allocations)
     void pushWatchMicPcm(const int16_t* pcm, size_t samples, uint32_t srcRate, bool isWirelessMode, float boost,
                          NoiseSuppressionMode noiseMode, float& outMicLevel, MicMeterSample* outMeter = nullptr,
-                         float rnnoiseStrength = 1.0f, float gateThreshold = 0.015f) {
+                         float rnnoiseStrength = 1.0f, float gateThreshold = 0.015f, bool wifiMicOnly = false) {
         if (samples == 0) {
             if (outMeter) *outMeter = MicMeterSample{};
             return;
@@ -614,6 +615,7 @@ public:
         {
             std::lock_guard<std::mutex> pushLock(pushMtx_);
 
+            denoiser_.setWifiMicOnly(wifiMicOnly && srcRate == RnnoiseDenoiser::kWirelessRate);
             if (resetDenoiser_.exchange(false, std::memory_order_acq_rel)) {
                 denoiser_.reset();
                 gateGain_ = 1.0f;
@@ -645,11 +647,30 @@ public:
 
             BufferPreset preset = bufferPreset_.load(std::memory_order_relaxed);
             lastWirelessMode_.store(isWirelessMode, std::memory_order_relaxed);
+            size_t deliverySamples = samples;
+            const auto now = std::chrono::steady_clock::now().time_since_epoch();
+            const auto nowUs = std::chrono::duration_cast<std::chrono::microseconds>(now).count();
+            if (isWirelessMode || preset != BufferPreset::Balanced) {
+                usbCadence_.reset();
+            } else {
+                deliverySamples = usbCadence_.observe(samples, srcRate, nowUs);
+            }
             lastPacketSamples_.store(samples, std::memory_order_relaxed);
             lastPacketSrcRate_.store(srcRate, std::memory_order_relaxed);
             srcSampleRate_.store(expectedRate, std::memory_order_relaxed);
-            targetBufferMs_.store(effectiveTargetBufferMs(preset, isWirelessMode, samples, srcRate),
-                                  std::memory_order_relaxed);
+            float targetMs =
+                effectiveTargetBufferMs(preset, isWirelessMode, deliverySamples, srcRate, deliverySamples > samples);
+            const bool wifiDesktop = wifiMicOnly && preset == BufferPreset::Balanced &&
+                                     srcRate == RnnoiseDenoiser::kWirelessRate && samples == 320;
+            const bool pairedUsb = deliverySamples > samples;
+            if (pairedUsb) batchedUsbSession_ = true;
+            if (wifiDesktop || pairedUsb) {
+                targetMs = packetReserve_.observe(targetMs, nowUs);
+            } else {
+                packetReserve_.reset();
+            }
+            targetMs = desktopRenderTargetMs(targetMs, pairedUsb, wifiDesktop);
+            targetBufferMs_.store(targetMs, std::memory_order_relaxed);
 
             // Mute VB-Cable output during the 0.6s calibration sweep so sweep tones never leak into voice calls
             bool pushToPrimary = !sweepActive && !outputPaused_.load(std::memory_order_relaxed);
@@ -658,7 +679,8 @@ public:
             uint32_t effectiveRate = expectedRate;
             processAndTeeWatchMicPcm(pcm, samples, srcRate, isWirelessMode, boost, noiseMode, gateGain_, pushScratch_,
                                      ring_, monitorRing_, teeToMonitor, outMicLevel, preset, pushToPrimary, &denoiser_,
-                                     &effectiveRate, &roomEq_, outMeter, rnnoiseStrength, gateThreshold);
+                                     &effectiveRate, &roomEq_, outMeter, rnnoiseStrength, gateThreshold,
+                                     batchedUsbSession_);
             if (effectiveRate != expectedRate) {
                 srcSampleRate_.store(effectiveRate, std::memory_order_relaxed);
                 lastEffectiveRate_ = effectiveRate;
@@ -674,6 +696,9 @@ public:
 
     void clearMicBuffer() {
         std::lock_guard<std::mutex> pushLock(pushMtx_);
+        usbCadence_.reset();
+        packetReserve_.reset();
+        batchedUsbSession_ = false;
         ring_.clear();
         resetResampler_.store(true);
         monitorRing_.clear();
@@ -936,7 +961,10 @@ private:
                     uint32_t srcRate = srcSampleRate_.load(std::memory_order_relaxed);
                     float tgtMs = targetBufferMs_.load(std::memory_order_relaxed);
                     bool countUnderruns = !telemetrySuppressed_.load(std::memory_order_relaxed);
-                    float curMs = resampler_.pull(ring_, monoBuf, avail, srcRate, dstRate, tgtMs, countUnderruns);
+                    const bool fullPrime =
+                        bufferPreset_.load(std::memory_order_relaxed) == BufferPreset::Balanced && tgtMs > 45.0f;
+                    float curMs =
+                        resampler_.pull(ring_, monoBuf, avail, srcRate, dstRate, tgtMs, countUnderruns, fullPrime);
                     lastBufferMs_.store(curMs, std::memory_order_relaxed);
 
                     if (useFloat) {
@@ -1411,7 +1439,9 @@ private:
 
                     uint32_t srcRate = srcSampleRate_.load(std::memory_order_relaxed);
                     float tgtMs = targetBufferMs_.load(std::memory_order_relaxed);
-                    resampler.pull(monitorRing_, monoBuf, avail, srcRate, dstRate, tgtMs, false);
+                    const bool fullPrime =
+                        bufferPreset_.load(std::memory_order_relaxed) == BufferPreset::Balanced && tgtMs > 45.0f;
+                    resampler.pull(monitorRing_, monoBuf, avail, srcRate, dstRate, tgtMs, false, fullPrime);
 
                     const float monGain = clampMonitorGain(monitorGain.load(std::memory_order_relaxed));
                     if (useFloat) {
@@ -1477,6 +1507,9 @@ private:
     std::mutex telemetryMtx_;
     std::mutex notifyMtx_;
     std::mutex pushMtx_;
+    UsbPacketCadence usbCadence_;
+    PacketJitterReserve packetReserve_;
+    bool batchedUsbSession_ = false;
     std::atomic<HWND> notifyHwnd_{nullptr};
     std::atomic<bool> notifyRegistered_{false};
     UINT audioDevicesChangedMsg_ = 0;

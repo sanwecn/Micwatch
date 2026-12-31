@@ -6,7 +6,30 @@ import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
 
 public class AudioManager {
+    public static final int AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE = 4;
+    public static final int AUDIOFOCUS_GAIN = 1;
+    public static final int AUDIOFOCUS_REQUEST_FAILED = 0;
+    public static final int AUDIOFOCUS_LOSS_TRANSIENT = -2;
+    public interface OnAudioFocusChangeListener { void onAudioFocusChange(int change); }
+    public int focusCalls;
+    public int focusResult = 1;
+    public AudioFocusRequest activeRequest;
+
+    public int requestAudioFocus(AudioFocusRequest request) {
+        focusCalls++;
+        if (focusResult != 0) activeRequest = request;
+        return focusResult;
+    }
+
+    public int abandonAudioFocusRequest(AudioFocusRequest request) {
+        if (request == activeRequest) activeRequest = null;
+        return 1;
+    }
+
     public static final int MODE_NORMAL = 0;
+    public static final int MODE_RINGTONE = 1;
+    public static final int MODE_IN_CALL = 2;
+    public static final int MODE_IN_COMMUNICATION = 3;
     public static final int STREAM_MUSIC = 3;
     public static final int AUDIO_SESSION_ID_GENERATE = 0;
 

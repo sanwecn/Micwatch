@@ -371,9 +371,184 @@ void testEffectiveTargetBufferFor20msUsbPackets() {
     std::printf("[PASS] protocol.hpp effectiveTargetBufferMs prevents 20ms USB packet underruns\n");
 }
 
+void testWirelessJitterReserve() {
+    nomi::PacketJitterReserve reserve;
+    constexpr float base = 45.0f;
+    uint64_t now = 1000;
+    assert(reserve.observe(base, now) == 80.0f);
+    for (unsigned i = 0; i < 100; ++i) reserve.observe(base, now += 20000);
+    assert(std::fabs(reserve.observe(base, now += 20000) - 77.98f) < 0.01f);
+    assert(reserve.observe(base, now += 65000) == 80.0f);
+    assert(reserve.observe(base, now += 1000) > 79.9f);
+    assert(reserve.observe(base, now += 110000) == 85.0f);
+    for (unsigned i = 0; i < 2100; ++i) reserve.observe(base, now += 20000);
+    assert(reserve.observe(base, now += 20000) == base);
+    assert(reserve.observe(base, now += 32000) == 80.0f);
+    assert(reserve.observe(base, now += 500000) == 80.0f);
+    reserve.reset();
+    assert(reserve.observe(base, now += 65000) == 80.0f);
+
+    // Every few seconds the next three packets arrive together, 60 ms
+    // after the last one, as seen in wireless capture traces.
+    reserve.reset();
+    AudioRingBuffer ring;
+    DriftResampler rs;
+    float in[960], out[480];
+    std::fill_n(in, 960, 0.25f);
+    const size_t cap = nomi::computeMaxLatencySamples(BufferPreset::Balanced, 48000, true);
+    float target = base;
+    for (unsigned i = 0; i < 6000; ++i) {
+        if (i % 2 == 0) {
+            const unsigned phase = i % 400;
+            const unsigned count = phase == 204 ? 3 : (phase == 200 || phase == 202 ? 0 : 1);
+            for (unsigned j = 0; j < count; ++j) {
+                target = reserve.observe(base, i * 10000ULL + 1000 + j * 150);
+                ring.push(in, 960, cap);
+            }
+        }
+        rs.pull(ring, out, 480, 48000, 48000, target);
+        if (i >= 7) assert(out[0] > 0.24f && out[479] > 0.24f);
+    }
+    assert(rs.underruns() == 0);
+    assert(ring.overflowDrops() == 0);
+    std::printf("[PASS] Balanced wireless jitter reserve, cap, decay and reconnect\n");
+}
+
+void testBatchedUsbCadence() {
+    nomi::UsbPacketCadence cadence;
+    constexpr uint32_t rate = 48000;
+    constexpr size_t packet = 480;
+    for (unsigned i = 0; i < 100; ++i) {
+        assert(cadence.observe(packet, rate, i * 10000ULL) == packet);
+    }
+    // A delayed packet alone must not turn into a large latency target.
+    assert(cadence.observe(packet, rate, 1200000) == packet);
+    assert(cadence.observe(packet, rate, 1200060) == 2 * packet);
+    assert(cadence.observe(packet, rate, 1220000) == 2 * packet);
+    for (unsigned i = 1; i <= 210; ++i) cadence.observe(packet, rate, 1220000 + i * 10000ULL);
+    assert(cadence.observe(packet, rate, 3330000) == packet);
+    assert(cadence.observe(packet, rate, 3330100) == 2 * packet);
+    assert(cadence.observe(960, rate, 3330200) == 960);
+    assert(cadence.observe(packet, rate, 3330300) == packet);
+    cadence.reset();
+
+    // Every other packet follows its partner immediately. Move a whole
+    // batch across the render deadline periodically, then catch up.
+    AudioRingBuffer ring;
+    DriftResampler rs;
+    float in[packet], out[2 * packet];
+    std::fill_n(in, packet, 0.25f);
+    float target = 14.0f;
+    constexpr auto preset = BufferPreset::Balanced;
+    const size_t cap = nomi::computeMaxLatencySamples(preset, rate, false);
+    for (unsigned i = 0; i < 6000; ++i) {
+        const bool late = (i / 2) % 13 == 7;
+        if (i % 2 == static_cast<unsigned>(late)) {
+            const uint64_t at = (i / 2) * 20000ULL + (late ? 10500 : 9000);
+            for (unsigned j = 0; j < 2; ++j) {
+                const auto batch = cadence.observe(packet, rate, at + j * 50);
+                target = nomi::effectiveTargetBufferMs(preset, false, batch, rate, batch > packet);
+                if (j == 1) assert(target == 40.0f);
+                ring.push(in, packet, cap);
+            }
+        }
+        // Every 500 ms a render callback catches up by pulling 20 ms.
+        if (i % 50 == 13) continue;
+        const size_t pull = i % 50 == 14 ? 2 * packet : packet;
+        rs.pull(ring, out, pull, rate, rate, target);
+        if (i >= 4) {
+            assert(out[0] > 0.24f && out[packet - 1] > 0.24f && out[pull - 1] > 0.24f);
+            assert(ring.available() < 5 * packet);
+        }
+    }
+    assert(rs.underruns() == 0);
+    assert(ring.overflowDrops() == 0);
+    std::printf("[PASS] Balanced USB paired reads, delayed batches and cadence recovery\n");
+}
+
+void testDesktopRenderReserve() {
+    assert(nomi::desktopRenderTargetMs(14, false, false) == 14);
+    assert(nomi::desktopRenderTargetMs(40, true, false) == 50);
+    assert(nomi::desktopRenderTargetMs(45, false, true) == 45);
+    assert(nomi::desktopRenderTargetMs(80, false, true) == 90);
+    assert(nomi::desktopRenderTargetMs(85, false, true) == 95);
+
+    AudioRingBuffer ring;
+    DriftResampler rs;
+    float in[960], out[960];
+    std::fill_n(in, 960, 0.25f);
+    // 80 ms used to exceed 85% of the 90 ms target. A 90 ms blackout
+    // shortly after startup must be covered in full on both outputs.
+    for (bool count : {true, false}) {
+        for (int i = 0; i < 4; ++i) ring.push(in, 960, 6720);
+        rs.pull(ring, out, 480, 48000, 48000, 90, count, true);
+        assert(ring.available() == 3840 && out[479] == 0.0f);
+        ring.push(in, 960, 6720);
+        for (int i = 0; i < 9; ++i) {
+            rs.pull(ring, out, 480, 48000, 48000, 90, count, true);
+            assert(out[0] > 0.24f && out[479] > 0.24f);
+        }
+        assert(rs.underruns() == 0);
+        ring.clear();
+        rs.reset();
+    }
+    // A late first callback requests a full 20 ms. It needs interpolation
+    // lookahead as well. The first packet must not be partially consumed.
+    ring.push(in, 960, 4000);
+    rs.pull(ring, out, 960, 48000, 48000, 14);
+    assert(ring.available() == 960 && rs.underruns() == 0);
+    assert(out[0] == 0 && out[959] == 0);
+    ring.push(in, 960, 4000);
+    rs.pull(ring, out, 960, 48000, 48000, 14);
+    assert(out[0] > 0.24f && out[959] > 0.24f);
+    assert(rs.underruns() == 0);
+
+    // Repeated 40 ms gaps, followed by two batches, with concurrent
+    // coalescing of two WASAPI wakes. Check the output, not just the counters.
+    ring.clear();
+    rs.reset();
+    const float target = nomi::desktopRenderTargetMs(40, true, false);
+    for (unsigned i = 0; i < 12000; ++i) {
+        const unsigned phase = i % 100;
+        if (i % 2 == 0 && phase != 80) ring.push(in, 960, 4000);
+        if (phase == 82) ring.push(in, 960, 4000);
+        if (phase == 80) continue;
+        const size_t n = phase == 81 ? 960 : 480;
+        rs.pull(ring, out, n, 48000, 48000, target);
+        if (i >= 5) assert(out[0] > 0.24f && out[n - 1] > 0.24f);
+    }
+    assert(rs.underruns() == 0 && ring.overflowDrops() == 0);
+    // A 60 ms gap followed by a 70 ms gap was observed when a notification
+    // arrived. Replaying the burst must not hit the previous 83 ms hard cap.
+    ring.clear();
+    rs.reset();
+    nomi::PacketJitterReserve reserve;
+    const auto cap = nomi::computeMaxLatencySamples(BufferPreset::Balanced, 48000, false, true);
+    assert(cap == 6720);
+    float jitterTarget = 0;
+    for (unsigned i = 0; i < 12000; ++i) {
+        unsigned phase = i % 200;
+        if (i % 2 == 0 && (phase < 80 || phase >= 92 || phase == 84)) {
+            const unsigned packets = phase == 84 ? 3 : (phase == 92 ? 4 : 1);
+            for (unsigned j = 0; j < packets; ++j) {
+                jitterTarget =
+                    nomi::desktopRenderTargetMs(reserve.observe(40, 1000 + i * 10000ULL + j * 100), true, false);
+                ring.push(in, 960, cap);
+            }
+        }
+        rs.pull(ring, out, 480, 48000, 48000, jitterTarget);
+        if (i >= 7) assert(out[0] > 0.24f && out[479] > 0.24f);
+    }
+    assert(rs.underruns() == 0 && ring.overflowDrops() == 0);
+    std::printf("[PASS] Desktop render priming, delayed pairs and coalesced callbacks\n");
+}
+
 } // namespace
 
 int main() {
+    testDesktopRenderReserve();
+    testWirelessJitterReserve();
+    testBatchedUsbCadence();
     testConfigPresetParsingAndDefaults();
     testPresetTuningAndCapBounds();
     testRingBufferOverflowDropCounting();

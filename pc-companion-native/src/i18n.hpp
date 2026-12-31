@@ -646,7 +646,7 @@ inline constexpr StrEntry kStrTable[static_cast<size_t>(StrId::Count)] = {
     {L"Monitor Out:", L"监听播放设备:"},
     {L"Buffer:", L"缓冲预设:"},
     {L"Low Latency (USB 10ms / Wireless 25ms)", L"低延迟 Low (USB 10ms / 无线 25ms)"},
-    {L"Balanced (USB 14ms / Wireless 45ms · Default)", L"均衡 Balanced (USB 14ms / 无线 45ms · 默认)"},
+    {L"Balanced (USB 14+ms / Wireless 45+ms)", L"均衡 (USB 14ms 起 / 无线 45ms 起 · 默认)"},
     {L"Stable (USB 24ms / Wireless 100ms)", L"稳定 Stable (USB 24ms / 无线 100ms)"},
     {L"Noise Supp:", L"语音降噪:"},
     {L"Off (Raw Voice · Lowest Latency · Default)", L"关闭 (原始人声 · 最低延迟 · 默认)"},

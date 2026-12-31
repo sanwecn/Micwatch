@@ -2737,6 +2737,7 @@ private:
     }
 
     void usbStreamLoop() {
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
         FramedStreamParser parser;
         while (running_.load(std::memory_order_acquire)) {
             uint32_t kick = usbKick_.load(std::memory_order_acquire);
@@ -3593,7 +3594,7 @@ private:
     }
 
     void handleWatchMicPacket(uint8_t type, const uint8_t* payload, size_t payloadBytes, uint8_t srKhz,
-                              uint32_t defaultSampleRate, bool wirelessBuffer, bool isMuted) {
+                              uint32_t defaultSampleRate, bool wirelessBuffer, bool isMuted, bool wifiMicOnly = false) {
         if (type == TYPE_MIC_AUDIO && payload && payloadBytes >= 2) {
             audio_.setTelemetrySuppressed(isMuted);
             uint32_t sr = (srKhz > 0) ? (static_cast<uint32_t>(srKhz) * 1000u) : defaultSampleRate;
@@ -3603,7 +3604,7 @@ private:
                                    micGain_.load(std::memory_order_relaxed),
                                    noiseSuppression_.load(std::memory_order_relaxed), lvl, &meter,
                                    rnnoiseStrength_.load(std::memory_order_relaxed),
-                                   legacyGateThreshold_.load(std::memory_order_relaxed));
+                                   legacyGateThreshold_.load(std::memory_order_relaxed), wifiMicOnly);
             micLevel_.store(lvl, std::memory_order_relaxed);
             micPeakDbfs_.store(meter.peakDbfs, std::memory_order_relaxed);
             if (meter.clipped) {
@@ -3767,6 +3768,7 @@ private:
     }
 
     void wifiUplinkLoop() {
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
         uint8_t rxBuf[2048];
         bool hadBindError = false;
 
@@ -4000,7 +4002,7 @@ private:
                     micLevel_.store(0.0f, std::memory_order_relaxed);
                     micPeakDbfs_.store(kMicMeterFloorDbfs, std::memory_order_relaxed);
                 } else {
-                    handleWatchMicPacket(type, dec.payload, dec.payloadLen, srKhz, 16000u, true, isMuted);
+                    handleWatchMicPacket(type, dec.payload, dec.payloadLen, srKhz, 16000u, true, isMuted, !wantDuplex);
                 }
             };
 

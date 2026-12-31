@@ -39,6 +39,75 @@ import java.util.concurrent.atomic.AtomicReference;
  */
 public class AudioBridgeServiceTeardownTest {
 
+    private static void testDesktopCaptureRecovery() throws InterruptedException {
+        AudioManager am = new AudioManager();
+        AudioBridgeService.DesktopCapture guard = new AudioBridgeService.DesktopCapture(am);
+        am.mode = AudioManager.MODE_RINGTONE;
+        TestSupport.assertTrue("do not compete with ringing", guard.callOwnsRoute());
+        am.mode = AudioManager.MODE_IN_CALL;
+        TestSupport.assertTrue("wait for the phone", guard.callOwnsRoute());
+        am.mode = AudioManager.MODE_IN_COMMUNICATION;
+        TestSupport.assertTrue("wait for VoIP", guard.callOwnsRoute());
+        am.mode = AudioManager.MODE_NORMAL;
+        TestSupport.assertTrue("resume after the call", !guard.callOwnsRoute());
+        TestSupport.assertTrue("system settings untouched", am.setModeCalls.get() == 0
+                && am.setSpeakerphoneCalls.get() == 0 && am.setStreamVolumeCalls.get() == 0);
+        short[] pcm = new short[480];
+        for (int i = 0; i < 80; ++i) {
+            guard.updateFocus(true);
+            TestSupport.assertTrue("normal silence is valid", !guard.needsReopen(480, pcm, 10));
+        }
+        TestSupport.assertTrue("exclusive focus requested once", am.focusCalls == 1
+                && am.activeRequest.gain == AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE);
+        am.activeRequest.listener.onAudioFocusChange(AudioManager.AUDIOFOCUS_LOSS_TRANSIENT);
+        guard.updateFocus(true);
+        TestSupport.assertTrue("do not compete with the call", am.focusCalls == 1);
+        am.activeRequest.listener.onAudioFocusChange(AudioManager.AUDIOFOCUS_GAIN);
+        for (int i = 0; i < 29; ++i) TestSupport.assertTrue("settling", !guard.needsReopen(480, pcm, 10));
+        TestSupport.assertTrue("stuck input after focus return", guard.needsReopen(480, pcm, 10));
+        TestSupport.assertTrue("only one restart per return", !guard.needsReopen(480, pcm, 10));
+        am.activeRequest.listener.onAudioFocusChange(AudioManager.AUDIOFOCUS_GAIN);
+        pcm[479] = 1;
+        TestSupport.assertTrue("soft audio survives", !guard.needsReopen(480, pcm, 10));
+        pcm[479] = 0;
+        for (int i = 0; i < 40; ++i) TestSupport.assertTrue("silence after voice", !guard.needsReopen(480, pcm, 10));
+        for (int i = 0; i < 3; ++i) TestSupport.assertTrue("recover dead input", guard.needsReopen(
+                AudioRecord.ERROR_DEAD_OBJECT, pcm, 20));
+        TestSupport.assertTrue("bounded recovery", !guard.needsReopen(-6, pcm, 20));
+        TestSupport.assertTrue("healthy read resets limit", !guard.needsReopen(480, pcm, 10));
+        TestSupport.assertTrue("no invalid argument retry", !guard.needsReopen(AudioRecord.ERROR_BAD_VALUE, pcm, 10));
+        TestSupport.assertTrue("recover zero read", guard.needsReopen(0, pcm, 20));
+        guard.updateFocus(false);
+        TestSupport.assertTrue("focus released on mute or stop", am.activeRequest == null);
+        am.focusResult = AudioManager.AUDIOFOCUS_REQUEST_FAILED;
+        guard.updateFocus(true);
+        guard.updateFocus(true);
+        TestSupport.assertTrue("denial does not spin", am.focusCalls == 2 && am.activeRequest == null);
+        guard.updateFocus(false);
+
+        AudioBridgeService svc = new AudioBridgeService();
+        AudioManager route = ServiceTestSupport.wireAudioManager(svc);
+        route.mode = AudioManager.MODE_IN_CALL;
+        route.speakerphoneOn = true;
+        ((AtomicBoolean) TestSupport.getField(svc, "running")).set(true);
+        ((AtomicInteger) TestSupport.getField(svc, "sessionGen")).set(7);
+        AtomicBoolean alive = new AtomicBoolean(true);
+        TestSupport.assertTrue("old generation cannot reopen",
+                svc.reopenDesktopRecorder(48000, 960, 10, 6, alive) == null);
+        AudioRecord next = svc.reopenDesktopRecorder(48000, 960, 10, 7, alive);
+        TestSupport.assertTrue("replacement recorder tracked", next != null
+                && TestSupport.getField(svc, "activeAudioRecord") == next);
+        alive.set(false);
+        TestSupport.assertTrue("closed socket cannot reopen",
+                svc.reopenDesktopRecorder(48000, 960, 10, 7, alive) == null);
+        next.release();
+        svc.onDestroy();
+        TestSupport.assertTrue("desktop teardown completed",
+                ((ExecutorService) TestSupport.getField(svc, "controlExecutor")).awaitTermination(3, TimeUnit.SECONDS));
+        TestSupport.assertTrue("desktop teardown never writes phone routing",
+                route.setModeCalls.get() == 0 && route.setSpeakerphoneCalls.get() == 0);
+    }
+
     public static void main(String[] args) throws Exception {
         boolean benchmarkOnly = args.length > 0 && "--benchmark-only".equals(args[0]);
         if (benchmarkOnly) {
@@ -47,6 +116,8 @@ public class AudioBridgeServiceTeardownTest {
             return;
         }
 
+        testDesktopCaptureRecovery();
+        testDesktopCallReopensOnSameSocket();
         testOnDestroyNonBlockingWithBlockedThreads();
         testOnDestroyInterruptsAndJoinsCleanly();
         testPostDestroyGuardsAndStopDeduplication();
@@ -211,6 +282,8 @@ public class AudioBridgeServiceTeardownTest {
     private static void testPostDestroyGuardsAndStopDeduplication() throws Exception {
         AudioBridgeService service = new AudioBridgeService();
         AudioManager audioManager = ServiceTestSupport.wireAudioManager(service);
+        // Model a duplex session with an outstanding route to restore.
+        TestSupport.setField(service, "savedAudioMode", AudioManager.MODE_NORMAL);
 
         // Hold controlExecutor briefly so repeated stopBridge() calls queue up and deduplicate
         ExecutorService exec = (ExecutorService) TestSupport.getField(service, "controlExecutor");
@@ -472,6 +545,7 @@ public class AudioBridgeServiceTeardownTest {
                     && ((Long) TestSupport.getField(service, "lastSpkActiveMs")) == 0L);
 
             // Now test cleanupWifiPeerAudio with active recorder, player, routing, disabled duplex, and wifiLock
+            TestSupport.setField(service, "savedAudioMode", 2);
             audioManager.setMode(0);
             audioManager.setSpeakerphoneOn(false);
             AudioRecord recorder = new AudioRecord(0, AudioRecord.STATE_INITIALIZED);
@@ -741,6 +815,54 @@ public class AudioBridgeServiceTeardownTest {
             service.onDestroy();
             ((ExecutorService) TestSupport.getField(service, "controlExecutor")).awaitTermination(5, TimeUnit.SECONDS);
         }
+    }
+
+    private static void testDesktopCallReopensOnSameSocket() throws Exception {
+        LocalServerSocket server = new LocalServerSocket(Protocol.USB_SOCKET_NAME);
+        AtomicInteger opens = new AtomicInteger();
+        CountDownLatch waiting = new CountDownLatch(1);
+        AudioManager am = new AudioManager() {
+            @Override public int getMode() {
+                int result = mode;
+                if (result == MODE_IN_CALL) waiting.countDown();
+                return result;
+            }
+        };
+        AudioRecord broken = new AudioRecord(MediaRecorder.AudioSource.MIC, AudioRecord.STATE_INITIALIZED) {
+            @Override public int read(short[] pcm, int offset, int count) {
+                am.mode = AudioManager.MODE_IN_CALL;
+                return AudioRecord.ERROR_DEAD_OBJECT;
+            }
+        };
+        BlockingAudioRecord replacement = new BlockingAudioRecord();
+        AudioBridgeService service = new AudioBridgeService() {
+            @Override LocalServerSocket createUsbServerSocket(String name) { return server; }
+            @Override AudioRecord createAudioRecordWithRetry(int rate, int bytes, int gen, AtomicBoolean alive) {
+                return opens.getAndIncrement() == 0 ? broken : replacement;
+            }
+        };
+        TestSupport.setField(service, "audioManager", am);
+        ByteArrayOutputStream output = new ByteArrayOutputStream();
+        try (PipedOutputStream control = new PipedOutputStream()) {
+            LocalSocket client = new LocalSocket(new Credentials(101, Process.SHELL_UID, Process.SHELL_UID),
+                    new PipedInputStream(control, 4096), output);
+            service.startMode(Mode.USB);
+            server.enqueueClientForTest(client);
+            TestSupport.assertTrue("wait for telephony after failed read", waiting.await(2, TimeUnit.SECONDS));
+            int before = output.size();
+            long end = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+            while (output.size() == before && System.nanoTime() < end) Thread.sleep(10);
+            TestSupport.assertTrue("heartbeat during call", output.size() > before);
+            TestSupport.assertTrue("invalid input released with no reopen during call",
+                    broken.released.get() && opens.get() == 1);
+            am.mode = AudioManager.MODE_NORMAL;
+            TestSupport.assertTrue("same USB socket recovers after call",
+                    replacement.readEntered.await(2, TimeUnit.SECONDS) && opens.get() == 2);
+        } finally {
+            service.onDestroy();
+            ((ExecutorService) TestSupport.getField(service, "controlExecutor")).awaitTermination(5, TimeUnit.SECONDS);
+        }
+        TestSupport.assertTrue("no focus left behind", am.activeRequest == null);
     }
 
     private static void testTrackedAudioRecordStopUnblocksCaptureInStreamAndWifi() throws Exception {

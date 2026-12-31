@@ -725,6 +725,64 @@ void testRealTimeCpuOverhead() {
     std::printf("[PASS] Real-time CPU overhead check\n");
 }
 
+void testWifiMicStationaryNoise() {
+    nomi::StationaryNoiseLimiter limiter;
+    SimpleRng rng;
+    constexpr size_t n = nomi::StationaryNoiseLimiter::kSamples;
+    float dry[n], wet[n];
+    auto frame = [&](float vad, float input, float residual, bool vowel = false) {
+        for (size_t i = 0; i < n; ++i) {
+            dry[i] = input * (vowel ? std::sin(2 * kPi * 200 * i / 48000) : rng.nextUniform());
+            wet[i] = dry[i] * residual;
+        }
+        limiter.apply(dry, wet, vad);
+        return computeRms(wet, n) / computeRms(dry, n);
+    };
+    g_allocCount = 0;
+    g_trackAllocs = true;
+    for (int i = 0; i < 19; ++i) assert(frame(0, 500, 1) == 1);
+    for (int i = 0; i < 60; ++i) frame(0, 500, 1);
+    assert(std::fabs(frame(0, 500, 1) - 0.178f) < 0.001f);
+    // VAD onset at the same level opens by the end of this frame.
+    frame(0.9f, 500, 1);
+    assert(std::fabs(wet[n - 1] - dry[n - 1]) < 0.001f);
+    assert(frame(0, 500, 1) == 1);
+    // Persistent false-positive VAD on broadband noise must eventually close.
+    for (int i = 0; i < 100; ++i) frame(0.98f, 500, 1);
+    assert(frame(0.98f, 500, 1) < 0.19f);
+    frame(0, 2000, 1);
+    assert(frame(0, 2000, 1) == 1);
+    for (int i = 0; i < 120; ++i) assert(frame(0, 2000, 1, true) == 1);
+    limiter.reset();
+    for (int i = 0; i < 100; ++i) assert(std::fabs(frame(0, 500, 0.05f) - 0.05f) < 0.001f);
+    for (int i = 0; i < 60; ++i) frame(0, 500, 1);
+    limiter.reset();
+    assert(frame(0, 500, 1) == 1);
+    g_trackAllocs = false;
+    assert(g_allocCount == 0);
+
+    // Check the actual 16 kHz upsampler, frame delay and strength control.
+    nomi::RnnoiseDenoiser full, bypass, half;
+    full.setWifiMicOnly(true);
+    half.setWifiMicOnly(true);
+    int16_t pcm[320];
+    float a[960], b[960], c[960];
+    uint32_t rate = 0;
+    for (int f = 0; f < 80; ++f) {
+        for (auto& sample : pcm) sample = static_cast<int16_t>(1000 * rng.nextUniform());
+        assert(full.processPcm16(pcm, 320, 16000, a, 960, rate, 1.0f) == 960 && rate == 48000);
+        assert(bypass.processPcm16(pcm, 320, 16000, b, 960, rate, 0.0f) == 960);
+        assert(half.processPcm16(pcm, 320, 16000, c, 960, rate, 0.5f) == 960);
+        for (size_t i = 0; i < 960; ++i) assert(std::fabs(c[i] - 0.5f * (a[i] + b[i])) < 1e-6f);
+        if (f >= 60) assert(computeRms(a, 960) < computeRms(b, 960) * 0.22f);
+    }
+    full.setWifiMicOnly(false);
+    full.processPcm16(pcm, 320, 16000, a, 960, rate);
+    bypass.processPcm16(pcm, 320, 16000, b, 960, rate);
+    for (size_t i = 0; i < 960; ++i) assert(a[i] == b[i]);
+    std::printf("[PASS] Wi-Fi mic residual suppression, voice protection, mixing and mode changes\n");
+}
+
 void testRnnoiseWetDryBlendingAndCustomGateThreshold() {
     constexpr size_t kFrameSize = 480;
     constexpr size_t kTotalFrames = 100;
@@ -864,6 +922,7 @@ void testRnnoiseWetDryBlendingAndCustomGateThreshold() {
 } // namespace
 
 int main() {
+    testWifiMicStationaryNoise();
     testAllocationFree48kAnd16kAndReset();
     testUpsampler3xSpectrumAndThd();
     testUpsampler3xBitExactRingBufferAndReset();

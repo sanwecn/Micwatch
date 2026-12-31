@@ -3,6 +3,9 @@ package android.media;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 public class AudioRecord {
+    public static final int ERROR_INVALID_OPERATION = -3;
+    public static final int ERROR_BAD_VALUE = -2;
+    public static final int ERROR_DEAD_OBJECT = -6;
     public static final int STATE_UNINITIALIZED = 0;
     public static final int STATE_INITIALIZED = 1;
 

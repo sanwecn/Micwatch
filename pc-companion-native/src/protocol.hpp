@@ -150,7 +150,13 @@ inline BufferPresetTuning getBufferPresetTuning(BufferPreset preset, bool isWire
     return {14.0f, 83u};
 }
 
-inline size_t computeMaxLatencySamples(BufferPreset preset, uint32_t srcRate, bool isWirelessMode) {
+inline size_t computeMaxLatencySamples(BufferPreset preset, uint32_t srcRate, bool isWirelessMode,
+                                       bool batchedUsb = false) {
+    // Allow room above the jitter target for a late batch and the next
+    // render quantum. This is a hard ceiling, not a prefill requirement.
+    if (batchedUsb && preset == BufferPreset::Balanced && !isWirelessMode) {
+        return std::max<size_t>(1024u, static_cast<size_t>(srcRate) * 140u / 1000u);
+    }
     if (preset == BufferPreset::Balanced) {
         size_t maxLat = isWirelessMode ? (static_cast<size_t>(srcRate) / 5u) : (static_cast<size_t>(srcRate) / 12u);
         return std::max<size_t>(1024u, maxLat);
@@ -160,13 +166,75 @@ inline size_t computeMaxLatencySamples(BufferPreset preset, uint32_t srcRate, bo
     return std::max<size_t>(1024u, maxLat);
 }
 
+// Some USB audio HALs deliver two 10 ms reads back-to-back every 20 ms.
+// Size the reserve for the delivery batch, keeping the wire frame size unchanged.
+class UsbPacketCadence {
+public:
+    void reset() { *this = {}; }
+
+    size_t observe(size_t samples, uint32_t rate, uint64_t nowUs) {
+        if (rate == 0 || samples == 0 || samples * 1000u > 12u * rate) {
+            reset();
+            return samples;
+        }
+        const uint64_t frameUs = samples * 1000000ULL / rate;
+        const uint64_t gap = nowUs - lastUs_;
+        if (samples != samples_ || rate != rate_ || gap > 100000) {
+            reset();
+            samples_ = samples;
+            rate_ = rate;
+        } else if (gap < frameUs / 3) {
+            // Ignore scheduling jitter within a burst. Require sustained regular
+            // delivery before returning to the lower latency single-frame target.
+            pairedUntilUs_ = nowUs + 2000000;
+        }
+        lastUs_ = nowUs;
+        return nowUs < pairedUntilUs_ ? 2 * samples : samples;
+    }
+
+private:
+    size_t samples_ = 0;
+    uint32_t rate_ = 0;
+    uint64_t lastUs_ = 0;
+    uint64_t pairedUntilUs_ = 0;
+};
+
+// Balanced Wi-Fi packets and paired USB reads deliver 20 ms. Prime with four batches so a
+// 60-70 ms stall can be absorbed before the drift controller catches up.
+// A missed render period renews the reserve. Decay by 1 ms/s on clean links.
+class PacketJitterReserve {
+public:
+    void reset() { *this = {}; }
+
+    float observe(float baseMs, uint64_t nowUs) {
+        const uint64_t gap = nowUs - lastUs_;
+        if (!lastUs_ || gap > 200000) {
+            reserveMs_ = 80.0f;
+        } else {
+            const float gapMs = static_cast<float>(gap) * 0.001f;
+            if (gapMs > 30.0f) {
+                reserveMs_ = std::clamp(gapMs + 10.0f, 80.0f, 85.0f);
+            } else {
+                reserveMs_ = std::max(baseMs, reserveMs_ - gapMs * 0.001f);
+            }
+        }
+        lastUs_ = nowUs;
+        return std::max(baseMs, reserveMs_);
+    }
+
+private:
+    uint64_t lastUs_ = 0;
+    float reserveMs_ = 0;
+};
+
 /**
  * Computes the effective DriftResampler target fill (ms) for incoming watch mic packets.
  * Guarantees at least one full packet duration plus preset jitter headroom so 20 ms USB/HAL
  * frames never starve between 10 ms WASAPI render pulls, while capping safely below the
  * ring overflow threshold (maxLatencyMs).
  */
-inline float effectiveTargetBufferMs(BufferPreset preset, bool isWirelessMode, size_t packetSamples, uint32_t srcRate) {
+inline float effectiveTargetBufferMs(BufferPreset preset, bool isWirelessMode, size_t packetSamples, uint32_t srcRate,
+                                     bool pairedUsb = false) {
     const BufferPresetTuning tuning = getBufferPresetTuning(preset, isWirelessMode);
     if (srcRate == 0u || packetSamples == 0u) {
         return tuning.targetMs;
@@ -175,7 +243,9 @@ inline float effectiveTargetBufferMs(BufferPreset preset, bool isWirelessMode, s
     if (packetMs <= 12.0f) {
         return tuning.targetMs;
     }
-    float headroomMs = 10.0f;
+    // When two 10 ms reads arrive together, WASAPI can also coalesce
+    // two render periods into a single 20 ms pull under load.
+    float headroomMs = pairedUsb && !isWirelessMode ? 20.0f : 10.0f;
     if (preset == BufferPreset::Low) {
         headroomMs = 6.0f;
     } else if (preset == BufferPreset::Stable) {
@@ -184,6 +254,18 @@ inline float effectiveTargetBufferMs(BufferPreset preset, bool isWirelessMode, s
     const float minSafeTargetMs = packetMs + headroomMs;
     const float maxSafeTargetMs = std::max(tuning.targetMs, static_cast<float>(tuning.maxLatencyMs) * 0.65f);
     return std::min(maxSafeTargetMs, std::max(tuning.targetMs, minSafeTargetMs));
+}
+
+// The incoming cadence is independent of the 10 ms WASAPI render clock.
+// Budget one additional render quantum when the input can arrive in batches.
+// Leave clean 10 ms USB and regular 20 ms wireless delivery at their base.
+inline float desktopRenderTargetMs(float transportMs, bool pairedUsb, bool wifiMic) {
+    if (pairedUsb) return transportMs + 10.0f;
+    if (wifiMic) {
+        constexpr float base = 45.0f;
+        return transportMs + std::clamp(transportMs - base, 0.0f, 10.0f);
+    }
+    return transportMs;
 }
 
 struct AudioDeviceInfo {

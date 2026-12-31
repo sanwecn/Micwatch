@@ -17,8 +17,56 @@ public class AudioBridgeDspTest {
         testZeroAndNegativeSamples();
         testLittleEndianPackingAndOffset();
         testMultiFrameContinuityNormalizedEquivalence();
+        testWifiMicQuietGainContinuity();
         testComputeSpkRms();
         System.out.println("AudioBridgeDspTest: all " + TestSupport.passedCount() + " assertions passed.");
+    }
+
+    private static void testWifiMicQuietGainContinuity() throws Exception {
+        AudioBridgeService svc = newResetService(16000, 20);
+        TestSupport.setField(svc, "currentMode", Mode.WIFI_MIC);
+        short[] pcm = new short[320];
+        byte[] out = new byte[640];
+        float min = Float.MAX_VALUE;
+        float max = 0f;
+        // Alternate around the old threshold (about 16.4 PCM units RMS).
+        for (int frame = 0; frame < 60; frame++) {
+            int amplitude = 23 + (frame & 1);
+            for (int i = 0; i < pcm.length; i++) {
+                pcm[i] = (short) Math.round(amplitude * Math.sin(2 * Math.PI * i / 16));
+            }
+            svc.processShortsToLeBytes(pcm, pcm.length, out, 0, 24f, 1f);
+            float level = svc.computeSpkRms(out, 0, out.length);
+            min = Math.min(min, level);
+            max = Math.max(max, level);
+        }
+        TestSupport.assertTrue("quiet mic must remain audible without gain chatter", min > 0.003f && max < min * 1.4f);
+        // Two PCM counts at 12x quiet gain fit entirely in the old LUT zero bin.
+        svc = newResetService(16000, 20);
+        TestSupport.setField(svc, "currentMode", Mode.WIFI_MIC);
+        for (int i = 0; i < pcm.length; i++) pcm[i] = (short) Math.round(2 * Math.sin(2 * Math.PI * i / 16));
+        svc.processShortsToLeBytes(pcm, pcm.length, out, 0, 24f, 1f);
+        float quiet = svc.computeSpkRms(out, 0, out.length);
+        TestSupport.assertTrue("preserve low-level PCM below a single LUT step", quiet > 0.00035f && quiet < 0.00065f);
+        AudioBridgeService usb = newResetService(48000, 10);
+        TestSupport.setField(usb, "currentMode", Mode.USB);
+        short[] softUsb = new short[480];
+        byte[] usbBytes = new byte[960];
+        for (int i = 0; i < softUsb.length; i++) {
+            softUsb[i] = (short) Math.round(2 * Math.sin(2 * Math.PI * 913 * i / 48000));
+        }
+        usb.processShortsToLeBytes(softUsb, softUsb.length, usbBytes, 0, 24f, 1f);
+        float usbQuiet = usb.computeSpkRms(usbBytes, 0, usbBytes.length);
+        TestSupport.assertTrue("USB low-level input must survive a 10 ms frame", usbQuiet > 0.00035f && usbQuiet < 0.00065f);
+
+        AudioBridgeService reference = newResetService(16000, 20);
+        byte[] normal = new byte[640];
+        for (int i = 0; i < pcm.length; i++) pcm[i] = (short) (800 * Math.sin(2 * Math.PI * i / 16));
+        svc = newResetService(16000, 20);
+        TestSupport.setField(svc, "currentMode", Mode.WIFI_MIC);
+        svc.processShortsToLeBytes(pcm, pcm.length, out, 0, 24f, 1f);
+        reference.processShortsToLeBytes(pcm, pcm.length, normal, 0, 24f, 1f);
+        TestSupport.assertTrue("speech gain unchanged above the quiet knee", Arrays.equals(out, normal));
     }
 
     private static float padeTanh(float x) {
