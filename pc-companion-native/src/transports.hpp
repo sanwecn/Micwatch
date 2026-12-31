@@ -880,6 +880,7 @@ public:
         VbCableHealth health;
         audio_.enumerateDevices(outputs, loopbacks, vbCableFound, &health);
         btDevices = listPairedBluetoothDevices();
+        const bool btPairedFound = !btDevices.empty();
         bool healthChanged = false;
         {
             std::lock_guard<std::mutex> lk(statusMtx_);
@@ -889,7 +890,8 @@ public:
             }
         }
         bool foundChanged = (vbCableFound_.exchange(vbCableFound) != vbCableFound);
-        if (foundChanged || healthChanged) {
+        bool btChanged = (btPairedDevicesFound_.exchange(btPairedFound, std::memory_order_acq_rel) != btPairedFound);
+        if (foundChanged || healthChanged || btChanged) {
             notifyStateChanged();
         }
     }
@@ -1392,6 +1394,7 @@ public:
         in.wifiConnected = wifiConnected_.load();
         in.wifiDuplexActive = wifiDuplexActive_.load();
         in.btConnected = btConnected_.load();
+        in.hasPairedBtDevice = btPairedDevicesFound_.load(std::memory_order_acquire);
         in.wifiPaired = st.wifiPaired;
         in.mode = mode_.load();
         in.adbReachable = st.adbReachable;
@@ -4565,6 +4568,7 @@ private:
     std::atomic<bool> wifiConnected_{false};
     std::atomic<bool> wifiDuplexActive_{false};
     std::atomic<bool> btConnected_{false};
+    std::atomic<bool> btPairedDevicesFound_{false};
     std::atomic<bool> vbCableFound_{false};
     std::atomic<bool> usbExpectedDisconnect_{false};
     std::atomic<bool> btExpectedDisconnect_{false};

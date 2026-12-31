@@ -323,6 +323,32 @@ void testDualLanguageFormatters() {
     assert(std::wstring(nomi::tr(nomi::StrId::TrayTelemetryMissingWorkspaceBody, nomi::ResolvedLanguage::English))
                .find(L"telemetry_workspace_id") != std::wstring::npos);
 
+    // Bluetooth pairing banner and unpaired status copy in EN and ZH
+    for (nomi::StrId id :
+         {nomi::StrId::DetailBtNoPairedWatch, nomi::StrId::BannerBtPairingTitle, nomi::StrId::BannerBtPairingMissing,
+          nomi::StrId::BannerBtPairingDesc, nomi::StrId::BannerBtSettingsBtn}) {
+        const std::wstring enStr = nomi::tr(id, nomi::ResolvedLanguage::English);
+        const std::wstring zhStr = nomi::tr(id, nomi::ResolvedLanguage::Chinese);
+        assert(!enStr.empty() && !containsCjk(enStr));
+        assert(!zhStr.empty() && containsCjk(zhStr));
+    }
+    {
+        nomi::StatusCopyInput btIn;
+        btIn.mode = nomi::ModePref::Bluetooth;
+        btIn.hasPairedBtDevice = false;
+        nomi::EngineStatus enBtSt;
+        nomi::populatePlainStatusCopy(btIn, enBtSt, nomi::ResolvedLanguage::English);
+        assert(!containsCjk(enBtSt.detail));
+        assert(enBtSt.detail == nomi::tr(nomi::StrId::DetailBtNoPairedWatch, nomi::ResolvedLanguage::English));
+        assert(enBtSt.diagnosticDetail == L"bt-unpaired");
+
+        nomi::EngineStatus zhBtSt;
+        nomi::populatePlainStatusCopy(btIn, zhBtSt, nomi::ResolvedLanguage::Chinese);
+        assert(containsCjk(zhBtSt.detail));
+        assert(zhBtSt.detail == nomi::tr(nomi::StrId::DetailBtNoPairedWatch, nomi::ResolvedLanguage::Chinese));
+        assert(zhBtSt.diagnosticDetail == L"bt-unpaired");
+    }
+
     std::printf("[PASS] dual-language English and Chinese formatters\n");
 }
 

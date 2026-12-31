@@ -26,6 +26,7 @@ struct SetupBannerState {
     VbCableHealthStatus vbCableHealth = VbCableHealthStatus::Healthy;
     bool needAdb = false;
     bool needWatchApp = false;
+    bool needBtPairing = false;
     int missingCount = 0;
     bool visible = false;
     bool collapsed = false;
@@ -41,10 +42,15 @@ inline bool modeRequiresAdb(ModePref mode) {
     return mode == ModePref::Auto || mode == ModePref::Usb;
 }
 
+inline bool modeRequiresBtPairing(ModePref mode) {
+    return mode == ModePref::Bluetooth;
+}
+
 inline SetupBannerState computeSetupBannerState(ModePref mode, bool vbCableFound, bool adbMissing,
                                                 bool collapsed = false,
                                                 VbCableHealthStatus vbHealth = VbCableHealthStatus::Healthy,
-                                                bool watchAppMissing = false, bool outputNotDefaultCapture = false) {
+                                                bool watchAppMissing = false, bool outputNotDefaultCapture = false,
+                                                bool btPairingMissing = false) {
     SetupBannerState st;
     if (vbHealth == VbCableHealthStatus::InputDisabled) {
         st.needSoundSettings = true;
@@ -76,7 +82,9 @@ inline SetupBannerState computeSetupBannerState(ModePref mode, bool vbCableFound
     }
     st.needAdb = adbMissing && modeRequiresAdb(mode);
     st.needWatchApp = watchAppMissing && !adbMissing && modeRequiresAdb(mode);
-    st.missingCount = (st.hasVbCableRow() ? 1 : 0) + (st.needAdb ? 1 : 0) + (st.needWatchApp ? 1 : 0);
+    st.needBtPairing = btPairingMissing && modeRequiresBtPairing(mode);
+    st.missingCount =
+        (st.hasVbCableRow() ? 1 : 0) + (st.needAdb ? 1 : 0) + (st.needWatchApp ? 1 : 0) + (st.needBtPairing ? 1 : 0);
     st.visible = (st.missingCount > 0);
     if (st.visible) {
         st.collapsed = collapsed;
@@ -153,6 +161,7 @@ inline int resolveAutoRefreshOutputSelection(const std::vector<AudioDeviceInfo>&
 inline std::wstring formatDisconnectedDetail(ModePref mode, bool adbReachable, bool adbMissing, bool usbHardwarePresent,
                                              const std::wstring& firstOnlineSerial, const std::wstring& usbDiagState,
                                              bool watchAppMissing = false, bool watchAppInstalling = false,
+                                             bool btPairingMissing = false,
                                              ResolvedLanguage lang = getActiveLanguage()) {
     if (mode == ModePref::Usb) {
         if (!adbReachable) {
@@ -188,7 +197,7 @@ inline std::wstring formatDisconnectedDetail(ModePref mode, bool adbReachable, b
         return tr(StrId::DetailSearchingWifiMicOnly, lang);
     }
     if (mode == ModePref::Bluetooth) {
-        return tr(StrId::DetailWaitingBtSpp, lang);
+        return tr(btPairingMissing ? StrId::DetailBtNoPairedWatch : StrId::DetailWaitingBtSpp, lang);
     }
 
     // ModePref::Auto
@@ -215,9 +224,16 @@ inline std::wstring formatDisconnectedDetail(ModePref mode, bool adbReachable, b
 
 inline std::wstring formatDisconnectedDetail(ModePref mode, bool adbReachable, bool adbMissing, bool usbHardwarePresent,
                                              const std::wstring& firstOnlineSerial, const std::wstring& usbDiagState,
+                                             bool watchAppMissing, bool watchAppInstalling, ResolvedLanguage lang) {
+    return formatDisconnectedDetail(mode, adbReachable, adbMissing, usbHardwarePresent, firstOnlineSerial, usbDiagState,
+                                    watchAppMissing, watchAppInstalling, false, lang);
+}
+
+inline std::wstring formatDisconnectedDetail(ModePref mode, bool adbReachable, bool adbMissing, bool usbHardwarePresent,
+                                             const std::wstring& firstOnlineSerial, const std::wstring& usbDiagState,
                                              ResolvedLanguage lang) {
     return formatDisconnectedDetail(mode, adbReachable, adbMissing, usbHardwarePresent, firstOnlineSerial, usbDiagState,
-                                    false, false, lang);
+                                    false, false, false, lang);
 }
 
 } // namespace nomi
