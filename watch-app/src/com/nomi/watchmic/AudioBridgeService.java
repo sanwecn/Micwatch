@@ -147,6 +147,18 @@ public class AudioBridgeService extends Service {
     static final long CTRL_READER_JOIN_TIMEOUT_MS = 200L;
     static final long USB_PREEMPT_JOIN_TIMEOUT_MS = 500L;
 
+    public static final class PairedPcInfo {
+        public final String pcId;
+        public final String label;
+        public final long lastSeenMs;
+
+        public PairedPcInfo(String pcId, String label, long lastSeenMs) {
+            this.pcId = (pcId != null) ? pcId : "";
+            this.label = (label != null && !label.isEmpty()) ? label : this.pcId;
+            this.lastSeenMs = lastSeenMs;
+        }
+    }
+
     public interface BridgeCallback {
         void onConnectionChanged(boolean connected);
         void onAudioLevel(float level);
@@ -156,6 +168,7 @@ public class AudioBridgeService extends Service {
         default void onBridgeErrorCleared() {}
         default void onSessionStopped(Mode stoppedMode) {}
         default void onWifiPairingChanged(boolean paired, String keyIdHex) {}
+        default void onWifiKeyringChanged(List<PairedPcInfo> profiles, String pinnedPcId) {}
         default void onWifiDuplexChanged(boolean duplexActive) {}
         default void onWifiKeyMismatchHint(boolean active) {}
         default void onSpeakerVolumeChanged(float volume01) {}
@@ -332,8 +345,11 @@ public class AudioBridgeService extends Service {
     private final Object wifiCryptoLock = new Object();
     private volatile AudioTrack wifiPlayer;
     private WifiKeyStore wifiKeyStore;
-    // Immutable byte[] snapshot once published so concurrent readers never observe zeroized bytes
+    // Legacy/primary PSK snapshot (kept in sync with wifiKeyring for backward compatibility)
     private volatile byte[] wifiPsk;
+    private final List<WifiKeyStore.PcProfile> wifiKeyring = new ArrayList<>();
+    private volatile String pinnedWifiPcId = "";
+    private volatile String activeWifiPcId = "";
     private final AtomicBoolean wifiPskReady = new AtomicBoolean(true);
     private volatile CountDownLatch wifiPskLoadLatch;
     private final AtomicLong wifiPskMutationEpoch = new AtomicLong(0L);
@@ -561,6 +577,15 @@ public class AudioBridgeService extends Service {
         enqueueStopBridge();
         controlExecutor.shutdown();
         storageExecutor.shutdown();
+        synchronized (wifiCryptoLock) {
+            for (int i = 0; i < wifiKeyring.size(); i++) {
+                wifiKeyring.get(i).zeroPsk();
+            }
+            wifiKeyring.clear();
+            wifiPsk = null;
+            pinnedWifiPcId = "";
+            activeWifiPcId = "";
+        }
         super.onDestroy();
     }
 
@@ -593,6 +618,11 @@ public class AudioBridgeService extends Service {
     }
 
     public boolean hasWifiPsk() {
+        synchronized (wifiCryptoLock) {
+            if (!wifiKeyring.isEmpty()) {
+                return true;
+            }
+        }
         byte[] psk = wifiPsk;
         return psk != null && psk.length == Protocol.WIFI_CRYPTO_KEY_LEN;
     }
@@ -606,7 +636,273 @@ public class AudioBridgeService extends Service {
     }
 
     public String getWifiKeyIdHex() {
+        synchronized (wifiCryptoLock) {
+            String pin = pinnedWifiPcId;
+            if (pin != null && !pin.isEmpty()) {
+                for (int i = 0; i < wifiKeyring.size(); i++) {
+                    if (pin.equals(wifiKeyring.get(i).pcId)) {
+                        return pin;
+                    }
+                }
+            }
+            String active = activeWifiPcId;
+            if (active != null && !active.isEmpty()) {
+                for (int i = 0; i < wifiKeyring.size(); i++) {
+                    if (active.equals(wifiKeyring.get(i).pcId)) {
+                        return active;
+                    }
+                }
+            }
+            if (!wifiKeyring.isEmpty()) {
+                return wifiKeyring.get(wifiKeyring.size() - 1).pcId;
+            }
+        }
         return WifiCrypto.keyFingerprint(wifiPsk);
+    }
+
+    public List<PairedPcInfo> getPairedPcs() {
+        synchronized (wifiCryptoLock) {
+            if (wifiKeyring.isEmpty()) {
+                byte[] legacy = wifiPsk;
+                if (legacy != null && legacy.length == Protocol.WIFI_CRYPTO_KEY_LEN) {
+                    String fp = WifiCrypto.keyFingerprint(legacy);
+                    return Collections.singletonList(new PairedPcInfo(fp, fp, 0L));
+                }
+                return Collections.emptyList();
+            }
+            List<PairedPcInfo> out = new ArrayList<>(wifiKeyring.size());
+            for (int i = 0; i < wifiKeyring.size(); i++) {
+                WifiKeyStore.PcProfile p = wifiKeyring.get(i);
+                out.add(new PairedPcInfo(p.pcId, p.label, p.lastSeenMs));
+            }
+            return Collections.unmodifiableList(out);
+        }
+    }
+
+    public String getPinnedWifiPcId() {
+        String pin = pinnedWifiPcId;
+        return (pin != null) ? pin : "";
+    }
+
+    /**
+     * Pins Wi-Fi discovery & authentication to a specific paired PC profile, or clears the pin
+     * (empty/null) to enable Auto mode across all stored profiles.
+     */
+    public boolean setPinnedWifiPcId(String pcId) {
+        final String requested = (pcId != null) ? pcId.trim() : "";
+        final long mutationEpoch;
+        final WifiKeyStore.KeyringData snapshotToPersist;
+        final boolean needReconnect;
+        final String effectiveKeyId;
+        final boolean pairedNow;
+        synchronized (wifiCryptoLock) {
+            if (!requested.isEmpty()) {
+                boolean found = false;
+                for (int i = 0; i < wifiKeyring.size(); i++) {
+                    if (requested.equals(wifiKeyring.get(i).pcId)) {
+                        found = true;
+                        break;
+                    }
+                }
+                if (!found) {
+                    return false;
+                }
+            }
+            if (requested.equals(pinnedWifiPcId)) {
+                return true;
+            }
+            pinnedWifiPcId = requested;
+            syncPrimaryWifiPskLocked();
+            mutationEpoch = wifiPskMutationEpoch.incrementAndGet();
+            snapshotToPersist = copyKeyringDataLocked();
+            needReconnect = !requested.isEmpty() && !requested.equals(activeWifiPcId);
+            pairedNow = !wifiKeyring.isEmpty();
+            effectiveKeyId = pairedNow ? getWifiKeyIdHex() : "";
+        }
+        persistKeyringAsync(mutationEpoch, snapshotToPersist, false);
+        if (needReconnect) {
+            resetWifiCryptoSession(true);
+            resetWifiHmacMismatch();
+            boolean hadPeer;
+            synchronized (wifiPeerMonitor) {
+                hadPeer = (wifiPeerSnapshot != null);
+                wifiPeerSnapshot = null;
+            }
+            if (hadPeer) {
+                wakeWifiDiscoverySocket();
+            }
+        }
+        notifyWifiPairingChanged(pairedNow, effectiveKeyId);
+        return true;
+    }
+
+    /** Removes a single paired PC profile by pcId without affecting other saved PCs. */
+    public boolean removeWifiPc(String pcId) {
+        if (pcId == null || pcId.isEmpty()) {
+            return false;
+        }
+        final long mutationEpoch;
+        final WifiKeyStore.KeyringData snapshotToPersist;
+        final boolean nowEmpty;
+        final boolean removedActive;
+        final String nextKeyId;
+        synchronized (wifiCryptoLock) {
+            if (!WifiKeyStore.removeProfile(wifiKeyring, pcId)) {
+                return false;
+            }
+            if (pcId.equals(pinnedWifiPcId)) {
+                pinnedWifiPcId = "";
+            }
+            removedActive = pcId.equals(activeWifiPcId) || wifiKeyring.isEmpty();
+            if (pcId.equals(activeWifiPcId)) {
+                activeWifiPcId = "";
+            }
+            syncPrimaryWifiPskLocked();
+            nowEmpty = wifiKeyring.isEmpty();
+            mutationEpoch = wifiPskMutationEpoch.incrementAndGet();
+            snapshotToPersist = copyKeyringDataLocked();
+            nextKeyId = nowEmpty ? "" : getWifiKeyIdHex();
+        }
+        if (removedActive) {
+            resetWifiCryptoSession(true);
+            resetWifiHmacMismatch();
+            boolean hadPeer;
+            synchronized (wifiPeerMonitor) {
+                hadPeer = (wifiPeerSnapshot != null);
+                wifiPeerSnapshot = null;
+                if (nowEmpty) {
+                    lastWifiPeerSeenMs = 0L;
+                }
+            }
+            if (hadPeer) {
+                wakeWifiDiscoverySocket();
+            }
+            if (nowEmpty && (currentMode == Mode.WIFI || currentMode == Mode.WIFI_MIC)) {
+                notifyConnected(false);
+            }
+        }
+        persistKeyringAsync(mutationEpoch, snapshotToPersist, false);
+        notifyWifiPairingChanged(!nowEmpty, nextKeyId);
+        return true;
+    }
+
+    private void syncPrimaryWifiPskLocked() {
+        if (wifiKeyring.isEmpty()) {
+            wifiPsk = null;
+            return;
+        }
+        String pin = pinnedWifiPcId;
+        if (pin != null && !pin.isEmpty()) {
+            for (int i = 0; i < wifiKeyring.size(); i++) {
+                WifiKeyStore.PcProfile p = wifiKeyring.get(i);
+                if (pin.equals(p.pcId)) {
+                    wifiPsk = p.copyPsk();
+                    return;
+                }
+            }
+        }
+        wifiPsk = wifiKeyring.get(wifiKeyring.size() - 1).copyPsk();
+    }
+
+    private WifiKeyStore.KeyringData copyKeyringDataLocked() {
+        List<WifiKeyStore.PcProfile> copies = new ArrayList<>(wifiKeyring.size());
+        for (int i = 0; i < wifiKeyring.size(); i++) {
+            WifiKeyStore.PcProfile p = wifiKeyring.get(i);
+            byte[] pskCopy = p.copyPsk();
+            try {
+                copies.add(new WifiKeyStore.PcProfile(p.pcId, p.label, pskCopy, p.lastSeenMs));
+            } finally {
+                Arrays.fill(pskCopy, (byte) 0);
+            }
+        }
+        return new WifiKeyStore.KeyringData(copies, pinnedWifiPcId);
+    }
+
+    private List<WifiKeyStore.PcProfile> snapshotCandidateProfilesForDiscovery() {
+        synchronized (wifiCryptoLock) {
+            if (wifiKeyring.isEmpty()) {
+                byte[] legacy = wifiPsk;
+                if (legacy != null && legacy.length == Protocol.WIFI_CRYPTO_KEY_LEN) {
+                    String fp = WifiCrypto.keyFingerprint(legacy);
+                    return Collections.singletonList(new WifiKeyStore.PcProfile(fp, fp, legacy, 0L));
+                }
+                return Collections.emptyList();
+            }
+            String pin = pinnedWifiPcId;
+            if (pin != null && !pin.isEmpty()) {
+                for (int i = 0; i < wifiKeyring.size(); i++) {
+                    WifiKeyStore.PcProfile p = wifiKeyring.get(i);
+                    if (pin.equals(p.pcId)) {
+                        byte[] pskCopy = p.copyPsk();
+                        try {
+                            return Collections.singletonList(
+                                    new WifiKeyStore.PcProfile(p.pcId, p.label, pskCopy, p.lastSeenMs));
+                        } finally {
+                            Arrays.fill(pskCopy, (byte) 0);
+                        }
+                    }
+                }
+                return Collections.emptyList();
+            }
+            List<WifiKeyStore.PcProfile> out = new ArrayList<>(wifiKeyring.size());
+            for (int i = 0; i < wifiKeyring.size(); i++) {
+                WifiKeyStore.PcProfile p = wifiKeyring.get(i);
+                byte[] pskCopy = p.copyPsk();
+                try {
+                    out.add(new WifiKeyStore.PcProfile(p.pcId, p.label, pskCopy, p.lastSeenMs));
+                } finally {
+                    Arrays.fill(pskCopy, (byte) 0);
+                }
+            }
+            return out;
+        }
+    }
+
+    private void persistKeyringAsync(
+            final long mutationEpoch,
+            final WifiKeyStore.KeyringData snapshot,
+            final boolean allowSinglePskCompatSave) {
+        if (destroying.get() || storageExecutor.isShutdown()) {
+            if (snapshot != null) {
+                snapshot.zeroAllPsks();
+            }
+            return;
+        }
+        try {
+            storageExecutor.execute(() -> {
+                try {
+                    if (wifiPskMutationEpoch.get() != mutationEpoch) {
+                        return;
+                    }
+                    WifiKeyStore store = getOrCreateWifiKeyStore();
+                    if (snapshot == null || snapshot.profiles.isEmpty()) {
+                        store.clearPsk();
+                    } else if (allowSinglePskCompatSave
+                            && snapshot.profiles.size() == 1
+                            && snapshot.pinnedPcId.isEmpty()
+                            && snapshot.profiles.get(0).label.equals(snapshot.profiles.get(0).pcId)) {
+                        byte[] single = snapshot.profiles.get(0).copyPsk();
+                        try {
+                            if (!store.savePsk(single)) {
+                                Log.w(TAG, "Wi-Fi PSK active in memory but failed to persist to storage");
+                            }
+                        } finally {
+                            Arrays.fill(single, (byte) 0);
+                        }
+                    } else if (!store.saveKeyring(snapshot)) {
+                        Log.w(TAG, "Wi-Fi keyring active in memory but failed to persist to storage");
+                    }
+                } finally {
+                    if (snapshot != null) {
+                        snapshot.zeroAllPsks();
+                    }
+                }
+            });
+        } catch (RejectedExecutionException ignored) {
+            if (snapshot != null) {
+                snapshot.zeroAllPsks();
+            }
+        }
     }
 
     WifiKeyStore createWifiKeyStore() {
@@ -665,23 +961,28 @@ public class AudioBridgeService extends Service {
                 return;
             }
             WifiKeyStore store = getOrCreateWifiKeyStore();
-            byte[] savedPsk = store.loadPsk();
+            WifiKeyStore.KeyringData loaded = store.loadKeyring();
             synchronized (wifiCryptoLock) {
                 if (wifiPskMutationEpoch.get() == loadEpoch) {
-                    if (savedPsk != null && savedPsk.length == Protocol.WIFI_CRYPTO_KEY_LEN) {
-                        wifiPsk = savedPsk;
+                    for (int i = 0; i < wifiKeyring.size(); i++) {
+                        wifiKeyring.get(i).zeroPsk();
+                    }
+                    wifiKeyring.clear();
+                    if (loaded != null && !loaded.profiles.isEmpty()) {
+                        wifiKeyring.addAll(loaded.profiles);
+                        pinnedWifiPcId = loaded.pinnedPcId;
+                        syncPrimaryWifiPskLocked();
                         pairedNow = true;
-                        keyIdNow = WifiCrypto.keyFingerprint(savedPsk);
+                        keyIdNow = getWifiKeyIdHex();
                     } else {
-                        if (savedPsk != null) {
-                            Arrays.fill(savedPsk, (byte) 0);
-                        }
+                        pinnedWifiPcId = "";
+                        activeWifiPcId = "";
                         wifiPsk = null;
                         pairedNow = false;
                         keyIdNow = "";
                     }
-                } else if (savedPsk != null) {
-                    Arrays.fill(savedPsk, (byte) 0);
+                } else if (loaded != null) {
+                    loaded.zeroAllPsks();
                 }
             }
         } catch (Exception e) {
@@ -728,34 +1029,46 @@ public class AudioBridgeService extends Service {
     }
 
     public boolean setWifiPsk(byte[] psk) {
+        return setWifiPsk(psk, null);
+    }
+
+    public boolean setWifiPsk(byte[] psk, String label) {
         if (psk == null || psk.length != Protocol.WIFI_CRYPTO_KEY_LEN) {
             return false;
         }
-        final byte[] copy = Arrays.copyOf(psk, Protocol.WIFI_CRYPTO_KEY_LEN);
+        final String sanitizedLabel = Protocol.sanitizePcLabel(label);
         final long mutationEpoch;
         final CountDownLatch latchToOpen;
+        final WifiKeyStore.KeyringData snapshotToPersist;
+        final String fp;
+        final boolean allowCompatSingleSave;
         synchronized (wifiCryptoLock) {
             mutationEpoch = wifiPskMutationEpoch.incrementAndGet();
-            wifiPsk = copy;
+            WifiKeyStore.PcProfile upserted = WifiKeyStore.upsertProfile(
+                    wifiKeyring, psk, sanitizedLabel, System.currentTimeMillis());
+            fp = upserted.pcId;
+            if (!pinnedWifiPcId.isEmpty()) {
+                boolean pinStillPresent = false;
+                for (int i = 0; i < wifiKeyring.size(); i++) {
+                    if (pinnedWifiPcId.equals(wifiKeyring.get(i).pcId)) {
+                        pinStillPresent = true;
+                        break;
+                    }
+                }
+                if (!pinStillPresent) {
+                    pinnedWifiPcId = "";
+                }
+            }
+            syncPrimaryWifiPskLocked();
             wifiPskReady.set(true);
             latchToOpen = wifiPskLoadLatch;
+            snapshotToPersist = copyKeyringDataLocked();
+            allowCompatSingleSave = (wifiKeyring.size() == 1 && sanitizedLabel.isEmpty());
         }
         if (latchToOpen != null) {
             latchToOpen.countDown();
         }
-        if (!destroying.get() && !storageExecutor.isShutdown()) {
-            try {
-                storageExecutor.execute(() -> {
-                    if (wifiPskMutationEpoch.get() != mutationEpoch) {
-                        return;
-                    }
-                    WifiKeyStore store = getOrCreateWifiKeyStore();
-                    if (!store.savePsk(copy)) {
-                        Log.w(TAG, "Wi-Fi PSK active in memory but failed to persist to storage");
-                    }
-                });
-            } catch (RejectedExecutionException ignored) {}
-        }
+        persistKeyringAsync(mutationEpoch, snapshotToPersist, allowCompatSingleSave);
         resetWifiCryptoSession(true);
         resetWifiHmacMismatch();
         boolean hadPeer;
@@ -766,9 +1079,8 @@ public class AudioBridgeService extends Service {
         if (hadPeer) {
             wakeWifiDiscoverySocket();
         }
-        String fp = WifiCrypto.keyFingerprint(copy);
         notifyWifiPairingChanged(true, fp);
-        Log.i(TAG, "Wi-Fi PSK updated (fp=" + fp + ")");
+        Log.i(TAG, "Wi-Fi PSK upserted (fp=" + fp + ", profiles=" + snapshotToPersist.profiles.size() + ")");
         return true;
     }
 
@@ -776,7 +1088,7 @@ public class AudioBridgeService extends Service {
         try {
             byte[] derived = WifiCrypto.derivePskFromPairingCode(pairingCode);
             try {
-                return setWifiPsk(derived);
+                return setWifiPsk(derived, null);
             } finally {
                 Arrays.fill(derived, (byte) 0);
             }
@@ -790,6 +1102,12 @@ public class AudioBridgeService extends Service {
         final CountDownLatch latchToOpen;
         synchronized (wifiCryptoLock) {
             clearEpoch = wifiPskMutationEpoch.incrementAndGet();
+            for (int i = 0; i < wifiKeyring.size(); i++) {
+                wifiKeyring.get(i).zeroPsk();
+            }
+            wifiKeyring.clear();
+            pinnedWifiPcId = "";
+            activeWifiPcId = "";
             wifiPsk = null;
             // Revoke the live session immediately, even when storage is busy.
             resetWifiCryptoSession(true);
@@ -1850,11 +2168,21 @@ public class AudioBridgeService extends Service {
                 dis.readUnsignedByte();
                 int len = dis.readUnsignedShort();
                 if (len > 4096) break;
-                if (allowKeySync && type == Protocol.TYPE_KEY_SYNC && len == Protocol.WIFI_CRYPTO_KEY_LEN) {
+                if (allowKeySync
+                        && type == Protocol.TYPE_KEY_SYNC
+                        && len >= Protocol.WIFI_CRYPTO_KEY_LEN
+                        && len <= Protocol.KEY_SYNC_MAX_PAYLOAD_LEN) {
                     byte[] syncedKey = new byte[Protocol.WIFI_CRYPTO_KEY_LEN];
                     dis.readFully(syncedKey);
+                    int labelLen = len - Protocol.WIFI_CRYPTO_KEY_LEN;
+                    String syncedLabel = null;
+                    if (labelLen > 0) {
+                        dis.readFully(payloadBuf, 0, labelLen);
+                        syncedLabel = new String(payloadBuf, 0, labelLen, StandardCharsets.UTF_8);
+                        Arrays.fill(payloadBuf, 0, labelLen, (byte) 0);
+                    }
                     try {
-                        setWifiPsk(syncedKey);
+                        setWifiPsk(syncedKey, syncedLabel);
                     } finally {
                         Arrays.fill(syncedKey, (byte) 0);
                     }
@@ -2901,58 +3229,94 @@ public class AudioBridgeService extends Service {
                         // Peer-IP locked while connected: reject discovery packets from other hosts
                         continue;
                     }
-                    byte[] psk = wifiPsk;
                     byte[] watchNonce = wifiWatchNonce;
-                    if (psk == null || watchNonce == null) {
+                    if (watchNonce == null) {
                         continue;
                     }
-                    WifiCrypto.PcHelloVerification ver = WifiCrypto.verifyPcHello(msg, psk, watchNonce);
-                    if (ver.status == WifiCrypto.PcHelloStatus.HMAC_MISMATCH) {
-                        if (lockedPeer == null && rx.getAddress() != null) {
-                            String sourceIp = rx.getAddress().getHostAddress();
-                            if (recordWifiHmacMismatch(sourceIp, clockElapsedMs()) && !wifiKeyMismatchHintActive) {
-                                Log.w(TAG, "Repeated Wi-Fi discovery HMAC mismatch from " + sourceIp
-                                        + " (non-blocking diagnostic hint)");
-                                notifyWifiKeyMismatchHint(true);
+                    List<WifiKeyStore.PcProfile> candidates = snapshotCandidateProfilesForDiscovery();
+                    if (candidates.isEmpty()) {
+                        continue;
+                    }
+                    WifiKeyStore.PcProfile matchedProfile = null;
+                    WifiCrypto.PcHelloResult matchedResult = null;
+                    boolean anyHmacMismatch = false;
+                    try {
+                        for (int i = 0; i < candidates.size(); i++) {
+                            WifiKeyStore.PcProfile cand = candidates.get(i);
+                            WifiCrypto.PcHelloVerification ver =
+                                    WifiCrypto.verifyPcHello(msg, cand.pskRef(), watchNonce);
+                            if (ver.status == WifiCrypto.PcHelloStatus.OK && ver.result != null) {
+                                matchedProfile = cand;
+                                matchedResult = ver.result;
+                                break;
+                            }
+                            if (ver.status == WifiCrypto.PcHelloStatus.HMAC_MISMATCH) {
+                                anyHmacMismatch = true;
                             }
                         }
-                        continue;
-                    }
-                    if (ver.status != WifiCrypto.PcHelloStatus.OK || ver.result == null) {
-                        continue;
-                    }
-                    resetWifiHmacMismatch();
-                    WifiCrypto.PcHelloResult hs = ver.result;
-                    if (!hs.hasPairAuth) {
-                        if (lockedPeer != null) {
+                        if (matchedProfile == null || matchedResult == null) {
+                            if (anyHmacMismatch && lockedPeer == null && rx.getAddress() != null) {
+                                String sourceIp = rx.getAddress().getHostAddress();
+                                if (recordWifiHmacMismatch(sourceIp, clockElapsedMs()) && !wifiKeyMismatchHintActive) {
+                                    Log.w(TAG, "Repeated Wi-Fi discovery HMAC mismatch from " + sourceIp
+                                            + " (non-blocking diagnostic hint)");
+                                    notifyWifiKeyMismatchHint(true);
+                                }
+                            }
                             continue;
                         }
-                        // Authenticated unsolicited PC broadcast: unicast our watch hello so PC completes pairAuth
-                        try {
-                            String hello = WifiCrypto.buildWatchHello(psk, getBatteryPercent(), watchNonce);
-                            byte[] helloBytes = hello.getBytes(StandardCharsets.UTF_8);
-                            int replyPort = (rx.getPort() > 0) ? rx.getPort() : Protocol.UDP_DISCOVERY_PORT;
-                            discSock.send(new DatagramPacket(helloBytes, helloBytes.length, rx.getAddress(), replyPort));
-                        } catch (Exception ignored) {}
-                        continue;
-                    }
-                    synchronized (wifiCryptoLock) {
-                        if (psk != wifiPsk || watchNonce != wifiWatchNonce) continue;
-                        boolean sameSession = wifiCryptoSession != null
-                                && !wifiCryptoSession.isClosed()
-                                && wifiActivePcNonce != null
-                                && MessageDigest.isEqual(wifiActivePcNonce, hs.pcNonce);
-                        if (!sameSession) {
-                            WifiCrypto.Session prev = wifiCryptoSession;
-                            wifiCryptoSession = new WifiCrypto.Session(psk, watchNonce, hs.pcNonce);
-                            wifiActivePcNonce = Arrays.copyOf(hs.pcNonce, hs.pcNonce.length);
-                            wifiHandshakeCount.incrementAndGet();
-                            if (prev != null) {
-                                prev.close();
+                        resetWifiHmacMismatch();
+                        WifiCrypto.PcHelloResult hs = matchedResult;
+                        if (!hs.hasPairAuth) {
+                            if (lockedPeer != null) {
+                                continue;
                             }
+                            // Authenticated unsolicited PC broadcast: unicast our watch hello so PC completes pairAuth
+                            try {
+                                String hello = WifiCrypto.buildWatchHello(
+                                        matchedProfile.pskRef(), getBatteryPercent(), watchNonce);
+                                byte[] helloBytes = hello.getBytes(StandardCharsets.UTF_8);
+                                int replyPort = (rx.getPort() > 0) ? rx.getPort() : Protocol.UDP_DISCOVERY_PORT;
+                                discSock.send(new DatagramPacket(
+                                        helloBytes, helloBytes.length, rx.getAddress(), replyPort));
+                            } catch (Exception ignored) {}
+                            continue;
+                        }
+                        boolean sessionEstablished = false;
+                        synchronized (wifiCryptoLock) {
+                            if (watchNonce != wifiWatchNonce) {
+                                continue;
+                            }
+                            if (!isCandidateStillAuthorizedLocked(matchedProfile.pcId)) {
+                                continue;
+                            }
+                            boolean sameSession = wifiCryptoSession != null
+                                    && !wifiCryptoSession.isClosed()
+                                    && wifiActivePcNonce != null
+                                    && matchedProfile.pcId.equals(activeWifiPcId)
+                                    && MessageDigest.isEqual(wifiActivePcNonce, hs.pcNonce);
+                            if (!sameSession) {
+                                WifiCrypto.Session prev = wifiCryptoSession;
+                                wifiCryptoSession = new WifiCrypto.Session(
+                                        matchedProfile.pskRef(), watchNonce, hs.pcNonce);
+                                wifiActivePcNonce = Arrays.copyOf(hs.pcNonce, hs.pcNonce.length);
+                                activeWifiPcId = matchedProfile.pcId;
+                                wifiHandshakeCount.incrementAndGet();
+                                if (prev != null) {
+                                    prev.close();
+                                }
+                            }
+                            touchProfileLastSeenLocked(matchedProfile.pcId, System.currentTimeMillis());
+                            sessionEstablished = true;
+                        }
+                        if (sessionEstablished) {
+                            onWifiPeerSeen(rx.getAddress(), hs.uplinkPort, gen);
+                        }
+                    } finally {
+                        for (int i = 0; i < candidates.size(); i++) {
+                            candidates.get(i).zeroPsk();
                         }
                     }
-                    onWifiPeerSeen(rx.getAddress(), hs.uplinkPort, gen);
                 }
             } catch (SocketTimeoutException ignored) {
             } catch (IOException e) {
@@ -2961,45 +3325,91 @@ public class AudioBridgeService extends Service {
         }
     }
 
+    private boolean isCandidateStillAuthorizedLocked(String pcId) {
+        if (wifiKeyring.isEmpty()) {
+            byte[] legacy = wifiPsk;
+            return legacy != null && legacy.length == Protocol.WIFI_CRYPTO_KEY_LEN
+                    && pcId.equals(WifiCrypto.keyFingerprint(legacy));
+        }
+        String pin = pinnedWifiPcId;
+        if (pin != null && !pin.isEmpty() && !pin.equals(pcId)) {
+            return false;
+        }
+        for (int i = 0; i < wifiKeyring.size(); i++) {
+            if (pcId.equals(wifiKeyring.get(i).pcId)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private void touchProfileLastSeenLocked(String pcId, long nowMs) {
+        for (int i = 0; i < wifiKeyring.size(); i++) {
+            WifiKeyStore.PcProfile p = wifiKeyring.get(i);
+            if (pcId.equals(p.pcId)) {
+                byte[] copy = p.copyPsk();
+                try {
+                    wifiKeyring.set(i, new WifiKeyStore.PcProfile(p.pcId, p.label, copy, nowMs));
+                } finally {
+                    Arrays.fill(copy, (byte) 0);
+                }
+                p.zeroPsk();
+                return;
+            }
+        }
+    }
+
     void sendDiscoveryBroadcast() {
         DatagramSocket sock = udpDiscoverySocket;
         if (sock == null) return;
-        byte[] psk = wifiPsk;
         byte[] watchNonce = wifiWatchNonce;
-        if (psk == null || psk.length != Protocol.WIFI_CRYPTO_KEY_LEN
-                || watchNonce == null || watchNonce.length != Protocol.WIFI_CRYPTO_HS_NONCE_LEN) {
+        if (watchNonce == null || watchNonce.length != Protocol.WIFI_CRYPTO_HS_NONCE_LEN) {
             return;
         }
-        String payload = WifiCrypto.buildWatchHello(psk, getBatteryPercent(), watchNonce);
-        byte[] data = payload.getBytes(StandardCharsets.UTF_8);
-        DatagramPacket packet = new DatagramPacket(data, data.length);
-        boolean sendFailed = false;
-
-        InetAddress globalBcast = GLOBAL_BROADCAST_ADDRESS;
-        if (globalBcast != null) {
-            packet.setAddress(globalBcast);
-            packet.setPort(Protocol.UDP_DISCOVERY_PORT);
-            try {
-                sock.send(packet);
-            } catch (IOException e) {
-                sendFailed = true;
-            } catch (Exception ignored) {}
+        List<WifiKeyStore.PcProfile> candidates = snapshotCandidateProfilesForDiscovery();
+        if (candidates.isEmpty()) {
+            return;
         }
-
+        boolean sendFailed = false;
+        InetAddress globalBcast = GLOBAL_BROADCAST_ADDRESS;
         WifiNetworkSnapshot snapshot = getWifiNetworkSnapshot(false);
         List<InetAddress> broadcastAddresses = snapshot.broadcastAddresses;
-        for (int i = 0; i < broadcastAddresses.size(); i++) {
-            InetAddress bcast = broadcastAddresses.get(i);
-            if (bcast == null || (globalBcast != null && globalBcast.equals(bcast))) {
-                continue;
+        int batt = getBatteryPercent();
+        DatagramPacket packet = new DatagramPacket(new byte[0], 0);
+        try {
+            for (int c = 0; c < candidates.size(); c++) {
+                String payload = WifiCrypto.buildWatchHello(candidates.get(c).pskRef(), batt, watchNonce);
+                byte[] data = payload.getBytes(StandardCharsets.UTF_8);
+                packet.setData(data, 0, data.length);
+
+                if (globalBcast != null) {
+                    packet.setAddress(globalBcast);
+                    packet.setPort(Protocol.UDP_DISCOVERY_PORT);
+                    try {
+                        sock.send(packet);
+                    } catch (IOException e) {
+                        sendFailed = true;
+                    } catch (Exception ignored) {}
+                }
+
+                for (int i = 0; i < broadcastAddresses.size(); i++) {
+                    InetAddress bcast = broadcastAddresses.get(i);
+                    if (bcast == null || (globalBcast != null && globalBcast.equals(bcast))) {
+                        continue;
+                    }
+                    packet.setAddress(bcast);
+                    packet.setPort(Protocol.UDP_DISCOVERY_PORT);
+                    try {
+                        sock.send(packet);
+                    } catch (IOException e) {
+                        sendFailed = true;
+                    } catch (Exception ignored) {}
+                }
             }
-            packet.setAddress(bcast);
-            packet.setPort(Protocol.UDP_DISCOVERY_PORT);
-            try {
-                sock.send(packet);
-            } catch (IOException e) {
-                sendFailed = true;
-            } catch (Exception ignored) {}
+        } finally {
+            for (int c = 0; c < candidates.size(); c++) {
+                candidates.get(c).zeroPsk();
+            }
         }
 
         if (sendFailed) {
@@ -3614,6 +4024,7 @@ public class AudioBridgeService extends Service {
         BridgeCallback cb = callback;
         if (cb != null) {
             cb.onWifiPairingChanged(paired, keyIdHex != null ? keyIdHex : "");
+            cb.onWifiKeyringChanged(getPairedPcs(), getPinnedWifiPcId());
         }
     }
 

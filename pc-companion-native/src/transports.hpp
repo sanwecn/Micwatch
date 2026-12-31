@@ -2818,13 +2818,15 @@ private:
                         watchAppState_ = WatchAppState::Installed;
                         watchAppInstallErrorId_ = StrId::Count;
                     }
-                    // USB verified -> auto-provision 256-bit Wi-Fi PSK over localabstract ADB tunnel
-                    // and preempt Wi-Fi if active (expected disconnect)
+                    // USB verified -> auto-provision 256-bit Wi-Fi PSK (+ optional PC hostname) over
+                    // localabstract ADB tunnel and preempt Wi-Fi if active (expected disconnect)
                     {
                         std::array<uint8_t, WIFI_CRYPTO_KEY_LEN> pskCopy{};
                         if (ensureOrGetWifiPsk(pskCopy)) {
-                            bool synced = sendStreamPacketWithPayload(s, TYPE_KEY_SYNC, 0, 0, 48, pskCopy.data(),
-                                                                      static_cast<uint16_t>(pskCopy.size()));
+                            std::vector<uint8_t> syncPayload = buildKeySyncPayload(pskCopy, getLocalPcLabelUtf8());
+                            bool synced = sendStreamPacketWithPayload(s, TYPE_KEY_SYNC, 0, 0, 48, syncPayload.data(),
+                                                                      static_cast<uint16_t>(syncPayload.size()));
+                            crypto_detail::secureZero(syncPayload.data(), syncPayload.size());
                             crypto_detail::secureZero(pskCopy.data(), pskCopy.size());
                             if (synced) {
                                 std::lock_guard<std::mutex> lk(wifiCryptoMtx_);
@@ -3041,8 +3043,10 @@ private:
         bool usbSynced = false;
         SOCKET sUsb = usbStreamSock_.load(std::memory_order_acquire);
         if (usbConnected_.load(std::memory_order_acquire) && sUsb != INVALID_SOCKET) {
-            usbSynced = sendStreamPacketWithPayload(sUsb, TYPE_KEY_SYNC, 0, 0, 48, nextPsk.bytes.data(),
-                                                    static_cast<uint16_t>(nextPsk.bytes.size()));
+            std::vector<uint8_t> syncPayload = buildKeySyncPayload(nextPsk.bytes, getLocalPcLabelUtf8());
+            usbSynced = sendStreamPacketWithPayload(sUsb, TYPE_KEY_SYNC, 0, 0, 48, syncPayload.data(),
+                                                    static_cast<uint16_t>(syncPayload.size()));
+            crypto_detail::secureZero(syncPayload.data(), syncPayload.size());
         }
         wifiKeySyncPending_.store(!usbSynced, std::memory_order_release);
         nextPsk.zeroNow();
@@ -3050,6 +3054,19 @@ private:
                      L"fp=" + fp + (usbSynced ? L" usbSynced=1" : L" usbSynced=0"));
         outUsbSynced = usbSynced;
         return true;
+    }
+
+    static std::string getLocalPcLabelUtf8() {
+        wchar_t hostBuf[256]{};
+        DWORD hostLen = static_cast<DWORD>(std::size(hostBuf));
+        if (GetComputerNameExW(ComputerNamePhysicalDnsHostname, hostBuf, &hostLen) && hostLen > 0) {
+            return wideToUtf8(std::wstring(hostBuf, hostLen));
+        }
+        hostLen = static_cast<DWORD>(std::size(hostBuf));
+        if (GetComputerNameW(hostBuf, &hostLen) && hostLen > 0) {
+            return wideToUtf8(std::wstring(hostBuf, hostLen));
+        }
+        return {};
     }
 
     void runUnpairWifiOnWorker() {

@@ -3,6 +3,7 @@
 #include "i18n.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -96,9 +97,11 @@ constexpr size_t WIFI_CRYPTO_INNER_HEADER_LEN = 5; // flags(1) + batt(1) + srKhz
 constexpr size_t WIFI_CRYPTO_TAG_LEN = 16;         // 128-bit GCM authentication tag
 constexpr size_t WIFI_CRYPTO_NONCE_LEN = 12;       // 4-byte direction salt + 8-byte counter BE
 constexpr size_t WIFI_CRYPTO_KEY_LEN = 32;         // 256-bit AES / PSK
-constexpr size_t WIFI_CRYPTO_SALT_LEN = 4;         // 32-bit per-direction nonce prefix
-constexpr size_t WIFI_CRYPTO_HS_NONCE_LEN = 16;    // 128-bit random session handshake nonce
-constexpr size_t WIFI_CRYPTO_HS_AUTH_LEN = 16;     // 128-bit truncated HMAC-SHA256 authenticator
+constexpr size_t KEY_SYNC_MAX_LABEL_BYTES = 48;
+constexpr size_t KEY_SYNC_MAX_PAYLOAD_LEN = WIFI_CRYPTO_KEY_LEN + KEY_SYNC_MAX_LABEL_BYTES;
+constexpr size_t WIFI_CRYPTO_SALT_LEN = 4;      // 32-bit per-direction nonce prefix
+constexpr size_t WIFI_CRYPTO_HS_NONCE_LEN = 16; // 128-bit random session handshake nonce
+constexpr size_t WIFI_CRYPTO_HS_AUTH_LEN = 16;  // 128-bit truncated HMAC-SHA256 authenticator
 constexpr size_t WIFI_CRYPTO_MIN_PACKET_LEN =
     WIFI_CRYPTO_HEADER_LEN + WIFI_CRYPTO_INNER_HEADER_LEN + WIFI_CRYPTO_TAG_LEN; // 31 bytes
 constexpr uint64_t WIFI_CRYPTO_MAX_COUNTER = 0xFFFFFF00ULL;                      // Rekey well before wrap
@@ -579,5 +582,51 @@ struct SensorLiveSnapshot {
     bool baroSupported = true;
     bool pausedOnWatch = false;
 };
+
+/**
+ * Builds a USB TYPE_KEY_SYNC payload: 32-byte PSK followed by an optional bounded UTF-8 PC
+ * hostname (up to KEY_SYNC_MAX_LABEL_BYTES). Backward-compatible with 32-byte payloads when
+ * hostLabel is empty or whitespace-only.
+ */
+inline std::vector<uint8_t> buildKeySyncPayload(const std::array<uint8_t, WIFI_CRYPTO_KEY_LEN>& psk,
+                                                const std::string& hostLabel) {
+    std::string clean;
+    clean.reserve(std::min(hostLabel.size(), KEY_SYNC_MAX_LABEL_BYTES));
+    bool prevSpace = true;
+    for (char ch : hostLabel) {
+        const unsigned char u = static_cast<unsigned char>(ch);
+        if (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n') {
+            if (!prevSpace) {
+                clean.push_back(' ');
+                prevSpace = true;
+            }
+        } else if (u > 0x20u && u != 0x7Fu) {
+            clean.push_back(ch);
+            prevSpace = false;
+        }
+    }
+    if (!clean.empty() && clean.back() == ' ') {
+        clean.pop_back();
+    }
+    if (clean.size() > KEY_SYNC_MAX_LABEL_BYTES) {
+        size_t cut = KEY_SYNC_MAX_LABEL_BYTES;
+        while (cut > 0 && (static_cast<unsigned char>(clean[cut]) & 0xC0u) == 0x80u) {
+            --cut;
+        }
+        clean.resize(cut);
+        const size_t trimLast = clean.find_last_not_of(' ');
+        if (trimLast == std::string::npos) {
+            clean.clear();
+        } else {
+            clean.resize(trimLast + 1);
+        }
+    }
+
+    std::vector<uint8_t> payload;
+    payload.reserve(WIFI_CRYPTO_KEY_LEN + clean.size());
+    payload.insert(payload.end(), psk.begin(), psk.end());
+    payload.insert(payload.end(), clean.begin(), clean.end());
+    return payload;
+}
 
 } // namespace nomi

@@ -94,6 +94,9 @@ public final class Protocol {
     public static final int WIFI_CRYPTO_TAG_LEN = 16;          // 128-bit GCM authentication tag
     public static final int WIFI_CRYPTO_NONCE_LEN = 12;        // 4-byte direction salt + 8-byte counter BE
     public static final int WIFI_CRYPTO_KEY_LEN = 32;          // 256-bit AES / PSK
+    public static final int KEY_SYNC_MAX_LABEL_BYTES = 48;     // Optional bounded UTF-8 PC hostname after PSK
+    public static final int KEY_SYNC_MAX_PAYLOAD_LEN = WIFI_CRYPTO_KEY_LEN + KEY_SYNC_MAX_LABEL_BYTES; // 80 bytes
+    public static final int PC_LABEL_MAX_CHARS = 24;           // Compact Wear OS display bound
     public static final int WIFI_CRYPTO_SALT_LEN = 4;          // 32-bit per-direction nonce prefix
     public static final int WIFI_CRYPTO_HS_NONCE_LEN = 16;     // 128-bit random session handshake nonce
     public static final int WIFI_CRYPTO_HS_AUTH_LEN = 16;      // 128-bit truncated HMAC-SHA256 authenticator
@@ -348,6 +351,46 @@ public final class Protocol {
         putU16BE(dst, offset + 8, baroThresholdDeciPa);
         putU16BE(dst, offset + 10, baroBaseCentiHpaOffset);
         return SENSOR_LIVE_PAYLOAD_LEN;
+    }
+
+    /**
+     * Sanitizes an optional PC display label / hostname for compact Wear OS display:
+     * replaces whitespace control chars with spaces, strips other control chars, trims,
+     * and bounds length to PC_LABEL_MAX_CHARS chars and KEY_SYNC_MAX_LABEL_BYTES UTF-8 bytes.
+     */
+    public static String sanitizePcLabel(String raw) {
+        if (raw == null || raw.isEmpty()) {
+            return "";
+        }
+        StringBuilder clean = new StringBuilder(Math.min(raw.length(), PC_LABEL_MAX_CHARS));
+        for (int i = 0; i < raw.length(); i++) {
+            char c = raw.charAt(i);
+            if (c >= 0x20 && c != 0x7F) {
+                clean.append(c);
+            } else if (c == '\t' || c == '\n' || c == '\r') {
+                clean.append(' ');
+            }
+        }
+        String trimmed = clean.toString().trim();
+        if (trimmed.isEmpty()) {
+            return "";
+        }
+        StringBuilder bounded = new StringBuilder(Math.min(trimmed.length(), PC_LABEL_MAX_CHARS));
+        int utf8Bytes = 0;
+        int charCount = 0;
+        for (int i = 0; i < trimmed.length(); ) {
+            int cp = trimmed.codePointAt(i);
+            int charLen = Character.charCount(cp);
+            int cpBytes = (cp <= 0x7F) ? 1 : (cp <= 0x7FF ? 2 : (cp <= 0xFFFF ? 3 : 4));
+            if (charCount + charLen > PC_LABEL_MAX_CHARS || utf8Bytes + cpBytes > KEY_SYNC_MAX_LABEL_BYTES) {
+                break;
+            }
+            bounded.appendCodePoint(cp);
+            charCount += charLen;
+            utf8Bytes += cpBytes;
+            i += charLen;
+        }
+        return bounded.toString().trim();
     }
 
     public static final String DISCOVER_WATCH_PREFIX = "NOMI_WATCH_HELLO:";

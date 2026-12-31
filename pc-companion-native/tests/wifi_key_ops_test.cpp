@@ -10,6 +10,7 @@
 // - SensitiveString / SensitiveKey zeroing on success, failure, and ControlWorker::stop()
 // - Clean wait for in-flight persistence on ControlWorker::stop() without truncation
 
+#include "../src/protocol.hpp"
 #include "../src/wifi_key_ops.hpp"
 
 #include <algorithm>
@@ -479,6 +480,62 @@ void testSensitiveBufferZeroingAndCleanShutdownWait() {
     std::printf("[PASS] Sensitive buffer zeroing on success/cancel and clean in-flight wait on stop()\n");
 }
 
+void testBuildKeySyncPayload() {
+    std::array<uint8_t, 32> psk{};
+    for (size_t i = 0; i < psk.size(); ++i) {
+        psk[i] = static_cast<uint8_t>(0xA0u + i);
+    }
+
+    // 1. Empty or whitespace-only label -> backward-compatible 32-byte payload
+    {
+        auto payload = nomi::buildKeySyncPayload(psk, "");
+        assert(payload.size() == 32);
+        assert(std::memcmp(payload.data(), psk.data(), 32) == 0);
+
+        auto wsPayload = nomi::buildKeySyncPayload(psk, " \t\r\n ");
+        assert(wsPayload.size() == 32);
+        assert(std::memcmp(wsPayload.data(), psk.data(), 32) == 0);
+    }
+
+    // 2. Normal ASCII hostname appended directly after the 32-byte PSK
+    {
+        auto payload = nomi::buildKeySyncPayload(psk, "Studio-PC");
+        assert(payload.size() == 32 + 9);
+        assert(std::memcmp(payload.data(), psk.data(), 32) == 0);
+        std::string label(reinterpret_cast<const char*>(payload.data() + 32), payload.size() - 32);
+        assert(label == "Studio-PC");
+    }
+
+    // 3. Control characters and redundant whitespace are sanitized
+    {
+        auto payload = nomi::buildKeySyncPayload(psk, "  My\tPC\r\n01  ");
+        assert(payload.size() == 32 + 8);
+        std::string label(reinterpret_cast<const char*>(payload.data() + 32), payload.size() - 32);
+        assert(label == "My PC 01");
+    }
+
+    // 4. Multi-byte UTF-8 label truncated at valid codepoint boundary <= 48 bytes
+    {
+        // "A" (1 byte) + 20 * "机" (3 bytes each = 60 bytes) -> max 1 + 15*3 = 46 bytes
+        std::string utf8Host = "A";
+        for (int i = 0; i < 20; ++i) {
+            utf8Host += "\xE6\x9C\xBA";
+        }
+        auto payload = nomi::buildKeySyncPayload(psk, utf8Host);
+        assert(payload.size() <= nomi::KEY_SYNC_MAX_PAYLOAD_LEN);
+        assert(payload.size() == 32 + 46);
+        // Verify last byte is not an incomplete UTF-8 lead/continuation mismatch
+        size_t labelLen = payload.size() - 32;
+        assert(labelLen == 1 + 15 * 3);
+        assert(payload[32] == 'A');
+        assert(payload[32 + labelLen - 3] == 0xE6);
+        assert(payload[32 + labelLen - 2] == 0x9C);
+        assert(payload[32 + labelLen - 1] == 0xBA);
+    }
+
+    std::printf("[PASS] buildKeySyncPayload backward-compatible 32-byte and bounded UTF-8 hostname\n");
+}
+
 } // namespace
 
 int main() {
@@ -487,6 +544,7 @@ int main() {
     testSplitMutexNonBlockingAudioReadersDuringSlowDpapiWrite();
     testEnsureOrGetWifiPskRaceFreeDoubleCheck();
     testSensitiveBufferZeroingAndCleanShutdownWait();
+    testBuildKeySyncPayload();
     std::printf("ALL WIFI KEY OPS TESTS PASSED\n");
     return 0;
 }

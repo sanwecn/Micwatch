@@ -26,6 +26,7 @@ public class ModePickerViewTest {
         testSetFocusedModeAndKeepScreenOnToggle();
         testTouchClickOnChipFocusesAndToggles();
         testWifiUnpairFocusAndCallback();
+        testMultiPcSwitcherAddPcAndScopedForget();
         testKeepScreenOnDimensionsUsbLabelAndSetFocusedIndex();
         testLanguageToggleChipAndImmediateRefresh();
         testSensorsPausedToggleChipAndLanguageRefresh();
@@ -200,9 +201,10 @@ public class ModePickerViewTest {
         final int[] unpairCalls = new int[]{0};
         view.setOnWifiUnpairListener(() -> unpairCalls[0]++);
 
-        // wifiUnpairView sits at index 6, langChipView at index 7, sensorsChipView at index 8, gestureFooter at index 9
-        TextView unpairView = (TextView) getContentContainer(view).getChildAt(6);
-        TextView gestureFooter = (TextView) getContentContainer(view).getChildAt(9);
+        // Children: 0=headerRow, 1..4=cards, 5=keepScreenOnView, 6=wifiPcSelectorView,
+        // 7=wifiAddPcView, 8=wifiUnpairView, 9=langChipView, 10=sensorsChipView, 11=gestureFooter
+        TextView unpairView = (TextView) getContentContainer(view).getChildAt(8);
+        TextView gestureFooter = (TextView) getContentContainer(view).getChildAt(11);
         TestSupport.assertEquals("unpaired status label", "Wi-Fi 未配对 · 插 USB 自动配对", unpairView.getText().toString());
         TestSupport.assertTrue("gestureFooter sits below wifiUnpairView and langChipView",
                 gestureFooter.getText().toString().contains("表冠"));
@@ -269,6 +271,107 @@ public class ModePickerViewTest {
         view.setWifiPaired(false, "");
         TestSupport.assertEquals("unpairing clamps focus away from FOCUS_WIFI_UNPAIR",
                 ModePickerView.FOCUS_KEEP_SCREEN_ON, view.getFocusedIndex());
+    }
+
+    private static void testMultiPcSwitcherAddPcAndScopedForget() {
+        final long[] fakeNowMs = new long[]{2000L};
+        WatchStrings.setLanguagePref(WatchStrings.LangPref.EN);
+        try {
+            Context ctx = new Context(); // density = 2.0f -> 36dp = 72px
+            ModePickerView view = new ModePickerView(ctx) {
+                @Override
+                long clockNowMs() {
+                    return fakeNowMs[0];
+                }
+            };
+            final List<String> selectedPcs = new ArrayList<>();
+            final int[] addPcCalls = new int[]{0};
+            final List<String> forgottenPcs = new ArrayList<>();
+
+            view.setOnWifiPcSelectedListener(selectedPcs::add);
+            view.setOnWifiAddPcListener(() -> addPcCalls[0]++);
+            view.setOnWifiForgetPcListener(forgottenPcs::add);
+
+            LinearLayout container = getContentContainer(view);
+            TextView pcSelectorView = (TextView) container.getChildAt(6);
+            TextView addPcView = (TextView) container.getChildAt(7);
+            TextView forgetView = (TextView) container.getChildAt(8);
+
+            // Minimum 36dp height (72px at 2.0x density)
+            TestSupport.assertTrue("wifiPcSelectorView minHeight >= 36dp", pcSelectorView.getMinHeight() >= 72);
+            TestSupport.assertTrue("wifiAddPcView minHeight >= 36dp", addPcView.getMinHeight() >= 72);
+            TestSupport.assertTrue("wifiUnpairView minHeight >= 36dp", forgetView.getMinHeight() >= 72);
+
+            // When unpaired: PC selector is hidden, Add PC is visible and focusable
+            TestSupport.assertEquals("PC selector GONE when unpaired", View.GONE, pcSelectorView.getVisibility());
+            TestSupport.assertEquals("Add PC VISIBLE when unpaired", View.VISIBLE, addPcView.getVisibility());
+
+            // Populate 2 paired PCs in Auto mode
+            List<ModePickerView.PcOption> pcs = new ArrayList<>();
+            pcs.add(new ModePickerView.PcOption("AAAA1111", "Home-PC"));
+            pcs.add(new ModePickerView.PcOption("BBBB2222", "Work-Laptop"));
+            view.setWifiKeyring(pcs, "");
+
+            TestSupport.assertEquals("PC selector VISIBLE when paired", View.VISIBLE, pcSelectorView.getVisibility());
+            TestSupport.assertEquals("Add PC stays VISIBLE when already paired", View.VISIBLE, addPcView.getVisibility());
+            TestSupport.assertEquals("Auto selector label with 2 PCs", "Wi-Fi PC: Auto (2)", pcSelectorView.getText().toString());
+            TestSupport.assertEquals("Auto forget label shows Forget All PCs (2)", "Forget All PCs (2)", forgetView.getText().toString());
+
+            // Traverse via crown from KEEP_SCREEN_ON -> PC_SELECTOR -> ADD_PC -> UNPAIR -> LANGUAGE -> SENSORS
+            view.setFocusedIndex(ModePickerView.FOCUS_KEEP_SCREEN_ON);
+            view.moveFocus(1);
+            TestSupport.assertEquals("crown moves to FOCUS_WIFI_PC_SELECTOR", ModePickerView.FOCUS_WIFI_PC_SELECTOR, view.getFocusedIndex());
+            // Cycle Auto -> Home-PC -> Work-Laptop -> Auto
+            view.activateFocusedItem();
+            TestSupport.assertEquals("first cycle pins Home-PC", "AAAA1111", view.getPinnedWifiPcId());
+            TestSupport.assertEquals("selector shows pinned Home-PC", "Wi-Fi PC: Home-PC", pcSelectorView.getText().toString());
+            TestSupport.assertEquals("forget chip scopes to Home-PC", "Forget Home-PC", forgetView.getText().toString());
+
+            view.activateFocusedItem();
+            TestSupport.assertEquals("second cycle pins Work-Laptop", "BBBB2222", view.getPinnedWifiPcId());
+            TestSupport.assertEquals("selector shows pinned Work-Laptop", "Wi-Fi PC: Work-Laptop", pcSelectorView.getText().toString());
+            TestSupport.assertEquals("forget chip scopes to Work-Laptop", "Forget Work-Laptop", forgetView.getText().toString());
+
+            // Move to Add PC and activate -> invokes Add PC listener even while already paired
+            view.moveFocus(1);
+            TestSupport.assertEquals("crown moves to FOCUS_WIFI_ADD_PC", ModePickerView.FOCUS_WIFI_ADD_PC, view.getFocusedIndex());
+            view.activateFocusedItem();
+            TestSupport.assertEquals("Add PC callback invoked once", 1, addPcCalls[0]);
+
+            // Move to Forget chip while Work-Laptop is pinned -> two-tap forgets ONLY Work-Laptop
+            view.moveFocus(1);
+            TestSupport.assertEquals("crown moves to FOCUS_WIFI_UNPAIR", ModePickerView.FOCUS_WIFI_UNPAIR, view.getFocusedIndex());
+            view.activateFocusedItem();
+            TestSupport.assertTrue("scoped forget armed on first tap", view.isWifiUnpairArmed());
+            TestSupport.assertTrue("confirm label names Work-Laptop",
+                    forgetView.getText().toString().contains("Work-Laptop"));
+            TestSupport.assertEquals("no forget callback on first tap", 0, forgottenPcs.size());
+            fakeNowMs[0] = 3000L;
+            view.activateFocusedItem();
+            TestSupport.assertEquals("second tap invokes scoped forget once", 1, forgottenPcs.size());
+            TestSupport.assertEquals("scoped forget targets Work-Laptop pcId", "BBBB2222", forgottenPcs.get(0));
+
+            // Cycle back to Auto and confirm Forget All
+            view.setFocusedIndex(ModePickerView.FOCUS_WIFI_PC_SELECTOR);
+            view.activateFocusedItem(); // Work-Laptop -> Auto
+            TestSupport.assertEquals("third cycle returns to Auto", "", view.getPinnedWifiPcId());
+            view.setFocusedIndex(ModePickerView.FOCUS_WIFI_UNPAIR);
+            view.activateFocusedItem();
+            fakeNowMs[0] = 3500L;
+            view.activateFocusedItem();
+            TestSupport.assertEquals("second forget callback invoked", 2, forgottenPcs.size());
+            TestSupport.assertEquals("Auto mode forget targets empty pcId (all)", "", forgottenPcs.get(1));
+
+            // Verify crown continues to FOCUS_LANGUAGE and FOCUS_SENSORS
+            view.moveFocus(1);
+            TestSupport.assertEquals("crown moves to FOCUS_LANGUAGE", ModePickerView.FOCUS_LANGUAGE, view.getFocusedIndex());
+            view.moveFocus(1);
+            TestSupport.assertEquals("crown moves to FOCUS_SENSORS", ModePickerView.FOCUS_SENSORS, view.getFocusedIndex());
+            TestSupport.assertEquals("3 PC selection events fired", 3, selectedPcs.size());
+        } finally {
+            WatchStrings.setLanguagePref(WatchStrings.LangPref.AUTO);
+            WatchStrings.setActiveLangForTest(WatchStrings.Lang.ZH);
+        }
     }
 
     private static void testKeepScreenOnDimensionsUsbLabelAndSetFocusedIndex() {
@@ -342,7 +445,7 @@ public class ModePickerViewTest {
         LinearLayout container = getContentContainer(view);
         LinearLayout headerRow = (LinearLayout) container.getChildAt(0);
         TextView titleView = (TextView) headerRow.getChildAt(0);
-        TextView langChip = (TextView) container.getChildAt(7);
+        TextView langChip = (TextView) container.getChildAt(9);
         TextView keepChip = findKeepScreenOnChip(view);
 
         TestSupport.assertEquals("EN title", "Audio Mode", titleView.getText().toString());
@@ -377,7 +480,7 @@ public class ModePickerViewTest {
             final List<Boolean> events = new ArrayList<>();
             view.setOnSensorsPausedChangedListener(events::add);
 
-            TextView sensorsChip = (TextView) getContentContainer(view).getChildAt(8);
+            TextView sensorsChip = (TextView) getContentContainer(view).getChildAt(10);
             TestSupport.assertTrue("sensorsChip minHeight >= 36dp (72px at 2.0x)", sensorsChip.getMinHeight() >= 72);
             TestSupport.assertTrue("sensors default not paused", !view.isSensorsPaused());
             TestSupport.assertEquals("EN sensors on label", "Sensors: On", sensorsChip.getText().toString());
@@ -428,11 +531,16 @@ public class ModePickerViewTest {
         View card2 = container.getChildAt(3);
         View card3 = container.getChildAt(4);
         TextView keepChip = findKeepScreenOnChip(view);
-        TextView unpairChip = (TextView) container.getChildAt(6);
-        TextView langChip = (TextView) container.getChildAt(7);
-        TextView sensorsChip = (TextView) container.getChildAt(8);
+        TextView pcSelectorChip = (TextView) container.getChildAt(6);
+        TextView addPcChip = (TextView) container.getChildAt(7);
+        TextView unpairChip = (TextView) container.getChildAt(8);
+        TextView langChip = (TextView) container.getChildAt(9);
+        TextView sensorsChip = (TextView) container.getChildAt(10);
 
-        View[] allFocusViews = new View[]{skinChip, card0, card1, card2, card3, keepChip, unpairChip, langChip, sensorsChip};
+        View[] allFocusViews = new View[]{
+                skinChip, card0, card1, card2, card3, keepChip,
+                pcSelectorChip, addPcChip, unpairChip, langChip, sensorsChip
+        };
         GradientDrawable[] initialDrawables = new GradientDrawable[allFocusViews.length];
         int[] initialBgCounts = new int[allFocusViews.length];
         for (int i = 0; i < allFocusViews.length; i++) {
@@ -519,27 +627,27 @@ public class ModePickerViewTest {
         view.setFocusedIndex(ModePickerView.FOCUS_WIFI_UNPAIR);
         view.activateFocusedItem(); // arm
         TestSupport.assertTrue("unpairChip preserves GradientDrawable when armed",
-                unpairChip.getBackground() == initialDrawables[6]);
-        TestSupport.assertEquals("armed unpairChip fillColor updated in place", 0xFF1A0F12, initialDrawables[6].fillColor);
-        TestSupport.assertEquals("armed unpairChip strokeColor updated in place", 0xFFFFB4AB, initialDrawables[6].strokeColor);
-        TestSupport.assertEquals("armed unpairChip strokeWidth is 3px", 3, initialDrawables[6].strokeWidth);
+                unpairChip.getBackground() == initialDrawables[8]);
+        TestSupport.assertEquals("armed unpairChip fillColor updated in place", 0xFF1A0F12, initialDrawables[8].fillColor);
+        TestSupport.assertEquals("armed unpairChip strokeColor updated in place", 0xFFFFB4AB, initialDrawables[8].strokeColor);
+        TestSupport.assertEquals("armed unpairChip strokeWidth is 3px", 3, initialDrawables[8].strokeWidth);
 
         // Disarm by moving focus away -> restores CARD_BG and CARD_STROKE without stale armed colors
         view.moveFocus(-1);
         TestSupport.assertTrue("unpairChip preserves GradientDrawable after disarm",
-                unpairChip.getBackground() == initialDrawables[6]);
+                unpairChip.getBackground() == initialDrawables[8]);
         TestSupport.assertEquals("disarmed unpairChip fillColor restored to CARD_BG",
-                WatchOverlayView.CARD_BG, initialDrawables[6].fillColor);
+                WatchOverlayView.CARD_BG, initialDrawables[8].fillColor);
         TestSupport.assertEquals("disarmed unpairChip strokeColor restored to CARD_STROKE",
-                WatchOverlayView.CARD_STROKE, initialDrawables[6].strokeColor);
-        TestSupport.assertEquals("disarmed unpairChip strokeWidth restored to 2px", 2, initialDrawables[6].strokeWidth);
+                WatchOverlayView.CARD_STROKE, initialDrawables[8].strokeColor);
+        TestSupport.assertEquals("disarmed unpairChip strokeWidth restored to 2px", 2, initialDrawables[8].strokeWidth);
 
         // Transition to unpaired
         view.setWifiPaired(false, "");
         TestSupport.assertTrue("unpairChip preserves GradientDrawable when unpaired",
-                unpairChip.getBackground() == initialDrawables[6]);
+                unpairChip.getBackground() == initialDrawables[8]);
         TestSupport.assertEquals("unpaired unpairChip fillColor is CARD_BG",
-                WatchOverlayView.CARD_BG, initialDrawables[6].fillColor);
+                WatchOverlayView.CARD_BG, initialDrawables[8].fillColor);
 
         // Verify onDetachedFromWindow cancels pending scroll callbacks
         int removesBeforeDetach = scroll.removeCallbacksCount;

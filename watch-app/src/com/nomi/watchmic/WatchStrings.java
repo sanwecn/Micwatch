@@ -292,6 +292,76 @@ public final class WatchStrings {
                 : "Wi-Fi Unpaired · Plug USB";
     }
 
+    public static String wifiPcSelectorAuto(int count) {
+        return wifiPcSelectorAuto(count, activeLang);
+    }
+
+    public static String wifiPcSelectorAuto(int count, Lang lang) {
+        if (count > 1) {
+            return isZh(lang)
+                    ? ("Wi-Fi 电脑: 自动 (" + count + ")")
+                    : ("Wi-Fi PC: Auto (" + count + ")");
+        }
+        return isZh(lang) ? "Wi-Fi 电脑: 自动" : "Wi-Fi PC: Auto";
+    }
+
+    public static String wifiPcSelectorPinned(String label) {
+        return wifiPcSelectorPinned(label, activeLang);
+    }
+
+    public static String wifiPcSelectorPinned(String label, Lang lang) {
+        String safe = (label == null || label.isEmpty()) ? "?" : label;
+        return isZh(lang) ? ("Wi-Fi 电脑: " + safe) : ("Wi-Fi PC: " + safe);
+    }
+
+    public static String wifiAddPcLabel() {
+        return wifiAddPcLabel(activeLang);
+    }
+
+    public static String wifiAddPcLabel(Lang lang) {
+        return isZh(lang) ? "+ 添加配对电脑" : "+ Add Paired PC";
+    }
+
+    public static String wifiForgetPcLabel(String label) {
+        return wifiForgetPcLabel(label, activeLang);
+    }
+
+    public static String wifiForgetPcLabel(String label, Lang lang) {
+        String safe = (label == null || label.isEmpty()) ? "?" : label;
+        return isZh(lang) ? ("忘记 " + safe) : ("Forget " + safe);
+    }
+
+    public static String wifiForgetPcConfirm(String label, int remainSec) {
+        return wifiForgetPcConfirm(label, remainSec, activeLang);
+    }
+
+    public static String wifiForgetPcConfirm(String label, int remainSec, Lang lang) {
+        String safe = (label == null || label.isEmpty()) ? "?" : label;
+        return isZh(lang)
+                ? ("再点忘记 " + safe + " (" + remainSec + "s)")
+                : ("Tap to forget " + safe + " (" + remainSec + "s)");
+    }
+
+    public static String wifiForgetAllLabel(int count) {
+        return wifiForgetAllLabel(count, activeLang);
+    }
+
+    public static String wifiForgetAllLabel(int count, Lang lang) {
+        return isZh(lang)
+                ? ("取消全部配对 (" + count + ")")
+                : ("Forget All PCs (" + count + ")");
+    }
+
+    public static String wifiForgetAllConfirm(int remainSec) {
+        return wifiForgetAllConfirm(remainSec, activeLang);
+    }
+
+    public static String wifiForgetAllConfirm(int remainSec, Lang lang) {
+        return isZh(lang)
+                ? ("再点清空全部电脑 (" + remainSec + "s)")
+                : ("Tap to forget all (" + remainSec + "s)");
+    }
+
     public static String langChipLabel(LangPref pref) {
         return langChipLabel(pref, activeLang);
     }

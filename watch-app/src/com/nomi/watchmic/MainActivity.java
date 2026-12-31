@@ -29,7 +29,9 @@ import android.view.View;
 import android.view.WindowManager;
 import android.widget.FrameLayout;
 
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -66,6 +68,7 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
     private Mode pendingModeAfterPermission = Mode.NONE;
     private Mode pendingWifiModeAfterPairing = Mode.NONE;
     private Mode pendingWifiModeAfterPskReady = Mode.NONE;
+    private boolean addingAdditionalWifiPc = false;
     private boolean wifiPairingStateInitialized = false;
     private boolean keepScreenOnPref = false;
     private boolean sensorsPausedPref = false;
@@ -127,7 +130,7 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
             boolean pskReady = bridgeService.isWifiPskReady();
             wifiPairingStateInitialized = pskReady;
             if (modePickerView != null) {
-                modePickerView.setWifiPaired(bridgeService.isWifiPaired(), bridgeService.getWifiKeyIdHex());
+                syncModePickerKeyring(bridgeService.getPairedPcs(), bridgeService.getPinnedWifiPcId());
             }
             if (pskReady && pendingWifiModeAfterPskReady != Mode.NONE) {
                 Mode deferred = pendingWifiModeAfterPskReady;
@@ -137,7 +140,7 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
                     return;
                 }
             }
-            if (isWifiPairingVisible() && bridgeService.isWifiPaired()) {
+            if (!addingAdditionalWifiPc && isWifiPairingVisible() && bridgeService.isWifiPaired()) {
                 Mode target = pendingWifiModeAfterPairing;
                 pendingWifiModeAfterPairing = Mode.NONE;
                 hideWifiPairingUi();
@@ -325,10 +328,26 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
             modePickerView.setUsbDocked(currentUsbPlugged);
             reconcileKeepScreenOnFlag(currentUsbPlugged);
         });
-        modePickerView.setOnWifiUnpairListener(() -> {
+        modePickerView.setOnWifiPcSelectedListener(pcId -> {
+            if (bridgeService != null) {
+                bridgeService.setPinnedWifiPcId(pcId);
+                vibrateOneShot(14, 130);
+            }
+        });
+        modePickerView.setOnWifiAddPcListener(() -> {
+            addingAdditionalWifiPc = true;
+            pendingWifiModeAfterPairing = Mode.NONE;
+            vibrateOneShot(20, 140);
+            showWifiPairingUi();
+        });
+        modePickerView.setOnWifiForgetPcListener(pcId -> {
             if (bridgeService != null && bridgeService.isWifiPaired()) {
-                bridgeService.unpairWifi();
-                modePickerView.setWifiPaired(false, "");
+                if (pcId != null && !pcId.isEmpty()) {
+                    bridgeService.removeWifiPc(pcId);
+                } else {
+                    bridgeService.unpairWifi();
+                }
+                syncModePickerKeyring(bridgeService.getPairedPcs(), bridgeService.getPinnedWifiPcId());
                 vibratePattern(new long[]{0, 24, 55, 24}, new int[]{0, 200, 0, 200});
             }
         });
@@ -383,6 +402,7 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
             @Override
             public void onSwitchToUsb() {
                 vibrateOneShot(22, 150);
+                addingAdditionalWifiPc = false;
                 pendingWifiModeAfterPairing = Mode.NONE;
                 pendingWifiModeAfterPskReady = Mode.NONE;
                 hideWifiPairingUi();
@@ -392,6 +412,7 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
             @Override
             public void onCancel() {
                 vibrateOneShot(22, 140);
+                addingAdditionalWifiPc = false;
                 pendingWifiModeAfterPairing = Mode.NONE;
                 pendingWifiModeAfterPskReady = Mode.NONE;
                 showModePickerUi();
@@ -894,12 +915,23 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
                     if (isFinishing() || isDestroyed()) return;
                     if (pairedOk) {
                         if (isWifiPairingVisible()) {
-                            Mode enterTarget = (pendingWifiModeAfterPairing != Mode.NONE)
-                                    ? pendingWifiModeAfterPairing
-                                    : targetMode;
-                            pendingWifiModeAfterPairing = Mode.NONE;
-                            hideWifiPairingUi();
-                            enterMode(enterTarget);
+                            if (addingAdditionalWifiPc) {
+                                addingAdditionalWifiPc = false;
+                                pendingWifiModeAfterPairing = Mode.NONE;
+                                if (bridgeService != null) {
+                                    syncModePickerKeyring(
+                                            bridgeService.getPairedPcs(),
+                                            bridgeService.getPinnedWifiPcId());
+                                }
+                                showModePickerUi();
+                            } else {
+                                Mode enterTarget = (pendingWifiModeAfterPairing != Mode.NONE)
+                                        ? pendingWifiModeAfterPairing
+                                        : targetMode;
+                                pendingWifiModeAfterPairing = Mode.NONE;
+                                hideWifiPairingUi();
+                                enterMode(enterTarget);
+                            }
                         }
                     } else if (wifiPairingView != null) {
                         wifiPairingView.showValidationError(WatchStrings.pairingErrInvalidCode());
@@ -1175,13 +1207,36 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
         });
     }
 
+    private void syncModePickerKeyring(
+            List<AudioBridgeService.PairedPcInfo> profiles, String pinnedPcId) {
+        if (modePickerView == null) return;
+        List<ModePickerView.PcOption> options = new ArrayList<>();
+        if (profiles != null) {
+            for (int i = 0; i < profiles.size(); i++) {
+                AudioBridgeService.PairedPcInfo info = profiles.get(i);
+                options.add(new ModePickerView.PcOption(info.pcId, info.label));
+            }
+        }
+        modePickerView.setWifiKeyring(options, pinnedPcId);
+    }
+
+    @Override
+    public void onWifiKeyringChanged(List<AudioBridgeService.PairedPcInfo> profiles, String pinnedPcId) {
+        runOnUiThread(() -> {
+            if (isFinishing() || isDestroyed()) return;
+            syncModePickerKeyring(profiles, pinnedPcId);
+        });
+    }
+
     @Override
     public void onWifiPairingChanged(boolean paired, String keyIdHex) {
         runOnUiThread(() -> {
             if (isFinishing() || isDestroyed()) return;
             boolean initialLoad = !wifiPairingStateInitialized;
             wifiPairingStateInitialized = true;
-            if (modePickerView != null) {
+            if (modePickerView != null && bridgeService != null) {
+                syncModePickerKeyring(bridgeService.getPairedPcs(), bridgeService.getPinnedWifiPcId());
+            } else if (modePickerView != null) {
                 modePickerView.setWifiPaired(paired, keyIdHex);
             }
             if (!initialLoad && paired && activeMode == Mode.USB && nomiFaceView != null) {
@@ -1200,7 +1255,7 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
                     return;
                 }
             }
-            if (paired && isWifiPairingVisible() && pendingWifiModeAfterPairing != Mode.NONE) {
+            if (!addingAdditionalWifiPc && paired && isWifiPairingVisible() && pendingWifiModeAfterPairing != Mode.NONE) {
                 Mode target = pendingWifiModeAfterPairing;
                 pendingWifiModeAfterPairing = Mode.NONE;
                 hideWifiPairingUi();

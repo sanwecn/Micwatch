@@ -11,14 +11,33 @@ import android.view.View;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
+
 /**
  * Monochrome OLED mode picker adapted for both square (368x448) and round Wear OS displays.
  * Unified crown focus indexing:
  *   0 = skin switcher chip
  *   1..4 = mode cards (USB, WIFI, WIFI_MIC, BLUETOOTH)
  *   5 = keep-screen-on preference toggle
+ *   6 = paired Wi-Fi PC selector chip (Auto / saved PCs)
+ *   7 = add paired PC action chip
+ *   8 = Wi-Fi forget / unpair chip (scoped to pinned PC or all PCs)
+ *   9 = language switcher chip
+ *   10 = sensors pause toggle chip
  */
 public class ModePickerView extends WatchOverlayView {
+
+    public static final class PcOption {
+        public final String pcId;
+        public final String label;
+
+        public PcOption(String pcId, String label) {
+            this.pcId = (pcId != null) ? pcId : "";
+            this.label = (label != null && !label.isEmpty()) ? label : this.pcId;
+        }
+    }
 
     public interface OnModeSelectedListener {
         void onModeSelected(Mode mode);
@@ -34,6 +53,18 @@ public class ModePickerView extends WatchOverlayView {
 
     public interface OnWifiUnpairListener {
         void onWifiUnpairRequested();
+    }
+
+    public interface OnWifiPcSelectedListener {
+        void onWifiPcSelected(String pcId);
+    }
+
+    public interface OnWifiAddPcListener {
+        void onWifiAddPcRequested();
+    }
+
+    public interface OnWifiForgetPcListener {
+        void onWifiForgetPcRequested(String pcId);
     }
 
     public interface OnLanguageChangedListener {
@@ -53,9 +84,11 @@ public class ModePickerView extends WatchOverlayView {
     static final int FOCUS_SKIN = 0;
     static final int FOCUS_FIRST_MODE = 1;
     static final int FOCUS_KEEP_SCREEN_ON = 5;
-    static final int FOCUS_WIFI_UNPAIR = 6;
-    static final int FOCUS_LANGUAGE = 7;
-    static final int FOCUS_SENSORS = 8;
+    static final int FOCUS_WIFI_PC_SELECTOR = 6;
+    static final int FOCUS_WIFI_ADD_PC = 7;
+    static final int FOCUS_WIFI_UNPAIR = 8;
+    static final int FOCUS_LANGUAGE = 9;
+    static final int FOCUS_SENSORS = 10;
 
     private final View[] cards = new View[4];
     private final TextView[] cardMainLabels = new TextView[4];
@@ -72,6 +105,8 @@ public class ModePickerView extends WatchOverlayView {
     private boolean usbDocked = false;
     private boolean wifiPaired = false;
     private String wifiKeyIdShort = "";
+    private final List<PcOption> pairedPcs = new ArrayList<>();
+    private String pinnedWifiPcId = "";
     private boolean wifiUnpairArmed = false;
     private long wifiUnpairArmExpireMs = 0L;
     private final Runnable wifiUnpairTickRunnable = new Runnable() {
@@ -90,6 +125,8 @@ public class ModePickerView extends WatchOverlayView {
     };
     private final TextView skinChipView;
     private final TextView keepScreenOnView;
+    private final TextView wifiPcSelectorView;
+    private final TextView wifiAddPcView;
     private final TextView wifiUnpairView;
     private final TextView langChipView;
     private final TextView sensorsChipView;
@@ -98,6 +135,9 @@ public class ModePickerView extends WatchOverlayView {
     private OnSkinChangedListener skinListener;
     private OnKeepScreenOnChangedListener keepScreenOnListener;
     private OnWifiUnpairListener wifiUnpairListener;
+    private OnWifiPcSelectedListener wifiPcSelectedListener;
+    private OnWifiAddPcListener wifiAddPcListener;
+    private OnWifiForgetPcListener wifiForgetPcListener;
     private OnLanguageChangedListener languageListener;
     private OnSensorsPausedChangedListener sensorsPausedListener;
 
@@ -166,10 +206,32 @@ public class ModePickerView extends WatchOverlayView {
             }
         });
 
+        wifiPcSelectorView = buildFooterChip(context, 36f, 10f, false, View.GONE, new OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                if (wifiPaired && wifiPcSelectedListener != null) {
+                    disarmWifiUnpair();
+                    focusFromClick(FOCUS_WIFI_PC_SELECTOR);
+                    cyclePinnedWifiPc();
+                }
+            }
+        });
+
+        wifiAddPcView = buildFooterChip(context, 36f, 10f, false, View.GONE, new OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                if (wifiAddPcListener != null) {
+                    disarmWifiUnpair();
+                    focusFromClick(FOCUS_WIFI_ADD_PC);
+                    wifiAddPcListener.onWifiAddPcRequested();
+                }
+            }
+        });
+
         wifiUnpairView = buildFooterChip(context, 38f, 12f, false, View.GONE, new OnClickListener() {
             @Override
             public void onClick(View v) {
-                if (wifiPaired && wifiUnpairListener != null) {
+                if (wifiPaired && hasForgetListener()) {
                     focusFromClick(FOCUS_WIFI_UNPAIR);
                     handleWifiUnpairActivation();
                 }
@@ -322,10 +384,48 @@ public class ModePickerView extends WatchOverlayView {
 
     public void setOnWifiUnpairListener(OnWifiUnpairListener listener) {
         this.wifiUnpairListener = listener;
-        if (wifiUnpairView != null) {
-            wifiUnpairView.setVisibility(listener != null ? View.VISIBLE : View.GONE);
-        }
+        updateWifiChipsVisibility();
         updateWifiUnpairStyle();
+    }
+
+    public void setOnWifiPcSelectedListener(OnWifiPcSelectedListener listener) {
+        this.wifiPcSelectedListener = listener;
+        updateWifiChipsVisibility();
+        updateWifiPcSelectorStyle();
+    }
+
+    public void setOnWifiAddPcListener(OnWifiAddPcListener listener) {
+        this.wifiAddPcListener = listener;
+        updateWifiChipsVisibility();
+        updateWifiAddPcStyle();
+    }
+
+    public void setOnWifiForgetPcListener(OnWifiForgetPcListener listener) {
+        this.wifiForgetPcListener = listener;
+        updateWifiChipsVisibility();
+        updateWifiUnpairStyle();
+    }
+
+    private boolean hasForgetListener() {
+        return wifiForgetPcListener != null || wifiUnpairListener != null;
+    }
+
+    private void updateWifiChipsVisibility() {
+        if (wifiPcSelectorView != null) {
+            boolean showSelector = wifiPcSelectedListener != null && wifiPaired && !pairedPcs.isEmpty();
+            wifiPcSelectorView.setVisibility(showSelector ? View.VISIBLE : View.GONE);
+            wifiPcSelectorView.setClickable(showSelector);
+        }
+        if (wifiAddPcView != null) {
+            boolean showAdd = wifiAddPcListener != null;
+            wifiAddPcView.setVisibility(showAdd ? View.VISIBLE : View.GONE);
+            wifiAddPcView.setClickable(showAdd);
+        }
+        if (wifiUnpairView != null) {
+            boolean showUnpair = hasForgetListener();
+            wifiUnpairView.setVisibility(showUnpair ? View.VISIBLE : View.GONE);
+            wifiUnpairView.setClickable(showUnpair && wifiPaired);
+        }
     }
 
     public void setOnLanguageChangedListener(OnLanguageChangedListener listener) {
@@ -376,9 +476,74 @@ public class ModePickerView extends WatchOverlayView {
         }
         updateSkinChipStyle();
         updateKeepScreenOnStyle();
+        updateWifiPcSelectorStyle();
+        updateWifiAddPcStyle();
         updateWifiUnpairStyle();
         updateLangChipStyle();
         updateSensorsChipStyle();
+    }
+
+    public void setWifiKeyring(List<PcOption> options, String pinnedPcId) {
+        pairedPcs.clear();
+        if (options != null) {
+            for (int i = 0; i < options.size(); i++) {
+                PcOption opt = options.get(i);
+                if (opt != null && !opt.pcId.isEmpty()) {
+                    pairedPcs.add(opt);
+                }
+            }
+        }
+        this.wifiPaired = !pairedPcs.isEmpty();
+        String resolvedPin = (pinnedPcId != null) ? pinnedPcId : "";
+        if (!resolvedPin.isEmpty() && findPcOption(resolvedPin) == null) {
+            resolvedPin = "";
+        }
+        this.pinnedWifiPcId = resolvedPin;
+        if (wifiPaired) {
+            PcOption display = findPcOption(resolvedPin);
+            if (display == null) {
+                display = pairedPcs.get(pairedPcs.size() - 1);
+            }
+            this.wifiKeyIdShort = display.pcId.length() > 8 ? display.pcId.substring(0, 8) : display.pcId;
+        } else {
+            this.wifiKeyIdShort = "";
+        }
+        disarmWifiUnpair();
+        updateWifiPairBadges();
+        updateWifiChipsVisibility();
+        clampFocusIfUnselectable();
+        updateWifiPcSelectorStyle();
+        updateWifiAddPcStyle();
+        updateWifiUnpairStyle();
+    }
+
+    public String getPinnedWifiPcId() {
+        return pinnedWifiPcId;
+    }
+
+    public List<PcOption> getPairedPcs() {
+        return Collections.unmodifiableList(new ArrayList<>(pairedPcs));
+    }
+
+    private PcOption findPcOption(String pcId) {
+        if (pcId == null || pcId.isEmpty()) {
+            return null;
+        }
+        for (int i = 0; i < pairedPcs.size(); i++) {
+            if (pcId.equals(pairedPcs.get(i).pcId)) {
+                return pairedPcs.get(i);
+            }
+        }
+        return null;
+    }
+
+    private void clampFocusIfUnselectable() {
+        if (!isFocusIndexSelectable(focusedIndex)) {
+            int prev = focusedIndex;
+            focusedIndex = FOCUS_KEEP_SCREEN_ON;
+            updateFocusStyle(prev);
+            updateFocusStyle(focusedIndex);
+        }
     }
 
     public void setWifiPaired(boolean paired, String keyIdHex) {
@@ -390,19 +555,19 @@ public class ModePickerView extends WatchOverlayView {
         } else {
             this.wifiKeyIdShort = "";
         }
+        if (!paired) {
+            pairedPcs.clear();
+            pinnedWifiPcId = "";
+        } else if (pairedPcs.isEmpty() && !wifiKeyIdShort.isEmpty()) {
+            pairedPcs.add(new PcOption(wifiKeyIdShort, wifiKeyIdShort));
+        }
         disarmWifiUnpair();
         updateWifiPairBadges();
-        if (wifiUnpairView != null) {
-            wifiUnpairView.setClickable(paired);
-        }
-        if (!paired && focusedIndex == FOCUS_WIFI_UNPAIR) {
-            int prev = focusedIndex;
-            focusedIndex = FOCUS_KEEP_SCREEN_ON;
-            updateFocusStyle(prev);
-            updateFocusStyle(focusedIndex);
-        } else {
-            updateWifiUnpairStyle();
-        }
+        updateWifiChipsVisibility();
+        clampFocusIfUnselectable();
+        updateWifiPcSelectorStyle();
+        updateWifiAddPcStyle();
+        updateWifiUnpairStyle();
     }
 
     boolean isWifiPairBadgeVisible(Mode mode) {
@@ -444,11 +609,15 @@ public class ModePickerView extends WatchOverlayView {
     }
 
     private void handleWifiUnpairActivation() {
-        if (!wifiPaired || wifiUnpairListener == null) return;
+        if (!wifiPaired || !hasForgetListener()) return;
         long now = clockNowMs();
         if (wifiUnpairArmed && now < wifiUnpairArmExpireMs) {
             disarmWifiUnpair();
-            wifiUnpairListener.onWifiUnpairRequested();
+            if (wifiForgetPcListener != null) {
+                wifiForgetPcListener.onWifiForgetPcRequested(pinnedWifiPcId);
+            } else if (wifiUnpairListener != null) {
+                wifiUnpairListener.onWifiUnpairRequested();
+            }
             return;
         }
         wifiUnpairArmed = true;
@@ -456,6 +625,33 @@ public class ModePickerView extends WatchOverlayView {
         removeCallbacks(wifiUnpairTickRunnable);
         postDelayed(wifiUnpairTickRunnable, 500L);
         updateWifiUnpairStyle();
+    }
+
+    private void cyclePinnedWifiPc() {
+        if (!wifiPaired || pairedPcs.isEmpty()) return;
+        String nextPin = "";
+        if (pinnedWifiPcId.isEmpty()) {
+            nextPin = pairedPcs.get(0).pcId;
+        } else {
+            int idx = -1;
+            for (int i = 0; i < pairedPcs.size(); i++) {
+                if (pinnedWifiPcId.equals(pairedPcs.get(i).pcId)) {
+                    idx = i;
+                    break;
+                }
+            }
+            if (idx >= 0 && idx + 1 < pairedPcs.size()) {
+                nextPin = pairedPcs.get(idx + 1).pcId;
+            } else {
+                nextPin = "";
+            }
+        }
+        pinnedWifiPcId = nextPin;
+        updateWifiPcSelectorStyle();
+        updateWifiUnpairStyle();
+        if (wifiPcSelectedListener != null) {
+            wifiPcSelectedListener.onWifiPcSelected(pinnedWifiPcId);
+        }
     }
 
     @Override
@@ -571,6 +767,28 @@ public class ModePickerView extends WatchOverlayView {
         applyFocusBackground(sensorsChipView, 10f, isFocused);
     }
 
+    private void updateWifiPcSelectorStyle() {
+        if (wifiPcSelectorView == null) return;
+        boolean isFocused = focusedIndex == FOCUS_WIFI_PC_SELECTOR;
+        PcOption pinned = findPcOption(pinnedWifiPcId);
+        if (pinned != null) {
+            setTextIfChanged(wifiPcSelectorView, WatchStrings.wifiPcSelectorPinned(pinned.label));
+            wifiPcSelectorView.setTextColor(Color.WHITE);
+        } else {
+            setTextIfChanged(wifiPcSelectorView, WatchStrings.wifiPcSelectorAuto(pairedPcs.size()));
+            wifiPcSelectorView.setTextColor(isFocused ? Color.WHITE : FG_PRIMARY);
+        }
+        applyFocusBackground(wifiPcSelectorView, 10f, isFocused);
+    }
+
+    private void updateWifiAddPcStyle() {
+        if (wifiAddPcView == null) return;
+        boolean isFocused = focusedIndex == FOCUS_WIFI_ADD_PC;
+        setTextIfChanged(wifiAddPcView, WatchStrings.wifiAddPcLabel());
+        wifiAddPcView.setTextColor(isFocused ? Color.WHITE : FG_PRIMARY);
+        applyFocusBackground(wifiAddPcView, 10f, isFocused);
+    }
+
     private void updateWifiUnpairStyle() {
         if (wifiUnpairView == null) return;
         long now = clockNowMs();
@@ -581,14 +799,31 @@ public class ModePickerView extends WatchOverlayView {
         }
         boolean isFocused = focusedIndex == FOCUS_WIFI_UNPAIR;
         boolean armed = wifiPaired && wifiUnpairArmed;
+        PcOption pinned = findPcOption(pinnedWifiPcId);
         if (armed) {
             int remainSec = Math.max(1, (int) ((wifiUnpairArmExpireMs - now + 999L) / 1000L));
-            setTextIfChanged(wifiUnpairView, WatchStrings.wifiUnpairConfirm(remainSec));
+            String confirmText;
+            if (pinned != null) {
+                confirmText = WatchStrings.wifiForgetPcConfirm(pinned.label, remainSec);
+            } else if (pairedPcs.size() > 1) {
+                confirmText = WatchStrings.wifiForgetAllConfirm(remainSec);
+            } else {
+                confirmText = WatchStrings.wifiUnpairConfirm(remainSec);
+            }
+            setTextIfChanged(wifiUnpairView, confirmText);
             wifiUnpairView.setTextColor(UNPAIR_ARMED_COLOR);
             applyRoundedBackground(
                     wifiUnpairView, 19f, UNPAIR_ARMED_BG, focusStrokeSelectedPx, UNPAIR_ARMED_COLOR);
         } else if (wifiPaired) {
-            setTextIfChanged(wifiUnpairView, WatchStrings.wifiKeyPaired(wifiKeyIdShort));
+            String normalText;
+            if (pinned != null) {
+                normalText = WatchStrings.wifiForgetPcLabel(pinned.label);
+            } else if (pairedPcs.size() > 1) {
+                normalText = WatchStrings.wifiForgetAllLabel(pairedPcs.size());
+            } else {
+                normalText = WatchStrings.wifiKeyPaired(wifiKeyIdShort);
+            }
+            setTextIfChanged(wifiUnpairView, normalText);
             wifiUnpairView.setTextColor(FG_PRIMARY);
             applyFocusBackground(wifiUnpairView, 19f, isFocused);
         } else {
@@ -602,8 +837,14 @@ public class ModePickerView extends WatchOverlayView {
         if (index < FOCUS_SKIN || index > FOCUS_SENSORS) {
             return false;
         }
+        if (index == FOCUS_WIFI_PC_SELECTOR) {
+            return wifiPcSelectedListener != null && wifiPaired && !pairedPcs.isEmpty();
+        }
+        if (index == FOCUS_WIFI_ADD_PC) {
+            return wifiAddPcListener != null;
+        }
         if (index == FOCUS_WIFI_UNPAIR) {
-            return wifiUnpairListener != null && wifiPaired;
+            return hasForgetListener() && wifiPaired;
         }
         return true;
     }
@@ -644,7 +885,7 @@ public class ModePickerView extends WatchOverlayView {
 
     public void setFocusedIndex(int index) {
         int clamped = Math.max(FOCUS_SKIN, Math.min(index, FOCUS_SENSORS));
-        if (clamped == FOCUS_WIFI_UNPAIR && !isFocusIndexSelectable(FOCUS_WIFI_UNPAIR)) {
+        if (!isFocusIndexSelectable(clamped)) {
             clamped = FOCUS_KEEP_SCREEN_ON;
         }
         if (focusedIndex != clamped) {
@@ -672,6 +913,12 @@ public class ModePickerView extends WatchOverlayView {
             toggleSkin();
         } else if (focusedIndex == FOCUS_KEEP_SCREEN_ON) {
             toggleKeepScreenOn();
+        } else if (focusedIndex == FOCUS_WIFI_PC_SELECTOR) {
+            cyclePinnedWifiPc();
+        } else if (focusedIndex == FOCUS_WIFI_ADD_PC) {
+            if (wifiAddPcListener != null) {
+                wifiAddPcListener.onWifiAddPcRequested();
+            }
         } else if (focusedIndex == FOCUS_WIFI_UNPAIR) {
             handleWifiUnpairActivation();
         } else if (focusedIndex == FOCUS_LANGUAGE) {
@@ -692,6 +939,12 @@ public class ModePickerView extends WatchOverlayView {
         }
         if (focusedIndex == FOCUS_KEEP_SCREEN_ON) {
             return keepScreenOnView;
+        }
+        if (focusedIndex == FOCUS_WIFI_PC_SELECTOR) {
+            return wifiPcSelectorView;
+        }
+        if (focusedIndex == FOCUS_WIFI_ADD_PC) {
+            return wifiAddPcView;
         }
         if (focusedIndex == FOCUS_WIFI_UNPAIR) {
             return wifiUnpairView;
@@ -718,6 +971,10 @@ public class ModePickerView extends WatchOverlayView {
             updateSkinChipStyle();
         } else if (index == FOCUS_KEEP_SCREEN_ON) {
             updateKeepScreenOnStyle();
+        } else if (index == FOCUS_WIFI_PC_SELECTOR) {
+            updateWifiPcSelectorStyle();
+        } else if (index == FOCUS_WIFI_ADD_PC) {
+            updateWifiAddPcStyle();
         } else if (index == FOCUS_WIFI_UNPAIR) {
             updateWifiUnpairStyle();
         } else if (index == FOCUS_LANGUAGE) {
@@ -735,6 +992,8 @@ public class ModePickerView extends WatchOverlayView {
     private void updateFocusStyles() {
         updateSkinChipStyle();
         updateKeepScreenOnStyle();
+        updateWifiPcSelectorStyle();
+        updateWifiAddPcStyle();
         updateWifiUnpairStyle();
         updateLangChipStyle();
         updateSensorsChipStyle();

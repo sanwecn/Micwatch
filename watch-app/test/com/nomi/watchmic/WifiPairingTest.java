@@ -1,18 +1,25 @@
 package com.nomi.watchmic;
 
 import android.media.AudioManager;
+import android.media.AudioRecord;
 import android.net.wifi.WifiManager;
 import android.os.PowerManager;
 
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.net.DatagramPacket;
 import java.net.DatagramSocket;
 import java.net.Inet4Address;
 import java.net.InetAddress;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
@@ -30,6 +37,9 @@ public class WifiPairingTest {
         testSinglePassSnapshotPrecedenceAndBroadcastDeduplication();
         testWifiStartupAndFirstDiscoveryTickSingleSnapshotAndPacketReuse();
         testSnapshotCacheTtlExpiryAndSendFailureInvalidation();
+        testMultiPcUpsertUsbKeySyncAndSingleRemoval();
+        testMultiKeyAutoDiscoveryAndMismatchHintPolicy();
+        testPinnedPcDiscoveryAndBroadcastIsolation();
         System.out.println("WifiPairingTest: all " + TestSupport.passedCount() + " assertions passed.");
     }
 
@@ -261,6 +271,313 @@ public class WifiPairingTest {
         } finally {
             sock.close();
             service.onDestroy();
+        }
+    }
+
+    private static byte[] buildKeySyncFrame(byte[] psk, String hostname) {
+        byte[] labelBytes = (hostname != null) ? hostname.getBytes(StandardCharsets.UTF_8) : new byte[0];
+        int payloadLen = psk.length + labelBytes.length;
+        ByteArrayOutputStream baos = new ByteArrayOutputStream(8 + payloadLen);
+        baos.write(Protocol.MAGIC_0);
+        baos.write(Protocol.MAGIC_1);
+        baos.write(Protocol.TYPE_KEY_SYNC);
+        baos.write(0);
+        baos.write(0);
+        baos.write(48);
+        baos.write((payloadLen >>> 8) & 0xFF);
+        baos.write(payloadLen & 0xFF);
+        baos.write(psk, 0, psk.length);
+        if (labelBytes.length > 0) {
+            baos.write(labelBytes, 0, labelBytes.length);
+        }
+        return baos.toByteArray();
+    }
+
+    private static void testMultiPcUpsertUsbKeySyncAndSingleRemoval() throws Exception {
+        AudioBridgeService service = new AudioBridgeService();
+        try {
+            // Pair PC A via 6-digit code
+            TestSupport.assertTrue("pair PC A via 6-digit code", service.setWifiPairingCode("123456"));
+            TestSupport.assertEquals("1 PC paired after PC A", 1, service.getPairedPcs().size());
+            String fpA = service.getPairedPcs().get(0).pcId;
+            TestSupport.assertEquals("PC A defaults label to fingerprint", fpA, service.getPairedPcs().get(0).label);
+
+            // Sync PC B over USB TYPE_KEY_SYNC with hostname -> must retain PC A AND add PC B with label
+            byte[] pskB = new byte[Protocol.WIFI_CRYPTO_KEY_LEN];
+            Arrays.fill(pskB, (byte) 0x42);
+            String fpB = WifiCrypto.keyFingerprint(pskB);
+
+            TestSupport.setField(service, "currentMode", Mode.USB);
+            ((AtomicBoolean) TestSupport.getField(service, "running")).set(true);
+            int gen = ((AtomicInteger) TestSupport.getField(service, "sessionGen")).incrementAndGet();
+
+            byte[] frameB = buildKeySyncFrame(pskB, "Work-Laptop");
+            AtomicBoolean alive = new AtomicBoolean(true);
+            long[] lastRx = new long[]{0L};
+            service.runStreamControlReaderLoop(
+                    () -> {}, new ByteArrayInputStream(frameB), Protocol.SR_USB, gen, true, alive, lastRx);
+
+            List<AudioBridgeService.PairedPcInfo> pcs = service.getPairedPcs();
+            TestSupport.assertEquals("USB KEY_SYNC retains PC A and adds PC B", 2, pcs.size());
+            TestSupport.assertEquals("PC A still present at index 0", fpA, pcs.get(0).pcId);
+            TestSupport.assertEquals("PC B added at index 1", fpB, pcs.get(1).pcId);
+            TestSupport.assertEquals("PC B label parsed from USB KEY_SYNC", "Work-Laptop", pcs.get(1).label);
+
+            // Sync legacy 32-byte payload for PC C (no hostname) -> defaults label to fingerprint
+            byte[] pskC = new byte[Protocol.WIFI_CRYPTO_KEY_LEN];
+            Arrays.fill(pskC, (byte) 0x77);
+            String fpC = WifiCrypto.keyFingerprint(pskC);
+            byte[] frameC = buildKeySyncFrame(pskC, null);
+            alive.set(true);
+            service.runStreamControlReaderLoop(
+                    () -> {}, new ByteArrayInputStream(frameC), Protocol.SR_USB, gen, true, alive, lastRx);
+
+            pcs = service.getPairedPcs();
+            TestSupport.assertEquals("3 PCs paired after legacy 32-byte KEY_SYNC", 3, pcs.size());
+            TestSupport.assertEquals("PC C defaults label to 8-char fingerprint", fpC, pcs.get(2).label);
+
+            // Pin PC B, then remove PC B -> pin clears to Auto, PC A and PC C remain
+            TestSupport.assertTrue("pin PC B succeeds", service.setPinnedWifiPcId(fpB));
+            TestSupport.assertEquals("pinned PC is PC B", fpB, service.getPinnedWifiPcId());
+            TestSupport.assertTrue("removeWifiPc removes PC B", service.removeWifiPc(fpB));
+            TestSupport.assertEquals("pin cleared to Auto after removing pinned PC", "", service.getPinnedWifiPcId());
+            pcs = service.getPairedPcs();
+            TestSupport.assertEquals("2 PCs remain after removing PC B", 2, pcs.size());
+            TestSupport.assertEquals("PC A retained", fpA, pcs.get(0).pcId);
+            TestSupport.assertEquals("PC C retained", fpC, pcs.get(1).pcId);
+        } finally {
+            service.stopBridge();
+            service.onDestroy();
+        }
+    }
+
+    private static void testMultiKeyAutoDiscoveryAndMismatchHintPolicy() throws Exception {
+        byte[] pskA = WifiCrypto.derivePskFromPairingCode("111222");
+        byte[] pskB = WifiCrypto.derivePskFromPairingCode("333444");
+        byte[] pskUnknown = WifiCrypto.derivePskFromPairingCode("999888");
+        String fpB = WifiCrypto.keyFingerprint(pskB);
+
+        TestableMultiKeyDiscoveryService service = new TestableMultiKeyDiscoveryService();
+        try {
+            service.fakeClockMs.set(1000L);
+            service.wifiDiscoverySocketTimeoutMs = 20;
+            service.wifiIdlePollMs = 15L;
+            TestSupport.assertTrue("pair PC A", service.setWifiPsk(pskA, "Home-PC"));
+            TestSupport.assertTrue("pair PC B", service.setWifiPsk(pskB, "Office-PC"));
+            TestSupport.assertEquals("Auto mode by default", "", service.getPinnedWifiPcId());
+
+            AtomicBoolean mismatchHintFired = new AtomicBoolean(false);
+            AtomicBoolean connected = new AtomicBoolean(false);
+            service.setCallback(new AudioBridgeService.BridgeCallback() {
+                @Override public void onConnectionChanged(boolean c) { connected.set(c); }
+                @Override public void onAudioLevel(float level) {}
+                @Override public void onMuteChanged(boolean muted) {}
+                @Override public void onWifiKeyMismatchHint(boolean active) {
+                    if (active) mismatchHintFired.set(true);
+                }
+            });
+
+            service.startMode(Mode.WIFI_MIC);
+            TestSupport.waitUntil(() -> service.discoverySocket != null
+                    && service.discoverySocket.sentPayloads.size() >= 2,
+                    2000, "Auto mode should broadcast watch hellos for both paired PCs");
+
+            // Retrieve the service's current watchNonce
+            byte[] watchNonce = (byte[]) TestSupport.getField(service, "wifiWatchNonce");
+            byte[] pcNonceB = new byte[Protocol.WIFI_CRYPTO_HS_NONCE_LEN];
+            Arrays.fill(pcNonceB, (byte) 0x5B);
+
+            // Inject a paired PC B beacon -> Auto mode verifies across all keys and connects to PC B without mismatch hint
+            String pcBHello = WifiCrypto.buildPcHello(pskB, Protocol.UDP_UPLINK_PORT, Protocol.UDP_DOWNLINK_PORT, pcNonceB, watchNonce);
+            service.discoverySocket.enqueueReceive(pcBHello, InetAddress.getByName("192.168.1.20"), Protocol.UDP_DISCOVERY_PORT);
+
+            TestSupport.waitUntil(connected::get, 2000, "Auto mode should connect to PC B");
+            TestSupport.assertTrue("No false HMAC mismatch hint when PC B matches second key", !mismatchHintFired.get());
+            TestSupport.assertEquals("Active PC fingerprint matches PC B", fpB, service.getWifiKeyIdHex());
+
+            // Now disconnect and send repeated beacons from an unknown PC -> must raise mismatch hint
+            service.stopBridge();
+            connected.set(false);
+            mismatchHintFired.set(false);
+            service.discoverySocket = null;
+            service.startMode(Mode.WIFI_MIC);
+            TestSupport.waitUntil(() -> service.discoverySocket != null, 2000, "Discovery socket created");
+
+            byte[] watchNonce2 = (byte[]) TestSupport.getField(service, "wifiWatchNonce");
+            byte[] pcNonceUnknown = new byte[Protocol.WIFI_CRYPTO_HS_NONCE_LEN];
+            Arrays.fill(pcNonceUnknown, (byte) 0x7E);
+            String unknownHello = WifiCrypto.buildPcHello(
+                    pskUnknown, Protocol.UDP_UPLINK_PORT, Protocol.UDP_DOWNLINK_PORT, pcNonceUnknown, watchNonce2);
+            InetAddress rogueIp = InetAddress.getByName("192.168.1.99");
+            service.discoverySocket.enqueueReceive(unknownHello, rogueIp, Protocol.UDP_DISCOVERY_PORT);
+            service.discoverySocket.enqueueReceive(unknownHello, rogueIp, Protocol.UDP_DISCOVERY_PORT);
+
+            TestSupport.waitUntil(mismatchHintFired::get, 2000,
+                    "Repeated beacons failing all stored keys should trigger key mismatch hint");
+            TestSupport.assertTrue("Must not connect to unknown PC", !connected.get());
+        } finally {
+            service.stopBridge();
+            service.onDestroy();
+        }
+    }
+
+    private static void testPinnedPcDiscoveryAndBroadcastIsolation() throws Exception {
+        byte[] pskA = WifiCrypto.derivePskFromPairingCode("246810");
+        byte[] pskB = WifiCrypto.derivePskFromPairingCode("135791");
+        String fpA = WifiCrypto.keyFingerprint(pskA);
+        String fpB = WifiCrypto.keyFingerprint(pskB);
+
+        TestableMultiKeyDiscoveryService service = new TestableMultiKeyDiscoveryService();
+        try {
+            service.fakeClockMs.set(2000L);
+            service.wifiDiscoverySocketTimeoutMs = 20;
+            service.wifiIdlePollMs = 15L;
+            TestSupport.assertTrue("pair PC A", service.setWifiPsk(pskA, "Desktop"));
+            TestSupport.assertTrue("pair PC B", service.setWifiPsk(pskB, "Laptop"));
+            TestSupport.assertTrue("pin PC A", service.setPinnedWifiPcId(fpA));
+
+            AtomicBoolean connected = new AtomicBoolean(false);
+            service.setCallback(new AudioBridgeService.BridgeCallback() {
+                @Override public void onConnectionChanged(boolean c) { connected.set(c); }
+                @Override public void onAudioLevel(float level) {}
+                @Override public void onMuteChanged(boolean muted) {}
+            });
+
+            service.startMode(Mode.WIFI_MIC);
+            TestSupport.waitUntil(() -> service.discoverySocket != null
+                    && !service.discoverySocket.sentPayloads.isEmpty(),
+                    2000, "Pinned mode should broadcast watch hello for PC A");
+
+            // Verify all broadcast watch hellos authenticate ONLY with PC A, never PC B
+            List<String> sent = new ArrayList<>(service.discoverySocket.sentPayloads);
+            for (String hello : sent) {
+                TestSupport.assertTrue("Pinned broadcast authenticates with PC A",
+                        WifiCrypto.parseAndVerifyWatchHello(hello, pskA) != null);
+                TestSupport.assertTrue("Pinned broadcast does NOT authenticate with PC B",
+                        WifiCrypto.parseAndVerifyWatchHello(hello, pskB) == null);
+            }
+
+            // Inject PC B beacon while pinned to PC A -> must be rejected (no connection)
+            byte[] watchNonce = (byte[]) TestSupport.getField(service, "wifiWatchNonce");
+            byte[] pcNonceB = new byte[Protocol.WIFI_CRYPTO_HS_NONCE_LEN];
+            Arrays.fill(pcNonceB, (byte) 0x6B);
+            String pcBHello = WifiCrypto.buildPcHello(pskB, Protocol.UDP_UPLINK_PORT, Protocol.UDP_DOWNLINK_PORT, pcNonceB, watchNonce);
+            service.discoverySocket.enqueueReceive(pcBHello, InetAddress.getByName("192.168.1.31"), Protocol.UDP_DISCOVERY_PORT);
+            Thread.sleep(80);
+            TestSupport.assertTrue("Pinned to PC A must reject PC B beacon", !connected.get());
+
+            // Inject PC A beacon -> must connect to PC A
+            byte[] pcNonceA = new byte[Protocol.WIFI_CRYPTO_HS_NONCE_LEN];
+            Arrays.fill(pcNonceA, (byte) 0x6A);
+            String pcAHello = WifiCrypto.buildPcHello(pskA, Protocol.UDP_UPLINK_PORT, Protocol.UDP_DOWNLINK_PORT, pcNonceA, watchNonce);
+            service.discoverySocket.enqueueReceive(pcAHello, InetAddress.getByName("192.168.1.30"), Protocol.UDP_DISCOVERY_PORT);
+            TestSupport.waitUntil(connected::get, 2000, "Pinned to PC A must accept PC A beacon");
+            TestSupport.assertEquals("Connected key matches PC A", fpA, service.getWifiKeyIdHex());
+            TestSupport.assertTrue("Connected key does not match PC B", !fpB.equals(service.getWifiKeyIdHex()));
+        } finally {
+            service.stopBridge();
+            service.onDestroy();
+        }
+    }
+
+    private static final class ScriptedDiscoverySocket extends DatagramSocket {
+        final List<String> sentPayloads = Collections.synchronizedList(new ArrayList<String>());
+        private final BlockingQueue<DatagramPacket> incoming = new LinkedBlockingQueue<>();
+
+        ScriptedDiscoverySocket() throws IOException {
+            super(0);
+        }
+
+        void enqueueReceive(String msg, InetAddress from, int port) {
+            byte[] data = msg.getBytes(StandardCharsets.UTF_8);
+            incoming.offer(new DatagramPacket(data, data.length, from, port));
+        }
+
+        @Override
+        public void send(DatagramPacket p) throws IOException {
+            sentPayloads.add(new String(p.getData(), p.getOffset(), p.getLength(), StandardCharsets.UTF_8));
+        }
+
+        @Override
+        public void receive(DatagramPacket p) throws IOException {
+            if (isClosed()) {
+                throw new IOException("closed");
+            }
+            try {
+                int timeout = Math.max(10, getSoTimeout());
+                DatagramPacket next = incoming.poll(timeout, TimeUnit.MILLISECONDS);
+                if (next == null) {
+                    throw new java.net.SocketTimeoutException("timeout");
+                }
+                int len = Math.min(next.getLength(), p.getData().length);
+                System.arraycopy(next.getData(), next.getOffset(), p.getData(), 0, len);
+                p.setLength(len);
+                p.setAddress(next.getAddress());
+                p.setPort(next.getPort());
+            } catch (InterruptedException e) {
+                throw new IOException("interrupted");
+            }
+        }
+    }
+
+    private static final class TestableMultiKeyDiscoveryService extends AudioBridgeService {
+        final PowerManager.WakeLock testWakeLock = new PowerManager().createTestWakeLock();
+        final WifiManager.WifiLock testWifiLock = new WifiManager().createTestWifiLock();
+        final AudioManager testAudioManager = new AudioManager();
+        final AtomicLong fakeClockMs = new AtomicLong(0L);
+        volatile ScriptedDiscoverySocket discoverySocket;
+
+        TestableMultiKeyDiscoveryService() throws Exception {
+            TestSupport.setField(this, "wakeLock", testWakeLock);
+            TestSupport.setField(this, "wifiLock", testWifiLock);
+            TestSupport.setField(this, "audioManager", testAudioManager);
+        }
+
+        @Override
+        long clockElapsedMs() {
+            return fakeClockMs.get();
+        }
+
+        @Override
+        WifiNetworkSnapshot queryWifiNetworkSnapshot() {
+            return new WifiNetworkSnapshot("192.168.1.50", Collections.<InetAddress>emptyList());
+        }
+
+        @Override
+        DatagramSocket createUdpBoundSocket(int port, boolean broadcast, int timeoutMs, int gen) throws IOException {
+            if (port == Protocol.UDP_DISCOVERY_PORT) {
+                ScriptedDiscoverySocket sock = new ScriptedDiscoverySocket();
+                sock.setSoTimeout(timeoutMs);
+                discoverySocket = sock;
+                return sock;
+            }
+            DatagramSocket sock = new DatagramSocket(0);
+            sock.setSoTimeout(timeoutMs);
+            return sock;
+        }
+
+        @Override
+        AudioRecord createWifiAudioRecord(int sampleRate, int frameBytes, int gen) {
+            return new AudioRecord(0, sampleRate, 0, 0, Math.max(frameBytes * 2, 1280)) {
+                private volatile boolean stopped = false;
+
+                @Override
+                public void stop() {
+                    stopped = true;
+                    super.stop();
+                }
+
+                @Override
+                public int read(short[] audioData, int offsetInShorts, int sizeInShorts) {
+                    if (stopped) return 0;
+                    try {
+                        Thread.sleep(10);
+                    } catch (InterruptedException e) {
+                        return 0;
+                    }
+                    return stopped ? 0 : sizeInShorts;
+                }
+            };
         }
     }
 
