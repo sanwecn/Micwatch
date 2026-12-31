@@ -77,15 +77,9 @@ public:
 
         uint64_t w = writePos_.load(std::memory_order_relaxed);
         uint64_t r = readPos_.load(std::memory_order_acquire);
-        uint64_t f = floorPos_.load(std::memory_order_acquire);
+        uint64_t f = floorPos_.load(std::memory_order_seq_cst);
         uint64_t eff = std::max(r, f);
         uint64_t avail = (w > eff) ? (w - eff) : 0ULL;
-
-        // Guard against overwriting slots currently being read by an active consumer pull()
-        if (reading_.load(std::memory_order_seq_cst) && w >= r && (w - r) + count > kCap) {
-            overflowDrops_.fetch_add(1, std::memory_order_relaxed);
-            return;
-        }
 
         // Hard cap to prevent runaway latency on OS sleep/resume
         bool dropped = false;
@@ -112,6 +106,13 @@ public:
             }
         }
 
+        // Publish the floor BEFORE testing reading_. With the reader's matching
+        // seq_cst store/load pair, either it sees the new floor or we see its
+        // reservation. Never overwrite a slot from an outstanding snapshot.
+        if (w >= r && (w - r) + count > kCap && reading_.load(std::memory_order_seq_cst)) {
+            overflowDrops_.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
         if (dropped) {
             overflowDrops_.fetch_add(1, std::memory_order_relaxed);
         }
@@ -148,14 +149,14 @@ public:
 private:
     uint64_t effectiveReadPos() const {
         uint64_t r = readPos_.load(std::memory_order_acquire);
-        uint64_t f = floorPos_.load(std::memory_order_acquire);
+        uint64_t f = floorPos_.load(std::memory_order_seq_cst);
         return std::max(r, f);
     }
 
     void advanceFloor(uint64_t target) {
-        uint64_t cur = floorPos_.load(std::memory_order_acquire);
+        uint64_t cur = floorPos_.load(std::memory_order_seq_cst);
         while (cur < target &&
-               !floorPos_.compare_exchange_weak(cur, target, std::memory_order_acq_rel, std::memory_order_acquire)) {
+               !floorPos_.compare_exchange_weak(cur, target, std::memory_order_seq_cst, std::memory_order_acquire)) {
         }
     }
 

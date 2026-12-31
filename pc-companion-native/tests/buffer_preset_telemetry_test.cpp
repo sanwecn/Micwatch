@@ -636,6 +636,22 @@ void testRingBufferClearAndOverflowBetweenSnapshotAndCommit() {
     std::printf("[PASS] dsp.hpp AudioRingBuffer deterministic mid-pull clear and overflow (48kHz & 16kHz)\n");
 }
 
+void testReservedSamplesSurviveWrap() {
+    AudioRingBuffer rb;
+    std::vector<float> old(AudioRingBuffer::kCap - 1, 0.25f);
+    rb.push(old.data(), old.size(), old.size());
+    const auto snap = rb.beginRead();
+    rb.clear();
+    const float fresh[] = {-0.5f, -0.75f};
+    rb.push(fresh, 2, old.size());
+    assert(rb.overflowDrops() == 1);
+    assert(rb.data()[snap.readPos & AudioRingBuffer::kMask] == 0.25f);
+    rb.endRead(snap.readPos + 1);
+    rb.push(fresh, 2, old.size());
+    assert(rb.available() == 2);
+    assert(rb.peekAt(0) == fresh[0] && rb.peekAt(1) == fresh[1]);
+}
+
 void testRingBufferConcurrentClearPushAndPull() {
     struct StressCase {
         uint32_t srcRate;
@@ -723,6 +739,7 @@ int main() {
     testAntiAliasDownsamplerChunkedEquivalence();
     testEffectiveTargetBufferFor20msUsbPackets();
     testRingBufferClearAndOverflowBetweenSnapshotAndCommit();
+    testReservedSamplesSurviveWrap();
     testRingBufferConcurrentClearPushAndPull();
 
     std::printf("ALL BUFFER PRESET & DROPOUT TELEMETRY TESTS PASSED\n");
