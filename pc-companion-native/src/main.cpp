@@ -423,6 +423,7 @@ struct HeaderRenderCache {
     nomi::HeaderStaticCacheState staticState;
     nomi::DpiResourceCacheState dpiState;
     nomi::HaloPenCacheState gdiRingPenState;
+    bool backbufferValid = false;
 
     // Cached static/DPI-scaled geometry
     float cardX = 0.0f;
@@ -649,6 +650,7 @@ struct HeaderRenderCache {
         staticState.invalidate();
         dpiState.invalidate();
         gdiRingPenState.invalidate();
+        backbufferValid = false;
     }
 
     void releaseGdiplus() {
@@ -693,6 +695,7 @@ struct HeaderRenderCache {
         releaseGdi();
         staticState.invalidate();
         dpiState.invalidate();
+        backbufferValid = false;
     }
 };
 
@@ -1494,19 +1497,41 @@ void applyUiTimerAction(AppState& app, const nomi::UiTimerAction& action) {
 nomi::HeaderVisualKey currentHeaderVisualKey(const AppState& app, uint64_t nowMs) {
     const int trackWidthPx = std::max(0, scaleDpi(app.currentLayout.clientWidth - 190 - 28, app.dpi));
     const bool hintActive = !app.validationHint.empty() && nowMs < app.validationHintUntilMs;
-    return nomi::computeHeaderVisualKey(app.lastStatus.connected, app.lastStatus.muted, app.smoothMic, app.smoothSpk,
-                                        app.animPhase, trackWidthPx, app.currentLayout.showSpeakerMeter, hintActive,
-                                        app.headerStatusRevision, app.micMeter.displayFraction(),
-                                        app.micMeter.peakHoldFraction(), app.micMeter.isClipFlashActive(nowMs));
+    return nomi::computeHeaderVisualKey(
+        app.lastStatus.connected, app.lastStatus.muted, app.smoothMic, app.smoothSpk, app.animPhase, trackWidthPx,
+        app.currentLayout.showSpeakerMeter, hintActive, app.headerStatusRevision, app.micMeter.displayFraction(),
+        app.micMeter.peakHoldFraction(), app.micMeter.isClipFlashActive(nowMs), app.theme.highContrast);
 }
 
 void invalidateHeaderArea(AppState& app) {
     if (!app.hwnd || !app.uiTimer.shouldRepaintHeader(IsIconic(app.hwnd) != FALSE)) return;
+    app.headerCache.backbufferValid = false;
     app.headerDirty.recordPainted(currentHeaderVisualKey(app, GetTickCount64()));
     RECT rc{};
     GetClientRect(app.hwnd, &rc);
     rc.bottom = scaleDpi(app.currentLayout.headerHeight + 4, app.dpi);
     InvalidateRect(app.hwnd, &rc, FALSE);
+}
+
+void invalidateHeaderHaloArea(AppState& app, const nomi::HeaderVisualKey& key) {
+    if (!app.hwnd || !app.uiTimer.shouldRepaintHeader(IsIconic(app.hwnd) != FALSE)) return;
+    if (!app.headerCache.backbufferValid) {
+        invalidateHeaderArea(app);
+        return;
+    }
+    RECT rc{};
+    GetClientRect(app.hwnd, &rc);
+    const int w = rc.right - rc.left;
+    const int h = scaleDpi(app.currentLayout.headerHeight, app.dpi);
+    const nomi::PixelRect halo = nomi::computeHeaderHaloRectPx(w, h, app.dpi, app.currentLayout.showSpeakerMeter);
+    if (halo.empty()) {
+        invalidateHeaderArea(app);
+        return;
+    }
+    app.headerDirty.recordPainted(key);
+    RECT haloRc{static_cast<LONG>(halo.left), static_cast<LONG>(halo.top), static_cast<LONG>(halo.right),
+                static_cast<LONG>(halo.bottom)};
+    InvalidateRect(app.hwnd, &haloRc, FALSE);
 }
 
 nomi::StrId roomCalibrationFailureToStrId(nomi::RoomCalibrationFailure failure) {
@@ -2388,6 +2413,7 @@ void applyAdaptiveLayout(AppState& app, bool force = false, const RECT* dpiSugge
     app.lastBannerWatchAppInstalling = app.lastStatus.watchAppInstalling;
     app.lastBannerWatchAppError = app.lastStatus.watchAppInstallError;
     app.currentLayout = layout;
+    app.headerCache.backbufferValid = false;
     app.headerDirty.reset();
     app.sensorDirty.reset();
 
@@ -3175,6 +3201,7 @@ void restoreFromTray(AppState& app) {
     applyUiTimerAction(app, action);
     syncSensorLiveStreamState(app);
     populateDeviceCombos(app, false);
+    app.headerCache.backbufferValid = false;
     app.headerDirty.reset();
     app.sensorDirty.reset();
     InvalidateRect(app.hwnd, nullptr, FALSE);
@@ -3604,7 +3631,7 @@ void rebuildHeaderStaticLayer(HDC staticMem, int w, int h, bool showSpeakerMeter
     }
 }
 
-void drawStatusHeader(HDC hdc, const RECT& rc, AppState& app) {
+void drawStatusHeader(HDC hdc, const RECT& rc, const RECT& rcPaint, AppState& app) {
     const UINT dpi = app.dpi;
     const auto& theme = app.theme;
     const bool showSpeakerMeter = app.currentLayout.showSpeakerMeter;
@@ -3613,26 +3640,29 @@ void drawStatusHeader(HDC hdc, const RECT& rc, AppState& app) {
     int h = scaleDpi(baseH, dpi);
     if (!hdc || w <= 0 || h <= 0) return;
 
+    const bool backbufferResized = (!app.headerGdi.bmp || app.headerGdi.width != w || app.headerGdi.height != h);
     HDC mem = app.headerGdi.ensure(hdc, w, h);
     HDC staticMem = app.headerStaticGdi.ensure(hdc, w, h);
     if (!mem || !staticMem) return;
 
     auto& cache = app.headerCache;
+    if (backbufferResized) {
+        cache.backbufferValid = false;
+    }
     if (!cache.ensureDpiResources(dpi, app.gdiplusOk, app.themeGeneration, theme)) return;
 
     if (cache.staticState.needsRebuild(w, h, dpi, showSpeakerMeter, app.gdiplusOk, app.themeGeneration)) {
         cache.computeGeometry(w, h, dpi, showSpeakerMeter);
         rebuildHeaderStaticLayer(staticMem, w, h, showSpeakerMeter, app);
         cache.staticState.markBuilt(w, h, dpi, showSpeakerMeter, app.gdiplusOk, app.themeGeneration);
+        cache.backbufferValid = false;
     }
-
-    // Blit cached static background, card, NOMI face circle, and meter tracks
-    BitBlt(mem, 0, 0, w, h, staticMem, 0, 0, SRCCOPY);
 
     const auto& st = app.lastStatus;
     const bool effectiveMuted = st.connected && st.muted;
 
-    int ringBright = nomi::computeRingBright(st.connected, st.muted, app.smoothMic, app.smoothSpk, app.animPhase);
+    int ringBright = nomi::computeRingBright(st.connected, st.muted, app.smoothMic, app.smoothSpk, app.animPhase,
+                                             theme.highContrast);
     nomi::ColorRgb ringCol =
         theme.highContrast
             ? (effectiveMuted ? theme.ringMuted : (st.connected ? theme.ringConnected : theme.ringIdle))
@@ -3640,6 +3670,90 @@ void drawStatusHeader(HDC hdc, const RECT& rc, AppState& app) {
                               : nomi::rgb(static_cast<uint8_t>(ringBright), static_cast<uint8_t>(ringBright),
                                           static_cast<uint8_t>(std::min(255, ringBright + 10))));
     nomi::ColorRgb eyeCol = effectiveMuted ? theme.eyeMuted : (st.connected ? theme.eyeConnected : theme.eyeIdle);
+
+    auto drawHaloAndEyesGp = [&](Gdiplus::Graphics& gfx) {
+        // Dynamic halo ring
+        cache.gpRingPen->SetColor(toGpColor(ringCol));
+        cache.gpRingPen->SetWidth(st.connected ? cache.ringWConnected : cache.ringWIdle);
+        gfx.DrawEllipse(cache.gpRingPen.get(), cache.cx - cache.r, cache.cy - cache.r, cache.r * 2.0f, cache.r * 2.0f);
+
+        // Dynamic NOMI eyes
+        if (effectiveMuted) {
+            cache.gpEyePen->SetColor(toGpColor(eyeCol));
+            gfx.DrawLine(cache.gpEyePen.get(), cache.cx - cache.eyeMutedOuter, cache.eyeY,
+                         cache.cx - cache.eyeMutedInner, cache.eyeY);
+            gfx.DrawLine(cache.gpEyePen.get(), cache.cx + cache.eyeMutedInner, cache.eyeY,
+                         cache.cx + cache.eyeMutedOuter, cache.eyeY);
+        } else {
+            float eyeH = scaleDpiF(9.0f + app.smoothMic * 6.5f, dpi);
+            cache.gpEyeBrush->SetColor(toGpColor(eyeCol));
+
+            cache.gpScratchPath->Reset();
+            addRoundedRectPath(*cache.gpScratchPath, cache.cx - cache.eyeOffX - cache.eyeW, cache.eyeY - eyeH,
+                               cache.eyeW * 2.0f, eyeH * 2.0f, cache.eyeW);
+            gfx.FillPath(cache.gpEyeBrush.get(), cache.gpScratchPath.get());
+
+            cache.gpScratchPath->Reset();
+            addRoundedRectPath(*cache.gpScratchPath, cache.cx + cache.eyeOffX - cache.eyeW, cache.eyeY - eyeH,
+                               cache.eyeW * 2.0f, eyeH * 2.0f, cache.eyeW);
+            gfx.FillPath(cache.gpEyeBrush.get(), cache.gpScratchPath.get());
+        }
+    };
+
+    auto drawHaloAndEyesGdi = [&](HDC targetDc) {
+        HPEN penRing = cache.ensureGdiRingPen(ringCol, st.connected ? cache.gdiRingWConnected : cache.gdiRingWIdle);
+        HBRUSH brEye = effectiveMuted ? cache.hBrEyeMuted : (st.connected ? cache.hBrEyeConnected : cache.hBrEyeIdle);
+        HPEN penEye = effectiveMuted ? cache.hPenEyeMuted : (st.connected ? cache.hPenEyeConnected : cache.hPenEyeIdle);
+
+        HGDIOBJ oldBr = SelectObject(targetDc, GetStockObject(NULL_BRUSH));
+        HGDIOBJ oldPen = SelectObject(targetDc, penRing);
+        Ellipse(targetDc, cache.icx - cache.ir, cache.icy - cache.ir, cache.icx + cache.ir, cache.icy + cache.ir);
+
+        SelectObject(targetDc, brEye);
+        SelectObject(targetDc, penEye);
+        if (effectiveMuted) {
+            MoveToEx(targetDc, cache.icx - cache.gdiEyeMutedOuter, cache.gdiEyeY, nullptr);
+            LineTo(targetDc, cache.icx - cache.gdiEyeMutedInner, cache.gdiEyeY);
+            MoveToEx(targetDc, cache.icx + cache.gdiEyeMutedInner, cache.gdiEyeY, nullptr);
+            LineTo(targetDc, cache.icx + cache.gdiEyeMutedOuter, cache.gdiEyeY);
+        } else {
+            int eh = scaleDpi(static_cast<int>(9 + app.smoothMic * 6.5f), dpi);
+            RoundRect(targetDc, cache.icx - cache.gdiEyeOffX - cache.gdiEyeW, cache.gdiEyeY - eh,
+                      cache.icx - cache.gdiEyeOffX + cache.gdiEyeW, cache.gdiEyeY + eh, cache.gdiEyeRad,
+                      cache.gdiEyeRad);
+            RoundRect(targetDc, cache.icx + cache.gdiEyeOffX - cache.gdiEyeW, cache.gdiEyeY - eh,
+                      cache.icx + cache.gdiEyeOffX + cache.gdiEyeW, cache.gdiEyeY + eh, cache.gdiEyeRad,
+                      cache.gdiEyeRad);
+        }
+
+        SelectObject(targetDc, oldPen);
+        SelectObject(targetDc, oldBr);
+    };
+
+    const nomi::PixelRect halo = nomi::computeHeaderHaloRectPx(w, h, dpi, showSpeakerMeter);
+    const nomi::PixelRect paintRect{static_cast<int>(rcPaint.left), static_cast<int>(rcPaint.top),
+                                    static_cast<int>(rcPaint.right), static_cast<int>(rcPaint.bottom)};
+    if (cache.backbufferValid && halo.contains(paintRect)) {
+        BitBlt(mem, halo.left, halo.top, halo.width(), halo.height(), staticMem, halo.left, halo.top, SRCCOPY);
+        if (app.gdiplusOk) {
+            Gdiplus::Graphics gfx(mem);
+            gfx.SetClip(Gdiplus::Rect(halo.left, halo.top, halo.width(), halo.height()));
+            gfx.SetSmoothingMode(Gdiplus::SmoothingModeHighQuality);
+            gfx.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
+            drawHaloAndEyesGp(gfx);
+        } else {
+            const int savedDc = SaveDC(mem);
+            IntersectClipRect(mem, halo.left, halo.top, halo.right, halo.bottom);
+            drawHaloAndEyesGdi(mem);
+            if (savedDc != 0) RestoreDC(mem, savedDc);
+        }
+        BitBlt(hdc, halo.left, halo.top, halo.width(), halo.height(), mem, halo.left, halo.top, SRCCOPY);
+        return;
+    }
+
+    // Blit cached static background, card, NOMI face circle, and meter tracks
+    BitBlt(mem, 0, 0, w, h, staticMem, 0, 0, SRCCOPY);
+
     nomi::ColorRgb spkBarCol = theme.spkBar;
 
     const uint64_t nowMs = GetTickCount64();
@@ -3679,32 +3793,7 @@ void drawStatusHeader(HDC hdc, const RECT& rc, AppState& app) {
         gfx.SetSmoothingMode(Gdiplus::SmoothingModeHighQuality);
         gfx.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
 
-        // Dynamic halo ring
-        cache.gpRingPen->SetColor(toGpColor(ringCol));
-        cache.gpRingPen->SetWidth(st.connected ? cache.ringWConnected : cache.ringWIdle);
-        gfx.DrawEllipse(cache.gpRingPen.get(), cache.cx - cache.r, cache.cy - cache.r, cache.r * 2.0f, cache.r * 2.0f);
-
-        // Dynamic NOMI eyes
-        if (effectiveMuted) {
-            cache.gpEyePen->SetColor(toGpColor(eyeCol));
-            gfx.DrawLine(cache.gpEyePen.get(), cache.cx - cache.eyeMutedOuter, cache.eyeY,
-                         cache.cx - cache.eyeMutedInner, cache.eyeY);
-            gfx.DrawLine(cache.gpEyePen.get(), cache.cx + cache.eyeMutedInner, cache.eyeY,
-                         cache.cx + cache.eyeMutedOuter, cache.eyeY);
-        } else {
-            float eyeH = scaleDpiF(9.0f + app.smoothMic * 6.5f, dpi);
-            cache.gpEyeBrush->SetColor(toGpColor(eyeCol));
-
-            cache.gpScratchPath->Reset();
-            addRoundedRectPath(*cache.gpScratchPath, cache.cx - cache.eyeOffX - cache.eyeW, cache.eyeY - eyeH,
-                               cache.eyeW * 2.0f, eyeH * 2.0f, cache.eyeW);
-            gfx.FillPath(cache.gpEyeBrush.get(), cache.gpScratchPath.get());
-
-            cache.gpScratchPath->Reset();
-            addRoundedRectPath(*cache.gpScratchPath, cache.cx + cache.eyeOffX - cache.eyeW, cache.eyeY - eyeH,
-                               cache.eyeW * 2.0f, eyeH * 2.0f, cache.eyeW);
-            gfx.FillPath(cache.gpEyeBrush.get(), cache.gpScratchPath.get());
-        }
+        drawHaloAndEyesGp(gfx);
 
         // Dynamic 3-zone mic meter fill + peak-hold marker + right-edge clip cap
         if (cache.meterBw > 0.5f) {
@@ -3800,30 +3889,7 @@ void drawStatusHeader(HDC hdc, const RECT& rc, AppState& app) {
         }
     } else {
         // Clean GDI fallback when GDI+ is unavailable (reusing cached handles)
-        HPEN penRing = cache.ensureGdiRingPen(ringCol, st.connected ? cache.gdiRingWConnected : cache.gdiRingWIdle);
-        HBRUSH brEye = effectiveMuted ? cache.hBrEyeMuted : (st.connected ? cache.hBrEyeConnected : cache.hBrEyeIdle);
-        HPEN penEye = effectiveMuted ? cache.hPenEyeMuted : (st.connected ? cache.hPenEyeConnected : cache.hPenEyeIdle);
-
-        HGDIOBJ oldBr = SelectObject(mem, GetStockObject(NULL_BRUSH));
-        HGDIOBJ oldPen = SelectObject(mem, penRing);
-        Ellipse(mem, cache.icx - cache.ir, cache.icy - cache.ir, cache.icx + cache.ir, cache.icy + cache.ir);
-
-        SelectObject(mem, brEye);
-        SelectObject(mem, penEye);
-        if (effectiveMuted) {
-            MoveToEx(mem, cache.icx - cache.gdiEyeMutedOuter, cache.gdiEyeY, nullptr);
-            LineTo(mem, cache.icx - cache.gdiEyeMutedInner, cache.gdiEyeY);
-            MoveToEx(mem, cache.icx + cache.gdiEyeMutedInner, cache.gdiEyeY, nullptr);
-            LineTo(mem, cache.icx + cache.gdiEyeMutedOuter, cache.gdiEyeY);
-        } else {
-            int eh = scaleDpi(static_cast<int>(9 + app.smoothMic * 6.5f), dpi);
-            RoundRect(mem, cache.icx - cache.gdiEyeOffX - cache.gdiEyeW, cache.gdiEyeY - eh,
-                      cache.icx - cache.gdiEyeOffX + cache.gdiEyeW, cache.gdiEyeY + eh, cache.gdiEyeRad,
-                      cache.gdiEyeRad);
-            RoundRect(mem, cache.icx + cache.gdiEyeOffX - cache.gdiEyeW, cache.gdiEyeY - eh,
-                      cache.icx + cache.gdiEyeOffX + cache.gdiEyeW, cache.gdiEyeY + eh, cache.gdiEyeRad,
-                      cache.gdiEyeRad);
-        }
+        drawHaloAndEyesGdi(mem);
 
         if (cache.gdiMeterBw > 0) {
             const int fillW = static_cast<int>(std::lround(std::clamp(micFrac, 0.0f, 1.0f) * cache.gdiMeterBw));
@@ -3891,9 +3957,6 @@ void drawStatusHeader(HDC hdc, const RECT& rc, AppState& app) {
                 FillRect(mem, &rFl, hFl);
             }
         }
-
-        SelectObject(mem, oldPen);
-        SelectObject(mem, oldBr);
     }
 
     // Crisp ClearType text info on right side of NOMI face
@@ -3968,6 +4031,7 @@ void drawStatusHeader(HDC hdc, const RECT& rc, AppState& app) {
     DrawTextW(mem, footer.text.c_str(), -1, &rFoot, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
     BitBlt(hdc, 0, 0, w, h, mem, 0, 0, SRCCOPY);
+    cache.backbufferValid = true;
     if (oldFont && oldFont != HGDI_ERROR) SelectObject(mem, oldFont);
 }
 
@@ -4650,6 +4714,7 @@ void applyLanguageChange(AppState& app, nomi::AppLanguage newLang) {
     app.lastBtnWifiRotateText.clear();
     app.lastBtnWifiUnpairText.clear();
     app.headerCache.staticState.invalidate();
+    app.headerCache.backbufferValid = false;
     app.headerDirty.reset();
     app.sensorDirty.reset();
     app.trayTooltip.clear();
@@ -5479,7 +5544,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             GetClientRect(hwnd, &rc);
             int headerBottom = scaleDpi(app->currentLayout.headerHeight, app->dpi);
             if (ps.rcPaint.top < headerBottom) {
-                drawStatusHeader(hdc, rc, *app);
+                drawStatusHeader(hdc, rc, ps.rcPaint, *app);
             }
             if (app->currentLayout.showSensorPanel && ps.rcPaint.bottom > headerBottom) {
                 const int spTop = scaleDpi(app->currentLayout.sensorPanelTop, app->dpi);
@@ -5564,7 +5629,10 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             app->micMeter.update(meters.connected, meters.muted, meters.micPeakDbfs, meters.micClipCount, nowMs);
 
             const nomi::HeaderVisualKey key = currentHeaderVisualKey(*app, nowMs);
-            if (app->headerDirty.shouldRepaint(key)) {
+            const nomi::HeaderDirtyRegion dirty = app->headerDirty.classifyDirty(key);
+            if (dirty == nomi::HeaderDirtyRegion::HaloOnly) {
+                invalidateHeaderHaloArea(*app, key);
+            } else if (dirty == nomi::HeaderDirtyRegion::FullHeader) {
                 invalidateHeaderArea(*app);
             }
             if (app->currentLayout.showSensorPanel) {

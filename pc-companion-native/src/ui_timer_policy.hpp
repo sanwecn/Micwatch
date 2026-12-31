@@ -110,15 +110,18 @@ private:
     uint64_t lastFullRefreshMs_ = 0;
 };
 
-inline int computeRingBright(bool connected, bool muted, float smoothMic, float smoothSpk, float animPhase) noexcept {
-    if (connected && muted) {
+constexpr int kRingBrightStep = 8;
+
+inline int computeRingBright(bool connected, bool muted, float smoothMic, float smoothSpk, float animPhase,
+                             bool highContrast = false) noexcept {
+    if (highContrast || (connected && muted)) {
         return 0;
     }
     const float breath = 0.5f + 0.5f * std::sin(animPhase * 2.2f);
-    if (connected) {
-        return static_cast<int>(185.0f + 65.0f * std::min(1.0f, smoothMic + smoothSpk + breath * 0.25f));
-    }
-    return static_cast<int>(70.0f + 35.0f * breath);
+    const float raw = connected ? (185.0f + 65.0f * std::min(1.0f, smoothMic + smoothSpk + breath * 0.25f))
+                                : (70.0f + 35.0f * breath);
+    const int quantized = static_cast<int>(std::lround(raw / static_cast<float>(kRingBrightStep))) * kRingBrightStep;
+    return std::clamp(quantized, 0, 255);
 }
 
 inline int quantizeMeterWidthPx(float level, int trackWidthPx) noexcept {
@@ -212,6 +215,50 @@ struct MicMeterTracker {
     bool isClipFlashActive(uint64_t nowMs) const noexcept { return clipFlashUntilMs > 0 && nowMs < clipFlashUntilMs; }
 };
 
+enum class HeaderDirtyRegion {
+    None,
+    HaloOnly,
+    FullHeader,
+};
+
+struct PixelRect {
+    int left = 0;
+    int top = 0;
+    int right = 0;
+    int bottom = 0;
+
+    int width() const noexcept { return std::max(0, right - left); }
+    int height() const noexcept { return std::max(0, bottom - top); }
+    bool empty() const noexcept { return right <= left || bottom <= top; }
+    bool contains(const PixelRect& inner) const noexcept {
+        return !empty() && !inner.empty() && inner.left >= left && inner.top >= top && inner.right <= right &&
+               inner.bottom <= bottom;
+    }
+
+    bool operator==(const PixelRect& other) const = default;
+};
+
+inline PixelRect computeHeaderHaloRectPx(int widthPx, int heightPx, uint32_t dpi, bool showSpeakerMeter) noexcept {
+    if (widthPx <= 0 || heightPx <= 0) {
+        return {};
+    }
+    const uint32_t safeDpi = (dpi >= 96u) ? dpi : 96u;
+    const float scale = static_cast<float>(safeDpi) / 96.0f;
+    const float cardY = 10.0f * scale;
+    const float cardH = static_cast<float>(heightPx) - 14.0f * scale;
+    const float cx = 74.0f * scale;
+    const float cy = cardY + cardH * 0.5f;
+    const float r = (showSpeakerMeter ? 40.0f : 36.0f) * scale;
+    // Half of max ring stroke (3.0 logical px) + anti-aliasing / rounding padding
+    const float pad = 1.5f * scale + std::max(2.0f, std::ceil(2.0f * scale));
+
+    const int left = std::clamp(static_cast<int>(std::floor(cx - r - pad)), 0, widthPx);
+    const int top = std::clamp(static_cast<int>(std::floor(cy - r - pad)), 0, heightPx);
+    const int right = std::clamp(static_cast<int>(std::ceil(cx + r + pad)), left, widthPx);
+    const int bottom = std::clamp(static_cast<int>(std::ceil(cy + r + pad)), top, heightPx);
+    return {left, top, right, bottom};
+}
+
 struct HeaderVisualKey {
     int ringBright = 0;
     int micBarPx = 0;
@@ -221,6 +268,7 @@ struct HeaderVisualKey {
     bool connected = false;
     bool muted = false;
     bool validationHintActive = false;
+    bool highContrast = false;
     uint64_t statusRevision = 0;
 
     bool operator==(const HeaderVisualKey& other) const = default;
@@ -230,9 +278,9 @@ inline HeaderVisualKey computeHeaderVisualKey(bool connected, bool muted, float 
                                               float animPhase, int trackWidthPx, bool showSpeakerMeter,
                                               bool validationHintActive, uint64_t statusRevision,
                                               float micMeterFrac = -1.0f, float micPeakFrac = 0.0f,
-                                              bool micClipActive = false) noexcept {
+                                              bool micClipActive = false, bool highContrast = false) noexcept {
     HeaderVisualKey key;
-    key.ringBright = computeRingBright(connected, muted, smoothMic, smoothSpk, animPhase);
+    key.ringBright = computeRingBright(connected, muted, smoothMic, smoothSpk, animPhase, highContrast);
     const float effectiveMicFrac = (micMeterFrac >= 0.0f) ? micMeterFrac : smoothMic;
     key.micBarPx = quantizeMeterWidthPx(effectiveMicFrac, trackWidthPx);
     key.micPeakPx = (connected && !muted) ? quantizeMeterWidthPx(micPeakFrac, trackWidthPx) : 0;
@@ -241,6 +289,7 @@ inline HeaderVisualKey computeHeaderVisualKey(bool connected, bool muted, float 
     key.connected = connected;
     key.muted = connected && muted;
     key.validationHintActive = validationHintActive;
+    key.highContrast = highContrast;
     key.statusRevision = statusRevision;
     return key;
 }
@@ -271,7 +320,26 @@ inline bool hasHeaderStatusChanged(const EngineStatus& prev, const EngineStatus&
 
 class HeaderDirtyTracker {
 public:
-    bool shouldRepaint(const HeaderVisualKey& next) const noexcept { return !hasLast_ || next != last_; }
+    HeaderDirtyRegion classifyDirty(const HeaderVisualKey& next) const noexcept {
+        if (!hasLast_) {
+            return HeaderDirtyRegion::FullHeader;
+        }
+        if (next == last_) {
+            return HeaderDirtyRegion::None;
+        }
+        if (next.micBarPx == last_.micBarPx && next.micPeakPx == last_.micPeakPx &&
+            next.micClipActive == last_.micClipActive && next.spkBarPx == last_.spkBarPx &&
+            next.connected == last_.connected && next.muted == last_.muted &&
+            next.validationHintActive == last_.validationHintActive && next.highContrast == last_.highContrast &&
+            next.statusRevision == last_.statusRevision) {
+            return HeaderDirtyRegion::HaloOnly;
+        }
+        return HeaderDirtyRegion::FullHeader;
+    }
+
+    bool shouldRepaint(const HeaderVisualKey& next) const noexcept {
+        return classifyDirty(next) != HeaderDirtyRegion::None;
+    }
 
     void recordPainted(const HeaderVisualKey& key) noexcept {
         last_ = key;
