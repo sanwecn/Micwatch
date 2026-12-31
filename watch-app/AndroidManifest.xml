@@ -43,6 +43,15 @@
             </intent-filter>
         </activity>
 
+        <activity
+            android:name=".DoorAlertActivity"
+            android:exported="false"
+            android:launchMode="singleTop"
+            android:noHistory="true"
+            android:screenOrientation="portrait"
+            android:showWhenLocked="true"
+            android:turnScreenOn="true" />
+
         <service
             android:name=".AudioBridgeService"
             android:exported="false" />

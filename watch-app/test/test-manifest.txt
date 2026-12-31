@@ -15,6 +15,7 @@ src/com/nomi/watchmic/WifiCrypto.java
 src/com/nomi/watchmic/WifiKeyStore.java
 src/com/nomi/watchmic/PresenceLightDetector.java
 src/com/nomi/watchmic/BarometerDoorDetector.java
+src/com/nomi/watchmic/DoorAlertSound.java
 src/com/nomi/watchmic/AudioBridgeService.java
 
 [service_tests]
@@ -31,6 +32,7 @@ AudioBridgeNotificationTest
 WatchTelemetryTest
 PresenceLightDetectorTest
 BarometerDoorDetectorTest
+DoorAlertTest
 AudioBridgeDspTest
 CrownControllerTest
 RoomCalibrationPreflightTest

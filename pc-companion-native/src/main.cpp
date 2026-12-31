@@ -61,6 +61,7 @@ constexpr UINT WM_APP_PRESENCE_WAKE = WM_APP + 8;
 constexpr UINT WM_APP_DOOR_EVENT = WM_APP + 9;
 constexpr UINT WM_APP_DESK_ALERT = WM_APP + 10;
 constexpr UINT WM_APP_ROOM_CALIBRATION = WM_APP + 11;
+constexpr UINT WM_APP_DOOR_MUSIC_DONE = WM_APP + 12;
 constexpr GUID kGuidConsoleDisplayState = {
     0x6fe69556, 0x704a, 0x47a0, {0x8f, 0x24, 0xc2, 0x8d, 0x93, 0x6f, 0xda, 0x47}};
 constexpr UINT_PTR TIMER_UI = 1;
@@ -149,7 +150,9 @@ enum ControlIds : int {
     ID_TRAY_LAB_DOOR_SENS_LOW = 217,
     ID_TRAY_LAB_DOOR_SENS_MED = 218,
     ID_TRAY_LAB_DOOR_SENS_HIGH = 219,
-    ID_TRAY_LAB_DOOR_DRY_RUN = 220
+    ID_TRAY_LAB_DOOR_DRY_RUN = 220,
+    ID_TRAY_LAB_DOOR_UPLOAD = 221,
+    ID_TRAY_LAB_DOOR_RESET = 222
 };
 
 template <size_t N> void copyWideTrunc(wchar_t (&dst)[N], const wchar_t* src) {
@@ -1195,6 +1198,7 @@ struct AppState {
     HPOWERNOTIFY hDisplayPowerNotify = nullptr;
     nomi::PresenceWakePolicy presenceWakePolicy;
     nomi::DoorSentinelPolicy doorSentinelPolicy;
+    bool doorMusicBusy = false;
     nomi::DeskAlertPipeServer deskAlertServer;
 };
 
@@ -5110,6 +5114,47 @@ LRESULT drawCustomTrackbar(const NMCUSTOMDRAW& cd, AppState& app) {
     return CDRF_DODEFAULT;
 }
 
+std::wstring pickWatchFile(HWND hwnd, nomi::StrId title, nomi::StrId filter, const wchar_t* pattern) {
+    std::wstring path;
+    const HRESULT hrInit = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    if (FAILED(hrInit)) {
+        // Including RPC_E_CHANGED_MODE: IFileOpenDialog requires STA, and CoUninitialize
+        // must only be called when CoInitializeEx succeeded.
+        return {};
+    }
+    IFileOpenDialog* dialog = nullptr;
+    if (SUCCEEDED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dialog))) &&
+        dialog != nullptr) {
+        DWORD options = 0;
+        if (SUCCEEDED(dialog->GetOptions(&options))) {
+            dialog->SetOptions(options | FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST | FOS_PATHMUSTEXIST | FOS_NOCHANGEDIR);
+        }
+        dialog->SetTitle(nomi::tr(title));
+        const COMDLG_FILTERSPEC filters[] = {
+            {nomi::tr(filter), pattern},
+            {nomi::tr(nomi::StrId::FileDialogAllFilesFilterLabel), L"*.*"},
+        };
+        if (SUCCEEDED(dialog->SetFileTypes(static_cast<UINT>(std::size(filters)), filters))) {
+            dialog->SetFileTypeIndex(1);
+        }
+        const HRESULT hrShow = dialog->Show(hwnd);
+        if (SUCCEEDED(hrShow)) {
+            IShellItem* item = nullptr;
+            if (SUCCEEDED(dialog->GetResult(&item)) && item != nullptr) {
+                PWSTR rawPath = nullptr;
+                if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &rawPath)) && rawPath != nullptr) {
+                    path = rawPath;
+                    CoTaskMemFree(rawPath);
+                }
+                item->Release();
+            }
+        }
+        dialog->Release();
+    }
+    CoUninitialize();
+    return path;
+}
+
 void showTrayMenu(AppState& app) {
     app.lastStatus = app.engine.getStatus();
     const bool connected = app.lastStatus.connected;
@@ -5153,6 +5198,9 @@ void showTrayMenu(AppState& app) {
                 MF_STRING |
                     (app.config.doorSentinelSensitivity == nomi::DoorSentinelSensitivity::High ? MF_CHECKED : 0),
                 ID_TRAY_LAB_DOOR_SENS_HIGH, nomi::tr(nomi::StrId::TrayLabDoorSensHigh));
+    const UINT musicFlags = MF_STRING | (app.doorMusicBusy ? MF_GRAYED : MF_ENABLED);
+    AppendMenuW(labMenu, musicFlags, ID_TRAY_LAB_DOOR_UPLOAD, nomi::tr(nomi::StrId::TrayLabDoorUpload));
+    AppendMenuW(labMenu, musicFlags, ID_TRAY_LAB_DOOR_RESET, nomi::tr(nomi::StrId::TrayLabDoorReset));
     AppendMenuW(labMenu, MF_STRING, ID_TRAY_LAB_DOOR_DRY_RUN, nomi::tr(nomi::StrId::TrayLabDoorDryRun));
     AppendMenuW(labMenu, MF_SEPARATOR, 0, nullptr);
     const bool canCalibrateRoomEq =
@@ -6024,44 +6072,8 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 }
             }
             if (apkPath.empty()) {
-                const HRESULT hrInit = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
-                if (FAILED(hrInit)) {
-                    // Including RPC_E_CHANGED_MODE: IFileOpenDialog requires STA, and CoUninitialize
-                    // must only be called when CoInitializeEx succeeded.
-                    break;
-                }
-                IFileOpenDialog* dialog = nullptr;
-                if (SUCCEEDED(
-                        CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dialog))) &&
-                    dialog != nullptr) {
-                    DWORD options = 0;
-                    if (SUCCEEDED(dialog->GetOptions(&options))) {
-                        dialog->SetOptions(options | FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST | FOS_PATHMUSTEXIST |
-                                           FOS_NOCHANGEDIR);
-                    }
-                    dialog->SetTitle(nomi::tr(nomi::StrId::FileDialogApkTitle));
-                    const COMDLG_FILTERSPEC filters[] = {
-                        {nomi::tr(nomi::StrId::FileDialogApkFilterLabel), L"*.apk"},
-                        {nomi::tr(nomi::StrId::FileDialogAllFilesFilterLabel), L"*.*"},
-                    };
-                    if (SUCCEEDED(dialog->SetFileTypes(static_cast<UINT>(std::size(filters)), filters))) {
-                        dialog->SetFileTypeIndex(1);
-                    }
-                    const HRESULT hrShow = dialog->Show(hwnd);
-                    if (SUCCEEDED(hrShow)) {
-                        IShellItem* item = nullptr;
-                        if (SUCCEEDED(dialog->GetResult(&item)) && item != nullptr) {
-                            PWSTR rawPath = nullptr;
-                            if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &rawPath)) && rawPath != nullptr) {
-                                apkPath = rawPath;
-                                CoTaskMemFree(rawPath);
-                            }
-                            item->Release();
-                        }
-                    }
-                    dialog->Release();
-                }
-                CoUninitialize();
+                apkPath = pickWatchFile(hwnd, nomi::StrId::FileDialogApkTitle, nomi::StrId::FileDialogApkFilterLabel,
+                                        L"*.apk");
                 if (apkPath.empty()) {
                     break;
                 }
@@ -6144,6 +6156,28 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             saveConfig(*app);
             break;
 
+        case ID_TRAY_LAB_DOOR_UPLOAD:
+        case ID_TRAY_LAB_DOOR_RESET: {
+            if (app->doorMusicBusy) break;
+            const auto target = nomi::resolveApkInstallTarget(app->engine.getStatus().usbDevices,
+                                                              nomi::wideToUtf8(app->config.usbSerial));
+            const auto title = nomi::tr(nomi::StrId::DoorMusicTitle);
+            if (target.empty()) {
+                showTrayWarningBalloon(*app, title, nomi::tr(nomi::StrId::DoorMusicDevice));
+                break;
+            }
+            std::wstring path;
+            if (LOWORD(wParam) == ID_TRAY_LAB_DOOR_UPLOAD) {
+                path = pickWatchFile(hwnd, nomi::StrId::DoorMusicTitle, nomi::StrId::DoorMusicFilter,
+                                     nomi::kDoorMusicFilter);
+                if (path.empty()) break;
+            }
+            app->doorMusicBusy = app->engine.setDoorMusic(path, target, [hwnd](nomi::StrId result) {
+                PostMessageW(hwnd, WM_APP_DOOR_MUSIC_DONE, static_cast<WPARAM>(result), 0);
+            });
+            if (!app->doorMusicBusy) showTrayWarningBalloon(*app, title, nomi::tr(nomi::StrId::DoorMusicFailed));
+            break;
+        }
         case ID_TRAY_LAB_DOOR_DRY_RUN: {
             const float threshPa = nomi::doorSentinelSensitivityThresholdPa(app->config.doorSentinelSensitivity);
             nomi::DoorPressureEvent simEv{};
@@ -6413,6 +6447,17 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 saveConfig(*app);
             }
             delete ctxId;
+        }
+        return 0;
+    }
+
+    case WM_APP_DOOR_MUSIC_DONE: {
+        if (app && !app->quitting) {
+            app->doorMusicBusy = false;
+            const auto result = static_cast<nomi::StrId>(wParam);
+            const bool ok = result == nomi::StrId::DoorMusicUploaded || result == nomi::StrId::DoorMusicReset;
+            showTrayBalloon(*app, nomi::tr(nomi::StrId::DoorMusicTitle), nomi::tr(result),
+                            ok ? NIIF_INFO : NIIF_WARNING);
         }
         return 0;
     }

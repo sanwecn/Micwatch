@@ -30,6 +30,10 @@ public abstract class Context {
         return null;
     }
 
+    public java.io.File getExternalFilesDir(String type) {
+        return null;
+    }
+
     public Object getSystemService(String name) {
         return null;
     }

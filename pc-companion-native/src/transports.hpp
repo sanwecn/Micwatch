@@ -36,6 +36,7 @@
 #include "config.hpp"
 #include "control_worker.hpp"
 #include "diagnostics.hpp"
+#include "door_music.hpp"
 #include "idle_wait_policy.hpp"
 #include "monitor_logic.hpp"
 #include "protocol.hpp"
@@ -1294,6 +1295,12 @@ public:
         return controlWorker_.enqueue([this]() { applyToggleWatchMuteOnWorker(); });
     }
 
+    bool setDoorMusic(const std::wstring& path, const std::string& serial, std::function<void(StrId)> done) {
+        ensureWatchAppWorkerStarted();
+        return watchAppWorker_.enqueue(
+            [this, path, serial, done = std::move(done)]() { done(setDoorMusicOnWorker(path, serial)); });
+    }
+
     bool installWatchApk(const std::wstring& apkPath, const std::string& targetSerial) {
         if (apkPath.empty()) {
             return false;
@@ -2114,6 +2121,33 @@ private:
                 notifyStateChanged();
             }
         });
+    }
+
+    StrId setDoorMusicOnWorker(const std::wstring& path, const std::string& serial) {
+        const auto adb = findAdbExecutable();
+        if (adb.empty()) return StrId::ErrWatchApkNoAdb;
+        if (!isSafeAdbSerial(serial) || !isUsbSerialOnline(serial)) return StrId::DoorMusicDevice;
+        {
+            std::lock_guard<std::mutex> lk(statusMtx_);
+            if (serial != resolveApkInstallTarget(usbDevices_, usbTargetSerial_)) return StrId::DoorMusicDevice;
+        }
+        if (probeWatchAppOnAdb(serial) != WatchAppState::Installed) return StrId::DoorMusicFailed;
+        uint64_t bytes = 0;
+        if (!path.empty()) {
+            WIN32_FILE_ATTRIBUTE_DATA attrs{};
+            if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &attrs) ||
+                (attrs.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY))
+                return StrId::DoorMusicInvalid;
+            bytes = (static_cast<uint64_t>(attrs.nFileSizeHigh) << 32) | attrs.nFileSizeLow;
+            if (!validDoorMusicFile(path, bytes)) return StrId::DoorMusicInvalid;
+        }
+        const auto prefix = L"-s " + utf8ToWide(serial) + L" ";
+        const bool ok = updateDoorMusic(path, bytes, [&](const std::wstring& args) {
+            DWORD code = 0;
+            return isUsbSerialOnline(serial) && runAdbProcess(adb, prefix + args, 30000u, code);
+        });
+        if (!ok) return StrId::DoorMusicFailed;
+        return path.empty() ? StrId::DoorMusicReset : StrId::DoorMusicUploaded;
     }
 
     void runInstallWatchApkOnWorker(const std::wstring& apkPath, const std::string& targetSerial) {

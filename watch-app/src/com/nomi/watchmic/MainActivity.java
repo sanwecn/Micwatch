@@ -1225,6 +1225,7 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
                 vibratePattern(new long[]{0, 42, 48, 42, 48, 60}, new int[]{0, 240, 0, 240, 0, 255});
             } else if (kind == Protocol.DESK_ALERT_DOOR) {
                 vibratePattern(new long[]{0, 55, 45, 55}, new int[]{0, 255, 0, 255});
+                startActivity(new Intent(this, DoorAlertActivity.class).putExtra(Intent.EXTRA_TEXT, label));
             } else {
                 vibrateOneShot(26, 180);
             }

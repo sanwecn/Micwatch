@@ -56,7 +56,15 @@
 
 ### 首次运行前置条件（Windows）
 - **虚拟声卡 VB-Cable（必需）**：下载并安装免费的 [VB-Cable](https://vb-audio.com/Cable/)（解压后以管理员身份运行 `VBCABLE_Setup_x64.exe`），用于将手表拾音安全路由为系统虚拟麦克风 **`CABLE Output (VB-Audio Virtual Cable)`**。未安装时，`NomiWatchMic.exe` 会自动暂停扬声器输出以防止啸叫，并在主窗口顶部提供一键下载与重新检测引导。
-- **Android Platform-Tools / `adb.exe`（仅 USB 有线模式、USB 自动同步密钥与安装 APK 需要）**：如使用 USB 有线直连、通过 USB 自动同步 Wi-Fi 密钥或 `adb install` 安装手表端 APK，请安装 [Android Platform-Tools](https://developer.android.com/tools/releases/platform-tools)（或执行 `winget install Google.PlatformTools`）。仅使用 Wi-Fi（通过 6 位配对码配对）或蓝牙模式时无需安装 ADB。
+- **Android Platform-Tools / `adb.exe`** 用于 USB 有线直连、USB 自动同步密钥、安装手表 APK 以及上传或重置推门提示音乐。可安装 [Android Platform-Tools](https://developer.android.com/tools/releases/platform-tools) 或执行 `winget install Google.PlatformTools`。使用 Wi-Fi 配对码或蓝牙连接本身无需 ADB。
+
+### 推门提醒与自定义音乐
+
+1. 更新手表 APK 和 Windows 客户端，保持两端连接。右键 Windows 托盘图标，进入 **手表实验室 → 气压计推门哨兵**。手表需配有气压计，并开启应用内的传感器。
+2. 如需自定义音乐，请用 USB 底座连接手表并授权调试，在同一菜单选择 **上传推门提示音乐 (USB)**。支持 MP3、M4A、AAC、WAV、OGG、FLAC，单个文件最大 20 MiB。建议使用开头就有声音的短片段。上传后音乐保存在手表上，切换到无线连接仍可播放。选择 **恢复默认推门提示音 (USB)** 可移除自定义文件。
+3. 点击 **测试推门哨兵 (模拟演练)** 即可试听，不会触发电脑的媒体按键或老板键。手表会振动两次，橙黄全屏每秒闪一次，播放音乐最多 4 秒。轻触屏幕可提前停止。
+
+提醒使用手表的媒体音量。未上传文件或手表无法解码时使用系统提示音。手表会请求亮屏，锁屏显示受系统限制。气压变化也可能来自关门或气流，可在菜单中调整灵敏度。
 
 ---
 
