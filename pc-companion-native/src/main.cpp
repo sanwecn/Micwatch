@@ -367,6 +367,54 @@ struct OffscreenBuffer {
     }
 };
 
+void ensureGpBrush(std::unique_ptr<Gdiplus::SolidBrush>& dst, Gdiplus::Color col) {
+    if (!dst) {
+        dst = std::make_unique<Gdiplus::SolidBrush>(col);
+    } else {
+        dst->SetColor(col);
+    }
+}
+
+void ensureGpBrush(std::unique_ptr<Gdiplus::SolidBrush>& dst, nomi::ColorRgb col) {
+    ensureGpBrush(dst, toGpColor(col));
+}
+
+void ensureGpPen(std::unique_ptr<Gdiplus::Pen>& dst, Gdiplus::Color col, float width) {
+    if (!dst) {
+        dst = std::make_unique<Gdiplus::Pen>(col, width);
+    } else {
+        dst->SetColor(col);
+        dst->SetWidth(width);
+    }
+}
+
+void ensureGpPen(std::unique_ptr<Gdiplus::Pen>& dst, nomi::ColorRgb col, float width) {
+    ensureGpPen(dst, toGpColor(col), width);
+}
+
+void replaceGdiBrush(HBRUSH& dst, nomi::ColorRgb col) {
+    HBRUSH next = CreateSolidBrush(static_cast<COLORREF>(col));
+    if (next) {
+        if (dst) DeleteObject(dst);
+        dst = next;
+    }
+}
+
+void replaceGdiPen(HPEN& dst, int width, nomi::ColorRgb col) {
+    HPEN next = CreatePen(PS_SOLID, width, static_cast<COLORREF>(col));
+    if (next) {
+        if (dst) DeleteObject(dst);
+        dst = next;
+    }
+}
+
+template <typename HandleT> void releaseGdiObject(HandleT& handle) {
+    if (handle) {
+        DeleteObject(handle);
+        handle = nullptr;
+    }
+}
+
 struct HeaderRenderCache {
     nomi::HeaderStaticCacheState staticState;
     nomi::DpiResourceCacheState dpiState;
@@ -517,53 +565,29 @@ struct HeaderRenderCache {
         }
         if (gdiplusOk) {
             releaseGdi();
-            auto ensureBrush = [](std::unique_ptr<Gdiplus::SolidBrush>& dst, nomi::ColorRgb col) {
-                if (!dst) {
-                    dst = std::make_unique<Gdiplus::SolidBrush>(toGpColor(col));
-                } else {
-                    dst->SetColor(toGpColor(col));
-                }
-            };
-            ensureBrush(gpCardBrush, theme.card);
-            ensureBrush(gpFaceBrush, theme.faceBg);
-            ensureBrush(gpTrackBrush, theme.meterTrack);
-            ensureBrush(gpEyeBrush, theme.text);
-            ensureBrush(gpMeterFillBrush, theme.text);
+            ensureGpBrush(gpCardBrush, theme.card);
+            ensureGpBrush(gpFaceBrush, theme.faceBg);
+            ensureGpBrush(gpTrackBrush, theme.meterTrack);
+            ensureGpBrush(gpEyeBrush, theme.text);
+            ensureGpBrush(gpMeterFillBrush, theme.text);
             if (!gpScratchPath) gpScratchPath = std::make_unique<Gdiplus::GraphicsPath>();
 
             float borderW = std::max(1.0f, scaleDpiF(1.0f, dpi));
-            if (!gpCardPen) {
-                gpCardPen = std::make_unique<Gdiplus::Pen>(toGpColor(theme.border), borderW);
-            } else {
-                gpCardPen->SetColor(toGpColor(theme.border));
-                gpCardPen->SetWidth(borderW);
-            }
+            ensureGpPen(gpCardPen, theme.border, borderW);
 
             float ringInitW = scaleDpiF(2.0f, dpi);
-            if (!gpRingPen) {
-                gpRingPen = std::make_unique<Gdiplus::Pen>(toGpColor(theme.text), ringInitW);
-            } else {
-                gpRingPen->SetColor(toGpColor(theme.text));
-                gpRingPen->SetWidth(ringInitW);
-            }
+            ensureGpPen(gpRingPen, theme.text, ringInitW);
 
             float eyePenW = scaleDpiF(2.4f, dpi);
-            if (!gpEyePen) {
-                gpEyePen = std::make_unique<Gdiplus::Pen>(toGpColor(theme.text), eyePenW);
+            const bool createdEyePen = !gpEyePen;
+            ensureGpPen(gpEyePen, theme.text, eyePenW);
+            if (createdEyePen && gpEyePen) {
                 gpEyePen->SetStartCap(Gdiplus::LineCapRound);
                 gpEyePen->SetEndCap(Gdiplus::LineCapRound);
-            } else {
-                gpEyePen->SetColor(toGpColor(theme.text));
-                gpEyePen->SetWidth(eyePenW);
             }
 
             float tickPenW = std::max(1.0f, scaleDpiF(1.0f, dpi));
-            if (!gpTickPen) {
-                gpTickPen = std::make_unique<Gdiplus::Pen>(toGpColor(theme.micMeterTick), tickPenW);
-            } else {
-                gpTickPen->SetColor(toGpColor(theme.micMeterTick));
-                gpTickPen->SetWidth(tickPenW);
-            }
+            ensureGpPen(gpTickPen, theme.micMeterTick, tickPenW);
 
             if (!gpCardBrush || !gpCardPen || !gpFaceBrush || !gpTrackBrush || !gpRingPen || !gpEyePen || !gpEyeBrush ||
                 !gpMeterFillBrush || !gpTickPen || !gpScratchPath) {
@@ -571,42 +595,28 @@ struct HeaderRenderCache {
             }
         } else {
             releaseGdiplus();
-            auto replaceBrush = [](HBRUSH& dst, nomi::ColorRgb col) {
-                HBRUSH next = CreateSolidBrush(static_cast<COLORREF>(col));
-                if (next) {
-                    if (dst) DeleteObject(dst);
-                    dst = next;
-                }
-            };
-            replaceBrush(hBrFace, theme.faceBg);
-            replaceBrush(hBrTrack, theme.meterTrack);
-            replaceBrush(hBrMicActive, theme.micBarActive);
-            replaceBrush(hBrMicMuted, theme.micBarMuted);
-            replaceBrush(hBrMicGreen, theme.micZoneGreen);
-            replaceBrush(hBrMicYellow, theme.micZoneYellow);
-            replaceBrush(hBrMicRed, theme.micZoneRed);
-            replaceBrush(hBrMicPeak, theme.micPeakMarker);
-            replaceBrush(hBrSpk, theme.spkBar);
-            replaceBrush(hBrBufOk, theme.ok);
-            replaceBrush(hBrBufWarn, theme.warn);
-            replaceBrush(hBrEyeIdle, theme.eyeIdle);
-            replaceBrush(hBrEyeConnected, theme.eyeConnected);
-            replaceBrush(hBrEyeMuted, theme.eyeMuted);
+            replaceGdiBrush(hBrFace, theme.faceBg);
+            replaceGdiBrush(hBrTrack, theme.meterTrack);
+            replaceGdiBrush(hBrMicActive, theme.micBarActive);
+            replaceGdiBrush(hBrMicMuted, theme.micBarMuted);
+            replaceGdiBrush(hBrMicGreen, theme.micZoneGreen);
+            replaceGdiBrush(hBrMicYellow, theme.micZoneYellow);
+            replaceGdiBrush(hBrMicRed, theme.micZoneRed);
+            replaceGdiBrush(hBrMicPeak, theme.micPeakMarker);
+            replaceGdiBrush(hBrSpk, theme.spkBar);
+            replaceGdiBrush(hBrBufOk, theme.ok);
+            replaceGdiBrush(hBrBufWarn, theme.warn);
+            replaceGdiBrush(hBrEyeIdle, theme.eyeIdle);
+            replaceGdiBrush(hBrEyeConnected, theme.eyeConnected);
+            replaceGdiBrush(hBrEyeMuted, theme.eyeMuted);
 
-            auto replacePen = [](HPEN& dst, int width, nomi::ColorRgb col) {
-                HPEN next = CreatePen(PS_SOLID, width, static_cast<COLORREF>(col));
-                if (next) {
-                    if (dst) DeleteObject(dst);
-                    dst = next;
-                }
-            };
             int borderW = std::max(1, scaleDpi(1, dpi));
             int eyeWpx = std::max(1, scaleDpi(2, dpi));
-            replacePen(hPenBorder, borderW, theme.border);
-            replacePen(hPenMeterTick, borderW, theme.micMeterTick);
-            replacePen(hPenEyeIdle, eyeWpx, theme.eyeIdle);
-            replacePen(hPenEyeConnected, eyeWpx, theme.eyeConnected);
-            replacePen(hPenEyeMuted, eyeWpx, theme.eyeMuted);
+            replaceGdiPen(hPenBorder, borderW, theme.border);
+            replaceGdiPen(hPenMeterTick, borderW, theme.micMeterTick);
+            replaceGdiPen(hPenEyeIdle, eyeWpx, theme.eyeIdle);
+            replaceGdiPen(hPenEyeConnected, eyeWpx, theme.eyeConnected);
+            replaceGdiPen(hPenEyeMuted, eyeWpx, theme.eyeMuted);
             gdiRingPenState.invalidate();
 
             if (!hBrFace || !hBrTrack || !hBrMicActive || !hBrMicMuted || !hBrBufOk || !hBrBufWarn || !hBrMicGreen ||
@@ -651,32 +661,26 @@ struct HeaderRenderCache {
     }
 
     void releaseGdi() {
-        auto delObj = [](auto& handle) {
-            if (handle) {
-                DeleteObject(handle);
-                handle = nullptr;
-            }
-        };
-        delObj(hPenBorder);
-        delObj(hBrFace);
-        delObj(hPenRing);
-        delObj(hBrEyeIdle);
-        delObj(hBrEyeConnected);
-        delObj(hBrEyeMuted);
-        delObj(hPenEyeIdle);
-        delObj(hPenEyeConnected);
-        delObj(hPenEyeMuted);
-        delObj(hBrTrack);
-        delObj(hBrMicActive);
-        delObj(hBrMicMuted);
-        delObj(hBrMicGreen);
-        delObj(hBrMicYellow);
-        delObj(hBrMicRed);
-        delObj(hBrMicPeak);
-        delObj(hPenMeterTick);
-        delObj(hBrSpk);
-        delObj(hBrBufOk);
-        delObj(hBrBufWarn);
+        releaseGdiObject(hPenBorder);
+        releaseGdiObject(hBrFace);
+        releaseGdiObject(hPenRing);
+        releaseGdiObject(hBrEyeIdle);
+        releaseGdiObject(hBrEyeConnected);
+        releaseGdiObject(hBrEyeMuted);
+        releaseGdiObject(hPenEyeIdle);
+        releaseGdiObject(hPenEyeConnected);
+        releaseGdiObject(hPenEyeMuted);
+        releaseGdiObject(hBrTrack);
+        releaseGdiObject(hBrMicActive);
+        releaseGdiObject(hBrMicMuted);
+        releaseGdiObject(hBrMicGreen);
+        releaseGdiObject(hBrMicYellow);
+        releaseGdiObject(hBrMicRed);
+        releaseGdiObject(hBrMicPeak);
+        releaseGdiObject(hPenMeterTick);
+        releaseGdiObject(hBrSpk);
+        releaseGdiObject(hBrBufOk);
+        releaseGdiObject(hBrBufWarn);
         gdiRingPenState.invalidate();
     }
 
@@ -733,36 +737,20 @@ struct SensorRenderCache {
         }
         if (gdiplusOk) {
             releaseGdi();
-            auto ensureBrush = [](std::unique_ptr<Gdiplus::SolidBrush>& dst, nomi::ColorRgb col) {
-                if (!dst) {
-                    dst = std::make_unique<Gdiplus::SolidBrush>(toGpColor(col));
-                } else {
-                    dst->SetColor(toGpColor(col));
-                }
-            };
-            auto ensurePen = [](std::unique_ptr<Gdiplus::Pen>& dst, nomi::ColorRgb col, float width) {
-                if (!dst) {
-                    dst = std::make_unique<Gdiplus::Pen>(toGpColor(col), width);
-                } else {
-                    dst->SetColor(toGpColor(col));
-                    dst->SetWidth(width);
-                }
-            };
-
-            ensureBrush(gpCardBrush, theme.card);
-            ensureBrush(gpTrackBrush, theme.meterTrack);
-            ensureBrush(gpAccentBrush, theme.accent);
-            ensureBrush(gpOkBrush, theme.ok);
-            ensureBrush(gpWarnBrush, theme.warn);
-            ensureBrush(gpTextBrush, theme.text);
-            ensureBrush(gpBorderControlBrush, theme.borderControl);
+            ensureGpBrush(gpCardBrush, theme.card);
+            ensureGpBrush(gpTrackBrush, theme.meterTrack);
+            ensureGpBrush(gpAccentBrush, theme.accent);
+            ensureGpBrush(gpOkBrush, theme.ok);
+            ensureGpBrush(gpWarnBrush, theme.warn);
+            ensureGpBrush(gpTextBrush, theme.text);
+            ensureGpBrush(gpBorderControlBrush, theme.borderControl);
             if (!gpScratchPath) {
                 gpScratchPath = std::make_unique<Gdiplus::GraphicsPath>();
             }
 
             float borderW = std::max(1.0f, scaleDpiF(1.0f, dpi));
-            ensurePen(gpCardPen, theme.border, borderW);
-            ensurePen(gpHcOutlinePen, theme.border, 1.0f);
+            ensureGpPen(gpCardPen, theme.border, borderW);
+            ensureGpPen(gpHcOutlinePen, theme.border, 1.0f);
 
             if (!gpCardBrush || !gpTrackBrush || !gpAccentBrush || !gpOkBrush || !gpWarnBrush || !gpTextBrush ||
                 !gpBorderControlBrush || !gpCardPen || !gpHcOutlinePen || !gpScratchPath) {
@@ -770,29 +758,14 @@ struct SensorRenderCache {
             }
         } else {
             releaseGdiplus();
-            auto replaceBrush = [](HBRUSH& dst, nomi::ColorRgb col) {
-                HBRUSH next = CreateSolidBrush(static_cast<COLORREF>(col));
-                if (next) {
-                    if (dst) DeleteObject(dst);
-                    dst = next;
-                }
-            };
-            auto replacePen = [](HPEN& dst, int width, nomi::ColorRgb col) {
-                HPEN next = CreatePen(PS_SOLID, width, static_cast<COLORREF>(col));
-                if (next) {
-                    if (dst) DeleteObject(dst);
-                    dst = next;
-                }
-            };
-
-            replaceBrush(hBrCard, theme.card);
-            replaceBrush(hBrTrack, theme.meterTrack);
-            replaceBrush(hBrAccent, theme.accent);
-            replaceBrush(hBrOk, theme.ok);
-            replaceBrush(hBrWarn, theme.warn);
-            replaceBrush(hBrText, theme.text);
-            replaceBrush(hBrBorderControl, theme.borderControl);
-            replacePen(hPenBorder, std::max(1, scaleDpi(1, dpi)), theme.border);
+            replaceGdiBrush(hBrCard, theme.card);
+            replaceGdiBrush(hBrTrack, theme.meterTrack);
+            replaceGdiBrush(hBrAccent, theme.accent);
+            replaceGdiBrush(hBrOk, theme.ok);
+            replaceGdiBrush(hBrWarn, theme.warn);
+            replaceGdiBrush(hBrText, theme.text);
+            replaceGdiBrush(hBrBorderControl, theme.borderControl);
+            replaceGdiPen(hPenBorder, std::max(1, scaleDpi(1, dpi)), theme.border);
 
             if (!hBrCard || !hBrTrack || !hBrAccent || !hBrOk || !hBrWarn || !hBrText || !hBrBorderControl ||
                 !hPenBorder) {
@@ -856,20 +829,14 @@ struct SensorRenderCache {
     }
 
     void releaseGdi() {
-        auto delObj = [](auto& handle) {
-            if (handle) {
-                DeleteObject(handle);
-                handle = nullptr;
-            }
-        };
-        delObj(hBrCard);
-        delObj(hBrTrack);
-        delObj(hBrAccent);
-        delObj(hBrOk);
-        delObj(hBrWarn);
-        delObj(hBrText);
-        delObj(hBrBorderControl);
-        delObj(hPenBorder);
+        releaseGdiObject(hBrCard);
+        releaseGdiObject(hBrTrack);
+        releaseGdiObject(hBrAccent);
+        releaseGdiObject(hBrOk);
+        releaseGdiObject(hBrWarn);
+        releaseGdiObject(hBrText);
+        releaseGdiObject(hBrBorderControl);
+        releaseGdiObject(hPenBorder);
     }
 
     void release() {
@@ -924,29 +891,13 @@ struct TrackbarRenderCache {
         }
         if (gdiplusOk) {
             releaseGdi();
-            auto ensureBrush = [](std::unique_ptr<Gdiplus::SolidBrush>& dst, Gdiplus::Color col) {
-                if (!dst) {
-                    dst = std::make_unique<Gdiplus::SolidBrush>(col);
-                } else {
-                    dst->SetColor(col);
-                }
-            };
-            auto ensurePen = [](std::unique_ptr<Gdiplus::Pen>& dst, Gdiplus::Color col, float width) {
-                if (!dst) {
-                    dst = std::make_unique<Gdiplus::Pen>(col, width);
-                } else {
-                    dst->SetColor(col);
-                    dst->SetWidth(width);
-                }
-            };
-
-            ensureBrush(gpTrackBgBrush, toGpColor(theme.sliderTrack));
-            ensureBrush(gpTrackFgBrush, toGpColor(theme.sliderActive));
-            ensureBrush(gpTrackDisabledBrush, toGpColor(theme.disabledBorder));
-            ensureBrush(gpThumbFocusHaloBrush, toGpColor(theme.focusRing, theme.highContrast ? 120 : 88));
-            ensureBrush(gpThumbOuterBrush, toGpColor(theme.sliderThumbFill));
-            ensureBrush(gpThumbInnerBrush, toGpColor(theme.sliderThumbInner));
-            ensureBrush(gpThumbDisabledBrush, toGpColor(theme.disabledText));
+            ensureGpBrush(gpTrackBgBrush, theme.sliderTrack);
+            ensureGpBrush(gpTrackFgBrush, theme.sliderActive);
+            ensureGpBrush(gpTrackDisabledBrush, theme.disabledBorder);
+            ensureGpBrush(gpThumbFocusHaloBrush, toGpColor(theme.focusRing, theme.highContrast ? 120 : 88));
+            ensureGpBrush(gpThumbOuterBrush, theme.sliderThumbFill);
+            ensureGpBrush(gpThumbInnerBrush, theme.sliderThumbInner);
+            ensureGpBrush(gpThumbDisabledBrush, theme.disabledText);
             if (!gpPath) {
                 gpPath = std::make_unique<Gdiplus::GraphicsPath>();
             }
@@ -954,12 +905,12 @@ struct TrackbarRenderCache {
             float trackBorderW = std::max(1.0f, scaleDpiF(1.0f, dpi));
             float focusOutlineW = std::max(1.0f, scaleDpiF(theme.highContrast ? 2.0f : 1.25f, dpi));
             float penW = std::max(1.5f, scaleDpiF(1.8f, dpi));
-            ensurePen(gpTrackBorderPen, toGpColor(theme.sliderTrackBorder), trackBorderW);
-            ensurePen(gpFocusOutlinePen, toGpColor(theme.focusRing, theme.highContrast ? 255 : 165), focusOutlineW);
-            ensurePen(gpThumbBorderNormalPen, toGpColor(theme.sliderThumbBorder), penW);
-            ensurePen(gpThumbBorderHotPen, toGpColor(theme.sliderThumbBorderHot), penW);
-            ensurePen(gpThumbBorderFocusPen, toGpColor(theme.focusRing), penW);
-            ensurePen(gpThumbBorderDisabledPen, toGpColor(theme.disabledBorder), penW);
+            ensureGpPen(gpTrackBorderPen, theme.sliderTrackBorder, trackBorderW);
+            ensureGpPen(gpFocusOutlinePen, toGpColor(theme.focusRing, theme.highContrast ? 255 : 165), focusOutlineW);
+            ensureGpPen(gpThumbBorderNormalPen, theme.sliderThumbBorder, penW);
+            ensureGpPen(gpThumbBorderHotPen, theme.sliderThumbBorderHot, penW);
+            ensureGpPen(gpThumbBorderFocusPen, theme.focusRing, penW);
+            ensureGpPen(gpThumbBorderDisabledPen, theme.disabledBorder, penW);
 
             if (!gpTrackBgBrush || !gpTrackFgBrush || !gpTrackDisabledBrush || !gpTrackBorderPen ||
                 !gpFocusOutlinePen || !gpThumbFocusHaloBrush || !gpThumbOuterBrush || !gpThumbInnerBrush ||
@@ -969,38 +920,23 @@ struct TrackbarRenderCache {
             }
         } else {
             releaseGdiplus();
-            auto replaceBrush = [](HBRUSH& dst, nomi::ColorRgb col) {
-                HBRUSH next = CreateSolidBrush(static_cast<COLORREF>(col));
-                if (next) {
-                    if (dst) DeleteObject(dst);
-                    dst = next;
-                }
-            };
-            auto replacePen = [](HPEN& dst, int width, nomi::ColorRgb col) {
-                HPEN next = CreatePen(PS_SOLID, width, static_cast<COLORREF>(col));
-                if (next) {
-                    if (dst) DeleteObject(dst);
-                    dst = next;
-                }
-            };
-
-            replaceBrush(hBrTrack, theme.sliderTrack);
-            replaceBrush(hBrActive, theme.sliderActive);
-            replaceBrush(hBrDisabled, theme.disabledBorder);
-            replaceBrush(hBrThumbOuter, theme.sliderThumbFill);
-            replaceBrush(hBrThumbInner, theme.sliderThumbInner);
+            replaceGdiBrush(hBrTrack, theme.sliderTrack);
+            replaceGdiBrush(hBrActive, theme.sliderActive);
+            replaceGdiBrush(hBrDisabled, theme.disabledBorder);
+            replaceGdiBrush(hBrThumbOuter, theme.sliderThumbFill);
+            replaceGdiBrush(hBrThumbInner, theme.sliderThumbInner);
 
             int thinW = std::max(1, scaleDpi(1, dpi));
             int borderW = std::max(1, scaleDpi(2, dpi));
             int focusOutlineW = std::max(1, scaleDpi(theme.highContrast ? 2 : 1, dpi));
-            replacePen(hPenTrackBorder, thinW, theme.sliderTrackBorder);
-            replacePen(hPenFocusOutline, focusOutlineW, theme.focusRing);
-            replacePen(hPenThumbFocusHalo, thinW, theme.focusRing);
-            replacePen(hPenThumbBorderNormal, borderW, theme.sliderThumbBorder);
-            replacePen(hPenThumbBorderHot, borderW, theme.sliderThumbBorderHot);
-            replacePen(hPenThumbBorderFocus, borderW, theme.focusRing);
-            replacePen(hPenThumbBorderDisabled, borderW, theme.disabledBorder);
-            replacePen(hPenThumbInner, 1, theme.sliderThumbInner);
+            replaceGdiPen(hPenTrackBorder, thinW, theme.sliderTrackBorder);
+            replaceGdiPen(hPenFocusOutline, focusOutlineW, theme.focusRing);
+            replaceGdiPen(hPenThumbFocusHalo, thinW, theme.focusRing);
+            replaceGdiPen(hPenThumbBorderNormal, borderW, theme.sliderThumbBorder);
+            replaceGdiPen(hPenThumbBorderHot, borderW, theme.sliderThumbBorderHot);
+            replaceGdiPen(hPenThumbBorderFocus, borderW, theme.focusRing);
+            replaceGdiPen(hPenThumbBorderDisabled, borderW, theme.disabledBorder);
+            replaceGdiPen(hPenThumbInner, 1, theme.sliderThumbInner);
 
             if (!hBrTrack || !hBrActive || !hBrDisabled || !hBrThumbOuter || !hBrThumbInner || !hPenTrackBorder ||
                 !hPenFocusOutline || !hPenThumbFocusHalo || !hPenThumbBorderNormal || !hPenThumbBorderHot ||
@@ -1033,25 +969,19 @@ struct TrackbarRenderCache {
     }
 
     void releaseGdi() {
-        auto delObj = [](auto& handle) {
-            if (handle) {
-                DeleteObject(handle);
-                handle = nullptr;
-            }
-        };
-        delObj(hBrTrack);
-        delObj(hBrActive);
-        delObj(hBrDisabled);
-        delObj(hBrThumbOuter);
-        delObj(hBrThumbInner);
-        delObj(hPenTrackBorder);
-        delObj(hPenFocusOutline);
-        delObj(hPenThumbFocusHalo);
-        delObj(hPenThumbBorderNormal);
-        delObj(hPenThumbBorderHot);
-        delObj(hPenThumbBorderFocus);
-        delObj(hPenThumbBorderDisabled);
-        delObj(hPenThumbInner);
+        releaseGdiObject(hBrTrack);
+        releaseGdiObject(hBrActive);
+        releaseGdiObject(hBrDisabled);
+        releaseGdiObject(hBrThumbOuter);
+        releaseGdiObject(hBrThumbInner);
+        releaseGdiObject(hPenTrackBorder);
+        releaseGdiObject(hPenFocusOutline);
+        releaseGdiObject(hPenThumbFocusHalo);
+        releaseGdiObject(hPenThumbBorderNormal);
+        releaseGdiObject(hPenThumbBorderHot);
+        releaseGdiObject(hPenThumbBorderFocus);
+        releaseGdiObject(hPenThumbBorderDisabled);
+        releaseGdiObject(hPenThumbInner);
     }
 
     void release() {
@@ -1320,14 +1250,6 @@ void applyControlThemes(const AppState& app) {
 }
 
 void rebuildThemeBrushes(AppState& app) {
-    auto replaceBrush = [](HBRUSH& dst, nomi::ColorRgb col) {
-        HBRUSH next = CreateSolidBrush(static_cast<COLORREF>(col));
-        if (next) {
-            if (dst) DeleteObject(dst);
-            dst = next;
-        }
-    };
-
     HBRUSH nextBg = CreateSolidBrush(static_cast<COLORREF>(app.theme.bg));
     if (nextBg) {
         if (app.hwnd) {
@@ -1336,28 +1258,22 @@ void rebuildThemeBrushes(AppState& app) {
         if (app.hBrBg) DeleteObject(app.hBrBg);
         app.hBrBg = nextBg;
     }
-    replaceBrush(app.hBrCard, app.theme.card);
-    replaceBrush(app.hBrControl, app.theme.control);
-    replaceBrush(app.hBrControlHover, app.theme.controlHover);
-    replaceBrush(app.hBrDisabledBg, app.theme.disabledBg);
-    replaceBrush(app.hBrBannerBg, app.theme.bannerBg);
-    replaceBrush(app.hBrBannerHeader, app.theme.bannerHeader);
+    replaceGdiBrush(app.hBrCard, app.theme.card);
+    replaceGdiBrush(app.hBrControl, app.theme.control);
+    replaceGdiBrush(app.hBrControlHover, app.theme.controlHover);
+    replaceGdiBrush(app.hBrDisabledBg, app.theme.disabledBg);
+    replaceGdiBrush(app.hBrBannerBg, app.theme.bannerBg);
+    replaceGdiBrush(app.hBrBannerHeader, app.theme.bannerHeader);
 }
 
 void releaseThemeBrushes(AppState& app) {
-    auto delBrush = [](HBRUSH& br) {
-        if (br) {
-            DeleteObject(br);
-            br = nullptr;
-        }
-    };
-    delBrush(app.hBrBg);
-    delBrush(app.hBrCard);
-    delBrush(app.hBrControl);
-    delBrush(app.hBrControlHover);
-    delBrush(app.hBrDisabledBg);
-    delBrush(app.hBrBannerBg);
-    delBrush(app.hBrBannerHeader);
+    releaseGdiObject(app.hBrBg);
+    releaseGdiObject(app.hBrCard);
+    releaseGdiObject(app.hBrControl);
+    releaseGdiObject(app.hBrControlHover);
+    releaseGdiObject(app.hBrDisabledBg);
+    releaseGdiObject(app.hBrBannerBg);
+    releaseGdiObject(app.hBrBannerHeader);
 }
 
 void refreshTheme(AppState& app, bool force = false) {
@@ -2634,7 +2550,7 @@ void populateUsbDeviceCombo(AppState& app, const std::wstring& preferredSerial) 
 
     int selUsb = 0;
     for (const auto& dev : app.usbDevices) {
-        const std::wstring wSerial = nomi::usbUtf8ToWidePortable(dev.serial);
+        const std::wstring wSerial = nomi::utf8ToWide(dev.serial);
         const std::wstring label = nomi::formatUsbDeviceLabel(dev);
         SendMessageW(app.cbUsb, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(label.c_str()));
         app.usbComboSerials.push_back(wSerial);
