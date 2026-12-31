@@ -6281,7 +6281,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             const nomi::DeskAlertStatus alertStatus =
                 app->engine.sendDeskAlertDetailed(nomi::DESK_ALERT_DOOR, nomi::formatDoorWatchBannerUtf8(simEv, true));
             if (alertStatus != nomi::DeskAlertStatus::Ok) {
-                app->engine.diagnosticsPtr()->record(nomi::DiagSeverity::Warning, L"DOOR", L"DOOR_ALERT_FAILED",
+                app->engine.diagnosticsPtr()->record(nomi::DiagSeverity::Warn, L"DOOR", L"DOOR_ALERT_FAILED",
                                                      L"dry_run=1 reason=" +
                                                          std::wstring(nomi::deskAlertStatusReasonWide(alertStatus)));
             }
@@ -6347,7 +6347,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             const nomi::DeskAlertStatus alertStatus = app->engine.sendDeskAlertDetailed(
                 nomi::DESK_ALERT_SUCCESS, nomi::trUtf8(nomi::StrId::WatchAlertTestOk));
             if (alertStatus != nomi::DeskAlertStatus::Ok) {
-                app->engine.diagnosticsPtr()->record(nomi::DiagSeverity::Warning, L"ALERT", L"DESK_ALERT_FAILED",
+                app->engine.diagnosticsPtr()->record(nomi::DiagSeverity::Warn, L"ALERT", L"DESK_ALERT_FAILED",
                                                      L"kind=" + std::to_wstring(nomi::DESK_ALERT_SUCCESS) +
                                                          L" reason=" +
                                                          std::wstring(nomi::deskAlertStatusReasonWide(alertStatus)));
@@ -6456,7 +6456,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                         app->engine.sendDeskAlertDetailed(nomi::DESK_ALERT_DOOR, nomi::formatDoorWatchBannerUtf8(*ev));
                     if (alertStatus != nomi::DeskAlertStatus::Ok) {
                         app->engine.diagnosticsPtr()->record(
-                            nomi::DiagSeverity::Warning, L"DOOR", L"DOOR_ALERT_FAILED",
+                            nomi::DiagSeverity::Warn, L"DOOR", L"DOOR_ALERT_FAILED",
                             L"reason=" + std::wstring(nomi::deskAlertStatusReasonWide(alertStatus)));
                     }
                 }
@@ -6477,7 +6477,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                                                          L"kind=" + std::to_wstring(req->kind) + L" len=" +
                                                              std::to_wstring(req->utf8Label.size()));
                 } else {
-                    app->engine.diagnosticsPtr()->record(nomi::DiagSeverity::Warning, L"ALERT", L"DESK_ALERT_FAILED",
+                    app->engine.diagnosticsPtr()->record(nomi::DiagSeverity::Warn, L"ALERT", L"DESK_ALERT_FAILED",
                                                          L"kind=" + std::to_wstring(req->kind) + L" len=" +
                                                              std::to_wstring(req->utf8Label.size()) + L" reason=" +
                                                              std::wstring(nomi::deskAlertStatusReasonWide(status)));
@@ -6807,7 +6807,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow) 
                                                 L"kind=" + std::to_wstring(req.kind) + L" len=" +
                                                     std::to_wstring(req.utf8Label.size()));
         } else {
-            app.engine.diagnosticsPtr()->record(nomi::DiagSeverity::Warning, L"ALERT", L"DESK_ALERT_FAILED",
+            app.engine.diagnosticsPtr()->record(nomi::DiagSeverity::Warn, L"ALERT", L"DESK_ALERT_FAILED",
                                                 L"kind=" + std::to_wstring(req.kind) + L" len=" +
                                                     std::to_wstring(req.utf8Label.size()) + L" reason=" +
                                                     std::wstring(nomi::deskAlertStatusReasonWide(status)));
