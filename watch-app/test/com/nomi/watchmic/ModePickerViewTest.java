@@ -31,6 +31,7 @@ public class ModePickerViewTest {
         testSensorsPausedToggleChipAndLanguageRefresh();
         testDrawableReuseTextGuardAndScrollCoalescing();
         testRecoveryOverlayFocusNoOpAndDrawableReuse();
+        testRecoveryOverlayMicRetryManualGuideAndWifiMismatch();
         System.out.println("ModePickerViewTest: all " + TestSupport.passedCount() + " assertions passed.");
     }
 
@@ -66,11 +67,11 @@ public class ModePickerViewTest {
         TestSupport.assertEquals("Bloub Cloud chip label uses swap arrow + Skin.BLOUB_CLOUD.label",
                 "⇄ " + Skin.BLOUB_CLOUD.label, chip.getText().toString());
 
-        // Verify Mode.WIFI card subtitle uses accurate echo interlock copy
+        // Verify Mode.WIFI card subtitle uses plain-language anti-echo copy
         LinearLayout wifiCard = (LinearLayout) getContentContainer(view).getChildAt(2);
         TextView wifiSubtitle = (TextView) wifiCard.getChildAt(1);
-        TestSupport.assertEquals("Mode.WIFI card subtitle uses echo interlock copy",
-                "双向听+说 · 防回声互锁", wifiSubtitle.getText().toString());
+        TestSupport.assertEquals("Mode.WIFI card subtitle uses plain-language anti-echo copy",
+                "双向听+说 · 智能防回声", wifiSubtitle.getText().toString());
     }
 
     private static void testCrownFocusTraversalAndActivation() {
@@ -225,11 +226,11 @@ public class ModePickerViewTest {
         view.activateFocusedItem();
         TestSupport.assertEquals("unpaired activation does not invoke unpair", 0, unpairCalls[0]);
 
-        // Set paired -> label shows short key fingerprint, hides 需配对 badges, and focus can reach FOCUS_WIFI_UNPAIR
+        // Set paired -> label shows plain-language paired state without raw hex keyId, hides 需配对 badges, and focus can reach FOCUS_WIFI_UNPAIR
         view.setWifiPaired(true, "630DCD29");
         TestSupport.assertTrue("WIFI card hides 需配对 badge when paired", !view.isWifiPairBadgeVisible(Mode.WIFI));
         TestSupport.assertTrue("WIFI_MIC card hides 需配对 badge when paired", !view.isWifiPairBadgeVisible(Mode.WIFI_MIC));
-        TestSupport.assertEquals("paired status label includes keyId", "Wi-Fi 密钥 630DCD29 · 取消配对",
+        TestSupport.assertEquals("paired status label uses plain language without raw hex keyId", "Wi-Fi 已配对 · 取消配对",
                 unpairView.getText().toString());
         view.moveFocus(1); // index 6: wifiUnpair
         TestSupport.assertEquals("focus reaches FOCUS_WIFI_UNPAIR when paired",
@@ -246,7 +247,7 @@ public class ModePickerViewTest {
         // Moving focus away disarms safely
         view.moveFocus(-1);
         TestSupport.assertTrue("moving focus away disarms unpair", !view.isWifiUnpairArmed());
-        TestSupport.assertEquals("normal label restored after disarm", "Wi-Fi 密钥 630DCD29 · 取消配对",
+        TestSupport.assertEquals("normal label restored after disarm", "Wi-Fi 已配对 · 取消配对",
                 unpairView.getText().toString());
 
         // Arm again, let 4s expire -> must not invoke unpair on next tap (re-arms instead)
@@ -270,16 +271,16 @@ public class ModePickerViewTest {
         TestSupport.assertEquals("unpairing clamps focus away from FOCUS_WIFI_UNPAIR",
                 ModePickerView.FOCUS_KEEP_SCREEN_ON, view.getFocusedIndex());
 
-        // Long keyIdHex is truncated to 8 characters in the unpair chip label
+        // Paired label never exposes raw hex keyId regardless of length or null
         view.setWifiPaired(true, "630DCD29AABBCCDD");
-        TestSupport.assertEquals("long keyIdHex truncated to 8 chars in paired label",
-                "Wi-Fi 密钥 630DCD29 · 取消配对", unpairView.getText().toString());
+        TestSupport.assertEquals("long keyIdHex not leaked into paired label",
+                "Wi-Fi 已配对 · 取消配对", unpairView.getText().toString());
         view.setWifiPaired(true, "AB12");
-        TestSupport.assertEquals("short keyIdHex preserved in paired label",
-                "Wi-Fi 密钥 AB12 · 取消配对", unpairView.getText().toString());
+        TestSupport.assertEquals("short keyIdHex not leaked into paired label",
+                "Wi-Fi 已配对 · 取消配对", unpairView.getText().toString());
         view.setWifiPaired(true, null);
-        TestSupport.assertEquals("null keyIdHex omits key suffix in paired label",
-                "Wi-Fi 密钥 · 取消配对", unpairView.getText().toString());
+        TestSupport.assertEquals("null keyIdHex uses plain paired label",
+                "Wi-Fi 已配对 · 取消配对", unpairView.getText().toString());
     }
 
     private static void testKeepScreenOnDimensionsUsbLabelAndSetFocusedIndex() {
@@ -645,5 +646,123 @@ public class ModePickerViewTest {
         TestSupport.assertEquals("backBtn click invokes listener", 1, backCalls[0]);
         TestSupport.assertEquals("clicking already-focused backBtn does not replace background",
                 backBgBeforeClick, backBtn.setBackgroundCount);
+    }
+
+    private static void testRecoveryOverlayMicRetryManualGuideAndWifiMismatch() {
+        WatchStrings.setActiveLangForTest(WatchStrings.Lang.ZH);
+        try {
+            Context ctx = new Context();
+            RecoveryOverlayView overlay = new RecoveryOverlayView(ctx);
+            ScrollView scroll = (ScrollView) overlay.getChildAt(0);
+            LinearLayout container = (LinearLayout) scroll.getChildAt(0);
+            TextView titleView = (TextView) container.getChildAt(1);
+            TextView messageView = (TextView) container.getChildAt(2);
+            TextView primaryBtn = (TextView) container.getChildAt(4);
+
+            final List<BridgeError> primaryActions = new ArrayList<>();
+            overlay.setListener(new RecoveryOverlayView.Listener() {
+                @Override
+                public void onPrimaryAction(BridgeError error) {
+                    primaryActions.add(error);
+                }
+
+                @Override
+                public void onBackToModes() {}
+            });
+
+            // First-time mic denial -> retry prompt button ("重新授权")
+            overlay.showMicPermissionDenied(false);
+            TestSupport.assertEquals("currentError is MIC_PERMISSION_DENIED",
+                    BridgeError.MIC_PERMISSION_DENIED, overlay.getCurrentError());
+            TestSupport.assertTrue("first-time denial sets micPermissionRetryPrompt=true",
+                    overlay.isMicPermissionRetryPrompt());
+            TestSupport.assertEquals("ZH retry action label",
+                    WatchStrings.micPermissionRetryAction(WatchStrings.Lang.ZH), primaryBtn.getText().toString());
+            TestSupport.assertEquals("ZH retry message",
+                    WatchStrings.micPermissionRetryMessage(WatchStrings.Lang.ZH), messageView.getText().toString());
+
+            // Language switch preserves retry prompt copy in English
+            WatchStrings.setActiveLangForTest(WatchStrings.Lang.EN);
+            overlay.refreshLanguage();
+            TestSupport.assertEquals("EN retry action label after refresh",
+                    WatchStrings.micPermissionRetryAction(WatchStrings.Lang.EN), primaryBtn.getText().toString());
+            TestSupport.assertEquals("EN retry message after refresh",
+                    WatchStrings.micPermissionRetryMessage(WatchStrings.Lang.EN), messageView.getText().toString());
+
+            // Permanent mic denial -> Open Settings button, plus ActivityNotFoundException manual guide fallback
+            WatchStrings.setActiveLangForTest(WatchStrings.Lang.ZH);
+            overlay.showMicPermissionDenied(true);
+            TestSupport.assertTrue("permanent denial sets micPermissionRetryPrompt=false",
+                    !overlay.isMicPermissionRetryPrompt());
+            TestSupport.assertEquals("ZH permanent denial action is Open Settings",
+                    WatchStrings.errorAction(BridgeError.MIC_PERMISSION_DENIED, WatchStrings.Lang.ZH),
+                    primaryBtn.getText().toString());
+            overlay.showManualGuide(RecoveryOverlayView.ManualGuide.APP_SETTINGS);
+            TestSupport.assertEquals("manual app settings guide stored",
+                    RecoveryOverlayView.ManualGuide.APP_SETTINGS, overlay.getManualGuide());
+            TestSupport.assertEquals("ZH manual app settings guide displayed",
+                    WatchStrings.manualAppSettingsGuide(WatchStrings.Lang.ZH), messageView.getText().toString());
+            WatchStrings.setActiveLangForTest(WatchStrings.Lang.EN);
+            overlay.refreshLanguage();
+            TestSupport.assertEquals("EN manual app settings guide after refresh",
+                    WatchStrings.manualAppSettingsGuide(WatchStrings.Lang.EN), messageView.getText().toString());
+
+            // Bluetooth disabled manual guide fallback
+            overlay.showError(BridgeError.BLUETOOTH_DISABLED, true);
+            TestSupport.assertEquals("showError resets manualGuide to NONE",
+                    RecoveryOverlayView.ManualGuide.NONE, overlay.getManualGuide());
+            overlay.showManualGuide(RecoveryOverlayView.ManualGuide.BLUETOOTH_SETTINGS);
+            TestSupport.assertEquals("EN manual BT settings guide displayed",
+                    WatchStrings.manualBluetoothSettingsGuide(WatchStrings.Lang.EN), messageView.getText().toString());
+
+            // BLUETOOTH_PERMISSION_DENIED primary action
+            overlay.showError(BridgeError.BLUETOOTH_PERMISSION_DENIED, true);
+            TestSupport.assertEquals("EN BT permission title",
+                    WatchStrings.errorTitle(BridgeError.BLUETOOTH_PERMISSION_DENIED, WatchStrings.Lang.EN),
+                    titleView.getText().toString());
+            overlay.triggerFocusedAction();
+            TestSupport.assertEquals("BT permission primary action dispatched",
+                    BridgeError.BLUETOOTH_PERMISSION_DENIED, primaryActions.get(primaryActions.size() - 1));
+
+            // WIFI_KEY_MISMATCH primary action (one-tap re-pair)
+            WatchStrings.setActiveLangForTest(WatchStrings.Lang.ZH);
+            overlay.showError(BridgeError.WIFI_KEY_MISMATCH, true);
+            TestSupport.assertEquals("ZH Wi-Fi mismatch action is 重新配对",
+                    WatchStrings.errorAction(BridgeError.WIFI_KEY_MISMATCH, WatchStrings.Lang.ZH),
+                    primaryBtn.getText().toString());
+            TestSupport.assertTrue("WIFI_KEY_MISMATCH primary button visible",
+                    primaryBtn.getVisibility() == View.VISIBLE);
+            TestSupport.assertTrue("primaryBtn click handled for WIFI_KEY_MISMATCH", primaryBtn.performClick());
+            TestSupport.assertEquals("WIFI_KEY_MISMATCH primary action dispatched",
+                    BridgeError.WIFI_KEY_MISMATCH, primaryActions.get(primaryActions.size() - 1));
+
+            // NomiFaceView.triggerDeskAlert empty/blank labels must use localized WatchStrings defaults
+            NomiFaceView face = new NomiFaceView(ctx);
+            WatchStrings.setActiveLangForTest(WatchStrings.Lang.ZH);
+            face.triggerDeskAlert(Protocol.DESK_ALERT_ERROR, "   ");
+            TestSupport.assertEquals("ZH blank ERROR desk alert uses WatchStrings",
+                    WatchStrings.deskAlertDefaultLabel(Protocol.DESK_ALERT_ERROR, WatchStrings.Lang.ZH),
+                    (String) TestSupport.getField(face, "hudLabel"));
+            face.triggerDeskAlert(Protocol.DESK_ALERT_DOOR, null);
+            TestSupport.assertEquals("ZH null DOOR desk alert uses WatchStrings",
+                    WatchStrings.deskAlertDefaultLabel(Protocol.DESK_ALERT_DOOR, WatchStrings.Lang.ZH),
+                    (String) TestSupport.getField(face, "hudLabel"));
+            face.triggerDeskAlert(Protocol.DESK_ALERT_INFO, "");
+            TestSupport.assertEquals("ZH empty INFO desk alert uses WatchStrings",
+                    WatchStrings.deskAlertDefaultLabel(Protocol.DESK_ALERT_INFO, WatchStrings.Lang.ZH),
+                    (String) TestSupport.getField(face, "hudLabel"));
+
+            WatchStrings.setActiveLangForTest(WatchStrings.Lang.EN);
+            face.triggerDeskAlert(Protocol.DESK_ALERT_ERROR, "");
+            TestSupport.assertEquals("EN empty ERROR desk alert uses WatchStrings",
+                    WatchStrings.deskAlertDefaultLabel(Protocol.DESK_ALERT_ERROR, WatchStrings.Lang.EN),
+                    (String) TestSupport.getField(face, "hudLabel"));
+            face.triggerDeskAlert(Protocol.DESK_ALERT_DOOR, " ");
+            TestSupport.assertEquals("EN blank DOOR desk alert uses WatchStrings",
+                    WatchStrings.deskAlertDefaultLabel(Protocol.DESK_ALERT_DOOR, WatchStrings.Lang.EN),
+                    (String) TestSupport.getField(face, "hudLabel"));
+        } finally {
+            WatchStrings.setActiveLangForTest(WatchStrings.Lang.ZH);
+        }
     }
 }

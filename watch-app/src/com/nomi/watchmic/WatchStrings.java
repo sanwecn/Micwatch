@@ -197,7 +197,7 @@ public final class WatchStrings {
             case USB:
                 return isZh(lang) ? "有线 48kHz · 插线自动连" : "Wired 48kHz · Auto-connect";
             case WIFI:
-                return isZh(lang) ? "双向听+说 · 防回声互锁" : "2-way talk · Echo interlock";
+                return isZh(lang) ? "双向听+说 · 智能防回声" : "2-way talk · Echo control";
             case WIFI_MIC:
                 return isZh(lang) ? "无外放 · 无线纯收音省电" : "Mic only · Battery saver";
             case BLUETOOTH:
@@ -283,10 +283,9 @@ public final class WatchStrings {
     }
 
     public static String wifiKeyPaired(String keyIdShort, Lang lang) {
-        String suffix = (keyIdShort == null || keyIdShort.isEmpty()) ? "" : (" " + keyIdShort);
         return isZh(lang)
-                ? ("Wi-Fi 密钥" + suffix + " · 取消配对")
-                : ("Wi-Fi Key" + suffix + " · Unpair");
+                ? "Wi-Fi 已配对 · 取消配对"
+                : "Wi-Fi Paired · Unpair";
     }
 
     public static String wifiUnpairedHint() {
@@ -386,11 +385,7 @@ public final class WatchStrings {
     }
 
     public static String keySyncedBanner(String shortId, Lang lang) {
-        boolean hasId = shortId != null && !shortId.isEmpty();
-        if (isZh(lang)) {
-            return hasId ? ("密钥已同步 " + shortId) : "密钥已同步";
-        }
-        return hasId ? ("Key synced " + shortId) : "Key synced";
+        return isZh(lang) ? "Wi-Fi 配对已同步" : "Wi-Fi paired";
     }
 
     public static String keyMismatchBanner() {
@@ -398,7 +393,37 @@ public final class WatchStrings {
     }
 
     public static String keyMismatchBanner(Lang lang) {
-        return isZh(lang) ? "密钥可能不匹配 · 请重新配对" : "Key mismatch · Re-pair";
+        return isZh(lang) ? "Wi-Fi 配对不匹配 · 请重新配对" : "Wi-Fi mismatch · Re-pair";
+    }
+
+    public static String deskAlertDefaultLabel(int kind) {
+        return deskAlertDefaultLabel(kind, activeLang);
+    }
+
+    public static String deskAlertDefaultLabel(int kind, Lang lang) {
+        if (kind == Protocol.DESK_ALERT_ERROR) {
+            return isZh(lang) ? "异常提醒" : "Error";
+        }
+        if (kind == Protocol.DESK_ALERT_DOOR) {
+            return isZh(lang) ? "推门提醒" : "Door";
+        }
+        return isZh(lang) ? "桌面提醒" : "Alert";
+    }
+
+    public static String doorAlertTitle() {
+        return doorAlertTitle(activeLang);
+    }
+
+    public static String doorAlertTitle(Lang lang) {
+        return isZh(lang) ? "推门提醒" : "Door alert";
+    }
+
+    public static String doorAlertTapToStop() {
+        return doorAlertTapToStop(activeLang);
+    }
+
+    public static String doorAlertTapToStop(Lang lang) {
+        return isZh(lang) ? "轻触停止" : "Tap to stop";
     }
 
     // ==================== WifiPairingView ====================
@@ -424,7 +449,7 @@ public final class WatchStrings {
     }
 
     public static String pairingHintDeriving(Lang lang) {
-        return isZh(lang) ? "正在派生加密密钥..." : "Deriving encryption key...";
+        return isZh(lang) ? "正在配对，请稍候..." : "Pairing, please wait...";
     }
 
     public static String pairingErrSixDigits() {
@@ -490,7 +515,7 @@ public final class WatchStrings {
     }
 
     public static String calibratingEqSublabel(Lang lang) {
-        return isZh(lang) ? "正在播放 0.6s 扫频" : "Playing 0.6s sweep";
+        return isZh(lang) ? "正在播放测试音，请保持安静" : "Playing test tone, stay quiet";
     }
 
     public static String calibratingEqStop() {
@@ -511,6 +536,44 @@ public final class WatchStrings {
         return isZh(lang) ? "返回模式" : "Back to Modes";
     }
 
+    public static String micPermissionRetryMessage() {
+        return micPermissionRetryMessage(activeLang);
+    }
+
+    public static String micPermissionRetryMessage(Lang lang) {
+        return isZh(lang)
+                ? "需要麦克风权限才能传输语音，点击下方按钮重新授权"
+                : "Mic permission is required to stream audio. Tap below to grant.";
+    }
+
+    public static String micPermissionRetryAction() {
+        return micPermissionRetryAction(activeLang);
+    }
+
+    public static String micPermissionRetryAction(Lang lang) {
+        return isZh(lang) ? "重新授权" : "Grant Permission";
+    }
+
+    public static String manualAppSettingsGuide() {
+        return manualAppSettingsGuide(activeLang);
+    }
+
+    public static String manualAppSettingsGuide(Lang lang) {
+        return isZh(lang)
+                ? "无法自动打开设置，请手动前往手表「设置 → 应用 → NOMI 麦克风 → 权限」开启"
+                : "Could not open settings. Open Watch Settings > Apps > NOMI Mic > Permissions.";
+    }
+
+    public static String manualBluetoothSettingsGuide() {
+        return manualBluetoothSettingsGuide(activeLang);
+    }
+
+    public static String manualBluetoothSettingsGuide(Lang lang) {
+        return isZh(lang)
+                ? "无法自动开启蓝牙，请下拉快捷面板或前往「设置 → 连接 → 蓝牙」手动开启"
+                : "Could not open Bluetooth prompt. Turn on Bluetooth in Quick Settings or Watch Settings.";
+    }
+
     public static String errorTitle(BridgeError error) {
         return errorTitle(error, activeLang);
     }
@@ -528,6 +591,10 @@ public final class WatchStrings {
                 return isZh(lang) ? "音频初始化失败" : "Audio Init Failed";
             case NETWORK_BIND_FAILED:
                 return isZh(lang) ? "网络端口占用" : "Network Port Busy";
+            case BLUETOOTH_PERMISSION_DENIED:
+                return isZh(lang) ? "需要蓝牙权限" : "Bluetooth Permission Needed";
+            case WIFI_KEY_MISMATCH:
+                return isZh(lang) ? "Wi-Fi 配对已失效" : "Wi-Fi Pairing Mismatch";
             default:
                 return "";
         }
@@ -560,6 +627,14 @@ public final class WatchStrings {
                 return isZh(lang)
                         ? "Wi-Fi 音频端口初始化失败，请重试"
                         : "Wi-Fi audio port init failed, please retry";
+            case BLUETOOTH_PERMISSION_DENIED:
+                return isZh(lang)
+                        ? "请前往应用设置开启蓝牙权限后重试"
+                        : "Enable Bluetooth permission in app settings, then retry";
+            case WIFI_KEY_MISMATCH:
+                return isZh(lang)
+                        ? "电脑端配对信息已变更，请重新配对后继续连接"
+                        : "PC pairing changed. Re-pair to reconnect.";
             default:
                 return "";
         }
@@ -573,6 +648,7 @@ public final class WatchStrings {
         if (error == null) return null;
         switch (error) {
             case MIC_PERMISSION_DENIED:
+            case BLUETOOTH_PERMISSION_DENIED:
                 return isZh(lang) ? "打开设置" : "Open Settings";
             case BLUETOOTH_UNAVAILABLE:
                 return null;
@@ -581,6 +657,8 @@ public final class WatchStrings {
             case AUDIO_INIT_FAILED:
             case NETWORK_BIND_FAILED:
                 return isZh(lang) ? "重试" : "Retry";
+            case WIFI_KEY_MISMATCH:
+                return isZh(lang) ? "重新配对" : "Re-pair";
             default:
                 return null;
         }

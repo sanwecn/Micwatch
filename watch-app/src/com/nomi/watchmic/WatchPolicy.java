@@ -137,4 +137,27 @@ final class WatchPolicy {
     static float parseSavedMicGain(float savedGain) {
         return AudioBridgeService.clampMicGain(savedGain);
     }
+
+    enum MicPermissionDenialAction {
+        RETRY_PROMPT,
+        OPEN_SETTINGS
+    }
+
+    /**
+     * Resolves the recovery action after RECORD_AUDIO is denied:
+     * when Android allows showing rationale (first-time/non-permanent denial), offer a direct
+     * re-request prompt; when permanently denied, guide the user to app settings.
+     */
+    static MicPermissionDenialAction resolveMicPermissionDenialAction(boolean shouldShowRationale) {
+        return shouldShowRationale
+                ? MicPermissionDenialAction.RETRY_PROMPT
+                : MicPermissionDenialAction.OPEN_SETTINGS;
+    }
+
+    /**
+     * Resolves which Wi-Fi mode should be resumed after one-tap re-pairing from a key mismatch.
+     */
+    static Mode resolveWifiRepairTargetMode(Mode activeMode) {
+        return (activeMode == Mode.WIFI_MIC) ? Mode.WIFI_MIC : Mode.WIFI;
+    }
 }

@@ -9,7 +9,9 @@ public enum BridgeError {
     BLUETOOTH_UNAVAILABLE(1, false),
     BLUETOOTH_DISABLED(2, true),
     AUDIO_INIT_FAILED(3, true),
-    NETWORK_BIND_FAILED(4, true);
+    NETWORK_BIND_FAILED(4, true),
+    BLUETOOTH_PERMISSION_DENIED(5, true),
+    WIFI_KEY_MISMATCH(6, true);
 
     public final int wireCode;
     public final boolean defaultRecoverable;

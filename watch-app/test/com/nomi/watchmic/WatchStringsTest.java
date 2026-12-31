@@ -174,12 +174,64 @@ public class WatchStringsTest {
                 WatchStrings.calibratingEqTitle(en),
                 WatchStrings.calibratingEqSublabel(en),
                 WatchStrings.calibratingEqStop(en),
+                WatchStrings.deskAlertDefaultLabel(Protocol.DESK_ALERT_ERROR, en),
+                WatchStrings.deskAlertDefaultLabel(Protocol.DESK_ALERT_DOOR, en),
+                WatchStrings.deskAlertDefaultLabel(Protocol.DESK_ALERT_INFO, en),
+                WatchStrings.doorAlertTitle(en),
+                WatchStrings.doorAlertTapToStop(en),
+                WatchStrings.micPermissionRetryMessage(en),
+                WatchStrings.micPermissionRetryAction(en),
+                WatchStrings.manualAppSettingsGuide(en),
+                WatchStrings.manualBluetoothSettingsGuide(en),
         };
         for (String s : enSamples) {
             TestSupport.assertTrue("EN sample non-empty and zero CJK: " + s, s != null && !s.isEmpty() && !containsCjk(s));
         }
-        TestSupport.assertTrue("ZH calibratingEqTitle non-empty", !WatchStrings.calibratingEqTitle(zh).isEmpty());
-        TestSupport.assertTrue("ZH calibratingEqSublabel non-empty", !WatchStrings.calibratingEqSublabel(zh).isEmpty());
-        TestSupport.assertTrue("ZH calibratingEqStop non-empty", !WatchStrings.calibratingEqStop(zh).isEmpty());
+
+        String[] zhSamples = new String[]{
+                WatchStrings.calibratingEqTitle(zh),
+                WatchStrings.calibratingEqSublabel(zh),
+                WatchStrings.calibratingEqStop(zh),
+                WatchStrings.deskAlertDefaultLabel(Protocol.DESK_ALERT_ERROR, zh),
+                WatchStrings.deskAlertDefaultLabel(Protocol.DESK_ALERT_DOOR, zh),
+                WatchStrings.deskAlertDefaultLabel(Protocol.DESK_ALERT_INFO, zh),
+                WatchStrings.doorAlertTitle(zh),
+                WatchStrings.doorAlertTapToStop(zh),
+                WatchStrings.micPermissionRetryMessage(zh),
+                WatchStrings.micPermissionRetryAction(zh),
+                WatchStrings.manualAppSettingsGuide(zh),
+                WatchStrings.manualBluetoothSettingsGuide(zh),
+        };
+        for (String s : zhSamples) {
+            TestSupport.assertTrue("ZH sample non-empty: " + s, s != null && !s.isEmpty());
+        }
+
+        // Plain-language copy checks (no cryptography/acoustics jargon or raw hex key IDs)
+        TestSupport.assertTrue("EN WIFI subtitle removes Echo interlock",
+                !WatchStrings.modeSubtitle(Mode.WIFI, en).contains("Echo interlock"));
+        TestSupport.assertTrue("ZH WIFI subtitle removes 防回声互锁",
+                !WatchStrings.modeSubtitle(Mode.WIFI, zh).contains("互锁"));
+        TestSupport.assertTrue("ZH wifiKeyPaired hides raw hex keyId",
+                !WatchStrings.wifiKeyPaired("630DCD29", zh).contains("630DCD29"));
+        TestSupport.assertTrue("EN wifiKeyPaired hides raw hex keyId",
+                !WatchStrings.wifiKeyPaired("630DCD29", en).contains("630DCD29"));
+        TestSupport.assertTrue("ZH keySyncedBanner hides raw hex keyId",
+                !WatchStrings.keySyncedBanner("12345678", zh).contains("12345678"));
+        TestSupport.assertTrue("EN keySyncedBanner hides raw hex keyId",
+                !WatchStrings.keySyncedBanner("12345678", en).contains("12345678"));
+        TestSupport.assertTrue("ZH pairingHintDeriving removes 派生",
+                !WatchStrings.pairingHintDeriving(zh).contains("派生"));
+        TestSupport.assertTrue("EN pairingHintDeriving removes Deriving encryption key",
+                !WatchStrings.pairingHintDeriving(en).contains("Deriving encryption key"));
+        TestSupport.assertTrue("ZH calibratingEqSublabel removes 0.6s 扫频",
+                !WatchStrings.calibratingEqSublabel(zh).contains("0.6s 扫频"));
+        TestSupport.assertTrue("EN calibratingEqSublabel removes 0.6s sweep",
+                !WatchStrings.calibratingEqSublabel(en).contains("0.6s sweep"));
+        TestSupport.assertTrue("ZH deskAlertDefaultLabel(ERROR) is localized, not raw English ERROR",
+                !WatchStrings.deskAlertDefaultLabel(Protocol.DESK_ALERT_ERROR, zh).equals("ERROR"));
+        TestSupport.assertTrue("ZH deskAlertDefaultLabel(DOOR) is localized, not raw English DOOR",
+                !WatchStrings.deskAlertDefaultLabel(Protocol.DESK_ALERT_DOOR, zh).equals("DOOR"));
+        TestSupport.assertTrue("ZH deskAlertDefaultLabel(INFO) is localized, not raw English ALERT",
+                !WatchStrings.deskAlertDefaultLabel(Protocol.DESK_ALERT_INFO, zh).equals("ALERT"));
     }
 }

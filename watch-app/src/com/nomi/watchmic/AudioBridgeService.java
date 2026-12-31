@@ -1870,6 +1870,12 @@ public class AudioBridgeService extends Service {
                         disconnectedSinceMs = clockElapsedMs();
                         notifyConnected(false);
                     }
+                } catch (SecurityException e) {
+                    if (isSessionActive(gen)) {
+                        Log.w(TAG, "BT permission denied: " + e.getMessage());
+                        failSession(gen, BridgeError.BLUETOOTH_PERMISSION_DENIED, true);
+                    }
+                    return;
                 } catch (Exception e) {
                     if (isSessionActive(gen)) {
                         Log.w(TAG, "BT loop err: " + e.getMessage());
@@ -1891,6 +1897,11 @@ public class AudioBridgeService extends Service {
                     }
                     sleepQuietly(1000);
                 }
+            }
+        } catch (SecurityException e) {
+            if (isSessionActive(gen)) {
+                Log.w(TAG, "BT permission denied: " + e.getMessage());
+                failSession(gen, BridgeError.BLUETOOTH_PERMISSION_DENIED, true);
             }
         } finally {
             if (!handedOffToBtWait) {

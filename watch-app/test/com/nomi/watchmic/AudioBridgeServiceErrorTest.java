@@ -1,6 +1,8 @@
 package com.nomi.watchmic;
 
 import android.bluetooth.BluetoothAdapter;
+import android.bluetooth.BluetoothServerSocket;
+import android.bluetooth.BluetoothSocket;
 import android.content.BroadcastReceiver;
 import android.content.Intent;
 import android.content.IntentFilter;
@@ -72,6 +74,7 @@ public class AudioBridgeServiceErrorTest {
         testAudioRecordRetryFallsBackToDefaultAndExhaustsAfterThreeAttempts();
         testBluetoothUnavailableDispatchesNonRecoverableAndReleasesWakeLock();
         testBluetoothDisabledReleasesLocksBeforeRegisteringReceiverAndAutoRecoversOnStateOn();
+        testBluetoothSecurityExceptionStopsLoopAndDispatchesPermissionDenied();
         System.out.println("AudioBridgeServiceErrorTest: ALL TESTS PASSED");
     }
 
@@ -359,6 +362,86 @@ public class AudioBridgeServiceErrorTest {
 
         shutdownControlExecutor(service);
         System.out.println("PASS testBluetoothDisabledReleasesLocksBeforeRegisteringReceiverAndAutoRecoversOnStateOn");
+    }
+
+    private static void testBluetoothSecurityExceptionStopsLoopAndDispatchesPermissionDenied() throws Exception {
+        // Case 1: SecurityException thrown by listenUsingRfcommWithServiceRecord
+        final AtomicInteger listenCalls = new AtomicInteger(0);
+        final BluetoothAdapter deniedListenAdapter = new BluetoothAdapter() {
+            @Override
+            public BluetoothServerSocket listenUsingRfcommWithServiceRecord(String name, java.util.UUID uuid) {
+                listenCalls.incrementAndGet();
+                throw new SecurityException("Missing BLUETOOTH_CONNECT permission");
+            }
+        };
+        deniedListenAdapter.enabled = true;
+
+        AudioBridgeService listenService = new AudioBridgeService() {
+            @Override
+            BluetoothAdapter getBluetoothAdapter() {
+                return deniedListenAdapter;
+            }
+        };
+        RecordingCallback listenCb = new RecordingCallback();
+        listenService.setCallback(listenCb);
+        PowerManager.WakeLock listenWakeLock = ServiceTestSupport.wireWakeLock(listenService);
+        listenWakeLock.acquire();
+        ((AtomicBoolean) TestSupport.getField(listenService, "running")).set(true);
+        ((AtomicInteger) TestSupport.getField(listenService, "sessionGen")).set(11);
+        TestSupport.setField(listenService, "currentMode", Mode.BLUETOOTH);
+
+        listenService.runBluetoothLoop(11);
+
+        TestSupport.assertEquals("SecurityException must stop BT loop after single listen attempt (no retry spin)",
+                1, listenCalls.get());
+        TestSupport.assertTrue("wakeLock must be released on BT SecurityException", !listenWakeLock.isHeld());
+        TestSupport.assertEquals("Foreground service must stop on BT SecurityException",
+                1, listenService.stopForegroundCalls.get());
+        TestSupport.assertTrue("Must dispatch BLUETOOTH_PERMISSION_DENIED",
+                listenCb.errors.size() == 1 && listenCb.errors.get(0) == BridgeError.BLUETOOTH_PERMISSION_DENIED);
+        TestSupport.assertTrue("BLUETOOTH_PERMISSION_DENIED must be recoverable", listenCb.recoverables.get(0));
+        TestSupport.assertEquals("onSessionStopped must not fire after failSession", 0, listenCb.sessionStoppedCalls.get());
+        shutdownControlExecutor(listenService);
+
+        // Case 2: SecurityException thrown by server.accept(timeout)
+        final AtomicInteger acceptCalls = new AtomicInteger(0);
+        final BluetoothServerSocket deniedAcceptServer = new BluetoothServerSocket() {
+            @Override
+            public BluetoothSocket accept(int timeout) {
+                acceptCalls.incrementAndGet();
+                throw new SecurityException("Missing BLUETOOTH_CONNECT permission on accept");
+            }
+        };
+        final BluetoothAdapter deniedAcceptAdapter = new BluetoothAdapter();
+        deniedAcceptAdapter.enabled = true;
+        deniedAcceptAdapter.setNextServerSocketForTest(deniedAcceptServer);
+
+        AudioBridgeService acceptService = new AudioBridgeService() {
+            @Override
+            BluetoothAdapter getBluetoothAdapter() {
+                return deniedAcceptAdapter;
+            }
+        };
+        RecordingCallback acceptCb = new RecordingCallback();
+        acceptService.setCallback(acceptCb);
+        PowerManager.WakeLock acceptWakeLock = ServiceTestSupport.wireWakeLock(acceptService);
+        acceptWakeLock.acquire();
+        ((AtomicBoolean) TestSupport.getField(acceptService, "running")).set(true);
+        ((AtomicInteger) TestSupport.getField(acceptService, "sessionGen")).set(12);
+        TestSupport.setField(acceptService, "currentMode", Mode.BLUETOOTH);
+
+        acceptService.runBluetoothLoop(12);
+
+        TestSupport.assertEquals("SecurityException must stop BT loop after single accept attempt",
+                1, acceptCalls.get());
+        TestSupport.assertTrue("Server socket must be closed on accept SecurityException",
+                deniedAcceptServer.closed.get());
+        TestSupport.assertTrue("wakeLock must be released on accept SecurityException", !acceptWakeLock.isHeld());
+        TestSupport.assertTrue("Must dispatch BLUETOOTH_PERMISSION_DENIED on accept SecurityException",
+                acceptCb.errors.size() == 1 && acceptCb.errors.get(0) == BridgeError.BLUETOOTH_PERMISSION_DENIED);
+        shutdownControlExecutor(acceptService);
+
+        System.out.println("PASS testBluetoothSecurityExceptionStopsLoopAndDispatchesPermissionDenied");
     }
 
     private static void shutdownControlExecutor(AudioBridgeService service) throws Exception {

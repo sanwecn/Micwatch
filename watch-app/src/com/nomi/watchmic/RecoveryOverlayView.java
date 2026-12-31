@@ -19,6 +19,12 @@ public final class RecoveryOverlayView extends WatchOverlayView {
         void onBackToModes();
     }
 
+    public enum ManualGuide {
+        NONE,
+        APP_SETTINGS,
+        BLUETOOTH_SETTINGS
+    }
+
     private static final int BTN_PRIMARY = 0;
     private static final int BTN_BACK = 1;
 
@@ -28,6 +34,8 @@ public final class RecoveryOverlayView extends WatchOverlayView {
     private final TextView backButton;
 
     private BridgeError currentError;
+    private boolean micPermissionRetryPrompt = false;
+    private ManualGuide manualGuide = ManualGuide.NONE;
     private boolean primaryVisible = false;
     private int focusedIndex = BTN_BACK;
     private Listener listener;
@@ -130,13 +138,41 @@ public final class RecoveryOverlayView extends WatchOverlayView {
         return currentError;
     }
 
+    public boolean isMicPermissionRetryPrompt() {
+        return currentError == BridgeError.MIC_PERMISSION_DENIED && micPermissionRetryPrompt;
+    }
+
+    public ManualGuide getManualGuide() {
+        return manualGuide;
+    }
+
     public void showError(BridgeError error, boolean recoverable) {
         if (error == null) return;
         this.currentError = error;
-        titleView.setText(error.getTitle());
-        messageView.setText(error.getMessage());
+        this.micPermissionRetryPrompt = false;
+        this.manualGuide = ManualGuide.NONE;
+        applyCurrentErrorPresentation(recoverable);
+    }
 
-        String actionLabel = error.getPrimaryActionLabel();
+    public void showMicPermissionDenied(boolean permanentlyDenied) {
+        this.currentError = BridgeError.MIC_PERMISSION_DENIED;
+        this.micPermissionRetryPrompt = !permanentlyDenied;
+        this.manualGuide = ManualGuide.NONE;
+        applyCurrentErrorPresentation(true);
+    }
+
+    public void showManualGuide(ManualGuide guide) {
+        this.manualGuide = (guide != null) ? guide : ManualGuide.NONE;
+        if (currentError != null) {
+            messageView.setText(resolveMessageText());
+        }
+    }
+
+    private void applyCurrentErrorPresentation(boolean recoverable) {
+        titleView.setText(currentError.getTitle());
+        messageView.setText(resolveMessageText());
+
+        String actionLabel = resolvePrimaryActionLabel();
         primaryVisible = recoverable && actionLabel != null;
         if (primaryVisible) {
             primaryButton.setText(actionLabel);
@@ -150,14 +186,34 @@ public final class RecoveryOverlayView extends WatchOverlayView {
         scrollFocusedButtonIntoView();
     }
 
+    private String resolveMessageText() {
+        if (manualGuide == ManualGuide.APP_SETTINGS) {
+            return WatchStrings.manualAppSettingsGuide();
+        }
+        if (manualGuide == ManualGuide.BLUETOOTH_SETTINGS) {
+            return WatchStrings.manualBluetoothSettingsGuide();
+        }
+        if (isMicPermissionRetryPrompt()) {
+            return WatchStrings.micPermissionRetryMessage();
+        }
+        return (currentError != null) ? currentError.getMessage() : "";
+    }
+
+    private String resolvePrimaryActionLabel() {
+        if (isMicPermissionRetryPrompt()) {
+            return WatchStrings.micPermissionRetryAction();
+        }
+        return (currentError != null) ? currentError.getPrimaryActionLabel() : null;
+    }
+
     public void refreshLanguage() {
         if (backButton != null) {
             backButton.setText(WatchStrings.recoveryBackBtn());
         }
         if (currentError != null) {
             titleView.setText(currentError.getTitle());
-            messageView.setText(currentError.getMessage());
-            String actionLabel = currentError.getPrimaryActionLabel();
+            messageView.setText(resolveMessageText());
+            String actionLabel = resolvePrimaryActionLabel();
             if (primaryVisible && actionLabel != null) {
                 primaryButton.setText(actionLabel);
             }
