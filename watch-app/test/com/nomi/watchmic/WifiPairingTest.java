@@ -276,6 +276,10 @@ public class WifiPairingTest {
             TestSupport.assertTrue("canceling re-pair preserves original pairing", service.isWifiPaired());
             TestSupport.assertEquals("canceling re-pair preserves original key fingerprint",
                     origFp, service.getWifiKeyIdHex());
+            TestSupport.assertTrue("original pairing remains directly usable for WIFI_MIC after cancel",
+                    !WatchPolicy.shouldPromptWifiPairing(Mode.WIFI_MIC, service.isWifiPaired()));
+            TestSupport.assertTrue("original pairing remains directly usable for WIFI after cancel",
+                    !WatchPolicy.shouldPromptWifiPairing(Mode.WIFI, service.isWifiPaired()));
 
             // 2. Enter re-pair from Mode.WIFI_MIC -> submit invalid inputs -> original pairing & target mode preserved
             TestSupport.assertEquals("re-pair starts for WIFI_MIC", Mode.WIFI_MIC, flow.beginForMode(Mode.WIFI_MIC));

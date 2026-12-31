@@ -397,9 +397,10 @@ public class AudioBridgeServiceErrorTest {
         TestSupport.assertTrue("wakeLock must be released on BT SecurityException", !listenWakeLock.isHeld());
         TestSupport.assertEquals("Foreground service must stop on BT SecurityException",
                 1, listenService.stopForegroundCalls.get());
-        TestSupport.assertTrue("Must dispatch BLUETOOTH_PERMISSION_DENIED",
-                listenCb.errors.size() == 1 && listenCb.errors.get(0) == BridgeError.BLUETOOTH_PERMISSION_DENIED);
-        TestSupport.assertTrue("BLUETOOTH_PERMISSION_DENIED must be recoverable", listenCb.recoverables.get(0));
+        TestSupport.assertTrue("Must dispatch BLUETOOTH_UNAVAILABLE on BT SecurityException",
+                listenCb.errors.size() == 1 && listenCb.errors.get(0) == BridgeError.BLUETOOTH_UNAVAILABLE);
+        TestSupport.assertTrue("BLUETOOTH_UNAVAILABLE on BT SecurityException must be non-recoverable",
+                !listenCb.recoverables.get(0));
         TestSupport.assertEquals("onSessionStopped must not fire after failSession", 0, listenCb.sessionStoppedCalls.get());
         shutdownControlExecutor(listenService);
 
@@ -437,8 +438,10 @@ public class AudioBridgeServiceErrorTest {
         TestSupport.assertTrue("Server socket must be closed on accept SecurityException",
                 deniedAcceptServer.closed.get());
         TestSupport.assertTrue("wakeLock must be released on accept SecurityException", !acceptWakeLock.isHeld());
-        TestSupport.assertTrue("Must dispatch BLUETOOTH_PERMISSION_DENIED on accept SecurityException",
-                acceptCb.errors.size() == 1 && acceptCb.errors.get(0) == BridgeError.BLUETOOTH_PERMISSION_DENIED);
+        TestSupport.assertTrue("Must dispatch BLUETOOTH_UNAVAILABLE on accept SecurityException",
+                acceptCb.errors.size() == 1 && acceptCb.errors.get(0) == BridgeError.BLUETOOTH_UNAVAILABLE);
+        TestSupport.assertTrue("Accept SecurityException error must be non-recoverable",
+                !acceptCb.recoverables.get(0));
         shutdownControlExecutor(acceptService);
 
         System.out.println("PASS testBluetoothSecurityExceptionStopsLoopAndDispatchesPermissionDenied");

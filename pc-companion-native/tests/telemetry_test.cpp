@@ -887,14 +887,12 @@ void testWatchTelemetryEnumWireCodeDecoding() {
     assert(std::string(nomi::watchModeTelemetryName(4)) == "bluetooth");
     assert(std::string(nomi::watchModeTelemetryName(0xFF)) == "none");
 
-    // BridgeError wire codes (watch-app BridgeError.java wireCode 0..6, 0xFF sentinel)
+    // BridgeError wire codes (watch-app BridgeError.java wireCode 0..4, 0xFF sentinel)
     assert(std::string(nomi::watchBridgeErrorName(0)) == "MIC_PERMISSION_DENIED");
     assert(std::string(nomi::watchBridgeErrorName(1)) == "BLUETOOTH_UNAVAILABLE");
     assert(std::string(nomi::watchBridgeErrorName(2)) == "BLUETOOTH_DISABLED");
     assert(std::string(nomi::watchBridgeErrorName(3)) == "AUDIO_INIT_FAILED");
     assert(std::string(nomi::watchBridgeErrorName(4)) == "NETWORK_BIND_FAILED");
-    assert(std::string(nomi::watchBridgeErrorName(5)) == "BLUETOOTH_PERMISSION_DENIED");
-    assert(std::string(nomi::watchBridgeErrorName(6)) == "WIFI_KEY_MISMATCH");
     assert(std::string(nomi::watchBridgeErrorName(0xFF)) == "NONE");
 
     std::printf("[PASS] watchTelemetryEnumWireCodeDecoding\n");

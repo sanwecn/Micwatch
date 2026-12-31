@@ -197,7 +197,7 @@ public final class WatchStrings {
             case USB:
                 return isZh(lang) ? "有线 48kHz · 插线自动连" : "Wired 48kHz · Auto-connect";
             case WIFI:
-                return isZh(lang) ? "双向听+说 · 智能防回声" : "2-way talk · Echo control";
+                return isZh(lang) ? "双向听+说 · 防回声互锁" : "2-way talk · Echo interlock";
             case WIFI_MIC:
                 return isZh(lang) ? "无外放 · 无线纯收音省电" : "Mic only · Battery saver";
             case BLUETOOTH:
@@ -283,11 +283,10 @@ public final class WatchStrings {
     }
 
     public static String wifiKeyPaired(String keyIdShort, Lang lang) {
-        String shortId = shortKeyId(keyIdShort);
-        String suffix = shortId.isEmpty() ? "" : (" " + shortId);
+        String suffix = (keyIdShort == null || keyIdShort.isEmpty()) ? "" : (" " + keyIdShort);
         return isZh(lang)
-                ? ("Wi-Fi 已配对" + suffix + " · 取消配对")
-                : ("Wi-Fi Paired" + suffix + " · Unpair");
+                ? ("Wi-Fi 密钥" + suffix + " · 取消配对")
+                : ("Wi-Fi Key" + suffix + " · Unpair");
     }
 
     public static String wifiUnpairedHint() {
@@ -387,7 +386,11 @@ public final class WatchStrings {
     }
 
     public static String keySyncedBanner(String shortId, Lang lang) {
-        return isZh(lang) ? "Wi-Fi 配对已同步" : "Wi-Fi paired";
+        boolean hasId = shortId != null && !shortId.isEmpty();
+        if (isZh(lang)) {
+            return hasId ? ("密钥已同步 " + shortId) : "密钥已同步";
+        }
+        return hasId ? ("Key synced " + shortId) : "Key synced";
     }
 
     public static String keyMismatchBanner() {
@@ -395,37 +398,7 @@ public final class WatchStrings {
     }
 
     public static String keyMismatchBanner(Lang lang) {
-        return isZh(lang) ? "Wi-Fi 配对不匹配 · 请重新配对" : "Wi-Fi mismatch · Re-pair";
-    }
-
-    public static String deskAlertDefaultLabel(int kind) {
-        return deskAlertDefaultLabel(kind, activeLang);
-    }
-
-    public static String deskAlertDefaultLabel(int kind, Lang lang) {
-        if (kind == Protocol.DESK_ALERT_ERROR) {
-            return isZh(lang) ? "异常提醒" : "Error";
-        }
-        if (kind == Protocol.DESK_ALERT_DOOR) {
-            return isZh(lang) ? "推门提醒" : "Door";
-        }
-        return isZh(lang) ? "桌面提醒" : "Alert";
-    }
-
-    public static String doorAlertTitle() {
-        return doorAlertTitle(activeLang);
-    }
-
-    public static String doorAlertTitle(Lang lang) {
-        return isZh(lang) ? "推门提醒" : "Door alert";
-    }
-
-    public static String doorAlertTapToStop() {
-        return doorAlertTapToStop(activeLang);
-    }
-
-    public static String doorAlertTapToStop(Lang lang) {
-        return isZh(lang) ? "轻触停止" : "Tap to stop";
+        return isZh(lang) ? "密钥可能不匹配 · 请重新配对" : "Key mismatch · Re-pair";
     }
 
     // ==================== WifiPairingView ====================
@@ -451,7 +424,7 @@ public final class WatchStrings {
     }
 
     public static String pairingHintDeriving(Lang lang) {
-        return isZh(lang) ? "正在配对，请稍候..." : "Pairing, please wait...";
+        return isZh(lang) ? "正在派生加密密钥..." : "Deriving encryption key...";
     }
 
     public static String pairingErrSixDigits() {
@@ -517,7 +490,7 @@ public final class WatchStrings {
     }
 
     public static String calibratingEqSublabel(Lang lang) {
-        return isZh(lang) ? "正在播放测试音，请保持安静" : "Playing test tone, stay quiet";
+        return isZh(lang) ? "正在播放 0.6s 扫频" : "Playing 0.6s sweep";
     }
 
     public static String calibratingEqStop() {
@@ -576,6 +549,14 @@ public final class WatchStrings {
                 : "Could not open Bluetooth prompt. Turn on Bluetooth in Quick Settings or Watch Settings.";
     }
 
+    public static String wifiKeyMismatchTitle() {
+        return wifiKeyMismatchTitle(activeLang);
+    }
+
+    public static String wifiKeyMismatchTitle(Lang lang) {
+        return isZh(lang) ? "Wi-Fi 配对校验未通过" : "Wi-Fi Pairing Check Failed";
+    }
+
     public static String wifiKeyMismatchMessage(String keyIdShort) {
         return wifiKeyMismatchMessage(keyIdShort, activeLang);
     }
@@ -590,6 +571,14 @@ public final class WatchStrings {
         return isZh(lang)
                 ? "配对校验未通过，可核对电脑端配对标识或重新配对"
                 : "Pairing check failed. Compare with PC ID or re-pair.";
+    }
+
+    public static String wifiKeyMismatchAction() {
+        return wifiKeyMismatchAction(activeLang);
+    }
+
+    public static String wifiKeyMismatchAction(Lang lang) {
+        return isZh(lang) ? "重新配对" : "Re-pair";
     }
 
     public static String errorTitle(BridgeError error) {
@@ -609,10 +598,6 @@ public final class WatchStrings {
                 return isZh(lang) ? "音频初始化失败" : "Audio Init Failed";
             case NETWORK_BIND_FAILED:
                 return isZh(lang) ? "网络端口占用" : "Network Port Busy";
-            case BLUETOOTH_PERMISSION_DENIED:
-                return isZh(lang) ? "需要蓝牙权限" : "Bluetooth Permission Needed";
-            case WIFI_KEY_MISMATCH:
-                return isZh(lang) ? "Wi-Fi 配对不匹配" : "Wi-Fi Pairing Mismatch";
             default:
                 return "";
         }
@@ -645,12 +630,6 @@ public final class WatchStrings {
                 return isZh(lang)
                         ? "Wi-Fi 音频端口初始化失败，请重试"
                         : "Wi-Fi audio port init failed, please retry";
-            case BLUETOOTH_PERMISSION_DENIED:
-                return isZh(lang)
-                        ? "请前往应用设置开启蓝牙权限后重试"
-                        : "Enable Bluetooth permission in app settings, then retry";
-            case WIFI_KEY_MISMATCH:
-                return wifiKeyMismatchMessage("", lang);
             default:
                 return "";
         }
@@ -664,7 +643,6 @@ public final class WatchStrings {
         if (error == null) return null;
         switch (error) {
             case MIC_PERMISSION_DENIED:
-            case BLUETOOTH_PERMISSION_DENIED:
                 return isZh(lang) ? "打开设置" : "Open Settings";
             case BLUETOOTH_UNAVAILABLE:
                 return null;
@@ -673,8 +651,6 @@ public final class WatchStrings {
             case AUDIO_INIT_FAILED:
             case NETWORK_BIND_FAILED:
                 return isZh(lang) ? "重试" : "Retry";
-            case WIFI_KEY_MISMATCH:
-                return isZh(lang) ? "重新配对" : "Re-pair";
             default:
                 return null;
         }

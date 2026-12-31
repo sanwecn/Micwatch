@@ -35,10 +35,11 @@ public final class DoorAlertActivity extends Activity {
         panel.setOrientation(LinearLayout.VERTICAL);
         panel.setGravity(Gravity.CENTER);
         panel.setOnClickListener(v -> dismiss());
-        TextView title = addLine(WatchStrings.doorAlertTitle(), 26);
+        boolean zh = WatchStrings.isZh();
+        TextView title = addLine(zh ? "推门提醒" : "Door alert", 26);
         title.setTypeface(Typeface.DEFAULT_BOLD);
         detail = addLine("", 15);
-        TextView hint = addLine(WatchStrings.doorAlertTapToStop(), 12);
+        TextView hint = addLine(zh ? "轻触停止" : "Tap to stop", 12);
         hint.setPadding(0, Math.round(12 * getResources().getDisplayMetrics().density), 0, 0);
         setContentView(panel);
         showAlert(getIntent());

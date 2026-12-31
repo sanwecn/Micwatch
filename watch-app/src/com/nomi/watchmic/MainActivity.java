@@ -407,6 +407,11 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
                 pendingModeAfterPermission = Mode.NONE;
                 returnToModePicker();
             }
+
+            @Override
+            public void onWifiRepairRequested() {
+                handleWifiRepairRequested();
+            }
         });
 
         root.addView(modePickerView);
@@ -980,26 +985,27 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
             } else {
                 openAppSettings();
             }
-        } else if (error == BridgeError.BLUETOOTH_PERMISSION_DENIED) {
-            openAppSettings();
         } else if (error == BridgeError.BLUETOOTH_DISABLED) {
             requestEnableBluetooth();
-        } else if (error == BridgeError.WIFI_KEY_MISMATCH) {
-            Mode targetMode = wifiPairingFlow.beginForMode(activeMode);
-            pendingWifiModeAfterPskReady = Mode.NONE;
-            activeMode = Mode.NONE;
-            if (bridgeService != null) {
-                bridgeService.stopBridge();
-            }
-            if (modePickerView != null) {
-                modePickerView.setFocusedMode(targetMode);
-            }
-            showWifiPairingUi();
         } else if (activeMode != Mode.NONE) {
             enterMode(activeMode);
         } else {
             returnToModePicker();
         }
+    }
+
+    private void handleWifiRepairRequested() {
+        vibrateOneShot(20, 140);
+        Mode targetMode = wifiPairingFlow.beginForMode(activeMode);
+        pendingWifiModeAfterPskReady = Mode.NONE;
+        activeMode = Mode.NONE;
+        if (bridgeService != null) {
+            bridgeService.stopBridge();
+        }
+        if (modePickerView != null) {
+            modePickerView.setFocusedMode(targetMode);
+        }
+        showWifiPairingUi();
     }
 
     private void openAppSettings() {
@@ -1144,7 +1150,7 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
             if (!connected) {
                 hideCalibrationOverlay();
             } else if (isRecoveryOverlayVisible()
-                    && recoveryOverlayView.getCurrentError() == BridgeError.WIFI_KEY_MISMATCH
+                    && recoveryOverlayView.isWifiKeyMismatchShown()
                     && activeMode != Mode.NONE) {
                 reattachNomiFaceFromService(activeMode);
             }
@@ -1203,7 +1209,7 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
         runOnUiThread(() -> {
             if (isFinishing() || isDestroyed() || !isRecoveryOverlayVisible()) return;
             if (recoveryOverlayView.getCurrentError() == BridgeError.MIC_PERMISSION_DENIED
-                    || recoveryOverlayView.getCurrentError() == BridgeError.WIFI_KEY_MISMATCH) {
+                    || recoveryOverlayView.isWifiKeyMismatchShown()) {
                 return;
             }
             if (activeMode != Mode.NONE) {

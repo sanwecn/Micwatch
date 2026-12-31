@@ -82,14 +82,12 @@ public class WatchTelemetryTest {
         TestSupport.assertEquals("Mode.WIFI_MIC wireCode", 3, Mode.WIFI_MIC.wireCode);
         TestSupport.assertEquals("Mode.BLUETOOTH wireCode", 4, Mode.BLUETOOTH.wireCode);
 
-        // Explicit BridgeError wire codes must match PC telemetry.hpp watchBridgeErrorName contract (0..6)
+        // Explicit BridgeError wire codes must match PC telemetry.hpp watchBridgeErrorName contract (0..4)
         TestSupport.assertEquals("BridgeError.MIC_PERMISSION_DENIED wireCode", 0, BridgeError.MIC_PERMISSION_DENIED.wireCode);
         TestSupport.assertEquals("BridgeError.BLUETOOTH_UNAVAILABLE wireCode", 1, BridgeError.BLUETOOTH_UNAVAILABLE.wireCode);
         TestSupport.assertEquals("BridgeError.BLUETOOTH_DISABLED wireCode", 2, BridgeError.BLUETOOTH_DISABLED.wireCode);
         TestSupport.assertEquals("BridgeError.AUDIO_INIT_FAILED wireCode", 3, BridgeError.AUDIO_INIT_FAILED.wireCode);
         TestSupport.assertEquals("BridgeError.NETWORK_BIND_FAILED wireCode", 4, BridgeError.NETWORK_BIND_FAILED.wireCode);
-        TestSupport.assertEquals("BridgeError.BLUETOOTH_PERMISSION_DENIED wireCode", 5, BridgeError.BLUETOOTH_PERMISSION_DENIED.wireCode);
-        TestSupport.assertEquals("BridgeError.WIFI_KEY_MISMATCH wireCode", 6, BridgeError.WIFI_KEY_MISMATCH.wireCode);
 
         // Verify AudioBridgeService encodes wireCode bytes identically to the legacy wire contract
         AudioBridgeService svc = new AudioBridgeService();

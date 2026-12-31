@@ -179,10 +179,6 @@ inline const char* watchBridgeErrorName(uint8_t ordinal) {
         return "AUDIO_INIT_FAILED";
     case 4:
         return "NETWORK_BIND_FAILED";
-    case 5:
-        return "BLUETOOTH_PERMISSION_DENIED";
-    case 6:
-        return "WIFI_KEY_MISMATCH";
     default:
         return "NONE";
     }

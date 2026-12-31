@@ -514,7 +514,8 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
         long now = SystemClock.uptimeMillis();
         String display = (label != null) ? label.trim() : "";
         if (display.isEmpty()) {
-            display = WatchStrings.deskAlertDefaultLabel(kind);
+            display = (kind == Protocol.DESK_ALERT_ERROR) ? "ERROR"
+                    : (kind == Protocol.DESK_ALERT_DOOR ? "DOOR" : "ALERT");
         }
         this.hudLabel = display;
         this.hudShowBar = false;
