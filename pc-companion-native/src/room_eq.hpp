@@ -231,7 +231,6 @@ public:
     static constexpr double kSweepSec = 0.600;
     static constexpr double kSweepStartHz = 250.0;
     static constexpr double kSweepEndHz = 12000.0;
-    static constexpr double kWaitTimeoutSec = 2.8;
     static constexpr uint64_t kWaitTimeoutMs = 2800ULL;
     static constexpr float kMinValidSnrDb = 8.0f;
 

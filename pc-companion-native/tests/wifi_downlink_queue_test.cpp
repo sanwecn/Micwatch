@@ -142,16 +142,22 @@ void testSpscConcurrentIntegrity() {
                 kTotalFrames);
 }
 
-void testAtomicIpv4PeerResolution() {
-    nomi::AtomicIpv4Peer peer;
+void testFillIpv4Sockaddr() {
     sockaddr_in dst{};
 
-    assert(peer.load() == 0);
-    assert(!peer.fillSockaddr(nomi::UDP_DOWNLINK_PORT, dst));
+    // Unset (0) and broadcast/invalid (INADDR_NONE) addresses are rejected
+    assert(!nomi::fillIpv4Sockaddr(0u, nomi::UDP_DOWNLINK_PORT, dst));
+    assert(!nomi::fillIpv4Sockaddr(static_cast<uint32_t>(INADDR_NONE), nomi::UDP_DOWNLINK_PORT, dst));
 
-    assert(peer.updateFromString("192.168.1.42"));
-    assert(peer.load() != 0);
-    assert(peer.fillSockaddr(nomi::UDP_DOWNLINK_PORT, dst));
+    auto toNetOrder = [](const char* ip) -> uint32_t {
+        in_addr addr{};
+        assert(inet_pton(AF_INET, ip, &addr) == 1);
+        uint32_t netOrder = 0;
+        std::memcpy(&netOrder, &addr, sizeof(netOrder));
+        return netOrder;
+    };
+
+    assert(nomi::fillIpv4Sockaddr(toNetOrder("192.168.1.42"), nomi::UDP_DOWNLINK_PORT, dst));
     assert(dst.sin_family == AF_INET);
     assert(ntohs(dst.sin_port) == nomi::UDP_DOWNLINK_PORT);
 
@@ -160,17 +166,13 @@ void testAtomicIpv4PeerResolution() {
     assert(std::string(ipStr) == "192.168.1.42");
 
     // Reconnect with a new IPv4 address
-    assert(peer.updateFromString("10.24.0.99"));
-    assert(peer.fillSockaddr(nomi::UDP_DOWNLINK_PORT, dst));
+    assert(nomi::fillIpv4Sockaddr(toNetOrder("10.24.0.99"), nomi::UDP_DOWNLINK_PORT, dst));
+    assert(dst.sin_family == AF_INET);
+    assert(ntohs(dst.sin_port) == nomi::UDP_DOWNLINK_PORT);
     assert(inet_ntop(AF_INET, &dst.sin_addr, ipStr, sizeof(ipStr)) != nullptr);
     assert(std::string(ipStr) == "10.24.0.99");
 
-    // Invalid IP clears target
-    assert(!peer.updateFromString("not-an-ip"));
-    assert(peer.load() == 0);
-    assert(!peer.fillSockaddr(nomi::UDP_DOWNLINK_PORT, dst));
-
-    std::printf("[PASS] Atomic IPv4 peer update and lock-free sockaddr resolution\n");
+    std::printf("[PASS] Direct IPv4 sockaddr population and validation\n");
 }
 
 void testDownlinkFrameProcessingCadence() {
@@ -255,8 +257,7 @@ void testOnLoopbackFrameNonBlockingMicrobenchmark() {
     }
 
     nomi::WifiDownlinkQueue<16> queue;
-    nomi::AtomicIpv4Peer peer;
-    peer.updateFromString("127.0.0.1");
+    const uint32_t loopbackIpv4 = htonl(INADDR_LOOPBACK);
 
     std::atomic<bool> wifiConnected{true};
     std::atomic<bool> wifiDuplexActive{true};
@@ -273,7 +274,7 @@ void testOnLoopbackFrameNonBlockingMicrobenchmark() {
         while (!stopAll.load(std::memory_order_acquire)) {
             if (queue.pop(frame)) {
                 sockaddr_in dst{};
-                if (peer.fillSockaddr(nomi::UDP_DOWNLINK_PORT, dst)) {
+                if (nomi::fillIpv4Sockaddr(loopbackIpv4, nomi::UDP_DOWNLINK_PORT, dst)) {
                     nomi::processWifiDownlinkFrame(frame, lastActiveMs, lastSentMs, spkLevel,
                                                    [&](uint8_t, uint8_t, const uint8_t*, size_t) {
                                                        // Simulate slow Wi-Fi driver UDP sendto() stall
@@ -336,7 +337,7 @@ int main() {
     testSpscFifoAndWrapAround();
     testSpscBoundedOverflowDropsOldest();
     testSpscConcurrentIntegrity();
-    testAtomicIpv4PeerResolution();
+    testFillIpv4Sockaddr();
     testDownlinkFrameProcessingCadence();
     testOnLoopbackFrameNonBlockingMicrobenchmark();
     std::printf("ALL WIFI DOWNLINK QUEUE TESTS PASSED\n");
