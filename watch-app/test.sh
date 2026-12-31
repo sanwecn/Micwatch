@@ -83,6 +83,69 @@ for section_count in \
     fi
 done
 
+TEST_DIR="$SCRIPT_DIR/test"
+DISCOVERED_TEST_FILES=()
+while IFS= read -r file; do
+    [[ -n "$file" ]] && DISCOVERED_TEST_FILES+=("${file#"$TEST_DIR/"}")
+done < <(
+    find "$TEST_DIR" \
+        \( -path "$TEST_DIR/stubs" -o -path "$TEST_DIR/stubs_ui" \) -prune \
+        -o -type f -name '*Test.java' -print \
+        | LC_ALL=C sort
+)
+
+MANIFEST_TEST_FILES=()
+for test_name in "${SERVICE_TESTS[@]}" "${UI_TESTS[@]}"; do
+    normalized_name="${test_name//\\//}"
+    MANIFEST_TEST_FILES+=("com/nomi/watchmic/${normalized_name}.java")
+done
+
+DUPLICATE_TESTS=()
+while IFS= read -r dup; do
+    [[ -n "$dup" ]] && DUPLICATE_TESTS+=("$dup")
+done < <(printf '%s\n' "${MANIFEST_TEST_FILES[@]}" | LC_ALL=C sort | LC_ALL=C uniq -d)
+
+MISSING_TESTS=()
+while IFS= read -r rel_path; do
+    if [[ -n "$rel_path" && ! -f "$TEST_DIR/$rel_path" ]]; then
+        MISSING_TESTS+=("$rel_path")
+    fi
+done < <(printf '%s\n' "${MANIFEST_TEST_FILES[@]}" | LC_ALL=C sort -u)
+
+UNREGISTERED_TESTS=()
+if [[ "${#DISCOVERED_TEST_FILES[@]}" -gt 0 ]]; then
+    while IFS= read -r rel_path; do
+        [[ -n "$rel_path" ]] && UNREGISTERED_TESTS+=("$rel_path")
+    done < <(
+        LC_ALL=C comm -23 \
+            <(printf '%s\n' "${DISCOVERED_TEST_FILES[@]}" | LC_ALL=C sort -u) \
+            <(printf '%s\n' "${MANIFEST_TEST_FILES[@]}" | LC_ALL=C sort -u)
+    )
+fi
+
+if [[ "${#UNREGISTERED_TESTS[@]}" -gt 0 || "${#DUPLICATE_TESTS[@]}" -gt 0 || "${#MISSING_TESTS[@]}" -gt 0 ]]; then
+    echo "Error: Watch-app test manifest completeness check failed ($MANIFEST_FILE):" >&2
+    if [[ "${#UNREGISTERED_TESTS[@]}" -gt 0 ]]; then
+        echo "  Unregistered *Test.java file(s) not listed in test-manifest.txt:" >&2
+        for rel_path in "${UNREGISTERED_TESTS[@]}"; do
+            echo "    - test/${rel_path}" >&2
+        done
+    fi
+    if [[ "${#DUPLICATE_TESTS[@]}" -gt 0 ]]; then
+        echo "  Duplicate test entries in test-manifest.txt:" >&2
+        for rel_path in "${DUPLICATE_TESTS[@]}"; do
+            echo "    - test/${rel_path}" >&2
+        done
+    fi
+    if [[ "${#MISSING_TESTS[@]}" -gt 0 ]]; then
+        echo "  Missing test file(s) listed in test-manifest.txt:" >&2
+        for rel_path in "${MISSING_TESTS[@]}"; do
+            echo "    - test/${rel_path}" >&2
+        done
+    fi
+    exit 1
+fi
+
 TOTAL_SUITES=$(( ${#SERVICE_TESTS[@]} + ${#UI_TESTS[@]} ))
 TOTAL_STEPS=$(( TOTAL_SUITES + 2 ))
 
