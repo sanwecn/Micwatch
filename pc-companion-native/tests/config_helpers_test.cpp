@@ -752,6 +752,75 @@ void testWearOsCharacteristicsAndUsbTargetResolution() {
     std::printf("[PASS] wearOsCharacteristicsAndUsbTargetResolution\n");
 }
 
+void testNoiseStrengthAndGateThresholdPersistence() {
+    // Slider position conversions and clamping
+    assert(nomi::rnnoiseStrengthToSliderPos(-0.5f) == nomi::kRnnoiseStrengthSliderMin);
+    assert(nomi::rnnoiseStrengthToSliderPos(0.0f) == 0);
+    assert(nomi::rnnoiseStrengthToSliderPos(0.65f) == 65);
+    assert(nomi::rnnoiseStrengthToSliderPos(1.0f) == 100);
+    assert(nomi::rnnoiseStrengthToSliderPos(2.0f) == nomi::kRnnoiseStrengthSliderMax);
+    assert(std::fabs(nomi::sliderPosToRnnoiseStrength(-10) - 0.0f) < 1e-6f);
+    assert(std::fabs(nomi::sliderPosToRnnoiseStrength(45) - 0.45f) < 1e-6f);
+    assert(std::fabs(nomi::sliderPosToRnnoiseStrength(150) - 1.0f) < 1e-6f);
+
+    assert(nomi::legacyGateThresholdToSliderPos(-0.1f) == nomi::kLegacyGateSliderMin);
+    assert(nomi::legacyGateThresholdToSliderPos(0.005f) == 5);
+    assert(nomi::legacyGateThresholdToSliderPos(0.015f) == 15);
+    assert(nomi::legacyGateThresholdToSliderPos(0.042f) == 42);
+    assert(nomi::legacyGateThresholdToSliderPos(0.080f) == 80);
+    assert(nomi::legacyGateThresholdToSliderPos(0.500f) == nomi::kLegacyGateSliderMax);
+    assert(std::fabs(nomi::sliderPosToLegacyGateThreshold(0) - 0.005f) < 1e-6f);
+    assert(std::fabs(nomi::sliderPosToLegacyGateThreshold(25) - 0.025f) < 1e-6f);
+    assert(std::fabs(nomi::sliderPosToLegacyGateThreshold(999) - 0.080f) < 1e-6f);
+
+    // Defaults round-trip
+    nomi::AppConfig defCfg;
+    assert(std::fabs(defCfg.rnnoiseStrength - 1.0f) < 1e-6f);
+    assert(std::fabs(defCfg.legacyGateThreshold - 0.015f) < 1e-6f);
+    std::wstring defIni = nomi::serializeAppConfigIni(defCfg);
+    assert(defIni.find(L"rnnoise_strength=1.00\r\n") != std::wstring::npos);
+    assert(defIni.find(L"noise_gate_threshold=0.015\r\n") != std::wstring::npos);
+    nomi::AppConfig defParsed = nomi::parseAppConfigIni(defIni);
+    assert(std::fabs(defParsed.rnnoiseStrength - 1.0f) < 1e-4f);
+    assert(std::fabs(defParsed.legacyGateThreshold - 0.015f) < 1e-4f);
+
+    // Custom values round-trip
+    nomi::AppConfig customCfg;
+    customCfg.noiseSuppression = nomi::NoiseSuppressionMode::Rnnoise;
+    customCfg.rnnoiseStrength = 0.65f;
+    customCfg.legacyGateThreshold = 0.032f;
+    std::wstring customIni = nomi::serializeAppConfigIni(customCfg);
+    assert(customIni.find(L"rnnoise_strength=0.65\r\n") != std::wstring::npos);
+    assert(customIni.find(L"noise_gate_threshold=0.032\r\n") != std::wstring::npos);
+    nomi::AppConfig customParsed = nomi::parseAppConfigIni(customIni);
+    assert(std::fabs(customParsed.rnnoiseStrength - 0.65f) < 1e-4f);
+    assert(std::fabs(customParsed.legacyGateThreshold - 0.032f) < 1e-4f);
+
+    // Out-of-range and malformed INI values clamp or fall back cleanly
+    const std::wstring clampedIni = L"[Settings]\r\n"
+                                    L"rnnoise_strength=2.5\r\n"
+                                    L"noise_gate_threshold=0.001\r\n";
+    nomi::AppConfig clampedParsed = nomi::parseAppConfigIni(clampedIni);
+    assert(std::fabs(clampedParsed.rnnoiseStrength - 1.0f) < 1e-4f);
+    assert(std::fabs(clampedParsed.legacyGateThreshold - 0.005f) < 1e-4f);
+
+    const std::wstring highGateLowStrIni = L"[Settings]\r\n"
+                                           L"rnnoise_strength=-0.3\r\n"
+                                           L"noise_gate_threshold=0.500\r\n";
+    nomi::AppConfig highLowParsed = nomi::parseAppConfigIni(highGateLowStrIni);
+    assert(std::fabs(highLowParsed.rnnoiseStrength - 0.0f) < 1e-4f);
+    assert(std::fabs(highLowParsed.legacyGateThreshold - 0.080f) < 1e-4f);
+
+    const std::wstring malformedIni = L"[Settings]\r\n"
+                                      L"rnnoise_strength=abc\r\n"
+                                      L"noise_gate_threshold=0.02xyz\r\n";
+    nomi::AppConfig malformedParsed = nomi::parseAppConfigIni(malformedIni);
+    assert(std::fabs(malformedParsed.rnnoiseStrength - 1.0f) < 1e-4f);
+    assert(std::fabs(malformedParsed.legacyGateThreshold - 0.015f) < 1e-4f);
+
+    std::printf("[PASS] noiseStrengthAndGateThresholdPersistence\n");
+}
+
 } // namespace
 
 int main() {
@@ -766,6 +835,7 @@ int main() {
     testSerializeSanitizesNewlinesAndClampsGains();
     testMuteHotkeyParsingAndFormatting();
     testNoiseSuppressionConfigAndLegacyMigration();
+    testNoiseStrengthAndGateThresholdPersistence();
     testWearOsCharacteristicsAndUsbTargetResolution();
 #ifdef _WIN32
     testWin32SaveAndLoadAppConfig();

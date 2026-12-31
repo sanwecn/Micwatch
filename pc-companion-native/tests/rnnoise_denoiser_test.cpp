@@ -725,6 +725,142 @@ void testRealTimeCpuOverhead() {
     std::printf("[PASS] Real-time CPU overhead check\n");
 }
 
+void testRnnoiseWetDryBlendingAndCustomGateThreshold() {
+    constexpr size_t kFrameSize = 480;
+    constexpr size_t kTotalFrames = 100;
+
+    // 1. Time-aligned dry signal at strength = 0.0f and zero allocations at partial strength (48 kHz + 16 kHz)
+    {
+        nomi::RnnoiseDenoiser denoiser;
+        assert(denoiser.isReady());
+
+        std::vector<int16_t> tone48k(kFrameSize * 10, 0);
+        for (size_t i = 0; i < tone48k.size(); ++i) {
+            float s = 0.30f * std::sin(2.0f * kPi * 440.0f * static_cast<float>(i) / 48000.0f);
+            tone48k[i] = static_cast<int16_t>(s * 32767.0f);
+        }
+
+        int16_t frame16k[320]{};
+        for (size_t i = 0; i < 320; ++i) {
+            float s = 0.25f * std::sin(2.0f * kPi * 300.0f * static_cast<float>(i) / 16000.0f);
+            frame16k[i] = static_cast<int16_t>(s * 32767.0f);
+        }
+
+        float out[960]{};
+        uint32_t outRate = 0;
+
+        g_allocCount.store(0, std::memory_order_relaxed);
+        g_trackAllocs.store(true, std::memory_order_release);
+
+        // At strength = 0.0f, output frame f must match dry input frame (f - 1) exact to 1e-6f (1-frame RNNoise delay)
+        for (size_t f = 0; f < 10; ++f) {
+            size_t n = denoiser.processPcm16(tone48k.data() + f * kFrameSize, kFrameSize, 48000, out, kFrameSize,
+                                             outRate, 0.0f);
+            assert(n == kFrameSize);
+            assert(outRate == 48000);
+            if (f >= 1) {
+                const int16_t* prevIn = tone48k.data() + (f - 1) * kFrameSize;
+                for (size_t i = 0; i < kFrameSize; ++i) {
+                    const float expected = static_cast<float>(prevIn[i]) / 32768.0f;
+                    assert(std::fabs(out[i] - expected) < 1e-6f);
+                }
+            }
+        }
+
+        // Partial strength (0.5f) on 16 kHz wireless fast path and odd chunks must remain zero-allocation
+        denoiser.reset();
+        for (int f = 0; f < 10; ++f) {
+            size_t n = denoiser.processPcm16(frame16k, 320, 16000, out, 960, outRate, 0.5f);
+            assert(n == 960);
+            assert(outRate == 48000);
+        }
+        int16_t odd[200]{};
+        for (int f = 0; f < 6; ++f) {
+            denoiser.processPcm16(odd, 200, 48000, out, 960, outRate, 0.35f);
+        }
+
+        g_trackAllocs.store(false, std::memory_order_release);
+        assert(g_allocCount.load(std::memory_order_relaxed) == 0);
+    }
+
+    // 2. Monotonic noise attenuation across strength = 0.0f, 0.5f, 1.0f
+    {
+        SimpleRng rng;
+        std::vector<int16_t> noisePcm(kTotalFrames * kFrameSize, 0);
+        float lp = 0.0f;
+        for (size_t n = 0; n < noisePcm.size(); ++n) {
+            const float white = rng.nextUniform();
+            lp = 0.72f * lp + 0.28f * white;
+            const float t = static_cast<float>(n) / 48000.0f;
+            const float fan = 0.03f * std::sin(2.0f * kPi * 120.0f * t) + 0.06f * lp + 0.025f * white;
+            noisePcm[n] = static_cast<int16_t>(std::clamp(fan, -0.98f, 0.98f) * 32767.0f);
+        }
+
+        auto measureNoiseRms = [&](float strength) -> float {
+            nomi::RnnoiseDenoiser denoiser;
+            nomi::AudioRingBuffer primaryRing;
+            nomi::AudioRingBuffer monitorRing;
+            float scratch[2048]{};
+            float gateGain = 1.0f;
+            std::vector<float> tail;
+            tail.reserve((kTotalFrames - 20) * kFrameSize);
+            for (size_t f = 0; f < kTotalFrames; ++f) {
+                float lvl = 0.0f;
+                nomi::processAndTeeWatchMicPcm(noisePcm.data() + f * kFrameSize, kFrameSize, 48000, false, 1.0f,
+                                               nomi::NoiseSuppressionMode::Rnnoise, gateGain, scratch, primaryRing,
+                                               monitorRing, false, lvl, nomi::BufferPreset::Balanced, true, &denoiser,
+                                               nullptr, nullptr, nullptr, strength, 0.015f);
+                if (f >= 20) {
+                    for (size_t i = 0; i < kFrameSize; ++i) {
+                        tail.push_back(primaryRing.peekAt(i));
+                    }
+                }
+                primaryRing.clear();
+            }
+            return computeRms(tail.data(), tail.size());
+        };
+
+        const float rmsDry = measureNoiseRms(0.0f);
+        const float rmsHalf = measureNoiseRms(0.5f);
+        const float rmsFull = measureNoiseRms(1.0f);
+        assert(rmsFull < rmsHalf);
+        assert(rmsHalf < rmsDry);
+    }
+
+    // 3. Custom LegacyGate RMS threshold controls gate opening/closing
+    {
+        // Tone with RMS ~ 0.030 (amplitude 0.0424)
+        int16_t midTone[480]{};
+        for (size_t i = 0; i < 480; ++i) {
+            float s = 0.0424f * std::sin(2.0f * kPi * 400.0f * static_cast<float>(i) / 48000.0f);
+            midTone[i] = static_cast<int16_t>(s * 32767.0f);
+        }
+
+        auto runGateFrames = [&](float threshold) -> float {
+            nomi::AudioRingBuffer primaryRing;
+            nomi::AudioRingBuffer monitorRing;
+            float scratch[2048]{};
+            float gateGain = 1.0f;
+            float lvl = 0.0f;
+            for (int f = 0; f < 40; ++f) {
+                nomi::processAndTeeWatchMicPcm(midTone, 480, 48000, false, 1.0f, nomi::NoiseSuppressionMode::LegacyGate,
+                                               gateGain, scratch, primaryRing, monitorRing, false, lvl,
+                                               nomi::BufferPreset::Balanced, true, nullptr, nullptr, nullptr, nullptr,
+                                               1.0f, threshold);
+                primaryRing.clear();
+            }
+            return gateGain;
+        };
+
+        // 0.030 RMS > 0.015 threshold => gate stays open (1.0f)
+        assert(runGateFrames(0.015f) > 0.99f);
+        // 0.030 RMS < 0.060 threshold => gate closes toward attenuation floor (0.08f)
+        assert(runGateFrames(0.060f) < 0.15f);
+    }
+
+    std::printf("[PASS] RNNoise wet/dry blending, time alignment, and custom LegacyGate thresholds\n");
+}
+
 } // namespace
 
 int main() {
@@ -732,6 +868,7 @@ int main() {
     testUpsampler3xSpectrumAndThd();
     testUpsampler3xBitExactRingBufferAndReset();
     testSpeechPlusNoiseAndClicksAttenuation();
+    testRnnoiseWetDryBlendingAndCustomGateThreshold();
     testSteadyStateRingBufferZeroDrops();
     testDeterministicOutput();
     testSilenceToSpeechTransition();

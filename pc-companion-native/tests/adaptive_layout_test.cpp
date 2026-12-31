@@ -37,13 +37,15 @@ void verifyLayoutGeometry(nomi::ModePref mode, bool duplexActive,
                           const nomi::SetupBannerState& banner = nomi::SetupBannerState{},
                           bool localMonitorEnabled = false, bool wifiPaired = true, bool showWifiMismatch = false,
                           bool showTelemetry = false,
-                          const nomi::LayoutWidthHints& widthHints = nomi::LayoutWidthHints{}) {
+                          const nomi::LayoutWidthHints& widthHints = nomi::LayoutWidthHints{},
+                          nomi::NoiseSuppressionMode noiseSuppression = nomi::NoiseSuppressionMode::Off) {
     const nomi::WindowLayout lo =
         nomi::computeWindowLayout(mode, duplexActive, banner, localMonitorEnabled, wifiPaired, showWifiMismatch,
-                                  nomi::SensorPanelConfig{}, showTelemetry, widthHints);
+                                  nomi::SensorPanelConfig{}, showTelemetry, widthHints, noiseSuppression);
     assert(lo.clientWidth == nomi::kClientWidth);
     assert(lo.clientHeight > lo.headerHeight);
     assert(lo.showTelemetry == showTelemetry);
+    assert(lo.showNoiseLevel == (noiseSuppression != nomi::NoiseSuppressionMode::Off));
 
     auto visualCombo = [](const nomi::UiRect& r) { return nomi::UiRect{r.x, r.y, r.w, nomi::kComboVisualHeight}; };
 
@@ -153,6 +155,11 @@ void verifyLayoutGeometry(nomi::ModePref mode, bool duplexActive,
     if (lo.showLoopDevice) {
         visible.push_back({"lblLoop", lo.lblLoop});
         visible.push_back({"cbLoop", visualCombo(lo.cbLoop)});
+    }
+    if (lo.showNoiseLevel) {
+        visible.push_back({"lblNoiseLevel", lo.lblNoiseLevel});
+        visible.push_back({"slNoiseLevel", lo.slNoiseLevel});
+        visible.push_back({"lblNoiseLevelVal", lo.lblNoiseLevelVal});
     }
     if (lo.showSpeaker) {
         visible.push_back({"lblSpk", lo.lblSpk});
@@ -1058,6 +1065,50 @@ void testDynamicTextMeasurementWidthHints() {
     std::printf("[PASS] Dynamic text-measurement width hints, button sizing, and duplex checkbox wrapping\n");
 }
 
+void testNoiseLevelSliderConditionalLayout() {
+    using namespace nomi;
+
+    for (ModePref m : {ModePref::Auto, ModePref::Usb, ModePref::Wifi, ModePref::WifiMic, ModePref::Bluetooth}) {
+        const WindowLayout loOff = computeWindowLayout(m, false);
+        const WindowLayout loRnn =
+            computeWindowLayout(m, false, SetupBannerState{}, false, true, false, SensorPanelConfig{}, false,
+                                LayoutWidthHints{}, NoiseSuppressionMode::Rnnoise);
+        const WindowLayout loGate =
+            computeWindowLayout(m, false, SetupBannerState{}, false, true, false, SensorPanelConfig{}, false,
+                                LayoutWidthHints{}, NoiseSuppressionMode::LegacyGate);
+        assert(!loOff.showNoiseLevel);
+        assert(loOff.slNoiseLevel.w == 0 && loOff.slNoiseLevel.h == 0);
+        assert(loRnn.showNoiseLevel && loGate.showNoiseLevel);
+        assert(loRnn.clientHeight == loOff.clientHeight + 30);
+        assert(loGate.clientHeight == loOff.clientHeight + 30);
+        assert(loRnn.slNoiseLevel.y > loRnn.cbNoiseSupp.y);
+        assert(loRnn.slMic.y > loRnn.slNoiseLevel.y);
+        verifyLayoutGeometry(m, true, SetupBannerState{}, true, true, false, true, LayoutWidthHints{},
+                             NoiseSuppressionMode::Rnnoise);
+        verifyLayoutGeometry(m, false, SetupBannerState{}, true, true, false, false, LayoutWidthHints{},
+                             NoiseSuppressionMode::LegacyGate);
+
+        verifyLayoutGeometry(m, false, SetupBannerState{}, false, true, false, false, LayoutWidthHints{},
+                             NoiseSuppressionMode::Off);
+        verifyLayoutGeometry(m, false, SetupBannerState{}, false, true, false, false, LayoutWidthHints{},
+                             NoiseSuppressionMode::Rnnoise);
+        verifyLayoutGeometry(m, false, SetupBannerState{}, false, true, false, false, LayoutWidthHints{},
+                             NoiseSuppressionMode::LegacyGate);
+    }
+
+    const SetupBannerState bBoth = computeSetupBannerState(ModePref::Usb, false, true, false);
+    const WindowLayout loWithNoise =
+        computeWindowLayout(ModePref::Usb, false, bBoth, false, true, false, SensorPanelConfig{}, false,
+                            LayoutWidthHints{}, NoiseSuppressionMode::Rnnoise);
+    assert(shouldDefaultBannerCollapsed(ModePref::Usb, false, bBoth, loWithNoise.clientHeight - 1, false, true, false,
+                                        SensorPanelConfig{}, false, LayoutWidthHints{}, NoiseSuppressionMode::Rnnoise));
+    assert(!shouldDefaultBannerCollapsed(ModePref::Usb, false, bBoth, loWithNoise.clientHeight, false, true, false,
+                                         SensorPanelConfig{}, false, LayoutWidthHints{},
+                                         NoiseSuppressionMode::Rnnoise));
+
+    std::printf("[PASS] Conditional noise level slider layout and banner collapse\n");
+}
+
 } // namespace
 
 int main() {
@@ -1074,6 +1125,7 @@ int main() {
     testSensorTelemetryAdaptiveLayout();
     testPausedStatusCopyAndFiveButtonBar();
     testDynamicTextMeasurementWidthHints();
+    testNoiseLevelSliderConditionalLayout();
     std::printf("ALL ADAPTIVE LAYOUT TESTS PASSED\n");
     return 0;
 }

@@ -31,6 +31,18 @@
 
 namespace nomi {
 
+constexpr int kRnnoiseStrengthSliderMin = 0;
+constexpr int kRnnoiseStrengthSliderMax = 100;
+constexpr float kRnnoiseStrengthMin = 0.0f;
+constexpr float kRnnoiseStrengthMax = 1.0f;
+constexpr float kRnnoiseStrengthDefault = 1.0f;
+
+constexpr int kLegacyGateSliderMin = 5;
+constexpr int kLegacyGateSliderMax = 80;
+constexpr float kLegacyGateThresholdMin = 0.005f;
+constexpr float kLegacyGateThresholdMax = 0.080f;
+constexpr float kLegacyGateThresholdDefault = 0.015f;
+
 constexpr int kMicSliderMin = 5;
 constexpr int kMicSliderMax = 40;
 constexpr float kMicGainMin = 0.5f;
@@ -73,6 +85,8 @@ struct AppConfig {
     float micGain = 1.0f;
     float speakerGain = 1.0f;
     NoiseSuppressionMode noiseSuppression = NoiseSuppressionMode::Off;
+    float rnnoiseStrength = kRnnoiseStrengthDefault;
+    float legacyGateThreshold = kLegacyGateThresholdDefault;
     bool echoInterlock = true;
     bool trayNoticeShown = false;
     bool flashOnDisconnect = true;
@@ -281,6 +295,43 @@ inline float parseFloatClamped(const std::wstring& raw, float defaultVal, float 
         ++endPtr;
     }
     return std::clamp(v, minVal, maxVal);
+}
+
+inline int rnnoiseStrengthToSliderPos(float strength) {
+    float clamped = std::isfinite(strength) ? std::clamp(strength, kRnnoiseStrengthMin, kRnnoiseStrengthMax)
+                                            : kRnnoiseStrengthDefault;
+    return std::clamp(static_cast<int>(std::lround(clamped * 100.0f)), kRnnoiseStrengthSliderMin,
+                      kRnnoiseStrengthSliderMax);
+}
+
+inline float sliderPosToRnnoiseStrength(int pos) {
+    return static_cast<float>(std::clamp(pos, kRnnoiseStrengthSliderMin, kRnnoiseStrengthSliderMax)) / 100.0f;
+}
+
+inline int legacyGateThresholdToSliderPos(float threshold) {
+    float clamped = std::isfinite(threshold) ? std::clamp(threshold, kLegacyGateThresholdMin, kLegacyGateThresholdMax)
+                                             : kLegacyGateThresholdDefault;
+    return std::clamp(static_cast<int>(std::lround(clamped * 1000.0f)), kLegacyGateSliderMin, kLegacyGateSliderMax);
+}
+
+inline float sliderPosToLegacyGateThreshold(int pos) {
+    return static_cast<float>(std::clamp(pos, kLegacyGateSliderMin, kLegacyGateSliderMax)) / 1000.0f;
+}
+
+inline std::wstring formatRnnoiseStrengthValue(float strength) {
+    float clamped = std::isfinite(strength) ? std::clamp(strength, kRnnoiseStrengthMin, kRnnoiseStrengthMax)
+                                            : kRnnoiseStrengthDefault;
+    wchar_t buf[32]{};
+    std::swprintf(buf, std::size(buf), L"%.2f", clamped);
+    return std::wstring(buf);
+}
+
+inline std::wstring formatLegacyGateThresholdValue(float threshold) {
+    float clamped = std::isfinite(threshold) ? std::clamp(threshold, kLegacyGateThresholdMin, kLegacyGateThresholdMax)
+                                             : kLegacyGateThresholdDefault;
+    wchar_t buf[32]{};
+    std::swprintf(buf, std::size(buf), L"%.3f", clamped);
+    return std::wstring(buf);
 }
 
 inline int micGainToSliderPos(float gain) {
@@ -825,6 +876,8 @@ inline std::wstring serializeAppConfigIni(const AppConfig& cfg) {
     appendLine(L"mic_gain", formatGainValue(std::clamp(cfg.micGain, kMicGainMin, kMicGainMax)));
     appendLine(L"speaker_gain", formatGainValue(std::clamp(cfg.speakerGain, kSpkGainMin, kSpkGainMax)));
     appendLine(L"noise_suppression", noiseSuppressionModeToString(cfg.noiseSuppression));
+    appendLine(L"rnnoise_strength", formatRnnoiseStrengthValue(cfg.rnnoiseStrength));
+    appendLine(L"noise_gate_threshold", formatLegacyGateThresholdValue(cfg.legacyGateThreshold));
     appendLine(L"noise_gate", (cfg.noiseSuppression == NoiseSuppressionMode::LegacyGate) ? L"1" : L"0");
     appendLine(L"echo_interlock", cfg.echoInterlock ? L"1" : L"0");
     appendLine(L"tray_notice_shown", cfg.trayNoticeShown ? L"1" : L"0");
@@ -914,6 +967,12 @@ inline AppConfig parseAppConfigIni(const std::wstring& content) {
         } else if (detail::equalsInsensitive(key, L"noise_suppression")) {
             hasNoiseSuppressionKey = true;
             cfg.noiseSuppression = parseNoiseSuppressionMode(val);
+        } else if (detail::equalsInsensitive(key, L"rnnoise_strength")) {
+            cfg.rnnoiseStrength =
+                parseFloatClamped(val, kRnnoiseStrengthDefault, kRnnoiseStrengthMin, kRnnoiseStrengthMax);
+        } else if (detail::equalsInsensitive(key, L"noise_gate_threshold")) {
+            cfg.legacyGateThreshold =
+                parseFloatClamped(val, kLegacyGateThresholdDefault, kLegacyGateThresholdMin, kLegacyGateThresholdMax);
         } else if (detail::equalsInsensitive(key, L"noise_gate")) {
             bool parsedGate = false;
             if (parseBoolStrict(val, parsedGate)) {

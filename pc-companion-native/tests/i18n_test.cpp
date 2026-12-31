@@ -237,6 +237,16 @@ void testDualLanguageFormatters() {
         assert(enInstallSt.detail.find(L"Installing app on USB watch") != std::wstring::npos);
     }
 
+    // Noise suppression strength & gate threshold localized labels
+    assert(std::wstring(nomi::tr(nomi::StrId::LblNoiseStrength, nomi::ResolvedLanguage::English)) == L"Strength:");
+    assert(std::wstring(nomi::tr(nomi::StrId::LblNoiseStrength, nomi::ResolvedLanguage::Chinese)) == L"降噪强度:");
+    assert(std::wstring(nomi::tr(nomi::StrId::LblGateThreshold, nomi::ResolvedLanguage::English)) == L"Threshold:");
+    assert(std::wstring(nomi::tr(nomi::StrId::LblGateThreshold, nomi::ResolvedLanguage::Chinese)) == L"门限阈值:");
+    assert(std::wstring(nomi::noiseLevelLabel(nomi::NoiseSuppressionMode::Rnnoise, nomi::ResolvedLanguage::English)) ==
+           L"Strength:");
+    assert(std::wstring(nomi::noiseLevelLabel(nomi::NoiseSuppressionMode::LegacyGate,
+                                              nomi::ResolvedLanguage::Chinese)) == L"门限阈值:");
+
     // loopDeviceLabel, outputPausedPlaceholder, formatWifiPairStatusLabel, WifiKeyConfirmState, resolveStatusFooter
     assert(std::wstring(nomi::loopDeviceLabel(true, nomi::ResolvedLanguage::English)) == L"PC Loopback:");
     assert(std::wstring(nomi::loopDeviceLabel(false, nomi::ResolvedLanguage::English)) == L"Monitor Out:");

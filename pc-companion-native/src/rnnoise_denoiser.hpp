@@ -3,6 +3,7 @@
 #include "../third_party/rnnoise/include/rnnoise.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -117,6 +118,7 @@ public:
         }
         upsampler3x_.reset();
         stagedCount_ = 0;
+        std::memset(prevDryFrame_, 0, sizeof(prevDryFrame_));
     }
 
     /**
@@ -124,10 +126,13 @@ public:
      * Returns the number of output samples written to outNormalized (up to maxOut), and sets
      * outRate to the output sample rate (48000 when denoised, or srcRate if unsupported rate).
      *
+     * strength in [0.0f, 1.0f] blends the 1-frame-aligned dry signal (matching RNNoise's
+     * 480-sample overlap-add synthesis delay) with the denoised output.
+     *
      * Zero heap allocations in all code paths.
      */
     size_t processPcm16(const int16_t* pcm, size_t samples, uint32_t srcRate, float* outNormalized, size_t maxOut,
-                        uint32_t& outRate) {
+                        uint32_t& outRate, float strength = 1.0f) {
         if (!pcm || !outNormalized || samples == 0 || maxOut == 0) {
             outRate = srcRate;
             return 0;
@@ -145,16 +150,14 @@ public:
         }
 
         outRate = kTargetRate;
+        const float wetGain = std::isfinite(strength) ? std::clamp(strength, 0.0f, 1.0f) : 1.0f;
 
         // Fast path 1: 48 kHz USB 10 ms frame (exact 480 samples, zero extra buffering)
         if (srcRate == kTargetRate && samples == kFrameSize && stagedCount_ == 0 && maxOut >= kFrameSize) {
             for (size_t i = 0; i < kFrameSize; ++i) {
-                frameScratch_[i] = static_cast<float>(pcm[i]);
+                dryFrameScratch_[i] = static_cast<float>(pcm[i]);
             }
-            rnnoise_process_frame(state_, frameScratch_, frameScratch_);
-            for (size_t i = 0; i < kFrameSize; ++i) {
-                outNormalized[i] = frameScratch_[i] * kInv32768;
-            }
+            processDryScratchBlended(outNormalized, kFrameSize, wetGain);
             return kFrameSize;
         }
 
@@ -164,11 +167,8 @@ public:
                 in16kScratch_[i] = static_cast<float>(pcm[i]);
             }
             upsampler3x_.process(in16kScratch_, 320, up48kScratch_);
-            rnnoise_process_frame(state_, up48kScratch_, up48kScratch_);
-            rnnoise_process_frame(state_, up48kScratch_ + kFrameSize, up48kScratch_ + kFrameSize);
-            for (size_t i = 0; i < 2 * kFrameSize; ++i) {
-                outNormalized[i] = up48kScratch_[i] * kInv32768;
-            }
+            processFrameBlended(up48kScratch_, outNormalized, kFrameSize, wetGain);
+            processFrameBlended(up48kScratch_ + kFrameSize, outNormalized + kFrameSize, kFrameSize, wetGain);
             return 2 * kFrameSize;
         }
 
@@ -200,12 +200,9 @@ public:
             pos += take;
 
             if (stagedCount_ == kFrameSize) {
-                rnnoise_process_frame(state_, frameScratch_, stageBuf_);
                 stagedCount_ = 0;
                 const size_t toCopy = std::min(kFrameSize, maxOut - outWritten);
-                for (size_t i = 0; i < toCopy; ++i) {
-                    outNormalized[outWritten + i] = frameScratch_[i] * kInv32768;
-                }
+                processFrameBlended(stageBuf_, outNormalized + outWritten, toCopy, wetGain);
                 outWritten += toCopy;
             }
         }
@@ -213,12 +210,35 @@ public:
     }
 
 private:
+    void processFrameBlended(const float* inFrame, float* outNormalized, size_t toCopy, float wetGain) {
+        std::memcpy(dryFrameScratch_, inFrame, kFrameSize * sizeof(float));
+        processDryScratchBlended(outNormalized, toCopy, wetGain);
+    }
+
+    void processDryScratchBlended(float* outNormalized, size_t toCopy, float wetGain) {
+        constexpr float kInv32768 = 1.0f / 32768.0f;
+        rnnoise_process_frame(state_, frameScratch_, dryFrameScratch_);
+        if (wetGain >= 0.9999f) {
+            for (size_t i = 0; i < toCopy; ++i) {
+                outNormalized[i] = frameScratch_[i] * kInv32768;
+            }
+        } else {
+            const float dryGain = 1.0f - wetGain;
+            for (size_t i = 0; i < toCopy; ++i) {
+                outNormalized[i] = (prevDryFrame_[i] * dryGain + frameScratch_[i] * wetGain) * kInv32768;
+            }
+        }
+        std::memcpy(prevDryFrame_, dryFrameScratch_, kFrameSize * sizeof(float));
+    }
+
     DenoiseState* state_ = nullptr;
     Upsampler3x upsampler3x_;
     float in16kScratch_[kMaxUpsampleIn]{};
     float up48kScratch_[kMaxUpsampleIn * 3]{};
     float stageBuf_[kFrameSize]{};
     float frameScratch_[kFrameSize]{};
+    float dryFrameScratch_[kFrameSize]{};
+    float prevDryFrame_[kFrameSize]{};
     size_t stagedCount_ = 0;
 };
 
