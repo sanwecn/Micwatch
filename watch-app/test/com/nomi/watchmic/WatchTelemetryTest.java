@@ -7,6 +7,7 @@ public class WatchTelemetryTest {
 
     public static void main(String[] args) throws Exception {
         testEncodeTelemetryPayloadAndClamping();
+        testTelemetryEnumWireCodes();
         testServiceTelemetrySchedulingAndEncoding();
         testSensorCapabilitiesWirelessLightGatingAndWatchOptOut();
         testSensorCapabilityCachingPerSensorManager();
@@ -71,6 +72,52 @@ public class WatchTelemetryTest {
         TestSupport.assertEquals("no bridge error sentinel", 0xFF, clamped[18] & 0xFF);
         TestSupport.assertEquals("batteryDrop clamped low", 0, clamped[19] & 0xFF);
         TestSupport.assertEquals("micGainDeci clamped u16", 65535, readU16BE(clamped, 20));
+    }
+
+    private static void testTelemetryEnumWireCodes() throws Exception {
+        // Explicit Mode wire codes must match PC telemetry.hpp watchModeTelemetryName contract (0..4)
+        TestSupport.assertEquals("Mode.NONE wireCode", 0, Mode.NONE.wireCode);
+        TestSupport.assertEquals("Mode.USB wireCode", 1, Mode.USB.wireCode);
+        TestSupport.assertEquals("Mode.WIFI wireCode", 2, Mode.WIFI.wireCode);
+        TestSupport.assertEquals("Mode.WIFI_MIC wireCode", 3, Mode.WIFI_MIC.wireCode);
+        TestSupport.assertEquals("Mode.BLUETOOTH wireCode", 4, Mode.BLUETOOTH.wireCode);
+
+        // Explicit BridgeError wire codes must match PC telemetry.hpp watchBridgeErrorName contract (0..4)
+        TestSupport.assertEquals("BridgeError.MIC_PERMISSION_DENIED wireCode", 0, BridgeError.MIC_PERMISSION_DENIED.wireCode);
+        TestSupport.assertEquals("BridgeError.BLUETOOTH_UNAVAILABLE wireCode", 1, BridgeError.BLUETOOTH_UNAVAILABLE.wireCode);
+        TestSupport.assertEquals("BridgeError.BLUETOOTH_DISABLED wireCode", 2, BridgeError.BLUETOOTH_DISABLED.wireCode);
+        TestSupport.assertEquals("BridgeError.AUDIO_INIT_FAILED wireCode", 3, BridgeError.AUDIO_INIT_FAILED.wireCode);
+        TestSupport.assertEquals("BridgeError.NETWORK_BIND_FAILED wireCode", 4, BridgeError.NETWORK_BIND_FAILED.wireCode);
+
+        // Verify AudioBridgeService encodes wireCode bytes identically to the legacy wire contract
+        AudioBridgeService svc = new AudioBridgeService();
+        try {
+            java.lang.reflect.Method notifyError =
+                    AudioBridgeService.class.getDeclaredMethod("notifyBridgeError", BridgeError.class, boolean.class);
+            notifyError.setAccessible(true);
+
+            byte[] pkt = new byte[Protocol.TELEMETRY_PAYLOAD_LEN];
+            for (Mode mode : Mode.values()) {
+                svc.encodeSessionTelemetry(
+                        pkt, 0, mode, false, false, false, false,
+                        80, 80, 16000, 1000L, 0, 0, 100L, 0L, 0);
+                TestSupport.assertEquals("encoded mode wire byte for " + mode.name(), mode.wireCode, pkt[1] & 0xFF);
+            }
+            svc.encodeSessionTelemetry(
+                    pkt, 0, null, false, false, false, false,
+                    80, 80, 16000, 1000L, 0, 0, 100L, 0L, 0);
+            TestSupport.assertEquals("null mode encodes Mode.NONE wireCode (0)", 0, pkt[1] & 0xFF);
+
+            for (BridgeError err : BridgeError.values()) {
+                notifyError.invoke(svc, err, err.defaultRecoverable);
+                svc.encodeSessionTelemetry(
+                        pkt, 0, Mode.USB, false, false, false, false,
+                        80, 80, 16000, 1000L, 0, 0, 100L, 0L, 0);
+                TestSupport.assertEquals("encoded bridge error wire byte for " + err.name(), err.wireCode, pkt[18] & 0xFF);
+            }
+        } finally {
+            svc.onDestroy();
+        }
     }
 
     private static void testServiceTelemetrySchedulingAndEncoding() {

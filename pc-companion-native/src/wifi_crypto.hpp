@@ -765,6 +765,18 @@ inline bool pbkdf2HmacSha256(const uint8_t* password, size_t passLen, const uint
 #endif
 }
 
+inline constexpr char WIFI_HS_LABEL_W2P[] = "NOMI_HS_W2P_V1";
+inline constexpr char WIFI_HS_LABEL_P2W[] = "NOMI_HS_P2W_V1";
+inline constexpr char WIFI_HS_LABEL_PAIR[] = "NOMI_HS_PAIR_V1";
+
+inline constexpr char WIFI_INFO_W2P_KEY[] = "nomi-wifi-aes256gcm-w2p-key-v1";
+inline constexpr char WIFI_INFO_P2W_KEY[] = "nomi-wifi-aes256gcm-p2w-key-v1";
+inline constexpr char WIFI_INFO_W2P_IV[] = "nomi-wifi-aes256gcm-w2p-iv-v1";
+inline constexpr char WIFI_INFO_P2W_IV[] = "nomi-wifi-aes256gcm-p2w-iv-v1";
+
+inline constexpr char WIFI_PAIR_CODE_SALT[] = "NomiWatchMic-WiFi-PairCode-v1";
+inline constexpr uint32_t WIFI_PAIR_CODE_ITERATIONS = 100000u;
+
 inline bool derivePskFromPairingCode(const std::string& rawCode, std::array<uint8_t, WIFI_CRYPTO_KEY_LEN>& outPsk) {
     std::string norm;
     norm.reserve(rawCode.size());
@@ -775,21 +787,21 @@ inline bool derivePskFromPairingCode(const std::string& rawCode, std::array<uint
         }
     }
     if (norm.size() < 6) return false;
-    static constexpr char kSalt[] = "NomiWatchMic-WiFi-PairCode-v1";
     bool ok = pbkdf2HmacSha256(reinterpret_cast<const uint8_t*>(norm.data()), norm.size(),
-                               reinterpret_cast<const uint8_t*>(kSalt), sizeof(kSalt) - 1, 100000u, outPsk.data(),
-                               outPsk.size());
+                               reinterpret_cast<const uint8_t*>(WIFI_PAIR_CODE_SALT), sizeof(WIFI_PAIR_CODE_SALT) - 1,
+                               WIFI_PAIR_CODE_ITERATIONS, outPsk.data(), outPsk.size());
     crypto_detail::secureZero(norm.data(), norm.size());
     return ok;
 }
 
 inline std::string buildWifiWatchHello(const std::array<uint8_t, WIFI_CRYPTO_KEY_LEN>& psk, int batteryPct,
                                        const std::array<uint8_t, WIFI_CRYPTO_HS_NONCE_LEN>& watchNonce) {
-    static constexpr char kLabel[] = "NOMI_HS_W2P_V1";
     uint8_t mac[32]{};
     crypto_detail::hmacSha256Parts(
         psk.data(), psk.size(),
-        {{reinterpret_cast<const uint8_t*>(kLabel), sizeof(kLabel) - 1}, {watchNonce.data(), watchNonce.size()}}, mac);
+        {{reinterpret_cast<const uint8_t*>(WIFI_HS_LABEL_W2P), sizeof(WIFI_HS_LABEL_W2P) - 1},
+         {watchNonce.data(), watchNonce.size()}},
+        mac);
     std::string msg = std::string(DISCOVER_WATCH_PREFIX) + std::to_string(batteryPct) +
                       ":16:v2:" + crypto_detail::toHex(watchNonce.data(), watchNonce.size()) + ":" +
                       crypto_detail::toHex(mac, WIFI_CRYPTO_HS_AUTH_LEN);
@@ -800,27 +812,27 @@ inline std::string buildWifiWatchHello(const std::array<uint8_t, WIFI_CRYPTO_KEY
 inline std::string buildWifiPcHello(const std::array<uint8_t, WIFI_CRYPTO_KEY_LEN>& psk, uint16_t uplinkPort,
                                     uint16_t downlinkPort, const std::array<uint8_t, WIFI_CRYPTO_HS_NONCE_LEN>& pcNonce,
                                     const std::array<uint8_t, WIFI_CRYPTO_HS_NONCE_LEN>* watchNonce = nullptr) {
-    static constexpr char kLabelP2W[] = "NOMI_HS_P2W_V1";
-    static constexpr char kLabelPair[] = "NOMI_HS_PAIR_V1";
     uint8_t portBe[2] = {static_cast<uint8_t>((uplinkPort >> 8) & 0xFFu), static_cast<uint8_t>(uplinkPort & 0xFFu)};
     uint8_t pcMac[32]{};
-    crypto_detail::hmacSha256Parts(psk.data(), psk.size(),
-                                   {{reinterpret_cast<const uint8_t*>(kLabelP2W), sizeof(kLabelP2W) - 1},
-                                    {pcNonce.data(), pcNonce.size()},
-                                    {portBe, 2}},
-                                   pcMac);
+    crypto_detail::hmacSha256Parts(
+        psk.data(), psk.size(),
+        {{reinterpret_cast<const uint8_t*>(WIFI_HS_LABEL_P2W), sizeof(WIFI_HS_LABEL_P2W) - 1},
+         {pcNonce.data(), pcNonce.size()},
+         {portBe, 2}},
+        pcMac);
     std::string msg = std::string(DISCOVER_PC_PREFIX) + std::to_string(uplinkPort) + ":" +
                       std::to_string(downlinkPort) + ":v2:" + crypto_detail::toHex(pcNonce.data(), pcNonce.size()) +
                       ":" + crypto_detail::toHex(pcMac, WIFI_CRYPTO_HS_AUTH_LEN);
     crypto_detail::secureZero(pcMac, sizeof(pcMac));
     if (watchNonce != nullptr) {
         uint8_t pairMac[32]{};
-        crypto_detail::hmacSha256Parts(psk.data(), psk.size(),
-                                       {{reinterpret_cast<const uint8_t*>(kLabelPair), sizeof(kLabelPair) - 1},
-                                        {watchNonce->data(), watchNonce->size()},
-                                        {pcNonce.data(), pcNonce.size()},
-                                        {portBe, 2}},
-                                       pairMac);
+        crypto_detail::hmacSha256Parts(
+            psk.data(), psk.size(),
+            {{reinterpret_cast<const uint8_t*>(WIFI_HS_LABEL_PAIR), sizeof(WIFI_HS_LABEL_PAIR) - 1},
+             {watchNonce->data(), watchNonce->size()},
+             {pcNonce.data(), pcNonce.size()},
+             {portBe, 2}},
+            pairMac);
         msg += ":" + crypto_detail::toHex(watchNonce->data(), watchNonce->size()) + ":" +
                crypto_detail::toHex(pairMac, WIFI_CRYPTO_HS_AUTH_LEN);
         crypto_detail::secureZero(pairMac, sizeof(pairMac));
@@ -864,11 +876,11 @@ inline WifiHelloVerifyStatus verifyWifiWatchHello(const std::string& msg,
         !crypto_detail::fromHex(parts[4], auth, sizeof(auth))) {
         return WifiHelloVerifyStatus::Malformed;
     }
-    static constexpr char kLabel[] = "NOMI_HS_W2P_V1";
     uint8_t expectedMac[32]{};
     if (!crypto_detail::hmacSha256Parts(
             psk.data(), psk.size(),
-            {{reinterpret_cast<const uint8_t*>(kLabel), sizeof(kLabel) - 1}, {nonce.data(), nonce.size()}},
+            {{reinterpret_cast<const uint8_t*>(WIFI_HS_LABEL_W2P), sizeof(WIFI_HS_LABEL_W2P) - 1},
+             {nonce.data(), nonce.size()}},
             expectedMac)) {
         return WifiHelloVerifyStatus::Malformed;
     }
@@ -1024,21 +1036,17 @@ public:
         if (!hkdfExtractSha256(salt, sizeof(salt), psk.data(), psk.size(), prk)) {
             return false;
         }
-        static constexpr char kInfoW2PKey[] = "nomi-wifi-aes256gcm-w2p-key-v1";
-        static constexpr char kInfoP2WKey[] = "nomi-wifi-aes256gcm-p2w-key-v1";
-        static constexpr char kInfoW2PIv[] = "nomi-wifi-aes256gcm-w2p-iv-v1";
-        static constexpr char kInfoP2WIv[] = "nomi-wifi-aes256gcm-p2w-iv-v1";
-
         uint8_t w2pKey[32]{};
         uint8_t p2wKey[32]{};
-        bool ok =
-            hkdfExpandSha256(prk, reinterpret_cast<const uint8_t*>(kInfoW2PKey), sizeof(kInfoW2PKey) - 1, w2pKey, 32) &&
-            hkdfExpandSha256(prk, reinterpret_cast<const uint8_t*>(kInfoP2WKey), sizeof(kInfoP2WKey) - 1, p2wKey, 32) &&
-            hkdfExpandSha256(prk, reinterpret_cast<const uint8_t*>(kInfoW2PIv), sizeof(kInfoW2PIv) - 1, w2pSalt_,
-                             WIFI_CRYPTO_SALT_LEN) &&
-            hkdfExpandSha256(prk, reinterpret_cast<const uint8_t*>(kInfoP2WIv), sizeof(kInfoP2WIv) - 1, p2wSalt_,
-                             WIFI_CRYPTO_SALT_LEN) &&
-            w2pAes_.init(w2pKey) && p2wAes_.init(p2wKey);
+        bool ok = hkdfExpandSha256(prk, reinterpret_cast<const uint8_t*>(WIFI_INFO_W2P_KEY),
+                                   sizeof(WIFI_INFO_W2P_KEY) - 1, w2pKey, 32) &&
+                  hkdfExpandSha256(prk, reinterpret_cast<const uint8_t*>(WIFI_INFO_P2W_KEY),
+                                   sizeof(WIFI_INFO_P2W_KEY) - 1, p2wKey, 32) &&
+                  hkdfExpandSha256(prk, reinterpret_cast<const uint8_t*>(WIFI_INFO_W2P_IV),
+                                   sizeof(WIFI_INFO_W2P_IV) - 1, w2pSalt_, WIFI_CRYPTO_SALT_LEN) &&
+                  hkdfExpandSha256(prk, reinterpret_cast<const uint8_t*>(WIFI_INFO_P2W_IV),
+                                   sizeof(WIFI_INFO_P2W_IV) - 1, p2wSalt_, WIFI_CRYPTO_SALT_LEN) &&
+                  w2pAes_.init(w2pKey) && p2wAes_.init(p2wKey);
 
         crypto_detail::secureZero(prk, sizeof(prk));
         crypto_detail::secureZero(w2pKey, sizeof(w2pKey));

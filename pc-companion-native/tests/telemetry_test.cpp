@@ -878,6 +878,26 @@ void testDevTelemetryOptInAndUploadStatus() {
     std::printf("[PASS] devTelemetryOptInAndUploadStatus\n");
 }
 
+void testWatchTelemetryEnumWireCodeDecoding() {
+    // Mode wire codes (watch-app Mode.java wireCode 0..4)
+    assert(std::string(nomi::watchModeTelemetryName(0)) == "none");
+    assert(std::string(nomi::watchModeTelemetryName(1)) == "usb");
+    assert(std::string(nomi::watchModeTelemetryName(2)) == "wifi");
+    assert(std::string(nomi::watchModeTelemetryName(3)) == "wifi_mic");
+    assert(std::string(nomi::watchModeTelemetryName(4)) == "bluetooth");
+    assert(std::string(nomi::watchModeTelemetryName(0xFF)) == "none");
+
+    // BridgeError wire codes (watch-app BridgeError.java wireCode 0..4, 0xFF sentinel)
+    assert(std::string(nomi::watchBridgeErrorName(0)) == "MIC_PERMISSION_DENIED");
+    assert(std::string(nomi::watchBridgeErrorName(1)) == "BLUETOOTH_UNAVAILABLE");
+    assert(std::string(nomi::watchBridgeErrorName(2)) == "BLUETOOTH_DISABLED");
+    assert(std::string(nomi::watchBridgeErrorName(3)) == "AUDIO_INIT_FAILED");
+    assert(std::string(nomi::watchBridgeErrorName(4)) == "NETWORK_BIND_FAILED");
+    assert(std::string(nomi::watchBridgeErrorName(0xFF)) == "NONE");
+
+    std::printf("[PASS] watchTelemetryEnumWireCodeDecoding\n");
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -905,6 +925,7 @@ int main(int argc, char** argv) {
     testWin32UploaderStopCancelsInFlightUpload();
 #endif
     testDevTelemetryOptInAndUploadStatus();
+    testWatchTelemetryEnumWireCodeDecoding();
     std::printf("ALL TELEMETRY TESTS PASSED\n");
     return 0;
 }

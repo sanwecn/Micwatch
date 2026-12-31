@@ -4034,7 +4034,7 @@ public class AudioBridgeService extends Service {
     private void notifyBridgeError(BridgeError error, boolean recoverable) {
         if (error != null) {
             totalBridgeErrorCount.incrementAndGet();
-            lastBridgeErrorOrdinal = error.ordinal();
+            lastBridgeErrorOrdinal = error.wireCode;
         }
         this.activeError = error;
         this.activeErrorRecoverable = recoverable;
@@ -4079,7 +4079,7 @@ public class AudioBridgeService extends Service {
             long totalFrames,
             long dtxFrames,
             int wifiRehandshakes) {
-        int modeCode = (mode != null) ? mode.ordinal() : 0;
+        int modeCode = (mode != null) ? mode.wireCode : Mode.NONE.wireCode;
         int tFlags = (isMuted ? Protocol.TELEMETRY_FLAG_MUTED : 0)
                 | (isDuplex ? Protocol.TELEMETRY_FLAG_DUPLEX : 0)
                 | (lowLatencyTrack ? Protocol.TELEMETRY_FLAG_LOW_LATENCY_TRACK : 0)

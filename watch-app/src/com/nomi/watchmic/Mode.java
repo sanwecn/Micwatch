@@ -1,18 +1,20 @@
 package com.nomi.watchmic;
 
 public enum Mode {
-    NONE("未选择", "None"),
-    USB("USB 麦克风", "USB Mic"),
-    WIFI("Wi-Fi 项链", "Wi-Fi Duplex"),
-    WIFI_MIC("Wi-Fi 纯麦", "Wi-Fi Mic"),
-    BLUETOOTH("蓝牙纯麦", "BT Mic");
+    NONE(0, "未选择", "None"),
+    USB(1, "USB 麦克风", "USB Mic"),
+    WIFI(2, "Wi-Fi 项链", "Wi-Fi Duplex"),
+    WIFI_MIC(3, "Wi-Fi 纯麦", "Wi-Fi Mic"),
+    BLUETOOTH(4, "蓝牙纯麦", "BT Mic");
 
+    public final int wireCode;
     public final String label;
     public final String waitingLabel;
     public final String labelEn;
     public final String waitingLabelEn;
 
-    Mode(String label, String labelEn) {
+    Mode(int wireCode, String label, String labelEn) {
+        this.wireCode = wireCode;
         this.label = label;
         this.waitingLabel = label + " · 等待连接";
         this.labelEn = labelEn;
