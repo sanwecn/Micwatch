@@ -1772,10 +1772,6 @@ private:
 
     bool isUsbOwned() const noexcept { return transportOwnership_.activeTransport() == ActiveTransport::Usb; }
 
-    bool isWifiOwned() const noexcept { return isWifiTransport(transportOwnership_.activeTransport()); }
-
-    bool isBtOwned() const noexcept { return transportOwnership_.activeTransport() == ActiveTransport::Bluetooth; }
-
     TransportOwnershipToken claimTransportOwnership(ActiveTransport desired) noexcept {
         return transportOwnership_.claim(desired, running_, paused_, mode_);
     }
