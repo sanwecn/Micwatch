@@ -458,13 +458,13 @@ public:
         if (monitorWakeEvent_) SetEvent(monitorWakeEvent_);
     }
 
-    void startMonitor(const std::wstring& monitorDeviceId) {
+    void startMonitor() {
         std::lock_guard<std::mutex> monLk(monitorMtx_);
         stopMonitorLocked();
         bool initialSuppressed = false;
         {
             std::lock_guard<std::mutex> lk(cfgMtx_);
-            monitorDeviceId_ = monitorDeviceId;
+            // Use the latest endpoint, even if it changed while startup was queued.
             initialSuppressed = shouldSuppressMonitorEndpoint(outputDeviceId_, monitorDeviceId_);
         }
         monitorRing_.clear();

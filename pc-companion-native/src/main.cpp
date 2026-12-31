@@ -2417,7 +2417,7 @@ void applyAdaptiveLayout(AppState& app, bool force = false, const RECT* dpiSugge
     }
 
     if (app.lblLoop) {
-        SetWindowTextW(app.lblLoop, nomi::tr(nomi::StrId::LblLoopbackSource));
+        SetWindowTextW(app.lblLoop, nomi::loopDeviceLabel(true));
     }
 
     // Move keyboard focus to active mode radio before hiding any focused control
@@ -4357,7 +4357,7 @@ void createUiControls(HWND hwnd, AppState& app) {
     app.lblOut = mkLabel(nomi::tr(nomi::StrId::LblOutputDevice));
     app.cbOut = mkCombo(ID_COMBO_OUT);
 
-    app.lblLoop = mkLabel(nomi::tr(nomi::StrId::LblLoopbackSource));
+    app.lblLoop = mkLabel(nomi::loopDeviceLabel(true));
     app.cbLoop = mkCombo(ID_COMBO_LOOP);
 
     app.lblBufferPreset = mkLabel(nomi::tr(nomi::StrId::LblBufferPreset));
@@ -4409,7 +4409,7 @@ void createUiControls(HWND hwnd, AppState& app) {
     app.lblSpkVal = mkLabel(spkBuf);
 
     // Local monitor output selector and independent monitor volume slider (0%..100%)
-    app.lblMonitorDev = mkLabel(nomi::tr(nomi::StrId::LblMonitorOutput));
+    app.lblMonitorDev = mkLabel(nomi::loopDeviceLabel(false));
     app.cbMonitorDev = mkCombo(ID_COMBO_MONITOR);
 
     int monPos = nomi::monitorGainToSliderPos(app.config.monitorGain);
@@ -5867,7 +5867,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         case ID_CHK_MONITOR:
             if (code == BN_CLICKED) {
                 bool en = (SendMessageW(app->chkMonitor, BM_GETCHECK, 0, 0) == BST_CHECKED);
-                app->engine.setLocalMonitor(en, app->activeMonitorDeviceId);
+                app->engine.setLocalMonitor(en);
                 applyAdaptiveLayout(*app);
                 syncUiFromStatus(*app, true);
             }

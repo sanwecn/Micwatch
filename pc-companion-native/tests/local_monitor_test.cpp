@@ -475,8 +475,8 @@ void testMonitorGainScalingWithoutAlteringPrimaryRing() {
         pcm[i] = static_cast<int16_t>(s * 32767.0f);
     }
 
-    nomi::processAndTeeWatchMicPcm(pcm, 480, 48000, false, 4.0f, false, gateGain, scratch, primaryRing, monitorRing,
-                                   true, micLevel);
+    nomi::processAndTeeWatchMicPcm(pcm, 480, 48000, false, 4.0f, nomi::NoiseSuppressionMode::Off, gateGain, scratch,
+                                   primaryRing, monitorRing, true, micLevel);
     assert(primaryRing.available() == 480);
     assert(monitorRing.available() == 480);
 

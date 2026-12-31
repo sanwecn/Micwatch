@@ -1105,32 +1105,12 @@ public:
         audio_.setLoopbackDevice(devId);
     }
 
-    void setMonitorDevice(const std::wstring& devId) {
-        {
-            std::lock_guard<std::mutex> lk(cfgMtx_);
-            monitorDeviceId_ = devId;
-        }
-        audio_.setMonitorDevice(devId);
-    }
+    void setMonitorDevice(const std::wstring& devId) { audio_.setMonitorDevice(devId); }
 
     void setLocalMonitor(bool enabled) {
-        std::wstring monId;
-        {
-            std::lock_guard<std::mutex> lk(cfgMtx_);
-            monId = monitorDeviceId_;
-        }
-        setLocalMonitor(enabled, monId);
-    }
-
-    void setLocalMonitor(bool enabled, const std::wstring& monitorDeviceId) {
-        {
-            std::lock_guard<std::mutex> lk(cfgMtx_);
-            monitorDeviceId_ = monitorDeviceId;
-        }
         ensureControlWorkerStarted();
-        controlWorker_.enqueueCoalesced(kCoalesceLocalMonitor, [this, enabled, monitorDeviceId]() {
-            applyLocalMonitorOnWorker(enabled, monitorDeviceId);
-        });
+        controlWorker_.enqueueCoalesced(kCoalesceLocalMonitor,
+                                        [this, enabled]() { applyLocalMonitorOnWorker(enabled); });
     }
 
     void setUsbTargetSerial(const std::string& serial) {
@@ -1682,7 +1662,7 @@ private:
         }
     }
 
-    void applyLocalMonitorOnWorker(bool enabled, const std::wstring& monitorDeviceId) {
+    void applyLocalMonitorOnWorker(bool enabled) {
         std::lock_guard<std::mutex> opLk(monitorOpMtx_);
         if (!enabled) {
             if (!localMonitorEnabled_.load(std::memory_order_acquire) && !audio_.isMonitorRunning()) {
@@ -1711,7 +1691,7 @@ private:
             sendWifiHeartbeat();
             lastDownlinkSentMs_.store(GetTickCount64(), std::memory_order_relaxed);
         }
-        audio_.startMonitor(monitorDeviceId);
+        audio_.startMonitor();
         notifyStateChanged();
     }
 
@@ -4627,7 +4607,6 @@ private:
 
     std::mutex cfgMtx_;
     std::wstring loopbackDeviceId_;
-    std::wstring monitorDeviceId_;
     uint64_t btAddr_ = 0;
     std::wstring btMacStr_;
     int btCachedChannel_ = 0;

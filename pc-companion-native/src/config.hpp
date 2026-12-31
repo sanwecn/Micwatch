@@ -877,6 +877,7 @@ inline AppConfig parseAppConfigIni(const std::wstring& content) {
     }
 
     bool inSettings = false;
+    bool hasMonitorDeviceKey = false;
     bool hasNoiseSuppressionKey = false;
     bool hasValidLegacyGate = false;
     bool legacyGateValue = false;
@@ -925,6 +926,7 @@ inline AppConfig parseAppConfigIni(const std::wstring& content) {
         } else if (detail::equalsInsensitive(key, L"loopback_device_id")) {
             cfg.loopbackDeviceId = val;
         } else if (detail::equalsInsensitive(key, L"monitor_device_id")) {
+            hasMonitorDeviceKey = true;
             cfg.monitorDeviceId = val;
         } else if (detail::equalsInsensitive(key, L"usb_serial")) {
             cfg.usbSerial = val;
@@ -980,6 +982,10 @@ inline AppConfig parseAppConfigIni(const std::wstring& content) {
         }
     }
 
+    // Older versions shared the playback endpoint. An explicit empty ID selects the system default.
+    if (!hasMonitorDeviceKey) {
+        cfg.monitorDeviceId = cfg.loopbackDeviceId;
+    }
     if (!hasNoiseSuppressionKey && hasValidLegacyGate) {
         cfg.noiseSuppression = legacyGateValue ? NoiseSuppressionMode::LegacyGate : NoiseSuppressionMode::Off;
     }

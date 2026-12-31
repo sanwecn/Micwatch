@@ -210,7 +210,7 @@ inline bool shouldShowSpeakerControls(ModePref mode, bool duplexActive) {
     return mode == ModePref::Wifi || (mode == ModePref::Auto && duplexActive);
 }
 
-inline bool shouldShowLoopDeviceRow(ModePref mode, bool duplexActive, bool /*localMonitorEnabled*/ = false) {
+inline bool shouldShowLoopDeviceRow(ModePref mode, bool duplexActive) {
     return shouldShowSpeakerControls(mode, duplexActive);
 }
 
@@ -281,7 +281,7 @@ computeWindowLayout(ModePref mode, bool duplexActive, const SetupBannerState& ba
     lo.showWifiMismatch = lo.showWifiPairedControls && showWifiMismatch;
     lo.showSpeaker = shouldShowSpeakerControls(mode, duplexActive);
     lo.showSpeakerMeter = lo.showSpeaker;
-    lo.showLoopDevice = shouldShowLoopDeviceRow(mode, duplexActive, localMonitorEnabled);
+    lo.showLoopDevice = shouldShowLoopDeviceRow(mode, duplexActive);
     lo.showMonitorControls = localMonitorEnabled;
     lo.showMonitorAccent = lo.showMonitorControls;
     lo.headerHeight = lo.showSpeakerMeter ? kHeaderHeightDuplex : kHeaderHeightCompact;

@@ -80,6 +80,11 @@ void testMonitorGainSliderMappingAndIniPersistence() {
     assert(std::fabs(defParsed.monitorGain - 1.0f) < 1e-4f);
     assert(defParsed.monitorDeviceId.empty());
 
+    const auto legacy = nomi::parseAppConfigIni(L"loopback_device_id=headphones\n");
+    assert(legacy.monitorDeviceId == L"headphones");
+    const auto explicitDefault = nomi::parseAppConfigIni(L"monitor_device_id=\nloopback_device_id=headphones\n");
+    assert(explicitDefault.monitorDeviceId.empty());
+
     // Round-trip with custom monitor device and gain independent of loopback device
     nomi::AppConfig cfg;
     cfg.loopbackDeviceId = L"{0.0.0.00000000}.{loopback-speakers}";
