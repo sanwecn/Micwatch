@@ -103,9 +103,21 @@ node --test scripts/push-telemetry-to-stitch.test.mjs
 
 ## Release Process
 
-`watch-app/AndroidManifest.xml` is the single source of truth for `android:versionCode` and `android:versionName`. Pushing a git tag `vX.Y.Z` matching `android:versionName` triggers `.github/workflows/release.yml`, which runs a fast `ubuntu-latest` `preflight` job before running the shared Linux unit test gate (`test` via `.github/workflows/unit-tests.yml`) in parallel with `build-watch` and `build-pc`, then generating `SHA256SUMS.txt`, attesting SLSA provenance, and publishing the GitHub Release.
+`watch-app/AndroidManifest.xml` is the single source of truth for `android:versionCode` and `android:versionName`. When bumping a release version, keep all three version metadata files in sync:
+- `watch-app/AndroidManifest.xml` (`android:versionName="X.Y.Z"` and `android:versionCode="N"`)
+- `pc-companion-native/src/app.manifest` (top-level `<assemblyIdentity version="X.Y.Z.0">`)
+- `watch-app/src/com/nomi/watchmic/AudioBridgeService.java` (`appVersionCode = N`, along with the fallback assertion in `watch-app/test/com/nomi/watchmic/WatchTelemetryTest.java`)
 
-- **Preflight checks**: The `preflight` job validates the target tag against `android:versionName` (and verifies `android:versionCode`) once before `test`, `build-watch`, and `build-pc` start. For non-dry-run releases, it checks all four `ANDROID_KEYSTORE_*` secrets up front and fails fast with the exact missing secret names instead of wasting runner minutes.
+Verify parity locally before committing or tagging:
+
+```bash
+python3 scripts/check_version_sync.py
+python3 -m unittest discover -s scripts -p 'test_*.py' -v
+```
+
+Pushing a git tag `vX.Y.Z` matching `android:versionName` triggers `.github/workflows/release.yml`, which runs a fast `ubuntu-latest` `preflight` job before running the shared Linux unit test gate (`test` via `.github/workflows/unit-tests.yml`) in parallel with `build-watch` and `build-pc`, then generating `SHA256SUMS.txt`, attesting SLSA provenance, and publishing the GitHub Release.
+
+- **Preflight checks**: The `preflight` job runs `python3 scripts/check_version_sync.py` to verify version parity across `watch-app/AndroidManifest.xml`, `pc-companion-native/src/app.manifest`, and `watch-app/src/com/nomi/watchmic/AudioBridgeService.java`, validates the target tag against `android:versionName` (and verifies `android:versionCode`), and fails fast before `test`, `build-watch`, and `build-pc` start. For non-dry-run releases, it checks all four `ANDROID_KEYSTORE_*` secrets up front and fails fast with the exact missing secret names instead of wasting runner minutes.
 - **Shared unit test gate**: After `preflight` succeeds, the `test` job calls `./.github/workflows/unit-tests.yml` (without release signing secrets) to run all native C++20 unit tests, Wear OS JVM test suites, and Node.js telemetry tests on `ubuntu-latest` in parallel with `build-watch` and `build-pc`. `publish-release` requires `[preflight, test, build-watch, build-pc]`, so any failing unit test blocks release publication and SLSA attestation.
 - **Manual dispatch and dry runs**: `.github/workflows/release.yml` supports `workflow_dispatch` with an optional `tag` input and a boolean `dry_run` input (default `false`). Running with `dry_run: true` on `main` verifies the shared `test` suite, `build-pc`, debug-signed `build-watch` compilation, artifact uploads, and `SHA256SUMS.txt` generation without requiring production signing secrets, SLSA attestations, or GitHub Release mutation. Non-dry-run `workflow_dispatch` must be dispatched directly on the target git tag ref (for example, `gh workflow run release.yml --ref vX.Y.Z`) to preserve tag-to-commit and SLSA provenance integrity, never allows `debug.keystore` artifacts, and enforces `apksigner verify`.
 - **Idempotent publishing**: `publish-release` checks `gh release view` for the target tag first. If the release already exists (for example, created in the GitHub UI or during a re-run), it uploads `NomiWatchMic.exe`, `NomiWatchMic.apk`, and `SHA256SUMS.txt` with `gh release upload --clobber`; otherwise it creates the release with `gh release create --verify-tag`.
