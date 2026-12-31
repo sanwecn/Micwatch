@@ -69,7 +69,18 @@ Write-Host "Using resource compiler: $Windres"
 $RnnoiseDir = Join-Path $ProjectDir "third_party\rnnoise"
 $RnnoiseInc = Join-Path $RnnoiseDir "include"
 $RnnoiseSrc = Join-Path $RnnoiseDir "src"
-$RnnoiseFiles = @("celt_lpc.c", "denoise.c", "kiss_fft.c", "pitch.c", "rnn.c", "rnn_data.c")
+$RnnoiseManifest = Join-Path $ProjectDir "rnnoise-sources.txt"
+if (-not (Test-Path -LiteralPath $RnnoiseManifest)) {
+    throw "RNNoise source manifest not found: $RnnoiseManifest"
+}
+$RnnoiseFiles = @(
+    Get-Content -LiteralPath $RnnoiseManifest -Encoding UTF8 |
+        ForEach-Object { if ($null -ne $_) { $_.TrimEnd("`r").Trim() } } |
+        Where-Object { -not [string]::IsNullOrWhiteSpace($_) -and -not $_.StartsWith("#") }
+)
+if ($RnnoiseFiles.Count -eq 0) {
+    throw "RNNoise source manifest is empty: $RnnoiseManifest"
+}
 $RnnoiseObjs = @()
 
 try {
@@ -80,6 +91,9 @@ try {
 
     foreach ($FileName in $RnnoiseFiles) {
         $CPath = Join-Path $RnnoiseSrc $FileName
+        if (-not (Test-Path -LiteralPath $CPath)) {
+            throw "RNNoise source file not found: $CPath"
+        }
         $ObjPath = Join-Path $DistDir ("rnnoise_" + [System.IO.Path]::GetFileNameWithoutExtension($FileName) + ".o")
         $RnnoiseObjs += $ObjPath
         $CFlags = @(
