@@ -960,23 +960,42 @@ void testTrayMuteMenuLabelFormatting() {
 void testSensorTelemetryAdaptiveLayout() {
     using namespace nomi;
     const SetupBannerState noBanner{};
-    const WindowLayout base = computeWindowLayout(ModePref::Usb, false, noBanner, false, true, false);
-    assert(!base.showSensorPanel);
-    assert(base.sensorPanelHeight == 0);
+    const WindowLayout baseGen = computeWindowLayout(ModePref::Usb, false, noBanner, false, true, false);
+    assert(!baseGen.showSensorPanel);
+    assert(baseGen.sensorPanelHeight == 0);
+
+    // Enabling sensors must NOT inflate or inject the telemetry panel into the General tab
+    SensorPanelConfig allThree{true, true, true};
+    const WindowLayout genWithSensors =
+        computeWindowLayout(ModePref::Usb, false, noBanner, false, true, false, allThree, false, LayoutWidthHints{},
+                            NoiseSuppressionMode::Off, MainTab::General);
+    assert(!genWithSensors.showSensorPanel);
+    assert(genWithSensors.sensorPanelHeight == 0);
+    assert(genWithSensors.clientHeight == baseGen.clientHeight);
+
+    // Watch Lab tab always hosts the Room EQ telemetry panel inside Card 2, and expands as sensors enable
+    const WindowLayout labBase =
+        computeWindowLayout(ModePref::Usb, false, noBanner, false, true, false, SensorPanelConfig{}, false,
+                            LayoutWidthHints{}, NoiseSuppressionMode::Off, MainTab::WatchLab);
+    assert(labBase.showSensorPanel);
+    assert(labBase.sensorPanel.showRoomEq);
+    assert(labBase.sensorPanelHeight == kSensorPanelPadV * 2 + kSensorPanelRoomEqHeight);
 
     SensorPanelConfig oneSensor{};
     oneSensor.showLight = true;
-    const WindowLayout lo1 = computeWindowLayout(ModePref::Usb, false, noBanner, false, true, false, oneSensor);
+    const WindowLayout lo1 = computeWindowLayout(ModePref::Usb, false, noBanner, false, true, false, oneSensor, false,
+                                                 LayoutWidthHints{}, NoiseSuppressionMode::Off, MainTab::WatchLab);
     assert(lo1.showSensorPanel);
-    assert(lo1.sensorPanelTop == lo1.headerHeight + 2);
-    assert(lo1.sensorPanelHeight == kSensorPanelPadV * 2 + kSensorPanelRowHeight);
-    assert(lo1.clientHeight > base.clientHeight);
-    assert(lo1.lblModeTitle.y > lo1.sensorPanelRect.y + lo1.sensorPanelRect.h);
+    assert(lo1.sensorPanelHeight ==
+           kSensorPanelPadV * 2 + kSensorPanelRowHeight + kSensorPanelRowGap + kSensorPanelRoomEqHeight);
+    assert(lo1.contentHeight > labBase.contentHeight);
+    assert(lo1.sensorPanelRect.y >= lo1.chkLabRoomEq.y + lo1.chkLabRoomEq.h);
+    assert(lo1.btnLabTestAlert.y >= lo1.sensorPanelRect.y + lo1.sensorPanelRect.h);
 
-    SensorPanelConfig allThree{true, true, true};
-    const WindowLayout lo3 = computeWindowLayout(ModePref::Usb, false, noBanner, false, true, false, allThree);
+    const WindowLayout lo3 = computeWindowLayout(ModePref::Usb, false, noBanner, false, true, false, allThree, false,
+                                                 LayoutWidthHints{}, NoiseSuppressionMode::Off, MainTab::WatchLab);
     assert(lo3.showSensorPanel);
-    assert(lo3.clientHeight > lo1.clientHeight);
+    assert(lo3.contentHeight > lo1.contentHeight);
     // Rows must be strictly stacked with zero overlap inside sensorPanelRect
     assert(lo3.sensorRowLight.y + lo3.sensorRowLight.h <= lo3.sensorRowBaro.y);
     assert(lo3.sensorRowBaro.y + lo3.sensorRowBaro.h <= lo3.sensorRowRoomEq.y);
@@ -994,19 +1013,20 @@ void testSensorTelemetryAdaptiveLayout() {
     assert(lo3.btnRoomEqCal.y >= lo3.sensorRowRoomEq.y);
     assert(lo3.btnRoomEqCal.y + lo3.btnRoomEqCal.h <= lo3.btnRoomEqReset.y);
     assert(lo3.btnRoomEqReset.y + lo3.btnRoomEqReset.h <= lo3.sensorRowRoomEq.y + lo3.sensorRowRoomEq.h);
-    assert(lo3.lblModeTitle.y > lo3.sensorPanelRect.y + lo3.sensorPanelRect.h);
+    assert(lo3.labDoorCardRect.y + lo3.labDoorCardRect.h < lo3.labEqCardRect.y);
+    assert(lo3.sensorPanelRect.y + lo3.sensorPanelRect.h <= lo3.btnLabTestAlert.y);
+    assert(lo3.btnLabTestAlert.y + lo3.btnLabTestAlert.h <= lo3.labEqCardRect.y + lo3.labEqCardRect.h);
 
-    // Setup banner shifts cleanly below sensor panel without overlapping
+    // Setup banner auto-collapse on General tab is unaffected by Watch Lab sensors
     const SetupBannerState withBanner = computeSetupBannerState(ModePref::Usb, false, false, false);
     const WindowLayout loBanner = computeWindowLayout(ModePref::Usb, false, withBanner, false, true, false, allThree);
-    assert(loBanner.showBanner && loBanner.showSensorPanel);
-    assert(loBanner.bannerTop >= loBanner.sensorPanelRect.y + loBanner.sensorPanelRect.h);
+    assert(loBanner.showBanner && !loBanner.showSensorPanel);
     assert(loBanner.lblModeTitle.y > loBanner.bannerTop + loBanner.bannerHeight);
     assert(!shouldDefaultBannerCollapsed(ModePref::Usb, false, withBanner, loBanner.clientHeight, false, true, false,
                                          allThree, true));
     assert(shouldDefaultBannerCollapsed(ModePref::Usb, false, withBanner, loBanner.clientHeight - 1, false, true, false,
                                         allThree, true));
-    std::printf("[PASS] Hardware-driven adaptive sensor telemetry panel layout (0..3 sensors)\n");
+    std::printf("[PASS] Watch Lab hosted sensor telemetry panel layout (0..3 sensors)\n");
 }
 
 void testPausedStatusCopyAndFiveButtonBar() {
@@ -1181,6 +1201,182 @@ void testNoiseLevelSliderConditionalLayout() {
     std::printf("[PASS] Conditional noise level slider layout and banner collapse\n");
 }
 
+void testTabbedThreeZoneScrollableLayout() {
+    using namespace nomi;
+
+    // Scroll clamping & wheel delta helpers
+    assert(clampScrollOffset(-20, 120) == 0);
+    assert(clampScrollOffset(0, 120) == 0);
+    assert(clampScrollOffset(60, 120) == 60);
+    assert(clampScrollOffset(200, 120) == 120);
+    assert(clampScrollOffset(50, 0) == 0);
+    assert(clampScrollOffset(50, -10) == 0);
+    assert(computeWheelScrollDelta(120) == -3 * kScrollLineStep);
+    assert(computeWheelScrollDelta(-120) == 3 * kScrollLineStep);
+    assert(computeWheelScrollDelta(0) == 0);
+
+    // Worst-case General tab height: Auto duplex + RNNoise + local monitor + expanded 2-row banner + feedback bar
+    const SetupBannerState bBoth = computeSetupBannerState(ModePref::Auto, false, true, false);
+    for (int maxClientH : {643, 548, 689}) {
+        const WindowLayout lo =
+            computeWindowLayout(ModePref::Auto, true, bBoth, true, true, true, SensorPanelConfig{}, true,
+                                LayoutWidthHints{}, NoiseSuppressionMode::Rnnoise, MainTab::General, maxClientH, true);
+        assert(lo.clientHeight <= maxClientH);
+        assert(lo.needsVScroll);
+        assert(lo.maxScrollY > 0);
+        assert(lo.contentHeight == lo.viewportHeight + lo.maxScrollY);
+        assert(lo.tabBarRect.y >= lo.headerHeight);
+        assert(lo.tabBarRect.y + lo.tabBarRect.h <= lo.viewportTop);
+        assert(lo.viewportBottom <= lo.footerTop);
+        assert(lo.showFeedbackBar);
+        assert(lo.feedbackBarRect.y >= lo.footerTop);
+        assert(lo.feedbackBarRect.y + lo.feedbackBarRect.h <= lo.btnConnect.y);
+        assert(lo.btnFeedbackClose.x >= lo.feedbackBarRect.x);
+        assert(lo.btnFeedbackClose.x + lo.btnFeedbackClose.w <= lo.feedbackBarRect.x + lo.feedbackBarRect.w);
+        assert(lo.btnConnect.y >= lo.footerTop && lo.btnConnect.y + lo.btnConnect.h <= lo.clientHeight);
+        assert(lo.btnMute.y + lo.btnMute.h <= lo.clientHeight);
+        assert(lo.btnRefresh.y + lo.btnRefresh.h <= lo.clientHeight);
+        assert(lo.btnExportDiag.y + lo.btnExportDiag.h <= lo.clientHeight);
+        assert(lo.btnTray.y + lo.btnTray.h <= lo.clientHeight);
+    }
+
+    // 1440p@100% (maxClientHeight=1368) needs no vertical scrollbar for General or Watch Lab
+    {
+        const WindowLayout lo1440Gen =
+            computeWindowLayout(ModePref::Auto, true, bBoth, true, true, true, SensorPanelConfig{}, true,
+                                LayoutWidthHints{}, NoiseSuppressionMode::Rnnoise, MainTab::General, 1368, true);
+        assert(!lo1440Gen.needsVScroll);
+        assert(lo1440Gen.maxScrollY == 0);
+        assert(lo1440Gen.clientHeight < 1368);
+
+        const SensorPanelConfig allThree{true, true, true};
+        const WindowLayout lo1440Lab =
+            computeWindowLayout(ModePref::Auto, false, SetupBannerState{}, false, true, false, allThree, false,
+                                LayoutWidthHints{}, NoiseSuppressionMode::Off, MainTab::WatchLab, 1368, true);
+        assert(!lo1440Lab.needsVScroll);
+        assert(lo1440Lab.maxScrollY == 0);
+        assert(lo1440Lab.clientHeight < 1368);
+    }
+
+    // Watch Lab non-overlapping control geometry under constrained high-DPI (1080p@175%, maxClientH=548)
+    {
+        const SensorPanelConfig allThree{true, true, true};
+        const WindowLayout loLab =
+            computeWindowLayout(ModePref::Auto, false, SetupBannerState{}, false, true, false, allThree, false,
+                                LayoutWidthHints{}, NoiseSuppressionMode::Off, MainTab::WatchLab, 548, true);
+        assert(loLab.clientHeight <= 548);
+        assert(loLab.needsVScroll);
+        assert(loLab.maxScrollY > 0);
+        assert(loLab.btnConnect.y + loLab.btnConnect.h <= loLab.clientHeight);
+
+        auto visualCombo = [](const UiRect& r) { return UiRect{r.x, r.y, r.w, kComboVisualHeight}; };
+        std::vector<NamedRect> labItems = {
+            {"chkLabDoorSentinel", loLab.chkLabDoorSentinel},
+            {"lblLabDoorAction", loLab.lblLabDoorAction},
+            {"cbLabDoorAction", visualCombo(loLab.cbLabDoorAction)},
+            {"lblLabDoorSens", loLab.lblLabDoorSens},
+            {"btnLabDoorSensLow", loLab.btnLabDoorSensLow},
+            {"btnLabDoorSensMed", loLab.btnLabDoorSensMed},
+            {"btnLabDoorSensHigh", loLab.btnLabDoorSensHigh},
+            {"btnLabDoorUpload", loLab.btnLabDoorUpload},
+            {"btnLabDoorReset", loLab.btnLabDoorReset},
+            {"btnLabDoorDryRun", loLab.btnLabDoorDryRun},
+            {"lblLabDoorHint", loLab.lblLabDoorHint},
+            {"chkLabRoomEq", loLab.chkLabRoomEq},
+            {"sensorPanelRect", loLab.sensorPanelRect},
+            {"btnLabTestAlert", loLab.btnLabTestAlert},
+        };
+        for (const auto& item : labItems) {
+            assert(item.rect.w > 0 && item.rect.h > 0);
+            assert(item.rect.x >= 0 && item.rect.x + item.rect.w <= loLab.clientWidth);
+            assert(item.rect.y >= loLab.viewportTop);
+        }
+        for (size_t i = 0; i < labItems.size(); ++i) {
+            for (size_t j = i + 1; j < labItems.size(); ++j) {
+                assert(!rectsOverlap(labItems[i].rect, labItems[j].rect));
+            }
+        }
+    }
+
+    std::printf("[PASS] Three-zone tabbed scrollable layout, high-DPI footer visibility, and Watch Lab geometry\n");
+}
+
+void testWatchLabAvailabilityMatrix() {
+    using namespace nomi;
+
+    // 1. Disconnected, Door Sentinel off, no USB watch
+    {
+        WatchLabAvailabilityInput in{};
+        const auto a = computeWatchLabAvailability(in);
+        assert(!a.doorActionEnabled);
+        assert(!a.doorSensitivityEnabled);
+        assert(!a.doorDryRunEnabled);
+        assert(!a.doorMusicUploadEnabled);
+        assert(!a.doorMusicResetEnabled);
+        assert(a.doorMusicDisabledReason == StrId::LabHintUsbRequired);
+        assert(!a.roomEqCalibrateEnabled);
+        assert(!a.roomEqResetEnabled);
+        assert(a.roomEqDisabledReason == StrId::RoomEqHintUsbRequired);
+        assert(!a.testDeskAlertEnabled);
+    }
+
+    // 2. Door Sentinel enabled, USB watch online, connected over USB, unmuted, Room EQ enabled
+    {
+        WatchLabAvailabilityInput in{};
+        in.doorSentinelEnabled = true;
+        in.hasOnlineUsbTarget = true;
+        in.connected = true;
+        in.activeTransport = ActiveTransport::Usb;
+        in.roomEqEnabled = true;
+        const auto a = computeWatchLabAvailability(in);
+        assert(a.doorActionEnabled);
+        assert(a.doorSensitivityEnabled);
+        assert(a.doorDryRunEnabled);
+        assert(a.doorMusicUploadEnabled);
+        assert(a.doorMusicResetEnabled);
+        assert(a.doorMusicDisabledReason == StrId::Count);
+        assert(a.roomEqCalibrateEnabled);
+        assert(a.roomEqResetEnabled);
+        assert(a.roomEqDisabledReason == StrId::Count);
+        assert(a.testDeskAlertEnabled);
+    }
+
+    // 3. Busy states & muted mic disable exact dependent actions with clear reasons
+    {
+        WatchLabAvailabilityInput in{};
+        in.doorSentinelEnabled = true;
+        in.hasOnlineUsbTarget = true;
+        in.doorMusicBusy = true;
+        in.connected = true;
+        in.activeTransport = ActiveTransport::Usb;
+        in.muted = true;
+        in.hasNonFlatRoomEq = true;
+        const auto a = computeWatchLabAvailability(in);
+        assert(!a.doorMusicUploadEnabled && !a.doorMusicResetEnabled);
+        assert(a.doorMusicDisabledReason == StrId::LabHintDoorMusicBusy);
+        assert(!a.roomEqCalibrateEnabled);
+        assert(a.roomEqDisabledReason == StrId::RoomEqErrWatchMuted);
+        assert(a.roomEqResetEnabled);
+        assert(a.testDeskAlertEnabled);
+    }
+
+    // 4. Room EQ calibration in progress disables both Calibrate and Reset
+    {
+        WatchLabAvailabilityInput in{};
+        in.connected = true;
+        in.activeTransport = ActiveTransport::Usb;
+        in.roomCalBusy = true;
+        in.roomEqEnabled = true;
+        in.hasNonFlatRoomEq = true;
+        const auto a = computeWatchLabAvailability(in);
+        assert(!a.roomEqCalibrateEnabled);
+        assert(!a.roomEqResetEnabled);
+        assert(a.roomEqDisabledReason == StrId::RoomEqStatusCalibrating);
+    }
+
+    std::printf("[PASS] Shared Watch Lab availability matrix across UI and tray menu\n");
+}
+
 } // namespace
 
 int main() {
@@ -1198,6 +1394,8 @@ int main() {
     testPausedStatusCopyAndFiveButtonBar();
     testDynamicTextMeasurementWidthHints();
     testNoiseLevelSliderConditionalLayout();
+    testTabbedThreeZoneScrollableLayout();
+    testWatchLabAvailabilityMatrix();
     std::printf("ALL ADAPTIVE LAYOUT TESTS PASSED\n");
     return 0;
 }

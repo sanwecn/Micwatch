@@ -427,6 +427,32 @@ enum class StrId : size_t {
     HeaderBattSlotFmt,
     HeaderDropSlotFmt,
 
+    // Main window tabs & embedded Watch Lab panel
+    TabGeneral,
+    TabWatchLab,
+    LabDoorCardTitle,
+    LabDoorEnable,
+    LabDoorActionLbl,
+    LabDoorActionNotify,
+    LabDoorActionMedia,
+    LabDoorActionBoss,
+    LabDoorSensLbl,
+    LabDoorSensLow,
+    LabDoorSensMed,
+    LabDoorSensHigh,
+    LabDoorUploadBtn,
+    LabDoorResetBtn,
+    LabDoorDryRunBtn,
+    LabEqCardTitle,
+    LabRoomEqEnable,
+    LabTestAlertBtn,
+    LabHintUsbRequired,
+    LabHintDoorMusicBusy,
+    LabHintDoorDisabled,
+    LabFeedbackTestAlertSent,
+    LabFeedbackDoorMusicStarted,
+    LabFeedbackCloseTooltip,
+
     Count
 };
 
@@ -831,6 +857,33 @@ inline constexpr StrEntry kStrTable[static_cast<size_t>(StrId::Count)] = {
     {L"Paused on watch", L"手表已暂停"},
     {L"Batt %d%%", L"电量 %d%%"},
     {L"Drop %u", L"丢帧 %u"},
+
+    // Main window tabs & embedded Watch Lab panel
+    {L"General", L"常规"},
+    {L"Watch Lab", L"Watch Lab"},
+    {L"Door Sentinel", L"推门哨兵"},
+    {L"Enable Door Sentinel", L"启用推门哨兵"},
+    {L"Trigger Action:", L"触发动作:"},
+    {L"Notify Only", L"仅通知"},
+    {L"Media Play/Pause", L"暂停/恢复媒体"},
+    {L"Boss Key (Win+D)", L"老板键 (Win+D)"},
+    {L"Sensitivity:", L"灵敏度:"},
+    {L"Low", L"低"},
+    {L"Medium", L"中"},
+    {L"High", L"高"},
+    {L"Upload Sound", L"上传自定义音效"},
+    {L"Reset Sound", L"重置音效"},
+    {L"Simulate Trigger", L"模拟触发测试"},
+    {L"Room EQ & Alerts", L"房间 EQ 与提醒"},
+    {L"Enable Room EQ", L"启用房间 EQ"},
+    {L"Desktop Alert Test", L"桌面提醒测试"},
+    {L"Connect an online USB watch to customize door alert sound.", L"请先连接在线 USB 手表后再上传或重置推门音效"},
+    {L"Updating door alert sound on watch...", L"正在向手表同步推门提示音..."},
+    {L"Enable Door Sentinel to configure action, sensitivity, and test.",
+     L"开启推门哨兵后可配置触发动作、灵敏度与模拟测试"},
+    {L"Sent test desk alert to watch.", L"已向手表发送桌面提醒测试"},
+    {L"Updating door alert sound on watch...", L"正在向手表更新推门提示音..."},
+    {L"Dismiss", L"关闭提示"},
 };
 
 inline const wchar_t* tr(StrId id, ResolvedLanguage lang = getActiveLanguage()) {
