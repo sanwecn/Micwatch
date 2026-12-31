@@ -1,9 +1,18 @@
 package com.nomi.watchmic;
 
+import android.content.Context;
+import android.graphics.Paint;
+import android.text.TextUtils;
+import android.view.WindowInsets;
+import android.widget.LinearLayout;
+import android.widget.ScrollView;
+import android.widget.TextView;
+
 /**
  * JVM unit tests verifying round/square watch layout geometry, chin insets,
- * density-scaled touch thresholds, clamped overlay SP sizing, and bounded
- * BloubCloudRenderer speaking aura extents across 368x448, 384x384, and 450x450 displays.
+ * density-scaled touch thresholds, clamped overlay SP sizing, circular chord
+ * text fitting/ellipsizing, 48dp touch targets, and bounded BloubCloudRenderer
+ * speaking aura extents across 368x448, 384x384, and 450x450 displays.
  */
 public class WatchLayoutGeometryTest {
 
@@ -11,10 +20,13 @@ public class WatchLayoutGeometryTest {
         TestSupport.resetPassed();
         testModePickerSafePaddingSquareAndRound();
         testModePickerChinInsetsAndEdgeDimensions();
+        testWatchOverlayApplySafePaddingAndTouchConstant();
         testNomiTouchThresholdsDensityScaling();
         testNomiOverlaySpClamping();
         testNomiBottomTextBaselineSquareRoundAndChin();
+        testNomiChordWidthAndSingleLineFitting();
         testNomiRoundHudArcRadius();
+        testCalibrationAndRecoveryOverlayTouchTargetsAndRoundInsets();
         testBloubAuraRadiusBoundedAcrossDisplays();
         testBloubAuraEdgeDimensions();
         System.out.println("WatchLayoutGeometryTest: all " + TestSupport.passedCount() + " assertions passed.");
@@ -142,6 +154,160 @@ public class WatchLayoutGeometryTest {
                 NomiFaceView.computeBottomTextBaselineY(0, 0, true, 20, 32f, 20f), 0.001f);
         TestSupport.assertFloatNear("negative dims baseline", 0f,
                 NomiFaceView.computeBottomTextBaselineY(-100, 384, true, 20, 32f, 20f), 0.001f);
+    }
+
+    private static void testWatchOverlayApplySafePaddingAndTouchConstant() {
+        TestSupport.assertFloatNear("shared MIN_TOUCH_TARGET_DP is 48dp",
+                48f, WatchOverlayView.MIN_TOUCH_TARGET_DP, 0.001f);
+        Context ctx = new Context();
+        LinearLayout panel = new LinearLayout(ctx);
+
+        int[] pad384 = WatchOverlayView.applySafePadding(panel, 384, 384, true, 0, 24, 24, 24);
+        TestSupport.assertEquals("applySafePadding 384 left", 57, panel.getPaddingLeft());
+        TestSupport.assertEquals("applySafePadding 384 top", 57, panel.getPaddingTop());
+        TestSupport.assertEquals("applySafePadding 384 right", 57, panel.getPaddingRight());
+        TestSupport.assertEquals("applySafePadding 384 bottom", 57, panel.getPaddingBottom());
+        TestSupport.assertEquals("applySafePadding return matches padding", pad384[3], panel.getPaddingBottom());
+
+        WatchOverlayView.applySafePadding(panel, 450, 450, true, 28, 24, 24, 24);
+        TestSupport.assertEquals("applySafePadding 450+chin left", 66, panel.getPaddingLeft());
+        TestSupport.assertEquals("applySafePadding 450+chin top", 66, panel.getPaddingTop());
+        TestSupport.assertEquals("applySafePadding 450+chin right", 66, panel.getPaddingRight());
+        TestSupport.assertEquals("applySafePadding 450+chin bottom", 66 + 28, panel.getPaddingBottom());
+    }
+
+    private static void testNomiChordWidthAndSingleLineFitting() {
+        Paint paint = new Paint();
+        float density = 2.0f;
+        float minReadablePx = 8f * density; // 16px
+        float edgeMarginPx = 6f * density;  // 12px
+
+        // 1. 384x384 and 450x450 round pill: 64-byte ZH/EN desk alerts & keyMismatchBanner fit inside pill inner width
+        int[] roundSizes = new int[]{384, 450};
+        String[] longLabels = new String[]{
+                "编译构建已完成 · 所有 27 项手表单元测试全部通过并就绪",
+                "Build succeeded: all 64 bytes of desktop alert notification text",
+                WatchStrings.keyMismatchBanner(WatchStrings.Lang.ZH),
+                WatchStrings.keyMismatchBanner(WatchStrings.Lang.EN)
+        };
+        NomiFaceView.FittedText cache = new NomiFaceView.FittedText();
+        for (int size : roundSizes) {
+            float bannerSize135 = NomiFaceView.computeClampedSpPx(
+                    10f, density, density * 1.35f, NomiFaceView.MAX_OVERLAY_FONT_SCALE);
+            float bannerTextSize = Math.min(bannerSize135, size * 0.075f);
+            float pillH = Math.max(32f, bannerTextSize * 2.1f);
+            float safeBottomY = NomiFaceView.computeBottomTextBaselineY(size, size, true, 0, 32f, bannerTextSize);
+            float pillCy = Math.max(size * 0.72f, safeBottomY - pillH * 0.32f);
+            float chordW = NomiFaceView.computeSafeLineWidthPx(
+                    size, size, true, pillCy - pillH * 0.5f, pillCy + pillH * 0.5f, 0f, edgeMarginPx);
+            float maxPillW = Math.min(size * 0.76f, chordW);
+            float innerMaxW = Math.max(0f, maxPillW - pillH * 0.9f);
+            TestSupport.assertTrue("round " + size + " pill innerMaxW > 120px", innerMaxW > 120f);
+
+            for (String label : longLabels) {
+                NomiFaceView.FittedText fitted = NomiFaceView.fitSingleLineText(
+                        paint, label, bannerTextSize, Math.min(bannerTextSize, minReadablePx), innerMaxW, cache);
+                TestSupport.assertTrue("round " + size + " label fits inner pill width (" + fitted.fittedWidthPx + " <= " + innerMaxW + ")",
+                        fitted.fittedWidthPx <= innerMaxW + 0.01f);
+                TestSupport.assertTrue("round " + size + " fitted font size >= readable floor",
+                        fitted.fittedSizePx >= Math.min(bannerTextSize, minReadablePx) - 0.01f);
+                if (!fitted.fittedText.equals(label)) {
+                    TestSupport.assertTrue("truncated pill text ends with ellipsis",
+                            fitted.fittedText.endsWith("\u2026"));
+                }
+            }
+        }
+
+        // 2. Cache hit returns identical FittedText instance and fittedText String reference
+        NomiFaceView.FittedText first = NomiFaceView.fitSingleLineText(
+                paint, longLabels[0], 27f, 16f, 180f, cache);
+        String firstFittedRef = first.fittedText;
+        NomiFaceView.FittedText second = NomiFaceView.fitSingleLineText(
+                paint, longLabels[0], 27f, 16f, 180f, cache);
+        TestSupport.assertTrue("cache hit reuses FittedText instance", first == second);
+        TestSupport.assertTrue("cache hit reuses fittedText reference without reallocating",
+                firstFittedRef == second.fittedText);
+
+        // 3. Disconnected waitingText + IP at 1.35x font scale with burn-in driftX * 0.3f stay within round chord
+        float driftOffset = NomiFaceView.MAX_WAITING_DRIFT_OFFSET_PX;
+        for (int size : roundSizes) {
+            float waitSize135 = NomiFaceView.computeClampedSpPx(
+                    10f, density, density * 1.35f, NomiFaceView.MAX_OVERLAY_FONT_SCALE);
+            float ipSize135 = NomiFaceView.computeClampedSpPx(
+                    9f, density, density * 1.35f, NomiFaceView.MAX_OVERLAY_FONT_SCALE);
+            float bottomY = NomiFaceView.computeBottomTextBaselineY(size, size, true, 0, 32f, ipSize135);
+            float topY = bottomY - ipSize135 * 1.28f;
+            float availTopW = NomiFaceView.computeSafeLineWidthPx(
+                    size, size, true, topY - waitSize135 * 0.85f, topY + waitSize135 * 0.25f,
+                    driftOffset, edgeMarginPx);
+            float availIpW = NomiFaceView.computeSafeLineWidthPx(
+                    size, size, true, bottomY - ipSize135 * 0.85f, bottomY + ipSize135 * 0.25f,
+                    driftOffset, edgeMarginPx);
+
+            NomiFaceView.FittedText waitFit = NomiFaceView.fitSingleLineText(
+                    paint, Mode.WIFI.getWaitingLabel(WatchStrings.Lang.EN),
+                    waitSize135, minReadablePx, availTopW, new NomiFaceView.FittedText());
+            NomiFaceView.FittedText ipFit = NomiFaceView.fitSingleLineText(
+                    paint, "192.168.188.245",
+                    ipSize135, minReadablePx, availIpW, new NomiFaceView.FittedText());
+
+            TestSupport.assertTrue("round " + size + " waitingText fits chord with driftX",
+                    waitFit.fittedWidthPx <= availTopW + 0.01f);
+            TestSupport.assertTrue("round " + size + " IP text fits chord with driftX",
+                    ipFit.fittedWidthPx <= availIpW + 0.01f);
+        }
+
+        // Edge case: zero/negative dimensions return 0 safe line width
+        TestSupport.assertFloatNear("zero dims safe line width", 0f,
+                NomiFaceView.computeSafeLineWidthPx(0, 0, true, 100f, 120f, 0f, 12f), 0.001f);
+    }
+
+    private static void testCalibrationAndRecoveryOverlayTouchTargetsAndRoundInsets() {
+        // 384x384 round screen at 2.0x density -> 48dp = 96px, safe inset = 57px
+        Context ctx = new Context();
+        ctx.getResources().getDisplayMetrics().density = 2.0f;
+        ctx.getResources().getDisplayMetrics().widthPixels = 384;
+        ctx.getResources().getDisplayMetrics().heightPixels = 384;
+        ctx.getResources().getConfiguration().screenRound = true;
+
+        CalibrationOverlayView cal = new CalibrationOverlayView(ctx);
+        ScrollView calScroll = (ScrollView) cal.getChildAt(0);
+        LinearLayout calContent = (LinearLayout) calScroll.getChildAt(0);
+        TextView stopBtn = (TextView) calContent.getChildAt(3);
+        TestSupport.assertTrue("CalibrationOverlayView stopButton minHeight >= 48dp (96px at 2.0x)",
+                stopBtn.getMinHeight() >= 96);
+        TestSupport.assertTrue("CalibrationOverlayView stopButton minimumHeight >= 48dp (96px at 2.0x)",
+                stopBtn.getMinimumHeight() >= 96);
+        TestSupport.assertEquals("CalibrationOverlayView stopButton uses END ellipsize",
+                TextUtils.TruncateAt.END, stopBtn.getEllipsize());
+        TestSupport.assertEquals("CalibrationOverlayView 384 round safe padding left", 57, calScroll.getPaddingLeft());
+        TestSupport.assertEquals("CalibrationOverlayView 384 round safe padding bottom", 57, calScroll.getPaddingBottom());
+
+        RecoveryOverlayView rec = new RecoveryOverlayView(ctx);
+        ScrollView recScroll = (ScrollView) rec.getChildAt(0);
+        LinearLayout recContent = (LinearLayout) recScroll.getChildAt(0);
+        TextView primaryBtn = (TextView) recContent.getChildAt(4);
+        TextView backBtn = (TextView) recContent.getChildAt(5);
+        TestSupport.assertTrue("RecoveryOverlayView primaryButton minHeight >= 48dp (96px at 2.0x)",
+                primaryBtn.getMinHeight() >= 96);
+        TestSupport.assertTrue("RecoveryOverlayView primaryButton minimumHeight >= 48dp (96px at 2.0x)",
+                primaryBtn.getMinimumHeight() >= 96);
+        TestSupport.assertEquals("RecoveryOverlayView primaryButton uses END ellipsize",
+                TextUtils.TruncateAt.END, primaryBtn.getEllipsize());
+        TestSupport.assertTrue("RecoveryOverlayView backButton minHeight >= 48dp (96px at 2.0x)",
+                backBtn.getMinHeight() >= 96);
+        TestSupport.assertTrue("RecoveryOverlayView backButton minimumHeight >= 48dp (96px at 2.0x)",
+                backBtn.getMinimumHeight() >= 96);
+        TestSupport.assertEquals("RecoveryOverlayView backButton uses END ellipsize",
+                TextUtils.TruncateAt.END, backBtn.getEllipsize());
+
+        // Apply bottom chin WindowInsets on 384x384 round screen
+        WindowInsets chinInsets = new WindowInsets();
+        chinInsets.round = true;
+        chinInsets.bottomInset = 30;
+        rec.onApplyWindowInsets(chinInsets);
+        TestSupport.assertEquals("RecoveryOverlayView 384+chin bottom padding additive",
+                57 + 30, recScroll.getPaddingBottom());
     }
 
     private static void testNomiRoundHudArcRadius() {

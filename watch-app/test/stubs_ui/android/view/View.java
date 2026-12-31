@@ -21,6 +21,7 @@ public class View {
     private boolean clickable;
     private boolean focusable;
     private int minimumHeight;
+    private int minimumWidth;
     private int visibility = VISIBLE;
     private int width, height, top, bottom;
     private OnClickListener clickListener;
@@ -59,6 +60,9 @@ public class View {
 
     public void setMinimumHeight(int minHeight) { this.minimumHeight = minHeight; }
     public int getMinimumHeight() { return minimumHeight; }
+
+    public void setMinimumWidth(int minWidth) { this.minimumWidth = minWidth; }
+    public int getMinimumWidth() { return minimumWidth; }
 
     public void setVisibility(int visibility) { this.visibility = visibility; }
     public int getVisibility() { return visibility; }

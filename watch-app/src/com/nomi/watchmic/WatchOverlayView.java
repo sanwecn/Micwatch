@@ -28,6 +28,8 @@ abstract class WatchOverlayView extends LinearLayout {
 
     // Wear OS inscribed-square safe inset factor: (1 - sqrt(2)/2) / 2 ~= 0.14645
     static final float ROUND_INSET_FACTOR = 0.1465f;
+    // Wear OS minimum accessible touch target size (48dp)
+    static final float MIN_TOUCH_TARGET_DP = 48f;
 
     protected final ScrollView scrollView;
     protected final LinearLayout contentContainer;
@@ -124,9 +126,27 @@ abstract class WatchOverlayView extends LinearLayout {
         return new int[]{left, top, right, bottom};
     }
 
+    static int[] applySafePadding(
+            View target,
+            int widthPx,
+            int heightPx,
+            boolean isRound,
+            int bottomChinPx,
+            int baseHorizPx,
+            int baseTopPx,
+            int baseBottomPx) {
+        int[] pad = computeSafePadding(
+                widthPx, heightPx, isRound, bottomChinPx, baseHorizPx, baseTopPx, baseBottomPx);
+        if (target != null) {
+            target.setPadding(pad[0], pad[1], pad[2], pad[3]);
+        }
+        return pad;
+    }
+
     protected void updateSafePadding(int widthPx, int heightPx) {
         if (scrollView == null) return;
-        int[] pad = computeSafePadding(
+        applySafePadding(
+                scrollView,
                 widthPx,
                 heightPx,
                 isScreenRound,
@@ -134,7 +154,6 @@ abstract class WatchOverlayView extends LinearLayout {
                 dp(baseHorizDp),
                 dp(baseTopDp),
                 dp(baseBottomDp));
-        scrollView.setPadding(pad[0], pad[1], pad[2], pad[3]);
     }
 
     @Override

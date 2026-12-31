@@ -8,11 +8,52 @@ final class WatchPolicy {
 
     private WatchPolicy() {}
 
+    // Wear OS inscribed-square safe inset factor: (1 - sqrt(2)/2) / 2 ~= 0.14645
+    static final float ROUND_INSET_FACTOR = 0.1465f;
+    static final float DOOR_ALERT_BASE_PADDING_DP = 12f;
+
     // A full bright/dim cycle takes one second, independent of skipped UI frames.
     static final long DOOR_PHASE_MS = 500L;
     static int doorAlertColor(long elapsedMs) {
         if (elapsedMs >= 4000L) return 0;
         return (elapsedMs / DOOR_PHASE_MS) % 2 == 0 ? 0xffffe681 : 0xffff792e;
+    }
+
+    static int[] computeSafePadding(
+            int widthPx,
+            int heightPx,
+            boolean isRound,
+            int bottomChinPx,
+            int baseHorizPx,
+            int baseTopPx,
+            int baseBottomPx) {
+        int safeHoriz = Math.max(0, baseHorizPx);
+        int safeTop = Math.max(0, baseTopPx);
+        int safeBottom = Math.max(0, baseBottomPx);
+        int safeChin = Math.max(0, bottomChinPx);
+
+        int roundSafe = 0;
+        if (isRound && widthPx > 0 && heightPx > 0) {
+            int minDim = Math.min(widthPx, heightPx);
+            roundSafe = (int) Math.ceil(minDim * ROUND_INSET_FACTOR);
+        }
+
+        int left = Math.max(safeHoriz, roundSafe);
+        int right = Math.max(safeHoriz, roundSafe);
+        int top = Math.max(safeTop, roundSafe);
+        int bottom = Math.max(safeBottom, roundSafe) + safeChin;
+        return new int[]{left, top, right, bottom};
+    }
+
+    static int[] doorAlertSafePadding(
+            int widthPx,
+            int heightPx,
+            boolean isRound,
+            int bottomChinPx,
+            float density) {
+        float safeDensity = Math.max(0.5f, density);
+        int basePx = Math.round(DOOR_ALERT_BASE_PADDING_DP * safeDensity);
+        return computeSafePadding(widthPx, heightPx, isRound, bottomChinPx, basePx, basePx, basePx);
     }
 
     static boolean shouldAutoEnterUsb(Mode activeMode) {

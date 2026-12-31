@@ -22,6 +22,25 @@ public final class DoorAlertTest {
         assertEquals("Timeout", 0, WatchPolicy.doorAlertColor(4000));
         assertEquals("Delayed frame cannot restart alert", 0, WatchPolicy.doorAlertColor(9000));
 
+        // Round/square safe-area padding for DoorAlertActivity (12dp base @ 2.0x = 24px)
+        int[] sqPad = WatchPolicy.doorAlertSafePadding(368, 448, false, 0, 2.0f);
+        assertEquals("Square door alert left", 24, sqPad[0]);
+        assertEquals("Square door alert top", 24, sqPad[1]);
+        assertEquals("Square door alert right", 24, sqPad[2]);
+        assertEquals("Square door alert bottom", 24, sqPad[3]);
+
+        int[] r384Pad = WatchPolicy.doorAlertSafePadding(384, 384, true, 0, 2.0f);
+        assertEquals("Round 384 door alert left", 57, r384Pad[0]);
+        assertEquals("Round 384 door alert top", 57, r384Pad[1]);
+        assertEquals("Round 384 door alert right", 57, r384Pad[2]);
+        assertEquals("Round 384 door alert bottom", 57, r384Pad[3]);
+
+        int[] r450ChinPad = WatchPolicy.doorAlertSafePadding(450, 450, true, 30, 2.0f);
+        assertEquals("Round 450 door alert left", 66, r450ChinPad[0]);
+        assertEquals("Round 450 door alert top", 66, r450ChinPad[1]);
+        assertEquals("Round 450 door alert right", 66, r450ChinPad[2]);
+        assertEquals("Round 450+chin door alert bottom", 66 + 30, r450ChinPad[3]);
+
         Path dir = Files.createTempDirectory("watch-alert-test");
         Context context = new Context() {
             @Override public File getExternalFilesDir(String type) { return dir.toFile(); }

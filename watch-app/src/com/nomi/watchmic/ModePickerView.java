@@ -116,11 +116,13 @@ public class ModePickerView extends WatchOverlayView {
         titleView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
         titleView.setTypeface(Typeface.DEFAULT_BOLD);
         titleView.setGravity(Gravity.CENTER_VERTICAL | Gravity.START);
+        titleView.setSingleLine(true);
+        titleView.setEllipsize(TextUtils.TruncateAt.END);
         LayoutParams titleLp = new LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f);
         headerRow.addView(titleView, titleLp);
 
-        int chipMinHeightPx = dp(36f);
-        int chipMinWidthPx = dp(40f);
+        int chipMinHeightPx = dp(MIN_TOUCH_TARGET_DP);
+        int chipMinWidthPx = dp(MIN_TOUCH_TARGET_DP);
         int chipPadH = dp(10f);
         int chipPadV = dp(6f);
         skinChipView = new TextView(context);
@@ -128,8 +130,11 @@ public class ModePickerView extends WatchOverlayView {
         skinChipView.setTypeface(Typeface.DEFAULT_BOLD);
         skinChipView.setGravity(Gravity.CENTER);
         skinChipView.setSingleLine(true);
+        skinChipView.setEllipsize(TextUtils.TruncateAt.END);
         skinChipView.setMinHeight(chipMinHeightPx);
+        skinChipView.setMinimumHeight(chipMinHeightPx);
         skinChipView.setMinWidth(chipMinWidthPx);
+        skinChipView.setMinimumWidth(chipMinWidthPx);
         skinChipView.setPadding(chipPadH, chipPadV, chipPadH, chipPadV);
         skinChipView.setClickable(true);
         skinChipView.setOnClickListener(new OnClickListener() {
@@ -157,7 +162,7 @@ public class ModePickerView extends WatchOverlayView {
             contentContainer.addView(cards[i], lp);
         }
 
-        keepScreenOnView = buildFooterChip(context, 36f, 10f, true, View.VISIBLE, new OnClickListener() {
+        keepScreenOnView = buildFooterChip(context, MIN_TOUCH_TARGET_DP, 10f, true, View.VISIBLE, new OnClickListener() {
             @Override
             public void onClick(View v) {
                 disarmWifiUnpair();
@@ -166,7 +171,7 @@ public class ModePickerView extends WatchOverlayView {
             }
         });
 
-        wifiUnpairView = buildFooterChip(context, 38f, 12f, false, View.GONE, new OnClickListener() {
+        wifiUnpairView = buildFooterChip(context, MIN_TOUCH_TARGET_DP, 12f, false, View.GONE, new OnClickListener() {
             @Override
             public void onClick(View v) {
                 if (wifiPaired && wifiUnpairListener != null) {
@@ -176,7 +181,7 @@ public class ModePickerView extends WatchOverlayView {
             }
         });
 
-        langChipView = buildFooterChip(context, 36f, 10f, true, View.VISIBLE, new OnClickListener() {
+        langChipView = buildFooterChip(context, MIN_TOUCH_TARGET_DP, 10f, true, View.VISIBLE, new OnClickListener() {
             @Override
             public void onClick(View v) {
                 disarmWifiUnpair();
@@ -185,7 +190,7 @@ public class ModePickerView extends WatchOverlayView {
             }
         });
 
-        sensorsChipView = buildFooterChip(context, 36f, 10f, true, View.VISIBLE, new OnClickListener() {
+        sensorsChipView = buildFooterChip(context, MIN_TOUCH_TARGET_DP, 10f, true, View.VISIBLE, new OnClickListener() {
             @Override
             public void onClick(View v) {
                 disarmWifiUnpair();
@@ -222,7 +227,9 @@ public class ModePickerView extends WatchOverlayView {
         chip.setGravity(Gravity.CENTER);
         chip.setSingleLine(true);
         chip.setEllipsize(TextUtils.TruncateAt.END);
-        chip.setMinHeight(dp(minHeightDp));
+        int minH = dp(minHeightDp);
+        chip.setMinHeight(minH);
+        chip.setMinimumHeight(minH);
         int padH = dp(horizPadDp);
         int padV = dp(6f);
         chip.setPadding(padH, padV, padH, padV);
@@ -247,8 +254,8 @@ public class ModePickerView extends WatchOverlayView {
         LinearLayout box = new LinearLayout(context);
         box.setOrientation(VERTICAL);
         box.setGravity(Gravity.CENTER_VERTICAL);
-        box.setPadding(dp(9f), dp(3f), dp(9f), dp(3f));
-        box.setMinimumHeight(dp(32f));
+        box.setPadding(dp(9f), dp(4f), dp(9f), dp(4f));
+        box.setMinimumHeight(dp(MIN_TOUCH_TARGET_DP));
         box.setClickable(true);
 
         LinearLayout titleRow = new LinearLayout(context);

@@ -5,6 +5,7 @@ import android.graphics.Canvas;
 import android.graphics.Paint;
 import android.graphics.RectF;
 import android.graphics.Typeface;
+import android.text.TextUtils;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
@@ -13,7 +14,7 @@ import android.widget.TextView;
 /**
  * Lightweight pure-black OLED calibrating overlay for Wear OS.
  * Renders a crisp circular progress ring around the inner bezel, an acoustic wave badge,
- * localized status copy, and a single-tap Stop pill button (>= 36dp touch target) within
+ * localized status copy, and a single-tap Stop pill button (>= 48dp touch target) within
  * round-screen safe insets.
  */
 public final class CalibrationOverlayView extends WatchOverlayView {
@@ -67,7 +68,7 @@ public final class CalibrationOverlayView extends WatchOverlayView {
         WaveIconView waveIcon = new WaveIconView(context);
         int iconSize = dp(32f);
         LayoutParams iconLp = new LayoutParams(iconSize, iconSize);
-        iconLp.bottomMargin = dp(8f);
+        iconLp.bottomMargin = dp(6f);
         contentContainer.addView(waveIcon, iconLp);
 
         titleView = new TextView(context);
@@ -76,8 +77,10 @@ public final class CalibrationOverlayView extends WatchOverlayView {
         titleView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f);
         titleView.setTypeface(Typeface.DEFAULT_BOLD);
         titleView.setGravity(Gravity.CENTER);
+        titleView.setSingleLine(true);
+        titleView.setEllipsize(TextUtils.TruncateAt.END);
         LayoutParams titleLp = new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT);
-        titleLp.bottomMargin = dp(3f);
+        titleLp.bottomMargin = dp(2f);
         contentContainer.addView(titleView, titleLp);
 
         sublabelView = new TextView(context);
@@ -85,8 +88,10 @@ public final class CalibrationOverlayView extends WatchOverlayView {
         sublabelView.setTextColor(FG_SUB);
         sublabelView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
         sublabelView.setGravity(Gravity.CENTER);
+        sublabelView.setSingleLine(true);
+        sublabelView.setEllipsize(TextUtils.TruncateAt.END);
         LayoutParams subLp = new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT);
-        subLp.bottomMargin = dp(12f);
+        subLp.bottomMargin = dp(8f);
         contentContainer.addView(sublabelView, subLp);
 
         stopButton = new TextView(context);
@@ -95,11 +100,15 @@ public final class CalibrationOverlayView extends WatchOverlayView {
         stopButton.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
         stopButton.setTypeface(Typeface.DEFAULT_BOLD);
         stopButton.setGravity(Gravity.CENTER);
+        stopButton.setSingleLine(true);
+        stopButton.setEllipsize(TextUtils.TruncateAt.END);
+        int stopMinH = dp(MIN_TOUCH_TARGET_DP);
         stopButton.setMinWidth(dp(96f));
-        stopButton.setMinHeight(dp(38f));
+        stopButton.setMinHeight(stopMinH);
+        stopButton.setMinimumHeight(stopMinH);
         stopButton.setPadding(dp(22f), dp(8f), dp(22f), dp(8f));
         stopButton.setClickable(true);
-        applyRoundedBackground(stopButton, 20f, STOP_FILL, Math.max(1, dp(1f)), STOP_STROKE);
+        applyRoundedBackground(stopButton, 24f, STOP_FILL, Math.max(1, dp(1f)), STOP_STROKE);
         stopButton.setOnClickListener(new OnClickListener() {
             @Override
             public void onClick(View v) {
