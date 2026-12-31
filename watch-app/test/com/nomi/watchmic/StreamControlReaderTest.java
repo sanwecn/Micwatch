@@ -14,6 +14,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 
 /**
@@ -126,6 +127,7 @@ public class StreamControlReaderTest {
         testOversizePayloadDisconnectsAndClosesSocket();
         testShortFrameDoesNotStallAndBatchesOneReadPerFlush();
         testEofTeardownEmptyAndTruncatedHeader();
+        testWatchdogArmedOnlyByHeartbeatAndLegacyClientsStayConnected();
         System.out.println("StreamControlReaderTest: all " + TestSupport.passedCount() + " assertions passed.");
     }
 
@@ -251,14 +253,14 @@ public class StreamControlReaderTest {
             CountingInputStream countingIn = new CountingInputStream(new ByteArrayInputStream(streamBytes));
             RecordingCloseable sock = new RecordingCloseable();
             AtomicBoolean sessionAlive = new AtomicBoolean(true);
-            long[] lastPeerRxMs = new long[]{0L};
+            AtomicLong lastPeerRxMs = new AtomicLong(0L);
 
             service.runStreamControlReaderLoop(
                     sock, countingIn, Protocol.SR_USB, gen, true, sessionAlive, lastPeerRxMs);
 
             TestSupport.assertEquals("EOF should clear sessionAlive", false, sessionAlive.get());
             TestSupport.assertEquals("EOF should close socket once", 1, sock.closeCalls.get());
-            TestSupport.assertTrue("lastPeerRxMs should be updated", lastPeerRxMs[0] > 0L);
+            TestSupport.assertTrue("lastPeerRxMs should be updated", lastPeerRxMs.get() > 0L);
 
             TestSupport.assertEquals("Expected two mute transitions (true, false)", 2, muteEvents.size());
             TestSupport.assertEquals("First CTRL should mute", true, muteEvents.get(0).booleanValue());
@@ -316,7 +318,7 @@ public class StreamControlReaderTest {
 
             RecordingCloseable sock = new RecordingCloseable();
             AtomicBoolean sessionAlive = new AtomicBoolean(true);
-            long[] lastPeerRxMs = new long[]{0L};
+            AtomicLong lastPeerRxMs = new AtomicLong(0L);
 
             service.runStreamControlReaderLoop(
                     sock, new ByteArrayInputStream(streamBytes), Protocol.SR_BT, gen, false, sessionAlive, lastPeerRxMs);
@@ -361,7 +363,7 @@ public class StreamControlReaderTest {
 
             RecordingCloseable sock = new RecordingCloseable();
             AtomicBoolean sessionAlive = new AtomicBoolean(true);
-            long[] lastPeerRxMs = new long[]{0L};
+            AtomicLong lastPeerRxMs = new AtomicLong(0L);
 
             service.runStreamControlReaderLoop(
                     sock, new ByteArrayInputStream(streamBytes), Protocol.SR_USB, gen, true, sessionAlive, lastPeerRxMs);
@@ -396,7 +398,7 @@ public class StreamControlReaderTest {
 
             RecordingCloseable sock = new RecordingCloseable();
             AtomicBoolean sessionAlive = new AtomicBoolean(true);
-            long[] lastPeerRxMs = new long[]{0L};
+            AtomicLong lastPeerRxMs = new AtomicLong(0L);
 
             service.runStreamControlReaderLoop(
                     sock, new ByteArrayInputStream(streamBytes), Protocol.SR_USB, gen, true, sessionAlive, lastPeerRxMs);
@@ -431,7 +433,7 @@ public class StreamControlReaderTest {
         CountingInputStream countingPipeIn = new CountingInputStream(pipeIn);
         RecordingCloseable pipeSock = new RecordingCloseable();
         AtomicBoolean pipeAlive = new AtomicBoolean(true);
-        long[] pipeRxMs = new long[]{0L};
+        AtomicLong pipeRxMs = new AtomicLong(0L);
 
         Thread readerThread = new Thread(
                 () -> pipeService.runStreamControlReaderLoop(
@@ -478,7 +480,7 @@ public class StreamControlReaderTest {
                 new CountingInputStream(new ChunkedInputStream(batch1, batch2, batch3));
         RecordingCloseable batchSock = new RecordingCloseable();
         AtomicBoolean batchAlive = new AtomicBoolean(true);
-        long[] batchRxMs = new long[]{0L};
+        AtomicLong batchRxMs = new AtomicLong(0L);
 
         batchService.runStreamControlReaderLoop(
                 batchSock, chunkedCountingIn, Protocol.SR_BT, genBatch, false, batchAlive, batchRxMs);
@@ -504,17 +506,17 @@ public class StreamControlReaderTest {
         // Empty stream (immediate EOF at b0)
         RecordingCloseable emptySock = new RecordingCloseable();
         AtomicBoolean emptyAlive = new AtomicBoolean(true);
-        long[] emptyRx = new long[]{0L};
+        AtomicLong emptyRx = new AtomicLong(0L);
         service.runStreamControlReaderLoop(
                 emptySock, new ByteArrayInputStream(new byte[0]), Protocol.SR_USB, gen, true, emptyAlive, emptyRx);
         TestSupport.assertEquals("Empty EOF clears sessionAlive", false, emptyAlive.get());
         TestSupport.assertEquals("Empty EOF closes socket", 1, emptySock.closeCalls.get());
-        TestSupport.assertEquals("Empty EOF leaves lastPeerRxMs unchanged", 0L, emptyRx[0]);
+        TestSupport.assertEquals("Empty EOF leaves lastPeerRxMs unchanged", 0L, emptyRx.get());
 
         // Truncated header (EOF at b1)
         RecordingCloseable truncSock = new RecordingCloseable();
         AtomicBoolean truncAlive = new AtomicBoolean(true);
-        long[] truncRx = new long[]{0L};
+        AtomicLong truncRx = new AtomicLong(0L);
         service.runStreamControlReaderLoop(
                 truncSock,
                 new ByteArrayInputStream(new byte[]{Protocol.MAGIC_0}),
@@ -525,9 +527,102 @@ public class StreamControlReaderTest {
                 truncRx);
         TestSupport.assertEquals("Truncated EOF clears sessionAlive", false, truncAlive.get());
         TestSupport.assertEquals("Truncated EOF closes socket", 1, truncSock.closeCalls.get());
-        TestSupport.assertEquals("Truncated EOF leaves lastPeerRxMs unchanged", 0L, truncRx[0]);
+        TestSupport.assertEquals("Truncated EOF leaves lastPeerRxMs unchanged", 0L, truncRx.get());
         destroyService(service);
 
         System.out.println("PASS testEofTeardownEmptyAndTruncatedHeader");
+    }
+
+    private static void testWatchdogArmedOnlyByHeartbeatAndLegacyClientsStayConnected() throws Exception {
+        final int gen = 14;
+        AudioBridgeService service = createActiveService(gen, Mode.BLUETOOTH);
+        try {
+            // 1. Legacy PC client sends TYPE_ACOUSTIC_CMD + TYPE_CTRL without TYPE_HEARTBEAT.
+            byte[] nonHeartbeatStream = concat(
+                    buildFrame(Protocol.TYPE_ACOUSTIC_CMD, 0,
+                            buildAcousticCmdPayload(Protocol.ACOUSTIC_CMD_SET_PRESENCE_WAKE, 0, 0)),
+                    buildFrame(Protocol.TYPE_ACOUSTIC_CMD, 0,
+                            buildAcousticCmdPayload(Protocol.ACOUSTIC_CMD_SET_DOOR_SENTINEL, 0, 0)),
+                    buildFrame(Protocol.TYPE_ACOUSTIC_CMD, 0,
+                            buildAcousticCmdPayload(Protocol.ACOUSTIC_CMD_SET_SENSOR_LIVE, 0, 0)),
+                    buildFrame(Protocol.TYPE_CTRL, Protocol.FLAG_MUTED, null));
+
+            RecordingCloseable legacySock = new RecordingCloseable();
+            AtomicBoolean legacyAlive = new AtomicBoolean(true);
+            AtomicLong legacyRxMs = new AtomicLong(0L);
+            AtomicBoolean legacyArmed = new AtomicBoolean(false);
+
+            service.runStreamControlReaderLoop(
+                    legacySock,
+                    new ByteArrayInputStream(nonHeartbeatStream),
+                    Protocol.SR_BT,
+                    gen,
+                    false,
+                    legacyAlive,
+                    legacyRxMs,
+                    legacyArmed);
+
+            TestSupport.assertTrue("Non-heartbeat frames must still update lastPeerRxMs", legacyRxMs.get() > 0L);
+            TestSupport.assertEquals("TYPE_ACOUSTIC_CMD and TYPE_CTRL must not arm peerHeartbeatArmed",
+                    false, legacyArmed.get());
+            TestSupport.assertEquals("Unarmed watchdog must not time out even after >6500ms",
+                    false,
+                    AudioBridgeService.isPeerHeartbeatTimedOut(
+                            legacyArmed.get(), legacyRxMs.get(), legacyRxMs.get() + 20_000L));
+
+            // 2. Patched PC client sends TYPE_HEARTBEAT -> arms peerHeartbeatArmed and updates lastPeerRxMs.
+            byte[] heartbeatStream = concat(
+                    buildFrame(Protocol.TYPE_HEARTBEAT, 0, null),
+                    buildFrame(Protocol.TYPE_ACOUSTIC_CMD, 0,
+                            buildAcousticCmdPayload(Protocol.ACOUSTIC_CMD_SET_SENSOR_LIVE, 1, 0)));
+
+            RecordingCloseable hbSock = new RecordingCloseable();
+            AtomicBoolean hbAlive = new AtomicBoolean(true);
+            AtomicLong hbRxMs = new AtomicLong(0L);
+            AtomicBoolean hbArmed = new AtomicBoolean(false);
+
+            service.runStreamControlReaderLoop(
+                    hbSock,
+                    new ByteArrayInputStream(heartbeatStream),
+                    Protocol.SR_BT,
+                    gen,
+                    false,
+                    hbAlive,
+                    hbRxMs,
+                    hbArmed);
+
+            TestSupport.assertTrue("TYPE_HEARTBEAT must update lastPeerRxMs", hbRxMs.get() > 0L);
+            TestSupport.assertEquals("TYPE_HEARTBEAT must arm peerHeartbeatArmed", true, hbArmed.get());
+            TestSupport.assertEquals("Armed watchdog must not time out at exactly 6500ms",
+                    false,
+                    AudioBridgeService.isPeerHeartbeatTimedOut(
+                            hbArmed.get(), hbRxMs.get(), hbRxMs.get() + AudioBridgeService.PEER_HEARTBEAT_TIMEOUT_MS));
+            TestSupport.assertEquals("Armed watchdog must time out after 6500ms",
+                    true,
+                    AudioBridgeService.isPeerHeartbeatTimedOut(
+                            hbArmed.get(),
+                            hbRxMs.get(),
+                            hbRxMs.get() + AudioBridgeService.PEER_HEARTBEAT_TIMEOUT_MS + 1L));
+            TestSupport.assertEquals("Armed watchdog must not time out when lastPeerRxMs is 0",
+                    false, AudioBridgeService.isPeerHeartbeatTimedOut(true, 0L, 20_000L));
+
+            // 3. 7-parameter overload handles TYPE_HEARTBEAT safely with null peerHeartbeatArmed.
+            RecordingCloseable overloadSock = new RecordingCloseable();
+            AtomicBoolean overloadAlive = new AtomicBoolean(true);
+            AtomicLong overloadRxMs = new AtomicLong(0L);
+            service.runStreamControlReaderLoop(
+                    overloadSock,
+                    new ByteArrayInputStream(buildFrame(Protocol.TYPE_HEARTBEAT, 0, null)),
+                    Protocol.SR_BT,
+                    gen,
+                    false,
+                    overloadAlive,
+                    overloadRxMs);
+            TestSupport.assertTrue("7-param overload updates lastPeerRxMs on TYPE_HEARTBEAT", overloadRxMs.get() > 0L);
+
+            System.out.println("PASS testWatchdogArmedOnlyByHeartbeatAndLegacyClientsStayConnected");
+        } finally {
+            destroyService(service);
+        }
     }
 }
