@@ -153,4 +153,50 @@ inline UsbRecoveryDecision evaluateGhostUsbRecovery(uint64_t nowMs, uint64_t gho
     return d;
 }
 
+inline constexpr uint64_t kRenderIdleParkMs = 1500ULL;
+
+struct RenderIdleDecision {
+    bool shouldPark = false;
+    uint32_t waitMs = kInfiniteWaitMs;
+};
+
+/**
+ * Evaluates WASAPI primary render thread idle-parking state.
+ * - When no output device is selected (!hasOutputDevice) or already parked (!renderActive):
+ *   returns shouldPark=true and waitMs=kInfiniteWaitMs (0 Hz idle wakeups).
+ * - While active: stays active whenever ring has pending audio or the resampler is still primed/active,
+ *   or while elapsed idle time since idleSinceMs is below graceMs (default kRenderIdleParkMs = 1500 ms).
+ * - Once ring stays empty and resampler is unprimed for at least graceMs, triggers parking.
+ */
+inline RenderIdleDecision evaluateRenderIdleAction(bool hasOutputDevice, bool renderActive, bool hasPendingAudio,
+                                                   bool resamplerActive, uint64_t nowMs, uint64_t idleSinceMs,
+                                                   uint64_t graceMs = kRenderIdleParkMs,
+                                                   uint32_t activePollWaitMs = 60u) {
+    RenderIdleDecision d;
+    if (!hasOutputDevice || !renderActive) {
+        d.shouldPark = true;
+        d.waitMs = kInfiniteWaitMs;
+        return d;
+    }
+    if (hasPendingAudio || resamplerActive) {
+        d.shouldPark = false;
+        d.waitMs = activePollWaitMs;
+        return d;
+    }
+    if (idleSinceMs == 0ULL || nowMs < idleSinceMs) {
+        d.shouldPark = false;
+        d.waitMs = activePollWaitMs;
+        return d;
+    }
+    const uint64_t idleElapsed = nowMs - idleSinceMs;
+    if (idleElapsed >= graceMs) {
+        d.shouldPark = true;
+        d.waitMs = kInfiniteWaitMs;
+        return d;
+    }
+    d.shouldPark = false;
+    d.waitMs = activePollWaitMs;
+    return d;
+}
+
 } // namespace nomi

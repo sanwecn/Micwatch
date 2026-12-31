@@ -20,6 +20,7 @@
 #include "config.hpp"
 #include "diagnostics.hpp"
 #include "dsp.hpp"
+#include "idle_wait_policy.hpp"
 #include "monitor_logic.hpp"
 #include "room_eq.hpp"
 #include "protocol.hpp"
@@ -427,6 +428,7 @@ public:
             outputDeviceId_ = outputDeviceId;
         }
         outputPaused_.store(outputDeviceId.empty(), std::memory_order_relaxed);
+        renderActive_.store(false, std::memory_order_release);
         if (renderWakeEvent_) ResetEvent(renderWakeEvent_);
         running_.store(true);
         renderThread_ = std::thread(&WasapiAudioSystem::renderLoop, this);
@@ -690,6 +692,13 @@ public:
                 resetMonitorResampler_.store(true, std::memory_order_release);
                 lastEffectiveRate_ = effectiveRate;
             }
+            if (pushToPrimary && ring_.available() > 0) {
+                // Full fence pairs with renderLoop's park teardown fence so a concurrent push never misses a wake.
+                std::atomic_thread_fence(std::memory_order_seq_cst);
+                if (!renderActive_.exchange(true, std::memory_order_acq_rel)) {
+                    if (renderWakeEvent_) SetEvent(renderWakeEvent_);
+                }
+            }
         }
 
         if (calRes.completed) {
@@ -813,8 +822,6 @@ private:
 
     void renderLoop() {
         CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-        DWORD taskIdx = 0;
-        HANDLE mmcss = AvSetMmThreadCharacteristicsW(L"Pro Audio", &taskIdx);
 
         // Register IMMNotificationClient on a dedicated MTA IMMDeviceEnumerator
         notifyRegistered_.store(false, std::memory_order_release);
@@ -868,11 +875,15 @@ private:
             if (devId.empty()) {
                 outputPaused_.store(true, std::memory_order_relaxed);
                 lastBufferMs_.store(0.0f, std::memory_order_relaxed);
+                renderActive_.store(false, std::memory_order_release);
                 clearDiagError(L"WASAPI_RENDER");
                 ring_.clear();
                 while (running_.load() && !renderReopen_.load()) {
+                    const auto idleDecision = evaluateRenderIdleAction(false, false, false, false, 0ULL, 0ULL);
+                    const DWORD waitMs =
+                        (idleDecision.waitMs == kInfiniteWaitMs) ? INFINITE : static_cast<DWORD>(idleDecision.waitMs);
                     if (wakeEvt) {
-                        WaitForSingleObject(wakeEvt, 250);
+                        WaitForSingleObject(wakeEvt, waitMs);
                     } else {
                         Sleep(250);
                     }
@@ -883,6 +894,30 @@ private:
                 continue;
             }
             outputPaused_.store(false, std::memory_order_relaxed);
+
+            if (!renderActive_.load(std::memory_order_acquire)) {
+                if (ring_.available() > 0) {
+                    renderActive_.store(true, std::memory_order_release);
+                } else {
+                    lastBufferMs_.store(0.0f, std::memory_order_relaxed);
+                    while (running_.load() && !renderReopen_.load() && !renderActive_.load(std::memory_order_acquire)) {
+                        if (ring_.available() > 0) {
+                            renderActive_.store(true, std::memory_order_release);
+                            break;
+                        }
+                        const auto parkDecision = evaluateRenderIdleAction(true, false, false, false, 0ULL, 0ULL);
+                        const DWORD waitMs = (parkDecision.waitMs == kInfiniteWaitMs)
+                                                 ? INFINITE
+                                                 : static_cast<DWORD>(parkDecision.waitMs);
+                        if (wakeEvt) {
+                            WaitForSingleObject(wakeEvt, waitMs);
+                        } else {
+                            Sleep(250);
+                        }
+                    }
+                    continue;
+                }
+            }
 
             WasapiEndpoint ep;
             IAudioRenderClient* rc = nullptr;
@@ -918,6 +953,9 @@ private:
             }
 
             if (ok) {
+                DWORD taskIdx = 0;
+                HANDLE mmcss = AvSetMmThreadCharacteristicsW(L"Pro Audio", &taskIdx);
+
                 if (hadRenderError) {
                     recordDiag(DiagSeverity::Info, L"WASAPI_RENDER", L"WASAPI_RENDER_RECOVERED",
                                L"Render audio stream recovered");
@@ -934,9 +972,22 @@ private:
 
                 HRESULT loopErr = S_OK;
                 const wchar_t* loopStep = nullptr;
+                uint64_t idleSinceMs = 0ULL;
+                bool parkedDueToIdle = false;
+                bool releasedSilentTail = false;
 
                 while (running_.load() && !renderReopen_.load()) {
-                    DWORD waitRes = WaitForSingleObject(wakeEvt, 60);
+                    const uint64_t nowBeforeWaitMs = static_cast<uint64_t>(GetTickCount64());
+                    const auto preWaitDecision = evaluateRenderIdleAction(
+                        true, true, ring_.available() > 0, resampler_.isPrimed(), nowBeforeWaitMs, idleSinceMs);
+                    if (preWaitDecision.shouldPark && releasedSilentTail) {
+                        parkedDueToIdle = true;
+                        break;
+                    }
+
+                    const DWORD waitTimeout =
+                        (preWaitDecision.waitMs == kInfiniteWaitMs) ? 60u : static_cast<DWORD>(preWaitDecision.waitMs);
+                    DWORD waitRes = WaitForSingleObject(wakeEvt, waitTimeout);
                     if (!running_.load() || renderReopen_.load()) break;
                     if (waitRes != WAIT_OBJECT_0 && waitRes != WAIT_TIMEOUT) break;
 
@@ -952,7 +1003,16 @@ private:
                         break;
                     }
                     UINT32 avail = (bufFrames > padding) ? (bufFrames - padding) : 0;
-                    if (avail == 0) continue;
+                    if (avail == 0) {
+                        const uint64_t nowMs = static_cast<uint64_t>(GetTickCount64());
+                        if (ring_.available() == 0 && !resampler_.isPrimed()) {
+                            if (idleSinceMs == 0ULL) idleSinceMs = nowMs;
+                        } else {
+                            idleSinceMs = 0ULL;
+                            releasedSilentTail = false;
+                        }
+                        continue;
+                    }
                     if (avail > 4096) avail = 4096;
 
                     BYTE* pData = nullptr;
@@ -968,36 +1028,68 @@ private:
                     bool countUnderruns = !telemetrySuppressed_.load(std::memory_order_relaxed);
                     const bool fullPrime =
                         bufferPreset_.load(std::memory_order_relaxed) == BufferPreset::Balanced && tgtMs > 45.0f;
-                    float curMs =
-                        resampler_.pull(ring_, monoBuf, avail, srcRate, dstRate, tgtMs, countUnderruns, fullPrime);
+                    bool pullSilent = false;
+                    float curMs = resampler_.pull(ring_, monoBuf, avail, srcRate, dstRate, tgtMs, countUnderruns,
+                                                  fullPrime, &pullSilent);
                     lastBufferMs_.store(curMs, std::memory_order_relaxed);
 
-                    if (useFloat) {
-                        float* out = reinterpret_cast<float*>(pData);
-                        for (UINT32 f = 0; f < avail; ++f) {
-                            float s = monoBuf[f];
-                            for (uint16_t c = 0; c < dstCh; ++c) {
-                                *out++ = (c < 2) ? s : 0.0f;
-                            }
-                        }
+                    HRESULT hrRel = S_OK;
+                    if (pullSilent) {
+                        hrRel = rc->ReleaseBuffer(avail, AUDCLNT_BUFFERFLAGS_SILENT);
+                        releasedSilentTail = true;
                     } else {
-                        int16_t* out = reinterpret_cast<int16_t*>(pData);
-                        for (UINT32 f = 0; f < avail; ++f) {
-                            int16_t s = static_cast<int16_t>(std::clamp(monoBuf[f], -1.0f, 1.0f) * 32767.0f);
-                            for (uint16_t c = 0; c < dstCh; ++c) {
-                                *out++ = (c < 2) ? s : 0;
+                        releasedSilentTail = false;
+                        if (useFloat) {
+                            float* out = reinterpret_cast<float*>(pData);
+                            for (UINT32 f = 0; f < avail; ++f) {
+                                float s = monoBuf[f];
+                                for (uint16_t c = 0; c < dstCh; ++c) {
+                                    *out++ = (c < 2) ? s : 0.0f;
+                                }
+                            }
+                        } else {
+                            int16_t* out = reinterpret_cast<int16_t*>(pData);
+                            for (UINT32 f = 0; f < avail; ++f) {
+                                int16_t s = static_cast<int16_t>(std::clamp(monoBuf[f], -1.0f, 1.0f) * 32767.0f);
+                                for (uint16_t c = 0; c < dstCh; ++c) {
+                                    *out++ = (c < 2) ? s : 0;
+                                }
                             }
                         }
+                        hrRel = rc->ReleaseBuffer(avail, 0);
                     }
-
-                    HRESULT hrRel = rc->ReleaseBuffer(avail, 0);
                     if (FAILED(hrRel)) {
                         loopErr = hrRel;
                         loopStep = L"ReleaseBuffer";
                         break;
                     }
+
+                    const uint64_t nowMs = static_cast<uint64_t>(GetTickCount64());
+                    if (ring_.available() == 0 && !resampler_.isPrimed() && pullSilent) {
+                        if (idleSinceMs == 0ULL) {
+                            idleSinceMs = nowMs;
+                        } else if (evaluateRenderIdleAction(true, true, false, false, nowMs, idleSinceMs).shouldPark) {
+                            parkedDueToIdle = true;
+                            break;
+                        }
+                    } else {
+                        idleSinceMs = 0ULL;
+                    }
                 }
                 ep.audioClient->Stop();
+                releaseEndpoint(ep, rc);
+                if (mmcss) {
+                    AvRevertMmThreadCharacteristics(mmcss);
+                    mmcss = nullptr;
+                }
+                if (parkedDueToIdle) {
+                    lastBufferMs_.store(0.0f, std::memory_order_relaxed);
+                    renderActive_.store(false, std::memory_order_release);
+                    std::atomic_thread_fence(std::memory_order_seq_cst);
+                    if (ring_.available() > 0) {
+                        renderActive_.store(true, std::memory_order_release);
+                    }
+                }
                 if (FAILED(loopErr) && running_.load() && !renderReopen_.load()) {
                     hadRenderError = true;
                     recordDiag(DiagSeverity::Error, L"WASAPI_RENDER", L"WASAPI_RENDER_ERR",
@@ -1044,7 +1136,6 @@ private:
             notifyEnum = nullptr;
         }
 
-        if (mmcss) AvRevertMmThreadCharacteristics(mmcss);
         CoUninitialize();
     }
 
@@ -1554,6 +1645,7 @@ private:
 
     std::atomic<bool> running_{false};
     std::atomic<bool> outputPaused_{false};
+    std::atomic<bool> renderActive_{false};
     std::atomic<bool> renderReopen_{false};
     std::atomic<bool> resetResampler_{false};
     std::atomic<bool> monitorRunning_{false};
