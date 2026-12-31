@@ -412,10 +412,20 @@ public class AudioBridgeService extends Service {
     };
 
     private SensorManager sensorManager;
+    private volatile SensorManager cachedCapabilitySensorManager;
+    private volatile boolean cachedHasLightSensor;
+    private volatile boolean cachedHasPressureSensor;
     private final Object sensorThreadLock = new Object();
     private HandlerThread sensorHandlerThread;
     private Handler sensorHandler;
     private final Object sensorSnapshotPublishLock = new Object();
+    private final PresenceLightDetector.Snapshot lightSnapshotScratch = new PresenceLightDetector.Snapshot();
+    private final BarometerDoorDetector.Snapshot baroSnapshotScratch = new BarometerDoorDetector.Snapshot();
+    private final byte[] sensorLiveEncodeScratch = new byte[Protocol.SENSOR_LIVE_PAYLOAD_LEN];
+    private long lastSensorLivePublishMs = Long.MIN_VALUE;
+    private int sensorLiveSnapshotBuildCount = 0;
+    private volatile boolean lightLiveSamplePublished = false;
+    private volatile boolean baroLiveSamplePublished = false;
     // Immutable 12-byte TYPE_SENSOR_LIVE payload published by sensor/lifecycle threads and read wait-free on audio loops
     private final AtomicReference<byte[]> latestSensorLiveSnapshot = new AtomicReference<>();
 
@@ -473,6 +483,7 @@ public class AudioBridgeService extends Service {
         audioManager = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
         scheduleSpeakerVolumeCacheRefresh();
         sensorManager = (SensorManager) getSystemService(Context.SENSOR_SERVICE);
+        cacheSensorCapabilities(sensorManager);
         PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
         if (pm != null) {
             wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "NomiWatchMic::AudioBridge");
@@ -4028,16 +4039,41 @@ public class AudioBridgeService extends Service {
         refreshForegroundNotification();
     }
 
+    private void cacheSensorCapabilities(SensorManager sm) {
+        if (sm == null) {
+            cachedHasLightSensor = false;
+            cachedHasPressureSensor = false;
+            cachedCapabilitySensorManager = null;
+            return;
+        }
+        boolean hasLight = sm.getDefaultSensor(Sensor.TYPE_LIGHT, true) != null
+                || sm.getDefaultSensor(Sensor.TYPE_LIGHT, false) != null
+                || sm.getDefaultSensor(Sensor.TYPE_LIGHT) != null;
+        boolean hasPressure = sm.getDefaultSensor(Sensor.TYPE_PRESSURE) != null;
+        cachedHasLightSensor = hasLight;
+        cachedHasPressureSensor = hasPressure;
+        cachedCapabilitySensorManager = sm;
+    }
+
+    private SensorManager ensureSensorCapabilitiesCached() {
+        SensorManager sm = sensorManager;
+        if (sm == null) {
+            return null;
+        }
+        if (sm != cachedCapabilitySensorManager) {
+            cacheSensorCapabilities(sm);
+        }
+        return sm;
+    }
+
     boolean hasLightSensorHardware() {
-        if (sensorManager == null) return false;
-        return sensorManager.getDefaultSensor(Sensor.TYPE_LIGHT, true) != null
-                || sensorManager.getDefaultSensor(Sensor.TYPE_LIGHT, false) != null
-                || sensorManager.getDefaultSensor(Sensor.TYPE_LIGHT) != null;
+        if (ensureSensorCapabilitiesCached() == null) return false;
+        return cachedHasLightSensor;
     }
 
     boolean hasPressureSensorHardware() {
-        if (sensorManager == null) return false;
-        return sensorManager.getDefaultSensor(Sensor.TYPE_PRESSURE) != null;
+        if (ensureSensorCapabilitiesCached() == null) return false;
+        return cachedHasPressureSensor;
     }
 
     boolean hasActiveWatchSensors() {
@@ -4102,6 +4138,7 @@ public class AudioBridgeService extends Service {
     private void startPresenceLightMonitor(boolean allowWakeUp) {
         synchronized (presenceSensorLock) {
             presenceLightDetector.reset();
+            lightLiveSamplePublished = false;
             pendingPresenceWake.set(null);
             if (!presenceSensorRegistered && sensorManager != null && !destroying.get() && !watchSensorsPaused) {
                 Sensor light;
@@ -4143,6 +4180,7 @@ public class AudioBridgeService extends Service {
         synchronized (presenceSensorLock) {
             pendingPresenceWake.set(null);
             presenceLightDetector.reset();
+            lightLiveSamplePublished = false;
             if (presenceSensorRegistered) {
                 presenceSensorRegistered = false;
                 if (sensorManager != null) {
@@ -4161,7 +4199,10 @@ public class AudioBridgeService extends Service {
 
     void onAmbientLightSample(float lux, long nowMs) {
         PresenceLightDetector.Event evt = presenceLightDetector.onSample(lux, nowMs);
-        refreshSensorLiveSnapshot();
+        boolean force = !lightLiveSamplePublished || evt != null;
+        if (maybeRefreshSensorLiveSnapshot(nowMs, force)) {
+            lightLiveSamplePublished = true;
+        }
         if (evt != null && connected && running.get()) {
             pendingPresenceWake.set(evt);
             Log.i(TAG, "Presence light event: reason=" + evt.reason
@@ -4227,7 +4268,12 @@ public class AudioBridgeService extends Service {
         } else if (cmd.cmd == Protocol.ACOUSTIC_CMD_CANCEL_RIR_SWEEP) {
             cancelAcousticSweepCalibration(Protocol.ACOUSTIC_CANCEL_REASON_USER, false);
         } else if (cmd.cmd == Protocol.ACOUSTIC_CMD_SET_SENSOR_LIVE) {
-            sensorLiveStreamEnabled = (cmd.arg0 != 0);
+            boolean enable = (cmd.arg0 != 0);
+            boolean wasEnabled = sensorLiveStreamEnabled;
+            sensorLiveStreamEnabled = enable;
+            if (enable && !wasEnabled) {
+                refreshSensorLiveSnapshot();
+            }
             refreshForegroundNotification();
         }
     }
@@ -4329,36 +4375,74 @@ public class AudioBridgeService extends Service {
 
     private void refreshSensorLiveSnapshot() {
         synchronized (sensorSnapshotPublishLock) {
-            int sFlags = Protocol.SENSOR_LIVE_CAP_KNOWN;
-            if (hasLightSensorHardware()) {
-                sFlags |= Protocol.SENSOR_LIVE_HW_HAS_LIGHT;
+            refreshSensorLiveSnapshotLocked();
+            lastSensorLivePublishMs = Long.MIN_VALUE;
+        }
+    }
+
+    private boolean maybeRefreshSensorLiveSnapshot(long nowMs, boolean force) {
+        if (!sensorLiveStreamEnabled) {
+            return false;
+        }
+        synchronized (sensorSnapshotPublishLock) {
+            if (!sensorLiveStreamEnabled) {
+                return false;
             }
-            if (hasPressureSensorHardware()) {
-                sFlags |= Protocol.SENSOR_LIVE_HW_HAS_PRESSURE;
+            if (!force
+                    && lastSensorLivePublishMs != Long.MIN_VALUE
+                    && nowMs >= lastSensorLivePublishMs
+                    && (nowMs - lastSensorLivePublishMs) < SENSOR_LIVE_INTERVAL_MS) {
+                return false;
             }
-            if (watchSensorsPaused) {
-                sFlags |= Protocol.SENSOR_LIVE_PAUSED_ON_WATCH;
-            }
-            int curLux = 0;
-            int baseLux = 0;
-            if (!watchSensorsPaused && isPresenceLightActive() && presenceLightDetector.isInitialized()) {
+            refreshSensorLiveSnapshotLocked();
+            lastSensorLivePublishMs = nowMs;
+            return true;
+        }
+    }
+
+    private void refreshSensorLiveSnapshotLocked() {
+        sensorLiveSnapshotBuildCount++;
+        int sFlags = Protocol.SENSOR_LIVE_CAP_KNOWN;
+        if (hasLightSensorHardware()) {
+            sFlags |= Protocol.SENSOR_LIVE_HW_HAS_LIGHT;
+        }
+        if (hasPressureSensorHardware()) {
+            sFlags |= Protocol.SENSOR_LIVE_HW_HAS_PRESSURE;
+        }
+        if (watchSensorsPaused) {
+            sFlags |= Protocol.SENSOR_LIVE_PAUSED_ON_WATCH;
+        }
+        int curLux = 0;
+        int baseLux = 0;
+        if (!watchSensorsPaused && isPresenceLightActive()) {
+            presenceLightDetector.readSnapshot(lightSnapshotScratch);
+            if (lightSnapshotScratch.initialized) {
                 sFlags |= Protocol.SENSOR_LIVE_HAS_LIGHT;
-                curLux = Math.round(presenceLightDetector.getCurrentLux());
-                baseLux = Math.round(presenceLightDetector.getBaselineLux());
+                curLux = Math.round(lightSnapshotScratch.currentLux);
+                baseLux = Math.round(lightSnapshotScratch.baselineLux);
             }
-            int baroDeltaDpa = 0;
-            int baroThreshDpa = (int) Math.round(barometerDoorDetector.getCurrentThresholdPa() * 10.0);
-            int baroBaseOffset = 0;
-            if (!watchSensorsPaused && barometerRegistered && barometerDoorDetector.isInitialized()) {
-                sFlags |= Protocol.SENSOR_LIVE_HAS_BARO;
-                baroDeltaDpa = (int) Math.round(barometerDoorDetector.getCurrentDeltaPa() * 10.0);
-                double baseHpa = barometerDoorDetector.getBaselinePa() / 100.0;
-                baroBaseOffset = (int) Math.max(0L, Math.min(65535L, Math.round((baseHpa - 800.0) * 100.0)));
-            }
-            byte[] encoded = new byte[Protocol.SENSOR_LIVE_PAYLOAD_LEN];
-            Protocol.encodeSensorLivePayload(
-                    encoded, 0, sFlags, curLux, baseLux, baroDeltaDpa, baroThreshDpa, baroBaseOffset);
-            latestSensorLiveSnapshot.set(encoded);
+        }
+        barometerDoorDetector.readSnapshot(baroSnapshotScratch);
+        int baroDeltaDpa = 0;
+        int baroThreshDpa = (int) Math.round(baroSnapshotScratch.currentThresholdPa * 10.0);
+        int baroBaseOffset = 0;
+        if (!watchSensorsPaused && barometerRegistered && baroSnapshotScratch.initialized) {
+            sFlags |= Protocol.SENSOR_LIVE_HAS_BARO;
+            baroDeltaDpa = (int) Math.round(baroSnapshotScratch.currentDeltaPa * 10.0);
+            double baseHpa = baroSnapshotScratch.baselinePa / 100.0;
+            baroBaseOffset = (int) Math.max(0L, Math.min(65535L, Math.round((baseHpa - 800.0) * 100.0)));
+        }
+        Protocol.encodeSensorLivePayload(
+                sensorLiveEncodeScratch, 0, sFlags, curLux, baseLux, baroDeltaDpa, baroThreshDpa, baroBaseOffset);
+        byte[] previous = latestSensorLiveSnapshot.get();
+        if (previous == null || !Arrays.equals(previous, sensorLiveEncodeScratch)) {
+            latestSensorLiveSnapshot.set(Arrays.copyOf(sensorLiveEncodeScratch, Protocol.SENSOR_LIVE_PAYLOAD_LEN));
+        }
+    }
+
+    int getSensorLiveSnapshotBuildCountForTest() {
+        synchronized (sensorSnapshotPublishLock) {
+            return sensorLiveSnapshotBuildCount;
         }
     }
 
@@ -4381,6 +4465,7 @@ public class AudioBridgeService extends Service {
     void startBarometerMonitor() {
         synchronized (barometerLock) {
             barometerDoorDetector.reset();
+            baroLiveSamplePublished = false;
             pendingDoorEvent.set(null);
             if (!barometerRegistered && sensorManager != null && !destroying.get() && !watchSensorsPaused) {
                 Sensor pressure = sensorManager.getDefaultSensor(Sensor.TYPE_PRESSURE);
@@ -4409,6 +4494,7 @@ public class AudioBridgeService extends Service {
         synchronized (barometerLock) {
             pendingDoorEvent.set(null);
             barometerDoorDetector.reset();
+            baroLiveSamplePublished = false;
             if (barometerRegistered) {
                 barometerRegistered = false;
                 if (sensorManager != null) {
@@ -4424,7 +4510,10 @@ public class AudioBridgeService extends Service {
     void onBarometerSample(float pressureHpa, long nowMs) {
         if (!doorSentinelEnabled || !connected || !running.get()) return;
         BarometerDoorDetector.Event evt = barometerDoorDetector.onSampleHpa(pressureHpa, nowMs);
-        refreshSensorLiveSnapshot();
+        boolean force = !baroLiveSamplePublished || evt != null;
+        if (maybeRefreshSensorLiveSnapshot(nowMs, force)) {
+            baroLiveSamplePublished = true;
+        }
         if (evt != null) {
             pendingDoorEvent.set(evt);
             Log.i(TAG, "Barometer door pulse: kind=" + evt.kind + " delta=" + evt.deltaDeciPa + "dPa");
