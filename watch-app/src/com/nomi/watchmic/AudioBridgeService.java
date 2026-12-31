@@ -144,6 +144,7 @@ public class AudioBridgeService extends Service {
     static final long WIFI_IDLE_TIMEOUT_MS = 10L * 60L * 1000L;
     static final long BT_IDLE_TIMEOUT_MS = 10L * 60L * 1000L;
     static final int BT_ACCEPT_MAX_TIMEOUT_MS = 30_000;
+    static final int USB_POLL_MAX_TIMEOUT_MS = 30_000;
     static final long TEARDOWN_JOIN_DEADLINE_MS = 1500L;
     static final long CTRL_READER_JOIN_TIMEOUT_MS = 200L;
     static final long USB_PREEMPT_JOIN_TIMEOUT_MS = 500L;
@@ -355,6 +356,7 @@ public class AudioBridgeService extends Service {
     long wifiIdleTimeoutMs = WIFI_IDLE_TIMEOUT_MS;
     long btIdleTimeoutMs = BT_IDLE_TIMEOUT_MS;
     int btAcceptMaxTimeoutMs = BT_ACCEPT_MAX_TIMEOUT_MS;
+    int usbPollMaxTimeoutMs = USB_POLL_MAX_TIMEOUT_MS;
     long wifiPeerTimeoutMs = WIFI_PEER_TIMEOUT_MS;
     long wifiIdlePollMs = Long.MAX_VALUE;
     int wifiDiscoverySocketTimeoutMs = WIFI_DISCOVERY_MAX_TIMEOUT_MS;
@@ -1481,6 +1483,17 @@ public class AudioBridgeService extends Service {
         return new LocalServerSocket(name);
     }
 
+    int computeUsbPollTimeoutMs(long nowMs) {
+        long remainingWakeRenew = computeRemainingWakeLockRenewMs(nowMs);
+        long capMs = Math.max(1, usbPollMaxTimeoutMs);
+        long bounded = Math.min(capMs, remainingWakeRenew);
+        return (int) Math.max(1L, Math.min(Integer.MAX_VALUE, bounded));
+    }
+
+    int pollUsbServerFd(StructPollfd[] pollFds, int timeoutMs) throws ErrnoException {
+        return Os.poll(pollFds, timeoutMs);
+    }
+
     static boolean isAllowedUsbPeerUid(int uid) {
         return uid == Protocol.USB_SHELL_UID || uid == 0;
     }
@@ -1520,7 +1533,7 @@ public class AudioBridgeService extends Service {
                         if (pollFds != null) {
                             pollFds[0].revents = 0;
                             try {
-                                int ready = Os.poll(pollFds, 1000);
+                                int ready = pollUsbServerFd(pollFds, computeUsbPollTimeoutMs(clockElapsedMs()));
                                 if (ready == 0) {
                                     continue;
                                 }

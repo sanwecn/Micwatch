@@ -3,7 +3,12 @@ package com.nomi.watchmic;
 import android.bluetooth.BluetoothAdapter;
 import android.bluetooth.BluetoothServerSocket;
 import android.media.AudioTrack;
+import android.net.LocalServerSocket;
+import android.system.ErrnoException;
+import android.system.OsConstants;
+import android.system.StructPollfd;
 
+import java.io.FileDescriptor;
 import java.io.IOException;
 import java.lang.reflect.Method;
 import java.net.DatagramPacket;
@@ -28,7 +33,9 @@ import java.util.concurrent.atomic.AtomicReference;
  *    when empty, and wakes promptly on peer disconnect via loopback datagram.
  * 4. runWifiLoop disconnected wait uses adaptive deadlines and never re-acquires lockStateMonitor on idle wakeups.
  * 5. runBluetoothLoop passes bounded adaptive timeout to server.accept(timeoutMs) with <= 20 exceptions per 10 min.
- * 6. Simulated 60-second before-and-after benchmark asserts >95% wakeup reduction and fails if sub-second polling returns.
+ * 6. runUsbLoop bounds Os.poll timeout by computeRemainingWakeLockRenewMs (capped at 30,000 ms), aligns with
+ *    WAKE_LOCK_RENEW_INTERVAL_MS, and wakes immediately on stopBridgeInternal teardown.
+ * 7. Simulated 60-second before-and-after benchmark asserts >95% wakeup reduction and fails if sub-second/1s polling returns.
  */
 public class AdaptiveTimeoutRegressionTest {
 
@@ -38,6 +45,8 @@ public class AdaptiveTimeoutRegressionTest {
         testDiscoveryDynamicTimeoutBackoffMismatchLockSkipAndDisconnectWakeup();
         testWifiDisconnectedIdleWaitDeadlinesAndNoLockStateMonitorContention();
         testBluetoothAdaptiveBoundedAcceptTenMinuteWindow();
+        testUsbPollTimeoutClampingAndEdgeCases();
+        testUsbPollWakeLockRenewalAlignmentAndImmediateTeardown();
         testSimulated60SecondWindowWakeupAndExceptionBenchmark();
         System.out.println("AdaptiveTimeoutRegressionTest: ALL TESTS PASSED");
     }
@@ -406,6 +415,191 @@ public class AdaptiveTimeoutRegressionTest {
         }
     }
 
+    private static void testUsbPollTimeoutClampingAndEdgeCases() throws Exception {
+        AdaptiveTestService service = new AdaptiveTestService();
+        try {
+            TestSupport.assertEquals("Default usbPollMaxTimeoutMs must match USB_POLL_MAX_TIMEOUT_MS (30,000 ms)",
+                    AudioBridgeService.USB_POLL_MAX_TIMEOUT_MS, service.usbPollMaxTimeoutMs);
+
+            // Cap at 30,000 ms when wake-lock renewal is 120,000 ms away
+            TestSupport.setField(service, "lastWakeLockRenewMs", 0L);
+            TestSupport.assertEquals("Initial USB poll timeout must cap at 30,000 ms",
+                    AudioBridgeService.USB_POLL_MAX_TIMEOUT_MS, service.computeUsbPollTimeoutMs(0L));
+
+            // Bound to exact remaining wake-lock renewal time when < 30,000 ms
+            TestSupport.assertEquals("USB poll timeout must align to remaining 5,000 ms before wake-lock renewal",
+                    5_000L, service.computeUsbPollTimeoutMs(AudioBridgeService.WAKE_LOCK_RENEW_INTERVAL_MS - 5_000L));
+
+            // Floor at 1 ms when renewal deadline is reached or exceeded
+            TestSupport.assertEquals("USB poll timeout must floor at 1 ms at renewal deadline",
+                    1L, service.computeUsbPollTimeoutMs(AudioBridgeService.WAKE_LOCK_RENEW_INTERVAL_MS));
+            TestSupport.assertEquals("USB poll timeout must floor at 1 ms past renewal deadline",
+                    1L, service.computeUsbPollTimeoutMs(AudioBridgeService.WAKE_LOCK_RENEW_INTERVAL_MS + 10_000L));
+
+            // In-flight async wake-lock renewal must not cause 1 ms spin
+            ((AtomicBoolean) TestSupport.getField(service, "wakeLockRenewPending")).set(true);
+            TestSupport.assertEquals("In-flight async wake-lock renewal must cap at 30,000 ms instead of spinning",
+                    AudioBridgeService.USB_POLL_MAX_TIMEOUT_MS,
+                    service.computeUsbPollTimeoutMs(AudioBridgeService.WAKE_LOCK_RENEW_INTERVAL_MS));
+            ((AtomicBoolean) TestSupport.getField(service, "wakeLockRenewPending")).set(false);
+
+            // Null wakeLock returns Long.MAX_VALUE from computeRemainingWakeLockRenewMs -> must clamp to 30,000 ms without overflow
+            Object savedWakeLock = TestSupport.getField(service, "wakeLock");
+            TestSupport.setField(service, "wakeLock", null);
+            TestSupport.assertEquals("Null wakeLock must clamp to 30,000 ms without integer overflow",
+                    AudioBridgeService.USB_POLL_MAX_TIMEOUT_MS, service.computeUsbPollTimeoutMs(0L));
+            TestSupport.setField(service, "wakeLock", savedWakeLock);
+
+            // Destroying state returns Long.MAX_VALUE from computeRemainingWakeLockRenewMs -> must clamp to 30,000 ms
+            AtomicBoolean destroying = (AtomicBoolean) TestSupport.getField(service, "destroying");
+            destroying.set(true);
+            TestSupport.assertEquals("Destroying state must clamp to 30,000 ms without integer overflow",
+                    AudioBridgeService.USB_POLL_MAX_TIMEOUT_MS, service.computeUsbPollTimeoutMs(0L));
+            destroying.set(false);
+
+            // Non-positive tunable cap must still clamp to 1 ms floor
+            service.usbPollMaxTimeoutMs = 0;
+            TestSupport.assertEquals("Zero usbPollMaxTimeoutMs must clamp to 1 ms floor",
+                    1L, service.computeUsbPollTimeoutMs(0L));
+            service.usbPollMaxTimeoutMs = -100;
+            TestSupport.assertEquals("Negative usbPollMaxTimeoutMs must clamp to 1 ms floor",
+                    1L, service.computeUsbPollTimeoutMs(0L));
+        } finally {
+            service.onDestroy();
+        }
+        System.out.println("PASS testUsbPollTimeoutClampingAndEdgeCases");
+    }
+
+    private static void testUsbPollWakeLockRenewalAlignmentAndImmediateTeardown() throws Exception {
+        final List<Integer> observedTimeouts = Collections.synchronizedList(new ArrayList<>());
+        final CountDownLatch blockedInLongPollLatch = new CountDownLatch(1);
+        final AtomicReference<String> teardownWakeReason = new AtomicReference<>("none");
+        final AtomicReference<PollableLocalServerSocket> serverRef = new AtomicReference<>();
+
+        UsbPollTestService service = new UsbPollTestService() {
+            private int pollStep = 0;
+
+            @Override
+            LocalServerSocket createUsbServerSocket(String name) throws IOException {
+                PollableLocalServerSocket ss = new PollableLocalServerSocket(name);
+                serverRef.set(ss);
+                return ss;
+            }
+
+            @Override
+            int pollUsbServerFd(StructPollfd[] pollFds, int timeoutMs) throws ErrnoException {
+                observedTimeouts.add(timeoutMs);
+                pollStep++;
+
+                // Window 1 (0 -> 120,000 ms): 4 x 30,000 ms timeouts, then async wake-lock renewal at 120,000 ms
+                if (pollStep <= 4) {
+                    fakeClockMs.addAndGet(timeoutMs);
+                    return 0;
+                }
+
+                // Wait for async wake-lock renewal triggered at 120,000 ms before entering Window 2
+                if (pollStep == 5) {
+                    waitForWakeLockRenewal(this);
+                    // Simulate a 10,000 ms mid-interval wakeup to verify alignment onto the 240,000 ms deadline
+                    fakeClockMs.addAndGet(10_000L);
+                    return 0;
+                }
+
+                // Window 2 (130,000 -> 240,000 ms): 30,000 + 30,000 + 30,000 + 20,000 = 110,000 ms
+                if (pollStep <= 9) {
+                    fakeClockMs.addAndGet(timeoutMs);
+                    return 0;
+                }
+
+                // Wait for async wake-lock renewal triggered at 240,000 ms, then block in a 30,000 ms poll for teardown test
+                if (pollStep == 10) {
+                    waitForWakeLockRenewal(this);
+                }
+
+                blockedInLongPollLatch.countDown();
+                PollableLocalServerSocket ss = serverRef.get();
+                try {
+                    if (ss != null && ss.closedLatch.await(timeoutMs, TimeUnit.MILLISECONDS)) {
+                        teardownWakeReason.set("POLLHUP");
+                        pollFds[0].revents = (short) OsConstants.POLLHUP;
+                        return 1;
+                    }
+                    teardownWakeReason.set("TIMEOUT");
+                    return 0;
+                } catch (InterruptedException e) {
+                    teardownWakeReason.set("EINTR");
+                    throw new ErrnoException("poll", OsConstants.EINTR);
+                }
+            }
+        };
+
+        try {
+            service.startMode(Mode.USB);
+            TestSupport.assertTrue("runUsbLoop must reach blocking 30,000 ms poll after two renewal windows",
+                    blockedInLongPollLatch.await(3, TimeUnit.SECONDS));
+
+            // Verify Window 1 timeouts (4 x 30,000 ms -> <= 2 wakeups/min)
+            TestSupport.assertTrue("Expected at least 10 poll calls, got " + observedTimeouts.size(),
+                    observedTimeouts.size() >= 10);
+            for (int i = 0; i < 4; i++) {
+                TestSupport.assertEquals("Window 1 poll #" + (i + 1) + " must be 30,000 ms",
+                        AudioBridgeService.USB_POLL_MAX_TIMEOUT_MS, observedTimeouts.get(i).intValue());
+            }
+            // Verify Window 2 alignment: after 10s offset at step 5, steps 6..8 are 30,000 ms and step 9 aligns to 20,000 ms
+            TestSupport.assertEquals("Window 2 poll after 10s offset must be 30,000 ms",
+                    30_000L, observedTimeouts.get(5).intValue());
+            TestSupport.assertEquals("Window 2 poll #2 must be 30,000 ms",
+                    30_000L, observedTimeouts.get(6).intValue());
+            TestSupport.assertEquals("Window 2 poll #3 must be 30,000 ms",
+                    30_000L, observedTimeouts.get(7).intValue());
+            TestSupport.assertEquals("Window 2 final poll must align exactly to 20,000 ms renewal deadline",
+                    20_000L, observedTimeouts.get(8).intValue());
+            // Step 10 (after 240s renewal) must return to 30,000 ms
+            TestSupport.assertEquals("Post-renewal blocking poll must use 30,000 ms timeout",
+                    AudioBridgeService.USB_POLL_MAX_TIMEOUT_MS, observedTimeouts.get(9).intValue());
+
+            // Verify wake lock was renewed across both 120s intervals (initial + 120s + 240s = 3 acquires)
+            TestSupport.assertTrue("WakeLock must be renewed across 240s USB window (acquires="
+                            + service.testWakeLock.acquireCalls.get() + ")",
+                    service.testWakeLock.acquireCalls.get() >= 3);
+            TestSupport.assertEquals("Renewed WakeLock must remain bounded",
+                    AudioBridgeService.WAKE_LOCK_TIMEOUT_MS, service.testWakeLock.lastAcquireTimeoutMs);
+
+            // Verify stopBridgeInternal() immediately wakes Os.poll during 30,000 ms wait and joins workerThread
+            Method stopBridgeInternal = AudioBridgeService.class.getDeclaredMethod("stopBridgeInternal");
+            stopBridgeInternal.setAccessible(true);
+            long stopStartNs = System.nanoTime();
+            stopBridgeInternal.invoke(service);
+            long stopWallMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - stopStartNs);
+
+            TestSupport.assertTrue("stopBridgeInternal() must wake 30,000 ms USB poll immediately (< 500 ms), took "
+                            + stopWallMs + " ms",
+                    stopWallMs < 500L);
+            TestSupport.assertTrue("USB server socket must be closed on stopBridgeInternal()",
+                    serverRef.get() != null && serverRef.get().closed.get());
+            String reason = teardownWakeReason.get();
+            TestSupport.assertTrue("USB poll must wake via POLLHUP or EINTR on stopBridgeInternal(), got " + reason,
+                    "POLLHUP".equals(reason) || "EINTR".equals(reason));
+            TestSupport.assertTrue("WakeLock must be released on stopBridgeInternal()", !service.testWakeLock.isHeld());
+
+            System.out.println("PASS testUsbPollWakeLockRenewalAlignmentAndImmediateTeardown (stopWallMs="
+                    + stopWallMs + " ms, wakeReason=" + reason + ", wakeLockAcquires="
+                    + service.testWakeLock.acquireCalls.get() + ")");
+        } finally {
+            service.onDestroy();
+        }
+    }
+
+    private static void waitForWakeLockRenewal(AudioBridgeService service) {
+        try {
+            AtomicBoolean pending = (AtomicBoolean) TestSupport.getField(service, "wakeLockRenewPending");
+            long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(500);
+            while (pending.get() && System.nanoTime() < deadline) {
+                Thread.sleep(2);
+            }
+        } catch (Exception ignored) {}
+    }
+
     private static void testSimulated60SecondWindowWakeupAndExceptionBenchmark() throws Exception {
         AdaptiveTestService service = new AdaptiveTestService();
         try {
@@ -421,6 +615,7 @@ public class AdaptiveTimeoutRegressionTest {
             final int baselineWifiMicTotalExceptions =
                     baselineWifiMicDownlinkExceptions + baselineDiscoveryExceptions;           // 175 (2.92 Hz)
             final int baselineBtAcceptExceptions = (int) (windowMs / 1_000L);                  // 60  (1.00 Hz)
+            final int baselineUsbPollWakeups = (int) (windowMs / 1_000L);                      // 60  (1.00 Hz)
 
             // --- Adaptive deadline simulation using AudioBridgeService's actual production defaults ---
             // 1. Disconnected Wi-Fi (60 s steady-state after discovery backoff reaches WIFI_DISCOVERY_MAX_INTERVAL_MS)
@@ -489,6 +684,20 @@ public class AdaptiveTimeoutRegressionTest {
                 }
             }
 
+            // 4. USB listener polling (60 s idle listening or active USB streaming)
+            int adaptiveUsbPollWakeups = 0;
+            long usbNow = 0L;
+            TestSupport.setField(service, "lastWakeLockRenewMs", 0L);
+            while (usbNow < windowMs) {
+                int timeout = service.computeUsbPollTimeoutMs(usbNow);
+                TestSupport.assertTrue("USB poll timeout must not revert to 1000 ms polling, got " + timeout,
+                        timeout >= 15_000);
+                usbNow += timeout;
+                if (usbNow <= windowMs) {
+                    adaptiveUsbPollWakeups++;
+                }
+            }
+
             double disconnectedHz = adaptiveDisconnectedWifiWakeups / 60.0;
             double wakeupReductionPct = 100.0 * (1.0 - (adaptiveDisconnectedWifiWakeups / (double) baselineDisconnectedWifiWakeups));
 
@@ -506,12 +715,15 @@ public class AdaptiveTimeoutRegressionTest {
             TestSupport.assertTrue("Bluetooth idle accept exceptions must be <= 2 per 60s, got "
                             + adaptiveBtAcceptExceptions,
                     adaptiveBtAcceptExceptions <= 2);
+            TestSupport.assertTrue("USB poll wakeups must be <= 2 per 60s, got " + adaptiveUsbPollWakeups,
+                    adaptiveUsbPollWakeups <= 2);
 
             System.out.println("PASS testSimulated60SecondWindowWakeupAndExceptionBenchmark "
                     + "(disconnectedWifiWakeups: " + baselineDisconnectedWifiWakeups + " -> " + adaptiveDisconnectedWifiWakeups
                     + " [-" + String.format(java.util.Locale.US, "%.1f", wakeupReductionPct) + "%], "
                     + "wifiMicExceptions: " + baselineWifiMicTotalExceptions + " -> " + adaptiveWifiMicTotalExceptions
-                    + ", btAcceptExceptions: " + baselineBtAcceptExceptions + " -> " + adaptiveBtAcceptExceptions + ")");
+                    + ", btAcceptExceptions: " + baselineBtAcceptExceptions + " -> " + adaptiveBtAcceptExceptions
+                    + ", usbPollWakeups: " + baselineUsbPollWakeups + " -> " + adaptiveUsbPollWakeups + ")");
         } finally {
             service.onDestroy();
         }
@@ -577,6 +789,32 @@ public class AdaptiveTimeoutRegressionTest {
                 discoverySocket = sock;
             }
             return sock;
+        }
+    }
+
+    private static final class PollableLocalServerSocket extends LocalServerSocket {
+        final FileDescriptor fakeFd = new FileDescriptor();
+        final CountDownLatch closedLatch = new CountDownLatch(1);
+
+        PollableLocalServerSocket(String name) throws IOException {
+            super(name);
+        }
+
+        @Override
+        public FileDescriptor getFileDescriptor() {
+            return fakeFd;
+        }
+
+        @Override
+        public void close() throws IOException {
+            super.close();
+            closedLatch.countDown();
+        }
+    }
+
+    private static class UsbPollTestService extends ServiceTestSupport.BaseTestableAudioBridgeService {
+        UsbPollTestService() {
+            super(5L);
         }
     }
 }
