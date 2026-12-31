@@ -100,7 +100,6 @@ jobs:
           java-version: "17"
 
       - name: Set up Android SDK
-        id: setup-android-sdk
         uses: ./.github/actions/setup-android-sdk
 
       - name: Build NomiWatchMic.apk via watch-app/build.ps1
