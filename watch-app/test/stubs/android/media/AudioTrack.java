@@ -8,6 +8,10 @@ public class AudioTrack {
     public static final int PERFORMANCE_MODE_LOW_LATENCY = 1;
     public static final int WRITE_BLOCKING = 0;
     public static final int WRITE_NON_BLOCKING = 1;
+    public static final int ERROR = -1;
+    public static final int ERROR_BAD_VALUE = -2;
+    public static final int ERROR_INVALID_OPERATION = -3;
+    public static final int ERROR_DEAD_OBJECT = -6;
 
     public static int getMinBufferSize(int sampleRateInHz, int channelConfig, int audioFormat) {
         return 4096;

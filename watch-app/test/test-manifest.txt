@@ -36,6 +36,7 @@ CrownControllerTest
 RoomCalibrationPreflightTest
 StartupStorageOffloadTest
 StreamControlReaderTest
+WifiDuplexRecoveryTest
 
 [ui_sources]
 src/com/nomi/watchmic/WatchStrings.java

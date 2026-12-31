@@ -495,6 +495,8 @@ public:
 
     bool isMonitorSuppressed() const { return monitorSuppressed_.load(std::memory_order_acquire); }
 
+    bool isLoopbackReady() const { return loopbackReady_.load(std::memory_order_acquire); }
+
     void startLoopback(const std::wstring& loopbackDeviceId, LoopbackCallback cb) {
         std::lock_guard<std::mutex> lbLk(loopbackMtx_);
         stopLoopbackLocked();
@@ -504,6 +506,7 @@ public:
             loopbackCb_ = std::move(cb);
         }
         if (loopbackWakeEvent_) ResetEvent(loopbackWakeEvent_);
+        loopbackReady_.store(false, std::memory_order_release);
         loopbackRunning_.store(true);
         loopbackThread_ = std::thread(&WasapiAudioSystem::loopbackLoop, this);
     }
@@ -1141,6 +1144,7 @@ private:
 
                 HRESULT loopErr = S_OK;
                 const wchar_t* loopStep = nullptr;
+                loopbackReady_.store(true, std::memory_order_release);
 
                 while (loopbackRunning_.load() && !loopbackReopen_.load()) {
                     UINT32 pktLen = 0;
@@ -1275,6 +1279,7 @@ private:
                         }
                     }
                 }
+                loopbackReady_.store(false, std::memory_order_release);
                 ep.audioClient->Stop();
                 if (FAILED(loopErr) && loopbackRunning_.load() && !loopbackReopen_.load()) {
                     hadLoopbackError = true;
@@ -1284,6 +1289,7 @@ private:
                                DiagRingBuffer::kDefaultRetryCooldownMs);
                 }
             } else {
+                loopbackReady_.store(false, std::memory_order_release);
                 if (loopbackRunning_.load() && !loopbackReopen_.load()) {
                     hadLoopbackError = true;
                     HRESULT hrFail = FAILED(hr) ? hr : E_FAIL;
@@ -1494,6 +1500,7 @@ private:
     }
 
     void stopLoopbackLocked() {
+        loopbackReady_.store(false, std::memory_order_release);
         loopbackRunning_.store(false);
         if (loopbackWakeEvent_) SetEvent(loopbackWakeEvent_);
         if (loopbackThread_.joinable()) loopbackThread_.join();
@@ -1552,6 +1559,7 @@ private:
     std::atomic<bool> resetMonitorResampler_{false};
     std::atomic<bool> monitorSuppressed_{false};
     std::atomic<bool> loopbackRunning_{false};
+    std::atomic<bool> loopbackReady_{false};
     std::atomic<bool> loopbackReopen_{false};
     std::atomic<uint32_t> srcSampleRate_{48000};
     std::atomic<size_t> lastPacketSamples_{0};

@@ -211,8 +211,18 @@ inline bool shouldRunWifiLoopback(bool wifiConnected, bool wifiDuplexActive, boo
     return wifiConnected && wifiDuplexActive && !localMonitorEnabled;
 }
 
-inline bool shouldSendWifiKeepalive(bool wifiConnected, bool wifiDuplexActive, bool localMonitorEnabled) {
-    return wifiConnected && (!wifiDuplexActive || localMonitorEnabled);
+inline bool shouldSendWifiKeepalive(bool wifiConnected, bool wifiDuplexActive, bool localMonitorEnabled,
+                                    bool loopbackReady = false) {
+    return wifiConnected && (!wifiDuplexActive || localMonitorEnabled || !loopbackReady);
+}
+
+inline bool isWifiDownlinkKeepaliveDue(uint64_t nowMs, uint64_t lastDownlinkSentMs, uint64_t intervalMs = 1200u) {
+    return (lastDownlinkSentMs == 0u) || (nowMs >= lastDownlinkSentMs && (nowMs - lastDownlinkSentMs) >= intervalMs);
+}
+
+inline bool shouldSendWifiFallbackKeepalive(bool wifiConnected, uint64_t nowMs, uint64_t lastDownlinkSentMs,
+                                            uint64_t intervalMs = 1200u) {
+    return wifiConnected && isWifiDownlinkKeepaliveDue(nowMs, lastDownlinkSentMs, intervalMs);
 }
 
 inline bool shouldBlockEchoInterlock(bool wantDuplex, bool localMonitorEnabled, bool echoInterlockEnabled,

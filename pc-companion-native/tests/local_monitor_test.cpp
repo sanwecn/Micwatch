@@ -504,6 +504,81 @@ void testMonitorGainScalingWithoutAlteringPrimaryRing() {
     std::printf("[PASS] Monitor gain scaling (0%%, 50%%, 100%%, clamping) without altering primaryRing\n");
 }
 
+void testWifiDuplexFallbackKeepalivesWhenLoopbackFails() {
+    // 1. Policy helper: loopbackReady=false keeps keepalives enabled even in active duplex without local monitor
+    assert(!nomi::shouldSendWifiKeepalive(false, false, false, false));
+    assert(!nomi::shouldSendWifiKeepalive(false, true, false, false));
+    assert(nomi::shouldSendWifiKeepalive(true, false, false, false));
+    assert(nomi::shouldSendWifiKeepalive(true, true, true, true));
+    assert(nomi::shouldSendWifiKeepalive(true, true, false, false));
+    assert(!nomi::shouldSendWifiKeepalive(true, true, false, true));
+
+    // 2. Overflow/underflow safety when nowMs < lastDownlinkSentMs (e.g. cross-thread clock advance)
+    assert(!nomi::isWifiDownlinkKeepaliveDue(1000u, 1001u, 1200u));
+    assert(!nomi::shouldSendWifiFallbackKeepalive(true, 1000u, 1001u, 1200u));
+    assert(nomi::isWifiDownlinkKeepaliveDue(1000u, 0u, 1200u));
+    assert(!nomi::shouldSendWifiFallbackKeepalive(false, 5000u, 0u, 1200u));
+
+    // 3. Simulate Wi-Fi Duplex connect where wifiLoopbackRunning_ is true, local monitor is off,
+    //    and WASAPI loopback fails to open (loopbackReady=false, zero loopback frames emitted).
+    const bool wifiConnected = true;
+    const bool wifiDuplexActive = true;
+    const bool localMonitorEnabled = false;
+    const bool wifiLoopbackRunning = true;
+    bool loopbackReady = false;
+    uint64_t lastDownlinkSentMs = 0u;
+    std::vector<uint64_t> heartbeatTimestamps;
+
+    // On connect (t = 1000 ms): loopback thread started, but WASAPI endpoint is not ready -> immediate heartbeat
+    const uint64_t connectMs = 1000u;
+    assert(wifiLoopbackRunning);
+    if (nomi::shouldSendWifiKeepalive(wifiConnected, wifiDuplexActive, localMonitorEnabled, loopbackReady)) {
+        heartbeatTimestamps.push_back(connectMs);
+        lastDownlinkSentMs = connectMs;
+    }
+    assert(heartbeatTimestamps.size() == 1u);
+    assert(heartbeatTimestamps[0] == 1000u);
+
+    // Run 10 seconds of 20 ms uplink ticks while WASAPI loopback repeatedly fails to open:
+    // watch timeout is 6500 ms; fallback keepalive must fire every 1200 ms with max gap <= 1200 ms.
+    uint64_t maxGapMs = 0u;
+    for (uint64_t now = connectMs + 20u; now <= connectMs + 10000u; now += 20u) {
+        if (nomi::shouldSendWifiFallbackKeepalive(wifiConnected, now, lastDownlinkSentMs, 1200u)) {
+            uint64_t gap = now - heartbeatTimestamps.back();
+            if (gap > maxGapMs) maxGapMs = gap;
+            heartbeatTimestamps.push_back(now);
+            lastDownlinkSentMs = now;
+        }
+    }
+    assert(heartbeatTimestamps.size() == 9u); // t = 1000, 2200, 3400, 4600, 5800, 7000, 8200, 9400, 10600
+    assert(maxGapMs == 1200u);
+    assert(maxGapMs < 6500u);
+
+    // 4. When WASAPI loopback recovers and delivers frames/heartbeats every 350 ms,
+    //    fallback keepalives emit zero redundant heartbeats.
+    loopbackReady = true;
+    assert(!nomi::shouldSendWifiKeepalive(wifiConnected, wifiDuplexActive, localMonitorEnabled, loopbackReady));
+    uint64_t startHealthyMs = 12000u;
+    lastDownlinkSentMs = startHealthyMs;
+    size_t fallbackCountDuringHealthy = 0u;
+    for (uint64_t now = startHealthyMs + 20u; now <= startHealthyMs + 5000u; now += 20u) {
+        if ((now - lastDownlinkSentMs) >= 350u) {
+            lastDownlinkSentMs = now; // simulated healthy loopback audio/heartbeat
+        }
+        if (nomi::shouldSendWifiFallbackKeepalive(wifiConnected, now, lastDownlinkSentMs, 1200u)) {
+            ++fallbackCountDuringHealthy;
+            lastDownlinkSentMs = now;
+        }
+    }
+    assert(fallbackCountDuringHealthy == 0u);
+
+    // 5. If healthy loopback later stalls (no frames for >= 1200 ms), fallback keepalive resumes automatically.
+    uint64_t stallCheckMs = lastDownlinkSentMs + 1200u;
+    assert(nomi::shouldSendWifiFallbackKeepalive(wifiConnected, stallCheckMs, lastDownlinkSentMs, 1200u));
+
+    std::printf("[PASS] Wi-Fi duplex fallback keepalives stay active when WASAPI loopback fails or stalls\n");
+}
+
 } // namespace
 
 int main() {
@@ -512,6 +587,7 @@ int main() {
     testWifiDuplexLoopbackPauseAndResume();
     testMicPeakDbfsAndClipDetection();
     testMonitorGainScalingWithoutAlteringPrimaryRing();
+    testWifiDuplexFallbackKeepalivesWhenLoopbackFails();
     std::printf("ALL LOCAL MONITOR TESTS PASSED\n");
     return 0;
 }
