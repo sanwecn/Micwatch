@@ -884,6 +884,78 @@ void testNoiseStrengthAndGateThresholdPersistence() {
     std::printf("[PASS] noiseStrengthAndGateThresholdPersistence\n");
 }
 
+void testAdbInstallErrorClassificationAndTargetDiagnosis() {
+    // 1. Exit-code-0 Failure output detection
+    assert(nomi::adbInstallOutputIndicatesFailure("Failure [INSTALL_FAILED_UPDATE_INCOMPATIBLE]"));
+    assert(nomi::adbInstallOutputIndicatesFailure(
+        "Performing Streamed Install\r\nFailure [INSTALL_FAILED_OLDER_SDK]\r\n"));
+    assert(nomi::adbInstallOutputIndicatesFailure("  failure: unknown package error\n"));
+    assert(nomi::adbInstallOutputIndicatesFailure("adb.exe: device unauthorized.\n"));
+    assert(!nomi::adbInstallOutputIndicatesFailure("Performing Streamed Install\r\nSuccess\r\n"));
+    assert(!nomi::adbInstallOutputIndicatesFailure(""));
+
+    // 2. Error classification & StrId mapping
+    assert(nomi::classifyAdbInstallError("Failure [INSTALL_FAILED_UPDATE_INCOMPATIBLE: signatures do not match]") ==
+           nomi::AdbInstallErrorKind::UpdateIncompatible);
+    assert(nomi::adbInstallErrorToStrId(nomi::AdbInstallErrorKind::UpdateIncompatible) ==
+           nomi::StrId::ErrWatchApkUpdateIncompatible);
+
+    assert(nomi::classifyAdbInstallError("Failure [INSTALL_FAILED_INSUFFICIENT_STORAGE]") ==
+           nomi::AdbInstallErrorKind::InsufficientStorage);
+    assert(nomi::classifyAdbInstallError("adb: failed to copy: No space left on device") ==
+           nomi::AdbInstallErrorKind::InsufficientStorage);
+    assert(nomi::adbInstallErrorToStrId(nomi::AdbInstallErrorKind::InsufficientStorage) ==
+           nomi::StrId::ErrWatchApkInsufficientStorage);
+
+    assert(
+        nomi::classifyAdbInstallError("adb.exe: device unauthorized. This adb server's $ADB_VENDOR_KEYS is not set") ==
+        nomi::AdbInstallErrorKind::Unauthorized);
+    assert(nomi::adbInstallErrorToStrId(nomi::AdbInstallErrorKind::Unauthorized) ==
+           nomi::StrId::ErrWatchApkUnauthorized);
+
+    assert(nomi::classifyAdbInstallError("Failure [INSTALL_FAILED_VERSION_DOWNGRADE]") ==
+           nomi::AdbInstallErrorKind::VersionDowngrade);
+    assert(nomi::adbInstallErrorToStrId(nomi::AdbInstallErrorKind::VersionDowngrade) ==
+           nomi::StrId::ErrWatchApkVersionDowngrade);
+
+    assert(nomi::classifyAdbInstallError("Failure [INSTALL_FAILED_OLDER_SDK]") == nomi::AdbInstallErrorKind::OlderSdk);
+    assert(nomi::adbInstallErrorToStrId(nomi::AdbInstallErrorKind::OlderSdk) == nomi::StrId::ErrWatchApkOlderSdk);
+
+    assert(nomi::classifyAdbInstallError("anything", /*timedOut=*/true) == nomi::AdbInstallErrorKind::Timeout);
+    assert(nomi::adbInstallErrorToStrId(nomi::AdbInstallErrorKind::Timeout) == nomi::StrId::ErrWatchApkTimeout);
+
+    assert(nomi::classifyAdbInstallError("some unexpected adb error") == nomi::AdbInstallErrorKind::Generic);
+    assert(nomi::adbInstallErrorToStrId(nomi::AdbInstallErrorKind::Generic) == nomi::StrId::ErrWatchApkInstallFail);
+
+    // 3. Diagnostic output sanitization and bounded truncation
+    assert(nomi::summarizeAdbOutputForDiag("  line1\r\n\tline2   line3 \n") == "line1 line2 line3");
+    assert(nomi::summarizeAdbOutputForDiag("0123456789abcdef", 10) == "0123456789...");
+    assert(nomi::summarizeAdbOutputForDiag("   \r\n\t  ").empty());
+
+    // 4. Empty APK install target reason diagnosis (preserving resolveApkInstallTarget rules)
+    const std::vector<nomi::UsbDeviceInfo> twoWatchesAndPhone = {
+        {"PHONE_01", "Pixel 8", false},
+        {"WATCH_01", "Pixel Watch", true},
+        {"WATCH_02", "Galaxy Watch", true},
+    };
+    const std::vector<nomi::UsbDeviceInfo> singleWatch = {{"WATCH_01", "Pixel Watch", true}};
+    const std::vector<nomi::UsbDeviceInfo> phoneOnly = {{"PHONE_01", "Pixel 8", false}};
+    const std::vector<nomi::UsbDeviceInfo> emptyDevices;
+
+    assert(nomi::diagnoseApkInstallTargetIssue(singleWatch, "") == nomi::ApkInstallTargetIssue::None);
+    assert(nomi::diagnoseApkInstallTargetIssue(twoWatchesAndPhone, "WATCH_02") == nomi::ApkInstallTargetIssue::None);
+    assert(nomi::diagnoseApkInstallTargetIssue(twoWatchesAndPhone, "") == nomi::ApkInstallTargetIssue::MultipleWatches);
+    assert(nomi::diagnoseApkInstallTargetIssue(twoWatchesAndPhone, "OFFLINE_WATCH") ==
+           nomi::ApkInstallTargetIssue::SavedWatchOffline);
+    assert(nomi::diagnoseApkInstallTargetIssue(emptyDevices, "OFFLINE_WATCH") ==
+           nomi::ApkInstallTargetIssue::SavedWatchOffline);
+    assert(nomi::diagnoseApkInstallTargetIssue(phoneOnly, "") == nomi::ApkInstallTargetIssue::NoOnlineWatch);
+    assert(nomi::diagnoseApkInstallTargetIssue(phoneOnly, "PHONE_01") == nomi::ApkInstallTargetIssue::NoOnlineWatch);
+    assert(nomi::diagnoseApkInstallTargetIssue(emptyDevices, "") == nomi::ApkInstallTargetIssue::NoOnlineWatch);
+
+    std::printf("[PASS] adbInstallErrorClassificationAndTargetDiagnosis\n");
+}
+
 } // namespace
 
 int main() {
@@ -901,6 +973,7 @@ int main() {
     testNoiseSuppressionConfigAndLegacyMigration();
     testNoiseStrengthAndGateThresholdPersistence();
     testWearOsCharacteristicsAndUsbTargetResolution();
+    testAdbInstallErrorClassificationAndTargetDiagnosis();
 #ifdef _WIN32
     testWin32SaveAndLoadAppConfig();
 #endif

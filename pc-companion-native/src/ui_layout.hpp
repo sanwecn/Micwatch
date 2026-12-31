@@ -852,6 +852,8 @@ struct StatusCopyInput {
     bool hasUsbDevice = false;
     bool watchAppMissing = false;
     bool watchAppInstalling = false;
+    WatchAppInstallStage watchAppStage = WatchAppInstallStage::Unknown;
+    ApkInstallTargetIssue apkTargetIssue = ApkInstallTargetIssue::None;
     std::wstring activeUsbSerial;
     std::wstring firstUsbSerial;
     std::wstring usbDiagState;
@@ -931,6 +933,12 @@ inline void populatePlainStatusCopy(const StatusCopyInput& in, EngineStatus& st,
                 st.detail = tr(StrId::DetailPreparingUsbBridge, lang);
                 st.diagnosticDetail = L"usb-bridge-starting";
             }
+        } else if (in.apkTargetIssue == ApkInstallTargetIssue::MultipleWatches) {
+            st.detail = tr(StrId::DetailUsbMultiWatchSelect, lang);
+            st.diagnosticDetail = L"usb-multi-watch";
+        } else if (in.apkTargetIssue == ApkInstallTargetIssue::SavedWatchOffline) {
+            st.detail = tr(StrId::DetailUsbSavedWatchOffline, lang);
+            st.diagnosticDetail = L"usb-saved-offline";
         } else if (in.hasUsbDevice) {
             if (in.watchAppInstalling) {
                 st.detail = tr(StrId::DetailUsbWatchInstalling, lang);
@@ -975,7 +983,13 @@ inline void populatePlainStatusCopy(const StatusCopyInput& in, EngineStatus& st,
             st.detail = tr(StrId::DetailWaitingBtWatch, lang);
         }
     } else {
-        if (in.hasUsbDevice) {
+        if (in.adbReachable && in.apkTargetIssue == ApkInstallTargetIssue::MultipleWatches) {
+            st.detail = tr(StrId::DetailUsbMultiWatchSelectAuto, lang);
+            st.diagnosticDetail = L"usb-multi-watch";
+        } else if (in.adbReachable && in.apkTargetIssue == ApkInstallTargetIssue::SavedWatchOffline) {
+            st.detail = tr(StrId::DetailUsbSavedWatchOfflineAuto, lang);
+            st.diagnosticDetail = L"usb-saved-offline";
+        } else if (in.hasUsbDevice) {
             if (in.watchAppInstalling) {
                 st.detail = tr(StrId::DetailUsbWatchInstalling, lang);
             } else if (in.watchAppMissing) {

@@ -46,6 +46,25 @@ inline bool modeRequiresBtPairing(ModePref mode) {
     return mode == ModePref::Bluetooth;
 }
 
+inline bool shouldShowWatchAppSetupBanner(bool adbReachable, bool connected, bool hasOnlineUsbDevice,
+                                          bool watchAppMissing, WatchAppInstallStage stage,
+                                          ApkInstallTargetIssue targetIssue = ApkInstallTargetIssue::None) {
+    if (!adbReachable || connected) {
+        return false;
+    }
+    if (targetIssue == ApkInstallTargetIssue::MultipleWatches) {
+        return true;
+    }
+    if (targetIssue == ApkInstallTargetIssue::SavedWatchOffline && hasOnlineUsbDevice) {
+        return true;
+    }
+    if (!hasOnlineUsbDevice) {
+        return false;
+    }
+    return watchAppMissing || stage == WatchAppInstallStage::InstalledNeedsGrant ||
+           stage == WatchAppInstallStage::InstalledNeedsLaunch;
+}
+
 inline SetupBannerState computeSetupBannerState(ModePref mode, bool vbCableFound, bool adbMissing,
                                                 bool collapsed = false,
                                                 VbCableHealthStatus vbHealth = VbCableHealthStatus::Healthy,

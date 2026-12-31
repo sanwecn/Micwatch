@@ -339,6 +339,74 @@ void testDualLanguageFormatters() {
         assert(zhBtSt.diagnosticDetail == L"bt-list-empty");
     }
 
+    // Multi-watch & offline saved watch status copy (USB & Auto modes, EN & ZH)
+    {
+        nomi::StatusCopyInput multiUsb;
+        multiUsb.mode = nomi::ModePref::Usb;
+        multiUsb.adbReachable = true;
+        multiUsb.hasUsbDevice = true;
+        multiUsb.apkTargetIssue = nomi::ApkInstallTargetIssue::MultipleWatches;
+
+        nomi::EngineStatus enMultiUsb;
+        nomi::populatePlainStatusCopy(multiUsb, enMultiUsb, nomi::ResolvedLanguage::English);
+        assert(!containsCjk(enMultiUsb.detail));
+        assert(enMultiUsb.detail == nomi::tr(nomi::StrId::DetailUsbMultiWatchSelect, nomi::ResolvedLanguage::English));
+        assert(enMultiUsb.diagnosticDetail == L"usb-multi-watch");
+
+        nomi::EngineStatus zhMultiUsb;
+        nomi::populatePlainStatusCopy(multiUsb, zhMultiUsb, nomi::ResolvedLanguage::Chinese);
+        assert(containsCjk(zhMultiUsb.detail));
+        assert(zhMultiUsb.detail == nomi::tr(nomi::StrId::DetailUsbMultiWatchSelect, nomi::ResolvedLanguage::Chinese));
+        assert(zhMultiUsb.diagnosticDetail == L"usb-multi-watch");
+
+        nomi::StatusCopyInput multiAuto = multiUsb;
+        multiAuto.mode = nomi::ModePref::Auto;
+        nomi::EngineStatus enMultiAuto;
+        nomi::populatePlainStatusCopy(multiAuto, enMultiAuto, nomi::ResolvedLanguage::English);
+        assert(!containsCjk(enMultiAuto.detail));
+        assert(enMultiAuto.detail ==
+               nomi::tr(nomi::StrId::DetailUsbMultiWatchSelectAuto, nomi::ResolvedLanguage::English));
+
+        nomi::EngineStatus zhMultiAuto;
+        nomi::populatePlainStatusCopy(multiAuto, zhMultiAuto, nomi::ResolvedLanguage::Chinese);
+        assert(containsCjk(zhMultiAuto.detail));
+        assert(zhMultiAuto.detail ==
+               nomi::tr(nomi::StrId::DetailUsbMultiWatchSelectAuto, nomi::ResolvedLanguage::Chinese));
+
+        nomi::StatusCopyInput offlineUsb;
+        offlineUsb.mode = nomi::ModePref::Usb;
+        offlineUsb.adbReachable = true;
+        offlineUsb.hasUsbDevice = false;
+        offlineUsb.apkTargetIssue = nomi::ApkInstallTargetIssue::SavedWatchOffline;
+
+        nomi::EngineStatus enOfflineUsb;
+        nomi::populatePlainStatusCopy(offlineUsb, enOfflineUsb, nomi::ResolvedLanguage::English);
+        assert(!containsCjk(enOfflineUsb.detail));
+        assert(enOfflineUsb.detail ==
+               nomi::tr(nomi::StrId::DetailUsbSavedWatchOffline, nomi::ResolvedLanguage::English));
+        assert(enOfflineUsb.diagnosticDetail == L"usb-saved-offline");
+
+        nomi::EngineStatus zhOfflineUsb;
+        nomi::populatePlainStatusCopy(offlineUsb, zhOfflineUsb, nomi::ResolvedLanguage::Chinese);
+        assert(containsCjk(zhOfflineUsb.detail));
+        assert(zhOfflineUsb.detail ==
+               nomi::tr(nomi::StrId::DetailUsbSavedWatchOffline, nomi::ResolvedLanguage::Chinese));
+
+        nomi::StatusCopyInput offlineAuto = offlineUsb;
+        offlineAuto.mode = nomi::ModePref::Auto;
+        nomi::EngineStatus enOfflineAuto;
+        nomi::populatePlainStatusCopy(offlineAuto, enOfflineAuto, nomi::ResolvedLanguage::English);
+        assert(!containsCjk(enOfflineAuto.detail));
+        assert(enOfflineAuto.detail ==
+               nomi::tr(nomi::StrId::DetailUsbSavedWatchOfflineAuto, nomi::ResolvedLanguage::English));
+
+        nomi::EngineStatus zhOfflineAuto;
+        nomi::populatePlainStatusCopy(offlineAuto, zhOfflineAuto, nomi::ResolvedLanguage::Chinese);
+        assert(containsCjk(zhOfflineAuto.detail));
+        assert(zhOfflineAuto.detail ==
+               nomi::tr(nomi::StrId::DetailUsbSavedWatchOfflineAuto, nomi::ResolvedLanguage::Chinese));
+    }
+
     std::printf("[PASS] dual-language English and Chinese formatters\n");
 }
 

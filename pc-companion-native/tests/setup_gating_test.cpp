@@ -579,6 +579,59 @@ void testHeaderStatusDefaultCaptureTransitions() {
     std::printf("[PASS] header status default capture transitions\n");
 }
 
+void testWatchAppThreeStageAndMultiDeviceBannerGating() {
+    // 1. Missing stage shows banner
+    assert(nomi::shouldShowWatchAppSetupBanner(/*adbReachable=*/true, /*connected=*/false, /*hasOnlineUsb=*/true,
+                                               /*watchAppMissing=*/true, nomi::WatchAppInstallStage::Missing,
+                                               nomi::ApkInstallTargetIssue::None));
+
+    // 2. InstalledNeedsGrant & InstalledNeedsLaunch keep banner visible even though watchAppMissing == false
+    const bool needsGrantBanner = nomi::shouldShowWatchAppSetupBanner(
+        /*adbReachable=*/true, /*connected=*/false, /*hasOnlineUsb=*/true, /*watchAppMissing=*/false,
+        nomi::WatchAppInstallStage::InstalledNeedsGrant, nomi::ApkInstallTargetIssue::None);
+    assert(needsGrantBanner);
+    auto grantBannerState = nomi::computeSetupBannerState(nomi::ModePref::Usb, true, false, false,
+                                                          nomi::VbCableHealthStatus::Healthy, needsGrantBanner);
+    assert(grantBannerState.visible);
+    assert(grantBannerState.needWatchApp);
+
+    const bool needsLaunchBanner = nomi::shouldShowWatchAppSetupBanner(
+        /*adbReachable=*/true, /*connected=*/false, /*hasOnlineUsb=*/true, /*watchAppMissing=*/false,
+        nomi::WatchAppInstallStage::InstalledNeedsLaunch, nomi::ApkInstallTargetIssue::None);
+    assert(needsLaunchBanner);
+    auto launchBannerState = nomi::computeSetupBannerState(nomi::ModePref::Auto, true, false, false,
+                                                           nomi::VbCableHealthStatus::Healthy, needsLaunchBanner);
+    assert(launchBannerState.visible);
+    assert(launchBannerState.needWatchApp);
+
+    // 3. Fully installed hides banner
+    assert(!nomi::shouldShowWatchAppSetupBanner(/*adbReachable=*/true, /*connected=*/false, /*hasOnlineUsb=*/true,
+                                                /*watchAppMissing=*/false, nomi::WatchAppInstallStage::Installed,
+                                                nomi::ApkInstallTargetIssue::None));
+
+    // 4. Multi-watch & offline saved watch target issues surface banner when disconnected
+    assert(nomi::shouldShowWatchAppSetupBanner(/*adbReachable=*/true, /*connected=*/false, /*hasOnlineUsb=*/true,
+                                               /*watchAppMissing=*/false, nomi::WatchAppInstallStage::Unknown,
+                                               nomi::ApkInstallTargetIssue::MultipleWatches));
+    assert(nomi::shouldShowWatchAppSetupBanner(/*adbReachable=*/true, /*connected=*/false, /*hasOnlineUsb=*/true,
+                                               /*watchAppMissing=*/false, nomi::WatchAppInstallStage::Unknown,
+                                               nomi::ApkInstallTargetIssue::SavedWatchOffline));
+    assert(!nomi::shouldShowWatchAppSetupBanner(/*adbReachable=*/true, /*connected=*/false, /*hasOnlineUsb=*/false,
+                                                /*watchAppMissing=*/false, nomi::WatchAppInstallStage::Unknown,
+                                                nomi::ApkInstallTargetIssue::SavedWatchOffline));
+
+    // 5. Connected or ADB unreachable always suppresses watch app banner
+    assert(!nomi::shouldShowWatchAppSetupBanner(/*adbReachable=*/true, /*connected=*/true, /*hasOnlineUsb=*/true,
+                                                /*watchAppMissing=*/false,
+                                                nomi::WatchAppInstallStage::InstalledNeedsGrant,
+                                                nomi::ApkInstallTargetIssue::MultipleWatches));
+    assert(!nomi::shouldShowWatchAppSetupBanner(/*adbReachable=*/false, /*connected=*/false, /*hasOnlineUsb=*/true,
+                                                /*watchAppMissing=*/true, nomi::WatchAppInstallStage::Missing,
+                                                nomi::ApkInstallTargetIssue::MultipleWatches));
+
+    std::printf("[PASS] watch app 3-stage and multi-device banner gating\n");
+}
+
 } // namespace
 
 int main() {
@@ -590,6 +643,7 @@ int main() {
     testVbCableHealthClassification();
     testSetupBannerAndFooterHealthStates();
     testHeaderStatusDefaultCaptureTransitions();
+    testWatchAppThreeStageAndMultiDeviceBannerGating();
     std::printf("ALL SETUP GATING TESTS PASSED\n");
     return 0;
 }

@@ -1306,22 +1306,26 @@ public:
             [this, path, serial, done = std::move(done)]() { done(setDoorMusicOnWorker(path, serial)); });
     }
 
+    WatchAppInstallStage watchAppInstallStartStage(const std::string& targetSerial) {
+        std::lock_guard<std::mutex> lk(statusMtx_);
+        return (watchAppProbedSerial_ == targetSerial) ? watchAppState_ : WatchAppInstallStage::Missing;
+    }
+
     bool installWatchApk(const std::wstring& apkPath, const std::string& targetSerial) {
-        if (apkPath.empty()) {
-            return false;
-        }
+        const auto startStage = watchAppInstallStartStage(targetSerial);
+        const bool skipInstall = (startStage == WatchAppInstallStage::InstalledNeedsGrant ||
+                                  startStage == WatchAppInstallStage::InstalledNeedsLaunch);
+        if (apkPath.empty() && !skipInstall) return false;
         bool expected = false;
-        if (!watchAppInstalling_.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
-            return false;
-        }
+        if (!watchAppInstalling_.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) return false;
         {
             std::lock_guard<std::mutex> lk(statusMtx_);
             watchAppInstallErrorId_ = StrId::Count;
         }
         notifyStateChanged();
         ensureWatchAppWorkerStarted();
-        if (!watchAppWorker_.enqueueCoalesced(kCoalesceWatchAppInstall, [this, apkPath, targetSerial]() {
-                runInstallWatchApkOnWorker(apkPath, targetSerial);
+        if (!watchAppWorker_.enqueueCoalesced(kCoalesceWatchAppInstall, [this, apkPath, targetSerial, startStage]() {
+                runInstallWatchApkOnWorker(apkPath, targetSerial, startStage);
             })) {
             watchAppInstalling_.store(false, std::memory_order_release);
             notifyStateChanged();
@@ -1422,14 +1426,21 @@ public:
             st.wifiError = wifiError_;
             in.wifiError = wifiError_;
             const bool usbReadyForAppCheck = st.adbReachable && in.hasUsbDevice && !in.usbConnected;
-            st.watchAppMissing = usbReadyForAppCheck && (watchAppState_ == WatchAppState::Missing) &&
-                                 !resolveApkInstallTarget(usbDevices_, usbTargetSerial_).empty();
+            const std::string apkTarget = resolveApkInstallTarget(usbDevices_, usbTargetSerial_);
+            st.apkTargetIssue = (st.adbReachable && !in.usbConnected)
+                                    ? diagnoseApkInstallTargetIssue(usbDevices_, usbTargetSerial_)
+                                    : ApkInstallTargetIssue::None;
+            st.watchAppMissing =
+                usbReadyForAppCheck && (watchAppState_ == WatchAppState::Missing) && !apkTarget.empty();
+            st.watchAppStage = usbReadyForAppCheck ? watchAppState_ : WatchAppState::Unknown;
             st.watchAppInstallError = (usbReadyForAppCheck && watchAppInstallErrorId_ != StrId::Count)
                                           ? std::wstring(tr(watchAppInstallErrorId_))
                                           : L"";
         }
         in.watchAppMissing = st.watchAppMissing;
         in.watchAppInstalling = st.watchAppInstalling;
+        in.watchAppStage = st.watchAppStage;
+        in.apkTargetIssue = st.apkTargetIssue;
         {
             std::lock_guard<std::mutex> lk(cfgMtx_);
             in.btMacStr = btMacStr_;
@@ -1456,7 +1467,7 @@ private:
     static constexpr uint32_t kCoalesceWatchAppInstall = 8;
     static constexpr uint32_t kCoalesceUsbMetaProbe = 10;
 
-    enum class WatchAppState : uint8_t { Unknown = 0, Installed = 1, Missing = 2 };
+    using WatchAppState = WatchAppInstallStage;
 
     static void disableUdpConnReset(SOCKET s) {
         if (s == INVALID_SOCKET) return;
@@ -2087,35 +2098,102 @@ private:
         return std::find(usbSerials_.begin(), usbSerials_.end(), serial) != usbSerials_.end();
     }
 
-    bool runAdbProcess(const std::wstring& adbPath, const std::wstring& args, DWORD timeoutMs,
-                       DWORD& outExitCode) const {
+    bool runAdbProcess(const std::wstring& adbPath, const std::wstring& args, DWORD timeoutMs, DWORD& outExitCode,
+                       std::string* outCombinedOutput = nullptr, bool* outTimedOut = nullptr) const {
         outExitCode = static_cast<DWORD>(-1);
-        std::wstring cmd = L"\"" + adbPath + L"\" " + args;
+        if (outCombinedOutput) {
+            outCombinedOutput->clear();
+        }
+        if (outTimedOut) {
+            *outTimedOut = false;
+        }
+
+        HANDLE hReadPipe = nullptr;
+        HANDLE hWritePipe = nullptr;
+        bool inheritHandles = false;
         STARTUPINFOW si{};
         si.cb = sizeof(si);
+        if (outCombinedOutput) {
+            SECURITY_ATTRIBUTES sa{};
+            sa.nLength = sizeof(sa);
+            sa.lpSecurityDescriptor = nullptr;
+            sa.bInheritHandle = TRUE;
+            if (!CreatePipe(&hReadPipe, &hWritePipe, &sa, 0)) {
+                return false;
+            }
+            SetHandleInformation(hReadPipe, HANDLE_FLAG_INHERIT, 0);
+            si.dwFlags |= STARTF_USESTDHANDLES;
+            si.hStdOutput = hWritePipe;
+            si.hStdError = hWritePipe;
+            si.hStdInput = nullptr;
+            inheritHandles = true;
+        }
+
+        std::wstring cmd = L"\"" + adbPath + L"\" " + args;
         PROCESS_INFORMATION pi{};
-        if (!CreateProcessW(adbPath.c_str(), cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr,
-                            &si, &pi)) {
+        if (!CreateProcessW(adbPath.c_str(), cmd.data(), nullptr, nullptr, inheritHandles ? TRUE : FALSE,
+                            CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+            if (hReadPipe) CloseHandle(hReadPipe);
+            if (hWritePipe) CloseHandle(hWritePipe);
             return false;
         }
+        if (hWritePipe) {
+            CloseHandle(hWritePipe);
+            hWritePipe = nullptr;
+        }
+
+        constexpr size_t kMaxCapturedBytes = 16384;
+        auto drainPipe = [&]() {
+            if (!hReadPipe || !outCombinedOutput) return;
+            char buf[1024];
+            while (true) {
+                DWORD avail = 0;
+                if (!PeekNamedPipe(hReadPipe, nullptr, 0, nullptr, &avail, nullptr) || avail == 0) {
+                    break;
+                }
+                const DWORD toRead = std::min<DWORD>(avail, static_cast<DWORD>(sizeof(buf)));
+                DWORD readBytes = 0;
+                if (!ReadFile(hReadPipe, buf, toRead, &readBytes, nullptr) || readBytes == 0) {
+                    break;
+                }
+                if (outCombinedOutput->size() < kMaxCapturedBytes) {
+                    const size_t keep = std::min<size_t>(readBytes, kMaxCapturedBytes - outCombinedOutput->size());
+                    outCombinedOutput->append(buf, keep);
+                }
+            }
+        };
 
         const ULONGLONG startMs = GetTickCount64();
         bool exited = false;
+        bool timedOut = false;
+        const DWORD pollSliceMs = hReadPipe ? 50u : 200u;
         while (true) {
-            DWORD waitRc = WaitForSingleObject(pi.hProcess, 200);
+            drainPipe();
+            DWORD waitRc = WaitForSingleObject(pi.hProcess, pollSliceMs);
             if (waitRc == WAIT_OBJECT_0) {
                 exited = true;
+                drainPipe();
                 break;
             }
-            if (!running_.load(std::memory_order_acquire) || (GetTickCount64() - startMs) >= timeoutMs) {
+            const bool shuttingDown = !running_.load(std::memory_order_acquire);
+            const bool reachedTimeout = (GetTickCount64() - startMs) >= timeoutMs;
+            if (shuttingDown || reachedTimeout) {
+                timedOut = !shuttingDown && reachedTimeout;
                 TerminateProcess(pi.hProcess, 1);
                 WaitForSingleObject(pi.hProcess, 1000);
+                drainPipe();
                 break;
             }
         }
 
         if (exited) {
             GetExitCodeProcess(pi.hProcess, &outExitCode);
+        }
+        if (outTimedOut) {
+            *outTimedOut = timedOut;
+        }
+        if (hReadPipe) {
+            CloseHandle(hReadPipe);
         }
         CloseHandle(pi.hProcess);
         CloseHandle(pi.hThread);
@@ -2144,7 +2222,11 @@ private:
                 const UsbTargetResolution target = resolveUsbTarget(usbDevices_, usbTargetSerial_);
                 if (!target.serial.empty() && target.serial == serial &&
                     !usbConnected_.load(std::memory_order_acquire)) {
-                    if (watchAppState_ != result) {
+                    const bool preservePendingStage =
+                        (watchAppProbedSerial_ == serial && result == WatchAppState::Installed &&
+                         (watchAppState_ == WatchAppState::InstalledNeedsGrant ||
+                          watchAppState_ == WatchAppState::InstalledNeedsLaunch));
+                    if (!preservePendingStage && watchAppState_ != result) {
                         watchAppState_ = result;
                         changed = true;
                     }
@@ -2184,7 +2266,8 @@ private:
         return path.empty() ? StrId::DoorMusicReset : StrId::DoorMusicUploaded;
     }
 
-    void runInstallWatchApkOnWorker(const std::wstring& apkPath, const std::string& targetSerial) {
+    void runInstallWatchApkOnWorker(const std::wstring& apkPath, const std::string& targetSerial,
+                                    WatchAppInstallStage startStage = WatchAppInstallStage::Missing) {
         struct InstallScopeGuard {
             NomiEngine* self;
             ~InstallScopeGuard() {
@@ -2201,10 +2284,22 @@ private:
             diag_.record(DiagSeverity::Warn, L"USB", code, detail);
         };
 
-        const std::wstring canonicalApk = resolveCanonicalExistingFileWin32(apkPath);
-        if (canonicalApk.empty() || canonicalApk.find(L'"') != std::wstring::npos) {
-            setInstallError(StrId::ErrWatchApkMissing, L"WATCH_APK_MISSING", apkPath);
-            return;
+        auto appendDiagOut = [](const std::wstring& base, const std::string& adbOut) -> std::wstring {
+            const std::string summary = summarizeAdbOutputForDiag(adbOut);
+            return summary.empty() ? base : (base + L" out=" + utf8ToWide(summary));
+        };
+
+        const bool skipInstall = (startStage == WatchAppInstallStage::InstalledNeedsGrant ||
+                                  startStage == WatchAppInstallStage::InstalledNeedsLaunch);
+        const bool skipGrant = (startStage == WatchAppInstallStage::InstalledNeedsLaunch);
+
+        std::wstring canonicalApk;
+        if (!skipInstall) {
+            canonicalApk = resolveCanonicalExistingFileWin32(apkPath);
+            if (canonicalApk.empty() || canonicalApk.find(L'"') != std::wstring::npos) {
+                setInstallError(StrId::ErrWatchApkMissing, L"WATCH_APK_MISSING", apkPath);
+                return;
+            }
         }
 
         const std::wstring adbPath = findAdbExecutable();
@@ -2225,29 +2320,63 @@ private:
         const std::wstring wSerial = utf8ToWide(targetSerial);
 
         DWORD exitCode = 0;
-        const std::wstring installArgs = L"-s " + wSerial + L" install -r \"" + canonicalApk + L"\"";
-        if (!runAdbProcess(adbPath, installArgs, 90000u, exitCode)) {
-            if (!isUsbSerialOnline(targetSerial)) {
-                setInstallError(StrId::ErrWatchApkDisconnected, L"WATCH_APK_DISCONNECTED",
-                                L"serial=" + wSerial + L" step=install");
-            } else {
-                setInstallError(StrId::ErrWatchApkInstallFail, L"WATCH_APK_INSTALL_FAIL",
-                                L"serial=" + wSerial + L" exit=" + std::to_wstring(exitCode));
+        std::string adbOut;
+        bool timedOut = false;
+
+        if (!skipInstall) {
+            const std::wstring installArgs = L"-s " + wSerial + L" install -r \"" + canonicalApk + L"\"";
+            const bool procOk = runAdbProcess(adbPath, installArgs, 90000u, exitCode, &adbOut, &timedOut);
+            const bool installOk = procOk && !adbInstallOutputIndicatesFailure(adbOut);
+            if (!installOk) {
+                if (!isUsbSerialOnline(targetSerial)) {
+                    setInstallError(StrId::ErrWatchApkDisconnected, L"WATCH_APK_DISCONNECTED",
+                                    appendDiagOut(L"serial=" + wSerial + L" step=install", adbOut));
+                } else {
+                    const AdbInstallErrorKind kind = classifyAdbInstallError(adbOut, timedOut);
+                    setInstallError(
+                        adbInstallErrorToStrId(kind), L"WATCH_APK_INSTALL_FAIL",
+                        appendDiagOut(L"serial=" + wSerial + L" exit=" + std::to_wstring(exitCode), adbOut));
+                }
+                return;
             }
-            return;
+            {
+                std::lock_guard<std::mutex> lk(statusMtx_);
+                watchAppProbedSerial_ = targetSerial;
+                watchAppState_ = WatchAppState::InstalledNeedsGrant;
+                watchAppInstallErrorId_ = StrId::Count;
+            }
+            notifyStateChanged();
         }
 
-        if (!isUsbSerialOnline(targetSerial)) {
-            setInstallError(StrId::ErrWatchApkDisconnected, L"WATCH_APK_DISCONNECTED",
-                            L"serial=" + wSerial + L" step=grant");
-            return;
-        }
-        const std::wstring grantArgs =
-            L"-s " + wSerial + L" shell pm grant com.nomi.watchmic android.permission.RECORD_AUDIO";
-        if (!runAdbProcess(adbPath, grantArgs, 15000u, exitCode)) {
-            setInstallError(StrId::ErrWatchApkGrantFail, L"WATCH_APK_GRANT_FAIL",
-                            L"serial=" + wSerial + L" exit=" + std::to_wstring(exitCode));
-            return;
+        if (!skipGrant) {
+            if (!isUsbSerialOnline(targetSerial)) {
+                setInstallError(StrId::ErrWatchApkDisconnected, L"WATCH_APK_DISCONNECTED",
+                                L"serial=" + wSerial + L" step=grant");
+                return;
+            }
+            const std::wstring grantArgs =
+                L"-s " + wSerial + L" shell pm grant com.nomi.watchmic android.permission.RECORD_AUDIO";
+            if (!runAdbProcess(adbPath, grantArgs, 15000u, exitCode, &adbOut, &timedOut)) {
+                if (!isUsbSerialOnline(targetSerial)) {
+                    setInstallError(StrId::ErrWatchApkDisconnected, L"WATCH_APK_DISCONNECTED",
+                                    appendDiagOut(L"serial=" + wSerial + L" step=grant", adbOut));
+                } else {
+                    const AdbInstallErrorKind kind = classifyAdbInstallError(adbOut, timedOut);
+                    const StrId errId = (kind != AdbInstallErrorKind::Generic) ? adbInstallErrorToStrId(kind)
+                                                                               : StrId::ErrWatchApkGrantFail;
+                    setInstallError(
+                        errId, L"WATCH_APK_GRANT_FAIL",
+                        appendDiagOut(L"serial=" + wSerial + L" exit=" + std::to_wstring(exitCode), adbOut));
+                }
+                return;
+            }
+            {
+                std::lock_guard<std::mutex> lk(statusMtx_);
+                watchAppProbedSerial_ = targetSerial;
+                watchAppState_ = WatchAppState::InstalledNeedsLaunch;
+                watchAppInstallErrorId_ = StrId::Count;
+            }
+            notifyStateChanged();
         }
 
         if (!isUsbSerialOnline(targetSerial)) {
@@ -2256,9 +2385,17 @@ private:
             return;
         }
         const std::wstring startArgs = L"-s " + wSerial + L" shell am start -n com.nomi.watchmic/.MainActivity";
-        if (!runAdbProcess(adbPath, startArgs, 15000u, exitCode)) {
-            setInstallError(StrId::ErrWatchApkStartFail, L"WATCH_APK_START_FAIL",
-                            L"serial=" + wSerial + L" exit=" + std::to_wstring(exitCode));
+        if (!runAdbProcess(adbPath, startArgs, 15000u, exitCode, &adbOut, &timedOut)) {
+            if (!isUsbSerialOnline(targetSerial)) {
+                setInstallError(StrId::ErrWatchApkDisconnected, L"WATCH_APK_DISCONNECTED",
+                                appendDiagOut(L"serial=" + wSerial + L" step=start", adbOut));
+            } else {
+                const AdbInstallErrorKind kind = classifyAdbInstallError(adbOut, timedOut);
+                const StrId errId =
+                    (kind != AdbInstallErrorKind::Generic) ? adbInstallErrorToStrId(kind) : StrId::ErrWatchApkStartFail;
+                setInstallError(errId, L"WATCH_APK_START_FAIL",
+                                appendDiagOut(L"serial=" + wSerial + L" exit=" + std::to_wstring(exitCode), adbOut));
+            }
             return;
         }
 

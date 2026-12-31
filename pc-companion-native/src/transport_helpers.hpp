@@ -12,6 +12,7 @@
 #include <map>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -1032,6 +1033,161 @@ inline std::string resolveApkInstallTarget(const std::vector<UsbDeviceInfo>& dev
         std::count_if(devices.begin(), devices.end(), [](const UsbDeviceInfo& d) { return d.isWatch; }) != 1)
         return {};
     return target.serial;
+}
+
+inline ApkInstallTargetIssue diagnoseApkInstallTargetIssue(const std::vector<UsbDeviceInfo>& devices,
+                                                           const std::string& saved) {
+    if (!resolveApkInstallTarget(devices, saved).empty()) {
+        return ApkInstallTargetIssue::None;
+    }
+    const auto target = resolveUsbTarget(devices, saved);
+    if (target.savedOffline) {
+        return ApkInstallTargetIssue::SavedWatchOffline;
+    }
+    if (saved.empty()) {
+        const auto watchCount =
+            std::count_if(devices.begin(), devices.end(), [](const UsbDeviceInfo& d) { return d.isWatch; });
+        if (watchCount > 1) {
+            return ApkInstallTargetIssue::MultipleWatches;
+        }
+    }
+    return ApkInstallTargetIssue::NoOnlineWatch;
+}
+
+enum class AdbInstallErrorKind : uint8_t {
+    Generic = 0,
+    Timeout = 1,
+    Unauthorized = 2,
+    InsufficientStorage = 3,
+    UpdateIncompatible = 4,
+    VersionDowngrade = 5,
+    OlderSdk = 6,
+};
+
+inline bool containsAsciiCaseInsensitive(std::string_view haystack, std::string_view needle) {
+    if (needle.empty()) return true;
+    if (haystack.size() < needle.size()) return false;
+    auto toLowerAscii = [](unsigned char c) -> unsigned char {
+        return (c >= 'A' && c <= 'Z') ? static_cast<unsigned char>(c - 'A' + 'a') : c;
+    };
+    const size_t limit = haystack.size() - needle.size();
+    for (size_t i = 0; i <= limit; ++i) {
+        bool match = true;
+        for (size_t j = 0; j < needle.size(); ++j) {
+            if (toLowerAscii(static_cast<unsigned char>(haystack[i + j])) !=
+                toLowerAscii(static_cast<unsigned char>(needle[j]))) {
+                match = false;
+                break;
+            }
+        }
+        if (match) return true;
+    }
+    return false;
+}
+
+inline bool adbInstallOutputIndicatesFailure(std::string_view output) {
+    if (output.empty()) return false;
+    if (containsAsciiCaseInsensitive(output, "INSTALL_FAILED_") ||
+        containsAsciiCaseInsensitive(output, "INSTALL_PARSE_FAILED_") ||
+        containsAsciiCaseInsensitive(output, "Failure [") ||
+        containsAsciiCaseInsensitive(output, "device unauthorized")) {
+        return true;
+    }
+    size_t pos = 0;
+    while (pos < output.size()) {
+        const size_t end = output.find('\n', pos);
+        std::string_view line = (end == std::string_view::npos) ? output.substr(pos) : output.substr(pos, end - pos);
+        while (!line.empty() && (line.front() == ' ' || line.front() == '\t' || line.front() == '\r')) {
+            line.remove_prefix(1);
+        }
+        if (line.size() >= 7 && containsAsciiCaseInsensitive(line.substr(0, 7), "failure")) {
+            if (line.size() == 7 || line[7] == ' ' || line[7] == ':' || line[7] == '[') {
+                return true;
+            }
+        }
+        if (end == std::string_view::npos) break;
+        pos = end + 1;
+    }
+    return false;
+}
+
+inline AdbInstallErrorKind classifyAdbInstallError(std::string_view output, bool timedOut = false) {
+    if (timedOut) {
+        return AdbInstallErrorKind::Timeout;
+    }
+    if (containsAsciiCaseInsensitive(output, "INSTALL_FAILED_UPDATE_INCOMPATIBLE") ||
+        containsAsciiCaseInsensitive(output, "signatures do not match")) {
+        return AdbInstallErrorKind::UpdateIncompatible;
+    }
+    if (containsAsciiCaseInsensitive(output, "INSTALL_FAILED_INSUFFICIENT_STORAGE") ||
+        containsAsciiCaseInsensitive(output, "no space left on device")) {
+        return AdbInstallErrorKind::InsufficientStorage;
+    }
+    if (containsAsciiCaseInsensitive(output, "device unauthorized") ||
+        containsAsciiCaseInsensitive(output, "unauthorized")) {
+        return AdbInstallErrorKind::Unauthorized;
+    }
+    if (containsAsciiCaseInsensitive(output, "INSTALL_FAILED_VERSION_DOWNGRADE")) {
+        return AdbInstallErrorKind::VersionDowngrade;
+    }
+    if (containsAsciiCaseInsensitive(output, "INSTALL_FAILED_OLDER_SDK")) {
+        return AdbInstallErrorKind::OlderSdk;
+    }
+    return AdbInstallErrorKind::Generic;
+}
+
+inline StrId adbInstallErrorToStrId(AdbInstallErrorKind kind) {
+    switch (kind) {
+    case AdbInstallErrorKind::Timeout:
+        return StrId::ErrWatchApkTimeout;
+    case AdbInstallErrorKind::Unauthorized:
+        return StrId::ErrWatchApkUnauthorized;
+    case AdbInstallErrorKind::InsufficientStorage:
+        return StrId::ErrWatchApkInsufficientStorage;
+    case AdbInstallErrorKind::UpdateIncompatible:
+        return StrId::ErrWatchApkUpdateIncompatible;
+    case AdbInstallErrorKind::VersionDowngrade:
+        return StrId::ErrWatchApkVersionDowngrade;
+    case AdbInstallErrorKind::OlderSdk:
+        return StrId::ErrWatchApkOlderSdk;
+    case AdbInstallErrorKind::Generic:
+    default:
+        return StrId::ErrWatchApkInstallFail;
+    }
+}
+
+inline std::string summarizeAdbOutputForDiag(std::string_view output, size_t maxBytes = 240) {
+    std::string out;
+    out.reserve(std::min(output.size(), maxBytes + 3));
+    bool prevSpace = true;
+    bool truncated = false;
+    for (char ch : output) {
+        const unsigned char u = static_cast<unsigned char>(ch);
+        if (ch == '\r' || ch == '\n' || ch == '\t' || ch == ' ') {
+            if (!prevSpace) {
+                if (out.size() >= maxBytes) {
+                    truncated = true;
+                    break;
+                }
+                out.push_back(' ');
+                prevSpace = true;
+            }
+        } else if (u >= 0x20u && u != 0x7Fu) {
+            if (out.size() >= maxBytes) {
+                truncated = true;
+                break;
+            }
+            out.push_back(ch);
+            prevSpace = false;
+        }
+    }
+    while (!out.empty() && out.back() == ' ') {
+        out.pop_back();
+    }
+    if (truncated && !out.empty()) {
+        out += "...";
+    }
+    return out;
 }
 
 /**

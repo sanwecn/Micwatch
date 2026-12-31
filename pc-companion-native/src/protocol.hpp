@@ -383,6 +383,21 @@ struct WifiKeyOpStatus {
     bool operator==(const WifiKeyOpStatus& other) const = default;
 };
 
+enum class WatchAppInstallStage : uint8_t {
+    Unknown = 0,
+    Missing = 1,
+    InstalledNeedsGrant = 2,
+    InstalledNeedsLaunch = 3,
+    Installed = 4,
+};
+
+enum class ApkInstallTargetIssue : uint8_t {
+    None = 0,
+    MultipleWatches = 1,
+    SavedWatchOffline = 2,
+    NoOnlineWatch = 3,
+};
+
 struct EngineStatus {
     bool connected = false;
     bool paused = false;
@@ -418,6 +433,8 @@ struct EngineStatus {
     std::vector<UsbDeviceInfo> usbDevices;
     bool watchAppMissing = false;
     bool watchAppInstalling = false;
+    WatchAppInstallStage watchAppStage = WatchAppInstallStage::Unknown;
+    ApkInstallTargetIssue apkTargetIssue = ApkInstallTargetIssue::None;
     std::wstring watchAppInstallError;
     bool outputPaused = false;
     bool localMonitorActive = false;

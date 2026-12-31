@@ -1128,6 +1128,8 @@ struct AppState {
     bool bannerCollapseUserOverride = false;
     bool lastBannerUsbPresent = false;
     bool lastBannerWatchAppInstalling = false;
+    nomi::WatchAppInstallStage lastBannerWatchAppStage = nomi::WatchAppInstallStage::Unknown;
+    nomi::ApkInstallTargetIssue lastBannerApkTargetIssue = nomi::ApkInstallTargetIssue::None;
     std::wstring lastBannerWatchAppError;
     nomi::WindowLayout currentLayout;
 
@@ -2367,8 +2369,9 @@ void applyAdaptiveLayout(AppState& app, bool force = false, const RECT* dpiSugge
     const int nonClientH = (ncProbe.bottom - ncProbe.top) - 100;
     const int maxClientH = nomi::computeMaxClientHeightLogical(workArea.bottom - workArea.top, nonClientH, app.dpi);
 
-    const bool watchAppMissingForBanner =
-        app.lastStatus.adbReachable && app.lastStatus.hasOnlineUsbDevice && app.lastStatus.watchAppMissing;
+    const bool watchAppMissingForBanner = nomi::shouldShowWatchAppSetupBanner(
+        app.lastStatus.adbReachable, app.lastStatus.connected, app.lastStatus.hasOnlineUsbDevice,
+        app.lastStatus.watchAppMissing, app.lastStatus.watchAppStage, app.lastStatus.apkTargetIssue);
     const bool outputNotDefaultCapture = app.lastStatus.vbCableHealth.needsDefaultCaptureHint();
     const bool btPairingMissing = app.btDevices.empty() && !app.lastStatus.connected;
     const nomi::SetupBannerState expandedBanner = nomi::computeSetupBannerState(
@@ -2389,6 +2392,8 @@ void applyAdaptiveLayout(AppState& app, bool force = false, const RECT* dpiSugge
     bool usbPresentChanged = nextBanner.needAdb && (app.lastStatus.usbHardwarePresent != app.lastBannerUsbPresent);
     bool watchAppBannerTextChanged =
         nextBanner.needWatchApp && (app.lastStatus.watchAppInstalling != app.lastBannerWatchAppInstalling ||
+                                    app.lastStatus.watchAppStage != app.lastBannerWatchAppStage ||
+                                    app.lastStatus.apkTargetIssue != app.lastBannerApkTargetIssue ||
                                     app.lastStatus.watchAppInstallError != app.lastBannerWatchAppError);
 
     if (!force && app.layoutInitialized && !dpiChanged && !langChanged && app.layoutMode == app.config.mode &&
@@ -2399,6 +2404,8 @@ void applyAdaptiveLayout(AppState& app, bool force = false, const RECT* dpiSugge
         if ((usbPresentChanged || watchAppBannerTextChanged) && app.uiVisible && !IsIconic(app.hwnd)) {
             app.lastBannerUsbPresent = app.lastStatus.usbHardwarePresent;
             app.lastBannerWatchAppInstalling = app.lastStatus.watchAppInstalling;
+            app.lastBannerWatchAppStage = app.lastStatus.watchAppStage;
+            app.lastBannerApkTargetIssue = app.lastStatus.apkTargetIssue;
             app.lastBannerWatchAppError = app.lastStatus.watchAppInstallError;
             RECT rBanner{scaleDpi(14, app.dpi), scaleDpi(app.currentLayout.bannerTop, app.dpi),
                          scaleDpi(nomi::kClientWidth - 14, app.dpi),
@@ -2425,6 +2432,8 @@ void applyAdaptiveLayout(AppState& app, bool force = false, const RECT* dpiSugge
     app.bannerState = nextBanner;
     app.lastBannerUsbPresent = app.lastStatus.usbHardwarePresent;
     app.lastBannerWatchAppInstalling = app.lastStatus.watchAppInstalling;
+    app.lastBannerWatchAppStage = app.lastStatus.watchAppStage;
+    app.lastBannerApkTargetIssue = app.lastStatus.apkTargetIssue;
     app.lastBannerWatchAppError = app.lastStatus.watchAppInstallError;
     app.currentLayout = layout;
     app.headerCache.backbufferValid = false;
@@ -2886,10 +2895,21 @@ void syncUiFromStatus(AppState& app, bool invalidateIfVisible) {
             app.lastBtnSetupInstallEnabled = wantEnabled;
             EnableWindow(app.btnSetupInstallApk, st.watchAppInstalling ? FALSE : TRUE);
         }
-        const std::wstring wantText =
-            nomi::tr(st.watchAppInstalling ? nomi::StrId::BannerWatchAppBtnInstalling
-                                           : (!st.watchAppInstallError.empty() ? nomi::StrId::BannerWatchAppBtnRetry
-                                                                               : nomi::StrId::BannerWatchAppBtn));
+        const bool needTargetSelect = (st.apkTargetIssue == nomi::ApkInstallTargetIssue::MultipleWatches ||
+                                       st.apkTargetIssue == nomi::ApkInstallTargetIssue::SavedWatchOffline);
+        nomi::StrId btnId = nomi::StrId::BannerWatchAppBtn;
+        if (st.watchAppInstalling) {
+            btnId = nomi::StrId::BannerWatchAppBtnInstalling;
+        } else if (needTargetSelect) {
+            btnId = nomi::StrId::BannerWatchAppBtnSelectTarget;
+        } else if (st.watchAppStage == nomi::WatchAppInstallStage::InstalledNeedsGrant) {
+            btnId = nomi::StrId::BannerWatchAppBtnGrant;
+        } else if (st.watchAppStage == nomi::WatchAppInstallStage::InstalledNeedsLaunch) {
+            btnId = nomi::StrId::BannerWatchAppBtnLaunch;
+        } else if (!st.watchAppInstallError.empty()) {
+            btnId = nomi::StrId::BannerWatchAppBtnRetry;
+        }
+        const std::wstring wantText = nomi::tr(btnId);
         if (app.lastBtnSetupInstallText != wantText) {
             app.lastBtnSetupInstallText = wantText;
             SetWindowTextW(app.btnSetupInstallApk, wantText.c_str());
@@ -4250,18 +4270,39 @@ void drawSetupBanner(HDC hdc, const RECT& rc, AppState& app) {
     }
 
     if (app.bannerState.needWatchApp) {
+        const bool needTargetSelect = (app.lastStatus.apkTargetIssue == nomi::ApkInstallTargetIssue::MultipleWatches ||
+                                       app.lastStatus.apkTargetIssue == nomi::ApkInstallTargetIssue::SavedWatchOffline);
+        nomi::StrId tagId = nomi::StrId::BannerWatchAppMissing;
+        if (app.lastStatus.watchAppInstalling) {
+            tagId = nomi::StrId::BannerWatchAppInstalling;
+        } else if (needTargetSelect) {
+            tagId = nomi::StrId::BannerWatchAppSelectTarget;
+        } else if (app.lastStatus.watchAppStage == nomi::WatchAppInstallStage::InstalledNeedsGrant) {
+            tagId = nomi::StrId::BannerWatchAppNeedsGrant;
+        } else if (app.lastStatus.watchAppStage == nomi::WatchAppInstallStage::InstalledNeedsLaunch) {
+            tagId = nomi::StrId::BannerWatchAppNeedsLaunch;
+        }
         drawTaggedLine(left + scaleDpi(12, dpi), rowY + scaleDpi(6, dpi), scaleDpi(346, dpi),
-                       nomi::tr(nomi::StrId::BannerWatchAppTitle),
-                       nomi::tr(app.lastStatus.watchAppInstalling ? nomi::StrId::BannerWatchAppInstalling
-                                                                  : nomi::StrId::BannerWatchAppMissing),
+                       nomi::tr(nomi::StrId::BannerWatchAppTitle), nomi::tr(tagId),
                        nomi::tr(nomi::StrId::BannerWatchAppUsbOneClick), theme.warn);
         SelectObject(mem, app.hFontSmall);
-        const bool hasInstallErr = !app.lastStatus.watchAppInstalling && !app.lastStatus.watchAppInstallError.empty();
+        const bool hasInstallErr =
+            !app.lastStatus.watchAppInstalling && !needTargetSelect && !app.lastStatus.watchAppInstallError.empty();
         SetTextColor(mem, static_cast<COLORREF>(hasInstallErr ? theme.err : theme.subText));
-        const wchar_t* watchSub = app.lastStatus.watchAppInstalling
-                                      ? nomi::tr(nomi::StrId::BannerWatchAppDescInstalling)
-                                      : (hasInstallErr ? app.lastStatus.watchAppInstallError.c_str()
-                                                       : nomi::tr(nomi::StrId::BannerWatchAppDesc));
+        const wchar_t* watchSub = nomi::tr(nomi::StrId::BannerWatchAppDesc);
+        if (app.lastStatus.watchAppInstalling) {
+            watchSub = nomi::tr(nomi::StrId::BannerWatchAppDescInstalling);
+        } else if (app.lastStatus.apkTargetIssue == nomi::ApkInstallTargetIssue::MultipleWatches) {
+            watchSub = nomi::tr(nomi::StrId::HintWatchApkSelectMultiWatch);
+        } else if (app.lastStatus.apkTargetIssue == nomi::ApkInstallTargetIssue::SavedWatchOffline) {
+            watchSub = nomi::tr(nomi::StrId::HintWatchApkSelectedOffline);
+        } else if (hasInstallErr) {
+            watchSub = app.lastStatus.watchAppInstallError.c_str();
+        } else if (app.lastStatus.watchAppStage == nomi::WatchAppInstallStage::InstalledNeedsGrant) {
+            watchSub = nomi::tr(nomi::StrId::BannerWatchAppDescNeedsGrant);
+        } else if (app.lastStatus.watchAppStage == nomi::WatchAppInstallStage::InstalledNeedsLaunch) {
+            watchSub = nomi::tr(nomi::StrId::BannerWatchAppDescNeedsLaunch);
+        }
         RECT rSub{left + scaleDpi(12, dpi), rowY + scaleDpi(25, dpi), scaleDpi(346, dpi), rowY + scaleDpi(42, dpi)};
         DrawTextW(mem, watchSub, -1, &rSub, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
         rowY += rowH;
@@ -4717,6 +4758,8 @@ void applyLanguageChange(AppState& app, nomi::AppLanguage newLang) {
     app.lastBtnMuteText.clear();
     app.lastBtnSetupInstallText.clear();
     app.lastBtnSetupVbRepairText.clear();
+    app.lastBannerWatchAppStage = nomi::WatchAppInstallStage::Unknown;
+    app.lastBannerApkTargetIssue = nomi::ApkInstallTargetIssue::None;
     app.lastBannerWatchAppError.clear();
     app.lastWifiPairStatusText.clear();
     app.lastBtnWifiRotateText.clear();
@@ -6138,31 +6181,55 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             if (app->lastStatus.watchAppInstalling) {
                 break;
             }
-            const auto installTarget =
-                nomi::resolveApkInstallTarget(app->usbDevices, nomi::wideToUtf8(app->config.usbSerial));
-            if (installTarget.empty()) break;
+            const std::string savedSerial = nomi::wideToUtf8(app->config.usbSerial);
+            const auto installTarget = nomi::resolveApkInstallTarget(app->usbDevices, savedSerial);
+            if (installTarget.empty()) {
+                const auto issue = nomi::diagnoseApkInstallTargetIssue(app->usbDevices, savedSerial);
+                nomi::StrId hintId = nomi::StrId::HintWatchApkNoOnlineWatch;
+                if (issue == nomi::ApkInstallTargetIssue::MultipleWatches) {
+                    hintId = nomi::StrId::HintWatchApkSelectMultiWatch;
+                } else if (issue == nomi::ApkInstallTargetIssue::SavedWatchOffline) {
+                    hintId = nomi::StrId::HintWatchApkSelectedOffline;
+                }
+                const wchar_t* hintText = nomi::tr(hintId);
+                setValidationHint(*app, hintText);
+                const bool canFocusUsbCombo =
+                    (app->cbUsb != nullptr && IsWindowVisible(app->cbUsb) && IsWindowEnabled(app->cbUsb));
+                if (canFocusUsbCombo) {
+                    SetFocus(app->cbUsb);
+                    SendMessageW(app->cbUsb, CB_SHOWDROPDOWN, TRUE, 0);
+                } else {
+                    showTrayWarningBalloon(*app, nomi::tr(nomi::StrId::BannerWatchAppSelectTarget), hintText);
+                }
+                break;
+            }
+            const bool skipApkInstall =
+                (app->lastStatus.watchAppStage == nomi::WatchAppInstallStage::InstalledNeedsGrant ||
+                 app->lastStatus.watchAppStage == nomi::WatchAppInstallStage::InstalledNeedsLaunch);
             std::wstring apkPath;
-            wchar_t exePath[MAX_PATH]{};
-            if (GetModuleFileNameW(nullptr, exePath, MAX_PATH) > 0) {
-                std::wstring dir(exePath);
-                size_t slash = dir.find_last_of(L"\\/");
-                if (slash != std::wstring::npos) {
-                    dir.resize(slash);
-                    const std::wstring siblingApk = dir + L"\\NomiWatchMic.apk";
-                    DWORD attrs = GetFileAttributesW(siblingApk.c_str());
-                    if (attrs != INVALID_FILE_ATTRIBUTES && !(attrs & FILE_ATTRIBUTE_DIRECTORY)) {
-                        apkPath = siblingApk;
+            if (!skipApkInstall) {
+                wchar_t exePath[MAX_PATH]{};
+                if (GetModuleFileNameW(nullptr, exePath, MAX_PATH) > 0) {
+                    std::wstring dir(exePath);
+                    size_t slash = dir.find_last_of(L"\\/");
+                    if (slash != std::wstring::npos) {
+                        dir.resize(slash);
+                        const std::wstring siblingApk = dir + L"\\NomiWatchMic.apk";
+                        DWORD attrs = GetFileAttributesW(siblingApk.c_str());
+                        if (attrs != INVALID_FILE_ATTRIBUTES && !(attrs & FILE_ATTRIBUTE_DIRECTORY)) {
+                            apkPath = siblingApk;
+                        }
+                    }
+                }
+                if (apkPath.empty()) {
+                    apkPath = pickWatchFile(hwnd, nomi::StrId::FileDialogApkTitle,
+                                            nomi::StrId::FileDialogApkFilterLabel, L"*.apk");
+                    if (apkPath.empty()) {
+                        break;
                     }
                 }
             }
-            if (apkPath.empty()) {
-                apkPath = pickWatchFile(hwnd, nomi::StrId::FileDialogApkTitle, nomi::StrId::FileDialogApkFilterLabel,
-                                        L"*.apk");
-                if (apkPath.empty()) {
-                    break;
-                }
-            }
-            if (!apkPath.empty()) {
+            if (skipApkInstall || !apkPath.empty()) {
                 app->engine.installWatchApk(apkPath, installTarget);
                 syncUiFromStatus(*app, true);
             }
