@@ -195,6 +195,7 @@ public class AudioBridgeService extends Service {
     private float hpAlpha = 0.9896f;
     private float hpPrevIn = 0f;
     private float hpPrevOut = 0f;
+    private float hpFrameMaxSq = 0f;
     private float agcEnv = 0.005f;
     private float[] hpScratchBuf = new float[1024];
 
@@ -3496,22 +3497,9 @@ public class AudioBridgeService extends Service {
             hpScratchBuf = new float[samples];
         }
         final float[] hpBuf = hpScratchBuf;
-        final float alpha = hpAlpha;
-        float prevIn = hpPrevIn;
-        float prevOut = hpPrevOut;
-        float rawSumSq = 0f;
         final float inv32768 = 1.0f / 32768.0f;
-
-        for (int s = 0; s < samples; s++) {
-            float raw = src[s];
-            float hp = alpha * (prevOut + raw - prevIn);
-            prevIn = raw;
-            prevOut = hp;
-            hpBuf[s] = hp;
-            rawSumSq += hp * hp;
-        }
-        hpPrevIn = prevIn;
-        hpPrevOut = prevOut;
+        final float rawSumSq = runHpfPass1(src, samples, hpBuf);
+        final float maxAbsHp = (rawSumSq < Float.POSITIVE_INFINITY) ? (float) Math.sqrt(hpFrameMaxSq) : Float.NaN;
 
         float rawRms = (float) Math.sqrt(rawSumSq / samples) * inv32768;
         if (rawRms > agcEnv) {
@@ -3549,40 +3537,21 @@ public class AudioBridgeService extends Service {
         final short[] lut = TANH_LUT;
         final float lutGain = effGain * (TANH_LUT_SCALE * inv32768);
         final float lutMid = TANH_LUT_MID + 0.5f;
-        int o = dstOffset;
+        final boolean inLutBounds = maxAbsHp * lutGain <= (TANH_LUT_MID - 1.0f);
         if ((mode == Mode.USB || wifiMicOnly) && rawRms < 0.0012f && postScale == 1.0f) {
             // Adjacent LUT entries around zero are 96 PCM counts apart.
-            // Interpolate quiet mic frames so soft consonants do not round to silence.
-            for (int s = 0; s < samples; s++) {
-                float pos = Math.max(0f, Math.min((float) TANH_LUT_MAX_IDX, hpBuf[s] * lutGain + TANH_LUT_MID));
-                int idx = Math.min((int) pos, TANH_LUT_MAX_IDX - 1);
-                int outS = Math.round(lut[idx] + (pos - idx) * (lut[idx + 1] - lut[idx]));
-                dst[o++] = (byte) (outS & 0xFF);
-                dst[o++] = (byte) ((outS >> 8) & 0xFF);
+            // For |x| < 0.04, |tanh(x) - x| < x^3/3 < 2.2e-5 (< 0.7 PCM16 count),
+            // so linear scaling avoids per-sample dual-LUT interpolation.
+            final float maxAbsX = maxAbsHp * (effGain * inv32768);
+            if (maxAbsX < 0.04f) {
+                writeQuietLinearLeBytes(hpBuf, samples, dst, dstOffset, effGain * (32767.0f * inv32768));
+            } else {
+                writeQuietInterpolatedLeBytes(hpBuf, samples, dst, dstOffset, lut, lutGain);
             }
-        } else if (postScale == 1.0f) {
-            for (int s = 0; s < samples; s++) {
-                int idx = Math.max(0, Math.min(TANH_LUT_MAX_IDX, (int) (hpBuf[s] * lutGain + lutMid)));
-                int outS = lut[idx];
-                dst[o++] = (byte) (outS & 0xFF);
-                dst[o++] = (byte) ((outS >> 8) & 0xFF);
-            }
-        } else if (postScale >= -1.0f && postScale <= 1.0f) {
-            for (int s = 0; s < samples; s++) {
-                int idx = Math.max(0, Math.min(TANH_LUT_MAX_IDX, (int) (hpBuf[s] * lutGain + lutMid)));
-                int outS = (int) (lut[idx] * postScale);
-                dst[o++] = (byte) (outS & 0xFF);
-                dst[o++] = (byte) ((outS >> 8) & 0xFF);
-            }
+        } else if (postScale == 1.0f && inLutBounds) {
+            writeUnclampedLutLeBytes(hpBuf, samples, dst, dstOffset, lut, lutGain, lutMid);
         } else {
-            for (int s = 0; s < samples; s++) {
-                int idx = Math.max(0, Math.min(TANH_LUT_MAX_IDX, (int) (hpBuf[s] * lutGain + lutMid)));
-                int outS = (int) (lut[idx] * postScale);
-                if (outS > 32767) outS = 32767;
-                else if (outS < -32768) outS = -32768;
-                dst[o++] = (byte) (outS & 0xFF);
-                dst[o++] = (byte) ((outS >> 8) & 0xFF);
-            }
+            writePass2FallbackLeBytes(hpBuf, samples, dst, dstOffset, lut, lutGain, lutMid, postScale, inLutBounds);
         }
 
         // Visual energy derived strictly from pre-AGC SNR excess above ambient noise floor (zero extra DSP)
@@ -3591,6 +3560,129 @@ public class AudioBridgeService extends Service {
         if (excess <= 0f) return 0f;
         float span = Math.max(0.012f, ambientNoiseFloor * 8.0f);
         return Math.min(1.0f, (float) Math.sqrt(excess / span));
+    }
+
+    private float runHpfPass1(short[] src, int samples, float[] hpBuf) {
+        final float alpha = hpAlpha;
+        final float alpha2 = alpha * alpha;
+        float prevIn = hpPrevIn;
+        float prevOut = hpPrevOut;
+        float rawSumSq0 = 0f;
+        float rawSumSq1 = 0f;
+        float maxSqHp = 0f;
+
+        int s = 0;
+        final int evenSamples = samples & ~1;
+        for (; s < evenSamples; s += 2) {
+            float r0 = src[s];
+            float r1 = src[s + 1];
+            float d0 = r0 - prevIn;
+            float d1 = r1 - r0;
+            float hp0 = alpha * (prevOut + d0);
+            float hp1 = alpha2 * prevOut + alpha * (alpha * d0 + d1);
+            prevIn = r1;
+            prevOut = hp1;
+            hpBuf[s] = hp0;
+            hpBuf[s + 1] = hp1;
+            float sq0 = hp0 * hp0;
+            float sq1 = hp1 * hp1;
+            rawSumSq0 += sq0;
+            rawSumSq1 += sq1;
+            maxSqHp = Math.max(maxSqHp, Math.max(sq0, sq1));
+        }
+        if (s < samples) {
+            float raw = src[s];
+            float hp = alpha * (prevOut + raw - prevIn);
+            prevIn = raw;
+            prevOut = hp;
+            hpBuf[s] = hp;
+            float sq = hp * hp;
+            rawSumSq0 += sq;
+            maxSqHp = Math.max(maxSqHp, sq);
+        }
+        hpPrevIn = prevIn;
+        hpPrevOut = prevOut;
+        hpFrameMaxSq = maxSqHp;
+        return rawSumSq0 + rawSumSq1;
+    }
+
+    private static void writeQuietLinearLeBytes(
+            float[] hpBuf, int samples, byte[] dst, int dstOffset, float pcmScale) {
+        int o = dstOffset;
+        for (int i = 0; i < samples; i++) {
+            // |hpBuf[i] * pcmScale| < 0.04 * 32767 < 1311 < 2048, so +2048.5f is always positive.
+            int outS = (int) (hpBuf[i] * pcmScale + 2048.5f) - 2048;
+            dst[o] = (byte) outS;
+            dst[o + 1] = (byte) (outS >> 8);
+            o += 2;
+        }
+    }
+
+    private static void writeUnclampedLutLeBytes(
+            float[] hpBuf, int samples, byte[] dst, int dstOffset,
+            short[] lut, float lutGain, float lutMid) {
+        int o = dstOffset;
+        for (int i = 0; i < samples; i++) {
+            int outS = lut[(int) (hpBuf[i] * lutGain + lutMid)];
+            dst[o] = (byte) outS;
+            dst[o + 1] = (byte) (outS >> 8);
+            o += 2;
+        }
+    }
+
+    private static void writeQuietInterpolatedLeBytes(
+            float[] hpBuf, int samples, byte[] dst, int dstOffset, short[] lut, float lutGain) {
+        int o = dstOffset;
+        for (int i = 0; i < samples; i++) {
+            float pos = Math.max(0f, Math.min((float) TANH_LUT_MAX_IDX, hpBuf[i] * lutGain + TANH_LUT_MID));
+            int idx = Math.min((int) pos, TANH_LUT_MAX_IDX - 1);
+            int outS = Math.round(lut[idx] + (pos - idx) * (lut[idx + 1] - lut[idx]));
+            dst[o] = (byte) outS;
+            dst[o + 1] = (byte) (outS >> 8);
+            o += 2;
+        }
+    }
+
+    private static void writePass2FallbackLeBytes(
+            float[] hpBuf, int samples, byte[] dst, int dstOffset,
+            short[] lut, float lutGain, float lutMid, float postScale, boolean inLutBounds) {
+        int o = dstOffset;
+        if (postScale == 1.0f) {
+            for (int i = 0; i < samples; i++) {
+                int idx = Math.max(0, Math.min(TANH_LUT_MAX_IDX, (int) (hpBuf[i] * lutGain + lutMid)));
+                int outS = lut[idx];
+                dst[o] = (byte) outS;
+                dst[o + 1] = (byte) (outS >> 8);
+                o += 2;
+            }
+        } else if (postScale >= -1.0f && postScale <= 1.0f) {
+            if (inLutBounds) {
+                for (int i = 0; i < samples; i++) {
+                    int outS = (int) (lut[(int) (hpBuf[i] * lutGain + lutMid)] * postScale);
+                    dst[o] = (byte) outS;
+                    dst[o + 1] = (byte) (outS >> 8);
+                    o += 2;
+                }
+            } else {
+                for (int i = 0; i < samples; i++) {
+                    int idx = Math.max(0, Math.min(TANH_LUT_MAX_IDX, (int) (hpBuf[i] * lutGain + lutMid)));
+                    int outS = (int) (lut[idx] * postScale);
+                    dst[o] = (byte) outS;
+                    dst[o + 1] = (byte) (outS >> 8);
+                    o += 2;
+                }
+            }
+        } else {
+            for (int i = 0; i < samples; i++) {
+                int idx = Math.max(0, Math.min(TANH_LUT_MAX_IDX, (int) (hpBuf[i] * lutGain + lutMid)));
+                int outS = (int) (lut[idx] * postScale);
+                if (outS > 32767) outS = 32767;
+                else if (outS < -32768) outS = -32768;
+                dst[o] = (byte) outS;
+                dst[o + 1] = (byte) (outS >> 8);
+                o += 2;
+            }
+        }
     }
 
     float computeSpkRms(byte[] buf, int offset, int len) {
