@@ -2,6 +2,7 @@
 // lock-free LiveMeters snapshot properties, 1 Hz periodic full-status refresh, and quantized header dirty checks.
 
 #include "../src/protocol.hpp"
+#include "../src/ui_layout.hpp"
 #include "../src/ui_timer_policy.hpp"
 
 #include <cassert>
@@ -432,6 +433,181 @@ void testSensorSnapshotSequenceGating() {
     std::printf("[PASS] SensorPollGate sequence/connection/stream gating skips steady-state mutex polling\n");
 }
 
+void testQuantizedRingBrightAndHighContrast() {
+    constexpr int kTrackW = 270;
+    constexpr int kTicks = 1000;
+    constexpr float kAnimWrap = 6.2831853f / 2.2f;
+
+    // 1. High-contrast mode always returns 0 regardless of connection/mute/phase
+    for (int t = 0; t < 64; ++t) {
+        const float phase = std::fmod(t * 0.06f, kAnimWrap);
+        assert(nomi::computeRingBright(false, false, 0.0f, 0.0f, phase, true) == 0);
+        assert(nomi::computeRingBright(true, false, 0.0f, 0.0f, phase, true) == 0);
+        assert(nomi::computeRingBright(true, false, 0.6f, 0.4f, phase, true) == 0);
+        assert(nomi::computeRingBright(true, true, 0.0f, 0.0f, phase, true) == 0);
+    }
+
+    // 2. Standard theme quantizes to discrete kRingBrightStep multiples in [0, 255]
+    for (int t = 0; t < 64; ++t) {
+        const float phase = std::fmod(t * 0.06f, kAnimWrap);
+        const int discB = nomi::computeRingBright(false, false, 0.0f, 0.0f, phase, false);
+        const int connB = nomi::computeRingBright(true, false, 0.0f, 0.0f, phase, false);
+        assert(discB >= 0 && discB <= 255 && (discB % nomi::kRingBrightStep) == 0);
+        assert(connB >= 0 && connB <= 255 && (connB % nomi::kRingBrightStep) == 0);
+        assert(nomi::computeRingBright(true, true, 0.5f, 0.5f, phase, false) == 0);
+    }
+
+    auto measureIdleRepaints = [&](bool connected, bool muted, bool highContrast, int& outHaloOnly,
+                                   int& outFullHeader) {
+        outHaloOnly = 0;
+        outFullHeader = 0;
+        nomi::HeaderDirtyTracker tracker;
+        float phase = 0.0f;
+        tracker.recordPainted(nomi::computeHeaderVisualKey(connected, muted, 0.0f, 0.0f, phase, kTrackW, false, false,
+                                                           1, 0.0f, 0.0f, false, highContrast));
+        for (int t = 1; t <= kTicks; ++t) {
+            if (!(connected && muted)) {
+                phase = std::fmod(phase + 0.06f, kAnimWrap);
+            }
+            const auto key = nomi::computeHeaderVisualKey(connected, muted, 0.0f, 0.0f, phase, kTrackW, false, false, 1,
+                                                          0.0f, 0.0f, false, highContrast);
+            const auto region = tracker.classifyDirty(key);
+            if (region == nomi::HeaderDirtyRegion::HaloOnly) {
+                ++outHaloOnly;
+                tracker.recordPainted(key);
+            } else if (region == nomi::HeaderDirtyRegion::FullHeader) {
+                ++outFullHeader;
+                tracker.recordPainted(key);
+            }
+        }
+    };
+
+    int discHalo = 0, discFull = 0;
+    measureIdleRepaints(false, false, false, discHalo, discFull);
+    const double discHz = static_cast<double>(discHalo) / 60.0;
+    assert(discFull == 0);
+    assert(discHalo > 0 && discHz <= 3.5);
+
+    int connHalo = 0, connFull = 0;
+    measureIdleRepaints(true, false, false, connHalo, connFull);
+    const double connHz = static_cast<double>(connHalo) / 60.0;
+    assert(connFull == 0);
+    assert(connHalo > 0 && connHz <= 3.5);
+
+    int mutedHalo = 0, mutedFull = 0;
+    measureIdleRepaints(true, true, false, mutedHalo, mutedFull);
+    assert(mutedHalo == 0 && mutedFull == 0);
+
+    int hcDiscHalo = 0, hcDiscFull = 0;
+    measureIdleRepaints(false, false, true, hcDiscHalo, hcDiscFull);
+    assert(hcDiscHalo == 0 && hcDiscFull == 0);
+
+    int hcConnHalo = 0, hcConnFull = 0;
+    measureIdleRepaints(true, false, true, hcConnHalo, hcConnFull);
+    assert(hcConnHalo == 0 && hcConnFull == 0);
+
+    std::printf(
+        "[PASS] Quantized ringBright and high-contrast idle repaint rates (disc=%.2f Hz, conn=%.2f Hz, hc=0.00 Hz)\n",
+        discHz, connHz);
+}
+
+void testHeaderDirtyRegionClassification() {
+    constexpr int kTrackW = 270;
+    nomi::HeaderDirtyTracker tracker;
+
+    const auto base =
+        nomi::computeHeaderVisualKey(true, false, 0.2f, 0.1f, 0.0f, kTrackW, true, false, 10, 0.4f, 0.5f, false, false);
+
+    // First paint before any recorded frame is always FullHeader
+    assert(tracker.classifyDirty(base) == nomi::HeaderDirtyRegion::FullHeader);
+    tracker.recordPainted(base);
+    assert(tracker.classifyDirty(base) == nomi::HeaderDirtyRegion::None);
+
+    // Only ringBright changed -> HaloOnly
+    auto onlyRing = base;
+    onlyRing.ringBright = (base.ringBright >= 248) ? (base.ringBright - nomi::kRingBrightStep)
+                                                   : (base.ringBright + nomi::kRingBrightStep);
+    assert(tracker.classifyDirty(onlyRing) == nomi::HeaderDirtyRegion::HaloOnly);
+    assert(tracker.shouldRepaint(onlyRing));
+
+    // Any non-ring field change (alone or combined with ringBright change) -> FullHeader
+    auto checkFull = [&](auto mutate) {
+        auto next = onlyRing;
+        mutate(next);
+        assert(tracker.classifyDirty(next) == nomi::HeaderDirtyRegion::FullHeader);
+        assert(tracker.shouldRepaint(next));
+    };
+    checkFull([](nomi::HeaderVisualKey& k) { k.micBarPx += 1; });
+    checkFull([](nomi::HeaderVisualKey& k) { k.micPeakPx += 1; });
+    checkFull([](nomi::HeaderVisualKey& k) { k.micClipActive = !k.micClipActive; });
+    checkFull([](nomi::HeaderVisualKey& k) { k.spkBarPx += 1; });
+    checkFull([](nomi::HeaderVisualKey& k) { k.connected = !k.connected; });
+    checkFull([](nomi::HeaderVisualKey& k) { k.muted = !k.muted; });
+    checkFull([](nomi::HeaderVisualKey& k) { k.validationHintActive = !k.validationHintActive; });
+    checkFull([](nomi::HeaderVisualKey& k) { k.highContrast = !k.highContrast; });
+    checkFull([](nomi::HeaderVisualKey& k) { k.statusRevision += 1; });
+
+    // After reset(), even the previously painted key requires FullHeader
+    tracker.reset();
+    assert(tracker.classifyDirty(base) == nomi::HeaderDirtyRegion::FullHeader);
+
+    std::printf("[PASS] HeaderDirtyTracker::classifyDirty transitions (None, HaloOnly, FullHeader)\n");
+}
+
+void testHeaderHaloRectBoundsAcrossDpi() {
+    auto scaleDpiRound = [](int px96, uint32_t dpi) -> int {
+        return static_cast<int>(std::lround(static_cast<double>(px96) * static_cast<double>(dpi) / 96.0));
+    };
+
+    // Invalid / empty dimensions return empty rect
+    assert(nomi::computeHeaderHaloRectPx(0, 134, 96u, false).empty());
+    assert(nomi::computeHeaderHaloRectPx(488, 0, 96u, false).empty());
+    assert(nomi::computeHeaderHaloRectPx(-10, 134, 96u, false).empty());
+
+    constexpr uint32_t kDpis[] = {96u, 120u, 144u, 168u, 192u};
+    for (uint32_t dpi : kDpis) {
+        const float scale = static_cast<float>(dpi) / 96.0f;
+        const int wPx = scaleDpiRound(nomi::kClientWidth, dpi);
+        const int textLeftPx = scaleDpiRound(132, dpi);
+
+        for (bool showSpeakerMeter : {false, true}) {
+            const int baseH = showSpeakerMeter ? nomi::kHeaderHeightDuplex : nomi::kHeaderHeightCompact;
+            const int hPx = scaleDpiRound(baseH, dpi);
+            const nomi::PixelRect halo = nomi::computeHeaderHaloRectPx(wPx, hPx, dpi, showSpeakerMeter);
+
+            assert(!halo.empty());
+            assert(halo.left >= 0 && halo.top >= 0);
+            assert(halo.right <= wPx && halo.bottom <= hPx);
+
+            // Halo rect must remain strictly left of logical x = 132 (header text & buffer pill column)
+            assert(halo.right < textLeftPx);
+
+            // Must fully cover the NOMI circle plus max stroke half-width
+            const float cardY = 10.0f * scale;
+            const float cardH = static_cast<float>(hPx) - 14.0f * scale;
+            const float cx = 74.0f * scale;
+            const float cy = cardY + cardH * 0.5f;
+            const float r = (showSpeakerMeter ? 40.0f : 36.0f) * scale;
+            const float halfStroke = 1.5f * scale;
+            assert(static_cast<float>(halo.left) <= cx - r - halfStroke);
+            assert(static_cast<float>(halo.top) <= cy - r - halfStroke);
+            assert(static_cast<float>(halo.right) >= cx + r + halfStroke);
+            assert(static_cast<float>(halo.bottom) >= cy + r + halfStroke);
+
+            // Containment checks: halo contains itself and sub-rects, rejects full header or text overlap
+            assert(halo.contains(halo));
+            const nomi::PixelRect fullHeader{0, 0, wPx, hPx};
+            assert(!halo.contains(fullHeader));
+            const nomi::PixelRect overlappingText{halo.left, halo.top, textLeftPx + 4, halo.bottom};
+            assert(!halo.contains(overlappingText));
+            const nomi::PixelRect emptyPaint{halo.left, halo.top, halo.left, halo.top};
+            assert(!halo.contains(emptyPaint));
+        }
+    }
+
+    std::printf("[PASS] computeHeaderHaloRectPx bounds and text separation across 96-192 DPI\n");
+}
+
 void runBeforeAfterBenchmark() {
     constexpr uint64_t kDurationMs = 60000ULL; // 60 seconds
     constexpr uint64_t kTickMs = nomi::kUiTimerIntervalMs;
@@ -533,6 +709,32 @@ void runBeforeAfterBenchmark() {
     const double afterRoomEqOnlyLocksHz = static_cast<double>(afterRoomEqOnlyLocks) / 60.0;
     assert(afterRoomEqOnlyLocks == 0);
 
+    // After (7): Idle header breathing repaints over 60 seconds (1,000 ticks)
+    constexpr float kAnimWrap = 6.2831853f / 2.2f;
+    auto countBreathingRepaints = [&](bool connected, bool highContrast) -> int {
+        nomi::HeaderDirtyTracker tracker;
+        float phase = 0.0f;
+        tracker.recordPainted(nomi::computeHeaderVisualKey(connected, false, 0.0f, 0.0f, phase, kTrackW, false, false,
+                                                           1, 0.0f, 0.0f, false, highContrast));
+        int repaints = 0;
+        for (int t = 1; t <= kTotalTicks; ++t) {
+            phase = std::fmod(phase + 0.06f, kAnimWrap);
+            const auto key = nomi::computeHeaderVisualKey(connected, false, 0.0f, 0.0f, phase, kTrackW, false, false, 1,
+                                                          0.0f, 0.0f, false, highContrast);
+            if (tracker.shouldRepaint(key)) {
+                ++repaints;
+                tracker.recordPainted(key);
+            }
+        }
+        return repaints;
+    };
+    const double afterDiscBreathingHz = static_cast<double>(countBreathingRepaints(false, false)) / 60.0;
+    const double afterConnSilentBreathingHz = static_cast<double>(countBreathingRepaints(true, false)) / 60.0;
+    const double afterHighContrastBreathingHz = static_cast<double>(countBreathingRepaints(false, true)) / 60.0;
+    assert(afterDiscBreathingHz <= 3.5);
+    assert(afterConnSilentBreathingHz <= 3.5);
+    assert(afterHighContrastBreathingHz == 0.0);
+
     std::printf("[BENCH] Minimized wakeups:     before=%.2f Hz -> after=%.2f Hz\n", beforeMinimizedWakeupsHz,
                 afterMinimizedWakeupsHz);
     std::printf("[BENCH] Visible getStatus():   before=%.2f Hz -> after=%.2f Hz (connected), %.2f Hz (disconnected)\n",
@@ -541,6 +743,9 @@ void runBeforeAfterBenchmark() {
                 afterMutedRepaintsHz);
     std::printf("[BENCH] Sensor mutex locks:    before=%.2f Hz -> after=%.2f Hz (steady), %.2f Hz (room-EQ-only)\n",
                 beforeSensorMutexLocksHz, afterSteadySensorLocksHz, afterRoomEqOnlyLocksHz);
+    std::printf("[BENCH] Idle header breathing: before=13.73 Hz (disc), 10.92 Hz (conn) -> after=%.2f Hz (disc), %.2f "
+                "Hz (conn), %.2f Hz (high-contrast)\n",
+                afterDiscBreathingHz, afterConnSilentBreathingHz, afterHighContrastBreathingHz);
 }
 
 } // namespace
@@ -554,6 +759,9 @@ int main() {
     testSensorVisualKeyCapabilitiesAndPause();
     testMicMeterDbfsMappingPeakHoldAndClipLatch();
     testSensorSnapshotSequenceGating();
+    testQuantizedRingBrightAndHighContrast();
+    testHeaderDirtyRegionClassification();
+    testHeaderHaloRectBoundsAcrossDpi();
     runBeforeAfterBenchmark();
     std::printf("ALL UI TIMER POLICY TESTS PASSED\n");
     return 0;
