@@ -23,7 +23,8 @@ public class View {
     private int minimumHeight;
     private int minimumWidth;
     private int visibility = VISIBLE;
-    private int width, height, top, bottom;
+    private int width, height, left, top, right, bottom;
+    private ViewGroup.LayoutParams layoutParams;
     private OnClickListener clickListener;
     public int setBackgroundCount = 0;
     public int postCount = 0;
@@ -34,7 +35,10 @@ public class View {
         this.context = context;
     }
 
+    public Context getContext() { return context; }
     public Resources getResources() { return context.getResources(); }
+    public ViewGroup.LayoutParams getLayoutParams() { return layoutParams; }
+    public void setLayoutParams(ViewGroup.LayoutParams params) { this.layoutParams = params; }
     public void setPadding(int left, int top, int right, int bottom) {
         this.padL = left; this.padT = top; this.padR = right; this.padB = bottom;
     }
@@ -69,8 +73,19 @@ public class View {
 
     public int getWidth() { return width; }
     public int getHeight() { return height; }
+    public int getLeft() { return left; }
     public int getTop() { return top; }
+    public int getRight() { return right; }
     public int getBottom() { return bottom; }
+
+    public void layout(int l, int t, int r, int b) {
+        this.left = l;
+        this.top = t;
+        this.right = r;
+        this.bottom = b;
+        this.width = r - l;
+        this.height = b - t;
+    }
 
     public boolean post(Runnable action) {
         this.postCount++;

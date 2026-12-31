@@ -3,13 +3,16 @@ package com.nomi.watchmic;
 import android.content.Context;
 import android.graphics.Typeface;
 import android.text.TextUtils;
+import android.util.DisplayMetrics;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.List;
 
 /**
  * Compact monochrome OLED 6-digit numeric Wi-Fi pairing keypad for square (368x448) and round
@@ -24,8 +27,12 @@ public final class WifiPairingView extends WatchOverlayView {
     }
 
     static final int CODE_LENGTH = 6;
+    static final int KEYPAD_KEY_COUNT = 12;
+    static final int DEFAULT_KEYPAD_COLUMNS = 3;
     static final float KEY_MIN_HEIGHT_DP = MIN_TOUCH_TARGET_DP;
     static final float SECONDARY_BTN_MIN_HEIGHT_DP = MIN_TOUCH_TARGET_DP;
+    private static final float ACTION_USB_WEIGHT = 1.3f;
+    private static final float ACTION_BACK_WEIGHT = 1.0f;
     static final int FOCUS_KEY_1 = 0;
     static final int FOCUS_KEY_DELETE = 9;
     static final int FOCUS_KEY_0 = 10;
@@ -46,6 +53,11 @@ public final class WifiPairingView extends WatchOverlayView {
     private final TextView hintView;
     private final TextView[] focusTargets = new TextView[FOCUS_COUNT];
     private final View[] focusRows = new View[FOCUS_COUNT];
+    private final List<LinearLayout> dynamicRows = new ArrayList<>();
+    private final int keyGapPx;
+    private final int minTouchTargetPx;
+    private int keypadColumns = 0;
+    private int actionColumns = 0;
 
     private final char[] digits = new char[CODE_LENGTH];
     private int digitCount = 0;
@@ -94,57 +106,164 @@ public final class WifiPairingView extends WatchOverlayView {
         hintLp.bottomMargin = dp(4f);
         contentContainer.addView(hintView, hintLp);
 
-        // Compact 3x4 numeric keypad grid
-        int keyGap = dp(3f);
-        for (int row = 0; row < 4; row++) {
-            LinearLayout rowLayout = new LinearLayout(context);
-            rowLayout.setOrientation(HORIZONTAL);
-            rowLayout.setGravity(Gravity.CENTER);
-            for (int col = 0; col < 3; col++) {
-                final int idx = row * 3 + col;
-                TextView keyBtn = buildButton(
-                        context, KEY_LABELS[idx], idx, FG_PRIMARY, 13f, KEY_MIN_HEIGHT_DP, 2f);
-                LayoutParams keyLp = new LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f);
-                if (col < 2) {
-                    keyLp.rightMargin = keyGap;
-                }
-                rowLayout.addView(keyBtn, keyLp);
-                focusTargets[idx] = keyBtn;
-                focusRows[idx] = rowLayout;
-            }
-            LayoutParams rowLp = new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT);
-            rowLp.bottomMargin = keyGap;
-            contentContainer.addView(rowLayout, rowLp);
+        keyGapPx = dp(3f);
+        minTouchTargetPx = dp(MIN_TOUCH_TARGET_DP);
+
+        // Create all 14 interactive buttons once so responsive re-layout preserves views & drawables
+        for (int idx = 0; idx < KEYPAD_KEY_COUNT; idx++) {
+            focusTargets[idx] = buildButton(
+                    context, KEY_LABELS[idx], idx, FG_PRIMARY, 13f, KEY_MIN_HEIGHT_DP, 2f);
         }
-
-        // Secondary action row: USB wired fallback + Back to mode picker
-        LinearLayout actionRow = new LinearLayout(context);
-        actionRow.setOrientation(HORIZONTAL);
-        actionRow.setGravity(Gravity.CENTER);
-
-        TextView usbBtn = buildButton(
+        focusTargets[FOCUS_BTN_USB] = buildButton(
                 context, WatchStrings.pairingBtnUsb(), FOCUS_BTN_USB,
                 FG_SUB, 10.5f, SECONDARY_BTN_MIN_HEIGHT_DP, 4f);
-        LayoutParams usbLp = new LayoutParams(0, LayoutParams.WRAP_CONTENT, 1.3f);
-        usbLp.rightMargin = keyGap;
-        actionRow.addView(usbBtn, usbLp);
-        focusTargets[FOCUS_BTN_USB] = usbBtn;
-        focusRows[FOCUS_BTN_USB] = actionRow;
-
-        TextView backBtn = buildButton(
+        focusTargets[FOCUS_BTN_BACK] = buildButton(
                 context, WatchStrings.pairingBtnBack(), FOCUS_BTN_BACK,
                 FG_SUB, 10.5f, SECONDARY_BTN_MIN_HEIGHT_DP, 4f);
-        LayoutParams backLp = new LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f);
-        actionRow.addView(backBtn, backLp);
-        focusTargets[FOCUS_BTN_BACK] = backBtn;
-        focusRows[FOCUS_BTN_BACK] = actionRow;
 
-        LayoutParams actionLp = new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT);
-        actionLp.topMargin = dp(1f);
-        contentContainer.addView(actionRow, actionLp);
+        DisplayMetrics dm = getResources().getDisplayMetrics();
+        int initialAvailWidthPx = Math.max(
+                0, dm.widthPixels - scrollView.getPaddingLeft() - scrollView.getPaddingRight());
+        applyResponsiveGridLayout(initialAvailWidthPx, false);
 
         updateCodeDisplay();
         updateFocusStyles();
+    }
+
+    static int computeKeypadColumns(int availableWidthPx, int minTargetWidthPx, int gapPx) {
+        int safeAvail = Math.max(0, availableWidthPx);
+        int safeMinW = Math.max(1, minTargetWidthPx);
+        int safeGap = Math.max(0, gapPx);
+        for (int cols = DEFAULT_KEYPAD_COLUMNS; cols >= 1; cols--) {
+            int required = cols * safeMinW + (cols - 1) * safeGap;
+            if (safeAvail >= required) {
+                return cols;
+            }
+        }
+        return 1;
+    }
+
+    static int computeActionColumns(int availableWidthPx, int minTargetWidthPx, int gapPx) {
+        int safeAvail = Math.max(0, availableWidthPx);
+        int safeMinW = Math.max(1, minTargetWidthPx);
+        int safeGap = Math.max(0, gapPx);
+        int remaining = safeAvail - safeGap;
+        if (remaining > 0) {
+            float totalWeight = ACTION_USB_WEIGHT + ACTION_BACK_WEIGHT;
+            int backWidth = (int) (remaining * (ACTION_BACK_WEIGHT / totalWeight));
+            int usbWidth = remaining - backWidth;
+            if (backWidth >= safeMinW && usbWidth >= safeMinW) {
+                return 2;
+            }
+        }
+        return 1;
+    }
+
+    @Override
+    protected void updateSafePadding(int widthPx, int heightPx) {
+        super.updateSafePadding(widthPx, heightPx);
+        if (focusTargets == null || focusTargets[0] == null || scrollView == null || widthPx <= 0) {
+            return;
+        }
+        int availWidthPx = Math.max(
+                0, widthPx - scrollView.getPaddingLeft() - scrollView.getPaddingRight());
+        boolean gridChanged = applyResponsiveGridLayout(availWidthPx, false);
+        if (gridChanged || getWidth() > 0) {
+            scrollFocusedItemIntoView();
+        }
+    }
+
+    private boolean applyResponsiveGridLayout(int availWidthPx, boolean scrollToFocus) {
+        int nextKeypadCols = computeKeypadColumns(availWidthPx, minTouchTargetPx, keyGapPx);
+        int nextActionCols = computeActionColumns(availWidthPx, minTouchTargetPx, keyGapPx);
+        if (nextKeypadCols == keypadColumns && nextActionCols == actionColumns) {
+            return false;
+        }
+        keypadColumns = nextKeypadCols;
+        actionColumns = nextActionCols;
+
+        Context context = getContext();
+        for (int i = 0; i < dynamicRows.size(); i++) {
+            LinearLayout row = dynamicRows.get(i);
+            row.removeAllViews();
+            contentContainer.removeView(row);
+        }
+        dynamicRows.clear();
+
+        // Build numeric keypad rows (4x3, 6x2, or 12x1 depending on available safe width)
+        int keypadRowCount = (KEYPAD_KEY_COUNT + keypadColumns - 1) / keypadColumns;
+        for (int row = 0; row < keypadRowCount; row++) {
+            LinearLayout rowLayout = new LinearLayout(context);
+            rowLayout.setOrientation(HORIZONTAL);
+            rowLayout.setGravity(Gravity.CENTER);
+            int rowStart = row * keypadColumns;
+            int rowEnd = Math.min(KEYPAD_KEY_COUNT, rowStart + keypadColumns);
+            for (int idx = rowStart; idx < rowEnd; idx++) {
+                TextView keyBtn = focusTargets[idx];
+                LayoutParams keyLp = (keypadColumns == 1)
+                        ? new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT)
+                        : new LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f);
+                if (idx < rowEnd - 1) {
+                    keyLp.rightMargin = keyGapPx;
+                }
+                rowLayout.addView(keyBtn, keyLp);
+                focusRows[idx] = rowLayout;
+            }
+            LayoutParams rowLp = new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT);
+            rowLp.bottomMargin = keyGapPx;
+            contentContainer.addView(rowLayout, rowLp);
+            dynamicRows.add(rowLayout);
+        }
+
+        // Secondary action row(s): side-by-side when both buttons fit >= 48dp, stacked otherwise
+        if (actionColumns == 2) {
+            LinearLayout actionRow = new LinearLayout(context);
+            actionRow.setOrientation(HORIZONTAL);
+            actionRow.setGravity(Gravity.CENTER);
+
+            LayoutParams usbLp = new LayoutParams(0, LayoutParams.WRAP_CONTENT, ACTION_USB_WEIGHT);
+            usbLp.rightMargin = keyGapPx;
+            actionRow.addView(focusTargets[FOCUS_BTN_USB], usbLp);
+            focusRows[FOCUS_BTN_USB] = actionRow;
+
+            LayoutParams backLp = new LayoutParams(0, LayoutParams.WRAP_CONTENT, ACTION_BACK_WEIGHT);
+            actionRow.addView(focusTargets[FOCUS_BTN_BACK], backLp);
+            focusRows[FOCUS_BTN_BACK] = actionRow;
+
+            LayoutParams actionLp = new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT);
+            actionLp.topMargin = dp(1f);
+            contentContainer.addView(actionRow, actionLp);
+            dynamicRows.add(actionRow);
+        } else {
+            LinearLayout usbRow = new LinearLayout(context);
+            usbRow.setOrientation(HORIZONTAL);
+            usbRow.setGravity(Gravity.CENTER);
+            usbRow.addView(
+                    focusTargets[FOCUS_BTN_USB],
+                    new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT));
+            focusRows[FOCUS_BTN_USB] = usbRow;
+            LayoutParams usbRowLp = new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT);
+            usbRowLp.topMargin = dp(1f);
+            usbRowLp.bottomMargin = keyGapPx;
+            contentContainer.addView(usbRow, usbRowLp);
+            dynamicRows.add(usbRow);
+
+            LinearLayout backRow = new LinearLayout(context);
+            backRow.setOrientation(HORIZONTAL);
+            backRow.setGravity(Gravity.CENTER);
+            backRow.addView(
+                    focusTargets[FOCUS_BTN_BACK],
+                    new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT));
+            focusRows[FOCUS_BTN_BACK] = backRow;
+            LayoutParams backRowLp = new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT);
+            contentContainer.addView(backRow, backRowLp);
+            dynamicRows.add(backRow);
+        }
+
+        if (scrollToFocus) {
+            scrollFocusedItemIntoView();
+        }
+        return true;
     }
 
     private TextView buildButton(
@@ -260,6 +379,18 @@ public final class WifiPairingView extends WatchOverlayView {
 
     TextView[] getFocusTargetsForTest() {
         return focusTargets;
+    }
+
+    View[] getFocusRowsForTest() {
+        return focusRows;
+    }
+
+    int getKeypadColumns() {
+        return keypadColumns;
+    }
+
+    int getActionColumns() {
+        return actionColumns;
     }
 
     public void moveFocus(int delta) {

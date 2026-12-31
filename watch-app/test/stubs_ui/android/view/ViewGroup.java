@@ -36,7 +36,14 @@ public abstract class ViewGroup extends View {
     public void setClipToPadding(boolean clipToPadding) {}
     protected void dispatchDraw(Canvas canvas) {}
     public void addView(View child) { children.add(child); }
-    public void addView(View child, LayoutParams params) { children.add(child); }
+    public void addView(View child, LayoutParams params) {
+        if (child != null) {
+            child.setLayoutParams(params);
+        }
+        children.add(child);
+    }
+    public void removeView(View view) { children.remove(view); }
+    public void removeAllViews() { children.clear(); }
     public int getChildCount() { return children.size(); }
     public View getChildAt(int index) { return children.get(index); }
 }

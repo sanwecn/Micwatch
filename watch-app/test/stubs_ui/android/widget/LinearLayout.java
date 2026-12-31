@@ -18,10 +18,13 @@ public class LinearLayout extends ViewGroup {
         }
     }
 
+    private int orientation = HORIZONTAL;
+
     public LinearLayout(Context context) {
         super(context);
     }
 
-    public void setOrientation(int orientation) {}
+    public void setOrientation(int orientation) { this.orientation = orientation; }
+    public int getOrientation() { return orientation; }
     public void setGravity(int gravity) {}
 }
