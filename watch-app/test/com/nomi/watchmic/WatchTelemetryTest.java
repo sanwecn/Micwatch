@@ -9,6 +9,7 @@ public class WatchTelemetryTest {
         testEncodeTelemetryPayloadAndClamping();
         testServiceTelemetrySchedulingAndEncoding();
         testSensorCapabilitiesWirelessLightGatingAndWatchOptOut();
+        testBarometerFifoBatchingRegistrationTimestampsAndStop();
         System.out.println("WatchTelemetryTest PASSED");
     }
 
@@ -203,6 +204,136 @@ public class WatchTelemetryTest {
             startInternal.invoke(svc, Mode.USB);
             TestSupport.assertTrue("Mode.USB must use wake-up light sensor by default",
                     sm.lastRegisteredSensor == sm.lightWakeSensor && sm.lastRegisteredSensor.isWakeUpSensor());
+        } finally {
+            svc.onDestroy();
+        }
+    }
+
+    private static void testBarometerFifoBatchingRegistrationTimestampsAndStop() {
+        final long[] fakeClockMs = new long[]{50_000L};
+        AudioBridgeService svc = new AudioBridgeService() {
+            @Override
+            long clockElapsedMs() {
+                return fakeClockMs[0];
+            }
+        };
+        try {
+            android.hardware.SensorManager sm = new android.hardware.SensorManager();
+            sm.pressureSensor = new android.hardware.Sensor(android.hardware.Sensor.TYPE_PRESSURE, false, 0);
+            TestSupport.setField(svc, "sensorManager", sm);
+
+            // 1. FIFO latency calculation across missing, partial, capped, and overflow-prone FIFO sizes
+            int[][] fifoCases = {
+                {0, 0},
+                {-1, 0},
+                {3, 120_000},
+                {5, 200_000},
+                {64, 200_000},
+                {Integer.MAX_VALUE, 200_000}
+            };
+            for (int[] c : fifoCases) {
+                int fifoMax = c[0];
+                int expectedLatencyUs = c[1];
+                sm.pressureSensor.setFifoMaxEventCount(fifoMax);
+                svc.startBarometerMonitor();
+                TestSupport.assertEquals(
+                        "Barometer sampling period for fifoMax=" + fifoMax,
+                        40_000,
+                        sm.lastSamplingPeriodUs);
+                TestSupport.assertEquals(
+                        "Barometer maxReportLatencyUs for fifoMax=" + fifoMax,
+                        expectedLatencyUs,
+                        sm.lastMaxReportLatencyUs);
+                svc.stopBarometerMonitor();
+            }
+
+            // 2. Hardware timestamp conversion during batched bursts (frozen wall clock) + final-value delivery
+            sm.pressureSensor.setFifoMaxEventCount(64);
+            TestSupport.setField(svc, "doorSentinelEnabled", true);
+            TestSupport.setField(svc, "connected", true);
+            ((java.util.concurrent.atomic.AtomicBoolean) TestSupport.getField(svc, "running")).set(true);
+            svc.startBarometerMonitor();
+
+            android.hardware.SensorEventListener listener =
+                    (android.hardware.SensorEventListener) TestSupport.getField(svc, "barometerListener");
+            BarometerDoorDetector detector =
+                    (BarometerDoorDetector) TestSupport.getField(svc, "barometerDoorDetector");
+            @SuppressWarnings("unchecked")
+            java.util.concurrent.atomic.AtomicReference<BarometerDoorDetector.Event> pendingDoor =
+                    (java.util.concurrent.atomic.AtomicReference<BarometerDoorDetector.Event>)
+                            TestSupport.getField(svc, "pendingDoorEvent");
+
+            // Feed 80 warmup/quiet samples in 5-sample bursts while fakeClockMs stays frozen at 50_000 ms
+            double[] noisePa = {0.4, -0.4, 0.5, -0.5, 0.2, -0.3, 0.3, -0.2};
+            long hwMs = 1_000L;
+            for (int burst = 0; burst < 16; burst++) {
+                for (int j = 0; j < 5; j++) {
+                    int idx = burst * 5 + j;
+                    android.hardware.SensorEvent ev = new android.hardware.SensorEvent(1);
+                    ev.sensor = sm.pressureSensor;
+                    ev.values[0] = (float) (1004.90 + noisePa[idx % noisePa.length] / 100.0);
+                    ev.timestamp = hwMs * 1_000_000L;
+                    listener.onSensorChanged(ev);
+                    hwMs += 40L;
+                }
+            }
+            TestSupport.assertTrue("Detector initialized via hardware timestamps", detector.isInitialized());
+            TestSupport.assertTrue("No false trigger during quiet bursts", pendingDoor.get() == null);
+
+            // Deliver a 5-sample door-open pulse burst while wall clock remains frozen
+            double[] pulsePa = {-2.5, -5.0, -6.4, -6.8, -6.2};
+            for (int j = 0; j < pulsePa.length; j++) {
+                android.hardware.SensorEvent ev = new android.hardware.SensorEvent(1);
+                ev.sensor = sm.pressureSensor;
+                ev.values[0] = (float) (1004.90 + pulsePa[j] / 100.0);
+                ev.timestamp = hwMs * 1_000_000L;
+                listener.onSensorChanged(ev);
+                hwMs += 40L;
+            }
+            BarometerDoorDetector.Event doorEvt = pendingDoor.get();
+            TestSupport.assertTrue("5-sample hardware-timestamped burst must trigger door event", doorEvt != null);
+            TestSupport.assertEquals("Door open kind", Protocol.DOOR_KIND_OPEN_DROP, doorEvt.kind);
+
+            byte[] liveBuf = new byte[Protocol.SENSOR_LIVE_PAYLOAD_LEN];
+            TestSupport.assertTrue("Live snapshot available after burst",
+                    svc.encodeCurrentSensorLivePayload(liveBuf, 0));
+            TestSupport.assertTrue("SENSOR_LIVE_HAS_BARO must be set after burst",
+                    ((liveBuf[1] & 0xFF) & Protocol.SENSOR_LIVE_HAS_BARO) != 0);
+
+            // 3. stopBarometerMonitor() unregisters listener, resets detector, clears pendingDoorEvent & snapshot
+            svc.stopBarometerMonitor();
+            TestSupport.assertTrue("stopBarometerMonitor must unregister barometerListener",
+                    !sm.registeredListeners.contains(listener));
+            TestSupport.assertTrue("stopBarometerMonitor must clear pendingDoorEvent",
+                    pendingDoor.get() == null);
+            TestSupport.assertTrue("stopBarometerMonitor must reset barometerDoorDetector",
+                    !detector.isInitialized());
+            TestSupport.assertTrue("Cleared live snapshot must still encode",
+                    svc.encodeCurrentSensorLivePayload(liveBuf, 0));
+            TestSupport.assertTrue("SENSOR_LIVE_HAS_BARO must be clear after stopBarometerMonitor",
+                    ((liveBuf[1] & 0xFF) & Protocol.SENSOR_LIVE_HAS_BARO) == 0);
+
+            // 4. Fallback to clockElapsedMs() when event.timestamp <= 0L (both 0L and negative)
+            svc.startBarometerMonitor();
+            fakeClockMs[0] = 80_000L;
+            android.hardware.SensorEvent zeroTs = new android.hardware.SensorEvent(1);
+            zeroTs.sensor = sm.pressureSensor;
+            zeroTs.values[0] = 1005.00f;
+            zeroTs.timestamp = 0L;
+            listener.onSensorChanged(zeroTs);
+            TestSupport.assertTrue("event.timestamp == 0L must fall back to clockElapsedMs()",
+                    detector.isInitialized());
+            TestSupport.assertEquals("Fallback timestamp recorded from clockElapsedMs() for 0L",
+                    80_000L, ((Long) TestSupport.getField(detector, "lastSampleMs")).longValue());
+
+            fakeClockMs[0] = 80_040L;
+            android.hardware.SensorEvent negTs = new android.hardware.SensorEvent(1);
+            negTs.sensor = sm.pressureSensor;
+            negTs.values[0] = 1005.01f;
+            negTs.timestamp = -5_000_000L;
+            listener.onSensorChanged(negTs);
+            TestSupport.assertEquals("Fallback timestamp recorded from clockElapsedMs() for negative timestamp",
+                    80_040L, ((Long) TestSupport.getField(detector, "lastSampleMs")).longValue());
         } finally {
             svc.onDestroy();
         }

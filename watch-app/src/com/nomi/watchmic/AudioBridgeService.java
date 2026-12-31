@@ -449,7 +449,10 @@ public class AudioBridgeService extends Service {
         @Override
         public void onSensorChanged(SensorEvent event) {
             if (event == null || event.values == null || event.values.length == 0) return;
-            onBarometerSample(event.values[0], clockElapsedMs());
+            long sampleMs = (event.timestamp > 0L)
+                    ? (event.timestamp / 1_000_000L)
+                    : clockElapsedMs();
+            onBarometerSample(event.values[0], sampleMs);
         }
 
         @Override
@@ -4389,11 +4392,17 @@ public class AudioBridgeService extends Service {
                     if (handler != null) {
                         try {
                             // 40,000 us = 25 Hz (empirically verified icp101xx minDelayUs, 0.010 mA)
+                            // Cap FIFO batching latency at 200 ms (5 samples) when hardware FIFO is available
+                            int fifoMax = pressure.getFifoMaxEventCount();
+                            int maxReportLatencyUs = (fifoMax > 0)
+                                    ? (int) Math.min(200_000L, (long) fifoMax * 40_000L)
+                                    : 0;
                             boolean ok = sensorManager.registerListener(
-                                    barometerListener, pressure, 40_000, handler);
+                                    barometerListener, pressure, 40_000, maxReportLatencyUs, handler);
                             barometerRegistered = ok;
                             if (ok) {
-                                Log.i(TAG, "Barometer door sentinel started (25 Hz)");
+                                Log.i(TAG, "Barometer door sentinel started (25 Hz, maxLatencyUs="
+                                        + maxReportLatencyUs + ", fifoMax=" + fifoMax + ")");
                             }
                         } catch (Exception e) {
                             Log.w(TAG, "Barometer register error: " + e.getMessage());

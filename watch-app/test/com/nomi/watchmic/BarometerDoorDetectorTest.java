@@ -452,6 +452,106 @@ public final class BarometerDoorDetectorTest {
         TestSupport.assertEquals("Jittered cached detector must trigger door close event", 1, jitterEvents);
     }
 
+    private static void testFiveSampleBatchedHardwareTimestampParityAndCacheHitRate() {
+        // 1. Build a 234-sample sequence: warmup (80) + door open pulse (8) + cooldown/settling (140) + door close pulse (6)
+        double[] noisePa = {0.5, -0.4, 0.7, -0.6, 0.2, -0.8, 0.4, -0.3, 0.6, -0.5};
+        double[] openPulsePa = {-2.5, -4.8, -6.2, -6.5, -5.8, -4.1, -2.0, -0.5};
+        double[] closePulsePa = {2.4, 5.0, 6.8, 7.0, 5.4, 2.8};
+        int totalSamples = 80 + openPulsePa.length + 140 + closePulsePa.length;
+        float[] samplesHpa = new float[totalSamples];
+        long[] hwTimestampsNs = new long[totalSamples];
+
+        int idx = 0;
+        for (int i = 0; i < 80; i++, idx++) {
+            samplesHpa[idx] = (float) (1004.90 + noisePa[i % noisePa.length] / 100.0);
+        }
+        for (int i = 0; i < openPulsePa.length; i++, idx++) {
+            samplesHpa[idx] = (float) (1004.90 + openPulsePa[i] / 100.0);
+        }
+        for (int i = 0; i < 140; i++, idx++) {
+            samplesHpa[idx] = (float) (1004.90 + noisePa[i % noisePa.length] / 100.0);
+        }
+        for (int i = 0; i < closePulsePa.length; i++, idx++) {
+            samplesHpa[idx] = (float) (1004.90 + closePulsePa[i] / 100.0);
+        }
+        long startMs = 1_000L;
+        for (int i = 0; i < totalSamples; i++) {
+            hwTimestampsNs[i] = (startMs + i * 40L) * 1_000_000L;
+        }
+
+        // Feed unbatched vs 5-sample hardware-timestamped bursts
+        BarometerDoorDetector unbatched = new BarometerDoorDetector();
+        BarometerDoorDetector batchedHw = new BarometerDoorDetector();
+        int unbatchedEvents = 0;
+        int batchedEvents = 0;
+        double maxDeltaDiffPa = 0.0;
+        double maxBaselineDiffPa = 0.0;
+
+        for (int i = 0; i < totalSamples; i += 5) {
+            int batchEnd = Math.min(totalSamples, i + 5);
+            for (int j = i; j < batchEnd; j++) {
+                long unbatchedMs = startMs + j * 40L;
+                long batchedHwMs = hwTimestampsNs[j] / 1_000_000L;
+                BarometerDoorDetector.Event evU = unbatched.onSampleHpa(samplesHpa[j], unbatchedMs);
+                BarometerDoorDetector.Event evB = batchedHw.onSampleHpa(samplesHpa[j], batchedHwMs);
+
+                TestSupport.assertTrue("Batch parity event nullness at sample " + j,
+                        (evU == null) == (evB == null));
+                if (evU != null && evB != null) {
+                    unbatchedEvents++;
+                    batchedEvents++;
+                    TestSupport.assertEquals("Batch parity event kind at " + j, evU.kind, evB.kind);
+                    TestSupport.assertEquals("Batch parity deltaDeciPa at " + j, evU.deltaDeciPa, evB.deltaDeciPa);
+                    TestSupport.assertEquals("Batch parity noiseDeciPa at " + j, evU.noiseDeciPa, evB.noiseDeciPa);
+                    TestSupport.assertEquals("Batch parity durationMs at " + j, evU.durationMs, evB.durationMs);
+                }
+                maxDeltaDiffPa = Math.max(maxDeltaDiffPa,
+                        Math.abs(unbatched.getCurrentDeltaPa() - batchedHw.getCurrentDeltaPa()));
+                maxBaselineDiffPa = Math.max(maxBaselineDiffPa,
+                        Math.abs(unbatched.getBaselinePa() - batchedHw.getBaselinePa()));
+            }
+        }
+        TestSupport.assertEquals("Unbatched door event count (open + close)", 2, unbatchedEvents);
+        TestSupport.assertEquals("5-sample batched hardware-timestamp door event count", 2, batchedEvents);
+        TestSupport.assertTrue("5-sample batched hardware-timestamp deltaPa max diff must be 0.0 Pa, got " + maxDeltaDiffPa,
+                maxDeltaDiffPa == 0.0);
+        TestSupport.assertTrue("5-sample batched hardware-timestamp baselinePa max diff must be 0.0 Pa, got " + maxBaselineDiffPa,
+                maxBaselineDiffPa == 0.0);
+
+        // 2. cachedDtMs hit-rate check: 5-sample hardware-timestamp bursts execute 0 Math.exp() after steady cache fill,
+        //    whereas wall-clock burst delivery (5 samples stamped at burst arrival time) invalidates cachedDtMs repeatedly.
+        BarometerDoorDetector steadyBatchedHw = new BarometerDoorDetector();
+        BarometerDoorDetector wallClockBatched = new BarometerDoorDetector();
+        long tMs = 1_000L;
+        for (int i = 0; i < 61; i++) {
+            float hpa = (float) (1004.90 + noisePa[i % noisePa.length] / 100.0);
+            steadyBatchedHw.onSampleHpa(hpa, (tMs + i * 40L) * 1_000_000L / 1_000_000L);
+            wallClockBatched.onSampleHpa(hpa, tMs + i * 40L);
+        }
+        int hwExpAfterFill = steadyBatchedHw.getExpComputeCountForTest();
+        int wallExpAfterFill = wallClockBatched.getExpComputeCountForTest();
+
+        int steadySamples = 500;
+        for (int b = 0; b < steadySamples; b += 5) {
+            long burstArrivalMs = tMs + (61 + b + 4) * 40L;
+            for (int j = 0; j < 5; j++) {
+                int sampleIdx = 61 + b + j;
+                float hpa = (float) (1004.90 + noisePa[sampleIdx % noisePa.length] / 100.0);
+                long hwNs = (tMs + sampleIdx * 40L) * 1_000_000L;
+                steadyBatchedHw.onSampleHpa(hpa, hwNs / 1_000_000L);
+                // Wall-clock burst stamps all 5 samples with arrival time (dt=200ms on first, 0ms on next 4)
+                wallClockBatched.onSampleHpa(hpa, burstArrivalMs);
+            }
+        }
+        TestSupport.assertEquals(
+                "5-sample batched hardware timestamps must preserve 100% cachedDtMs hit rate (0 Math.exp calls)",
+                hwExpAfterFill,
+                steadyBatchedHw.getExpComputeCountForTest());
+        TestSupport.assertTrue(
+                "Wall-clock burst timestamps must suffer repeated cachedDtMs misses",
+                wallClockBatched.getExpComputeCountForTest() > wallExpAfterFill + 100);
+    }
+
     public static void main(String[] args) {
         testQuietRoomAndSlowDriftNeverTrigger();
         testSingleSampleGlitchRejected();
@@ -460,6 +560,7 @@ public final class BarometerDoorDetectorTest {
         testPermanentPressureStepTriggersOnlyOnce();
         testSensitivityPresetsAndWireCodes();
         testCachedDecayFactorsSteady40msAndJittered();
+        testFiveSampleBatchedHardwareTimestampParityAndCacheHitRate();
         System.out.println("BarometerDoorDetectorTest PASSED");
     }
 }
