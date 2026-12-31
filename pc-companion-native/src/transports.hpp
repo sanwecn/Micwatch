@@ -3565,6 +3565,7 @@ private:
         }
         wifiDownSeq_.store(0, std::memory_order_release);
         lastWifiDuplexCtrlMs_.store(0, std::memory_order_relaxed);
+        lastDownlinkSentMs_.store(0, std::memory_order_relaxed);
         bool duplexWasActive = wifiDuplexActive_.exchange(false);
         if (wifiConnected_.exchange(false)) {
             finishTelemetrySession(duplexWasActive ? ActiveTransport::WifiDuplex : ActiveTransport::WifiMic, expected);
@@ -3988,14 +3989,17 @@ private:
                     audio_.resetDropoutStats();
                     audio_.setTelemetrySuppressed(false);
                     wifiDuplexActive_.store(wantDuplex, std::memory_order_release);
-                    bool loopbackActive = false;
+                    bool loopbackReady = false;
                     {
                         std::lock_guard<std::mutex> lbLk(wifiLoopbackMtx_);
                         syncWifiLoopbackLocked();
-                        loopbackActive = wifiLoopbackRunning_;
+                        loopbackReady = wifiLoopbackRunning_ && audio_.isLoopbackReady();
                     }
-                    if (!loopbackActive) {
-                        spkLevel_.store(0.0f);
+                    bool localMonOnConnect = localMonitorEnabled_.load(std::memory_order_acquire);
+                    if (shouldSendWifiKeepalive(true, wantDuplex, localMonOnConnect, loopbackReady)) {
+                        if (!loopbackReady) {
+                            spkLevel_.store(0.0f);
+                        }
                         sendWifiHeartbeat();
                         lastDownlinkSentMs_.store(now, std::memory_order_relaxed);
                     }
@@ -4009,8 +4013,8 @@ private:
                 }
 
                 bool localMon = localMonitorEnabled_.load(std::memory_order_acquire);
-                if (shouldSendWifiKeepalive(true, wantDuplex, localMon) &&
-                    (now - lastDownlinkSentMs_.load(std::memory_order_relaxed)) >= 1200) {
+                if (shouldSendWifiFallbackKeepalive(true, now, lastDownlinkSentMs_.load(std::memory_order_relaxed),
+                                                    1200u)) {
                     lastDownlinkSentMs_.store(now, std::memory_order_relaxed);
                     sendWifiHeartbeat();
                 }
