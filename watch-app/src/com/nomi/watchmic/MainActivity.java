@@ -61,6 +61,7 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
     private boolean serviceBound = false;
     private Skin activeSkin = Skin.NOMI;
     private Mode activeMode = Mode.NONE;
+    private boolean resumed;
     private boolean restoredModeOnly;
     private Mode pendingModeAfterPermission = Mode.NONE;
     private Mode pendingWifiModeAfterPairing = Mode.NONE;
@@ -564,6 +565,7 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
     @Override
     protected void onResume() {
         super.onResume();
+        resumed = true;
         boolean usbPlugged = isUsbPlugged();
         if (modePickerView != null) {
             modePickerView.setUsbDocked(usbPlugged);
@@ -600,6 +602,7 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
 
     @Override
     protected void onPause() {
+        resumed = false;
         micGainDebouncer.flush();
         if (nomiFaceView != null) {
             nomiFaceView.stopAnimation();
@@ -823,6 +826,7 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
             calibrationOverlayView.setVisibility(View.GONE);
         }
         if (restoreFaceIfActive
+                && resumed
                 && wasVisible
                 && !isFinishing()
                 && !isDestroyed()
