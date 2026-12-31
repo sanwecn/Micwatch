@@ -137,6 +137,14 @@ public:
         double err = (static_cast<double>(avail) - targetSamples) / std::max(100.0, targetSamples);
         integral_ = std::clamp(integral_ + err * 0.00015, -0.0012, 0.0012);
         double adj = std::clamp(err * 0.0008 + integral_, -0.0015, 0.0015);
+        // Bounded faster fill recovery when target increases sharply above current fill.
+        // Inactive during normal clock drift and small packet-cadence ripples; caps total
+        // slowdown at -1.0% (-0.010) to avoid audible pitch artifacts.
+        const double deficitMs = (targetSamples - static_cast<double>(avail)) * 1000.0 / static_cast<double>(srcRate);
+        if (deficitMs > 15.0 && err < -0.35) {
+            const double ramp = std::clamp((deficitMs - 15.0) / 25.0, 0.0, 1.0);
+            adj = std::clamp(adj - ramp * 0.0085, -0.010, 0.0015);
+        }
         double step = (static_cast<double>(srcRate) / static_cast<double>(dstRate)) * (1.0 + adj);
 
         size_t consumed = 0;

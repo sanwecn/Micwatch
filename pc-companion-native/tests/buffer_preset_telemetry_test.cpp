@@ -425,11 +425,25 @@ void testBatchedUsbCadence() {
     assert(cadence.observe(packet, rate, 1200000) == packet);
     assert(cadence.observe(packet, rate, 1200060) == 2 * packet);
     assert(cadence.observe(packet, rate, 1220000) == 2 * packet);
+    // Longer hysteresis holds paired mode well past the previous 2 s cliff.
     for (unsigned i = 1; i <= 210; ++i) cadence.observe(packet, rate, 1220000 + i * 10000ULL);
-    assert(cadence.observe(packet, rate, 3330000) == packet);
-    assert(cadence.observe(packet, rate, 3330100) == 2 * packet);
-    assert(cadence.observe(960, rate, 3330200) == 960);
-    assert(cadence.observe(packet, rate, 3330300) == packet);
+    assert(cadence.observe(packet, rate, 3330000) == 2 * packet);
+    // After kPairedHoldUs (8 s), cadence decays gradually over kDecayUs (4 s) before returning to packet.
+    const size_t midDecay = cadence.observe(
+        packet, rate, 1200060 + nomi::UsbPacketCadence::kPairedHoldUs + nomi::UsbPacketCadence::kDecayUs / 2);
+    assert(midDecay > packet && midDecay < 2 * packet);
+    assert(cadence.observe(packet, rate,
+                           1200060 + nomi::UsbPacketCadence::kPairedHoldUs + nomi::UsbPacketCadence::kDecayUs) ==
+           packet);
+    assert(cadence.observe(packet, rate,
+                           1200060 + nomi::UsbPacketCadence::kPairedHoldUs + nomi::UsbPacketCadence::kDecayUs + 100) ==
+           2 * packet);
+    assert(cadence.observe(960, rate,
+                           1200060 + nomi::UsbPacketCadence::kPairedHoldUs + nomi::UsbPacketCadence::kDecayUs + 200) ==
+           960);
+    assert(cadence.observe(packet, rate,
+                           1200060 + nomi::UsbPacketCadence::kPairedHoldUs + nomi::UsbPacketCadence::kDecayUs + 300) ==
+           packet);
     cadence.reset();
 
     // Every other packet follows its partner immediately. Move a whole
@@ -543,12 +557,280 @@ void testDesktopRenderReserve() {
     std::printf("[PASS] Desktop render priming, delayed pairs and coalesced callbacks\n");
 }
 
+void testUsbPresetPairedTargetsAndCeilings() {
+    constexpr uint32_t rate = 48000;
+    constexpr size_t packet = 480;
+
+    // Clean unbatched 10 ms USB frames remain at their base preset targets.
+    assert(std::fabs(nomi::effectiveTargetBufferMs(BufferPreset::Low, false, packet, rate, false) - 10.0f) < 1e-4f);
+    assert(std::fabs(nomi::effectiveTargetBufferMs(BufferPreset::Balanced, false, packet, rate, false) - 14.0f) <
+           1e-4f);
+    assert(std::fabs(nomi::effectiveTargetBufferMs(BufferPreset::Stable, false, packet, rate, false) - 24.0f) < 1e-4f);
+
+    // Paired 10 ms USB batches (deliverySamples = 960): Low gets a bounded floor,
+    // Stable stays >= Balanced, and Balanced/Stable both receive the 140 ms ring ceiling.
+    const float lowPaired = nomi::effectiveTargetBufferMs(BufferPreset::Low, false, 2 * packet, rate, true);
+    const float balPaired = nomi::effectiveTargetBufferMs(BufferPreset::Balanced, false, 2 * packet, rate, true);
+    const float stbPaired = nomi::effectiveTargetBufferMs(BufferPreset::Stable, false, 2 * packet, rate, true);
+    assert(std::fabs(lowPaired - 30.0f) < 1e-4f);
+    assert(lowPaired <= 60.0f * 0.65f);
+    assert(std::fabs(balPaired - 40.0f) < 1e-4f);
+    assert(std::fabs(stbPaired - 44.0f) < 1e-4f);
+    assert(stbPaired >= balPaired);
+
+    assert(nomi::computeMaxLatencySamples(BufferPreset::Low, rate, false, true) == 2880u);
+    assert(nomi::computeMaxLatencySamples(BufferPreset::Balanced, rate, false, true) == 6720u);
+    assert(nomi::computeMaxLatencySamples(BufferPreset::Stable, rate, false, true) == 6720u);
+
+    // Paired USB Stable reserve stays >= Balanced reserve both at startup and after decay.
+    nomi::PacketJitterReserve balRes, stbRes;
+    uint64_t now = 1000;
+    float balT = nomi::desktopRenderTargetMs(balRes.observe(balPaired, now), true, false);
+    float stbT = nomi::desktopRenderTargetMs(stbRes.observe(stbPaired, now), true, false);
+    assert(stbT >= balT && stbT == 90.0f);
+    for (unsigned i = 0; i < 3000; ++i) {
+        now += 20000;
+        balT = nomi::desktopRenderTargetMs(balRes.observe(balPaired, now), true, false);
+        stbT = nomi::desktopRenderTargetMs(stbRes.observe(stbPaired, now), true, false);
+        assert(stbT >= balT);
+    }
+    assert(std::fabs(balT - 50.0f) < 1e-4f);
+    assert(std::fabs(stbT - 54.0f) < 1e-4f);
+
+    // USB Stable with batched 140 ms ceiling survives 60-70 ms notification stalls cleanly.
+    AudioRingBuffer ring;
+    DriftResampler rs;
+    std::vector<float> in(2 * packet, 0.25f);
+    std::vector<float> out(packet, 0.0f);
+    nomi::PacketJitterReserve stableReserve;
+    const size_t stableCap = nomi::computeMaxLatencySamples(BufferPreset::Stable, rate, false, true);
+    float stableTarget = stbPaired;
+    for (unsigned i = 0; i < 6000; ++i) {
+        unsigned phase = i % 200;
+        if (i % 2 == 0 && (phase < 80 || phase >= 92 || phase == 84)) {
+            const unsigned packets = phase == 84 ? 3 : (phase == 92 ? 4 : 1);
+            for (unsigned j = 0; j < packets; ++j) {
+                stableTarget = nomi::desktopRenderTargetMs(
+                    stableReserve.observe(stbPaired, 1000 + i * 10000ULL + j * 100), true, false);
+                ring.push(in.data(), in.size(), stableCap);
+            }
+        }
+        const bool fullPrime = nomi::shouldFullPrime(BufferPreset::Stable, stableTarget);
+        assert(fullPrime);
+        rs.pull(ring, out.data(), out.size(), rate, rate, stableTarget, true, fullPrime);
+        if (i >= 10) assert(out[0] > 0.24f && out[packet - 1] > 0.24f);
+    }
+    assert(rs.underruns() == 0 && ring.overflowDrops() == 0);
+
+    // USB Low with bounded paired floor runs paired 20 ms delivery without underruns or overflows.
+    ring.clear();
+    rs.reset();
+    const size_t lowCap = nomi::computeMaxLatencySamples(BufferPreset::Low, rate, false, true);
+    for (unsigned i = 0; i < 2000; ++i) {
+        if (i % 2 == 0) {
+            ring.push(in.data(), in.size(), lowCap);
+        }
+        rs.pull(ring, out.data(), out.size(), rate, rate, lowPaired, true,
+                nomi::shouldFullPrime(BufferPreset::Low, lowPaired));
+        if (i >= 4) assert(out[0] > 0.24f && out[packet - 1] > 0.24f);
+    }
+    assert(rs.underruns() == 0 && ring.overflowDrops() == 0);
+
+    std::printf("[PASS] USB Low/Balanced/Stable paired targets, 140ms ceiling, and stall resilience\n");
+}
+
+void testWifiDuplexPrimingAndReserve() {
+    // shouldFullPrime enables full priming for Balanced and Stable when target > 45 ms, never Low.
+    assert(!nomi::shouldFullPrime(BufferPreset::Low, 30.0f));
+    assert(!nomi::shouldFullPrime(BufferPreset::Low, 90.0f));
+    assert(!nomi::shouldFullPrime(BufferPreset::Balanced, 45.0f));
+    assert(nomi::shouldFullPrime(BufferPreset::Balanced, 90.0f));
+    assert(!nomi::shouldFullPrime(BufferPreset::Stable, 24.0f));
+    assert(nomi::shouldFullPrime(BufferPreset::Stable, 54.0f));
+    assert(nomi::shouldFullPrime(BufferPreset::Stable, 100.0f));
+
+    // Wi-Fi Duplex Balanced (16 kHz, 320-sample 20 ms frames) with adaptive reserve and fullPrime
+    // primes to the full 90 ms target so a 90 ms stall right after startup produces zero underruns.
+    AudioRingBuffer ring;
+    DriftResampler rs;
+    nomi::PacketJitterReserve reserve;
+    std::vector<float> pkt16(320, 0.25f);
+    std::vector<float> out48(480, 0.0f);
+    const size_t cap = nomi::computeMaxLatencySamples(BufferPreset::Balanced, 16000u, true);
+    const float baseMs = nomi::effectiveTargetBufferMs(BufferPreset::Balanced, true, 320u, 16000u);
+    assert(std::fabs(baseMs - 45.0f) < 1e-4f);
+
+    uint64_t now = 1000;
+    float targetMs = baseMs;
+    for (int i = 0; i < 4; ++i) {
+        targetMs = nomi::desktopRenderTargetMs(reserve.observe(baseMs, now += 20000), false, true);
+        ring.push(pkt16.data(), pkt16.size(), cap);
+    }
+    assert(targetMs >= 89.0f);
+    assert(nomi::shouldFullPrime(BufferPreset::Balanced, targetMs));
+    // 80 ms in ring is below full 90 ms prime threshold -> waits cleanly without consuming.
+    rs.pull(ring, out48.data(), out48.size(), 16000u, 48000u, targetMs, true, true);
+    assert(ring.available() == 1280u && out48[479] == 0.0f);
+    // 5th packet reaches 100 ms -> primes and covers 90 ms blackout (9 x 10 ms pulls).
+    ring.push(pkt16.data(), pkt16.size(), cap);
+    for (int i = 0; i < 9; ++i) {
+        rs.pull(ring, out48.data(), out48.size(), 16000u, 48000u, targetMs, true, true);
+        assert(out48[0] > 0.24f && out48[479] > 0.24f);
+    }
+    assert(rs.underruns() == 0 && ring.overflowDrops() == 0);
+
+    // Wi-Fi Duplex Stable (100 ms target) also primes to 100% rather than 85%.
+    ring.clear();
+    rs.reset();
+    const size_t stbCap = nomi::computeMaxLatencySamples(BufferPreset::Stable, 16000u, true);
+    const float stbTarget = nomi::effectiveTargetBufferMs(BufferPreset::Stable, true, 320u, 16000u);
+    assert(std::fabs(stbTarget - 100.0f) < 1e-4f);
+    assert(nomi::shouldFullPrime(BufferPreset::Stable, stbTarget));
+    for (int i = 0; i < 4; ++i) ring.push(pkt16.data(), pkt16.size(), stbCap); // 80 ms < 100 ms
+    rs.pull(ring, out48.data(), out48.size(), 16000u, 48000u, stbTarget, true, true);
+    assert(ring.available() == 1280u && out48[479] == 0.0f);
+    ring.push(pkt16.data(), pkt16.size(), stbCap); // 100 ms -> primes
+    rs.pull(ring, out48.data(), out48.size(), 16000u, 48000u, stbTarget, true, true);
+    assert(out48[0] > 0.24f && out48[479] > 0.24f);
+    assert(rs.underruns() == 0);
+
+    std::printf("[PASS] Wi-Fi Duplex Balanced/Stable adaptive reserve and fullPrime behavior\n");
+}
+
+void testCadenceHysteresisDecayAndResumeAfterPause() {
+    constexpr uint32_t rate = 48000;
+    constexpr size_t packet = 480;
+    nomi::UsbPacketCadence cadence;
+    nomi::PacketJitterReserve reserve;
+
+    // Clean stream must never activate PacketJitterReserve::decay.
+    assert(std::fabs(reserve.decay(14.0f, 10000ULL) - 14.0f) < 1e-4f);
+    assert(std::fabs(reserve.decay(14.0f, 20000ULL) - 14.0f) < 1e-4f);
+
+    // Trigger paired USB mode.
+    uint64_t now = 100000ULL;
+    assert(cadence.observe(packet, rate, now) == packet);
+    assert(cadence.observe(packet, rate, now += 80) == 2 * packet);
+    assert(reserve.observe(40.0f, now) == 80.0f);
+
+    // A 250 ms stall (> old 100 ms reset) and a 3.5 s pause (> old 2 s expiry) must NOT
+    // wipe paired mode when batching resumes.
+    now += 250000ULL;
+    assert(cadence.observe(packet, rate, now) == 2 * packet);
+    now += 3500000ULL;
+    assert(cadence.observe(packet, rate, now) == 2 * packet);
+    // Resumed paired burst refreshes the hysteresis window.
+    now += 60ULL;
+    assert(cadence.observe(packet, rate, now) == 2 * packet);
+
+    // Sustained clean 10 ms delivery holds for kPairedHoldUs, decays gradually over kDecayUs,
+    // and once pairedUsb becomes false, PacketJitterReserve::decay lowers target smoothly at 1 ms/s.
+    uint64_t cleanStart = now;
+    bool sawIntermediateCadence = false;
+    while (now < cleanStart + nomi::UsbPacketCadence::kPairedHoldUs + nomi::UsbPacketCadence::kDecayUs + 100000ULL) {
+        now += 10000ULL;
+        const size_t batch = cadence.observe(packet, rate, now);
+        if (batch > packet && batch < 2 * packet) {
+            sawIntermediateCadence = true;
+        }
+        if (batch > packet) {
+            reserve.observe(nomi::effectiveTargetBufferMs(BufferPreset::Balanced, false, batch, rate, true), now);
+        }
+    }
+    assert(sawIntermediateCadence);
+    assert(cadence.observe(packet, rate, now += 10000ULL) == packet);
+
+    // Right after pairedUsb expires, reserve.decay() stays near the active reserve instead of
+    // dropping instantaneously to 14 ms, then decays smoothly to 14 ms.
+    const float firstDecay = reserve.decay(14.0f, now);
+    assert(firstDecay > 60.0f);
+    float prev = firstDecay;
+    for (unsigned i = 0; i < 8000; ++i) {
+        now += 10000ULL;
+        const float cur = reserve.decay(14.0f, now);
+        assert(cur <= prev + 1e-5f);
+        assert(prev - cur <= 0.02f); // <= 1 ms/s (0.01 ms per 10 ms step)
+        prev = cur;
+    }
+    assert(std::fabs(prev - 14.0f) < 1e-4f);
+
+    std::printf("[PASS] UsbPacketCadence hysteresis/decay after >2s pauses and smooth reserve decay\n");
+}
+
+void testDriftResamplerBoundedFillRecovery() {
+    constexpr uint32_t rate = 48000;
+    constexpr size_t frame = 480; // 10 ms
+
+    // 1. Sharp target jump (14 ms -> 90 ms): bounded faster recovery rebuilds fill well under 10 s
+    //    (previously 30-50 s at -0.15%) with 0 underruns.
+    {
+        AudioRingBuffer ring;
+        DriftResampler rs;
+        std::vector<float> in(frame, 0.25f);
+        std::vector<float> out(frame, 0.0f);
+
+        // Prime and settle at 14 ms (~672 samples).
+        ring.push(in.data(), frame, 6720u);
+        ring.push(in.data(), frame, 6720u);
+        rs.pull(ring, out.data(), frame, rate, rate, 14.0f, true);
+        for (int i = 0; i < 20; ++i) {
+            ring.push(in.data(), frame, 6720u);
+            rs.pull(ring, out.data(), frame, rate, rate, 14.0f, true);
+        }
+        const float beforeMs = static_cast<float>(ring.available()) * 1000.0f / static_cast<float>(rate);
+        assert(beforeMs < 22.0f);
+
+        // Jump target to 90 ms and run 5 seconds (500 x 10 ms frames).
+        // At -0.15% (1.5 ms/s) fill could only grow by 7.5 ms; with bounded recovery (-1.0%) it grows > 35 ms.
+        for (int i = 0; i < 500; ++i) {
+            ring.push(in.data(), frame, 6720u);
+            rs.pull(ring, out.data(), frame, rate, rate, 90.0f, true);
+        }
+        const float afterMs = static_cast<float>(ring.available()) * 1000.0f / static_cast<float>(rate);
+        assert(afterMs > beforeMs + 35.0f);
+        assert(afterMs < 95.0f); // Bounded, no overshoot/overflow
+        assert(rs.underruns() == 0u && ring.overflowDrops() == 0u);
+    }
+
+    // 2. Normal clock-drift regime (fill 5 ms below 50 ms target at pull time -> err = -0.10):
+    //    adjustment remains strictly within +/-0.15% (1.5 ms/s).
+    {
+        AudioRingBuffer ring;
+        DriftResampler rs;
+        std::vector<float> in(frame, 0.25f);
+        std::vector<float> out(frame, 0.0f);
+
+        // Prime with 45 ms (4.5 frames); 1 pull leaves 35 ms so each loop's push(10 ms)
+        // brings avail to 45 ms (5 ms deficit vs 50 ms target -> err = -0.10).
+        for (int i = 0; i < 4; ++i) ring.push(in.data(), frame, 6720u);
+        ring.push(in.data(), frame / 2, 6720u);
+        rs.pull(ring, out.data(), frame, rate, rate, 45.0f, true);
+        const size_t startAvail = ring.available();
+
+        for (int i = 0; i < 100; ++i) { // 1 second
+            ring.push(in.data(), frame, 6720u);
+            rs.pull(ring, out.data(), frame, rate, rate, 50.0f, true);
+        }
+        const double gainedMs =
+            (static_cast<double>(ring.available()) - static_cast<double>(startAvail)) * 1000.0 / rate;
+        // Must stay strictly within +/-0.15% (1.5 ms/s) in normal regime.
+        assert(gainedMs > 0.05 && gainedMs <= 1.55);
+        assert(rs.underruns() == 0u);
+    }
+
+    std::printf("[PASS] DriftResampler bounded faster fill recovery and normal +/-0.15%% clock drift cap\n");
+}
+
 } // namespace
 
 int main() {
     testDesktopRenderReserve();
     testWirelessJitterReserve();
     testBatchedUsbCadence();
+    testUsbPresetPairedTargetsAndCeilings();
+    testWifiDuplexPrimingAndReserve();
+    testCadenceHysteresisDecayAndResumeAfterPause();
+    testDriftResamplerBoundedFillRecovery();
     testConfigPresetParsingAndDefaults();
     testPresetTuningAndCapBounds();
     testRingBufferOverflowDropCounting();

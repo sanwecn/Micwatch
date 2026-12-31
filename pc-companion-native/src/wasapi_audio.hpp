@@ -527,7 +527,9 @@ public:
         bool wireless = lastWirelessMode_.load(std::memory_order_relaxed);
         size_t pktSamples = lastPacketSamples_.load(std::memory_order_relaxed);
         uint32_t pktRate = lastPacketSrcRate_.load(std::memory_order_relaxed);
-        targetBufferMs_.store(effectiveTargetBufferMs(preset, wireless, pktSamples, pktRate),
+        bool pairedUsb = !wireless && lastPairedUsb_.load(std::memory_order_relaxed);
+        size_t deliverySamples = pairedUsb ? (pktSamples * 2u) : pktSamples;
+        targetBufferMs_.store(effectiveTargetBufferMs(preset, wireless, deliverySamples, pktRate, pairedUsb),
                               std::memory_order_relaxed);
     }
 
@@ -602,7 +604,8 @@ public:
     // Feed incoming watch mic PCM16 mono into WASAPI output & optional monitor ring buffers (zero allocations)
     void pushWatchMicPcm(const int16_t* pcm, size_t samples, uint32_t srcRate, bool isWirelessMode, float boost,
                          NoiseSuppressionMode noiseMode, float& outMicLevel, MicMeterSample* outMeter = nullptr,
-                         float rnnoiseStrength = 1.0f, float gateThreshold = 0.015f, bool wifiMicOnly = false) {
+                         float rnnoiseStrength = 1.0f, float gateThreshold = 0.015f, bool wifiMicOnly = false,
+                         bool isWifiTransport = false) {
         if (samples == 0) {
             if (outMeter) *outMeter = MicMeterSample{};
             return;
@@ -650,26 +653,30 @@ public:
             size_t deliverySamples = samples;
             const auto now = std::chrono::steady_clock::now().time_since_epoch();
             const auto nowUs = std::chrono::duration_cast<std::chrono::microseconds>(now).count();
-            if (isWirelessMode || preset != BufferPreset::Balanced) {
+            if (isWirelessMode) {
                 usbCadence_.reset();
             } else {
                 deliverySamples = usbCadence_.observe(samples, srcRate, nowUs);
             }
+            const bool pairedUsb = !isWirelessMode && deliverySamples > samples;
             lastPacketSamples_.store(samples, std::memory_order_relaxed);
             lastPacketSrcRate_.store(srcRate, std::memory_order_relaxed);
+            lastPairedUsb_.store(pairedUsb, std::memory_order_relaxed);
             srcSampleRate_.store(expectedRate, std::memory_order_relaxed);
-            float targetMs =
-                effectiveTargetBufferMs(preset, isWirelessMode, deliverySamples, srcRate, deliverySamples > samples);
-            const bool wifiDesktop = wifiMicOnly && preset == BufferPreset::Balanced &&
+            float targetMs = effectiveTargetBufferMs(preset, isWirelessMode, deliverySamples, srcRate, pairedUsb);
+            const bool wifiDesktop = (isWifiTransport || wifiMicOnly) && preset == BufferPreset::Balanced &&
                                      srcRate == RnnoiseDenoiser::kWirelessRate && samples == 320;
-            const bool pairedUsb = deliverySamples > samples;
+            const bool usbDesktopReserve =
+                pairedUsb && (preset == BufferPreset::Balanced || preset == BufferPreset::Stable);
             if (pairedUsb) batchedUsbSession_ = true;
-            if (wifiDesktop || pairedUsb) {
+            if (wifiDesktop || usbDesktopReserve) {
                 targetMs = packetReserve_.observe(targetMs, nowUs);
+            } else if (!isWirelessMode && (preset == BufferPreset::Balanced || preset == BufferPreset::Stable)) {
+                targetMs = packetReserve_.decay(targetMs, nowUs);
             } else {
                 packetReserve_.reset();
             }
-            targetMs = desktopRenderTargetMs(targetMs, pairedUsb, wifiDesktop);
+            targetMs = desktopRenderTargetMs(targetMs, usbDesktopReserve, wifiDesktop);
             targetBufferMs_.store(targetMs, std::memory_order_relaxed);
 
             // Mute VB-Cable output during the 0.6s calibration sweep so sweep tones never leak into voice calls
@@ -699,6 +706,7 @@ public:
         usbCadence_.reset();
         packetReserve_.reset();
         batchedUsbSession_ = false;
+        lastPairedUsb_.store(false, std::memory_order_relaxed);
         ring_.clear();
         resetResampler_.store(true);
         monitorRing_.clear();
@@ -961,8 +969,7 @@ private:
                     uint32_t srcRate = srcSampleRate_.load(std::memory_order_relaxed);
                     float tgtMs = targetBufferMs_.load(std::memory_order_relaxed);
                     bool countUnderruns = !telemetrySuppressed_.load(std::memory_order_relaxed);
-                    const bool fullPrime =
-                        bufferPreset_.load(std::memory_order_relaxed) == BufferPreset::Balanced && tgtMs > 45.0f;
+                    const bool fullPrime = shouldFullPrime(bufferPreset_.load(std::memory_order_relaxed), tgtMs);
                     float curMs =
                         resampler_.pull(ring_, monoBuf, avail, srcRate, dstRate, tgtMs, countUnderruns, fullPrime);
                     lastBufferMs_.store(curMs, std::memory_order_relaxed);
@@ -1439,8 +1446,7 @@ private:
 
                     uint32_t srcRate = srcSampleRate_.load(std::memory_order_relaxed);
                     float tgtMs = targetBufferMs_.load(std::memory_order_relaxed);
-                    const bool fullPrime =
-                        bufferPreset_.load(std::memory_order_relaxed) == BufferPreset::Balanced && tgtMs > 45.0f;
+                    const bool fullPrime = shouldFullPrime(bufferPreset_.load(std::memory_order_relaxed), tgtMs);
                     resampler.pull(monitorRing_, monoBuf, avail, srcRate, dstRate, tgtMs, false, fullPrime);
 
                     const float monGain = clampMonitorGain(monitorGain.load(std::memory_order_relaxed));
@@ -1558,6 +1564,7 @@ private:
     std::atomic<uint32_t> lastPacketSrcRate_{48000};
     std::atomic<BufferPreset> bufferPreset_{BufferPreset::Balanced};
     std::atomic<bool> lastWirelessMode_{false};
+    std::atomic<bool> lastPairedUsb_{false};
     std::atomic<bool> telemetrySuppressed_{true};
     std::atomic<float> targetBufferMs_{14.0f};
     std::atomic<float> lastBufferMs_{0.0f};

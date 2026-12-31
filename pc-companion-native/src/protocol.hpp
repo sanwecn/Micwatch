@@ -154,7 +154,7 @@ inline size_t computeMaxLatencySamples(BufferPreset preset, uint32_t srcRate, bo
                                        bool batchedUsb = false) {
     // Allow room above the jitter target for a late batch and the next
     // render quantum. This is a hard ceiling, not a prefill requirement.
-    if (batchedUsb && preset == BufferPreset::Balanced && !isWirelessMode) {
+    if (batchedUsb && (preset == BufferPreset::Balanced || preset == BufferPreset::Stable) && !isWirelessMode) {
         return std::max<size_t>(1024u, static_cast<size_t>(srcRate) * 140u / 1000u);
     }
     if (preset == BufferPreset::Balanced) {
@@ -170,6 +170,9 @@ inline size_t computeMaxLatencySamples(BufferPreset preset, uint32_t srcRate, bo
 // Size the reserve for the delivery batch, keeping the wire frame size unchanged.
 class UsbPacketCadence {
 public:
+    static constexpr uint64_t kPairedHoldUs = 8000000ULL;
+    static constexpr uint64_t kDecayUs = 4000000ULL;
+
     void reset() { *this = {}; }
 
     size_t observe(size_t samples, uint32_t rate, uint64_t nowUs) {
@@ -178,18 +181,33 @@ public:
             return samples;
         }
         const uint64_t frameUs = samples * 1000000ULL / rate;
-        const uint64_t gap = nowUs - lastUs_;
-        if (samples != samples_ || rate != rate_ || gap > 100000) {
+        if (!hasLast_ || samples != samples_ || rate != rate_) {
             reset();
             samples_ = samples;
             rate_ = rate;
-        } else if (gap < frameUs / 3) {
-            // Ignore scheduling jitter within a burst. Require sustained regular
-            // delivery before returning to the lower latency single-frame target.
-            pairedUntilUs_ = nowUs + 2000000;
+            hasLast_ = true;
+            lastUs_ = nowUs;
+            return samples;
+        }
+        if (nowUs >= lastUs_) {
+            const uint64_t gap = nowUs - lastUs_;
+            if (gap < frameUs / 3) {
+                // Ignore scheduling jitter within a burst. Require sustained regular
+                // delivery before decaying back to the lower latency single-frame target.
+                pairedUntilUs_ = nowUs + kPairedHoldUs;
+            }
         }
         lastUs_ = nowUs;
-        return nowUs < pairedUntilUs_ ? 2 * samples : samples;
+        if (pairedUntilUs_ == 0 || nowUs >= pairedUntilUs_ + kDecayUs) {
+            return samples;
+        }
+        if (nowUs < pairedUntilUs_) {
+            return 2 * samples;
+        }
+        const uint64_t remaining = (pairedUntilUs_ + kDecayUs) - nowUs;
+        const size_t extra =
+            static_cast<size_t>((static_cast<uint64_t>(samples) * remaining + kDecayUs - 1) / kDecayUs);
+        return samples + extra;
     }
 
 private:
@@ -197,6 +215,7 @@ private:
     uint32_t rate_ = 0;
     uint64_t lastUs_ = 0;
     uint64_t pairedUntilUs_ = 0;
+    bool hasLast_ = false;
 };
 
 // Balanced Wi-Fi packets and paired USB reads deliver 20 ms. Prime with four batches so a
@@ -222,6 +241,23 @@ public:
         return std::max(baseMs, reserveMs_);
     }
 
+    // Smoothly decay an already-active reserve toward baseMs without re-arming it.
+    float decay(float baseMs, uint64_t nowUs) {
+        if (!lastUs_ || reserveMs_ <= baseMs) {
+            reset();
+            return baseMs;
+        }
+        const uint64_t gap = nowUs > lastUs_ ? (nowUs - lastUs_) : 0ULL;
+        const float gapMs = static_cast<float>(std::min<uint64_t>(gap, 200000ULL)) * 0.001f;
+        reserveMs_ = std::max(baseMs, reserveMs_ - gapMs * 0.001f);
+        lastUs_ = nowUs;
+        if (reserveMs_ <= baseMs) {
+            reset();
+            return baseMs;
+        }
+        return reserveMs_;
+    }
+
 private:
     uint64_t lastUs_ = 0;
     float reserveMs_ = 0;
@@ -245,8 +281,16 @@ inline float effectiveTargetBufferMs(BufferPreset preset, bool isWirelessMode, s
     }
     // When two 10 ms reads arrive together, WASAPI can also coalesce
     // two render periods into a single 20 ms pull under load.
-    float headroomMs = pairedUsb && !isWirelessMode ? 20.0f : 10.0f;
-    if (preset == BufferPreset::Low) {
+    float headroomMs = 10.0f;
+    if (pairedUsb && !isWirelessMode) {
+        if (preset == BufferPreset::Low) {
+            headroomMs = 10.0f;
+        } else if (preset == BufferPreset::Stable) {
+            headroomMs = 24.0f;
+        } else {
+            headroomMs = 20.0f;
+        }
+    } else if (preset == BufferPreset::Low) {
         headroomMs = 6.0f;
     } else if (preset == BufferPreset::Stable) {
         headroomMs = 14.0f;
@@ -266,6 +310,10 @@ inline float desktopRenderTargetMs(float transportMs, bool pairedUsb, bool wifiM
         return transportMs + std::clamp(transportMs - base, 0.0f, 10.0f);
     }
     return transportMs;
+}
+
+inline bool shouldFullPrime(BufferPreset preset, float targetMs) {
+    return (preset == BufferPreset::Balanced || preset == BufferPreset::Stable) && targetMs > 45.0f;
 }
 
 struct AudioDeviceInfo {

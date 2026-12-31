@@ -3594,7 +3594,8 @@ private:
     }
 
     void handleWatchMicPacket(uint8_t type, const uint8_t* payload, size_t payloadBytes, uint8_t srKhz,
-                              uint32_t defaultSampleRate, bool wirelessBuffer, bool isMuted, bool wifiMicOnly = false) {
+                              uint32_t defaultSampleRate, bool wirelessBuffer, bool isMuted, bool wifiMicOnly = false,
+                              bool isWifiTransport = false) {
         if (type == TYPE_MIC_AUDIO && payload && payloadBytes >= 2) {
             audio_.setTelemetrySuppressed(isMuted);
             uint32_t sr = (srKhz > 0) ? (static_cast<uint32_t>(srKhz) * 1000u) : defaultSampleRate;
@@ -3604,7 +3605,7 @@ private:
                                    micGain_.load(std::memory_order_relaxed),
                                    noiseSuppression_.load(std::memory_order_relaxed), lvl, &meter,
                                    rnnoiseStrength_.load(std::memory_order_relaxed),
-                                   legacyGateThreshold_.load(std::memory_order_relaxed), wifiMicOnly);
+                                   legacyGateThreshold_.load(std::memory_order_relaxed), wifiMicOnly, isWifiTransport);
             micLevel_.store(lvl, std::memory_order_relaxed);
             micPeakDbfs_.store(meter.peakDbfs, std::memory_order_relaxed);
             if (meter.clipped) {
@@ -4002,7 +4003,8 @@ private:
                     micLevel_.store(0.0f, std::memory_order_relaxed);
                     micPeakDbfs_.store(kMicMeterFloorDbfs, std::memory_order_relaxed);
                 } else {
-                    handleWatchMicPacket(type, dec.payload, dec.payloadLen, srKhz, 16000u, true, isMuted, !wantDuplex);
+                    handleWatchMicPacket(type, dec.payload, dec.payloadLen, srKhz, 16000u, true, isMuted, !wantDuplex,
+                                         true);
                 }
             };
 
