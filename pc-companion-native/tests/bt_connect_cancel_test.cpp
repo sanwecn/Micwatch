@@ -430,6 +430,154 @@ void testCachedChannelFirstAndBoundedFallbackBudget() {
                 static_cast<unsigned long long>(elapsed2));
 }
 
+struct SentStreamFrame {
+    uint8_t magic0 = 0;
+    uint8_t magic1 = 0;
+    uint8_t type = 0;
+    uint8_t flags = 0;
+    uint8_t byte4 = 0;
+    uint8_t srKhz = 0;
+    uint16_t payloadLen = 0;
+    uint64_t sentAtMs = 0;
+};
+
+// Mirrors NomiEngine::btStreamLoop's initial and periodic TYPE_HEARTBEAT scheduling.
+class BtHeartbeatStreamHarness {
+public:
+    static constexpr uint64_t kHeartbeatIntervalMs = 1000ULL;
+
+    bool btConnected = false;
+    bool socketClosed = false;
+    bool backoffSlept = false;
+    int packetsHandled = 0;
+    int failOnSendCall = -1; // 1-based send call index that fails, or -1 for never
+    int sendCalls = 0;
+    uint64_t nowMs = 10000ULL;
+    std::vector<SentStreamFrame> sentFrames;
+
+    bool sendStreamPacket(uint8_t type, uint8_t flags, uint8_t byte4, uint8_t srKhz) {
+        ++sendCalls;
+        if (failOnSendCall > 0 && sendCalls == failOnSendCall) {
+            return false;
+        }
+        SentStreamFrame f{};
+        f.magic0 = nomi::MAGIC_0;
+        f.magic1 = nomi::MAGIC_1;
+        f.type = type;
+        f.flags = flags;
+        f.byte4 = byte4;
+        f.srKhz = srKhz;
+        f.payloadLen = 0;
+        f.sentAtMs = nowMs;
+        sentFrames.push_back(f);
+        return true;
+    }
+
+    // Runs one connected session over a timeline of incoming watch packets (arrival delta in ms, packet type).
+    bool runConnectedSession(const std::vector<std::pair<uint64_t, uint8_t>>& incomingPackets) {
+        // Initial TYPE_HEARTBEAT immediately after connect cancellation check, before marking btConnected_ true.
+        if (!sendStreamPacket(nomi::TYPE_HEARTBEAT, 0, 0, 16)) {
+            socketClosed = true;
+            backoffSlept = true;
+            return false;
+        }
+
+        btConnected = true;
+        uint64_t lastHbSentMs = nowMs;
+        bool exitedOnHeartbeatSendFailure = false;
+
+        for (const auto& ev : incomingPackets) {
+            nowMs += ev.first;
+            if (nowMs - lastHbSentMs >= kHeartbeatIntervalMs) {
+                lastHbSentMs = nowMs;
+                if (!sendStreamPacket(nomi::TYPE_HEARTBEAT, 0, 0, 16)) {
+                    exitedOnHeartbeatSendFailure = true;
+                    break;
+                }
+            }
+            ++packetsHandled;
+        }
+
+        socketClosed = true;
+        btConnected = false;
+        return !exitedOnHeartbeatSendFailure;
+    }
+};
+
+void testBtInitialHeartbeatFailureClosesBeforeConnected() {
+    BtHeartbeatStreamHarness h;
+    h.failOnSendCall = 1; // Initial TYPE_HEARTBEAT fails immediately
+
+    bool ok = h.runConnectedSession({{20ULL, nomi::TYPE_MIC_AUDIO}});
+    assert(!ok);
+    assert(!h.btConnected);
+    assert(h.socketClosed);
+    assert(h.backoffSlept);
+    assert(h.packetsHandled == 0);
+    assert(h.sentFrames.empty());
+
+    std::printf("[PASS] BT initial TYPE_HEARTBEAT failure closes socket & sleeps backoff before marking connected\n");
+}
+
+void testBtPeriodicHeartbeatsActiveAndDtx() {
+    BtHeartbeatStreamHarness h;
+    std::vector<std::pair<uint64_t, uint8_t>> timeline;
+    // 2500 ms of active 20 ms audio frames (125 frames)
+    for (int i = 0; i < 125; ++i) {
+        timeline.emplace_back(20ULL, nomi::TYPE_MIC_AUDIO);
+    }
+    // Followed by 2450 ms of DTX / muted watch keepalives (every 350 ms, 7 frames)
+    for (int i = 0; i < 7; ++i) {
+        timeline.emplace_back(350ULL, nomi::TYPE_HEARTBEAT);
+    }
+
+    bool ok = h.runConnectedSession(timeline);
+    assert(ok);
+    assert(h.packetsHandled == static_cast<int>(timeline.size()));
+    assert(h.socketClosed);
+
+    // Expect initial heartbeat at t=10000 plus periodic heartbeats across ~4950 ms (~5 total).
+    assert(h.sentFrames.size() >= 5);
+    assert(h.sentFrames[0].sentAtMs == 10000ULL);
+    for (size_t i = 0; i < h.sentFrames.size(); ++i) {
+        const auto& f = h.sentFrames[i];
+        assert(f.magic0 == nomi::MAGIC_0 && f.magic1 == nomi::MAGIC_1);
+        assert(f.type == nomi::TYPE_HEARTBEAT);
+        assert(f.flags == 0 && f.byte4 == 0);
+        assert(f.srKhz == 16);
+        assert(f.payloadLen == 0);
+        if (i > 0) {
+            const uint64_t gap = f.sentAtMs - h.sentFrames[i - 1].sentAtMs;
+            assert(gap >= 1000ULL);
+            // Active audio (20 ms) and DTX (350 ms) wakeups must keep gaps well under 6500 ms watchdog.
+            assert(gap <= 1400ULL);
+        }
+    }
+
+    std::printf("[PASS] BT periodic TYPE_HEARTBEAT across active+DTX periods: %zu frames sent (srKhz=16)\n",
+                h.sentFrames.size());
+}
+
+void testBtPeriodicHeartbeatSendFailureExitsImmediately() {
+    BtHeartbeatStreamHarness h;
+    h.failOnSendCall = 2; // Initial heartbeat succeeds; first 1000 ms periodic heartbeat fails
+
+    std::vector<std::pair<uint64_t, uint8_t>> timeline;
+    // 100 frames * 20 ms = 2000 ms; heartbeat #2 triggers on the 50th frame (at +1000 ms) and fails.
+    for (int i = 0; i < 100; ++i) {
+        timeline.emplace_back(20ULL, nomi::TYPE_MIC_AUDIO);
+    }
+
+    bool ok = h.runConnectedSession(timeline);
+    assert(!ok);
+    assert(h.socketClosed);
+    assert(h.sentFrames.size() == 1); // Only initial heartbeat succeeded
+    assert(h.packetsHandled == 49);   // Exited immediately on frame #50 before handling remaining 51 frames
+
+    std::printf("[PASS] BT periodic TYPE_HEARTBEAT send failure exits receive loop immediately (handled=%d/100)\n",
+                h.packetsHandled);
+}
+
 } // namespace
 
 int main() {
@@ -439,6 +587,9 @@ int main() {
     testSetModeAbortLatency();
     testSetBluetoothTargetAbortAndCacheClear();
     testCachedChannelFirstAndBoundedFallbackBudget();
+    testBtInitialHeartbeatFailureClosesBeforeConnected();
+    testBtPeriodicHeartbeatsActiveAndDtx();
+    testBtPeriodicHeartbeatSendFailureExitsImmediately();
 
     std::printf("ALL TESTS PASSED\n");
     return 0;

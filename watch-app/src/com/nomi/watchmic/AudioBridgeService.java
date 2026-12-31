@@ -102,6 +102,7 @@ public class AudioBridgeService extends Service {
     static final String ACTION_TOGGLE_MUTE = "com.nomi.watchmic.action.TOGGLE_MUTE";
     static final String ACTION_STOP_BRIDGE = "com.nomi.watchmic.action.STOP_BRIDGE";
     private static final long DTX_HEARTBEAT_MS = 350L;
+    static final long PEER_HEARTBEAT_TIMEOUT_MS = 6500L;
     static final long TELEMETRY_INITIAL_DELAY_MS = 1000L;
     static final long TELEMETRY_INTERVAL_MS = 15_000L;
 
@@ -1828,6 +1829,13 @@ public class AudioBridgeService extends Service {
         }
     }
 
+    static boolean isPeerHeartbeatTimedOut(
+            boolean peerHeartbeatArmed, long lastPeerRxMs, long nowMs) {
+        return peerHeartbeatArmed
+                && lastPeerRxMs > 0L
+                && (nowMs - lastPeerRxMs) > PEER_HEARTBEAT_TIMEOUT_MS;
+    }
+
     void runStreamControlReaderLoop(
             Closeable sockRef,
             InputStream in,
@@ -1835,7 +1843,20 @@ public class AudioBridgeService extends Service {
             int gen,
             boolean allowKeySync,
             AtomicBoolean sessionAlive,
-            long[] lastPeerRxMs) {
+            AtomicLong lastPeerRxMs) {
+        runStreamControlReaderLoop(
+                sockRef, in, sampleRate, gen, allowKeySync, sessionAlive, lastPeerRxMs, null);
+    }
+
+    void runStreamControlReaderLoop(
+            Closeable sockRef,
+            InputStream in,
+            int sampleRate,
+            int gen,
+            boolean allowKeySync,
+            AtomicBoolean sessionAlive,
+            AtomicLong lastPeerRxMs,
+            AtomicBoolean peerHeartbeatArmed) {
         DataInputStream dis = new DataInputStream(new BufferedInputStream(in, CTRL_STREAM_BUFFER_BYTES));
         byte[] payloadBuf = new byte[CTRL_PAYLOAD_SCRATCH_BYTES];
         try {
@@ -1873,7 +1894,10 @@ public class AudioBridgeService extends Service {
                 } else if (len > 0) {
                     dis.skipBytes(len);
                 }
-                lastPeerRxMs[0] = clockElapsedMs();
+                lastPeerRxMs.set(clockElapsedMs());
+                if (type == Protocol.TYPE_HEARTBEAT && peerHeartbeatArmed != null) {
+                    peerHeartbeatArmed.set(true);
+                }
                 if (type == Protocol.TYPE_CTRL) {
                     handleControlFlags(flags);
                 }
@@ -1896,11 +1920,19 @@ public class AudioBridgeService extends Service {
             final boolean allowKeySync) {
         resetDspForRate(sampleRate, frameMs);
         final AtomicBoolean sessionAlive = new AtomicBoolean(true);
-        final long[] lastPeerRxMs = new long[]{0L};
+        final AtomicLong lastPeerRxMs = new AtomicLong(0L);
+        final AtomicBoolean peerHeartbeatArmed = new AtomicBoolean(false);
 
         Thread ctrlReader = new Thread(
                 () -> runStreamControlReaderLoop(
-                        sockRef, in, sampleRate, gen, allowKeySync, sessionAlive, lastPeerRxMs),
+                        sockRef,
+                        in,
+                        sampleRate,
+                        gen,
+                        allowKeySync,
+                        sessionAlive,
+                        lastPeerRxMs,
+                        peerHeartbeatArmed),
                 "NomiCtrlRead");
         ctrlReader.start();
 
@@ -1987,7 +2019,7 @@ public class AudioBridgeService extends Service {
                     // the device longer than the normal recorder retry budget.
                     while (isSessionActive(gen) && sessionAlive.get() && desktop.callOwnsRoute()) {
                         long tick = clockElapsedMs();
-                        if (lastPeerRxMs[0] > 0 && tick - lastPeerRxMs[0] > 6500L) break;
+                        if (isPeerHeartbeatTimedOut(peerHeartbeatArmed.get(), lastPeerRxMs.get(), tick)) break;
                         if (tick - lastDtxHbMs >= DTX_HEARTBEAT_MS) {
                             hbPacket[3] = muted ? Protocol.FLAG_MUTED : 0;
                             hbPacket[4] = battPct;
@@ -2009,8 +2041,7 @@ public class AudioBridgeService extends Service {
                 long now = clockElapsedMs();
                 maybeRenewWakeLock(gen);
                 // If PC companion sends keepalive heartbeats, detect silent half-open drops within 6.5s
-                long lastRx = lastPeerRxMs[0];
-                if (lastRx > 0L && (now - lastRx) > 6500L) {
+                if (isPeerHeartbeatTimedOut(peerHeartbeatArmed.get(), lastPeerRxMs.get(), now)) {
                     Log.i(TAG, "Peer heartbeat timeout, closing stream");
                     break;
                 }

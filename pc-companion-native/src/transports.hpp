@@ -4364,6 +4364,12 @@ private:
                 continue;
             }
 
+            if (!sendStreamPacket(connectedSock, TYPE_HEARTBEAT, 0, 0, 16)) {
+                closeSocketAtomic(btSock_);
+                sleepBtCancellable(500, true, addr, targetSeq);
+                continue;
+            }
+
             parser.reset();
             btExpectedDisconnect_.store(false, std::memory_order_release);
             lastDisconnectExpected_.store(false, std::memory_order_release);
@@ -4379,11 +4385,21 @@ private:
             }
             syncWatchSensorStateOnConnect();
 
+            ULONGLONG lastHbSentMs = GetTickCount64();
             FramedStreamParser::Packet pkt;
             while (running_.load(std::memory_order_acquire) && !paused_.load(std::memory_order_acquire) &&
                    mode_.load(std::memory_order_acquire) == ModePref::Bluetooth &&
                    btSock_.load(std::memory_order_acquire) == connectedSock) {
                 if (!parser.nextPacket(connectedSock, pkt)) break;
+
+                ULONGLONG now = GetTickCount64();
+                if (now - lastHbSentMs >= 1000) {
+                    lastHbSentMs = now;
+                    if (!sendStreamPacket(connectedSock, TYPE_HEARTBEAT, 0, 0, 16)) {
+                        break;
+                    }
+                }
+
                 bool isMuted = updateWatchTelemetry(pkt.battery, pkt.flags);
 
                 handleWatchMicPacket(pkt.type, pkt.payload, pkt.payloadLen, pkt.srKhz, 16000u, true, isMuted);
