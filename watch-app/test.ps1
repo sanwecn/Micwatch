@@ -63,6 +63,65 @@ $ServiceTestNames = @($ManifestSections["service_tests"].ToArray())
 $UiSrcFiles = @($ManifestSections["ui_sources"] | ForEach-Object { Join-Path $Root ($_.Replace([char]'/', [System.IO.Path]::DirectorySeparatorChar)) })
 $UiTestNames = @($ManifestSections["ui_tests"].ToArray())
 
+$TestDir = (Resolve-Path -LiteralPath (Join-Path $Root "test")).Path
+$TestDirPrefix = $TestDir.TrimEnd('\', '/') + [System.IO.Path]::DirectorySeparatorChar
+$StubsDir = (Join-Path $TestDir "stubs").TrimEnd('\', '/') + [System.IO.Path]::DirectorySeparatorChar
+$StubsUiDir = (Join-Path $TestDir "stubs_ui").TrimEnd('\', '/') + [System.IO.Path]::DirectorySeparatorChar
+
+$DiscoveredTestSet = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
+foreach ($File in @(Get-ChildItem -LiteralPath $TestDir -Filter "*Test.java" -File -Recurse | Sort-Object FullName)) {
+    if ($null -eq $File) {
+        continue
+    }
+    $FullPath = $File.FullName
+    if ($FullPath.StartsWith($StubsDir, [System.StringComparison]::OrdinalIgnoreCase) -or
+        $FullPath.StartsWith($StubsUiDir, [System.StringComparison]::OrdinalIgnoreCase)) {
+        continue
+    }
+    $RelPath = $FullPath.Substring($TestDirPrefix.Length).Replace('\', '/')
+    [void]$DiscoveredTestSet.Add($RelPath)
+}
+
+$ManifestTestSet = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
+$DuplicateTests = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
+$MissingTests = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
+
+foreach ($TestName in @($ServiceTestNames + $UiTestNames)) {
+    $NormalizedName = $TestName.Replace('\', '/')
+    $RelPath = "com/nomi/watchmic/$NormalizedName.java"
+    if (-not $ManifestTestSet.Add($RelPath)) {
+        [void]$DuplicateTests.Add($RelPath)
+    }
+    $DiskPath = Join-Path $TestDir ($RelPath.Replace([char]'/', [System.IO.Path]::DirectorySeparatorChar))
+    if (-not (Test-Path -LiteralPath $DiskPath -PathType Leaf)) {
+        [void]$MissingTests.Add($RelPath)
+    }
+}
+
+$UnregisteredTests = New-Object 'System.Collections.Generic.List[string]'
+foreach ($RelPath in $DiscoveredTestSet) {
+    if (-not $ManifestTestSet.Contains($RelPath)) {
+        $UnregisteredTests.Add($RelPath)
+    }
+}
+
+$ManifestErrors = New-Object 'System.Collections.Generic.List[string]'
+if ($UnregisteredTests.Count -gt 0) {
+    $Sorted = @($UnregisteredTests | Sort-Object)
+    $ManifestErrors.Add("  Unregistered *Test.java file(s) not listed in test-manifest.txt:`n    - " + (($Sorted | ForEach-Object { "test/$_" }) -join "`n    - "))
+}
+if ($DuplicateTests.Count -gt 0) {
+    $Sorted = @($DuplicateTests | Sort-Object)
+    $ManifestErrors.Add("  Duplicate test entries in test-manifest.txt:`n    - " + (($Sorted | ForEach-Object { "test/$_" }) -join "`n    - "))
+}
+if ($MissingTests.Count -gt 0) {
+    $Sorted = @($MissingTests | Sort-Object)
+    $ManifestErrors.Add("  Missing test file(s) listed in test-manifest.txt:`n    - " + (($Sorted | ForEach-Object { "test/$_" }) -join "`n    - "))
+}
+if ($ManifestErrors.Count -gt 0) {
+    throw ("Watch-app test manifest completeness check failed ($ManifestPath):`n" + ($ManifestErrors -join "`n"))
+}
+
 $TotalSuites = $ServiceTestNames.Count + $UiTestNames.Count
 $TotalSteps = $TotalSuites + 2
 
