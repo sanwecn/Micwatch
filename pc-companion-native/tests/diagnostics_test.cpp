@@ -120,10 +120,144 @@ void testHresultAndReportFormatting() {
     assert(report.find(L"Selected Output Device: CABLE Input (VB-Audio Virtual Cable)") != std::wstring::npos);
     assert(report.find(L"Selected Loopback Device: Speakers (Realtek High Definition Audio)") != std::wstring::npos);
     assert(report.find(L"Transport State: Disconnected") != std::wstring::npos);
-    assert(report.find(L"Diagnostic Endpoint: 192.168.1.42") != std::wstring::npos);
+    assert(report.find(L"Diagnostic Endpoint: <ip>") != std::wstring::npos);
+    assert(report.find(L"192.168.1.42") == std::wstring::npos);
     assert(report.find(L"Last Error: UDP_BIND_FAIL (port 19679 WSA=10048)") != std::wstring::npos);
     assert(report.find(L"[ERROR] [WIFI] UDP_BIND_FAIL: port 19679 WSA=10048 (x2)") != std::wstring::npos);
     std::printf("[PASS] testHresultAndReportFormatting\n");
+}
+
+void testDiagnosticScrubbing() {
+    // 1. Windows and POSIX user profile paths (preserve basename, redact username)
+    {
+        const std::wstring winPath = L"C:\\Users\\AliceExample\\Downloads\\Micwatch\\watch-app.apk";
+        const std::wstring scrubbedWin = nomi::scrubDiagnosticText(winPath);
+        assert(scrubbedWin == L"C:\\Users\\<redacted>\\Downloads\\Micwatch\\watch-app.apk");
+        assert(scrubbedWin.find(L"AliceExample") == std::wstring::npos);
+        assert(scrubbedWin.find(L"watch-app.apk") != std::wstring::npos);
+        assert(nomi::scrubDiagnosticText(scrubbedWin) == scrubbedWin);
+
+        const std::wstring winSpacePath = L"C:\\Users\\Alice Smith\\AppData\\Local\\Micwatch\\watch-app.apk";
+        const std::wstring scrubbedSpace = nomi::scrubDiagnosticText(winSpacePath);
+        assert(scrubbedSpace == L"C:\\Users\\<redacted>\\AppData\\Local\\Micwatch\\watch-app.apk");
+        assert(scrubbedSpace.find(L"Alice Smith") == std::wstring::npos);
+
+        const std::wstring extPath = L"\\\\?\\D:\\Users\\BobUser\\watch-app.apk";
+        const std::wstring scrubbedExt = nomi::scrubDiagnosticText(extPath);
+        assert(scrubbedExt == L"\\\\?\\D:\\Users\\<redacted>\\watch-app.apk");
+        assert(scrubbedExt.find(L"BobUser") == std::wstring::npos);
+
+        const std::wstring macOsPath = L"/Users/alice/Downloads/watch-app.apk";
+        const std::wstring scrubbedMacOs = nomi::scrubDiagnosticText(macOsPath);
+        assert(scrubbedMacOs == L"/Users/<redacted>/Downloads/watch-app.apk");
+        assert(scrubbedMacOs.find(L"alice") == std::wstring::npos);
+
+        const std::wstring linuxPath = L"/home/bob/micwatch/watch-app.apk";
+        const std::wstring scrubbedLinux = nomi::scrubDiagnosticText(linuxPath);
+        assert(scrubbedLinux == L"/home/<redacted>/micwatch/watch-app.apk");
+        assert(scrubbedLinux.find(L"bob") == std::wstring::npos);
+    }
+
+    // 2. IPv4 literals (preserve port suffixes and punctuation)
+    {
+        assert(nomi::scrubDiagnosticText(L"peer=192.0.2.10") == L"peer=<ip>");
+        assert(nomi::scrubDiagnosticText(L"192.168.1.42:19679") == L"<ip>:19679");
+        assert(nomi::scrubDiagnosticText(L"Direct watch 192.168.1.42...") == L"Direct watch <ip>...");
+        assert(nomi::scrubDiagnosticText(L"bindIp=10.0.0.5 WSA=10049") == L"bindIp=<ip> WSA=10049");
+        // Non-IPv4 tokens must remain untouched
+        assert(nomi::scrubDiagnosticText(L"port 19679 WSA=10048") == L"port 19679 WSA=10048");
+        assert(nomi::scrubDiagnosticText(L"version 1.2.3.4.5") == L"version 1.2.3.4.5");
+        assert(nomi::scrubDiagnosticText(L"invalid 999.1.2.3") == L"invalid 999.1.2.3");
+    }
+
+    // 3. Bluetooth MAC addresses (colon-separated and dash-separated)
+    {
+        assert(nomi::scrubDiagnosticText(L"mac=AA:BB:CC:DD:EE:FF") == L"mac=<mac>");
+        assert(nomi::scrubDiagnosticText(L"aa-bb-cc-dd-ee-ff") == L"<mac>");
+        assert(nomi::scrubDiagnosticText(L"bt 12:34:56:78:9A:BC connected") == L"bt <mac> connected");
+        // Non-MAC tokens must remain untouched
+        assert(nomi::scrubDiagnosticText(L"GetDevice hr=0x88890004") == L"GetDevice hr=0x88890004");
+        assert(nomi::scrubDiagnosticText(L"2026-12-31 11:11:29.000") == L"2026-12-31 11:11:29.000");
+    }
+
+    // 4. USB serial tokens (serial=, usb:, and bare diagnosticDetail)
+    {
+        assert(nomi::scrubDiagnosticText(L"serial=TESTSERIAL12345") == L"serial=<redacted>");
+        assert(nomi::scrubDiagnosticText(L"serial=TESTSERIAL12345 step=install") == L"serial=<redacted> step=install");
+        assert(nomi::scrubDiagnosticText(L"serial=TESTSERIAL12345 exit=1") == L"serial=<redacted> exit=1");
+        assert(nomi::scrubDiagnosticText(L"usb:TESTSERIAL12345") == L"usb:<redacted>");
+        assert(nomi::scrubDiagnosticText(L"serial=<redacted>") == L"serial=<redacted>");
+        assert(nomi::scrubDiagnosticText(L"usb:<redacted>") == L"usb:<redacted>");
+
+        // Bare USB serial passed directly in ctx.diagnosticDetail (ui_layout.hpp:L942,L986)
+        assert(nomi::scrubDiagnosticEndpoint(L"TESTSERIAL12345") == L"<redacted>");
+        assert(nomi::scrubDiagnosticEndpoint(L"R3CN80ABCDE") == L"<redacted>");
+        assert(nomi::scrubDiagnosticEndpoint(L"emulator-5554") == L"<redacted>");
+        assert(nomi::scrubDiagnosticEndpoint(L"usb:TESTSERIAL12345") == L"usb:<redacted>");
+        assert(nomi::scrubDiagnosticEndpoint(L"192.168.1.42:19680") == L"<ip>:19680");
+        assert(nomi::scrubDiagnosticEndpoint(L"AA:BB:CC:DD:EE:FF") == L"<mac>");
+
+        // Fixed status keywords in diagnosticDetail remain readable
+        assert(nomi::scrubDiagnosticEndpoint(L"paused") == L"paused");
+        assert(nomi::scrubDiagnosticEndpoint(L"usb") == L"usb");
+        assert(nomi::scrubDiagnosticEndpoint(L"adb-missing") == L"adb-missing");
+        assert(nomi::scrubDiagnosticEndpoint(L"usb-bridge-starting") == L"usb-bridge-starting");
+        assert(nomi::scrubDiagnosticEndpoint(L"wifi-unpaired") == L"wifi-unpaired");
+        assert(nomi::scrubDiagnosticEndpoint(L"bt-list-empty") == L"bt-list-empty");
+        assert(nomi::scrubDiagnosticEndpoint(L"port:19680") == L"port:19680");
+    }
+
+    // 5. Ring buffer ingestion scrubbing + full report formatting verification
+    {
+        nomi::DiagRingBuffer ring;
+        ring.record(nomi::DiagSeverity::Warn, L"USB", L"WATCH_APK_MISSING",
+                    L"C:\\Users\\AliceExample\\Downloads\\Micwatch\\watch-app.apk");
+        ring.record(nomi::DiagSeverity::Info, L"USB", L"USB_CONNECTED", L"serial=TESTSERIAL12345");
+        ring.record(nomi::DiagSeverity::Info, L"WIFI", L"WIFI_CONNECTED", L"peer=192.0.2.10");
+        ring.record(nomi::DiagSeverity::Info, L"BT", L"BT_CONNECTED", L"mac=AA:BB:CC:DD:EE:FF");
+        ring.record(nomi::DiagSeverity::Error, L"WIFI", L"UDP_BIND_IP_INVALID",
+                    L"bindIp=192.0.2.10 hr=0x88890004 WSA=10048");
+
+        // In-memory active error and snapshot must already be scrubbed
+        std::wstring errCode, errSummary;
+        ring.getActiveError(errCode, errSummary);
+        assert(errCode == L"UDP_BIND_IP_INVALID");
+        assert(errSummary == L"bindIp=<ip> hr=0x88890004 WSA=10048");
+        assert(errSummary.find(L"192.0.2.10") == std::wstring::npos);
+
+        auto snap = ring.snapshot();
+        assert(snap.size() == 5);
+        assert(snap[0].message == L"C:\\Users\\<redacted>\\Downloads\\Micwatch\\watch-app.apk");
+        assert(snap[1].message == L"serial=<redacted>");
+        assert(snap[2].message == L"peer=<ip>");
+        assert(snap[3].message == L"mac=<mac>");
+
+        nomi::DiagReportContext ctx;
+        ctx.mode = nomi::ModePref::Auto;
+        ctx.connected = true;
+        ctx.transport = L"USB";
+        ctx.detail = L"peer=192.0.2.10";
+        ctx.diagnosticDetail = L"usb:TESTSERIAL12345";
+        ctx.lastErrorCode = L"WATCH_APK_MISSING";
+        ctx.lastErrorSummary = L"C:\\Users\\AliceExample\\Downloads\\Micwatch\\watch-app.apk";
+
+        std::wstring report = nomi::formatDiagnosticReport(ctx, snap);
+        assert(report.find(L"AliceExample") == std::wstring::npos);
+        assert(report.find(L"TESTSERIAL12345") == std::wstring::npos);
+        assert(report.find(L"192.0.2.10") == std::wstring::npos);
+        assert(report.find(L"AA:BB:CC:DD:EE:FF") == std::wstring::npos);
+        assert(report.find(L"watch-app.apk") != std::wstring::npos);
+        assert(report.find(L"hr=0x88890004 WSA=10048") != std::wstring::npos);
+        assert(report.find(L"Diagnostic Endpoint: usb:<redacted>") != std::wstring::npos);
+
+        // Also test bare USB serial in ctx.diagnosticDetail
+        ctx.diagnosticDetail = L"TESTSERIAL12345";
+        std::wstring bareReport = nomi::formatDiagnosticReport(ctx, {});
+        assert(bareReport.find(L"TESTSERIAL12345") == std::wstring::npos);
+        assert(bareReport.find(L"Diagnostic Endpoint: <redacted>") != std::wstring::npos);
+    }
+
+    std::printf("[PASS] testDiagnosticScrubbing\n");
 }
 
 void testVbCableHealthReportFormatting() {
@@ -234,6 +368,7 @@ int main() {
     testActiveErrorSetAndClear();
     testThreadSafety();
     testHresultAndReportFormatting();
+    testDiagnosticScrubbing();
     testVbCableHealthReportFormatting();
     std::printf("ALL DIAGNOSTICS TESTS PASSED\n");
     return 0;
