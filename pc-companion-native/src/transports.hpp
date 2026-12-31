@@ -939,7 +939,6 @@ public:
             std::lock_guard<std::mutex> lbLk(wifiLoopbackMtx_);
             wifiLoopbackRunning_ = false;
         }
-        audio_.setMonitorDevice(loopbackDeviceId);
         audio_.start(outputDeviceId);
         // Zero overhead in USB/BT: WASAPI Loopback is only started while Wi-Fi necklace mode is connected!
         wifiDownlinkQueue_.clear();
@@ -1110,19 +1109,30 @@ public:
             loopbackDeviceId_ = devId;
         }
         audio_.setLoopbackDevice(devId);
+    }
+
+    void setMonitorDevice(const std::wstring& devId) {
+        {
+            std::lock_guard<std::mutex> lk(cfgMtx_);
+            monitorDeviceId_ = devId;
+        }
         audio_.setMonitorDevice(devId);
     }
 
     void setLocalMonitor(bool enabled) {
-        std::wstring lbId;
+        std::wstring monId;
         {
             std::lock_guard<std::mutex> lk(cfgMtx_);
-            lbId = loopbackDeviceId_;
+            monId = monitorDeviceId_;
         }
-        setLocalMonitor(enabled, lbId);
+        setLocalMonitor(enabled, monId);
     }
 
     void setLocalMonitor(bool enabled, const std::wstring& monitorDeviceId) {
+        {
+            std::lock_guard<std::mutex> lk(cfgMtx_);
+            monitorDeviceId_ = monitorDeviceId;
+        }
         ensureControlWorkerStarted();
         controlWorker_.enqueueCoalesced(kCoalesceLocalMonitor, [this, enabled, monitorDeviceId]() {
             applyLocalMonitorOnWorker(enabled, monitorDeviceId);
@@ -1205,6 +1215,7 @@ public:
 
     void setMicGain(float g) { micGain_.store(std::clamp(g, 0.2f, 4.0f)); }
     void setSpeakerGain(float g) { audio_.speakerGain.store(std::clamp(g, 0.1f, 2.5f)); }
+    void setMonitorGain(float g) { audio_.monitorGain.store(clampMonitorGain(g), std::memory_order_relaxed); }
     void setNoiseSuppression(NoiseSuppressionMode mode) {
         if (noiseSuppression_.exchange(mode, std::memory_order_acq_rel) != mode) {
             audio_.resetNoiseSuppressor();
@@ -4627,6 +4638,7 @@ private:
 
     std::mutex cfgMtx_;
     std::wstring loopbackDeviceId_;
+    std::wstring monitorDeviceId_;
     uint64_t btAddr_ = 0;
     std::wstring btMacStr_;
     int btCachedChannel_ = 0;

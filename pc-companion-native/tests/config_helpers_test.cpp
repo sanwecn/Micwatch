@@ -52,6 +52,62 @@ void testSpeakerGainToSliderPos() {
     std::printf("[PASS] speakerGainToSliderPos\n");
 }
 
+void testMonitorGainSliderMappingAndIniPersistence() {
+    // Slider mapping & clamping
+    assert(nomi::monitorGainToSliderPos(-0.5f) == nomi::kMonitorSliderMin);
+    assert(nomi::monitorGainToSliderPos(0.0f) == 0);
+    assert(nomi::monitorGainToSliderPos(0.25f) == 25);
+    assert(nomi::monitorGainToSliderPos(0.504f) == 50);
+    assert(nomi::monitorGainToSliderPos(0.506f) == 51);
+    assert(nomi::monitorGainToSliderPos(1.0f) == nomi::kMonitorSliderMax);
+    assert(nomi::monitorGainToSliderPos(2.5f) == nomi::kMonitorSliderMax);
+    assert(nomi::monitorGainToSliderPos(std::nanf("")) == nomi::kMonitorSliderMax);
+
+    assert(std::fabs(nomi::monitorSliderPosToGain(-10) - 0.0f) < 1e-6f);
+    assert(std::fabs(nomi::monitorSliderPosToGain(0) - 0.0f) < 1e-6f);
+    assert(std::fabs(nomi::monitorSliderPosToGain(55) - 0.55f) < 1e-6f);
+    assert(std::fabs(nomi::monitorSliderPosToGain(100) - 1.0f) < 1e-6f);
+    assert(std::fabs(nomi::monitorSliderPosToGain(150) - 1.0f) < 1e-6f);
+
+    // Defaults
+    nomi::AppConfig defCfg;
+    assert(std::fabs(defCfg.monitorGain - 1.0f) < 1e-6f);
+    assert(defCfg.monitorDeviceId.empty());
+    std::wstring defIni = nomi::serializeAppConfigIni(defCfg);
+    assert(defIni.find(L"monitor_device_id=\r\n") != std::wstring::npos);
+    assert(defIni.find(L"monitor_gain=1.00\r\n") != std::wstring::npos);
+    nomi::AppConfig defParsed = nomi::parseAppConfigIni(defIni);
+    assert(std::fabs(defParsed.monitorGain - 1.0f) < 1e-4f);
+    assert(defParsed.monitorDeviceId.empty());
+
+    // Round-trip with custom monitor device and gain independent of loopback device
+    nomi::AppConfig cfg;
+    cfg.loopbackDeviceId = L"{0.0.0.00000000}.{loopback-speakers}";
+    cfg.monitorDeviceId = L"{0.0.0.00000000}.{monitor-headphones}";
+    cfg.monitorGain = 0.35f;
+    std::wstring ini = nomi::serializeAppConfigIni(cfg);
+    assert(ini.find(L"loopback_device_id={0.0.0.00000000}.{loopback-speakers}\r\n") != std::wstring::npos);
+    assert(ini.find(L"monitor_device_id={0.0.0.00000000}.{monitor-headphones}\r\n") != std::wstring::npos);
+    assert(ini.find(L"monitor_gain=0.35\r\n") != std::wstring::npos);
+
+    nomi::AppConfig parsed = nomi::parseAppConfigIni(ini);
+    assert(parsed.loopbackDeviceId == cfg.loopbackDeviceId);
+    assert(parsed.monitorDeviceId == cfg.monitorDeviceId);
+    assert(std::fabs(parsed.monitorGain - 0.35f) < 1e-4f);
+
+    // Out-of-range & invalid clamping
+    nomi::AppConfig clampedLow = nomi::parseAppConfigIni(L"[Settings]\r\nmonitor_gain=-0.25\r\n");
+    assert(std::fabs(clampedLow.monitorGain - 0.0f) < 1e-6f);
+    nomi::AppConfig clampedHigh = nomi::parseAppConfigIni(L"[Settings]\r\nmonitor_gain=4.0\r\n");
+    assert(std::fabs(clampedHigh.monitorGain - 1.0f) < 1e-6f);
+    nomi::AppConfig invalidVal = nomi::parseAppConfigIni(L"[Settings]\r\nmonitor_gain=abc\r\n");
+    assert(std::fabs(invalidVal.monitorGain - 1.0f) < 1e-6f);
+    nomi::AppConfig muteVal = nomi::parseAppConfigIni(L"[Settings]\r\nmonitor_gain=0\r\n");
+    assert(std::fabs(muteVal.monitorGain - 0.0f) < 1e-6f);
+
+    std::printf("[PASS] monitorGainSliderMappingAndIniPersistence\n");
+}
+
 void testResolveOutputSelection() {
     std::vector<nomi::AudioDeviceInfo> empty;
     assert(nomi::resolveOutputSelection(empty, L"id-1") == -1);
@@ -770,6 +826,7 @@ int main() {
     testContainsInsensitive();
     testMicGainToSliderPos();
     testSpeakerGainToSliderPos();
+    testMonitorGainSliderMappingAndIniPersistence();
     testResolveOutputSelection();
     testResolveBluetoothSelection();
     testSerializeAndParseRoundTrip();

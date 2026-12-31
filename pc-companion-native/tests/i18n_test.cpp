@@ -151,6 +151,10 @@ void testFixedCopyAndNewStrIds() {
     assert(nomi::trUtf8(nomi::StrId::WatchAlertDoorPrefix, nomi::ResolvedLanguage::English) == "DOOR");
     assert(nomi::trUtf8(nomi::StrId::WatchAlertDoorPrefix, nomi::ResolvedLanguage::Chinese) == "推门");
 
+    // Independent monitor volume label in EN and ZH
+    assert(std::wstring(nomi::tr(nomi::StrId::LblMonitorVol, nomi::ResolvedLanguage::English)) == L"Monitor Vol:");
+    assert(std::wstring(nomi::tr(nomi::StrId::LblMonitorVol, nomi::ResolvedLanguage::Chinese)) == L"监听音量:");
+
     std::printf("[PASS] fixed translations, formal Door Sentinel copy, and new EN/ZH StrIds\n");
 }
 

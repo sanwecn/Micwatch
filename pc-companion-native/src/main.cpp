@@ -126,6 +126,8 @@ enum ControlIds : int {
     ID_BTN_ROOM_EQ_CANCEL = 147,
     ID_BTN_ROOM_EQ_RESET = 148,
     ID_COMBO_USB = 149,
+    ID_COMBO_MONITOR = 150,
+    ID_SLIDER_MONITOR = 151,
     ID_TRAY_SHOW = 201,
     ID_TRAY_MUTE = 202,
     ID_TRAY_EXIT = 203,
@@ -1125,6 +1127,7 @@ struct AppState {
     bool configDirty = false;
     std::wstring activeOutputId;
     std::wstring activeLoopbackId;
+    std::wstring activeMonitorDeviceId;
     std::wstring activeBtMac;
     uint64_t activeBtAddr = 0;
 
@@ -1246,6 +1249,8 @@ struct AppState {
     HWND lblNoiseSupp = nullptr, cbNoiseSupp = nullptr;
     HWND lblMic = nullptr, slMic = nullptr, lblMicVal = nullptr;
     HWND lblSpk = nullptr, slSpk = nullptr, lblSpkVal = nullptr;
+    HWND lblMonitorDev = nullptr, cbMonitorDev = nullptr;
+    HWND lblMonitorVol = nullptr, slMonitorVol = nullptr, lblMonitorVolVal = nullptr;
     HWND chkEcho = nullptr, chkAutostart = nullptr, chkMonitor = nullptr, chkPresenceWake = nullptr,
          chkTelemetry = nullptr;
     HWND lblMuteHotkey = nullptr, hkMute = nullptr, btnMuteHotkeyApply = nullptr, btnMuteHotkeyClear = nullptr;
@@ -1543,6 +1548,7 @@ void applyConfigToEngine(AppState& app) {
     app.engine.setBufferPreset(app.config.bufferPreset);
     app.engine.setMicGain(app.config.micGain);
     app.engine.setSpeakerGain(app.config.speakerGain);
+    app.engine.setMonitorGain(app.config.monitorGain);
     app.engine.setNoiseSuppression(app.config.noiseSuppression);
     app.engine.setEchoInterlock(app.config.echoInterlock);
     app.engine.setRoomEqConfig(app.config.roomEqEnabled, app.config.roomEqGainsDb);
@@ -2013,6 +2019,21 @@ void handleGainSliderScroll(AppState& app, HWND slider, HWND valueLabel, UINT sc
     }
 }
 
+void handleMonitorSliderScroll(AppState& app, UINT scrollCode) {
+    int pos = static_cast<int>(SendMessageW(app.slMonitorVol, TBM_GETPOS, 0, 0));
+    float val = nomi::monitorSliderPosToGain(pos);
+    int clampedPos = nomi::monitorGainToSliderPos(val);
+    app.config.monitorGain = val;
+    app.configDirty = true;
+    app.engine.setMonitorGain(val);
+    wchar_t buf[16]{};
+    swprintf_s(buf, L"%d%%", clampedPos);
+    SetWindowTextW(app.lblMonitorVolVal, buf);
+    if (scrollCode == TB_ENDTRACK) {
+        saveConfig(app);
+    }
+}
+
 void showFirstTrayNotice(AppState& app) {
     if (!app.trayAdded || app.config.trayNoticeShown) return;
     NOTIFYICONDATAW info = app.nid;
@@ -2396,7 +2417,7 @@ void applyAdaptiveLayout(AppState& app, bool force = false, const RECT* dpiSugge
     }
 
     if (app.lblLoop) {
-        SetWindowTextW(app.lblLoop, nomi::loopDeviceLabel(layout.showSpeaker));
+        SetWindowTextW(app.lblLoop, nomi::tr(nomi::StrId::LblLoopbackSource));
     }
 
     // Move keyboard focus to active mode radio before hiding any focused control
@@ -2458,6 +2479,13 @@ void applyAdaptiveLayout(AppState& app, bool force = false, const RECT* dpiSugge
                             isWindowOrChildFocused(app.lblSpk, focused) ||
                             isWindowOrChildFocused(app.lblSpkVal, focused) ||
                             isWindowOrChildFocused(app.chkEcho, focused);
+        }
+        if (!layout.showMonitorControls) {
+            hidingFocused = hidingFocused || isWindowOrChildFocused(app.cbMonitorDev, focused) ||
+                            isWindowOrChildFocused(app.lblMonitorDev, focused) ||
+                            isWindowOrChildFocused(app.slMonitorVol, focused) ||
+                            isWindowOrChildFocused(app.lblMonitorVol, focused) ||
+                            isWindowOrChildFocused(app.lblMonitorVolVal, focused);
         }
         if (!layout.showTelemetry) {
             hidingFocused = hidingFocused || isWindowOrChildFocused(app.chkTelemetry, focused);
@@ -2565,6 +2593,12 @@ void applyAdaptiveLayout(AppState& app, bool force = false, const RECT* dpiSugge
     place(app.lblSpk, layout.lblSpk, layout.showSpeaker);
     place(app.slSpk, layout.slSpk, layout.showSpeaker);
     place(app.lblSpkVal, layout.lblSpkVal, layout.showSpeaker);
+
+    place(app.lblMonitorDev, layout.lblMonitorDev, layout.showMonitorControls);
+    place(app.cbMonitorDev, layout.cbMonitorDev, layout.showMonitorControls);
+    place(app.lblMonitorVol, layout.lblMonitorVol, layout.showMonitorControls);
+    place(app.slMonitorVol, layout.slMonitorVol, layout.showMonitorControls);
+    place(app.lblMonitorVolVal, layout.lblMonitorVolVal, layout.showMonitorControls);
 
     place(app.chkEcho, layout.chkEcho, layout.showSpeaker);
     place(app.chkAutostart, layout.chkAutostart, true);
@@ -2895,11 +2929,13 @@ void applyPopulatedDeviceSnapshot(AppState& app, nomi::DeviceRefreshSnapshot& sn
 
     std::wstring preferredOutId;
     std::wstring preferredLoopId;
+    std::wstring preferredMonitorId;
     std::wstring preferredBtMac;
 
     if (startEngine) {
         preferredOutId = app.config.outputDeviceId;
         preferredLoopId = app.config.loopbackDeviceId;
+        preferredMonitorId = app.config.monitorDeviceId;
         preferredBtMac = app.config.btMac;
     } else {
         int curOut = static_cast<int>(SendMessageW(app.cbOut, CB_GETCURSEL, 0, 0));
@@ -2917,6 +2953,13 @@ void applyPopulatedDeviceSnapshot(AppState& app, nomi::DeviceRefreshSnapshot& sn
             preferredLoopId = app.loopbacks[curLoop].id;
         } else {
             preferredLoopId = app.activeLoopbackId;
+        }
+
+        int curMon = static_cast<int>(SendMessageW(app.cbMonitorDev, CB_GETCURSEL, 0, 0));
+        if (curMon >= 0 && static_cast<size_t>(curMon) < app.loopbacks.size()) {
+            preferredMonitorId = app.loopbacks[curMon].id;
+        } else {
+            preferredMonitorId = app.activeMonitorDeviceId;
         }
 
         int curBt = static_cast<int>(SendMessageW(app.cbBt, CB_GETCURSEL, 0, 0));
@@ -2964,6 +3007,16 @@ void applyPopulatedDeviceSnapshot(AppState& app, nomi::DeviceRefreshSnapshot& sn
         SendMessageW(app.cbLoop, CB_SETCURSEL, selLoop, 0);
     }
 
+    // Monitor Output (Local Test) combo
+    SendMessageW(app.cbMonitorDev, CB_RESETCONTENT, 0, 0);
+    for (size_t i = 0; i < app.loopbacks.size(); ++i) {
+        SendMessageW(app.cbMonitorDev, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(app.loopbacks[i].name.c_str()));
+    }
+    int selMon = nomi::resolveLoopbackSelection(app.loopbacks, preferredMonitorId);
+    if (selMon >= 0) {
+        SendMessageW(app.cbMonitorDev, CB_SETCURSEL, selMon, 0);
+    }
+
     // Bluetooth devices combo with friendly disambiguated names (#63)
     SendMessageW(app.cbBt, CB_RESETCONTENT, 0, 0);
     auto btLabels = nomi::formatBluetoothDeviceLabels(app.btDevices);
@@ -2980,6 +3033,7 @@ void applyPopulatedDeviceSnapshot(AppState& app, nomi::DeviceRefreshSnapshot& sn
 
     std::wstring outId = (selOut >= 0) ? app.outputs[selOut].id : L"";
     std::wstring loopId = (selLoop >= 0) ? app.loopbacks[selLoop].id : L"";
+    std::wstring monId = (selMon >= 0) ? app.loopbacks[selMon].id : L"";
     uint64_t btAddr = (selBt >= 0) ? app.btDevices[selBt].btAddr : 0;
     std::wstring btMac = (selBt >= 0) ? app.btDevices[selBt].macStr : L"";
 
@@ -2990,8 +3044,10 @@ void applyPopulatedDeviceSnapshot(AppState& app, nomi::DeviceRefreshSnapshot& sn
         }
         app.activeOutputId = outId;
         app.activeLoopbackId = loopId;
+        app.activeMonitorDeviceId = monId;
         app.activeBtAddr = btAddr;
         app.activeBtMac = btMac;
+        app.engine.setMonitorDevice(monId);
         app.engine.start(outId, loopId);
         app.engineStarted = true;
     } else {
@@ -3007,6 +3063,10 @@ void applyPopulatedDeviceSnapshot(AppState& app, nomi::DeviceRefreshSnapshot& sn
         if (loopId != app.activeLoopbackId) {
             app.activeLoopbackId = loopId;
             app.engine.setLoopbackDevice(loopId);
+        }
+        if (monId != app.activeMonitorDeviceId) {
+            app.activeMonitorDeviceId = monId;
+            app.engine.setMonitorDevice(monId);
         }
     }
 
@@ -4348,6 +4408,21 @@ void createUiControls(HWND hwnd, AppState& app) {
     SendMessageW(app.slSpk, TBM_SETPOS, TRUE, spkPos);
     app.lblSpkVal = mkLabel(spkBuf);
 
+    // Local monitor output selector and independent monitor volume slider (0%..100%)
+    app.lblMonitorDev = mkLabel(nomi::tr(nomi::StrId::LblMonitorOutput));
+    app.cbMonitorDev = mkCombo(ID_COMBO_MONITOR);
+
+    int monPos = nomi::monitorGainToSliderPos(app.config.monitorGain);
+    app.config.monitorGain = nomi::monitorSliderPosToGain(monPos);
+    wchar_t monBuf[16]{};
+    swprintf_s(monBuf, L"%d%%", monPos);
+
+    app.lblMonitorVol = mkLabel(nomi::tr(nomi::StrId::LblMonitorVol));
+    app.slMonitorVol = mkSlider(ID_SLIDER_MONITOR);
+    SendMessageW(app.slMonitorVol, TBM_SETRANGE, TRUE, MAKELPARAM(nomi::kMonitorSliderMin, nomi::kMonitorSliderMax));
+    SendMessageW(app.slMonitorVol, TBM_SETPOS, TRUE, monPos);
+    app.lblMonitorVolVal = mkLabel(monBuf);
+
     // Checkboxes
     app.chkEcho = mkButton(ID_CHK_ECHO, nomi::tr(nomi::StrId::ChkEchoInterlock),
                            WS_CHILD | WS_VISIBLE | WS_GROUP | WS_TABSTOP | BS_AUTOCHECKBOX);
@@ -4496,9 +4571,8 @@ void applyLanguageChange(AppState& app, nomi::AppLanguage newLang) {
             SendMessageW(app.cbOut, CB_SETCURSEL, curOut, 0);
         }
     }
-    if (app.lblLoop) {
-        SetWindowTextW(app.lblLoop, nomi::loopDeviceLabel(app.currentLayout.showSpeaker));
-    }
+    setText(app.lblLoop, nomi::StrId::LblLoopbackSource);
+    setText(app.lblMonitorDev, nomi::StrId::LblMonitorOutput);
     setText(app.lblBufferPreset, nomi::StrId::LblBufferPreset);
     if (app.cbBufferPreset) {
         int curPreset = static_cast<int>(SendMessageW(app.cbBufferPreset, CB_GETCURSEL, 0, 0));
@@ -4530,6 +4604,7 @@ void applyLanguageChange(AppState& app, nomi::AppLanguage newLang) {
     }
     setText(app.lblMic, nomi::StrId::LblMicGain);
     setText(app.lblSpk, nomi::StrId::LblSpeakerVol);
+    setText(app.lblMonitorVol, nomi::StrId::LblMonitorVol);
     setText(app.chkEcho, nomi::StrId::ChkEchoInterlock);
     setText(app.chkAutostart, nomi::StrId::ChkAutostart);
     setText(app.chkMonitor, nomi::StrId::ChkLocalMonitor);
@@ -5369,6 +5444,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     break;
                 case ID_SLIDER_MIC:
                 case ID_SLIDER_SPK:
+                case ID_SLIDER_MONITOR:
                     return drawCustomTrackbar(*cd, *app);
                 default:
                     break;
@@ -5405,8 +5481,9 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             if (app->currentLayout.showMonitorAccent && ps.rcPaint.bottom > headerBottom) {
                 const int barX = scaleDpi(12, app->dpi);
                 const int barW = std::max(2, scaleDpi(2, app->dpi));
-                const int barTop = scaleDpi(app->currentLayout.cbLoop.y + 2, app->dpi);
-                const int barBottom = scaleDpi(app->currentLayout.cbLoop.y + nomi::kComboVisualHeight - 2, app->dpi);
+                const int barTop = scaleDpi(app->currentLayout.cbMonitorDev.y + 2, app->dpi);
+                const int barBottom =
+                    scaleDpi(app->currentLayout.slMonitorVol.y + app->currentLayout.slMonitorVol.h - 2, app->dpi);
                 RECT rAccent{barX, barTop, barX + barW, barBottom};
                 SetDCBrushColor(hdc, static_cast<COLORREF>(app->theme.accent));
                 FillRect(hdc, &rAccent, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
@@ -5539,6 +5616,8 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         } else if (src == app->slSpk) {
             handleGainSliderScroll(*app, app->slSpk, app->lblSpkVal, scrollCode, app->config.speakerGain,
                                    &nomi::NomiEngine::setSpeakerGain);
+        } else if (src == app->slMonitorVol) {
+            handleMonitorSliderScroll(*app, scrollCode);
         }
         return 0;
     }
@@ -5608,9 +5687,19 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     app->activeLoopbackId = app->loopbacks[sel].id;
                     app->config.loopbackDeviceId = app->loopbacks[sel].id;
                     app->engine.setLoopbackDevice(app->loopbacks[sel].id);
-                    if (isLocalMonitorChecked(*app)) {
-                        app->engine.setLocalMonitor(true, app->activeLoopbackId);
-                    }
+                    saveConfig(*app);
+                    syncUiFromStatus(*app, true);
+                }
+            }
+            break;
+
+        case ID_COMBO_MONITOR:
+            if (code == CBN_SELCHANGE) {
+                int sel = static_cast<int>(SendMessageW(app->cbMonitorDev, CB_GETCURSEL, 0, 0));
+                if (sel >= 0 && static_cast<size_t>(sel) < app->loopbacks.size()) {
+                    app->activeMonitorDeviceId = app->loopbacks[sel].id;
+                    app->config.monitorDeviceId = app->loopbacks[sel].id;
+                    app->engine.setMonitorDevice(app->activeMonitorDeviceId);
                     saveConfig(*app);
                     syncUiFromStatus(*app, true);
                 }
@@ -5779,7 +5868,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         case ID_CHK_MONITOR:
             if (code == BN_CLICKED) {
                 bool en = (SendMessageW(app->chkMonitor, BM_GETCHECK, 0, 0) == BST_CHECKED);
-                app->engine.setLocalMonitor(en, app->activeLoopbackId);
+                app->engine.setLocalMonitor(en, app->activeMonitorDeviceId);
                 applyAdaptiveLayout(*app);
                 syncUiFromStatus(*app, true);
             }

@@ -54,6 +54,25 @@ struct MicMeterSample {
     bool clipped = false;
 };
 
+inline float clampMonitorGain(float gain) noexcept {
+    if (!std::isfinite(gain)) {
+        return 0.0f;
+    }
+    return std::clamp(gain, 0.0f, 1.0f);
+}
+
+inline float scaleMonitorSampleFloat(float sample, float monitorGain) noexcept {
+    const float g = clampMonitorGain(monitorGain);
+    if (g <= 0.0f) {
+        return 0.0f;
+    }
+    return std::clamp(sample * g, -1.0f, 1.0f);
+}
+
+inline int16_t scaleMonitorSampleInt16(float sample, float monitorGain) noexcept {
+    return static_cast<int16_t>(scaleMonitorSampleFloat(sample, monitorGain) * 32767.0f);
+}
+
 inline float linearPeakToDbfs(float peak) noexcept {
     if (!std::isfinite(peak) || peak <= 0.0f) {
         return kMicMeterFloorDbfs;

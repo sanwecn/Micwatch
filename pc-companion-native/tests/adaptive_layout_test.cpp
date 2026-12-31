@@ -160,6 +160,13 @@ void verifyLayoutGeometry(nomi::ModePref mode, bool duplexActive,
         visible.push_back({"lblSpkVal", lo.lblSpkVal});
         visible.push_back({"chkEcho", lo.chkEcho});
     }
+    if (lo.showMonitorControls) {
+        visible.push_back({"lblMonitorDev", lo.lblMonitorDev});
+        visible.push_back({"cbMonitorDev", visualCombo(lo.cbMonitorDev)});
+        visible.push_back({"lblMonitorVol", lo.lblMonitorVol});
+        visible.push_back({"slMonitorVol", lo.slMonitorVol});
+        visible.push_back({"lblMonitorVolVal", lo.lblMonitorVolVal});
+    }
 
     for (const auto& item : visible) {
         assert(item.rect.w > 0 && item.rect.h > 0);
@@ -651,7 +658,7 @@ void testWifiKeyConfirmStateAndMismatchLayout() {
 }
 
 void testInlineMonitorLayoutAndLabels() {
-    // Non-duplex modes: compact when monitor unchecked, reveal lblLoop/cbLoop + accent when checked
+    // Non-duplex modes: cbLoop stays hidden; checking monitor reveals dedicated cbMonitorDev + slMonitorVol + accent
     for (nomi::ModePref m :
          {nomi::ModePref::Usb, nomi::ModePref::WifiMic, nomi::ModePref::Bluetooth, nomi::ModePref::Auto}) {
         const auto loOff = nomi::computeWindowLayout(m, false, nomi::SetupBannerState{}, false);
@@ -659,15 +666,17 @@ void testInlineMonitorLayoutAndLabels() {
 
         assert(!loOff.showSpeaker);
         assert(!loOff.showLoopDevice);
+        assert(!loOff.showMonitorControls);
         assert(!loOff.showMonitorAccent);
 
         assert(!loOn.showSpeaker);
         assert(!loOn.showSpeakerMeter);
-        assert(loOn.showLoopDevice);
+        assert(!loOn.showLoopDevice);
+        assert(loOn.showMonitorControls);
         assert(loOn.showMonitorAccent);
         assert(loOn.headerHeight == nomi::kHeaderHeightCompact);
-        assert(loOn.clientHeight == loOff.clientHeight + 34);
-        assert(std::wstring(nomi::loopDeviceLabel(loOn.showSpeaker)) == L"监听播放设备:");
+        assert(loOn.clientHeight == loOff.clientHeight + 60);
+        assert(loOn.slMonitorVol.y >= loOn.cbMonitorDev.y + nomi::kComboVisualHeight);
 
         verifyLayoutGeometry(m, false, nomi::SetupBannerState{}, false);
         verifyLayoutGeometry(m, false, nomi::SetupBannerState{}, true);
@@ -676,21 +685,23 @@ void testInlineMonitorLayoutAndLabels() {
         verifyLayoutGeometry(m, false, bannerBoth, true);
     }
 
-    // Duplex modes (Wi-Fi Necklace and duplex Auto): cbLoop always shown, no extra height jump, duplex label
+    // Duplex modes (Wi-Fi Duplex and duplex Auto): cbLoop always shown; checking monitor reveals separate monitor rows
     for (auto [m, duplex] : std::vector<std::pair<nomi::ModePref, bool>>{
              {nomi::ModePref::Wifi, false}, {nomi::ModePref::Wifi, true}, {nomi::ModePref::Auto, true}}) {
         const auto loOff = nomi::computeWindowLayout(m, duplex, nomi::SetupBannerState{}, false);
         const auto loOn = nomi::computeWindowLayout(m, duplex, nomi::SetupBannerState{}, true);
 
-        assert(loOff.showSpeaker && loOff.showLoopDevice && !loOff.showMonitorAccent);
-        assert(loOn.showSpeaker && loOn.showLoopDevice && !loOn.showMonitorAccent);
-        assert(loOn.clientHeight == loOff.clientHeight);
-        assert(std::wstring(nomi::loopDeviceLabel(loOn.showSpeaker)) == L"电脑内录源:");
+        assert(loOff.showSpeaker && loOff.showLoopDevice && !loOff.showMonitorControls && !loOff.showMonitorAccent);
+        assert(loOn.showSpeaker && loOn.showLoopDevice && loOn.showMonitorControls && loOn.showMonitorAccent);
+        assert(loOn.clientHeight == loOff.clientHeight + 60);
+        assert(loOn.cbMonitorDev.y > loOn.cbLoop.y);
+        assert(loOn.slMonitorVol.y >= loOn.cbMonitorDev.y + nomi::kComboVisualHeight);
 
+        verifyLayoutGeometry(m, duplex, nomi::SetupBannerState{}, false);
         verifyLayoutGeometry(m, duplex, nomi::SetupBannerState{}, true);
     }
 
-    std::printf("[PASS] Inline monitor device layout, accent state, and dynamic labels\n");
+    std::printf("[PASS] Dedicated monitor output & volume layout in USB and Wi-Fi Duplex modes\n");
 }
 
 void assertNoRawFooterCodes(const std::wstring& text) {

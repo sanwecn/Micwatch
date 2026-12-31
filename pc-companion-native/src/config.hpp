@@ -41,6 +41,11 @@ constexpr int kSpkSliderMax = 20;
 constexpr float kSpkGainMin = 0.2f;
 constexpr float kSpkGainMax = 2.0f;
 
+constexpr int kMonitorSliderMin = 0;
+constexpr int kMonitorSliderMax = 100;
+constexpr float kMonitorGainMin = 0.0f;
+constexpr float kMonitorGainMax = 1.0f;
+
 constexpr uint16_t kWifiPortMin = 1024;
 constexpr uint16_t kWifiPortMax = 65535;
 
@@ -65,6 +70,7 @@ struct AppConfig {
     AppLanguage language = AppLanguage::Auto;
     std::wstring outputDeviceId;
     std::wstring loopbackDeviceId;
+    std::wstring monitorDeviceId;
     std::wstring usbSerial;
     std::wstring btMac;
     std::wstring wifiManualIp;
@@ -72,6 +78,7 @@ struct AppConfig {
     std::wstring wifiBindIp;
     float micGain = 1.0f;
     float speakerGain = 1.0f;
+    float monitorGain = 1.0f;
     NoiseSuppressionMode noiseSuppression = NoiseSuppressionMode::Off;
     bool noiseGate = false;
     bool echoInterlock = true;
@@ -292,9 +299,27 @@ inline int speakerGainToSliderPos(float gain) {
     return detail::gainToSliderPos(gain, kSpkGainMin, kSpkGainMax, kSpkSliderMin, kSpkSliderMax);
 }
 
+inline int monitorGainToSliderPos(float gain) {
+    if (!std::isfinite(gain)) return kMonitorSliderMax;
+    float clamped = std::clamp(gain, kMonitorGainMin, kMonitorGainMax);
+    return std::clamp(static_cast<int>(std::lround(clamped * 100.0f)), kMonitorSliderMin, kMonitorSliderMax);
+}
+
+inline float monitorSliderPosToGain(int pos) {
+    int clamped = std::clamp(pos, kMonitorSliderMin, kMonitorSliderMax);
+    return static_cast<float>(clamped) / 100.0f;
+}
+
 inline std::wstring formatGainValue(float gain) {
     wchar_t buf[32]{};
     std::swprintf(buf, std::size(buf), L"%.1f", gain);
+    return std::wstring(buf);
+}
+
+inline std::wstring formatMonitorGainValue(float gain) {
+    wchar_t buf[32]{};
+    float clamped = std::isfinite(gain) ? std::clamp(gain, kMonitorGainMin, kMonitorGainMax) : kMonitorGainMax;
+    std::swprintf(buf, std::size(buf), L"%.2f", clamped);
     return std::wstring(buf);
 }
 
@@ -818,6 +843,7 @@ inline std::wstring serializeAppConfigIni(const AppConfig& cfg) {
     appendLine(L"language", appLanguageToString(cfg.language));
     appendLine(L"output_device_id", cfg.outputDeviceId);
     appendLine(L"loopback_device_id", cfg.loopbackDeviceId);
+    appendLine(L"monitor_device_id", cfg.monitorDeviceId);
     appendLine(L"usb_serial", cfg.usbSerial);
     appendLine(L"bt_mac", cfg.btMac);
     appendLine(L"wifi_manual_ip", cfg.wifiManualIp);
@@ -825,6 +851,7 @@ inline std::wstring serializeAppConfigIni(const AppConfig& cfg) {
     appendLine(L"wifi_bind_ip", cfg.wifiBindIp);
     appendLine(L"mic_gain", formatGainValue(std::clamp(cfg.micGain, kMicGainMin, kMicGainMax)));
     appendLine(L"speaker_gain", formatGainValue(std::clamp(cfg.speakerGain, kSpkGainMin, kSpkGainMax)));
+    appendLine(L"monitor_gain", formatMonitorGainValue(cfg.monitorGain));
     appendLine(L"noise_suppression", noiseSuppressionModeToString(cfg.noiseSuppression));
     appendLine(L"noise_gate", (cfg.noiseSuppression == NoiseSuppressionMode::LegacyGate) ? L"1" : L"0");
     appendLine(L"echo_interlock", cfg.echoInterlock ? L"1" : L"0");
@@ -898,6 +925,8 @@ inline AppConfig parseAppConfigIni(const std::wstring& content) {
             cfg.outputDeviceId = val;
         } else if (detail::equalsInsensitive(key, L"loopback_device_id")) {
             cfg.loopbackDeviceId = val;
+        } else if (detail::equalsInsensitive(key, L"monitor_device_id")) {
+            cfg.monitorDeviceId = val;
         } else if (detail::equalsInsensitive(key, L"usb_serial")) {
             cfg.usbSerial = val;
         } else if (detail::equalsInsensitive(key, L"bt_mac")) {
@@ -912,6 +941,8 @@ inline AppConfig parseAppConfigIni(const std::wstring& content) {
             cfg.micGain = parseFloatClamped(val, 1.0f, kMicGainMin, kMicGainMax);
         } else if (detail::equalsInsensitive(key, L"speaker_gain")) {
             cfg.speakerGain = parseFloatClamped(val, 1.0f, kSpkGainMin, kSpkGainMax);
+        } else if (detail::equalsInsensitive(key, L"monitor_gain")) {
+            cfg.monitorGain = parseFloatClamped(val, 1.0f, kMonitorGainMin, kMonitorGainMax);
         } else if (detail::equalsInsensitive(key, L"noise_suppression")) {
             hasNoiseSuppressionKey = true;
             cfg.noiseSuppression = parseNoiseSuppressionMode(val);

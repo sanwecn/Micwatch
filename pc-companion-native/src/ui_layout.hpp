@@ -78,6 +78,7 @@ struct WindowLayout {
     bool showSpeaker = false;
     bool showSpeakerMeter = false;
     bool showLoopDevice = false;
+    bool showMonitorControls = false;
     bool showMonitorAccent = false;
     bool showSensorPanel = false;
     bool showTelemetry = false;
@@ -168,6 +169,13 @@ struct WindowLayout {
     UiRect slSpk;
     UiRect lblSpkVal;
 
+    UiRect lblMonitorDev;
+    UiRect cbMonitorDev;
+
+    UiRect lblMonitorVol;
+    UiRect slMonitorVol;
+    UiRect lblMonitorVolVal;
+
     UiRect chkEcho;
     UiRect chkAutostart;
     UiRect chkMonitor;
@@ -202,8 +210,8 @@ inline bool shouldShowSpeakerControls(ModePref mode, bool duplexActive) {
     return mode == ModePref::Wifi || (mode == ModePref::Auto && duplexActive);
 }
 
-inline bool shouldShowLoopDeviceRow(ModePref mode, bool duplexActive, bool localMonitorEnabled) {
-    return shouldShowSpeakerControls(mode, duplexActive) || localMonitorEnabled;
+inline bool shouldShowLoopDeviceRow(ModePref mode, bool duplexActive, bool /*localMonitorEnabled*/ = false) {
+    return shouldShowSpeakerControls(mode, duplexActive);
 }
 
 inline const wchar_t* loopDeviceLabel(bool showSpeaker, ResolvedLanguage lang = getActiveLanguage()) {
@@ -274,7 +282,8 @@ computeWindowLayout(ModePref mode, bool duplexActive, const SetupBannerState& ba
     lo.showSpeaker = shouldShowSpeakerControls(mode, duplexActive);
     lo.showSpeakerMeter = lo.showSpeaker;
     lo.showLoopDevice = shouldShowLoopDeviceRow(mode, duplexActive, localMonitorEnabled);
-    lo.showMonitorAccent = !lo.showSpeaker && localMonitorEnabled;
+    lo.showMonitorControls = localMonitorEnabled;
+    lo.showMonitorAccent = lo.showMonitorControls;
     lo.headerHeight = lo.showSpeakerMeter ? kHeaderHeightDuplex : kHeaderHeightCompact;
     lo.clientWidth = kClientWidth;
     lo.sensorPanel = sensorPanel;
@@ -461,6 +470,17 @@ computeWindowLayout(ModePref mode, bool duplexActive, const SetupBannerState& ba
         lo.lblSpk = {18, y + 4, 96, 20};
         lo.slSpk = {118, y, 285, 26};
         lo.lblSpkVal = {410, y + 4, 56, 20};
+        y += 30;
+    }
+
+    if (lo.showMonitorControls) {
+        lo.lblMonitorDev = {18, y + 4, 96, 20};
+        lo.cbMonitorDev = {118, y, 348, 240};
+        y += 30;
+
+        lo.lblMonitorVol = {18, y + 4, 96, 20};
+        lo.slMonitorVol = {118, y, 285, 26};
+        lo.lblMonitorVolVal = {410, y + 4, 56, 20};
         y += 30;
     }
 
