@@ -23,6 +23,7 @@ public class WatchStringsTest {
         try {
             testPrefParsingAndCycle();
             testLocaleResolution();
+            testShortKeyId();
             testDualLanguageStringsAndZeroCjkInEnglish();
             System.out.println("WatchStringsTest: all " + TestSupport.passedCount() + " assertions passed.");
         } finally {
@@ -80,6 +81,15 @@ public class WatchStringsTest {
         TestSupport.assertEquals("activeLang follows EN locale", WatchStrings.Lang.EN, WatchStrings.getActiveLang());
         TestSupport.assertEquals("auto EN chip label", "Lang: Auto (EN)",
                 WatchStrings.langChipLabel(WatchStrings.LangPref.AUTO));
+    }
+
+    private static void testShortKeyId() {
+        TestSupport.assertEquals("null -> empty", "", WatchStrings.shortKeyId(null));
+        TestSupport.assertEquals("empty -> empty", "", WatchStrings.shortKeyId(""));
+        TestSupport.assertEquals("short -> unchanged", "AB12", WatchStrings.shortKeyId("AB12"));
+        TestSupport.assertEquals("exact 8 chars -> unchanged", "630DCD29", WatchStrings.shortKeyId("630DCD29"));
+        TestSupport.assertEquals("longer than 8 chars -> truncated to 8", "630DCD29",
+                WatchStrings.shortKeyId("630DCD29AABBCCDD"));
     }
 
     private static void testDualLanguageStringsAndZeroCjkInEnglish() {
