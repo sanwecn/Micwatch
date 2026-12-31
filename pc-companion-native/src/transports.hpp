@@ -830,9 +830,6 @@ public:
         out.bufferPreset = st.bufferPreset;
         out.expectedDisconnect = true;
         out.liveSnapshot = true;
-        out.overflowDrops = st.overflowDrops;
-        out.underruns = st.underruns;
-        out.dropouts = st.dropouts;
         out.batteryEnd = st.battery;
         const NoiseSuppressionMode ns = noiseSuppression_.load(std::memory_order_acquire);
         out.noiseSuppression = ns;
@@ -847,6 +844,11 @@ public:
             std::lock_guard<std::mutex> lk(telemetryMtx_);
             if (sessionTelemetryActive_) {
                 ULONGLONG now = GetTickCount64();
+                const auto totals = audio_.dropoutTotals();
+                const auto drops = sessionDrops_.sample(totals.overflowDrops, totals.underruns);
+                out.overflowDrops = drops.overflowDrops;
+                out.underruns = drops.underruns;
+                out.dropouts = drops.total();
                 out.durationSec =
                     (now >= sessionStartMs_) ? static_cast<uint32_t>((now - sessionStartMs_) / 1000ULL) : 0u;
                 out.batteryStart = sessionBatteryStart_;
@@ -4640,6 +4642,8 @@ private:
         if (sessionGen <= sessionTelemetryHighWaterGen_) {
             return;
         }
+        const auto totals = audio_.dropoutTotals();
+        sessionDrops_.reset(totals.overflowDrops, totals.underruns);
         sessionTelemetryActive_ = true;
         sessionTelemetryGen_ = sessionGen;
         sessionTelemetryHighWaterGen_ = sessionGen;
@@ -4726,12 +4730,13 @@ private:
             summary.watchTelemetryReceived = sessionWatchTelemetryReceived_;
             summary.watch = sessionLatestWatchTelemetry_;
             diagSince = sessionDiagStartSeq_;
+            const auto totals = audio_.dropoutTotals();
+            const auto drops = sessionDrops_.sample(totals.overflowDrops, totals.underruns);
+            summary.overflowDrops = drops.overflowDrops;
+            summary.underruns = drops.underruns;
+            summary.dropouts = drops.total();
             cb = telemetrySessionCb_;
         }
-        DropoutStats dropStats = audio_.sampleDropoutStats(GetTickCount64());
-        summary.overflowDrops = dropStats.overflowDrops;
-        summary.underruns = dropStats.underruns;
-        summary.dropouts = dropStats.total();
         summary.pcErrorCounts = aggregateDiagErrorCodes(diag_.snapshot(), diagSince);
 
         if (cb && (summary.durationSec >= 5u || !expectedDisconnect || !summary.pcErrorCounts.empty())) {
@@ -4744,6 +4749,7 @@ private:
 
     std::mutex telemetryMtx_;
     std::function<void(const TelemetrySessionSummary&)> telemetrySessionCb_;
+    SessionDropoutTracker sessionDrops_;
     bool sessionTelemetryActive_ = false;
     uint64_t sessionTelemetryGen_ = 0ULL;
     uint64_t sessionTelemetryHighWaterGen_ = 0ULL;

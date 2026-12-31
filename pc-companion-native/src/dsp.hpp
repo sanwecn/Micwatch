@@ -338,6 +338,28 @@ struct DropoutStats {
     uint32_t total() const { return overflowDrops + underruns; }
 };
 
+// The hardware counters never reset. Unsigned subtraction also handles a
+// counter wrapping during a session and does not depend on UI polling.
+class SessionDropoutTracker {
+public:
+    void reset(uint32_t overflows, uint32_t underruns) {
+        baseline_ = {overflows, underruns};
+        current_ = {};
+    }
+
+    DropoutStats sample(uint32_t overflows, uint32_t underruns) {
+        current_ = {overflows - baseline_.overflowDrops, underruns - baseline_.underruns};
+        return current_;
+    }
+
+    uint32_t sessionOverflows() const { return current_.overflowDrops; }
+    uint32_t sessionUnderruns() const { return current_.underruns; }
+
+private:
+    DropoutStats baseline_{};
+    DropoutStats current_{};
+};
+
 /**
  * Allocation-free rolling window tracker for audio dropout telemetry.
  * Aggregates monotonic overflow and underrun counters into 1-second buckets

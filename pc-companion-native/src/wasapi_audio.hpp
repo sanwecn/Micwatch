@@ -594,6 +594,8 @@ public:
         return false;
     }
 
+    DropoutStats dropoutTotals() const { return {ring_.overflowDrops(), resampler_.underruns()}; }
+
     void resetDropoutStats() {
         std::lock_guard<std::mutex> lk(telemetryMtx_);
         dropoutTracker_.reset(ring_.overflowDrops(), resampler_.underruns());

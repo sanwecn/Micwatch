@@ -723,6 +723,72 @@ void testRingBufferConcurrentClearPushAndPull() {
     std::printf("[PASS] dsp.hpp AudioRingBuffer concurrent push/clear/pull stress (48kHz & 16kHz)\n");
 }
 
+void testSessionDropoutTrackerAcrossLongTrayHide() {
+    AudioRingBuffer rb;
+    DriftResampler resampler;
+    RollingDropoutTracker rolling;
+    nomi::SessionDropoutTracker session;
+
+    // Seed baseline (simulates prior session activity before reset)
+    std::vector<float> frame(480, 0.25f);
+    std::vector<float> out(480, 0.0f);
+    constexpr size_t kMaxLat = 2880;
+    for (int i = 0; i < 7; ++i) {
+        rb.push(frame.data(), frame.size(), kMaxLat);
+    }
+    assert(rb.overflowDrops() == 1u);
+
+    // Session start resets both trackers to current monotonic totals
+    rolling.reset(rb.overflowDrops(), resampler.underruns());
+    session.reset(rb.overflowDrops(), resampler.underruns());
+    DropoutStats initRoll = rolling.update(1000ULL, rb.overflowDrops(), resampler.underruns());
+    DropoutStats initSess = session.sample(rb.overflowDrops(), resampler.underruns());
+    assert(initRoll.total() == 0u && initSess.total() == 0u);
+
+    // Generate 3 overflows and 2 underruns during a 45s minimized-to-tray gap (no UI polling)
+    for (int ov = 0; ov < 3; ++ov) {
+        for (int i = 0; i < 7; ++i) {
+            rb.push(frame.data(), frame.size(), kMaxLat);
+        }
+    }
+    rb.clear();
+    resampler.reset();
+    for (int und = 0; und < 2; ++und) {
+        rb.push(frame.data(), frame.size(), kMaxLat);
+        rb.push(frame.data(), frame.size(), kMaxLat);
+        resampler.pull(rb, out.data(), out.size(), 48000u, 48000u, 14.0f, true);
+        resampler.pull(rb, out.data(), out.size(), 48000u, 48000u, 14.0f, true);
+    }
+    const uint32_t expectedOvf = rb.overflowDrops() - 1u;
+    const uint32_t expectedUnd = resampler.underruns();
+    assert(expectedOvf >= 3u && expectedUnd == 2u);
+
+    // After 45s gap without UI polling: RollingDropoutTracker clears to 0 (30s UI badge),
+    // while SessionDropoutTracker preserves exact cumulative session totals.
+    DropoutStats afterGapRoll = rolling.update(46000ULL, rb.overflowDrops(), resampler.underruns());
+    assert(afterGapRoll.overflowDrops == 0u && afterGapRoll.underruns == 0u && afterGapRoll.total() == 0u);
+
+    DropoutStats afterGapSess = session.sample(rb.overflowDrops(), resampler.underruns());
+    assert(afterGapSess.overflowDrops == expectedOvf);
+    assert(afterGapSess.underruns == expectedUnd);
+    assert(afterGapSess.total() == expectedOvf + expectedUnd);
+
+    // Another 35s gap with additional simulated totals still accumulates monotonically
+    DropoutStats laterSess = session.sample(rb.overflowDrops() + 7u, resampler.underruns() + 4u);
+    assert(laterSess.overflowDrops == expectedOvf + 7u);
+    assert(laterSess.underruns == expectedUnd + 4u);
+    assert(laterSess.total() == expectedOvf + expectedUnd + 11u);
+    assert(session.sessionOverflows() == expectedOvf + 7u);
+    assert(session.sessionUnderruns() == expectedUnd + 4u);
+
+    // Reset on disconnect clears cumulative baseline for next session
+    session.reset(rb.overflowDrops() + 7u, resampler.underruns() + 4u);
+    DropoutStats nextSess = session.sample(rb.overflowDrops() + 7u, resampler.underruns() + 4u);
+    assert(nextSess.overflowDrops == 0u && nextSess.underruns == 0u && nextSess.total() == 0u);
+
+    std::printf("[PASS] dsp.hpp SessionDropoutTracker cumulative totals preserved across 35s+/45s+ tray gaps\n");
+}
+
 } // namespace
 
 int main() {
@@ -734,6 +800,10 @@ int main() {
     testRingBufferOverflowDropCounting();
     testDriftResamplerUnderrunAndSuppression();
     testRollingDropoutTracker();
+    testSessionDropoutTrackerAcrossLongTrayHide();
+    nomi::SessionDropoutTracker wrapped;
+    wrapped.reset(UINT32_MAX, UINT32_MAX - 1);
+    assert(wrapped.sample(1, 0).total() == 4);
     testRingBufferWrapAroundAndZeroCountPush();
     testDriftResamplerUnderrunFadeOut();
     testAntiAliasDownsamplerChunkedEquivalence();
