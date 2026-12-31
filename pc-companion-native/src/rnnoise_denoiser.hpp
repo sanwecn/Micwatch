@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <numeric>
 
 namespace nomi {
 
@@ -100,12 +101,11 @@ public:
         levels_[next_] = level;
         next_ = (next_ + 1) % kFrames;
         filled_ = std::min(kFrames, filled_ + 1);
-        float mean = 0.0f;
-        for (float db : levels_) mean += db;
-        mean /= kFrames;
-        float variance = 0.0f;
-        for (float db : levels_) variance += (db - mean) * (db - mean);
-        variance /= kFrames;
+        const float mean = std::accumulate(levels_, levels_ + kFrames, 0.0f) / kFrames;
+        const float variance =
+            std::accumulate(levels_, levels_ + kFrames, 0.0f,
+                            [mean](float sum, float db) { return sum + (db - mean) * (db - mean); }) /
+            kFrames;
 
         // Protect sustained vowels even when the neural VAD misses them.
         // Conversely, band-limited broadband noise sometimes pins VAD near
