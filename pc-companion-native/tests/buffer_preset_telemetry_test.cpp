@@ -3,10 +3,12 @@
 #include "../src/config.hpp"
 #include "../src/dsp.hpp"
 
+#include <atomic>
 #include <cassert>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -543,6 +545,168 @@ void testDesktopRenderReserve() {
     std::printf("[PASS] Desktop render priming, delayed pairs and coalesced callbacks\n");
 }
 
+void testRingBufferClearAndOverflowBetweenSnapshotAndCommit() {
+    struct Case {
+        uint32_t srcRate;
+        size_t frameSamples;
+        size_t consumedSamples;
+        size_t maxLatencySamples;
+        float targetMs;
+    };
+    const Case cases[] = {
+        {48000u, 480u, 480u, 2880u, 14.0f},
+        {16000u, 320u, 160u, 1920u, 25.0f},
+    };
+
+    for (const Case& c : cases) {
+        // 1. Producer clear() lands between consumer readSnapshot() and commitRead()
+        {
+            AudioRingBuffer rb;
+            std::vector<float> stale(c.frameSamples * 2, -0.75f);
+            std::vector<float> fresh(c.frameSamples * 2, 0.50f);
+            rb.push(stale.data(), stale.size(), c.maxLatencySamples);
+            assert(rb.available() == stale.size());
+
+            const AudioRingBuffer::ReadSnapshot snap = rb.readSnapshot();
+            assert(snap.available == stale.size());
+
+            rb.clear();
+            assert(rb.available() == 0u);
+
+            rb.commitRead(snap.readPos + c.consumedSamples);
+            assert(rb.available() == 0u);
+            assert(rb.overflowDrops() == 0u);
+
+            rb.push(fresh.data(), fresh.size(), c.maxLatencySamples);
+            assert(rb.available() == fresh.size());
+            assert(rb.overflowDrops() == 0u);
+
+            DriftResampler rs;
+            std::vector<float> out(480, 0.0f);
+            rs.pull(rb, out.data(), out.size(), c.srcRate, 48000u, c.targetMs, true);
+            assert(rb.available() < c.maxLatencySamples);
+            for (float s : out) {
+                assert(s >= -1e-4f && s <= 0.55f);
+            }
+        }
+
+        // 2. Producer clear() followed by fresh push() lands between readSnapshot() and commitRead()
+        {
+            AudioRingBuffer rb;
+            std::vector<float> stale(c.frameSamples * 2, -0.75f);
+            std::vector<float> fresh(c.frameSamples, 0.60f);
+            rb.push(stale.data(), stale.size(), c.maxLatencySamples);
+
+            const AudioRingBuffer::ReadSnapshot snap = rb.readSnapshot();
+            rb.clear();
+            rb.push(fresh.data(), fresh.size(), c.maxLatencySamples);
+            assert(rb.available() == fresh.size());
+
+            rb.commitRead(snap.readPos + c.consumedSamples);
+            assert(rb.available() == fresh.size());
+            assert(rb.overflowDrops() == 0u);
+            for (size_t i = 0; i < fresh.size(); ++i) {
+                assert(std::fabs(rb.peekAt(i) - 0.60f) < 1e-6f);
+            }
+        }
+
+        // 3. Producer overflow drop lands between readSnapshot() and commitRead()
+        {
+            AudioRingBuffer rb;
+            std::vector<float> stale(c.frameSamples, -0.50f);
+            std::vector<float> fresh(c.frameSamples, 0.40f);
+            while (rb.available() + c.frameSamples <= c.maxLatencySamples) {
+                rb.push(stale.data(), stale.size(), c.maxLatencySamples);
+            }
+            assert(rb.available() == c.maxLatencySamples);
+            assert(rb.overflowDrops() == 0u);
+
+            const AudioRingBuffer::ReadSnapshot snap = rb.readSnapshot();
+            rb.push(fresh.data(), fresh.size(), c.maxLatencySamples);
+            assert(rb.overflowDrops() == 1u);
+            assert(rb.available() == c.maxLatencySamples / 2);
+
+            rb.commitRead(snap.readPos + c.consumedSamples);
+            assert(rb.available() == c.maxLatencySamples / 2);
+            assert(rb.overflowDrops() == 1u);
+            assert(std::fabs(rb.peekAt(rb.available() - 1) - 0.40f) < 1e-6f);
+        }
+    }
+
+    std::printf("[PASS] dsp.hpp AudioRingBuffer deterministic mid-pull clear and overflow (48kHz & 16kHz)\n");
+}
+
+void testRingBufferConcurrentClearPushAndPull() {
+    struct StressCase {
+        uint32_t srcRate;
+        size_t frameSamples;
+        size_t maxLatencySamples;
+        float targetMs;
+    };
+    const StressCase cases[] = {
+        {48000u, 480u, 2880u, 14.0f},
+        {16000u, 320u, 1920u, 25.0f},
+    };
+
+    for (const StressCase& c : cases) {
+        AudioRingBuffer rb;
+        DriftResampler rs;
+        std::atomic<bool> stop{false};
+        std::atomic<uint32_t> wrapViolations{0};
+        std::atomic<uint32_t> badSamples{0};
+        std::atomic<uint32_t> pullsCompleted{0};
+
+        std::thread consumer([&]() {
+            std::vector<float> out(480, 0.0f);
+            while (!stop.load(std::memory_order_acquire) || pullsCompleted.load(std::memory_order_relaxed) < 200u) {
+                float bufMs = rs.pull(rb, out.data(), out.size(), c.srcRate, 48000u, c.targetMs, false);
+                size_t avail = rb.available();
+                if (avail > c.maxLatencySamples || !std::isfinite(bufMs) || bufMs < 0.0f ||
+                    bufMs > static_cast<float>(c.maxLatencySamples * 1000.0 / c.srcRate) + 1.0f) {
+                    wrapViolations.fetch_add(1, std::memory_order_relaxed);
+                }
+                for (float s : out) {
+                    if (!std::isfinite(s) || std::fabs(s) > 1.05f) {
+                        badSamples.fetch_add(1, std::memory_order_relaxed);
+                        break;
+                    }
+                }
+                pullsCompleted.fetch_add(1, std::memory_order_relaxed);
+                if (stop.load(std::memory_order_acquire)) {
+                    break;
+                }
+            }
+        });
+
+        std::vector<float> frame(c.frameSamples, 0.25f);
+        for (int iter = 0; iter < 4000; ++iter) {
+            float val = (iter % 2 == 0) ? 0.25f : -0.25f;
+            std::fill(frame.begin(), frame.end(), val);
+            rb.push(frame.data(), frame.size(), c.maxLatencySamples);
+            if ((iter % 17) == 0) {
+                rb.clear();
+            } else if ((iter % 31) == 0) {
+                // Burst to exercise concurrent overflow drops
+                for (int b = 0; b < 8; ++b) {
+                    rb.push(frame.data(), frame.size(), c.maxLatencySamples);
+                }
+            }
+            if ((iter % 64) == 0) {
+                std::this_thread::yield();
+            }
+        }
+
+        stop.store(true, std::memory_order_release);
+        consumer.join();
+
+        assert(wrapViolations.load() == 0u);
+        assert(badSamples.load() == 0u);
+        assert(rb.available() <= c.maxLatencySamples);
+    }
+
+    std::printf("[PASS] dsp.hpp AudioRingBuffer concurrent push/clear/pull stress (48kHz & 16kHz)\n");
+}
+
 } // namespace
 
 int main() {
@@ -558,6 +722,8 @@ int main() {
     testDriftResamplerUnderrunFadeOut();
     testAntiAliasDownsamplerChunkedEquivalence();
     testEffectiveTargetBufferFor20msUsbPackets();
+    testRingBufferClearAndOverflowBetweenSnapshotAndCommit();
+    testRingBufferConcurrentClearPushAndPull();
 
     std::printf("ALL BUFFER PRESET & DROPOUT TELEMETRY TESTS PASSED\n");
     return 0;
