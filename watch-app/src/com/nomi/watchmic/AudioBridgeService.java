@@ -2212,10 +2212,9 @@ public class AudioBridgeService extends Service {
             closeQuietly(sockRef);
             interruptAndJoinQuietly(ctrlReader, CTRL_READER_JOIN_TIMEOUT_MS);
             stopAndReleaseRecorder(recorder);
-            boolean ownsSharedSessionState = isUsbSessionTokenActive(sessionToken)
-                    || (!isSessionActive(gen) && usbSessionAlive == null);
-            if (ownsSharedSessionState) {
-                desktop.updateFocus(false);
+            // Each session owns its focus request. Only the live session owns the meter.
+            desktop.updateFocus(false);
+            if (isSessionActive(gen) && isUsbSessionTokenActive(sessionToken)) {
                 notifyLevel(0f);
             }
             if (sessionToken != NO_USB_SESSION_TOKEN) {
