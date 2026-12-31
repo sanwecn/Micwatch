@@ -19,6 +19,7 @@ import android.os.Process;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.PipedInputStream;
 import java.io.PipedOutputStream;
 import java.lang.reflect.Method;
@@ -31,6 +32,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 
 /**
@@ -132,6 +134,8 @@ public class AudioBridgeServiceTeardownTest {
         testTrackedAudioRecordStopUnblocksCaptureInStreamAndWifi();
         testMainThreadStopAndDestroyCloseImmediatelyWithoutCrossSessionRace();
         testUsbPeerPreemptionStopsRecorderAndBoundsJoin();
+        testUsbPreemptionDelayedCtrlEofSkipsReopenAndPreservesNewSessionState();
+        testUsbPreemptionInterruptsRetrySleepsAndBlocksStaleRecorderOverwrite();
         testOnDestroyUnregistersSensorsAndTerminatesSensorHandlerThread();
         testAcousticSweepStopThreadDetachmentAndFlags();
         System.out.println("ALL TESTS PASSED");
@@ -1129,6 +1133,268 @@ public class AudioBridgeServiceTeardownTest {
         } finally {
             try { peer1ToWatch.close(); } catch (IOException ignored) {}
             try { peer2ToWatch.close(); } catch (IOException ignored) {}
+            service.onDestroy();
+            ((ExecutorService) TestSupport.getField(service, "controlExecutor")).awaitTermination(5, TimeUnit.SECONDS);
+        }
+    }
+
+    private static void testUsbPreemptionDelayedCtrlEofSkipsReopenAndPreservesNewSessionState() throws Exception {
+        BlockingAudioRecord firstRecorder = new BlockingAudioRecord();
+        CountDownLatch secondPositiveLevel = new CountDownLatch(1);
+        AtomicBoolean secondSessionActive = new AtomicBoolean(false);
+        AudioRecord secondRecorder = new AudioRecord(MediaRecorder.AudioSource.MIC, AudioRecord.STATE_INITIALIZED) {
+            private volatile boolean stopped = false;
+
+            @Override
+            public void stop() {
+                stopped = true;
+            }
+
+            @Override
+            public int read(short[] audioData, int offsetInShorts, int sizeInShorts) {
+                if (stopped) {
+                    return 0;
+                }
+                for (int i = 0; i < sizeInShorts; i++) {
+                    audioData[offsetInShorts + i] = (short) ((i & 1) == 0 ? 12000 : -12000);
+                }
+                secondSessionActive.set(true);
+                try {
+                    Thread.sleep(10);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    return 0;
+                }
+                return sizeInShorts;
+            }
+        };
+
+        AtomicInteger recorderIdx = new AtomicInteger(0);
+        AtomicInteger reopenCalls = new AtomicInteger(0);
+        AtomicInteger initFailures = new AtomicInteger(0);
+        AtomicReference<Float> lastLevel = new AtomicReference<>(0f);
+        AtomicInteger zeroLevelsAfterSecondSession = new AtomicInteger(0);
+        LocalServerSocket usbServer = new LocalServerSocket(Protocol.USB_SOCKET_NAME);
+
+        AudioBridgeService service = new AudioBridgeService() {
+            @Override
+            LocalServerSocket createUsbServerSocket(String name) {
+                return usbServer;
+            }
+
+            @Override
+            AudioRecord createAudioRecordWithRetry(int sampleRate, int frameBytes, int gen, AtomicBoolean sessionAlive) {
+                int idx = recorderIdx.getAndIncrement();
+                if (idx == 0) {
+                    return firstRecorder;
+                }
+                if (idx == 1) {
+                    return secondRecorder;
+                }
+                return null;
+            }
+
+            @Override
+            AudioRecord reopenDesktopRecorder(
+                    int sampleRate, int frameBytes, int frameMs, int gen,
+                    AtomicBoolean sessionAlive, long sessionToken) {
+                reopenCalls.incrementAndGet();
+                return super.reopenDesktopRecorder(sampleRate, frameBytes, frameMs, gen, sessionAlive, sessionToken);
+            }
+        };
+
+        AudioManager audioManager = ServiceTestSupport.wireAudioManager(service);
+        service.setCallback(new AudioBridgeService.BridgeCallback() {
+            @Override
+            public void onConnectionChanged(boolean connected) {}
+
+            @Override
+            public void onAudioLevel(float level) {
+                lastLevel.set(level);
+                if (secondSessionActive.get()) {
+                    if (level > 0f) {
+                        secondPositiveLevel.countDown();
+                    } else if (secondPositiveLevel.getCount() == 0) {
+                        zeroLevelsAfterSecondSession.incrementAndGet();
+                    }
+                }
+            }
+
+            @Override
+            public void onMuteChanged(boolean muted) {}
+
+            @Override
+            public void onBridgeError(BridgeError error, boolean recoverable) {
+                if (error == BridgeError.AUDIO_INIT_FAILED) {
+                    initFailures.incrementAndGet();
+                }
+            }
+        });
+
+        CountDownLatch releasePeer1CtrlEof = new CountDownLatch(1);
+        InputStream delayedPeer1In = new InputStream() {
+            @Override
+            public int read() {
+                awaitRelease();
+                return -1;
+            }
+
+            @Override
+            public int read(byte[] b, int off, int len) {
+                awaitRelease();
+                return -1;
+            }
+
+            private void awaitRelease() {
+                while (releasePeer1CtrlEof.getCount() > 0) {
+                    try {
+                        releasePeer1CtrlEof.await();
+                    } catch (InterruptedException ignored) {
+                        // Simulate delayed NomiCtrlRead EOF past stopActiveAudioRecord and join timeout
+                    }
+                }
+            }
+        };
+
+        LocalSocket peer1Sock = new LocalSocket(
+                new Credentials(201, Process.SHELL_UID, Process.SHELL_UID),
+                delayedPeer1In,
+                new ByteArrayOutputStream());
+
+        PipedOutputStream peer2ToWatch = new PipedOutputStream();
+        PipedInputStream watch2In = new PipedInputStream(peer2ToWatch, 4096);
+        LocalSocket peer2Sock = new LocalSocket(
+                new Credentials(202, Process.SHELL_UID, Process.SHELL_UID),
+                watch2In,
+                new ByteArrayOutputStream());
+
+        try {
+            service.startMode(Mode.USB);
+            usbServer.enqueueClientForTest(peer1Sock);
+            TestSupport.assertTrue("First USB peer should enter blocking AudioRecord.read",
+                    firstRecorder.readEntered.await(2, TimeUnit.SECONDS));
+            Thread firstSessionThread = (Thread) TestSupport.getField(service, "usbSessionThread");
+            TestSupport.assertTrue("First USB session should hold audio focus", audioManager.activeRequest != null);
+
+            // Preempt peer1 while NomiCtrlRead has NOT yet observed EOF
+            usbServer.enqueueClientForTest(peer2Sock);
+            TestSupport.assertTrue("Second USB peer should emit positive audio levels",
+                    secondPositiveLevel.await(2, TimeUnit.SECONDS));
+
+            TestSupport.assertEquals("Preempted USB session must skip reopenDesktopRecorder",
+                    0, reopenCalls.get());
+            TestSupport.assertEquals("Replacement USB session must not hit AUDIO_INIT_FAILED",
+                    0, initFailures.get());
+            TestSupport.assertTrue("activeAudioRecord must point to secondRecorder",
+                    TestSupport.getField(service, "activeAudioRecord") == secondRecorder);
+            TestSupport.assertTrue("Replacement USB session must retain audio focus",
+                    audioManager.activeRequest != null);
+            TestSupport.assertTrue("Replacement USB session must emit positive level",
+                    lastLevel.get() > 0f);
+
+            // Now let peer1's delayed NomiCtrlRead finish so peer1's finally block completes late
+            releasePeer1CtrlEof.countDown();
+            if (firstSessionThread != null) {
+                firstSessionThread.join(2000L);
+                TestSupport.assertTrue("Preempted USB session thread must exit cleanly", !firstSessionThread.isAlive());
+            }
+
+            TestSupport.assertEquals("Late exit of preempted session must not trigger reopenDesktopRecorder",
+                    0, reopenCalls.get());
+            TestSupport.assertEquals("Late exit of preempted session must not trigger AUDIO_INIT_FAILED",
+                    0, initFailures.get());
+            TestSupport.assertTrue("Preempted USB session must still release its own recorder",
+                    firstRecorder.released.get());
+            TestSupport.assertTrue("Late exit of preempted session must not overwrite activeAudioRecord",
+                    TestSupport.getField(service, "activeAudioRecord") == secondRecorder);
+            TestSupport.assertTrue("Late exit of preempted session must not abandon replacement audio focus",
+                    audioManager.activeRequest != null);
+            TestSupport.assertEquals("Late exit of preempted session must not zero replacement level meter",
+                    0, zeroLevelsAfterSecondSession.get());
+
+            System.out.println("PASS testUsbPreemptionDelayedCtrlEofSkipsReopenAndPreservesNewSessionState");
+        } finally {
+            releasePeer1CtrlEof.countDown();
+            try { peer2ToWatch.close(); } catch (IOException ignored) {}
+            service.onDestroy();
+            ((ExecutorService) TestSupport.getField(service, "controlExecutor")).awaitTermination(5, TimeUnit.SECONDS);
+        }
+    }
+
+    private static void testUsbPreemptionInterruptsRetrySleepsAndBlocksStaleRecorderOverwrite() throws Exception {
+        CountDownLatch enteredAttempt1 = new CountDownLatch(1);
+        AtomicInteger createAttempts = new AtomicInteger(0);
+        AudioBridgeService service = new AudioBridgeService() {
+            @Override
+            AudioRecord instantiateAudioRecord(int audioSource, int sampleRate, int bufSize) {
+                if (audioSource == MediaRecorder.AudioSource.MIC) {
+                    createAttempts.incrementAndGet();
+                    enteredAttempt1.countDown();
+                }
+                return new AudioRecord(audioSource, AudioRecord.STATE_UNINITIALIZED);
+            }
+        };
+
+        try {
+            ((AtomicBoolean) TestSupport.getField(service, "running")).set(true);
+            ((AtomicInteger) TestSupport.getField(service, "sessionGen")).set(11);
+            AtomicLong tokenCounter = (AtomicLong) TestSupport.getField(service, "usbSessionToken");
+            tokenCounter.set(1L);
+
+            AtomicBoolean alive = new AtomicBoolean(true);
+            AtomicReference<AudioRecord> retryResult = new AtomicReference<>();
+            AtomicBoolean sawInterrupted = new AtomicBoolean(false);
+            long[] elapsedMs = new long[]{0L};
+
+            Thread retryWorker = new Thread(() -> {
+                long startNs = System.nanoTime();
+                retryResult.set(service.createAudioRecordWithRetry(Protocol.SR_USB, 960, 11, alive));
+                elapsedMs[0] = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNs);
+                sawInterrupted.set(Thread.currentThread().isInterrupted());
+            }, "test-retry-interrupt");
+            retryWorker.start();
+
+            TestSupport.assertTrue("createAudioRecordWithRetry should run attempt 1",
+                    enteredAttempt1.await(2, TimeUnit.SECONDS));
+            Thread.sleep(20L);
+            retryWorker.interrupt();
+            retryWorker.join(2000L);
+
+            TestSupport.assertTrue("Interrupted createAudioRecordWithRetry must exit cleanly", !retryWorker.isAlive());
+            TestSupport.assertTrue("Interrupted createAudioRecordWithRetry must return null", retryResult.get() == null);
+            TestSupport.assertEquals("Interrupted createAudioRecordWithRetry must not continue retry loop",
+                    1, createAttempts.get());
+            TestSupport.assertTrue("Interrupted createAudioRecordWithRetry must preserve interrupt flag",
+                    sawInterrupted.get());
+            TestSupport.assertTrue("Interrupted retry sleep must abort rapidly (< 200 ms), was " + elapsedMs[0] + " ms",
+                    elapsedMs[0] < 200L);
+
+            // Advance USB token: stale token must be rejected by reopenDesktopRecorder and startAndTrackActiveRecorder
+            tokenCounter.set(2L);
+            int beforeStaleReopen = createAttempts.get();
+            TestSupport.assertTrue("Stale USB token must be rejected immediately by reopenDesktopRecorder",
+                    service.reopenDesktopRecorder(Protocol.SR_USB, 960, 10, 11, new AtomicBoolean(true), 1L) == null);
+            TestSupport.assertEquals("Stale USB token reopen must not instantiate AudioRecord",
+                    beforeStaleReopen, createAttempts.get());
+
+            BlockingAudioRecord activeReplacement = new BlockingAudioRecord();
+            AtomicInteger staleStartCalls = new AtomicInteger(0);
+            AudioRecord staleCandidate = new AudioRecord(MediaRecorder.AudioSource.MIC, AudioRecord.STATE_INITIALIZED) {
+                @Override
+                public void startRecording() {
+                    staleStartCalls.incrementAndGet();
+                }
+            };
+            TestSupport.setField(service, "activeAudioRecord", activeReplacement);
+            boolean started = service.startAndTrackActiveRecorder(
+                    staleCandidate, 11, new AtomicBoolean(true), 1L);
+            TestSupport.assertTrue("Stale USB token must be rejected by startAndTrackActiveRecorder", !started);
+            TestSupport.assertEquals("Stale USB token must not call startRecording()", 0, staleStartCalls.get());
+            TestSupport.assertTrue("Stale USB token must not overwrite activeAudioRecord",
+                    TestSupport.getField(service, "activeAudioRecord") == activeReplacement);
+
+            System.out.println("PASS testUsbPreemptionInterruptsRetrySleepsAndBlocksStaleRecorderOverwrite");
+        } finally {
             service.onDestroy();
             ((ExecutorService) TestSupport.getField(service, "controlExecutor")).awaitTermination(5, TimeUnit.SECONDS);
         }
