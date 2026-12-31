@@ -587,24 +587,23 @@ void testParallelRfcommDiscoveryAndAbortLatency() {
     }
 }
 
-// Local mock ADB server listening on 127.0.0.1:<ephemeralPort> for real socket testing.
-class MockAdbServer {
+// Shared local mock ADB server skeleton listening on 127.0.0.1:<ephemeralPort>.
+class MockAdbServerBase {
 public:
-    explicit MockAdbServer(std::string goodSerial, int stallMs = 2500)
-        : goodSerial_(std::move(goodSerial)), stallMs_(stallMs) {
+    explicit MockAdbServerBase(int backlog = 32) {
         sockaddr_in addr{};
-        listenSock_ = nomi::test::bindLoopbackTcpListener(addr, 16);
+        listenSock_ = nomi::test::bindLoopbackTcpListener(addr, backlog);
         assert(listenSock_ != kInvalidTransportSocket);
         port_ = ntohs(addr.sin_port);
-
-        running_.store(true);
-        acceptThread_ = std::thread(&MockAdbServer::acceptLoop, this);
     }
 
-    ~MockAdbServer() { stop(); }
+    virtual ~MockAdbServerBase() { stop(); }
+
+    MockAdbServerBase(const MockAdbServerBase&) = delete;
+    MockAdbServerBase& operator=(const MockAdbServerBase&) = delete;
 
     uint16_t port() const { return port_; }
-    int closedUnresponsiveCount() const { return closedUnresponsive_.load(); }
+    int totalConnections() const { return totalConnections_.load(); }
 
     void stop() {
         if (!running_.exchange(false)) return;
@@ -621,7 +620,12 @@ public:
         }
     }
 
-private:
+protected:
+    void start() {
+        running_.store(true);
+        acceptThread_ = std::thread(&MockAdbServerBase::acceptLoop, this);
+    }
+
     static bool readAdbFrame(TransportSocket s, std::string& outReq) {
         char lenHex[5]{};
         if (!recvExactTest(s, lenHex, 4)) return false;
@@ -632,6 +636,31 @@ private:
         return true;
     }
 
+    bool waitUntilPeerCloseOrTimeout(TransportSocket cli, int delayMs) const {
+        const uint64_t deadline = transportSteadyNowMs() + static_cast<uint64_t>(delayMs);
+        while (running_.load() && transportSteadyNowMs() < deadline) {
+            fd_set rfds;
+            FD_ZERO(&rfds);
+            FD_SET(cli, &rfds);
+            timeval tv{};
+            tv.tv_sec = 0;
+            tv.tv_usec = 20000;
+#ifdef _WIN32
+            int sel = select(0, &rfds, nullptr, nullptr, &tv);
+#else
+            int sel = select(static_cast<int>(cli) + 1, &rfds, nullptr, nullptr, &tv);
+#endif
+            if (sel > 0) {
+                char tmp = 0;
+                if (recv(cli, &tmp, 1, 0) <= 0) return true;
+            }
+        }
+        return false;
+    }
+
+    virtual void onTransportClient(TransportSocket cli, const std::string& serial) = 0;
+
+private:
     void handleClient(TransportSocket cli) {
         std::string req1;
         if (!readAdbFrame(cli, req1)) {
@@ -644,33 +673,50 @@ private:
             transportCloseSocket(cli);
             return;
         }
-        std::string serial = req1.substr(prefix.size());
+        onTransportClient(cli, req1.substr(prefix.size()));
+        transportCloseSocket(cli);
+    }
 
-        if (serial.rfind("unresponsive-", 0) == 0) {
-            // Stall until client closes the socket or stallMs_ elapses
-            const uint64_t deadline = transportSteadyNowMs() + static_cast<uint64_t>(stallMs_);
-            while (running_.load() && transportSteadyNowMs() < deadline) {
-                fd_set rfds;
-                FD_ZERO(&rfds);
-                FD_SET(cli, &rfds);
-                timeval tv{};
-                tv.tv_sec = 0;
-                tv.tv_usec = 20000;
-#ifdef _WIN32
-                int sel = select(0, &rfds, nullptr, nullptr, &tv);
-#else
-                int sel = select(static_cast<int>(cli) + 1, &rfds, nullptr, nullptr, &tv);
-#endif
-                if (sel > 0) {
-                    char tmp = 0;
-                    int r = recv(cli, &tmp, 1, 0);
-                    if (r <= 0) {
-                        closedUnresponsive_.fetch_add(1);
-                        break;
-                    }
-                }
+    void acceptLoop() {
+        while (running_.load()) {
+            TransportSocket cli = accept(listenSock_, nullptr, nullptr);
+            if (cli == kInvalidTransportSocket) {
+                if (!running_.load()) break;
+                sleepMs(10);
+                continue;
             }
-            transportCloseSocket(cli);
+            totalConnections_.fetch_add(1);
+            std::lock_guard<std::mutex> lk(workerMtx_);
+            workers_.emplace_back(&MockAdbServerBase::handleClient, this, cli);
+        }
+    }
+
+    TransportSocket listenSock_ = kInvalidTransportSocket;
+    uint16_t port_ = 0;
+    std::atomic<bool> running_{false};
+    std::atomic<int> totalConnections_{0};
+    std::thread acceptThread_;
+    std::mutex workerMtx_;
+    std::vector<std::thread> workers_;
+};
+
+class MockAdbServer : public MockAdbServerBase {
+public:
+    explicit MockAdbServer(std::string goodSerial, int stallMs = 2500)
+        : MockAdbServerBase(16), goodSerial_(std::move(goodSerial)), stallMs_(stallMs) {
+        start();
+    }
+
+    ~MockAdbServer() override { stop(); }
+
+    int closedUnresponsiveCount() const { return closedUnresponsive_.load(); }
+
+protected:
+    void onTransportClient(TransportSocket cli, const std::string& serial) override {
+        if (serial.rfind("unresponsive-", 0) == 0) {
+            if (waitUntilPeerCloseOrTimeout(cli, stallMs_)) {
+                closedUnresponsive_.fetch_add(1);
+            }
             return;
         }
 
@@ -680,7 +726,6 @@ private:
             if (readAdbFrame(cli, req2)) {
                 sendAllTest(cli, "FAIL", 4);
             }
-            transportCloseSocket(cli);
             return;
         }
 
@@ -697,36 +742,16 @@ private:
             } else {
                 sendAllTest(cli, "FAIL", 4);
             }
-            transportCloseSocket(cli);
             return;
         }
 
         sendAllTest(cli, "FAIL", 4);
-        transportCloseSocket(cli);
     }
 
-    void acceptLoop() {
-        while (running_.load()) {
-            TransportSocket cli = accept(listenSock_, nullptr, nullptr);
-            if (cli == kInvalidTransportSocket) {
-                if (!running_.load()) break;
-                sleepMs(10);
-                continue;
-            }
-            std::lock_guard<std::mutex> lk(workerMtx_);
-            workers_.emplace_back(&MockAdbServer::handleClient, this, cli);
-        }
-    }
-
+private:
     std::string goodSerial_;
     int stallMs_ = 2500;
-    TransportSocket listenSock_ = kInvalidTransportSocket;
-    uint16_t port_ = 0;
-    std::atomic<bool> running_{false};
     std::atomic<int> closedUnresponsive_{0};
-    std::thread acceptThread_;
-    std::mutex workerMtx_;
-    std::vector<std::thread> workers_;
 };
 
 uint64_t testConcurrentAdbProbing() {
@@ -814,6 +839,25 @@ uint64_t testConcurrentAdbProbing() {
                     static_cast<unsigned long long>(abortMs));
     }
 
+    // Subtest D: Empty serial candidates are rejected without opening sockets
+    {
+        const int connBeforeEmptyOnly = server.totalConnections();
+        auto [emptySock, emptySerial] =
+            probeAdbCandidatesParallel({""}, server.port(), 19678, []() { return false; }, 500ULL, 4u);
+        assert(emptySock == kInvalidTransportSocket);
+        assert(emptySerial.empty());
+        assert(server.totalConnections() == connBeforeEmptyOnly);
+
+        const int connBeforeMixed = server.totalConnections();
+        auto [mixedSock, mixedSerial] = probeAdbCandidatesParallel(
+            {"", "watch-serial-ok"}, server.port(), 19678, []() { return false; }, 500ULL, 4u);
+        assert(mixedSock != kInvalidTransportSocket);
+        assert(mixedSerial == "watch-serial-ok");
+        transportCloseSocket(mixedSock);
+        assert(server.totalConnections() == connBeforeMixed + 1);
+        std::printf("[PASS] Concurrent ADB probe skips empty serial candidates without opening connections\n");
+    }
+
     server.stop();
     return threeUnresponsiveElapsed;
 }
@@ -891,33 +935,11 @@ void testUsbMetadataParsingAndBackoff() {
     std::printf("[PASS] USB metadata shell output parsing and UsbMetaProbeBackoff progression\n");
 }
 
-class MockAdbMetadataServer {
+class MockAdbMetadataServer : public MockAdbServerBase {
 public:
-    explicit MockAdbMetadataServer(int slowDelayMs) : slowDelayMs_(slowDelayMs) {
-        listenSock_ = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-        assert(listenSock_ != kInvalidTransportSocket);
-        const int reuse = 1;
-        setsockopt(listenSock_, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&reuse), sizeof(reuse));
-        sockaddr_in addr{};
-        addr.sin_family = AF_INET;
-        addr.sin_port = htons(0);
-        inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
-        assert(bind(listenSock_, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
-        assert(listen(listenSock_, 32) == 0);
-#ifdef _WIN32
-        int len = static_cast<int>(sizeof(addr));
-#else
-        socklen_t len = static_cast<socklen_t>(sizeof(addr));
-#endif
-        assert(getsockname(listenSock_, reinterpret_cast<sockaddr*>(&addr), &len) == 0);
-        port_ = ntohs(addr.sin_port);
-        running_.store(true);
-        acceptThread_ = std::thread(&MockAdbMetadataServer::acceptLoop, this);
-    }
+    explicit MockAdbMetadataServer(int slowDelayMs) : MockAdbServerBase(32), slowDelayMs_(slowDelayMs) { start(); }
 
-    ~MockAdbMetadataServer() { stop(); }
-
-    uint16_t port() const { return port_; }
+    ~MockAdbMetadataServer() override { stop(); }
 
     int connectionCount(const std::string& serial) const {
         std::lock_guard<std::mutex> lk(statsMtx_);
@@ -925,45 +947,8 @@ public:
         return (it != connCounts_.end()) ? it->second : 0;
     }
 
-    void stop() {
-        if (!running_.exchange(false)) return;
-        transportCloseSocket(listenSock_);
-        listenSock_ = kInvalidTransportSocket;
-        if (acceptThread_.joinable()) acceptThread_.join();
-        std::vector<std::thread> toJoin;
-        {
-            std::lock_guard<std::mutex> lk(workerMtx_);
-            toJoin.swap(workers_);
-        }
-        for (auto& t : toJoin) {
-            if (t.joinable()) t.join();
-        }
-    }
-
-private:
-    static bool readAdbFrame(TransportSocket s, std::string& outReq) {
-        char lenHex[5]{};
-        if (!recvExactTest(s, lenHex, 4)) return false;
-        unsigned long len = std::strtoul(lenHex, nullptr, 16);
-        if (len > 4096) return false;
-        outReq.assign(len, '\0');
-        if (len > 0 && !recvExactTest(s, outReq.data(), len)) return false;
-        return true;
-    }
-
-    void handleClient(TransportSocket cli) {
-        std::string req1;
-        if (!readAdbFrame(cli, req1)) {
-            transportCloseSocket(cli);
-            return;
-        }
-        const std::string prefix = "host:transport:";
-        if (req1.rfind(prefix, 0) != 0) {
-            sendAllTest(cli, "FAIL", 4);
-            transportCloseSocket(cli);
-            return;
-        }
-        const std::string serial = req1.substr(prefix.size());
+protected:
+    void onTransportClient(TransportSocket cli, const std::string& serial) override {
         {
             std::lock_guard<std::mutex> lk(statsMtx_);
             connCounts_[serial] += 1;
@@ -974,26 +959,8 @@ private:
             std::string req2;
             if (readAdbFrame(cli, req2)) {
                 sendAllTest(cli, "OKAY", 4);
-                const uint64_t deadline = transportSteadyNowMs() + static_cast<uint64_t>(slowDelayMs_);
-                while (running_.load() && transportSteadyNowMs() < deadline) {
-                    fd_set rfds;
-                    FD_ZERO(&rfds);
-                    FD_SET(cli, &rfds);
-                    timeval tv{};
-                    tv.tv_sec = 0;
-                    tv.tv_usec = 20000;
-#ifdef _WIN32
-                    int sel = select(0, &rfds, nullptr, nullptr, &tv);
-#else
-                    int sel = select(static_cast<int>(cli) + 1, &rfds, nullptr, nullptr, &tv);
-#endif
-                    if (sel > 0) {
-                        char tmp = 0;
-                        if (recv(cli, &tmp, 1, 0) <= 0) break;
-                    }
-                }
+                waitUntilPeerCloseOrTimeout(cli, slowDelayMs_);
             }
-            transportCloseSocket(cli);
             return;
         }
 
@@ -1002,7 +969,6 @@ private:
         const std::string expectedShell = "shell:" + buildUsbMetadataShellCommand();
         if (!readAdbFrame(cli, req2) || req2 != expectedShell) {
             sendAllTest(cli, "FAIL", 4);
-            transportCloseSocket(cli);
             return;
         }
 
@@ -1020,29 +986,10 @@ private:
         if (!payload.empty()) {
             sendAllTest(cli, payload.data(), payload.size());
         }
-        transportCloseSocket(cli);
     }
 
-    void acceptLoop() {
-        while (running_.load()) {
-            TransportSocket cli = accept(listenSock_, nullptr, nullptr);
-            if (cli == kInvalidTransportSocket) {
-                if (!running_.load()) break;
-                sleepMs(10);
-                continue;
-            }
-            std::lock_guard<std::mutex> lk(workerMtx_);
-            workers_.emplace_back(&MockAdbMetadataServer::handleClient, this, cli);
-        }
-    }
-
+private:
     int slowDelayMs_ = 2500;
-    TransportSocket listenSock_ = kInvalidTransportSocket;
-    uint16_t port_ = 0;
-    std::atomic<bool> running_{false};
-    std::thread acceptThread_;
-    std::mutex workerMtx_;
-    std::vector<std::thread> workers_;
     mutable std::mutex statsMtx_;
     std::map<std::string, int> connCounts_;
 };
@@ -1180,6 +1127,32 @@ void testParallelUsbMetadataProbing() {
         assert(callbacks.load() == 0);
         std::printf("[PASS] Parallel USB metadata probe abort latency: %llu ms (limit < 200 ms)\n",
                     static_cast<unsigned long long>(abortMs));
+    }
+
+    // Subtest E: Empty serial candidate reports failure immediately without opening a connection
+    {
+        const int totalBefore = server.totalConnections();
+        std::map<std::string, UsbDeviceInfo> resolved;
+        std::vector<std::string> failed;
+
+        probeUsbMetadataBatchParallel(
+            {"", "watch-fast"}, server.port(), []() { return false; },
+            [&](const std::string& serial, bool ok, const UsbDeviceInfo& info) {
+                if (ok) {
+                    resolved[serial] = info;
+                } else {
+                    failed.push_back(serial);
+                }
+            },
+            1500ULL, 4u);
+
+        assert(failed.size() == 1u && failed[0].empty());
+        assert(resolved.size() == 1u);
+        assert(resolved["watch-fast"].isWatch);
+        assert(resolved["watch-fast"].model == "Pixel Watch 3");
+        assert(server.connectionCount("") == 0);
+        assert(server.totalConnections() == totalBefore + 1);
+        std::printf("[PASS] Parallel USB metadata probe rejects empty serial without opening a connection\n");
     }
 
     server.stop();
