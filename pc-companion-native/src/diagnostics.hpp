@@ -2,6 +2,7 @@
 
 #include "protocol.hpp"
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstdint>
@@ -11,6 +12,7 @@
 #include <iterator>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace nomi {
@@ -49,6 +51,255 @@ inline std::wstring formatHresultHex(uint32_t hr) {
     wchar_t buf[16]{};
     std::swprintf(buf, std::size(buf), L"0x%08X", static_cast<unsigned>(hr));
     return std::wstring(buf);
+}
+
+namespace diag_detail {
+
+inline bool isAsciiDigit(wchar_t c) {
+    return c >= L'0' && c <= L'9';
+}
+
+inline bool isAsciiAlpha(wchar_t c) {
+    return (c >= L'a' && c <= L'z') || (c >= L'A' && c <= L'Z');
+}
+
+inline bool isAsciiAlnum(wchar_t c) {
+    return isAsciiAlpha(c) || isAsciiDigit(c);
+}
+
+inline bool isAsciiHex(wchar_t c) {
+    return isAsciiDigit(c) || (c >= L'a' && c <= L'f') || (c >= L'A' && c <= L'F');
+}
+
+inline wchar_t toAsciiLower(wchar_t c) {
+    return (c >= L'A' && c <= L'Z') ? static_cast<wchar_t>(c - L'A' + L'a') : c;
+}
+
+inline bool isAsciiSpace(wchar_t c) {
+    return c == L' ' || c == L'\t' || c == L'\r' || c == L'\n';
+}
+
+inline bool isTokenDelimiter(wchar_t c) {
+    return isAsciiSpace(c) || c == L',' || c == L';' || c == L')' || c == L']' || c == L'}' || c == L'"' || c == L'\'';
+}
+
+inline bool isPathSegmentBreak(wchar_t c) {
+    return c == L'\r' || c == L'\n' || c == L'\t' || c == L'"' || c == L'\'' || c == L'=' || c == L',' || c == L';' ||
+           c == L')' || c == L']' || c == L'}';
+}
+
+inline bool equalsIgnoreCaseAscii(std::wstring_view text, size_t pos, std::wstring_view literal) {
+    if (pos + literal.size() > text.size()) return false;
+    for (size_t i = 0; i < literal.size(); ++i) {
+        if (toAsciiLower(text[pos + i]) != toAsciiLower(literal[i])) return false;
+    }
+    return true;
+}
+
+inline size_t findUserSegmentEnd(std::wstring_view text, size_t segStart, bool allowBackslash) {
+    const size_t n = text.size();
+    // First look ahead for a path separator before any structural delimiter (supports usernames with spaces).
+    for (size_t k = segStart; k < n; ++k) {
+        wchar_t c = text[k];
+        if (c == L'/' || (allowBackslash && c == L'\\')) {
+            return k;
+        }
+        if (isPathSegmentBreak(c)) {
+            break;
+        }
+    }
+    // No trailing path separator found: consume up to the next whitespace or token delimiter.
+    size_t k = segStart;
+    while (k < n && !isTokenDelimiter(text[k])) {
+        ++k;
+    }
+    return k;
+}
+
+inline bool matchWindowsUserProfile(std::wstring_view text, size_t pos, size_t& outPrefixEnd, size_t& outSegEnd) {
+    // Matches <Drive>:\Users\<name> or <Drive>:/Users/<name> (case-insensitive "Users").
+    if (pos + 9 > text.size()) return false;
+    if (pos > 0 && isAsciiAlnum(text[pos - 1])) return false;
+    if (!isAsciiAlpha(text[pos]) || text[pos + 1] != L':') return false;
+    wchar_t sep1 = text[pos + 2];
+    if (sep1 != L'\\' && sep1 != L'/') return false;
+    if (!equalsIgnoreCaseAscii(text, pos + 3, L"users")) return false;
+    wchar_t sep2 = text[pos + 8];
+    if (sep2 != L'\\' && sep2 != L'/') return false;
+    size_t segStart = pos + 9;
+    size_t segEnd = findUserSegmentEnd(text, segStart, true);
+    if (segEnd <= segStart) return false;
+    outPrefixEnd = segStart;
+    outSegEnd = segEnd;
+    return true;
+}
+
+inline bool matchPosixUserProfile(std::wstring_view text, size_t pos, size_t& outPrefixEnd, size_t& outSegEnd) {
+    // Matches /Users/<name> or /home/<name> (case-insensitive).
+    if (pos >= text.size() || text[pos] != L'/') return false;
+    if (pos > 0 && isAsciiAlnum(text[pos - 1])) return false;
+    size_t segStart = 0;
+    if (equalsIgnoreCaseAscii(text, pos, L"/users/")) {
+        segStart = pos + 7;
+    } else if (equalsIgnoreCaseAscii(text, pos, L"/home/")) {
+        segStart = pos + 6;
+    } else {
+        return false;
+    }
+    size_t segEnd = findUserSegmentEnd(text, segStart, false);
+    if (segEnd <= segStart) return false;
+    outPrefixEnd = segStart;
+    outSegEnd = segEnd;
+    return true;
+}
+
+inline bool matchKeyedSerialToken(std::wstring_view text, size_t pos, size_t& outPrefixEnd, size_t& outValEnd) {
+    if (pos > 0 && (isAsciiAlnum(text[pos - 1]) || text[pos - 1] == L'_')) return false;
+    size_t prefixLen = 0;
+    if (equalsIgnoreCaseAscii(text, pos, L"serial=")) {
+        prefixLen = 7;
+    } else if (equalsIgnoreCaseAscii(text, pos, L"usb:")) {
+        prefixLen = 4;
+    } else {
+        return false;
+    }
+    size_t valStart = pos + prefixLen;
+    size_t valEnd = valStart;
+    while (valEnd < text.size() && !isTokenDelimiter(text[valEnd])) {
+        ++valEnd;
+    }
+    if (valEnd <= valStart) return false;
+    outPrefixEnd = valStart;
+    outValEnd = valEnd;
+    return true;
+}
+
+inline bool matchMacAddress(std::wstring_view text, size_t pos, size_t& outEnd) {
+    // 6 hex octets separated by consistent ':' or '-' (17 chars total).
+    constexpr size_t kMacLen = 17;
+    if (pos + kMacLen > text.size()) return false;
+    if (pos > 0 && isAsciiAlnum(text[pos - 1])) return false;
+    wchar_t sep = text[pos + 2];
+    if (sep != L':' && sep != L'-') return false;
+    if (pos >= 3 && text[pos - 1] == sep && isAsciiHex(text[pos - 2]) && isAsciiHex(text[pos - 3]) &&
+        (pos == 3 || !isAsciiAlnum(text[pos - 4]))) {
+        return false;
+    }
+    for (size_t octet = 0; octet < 6; ++octet) {
+        size_t base = pos + octet * 3;
+        if (!isAsciiHex(text[base]) || !isAsciiHex(text[base + 1])) return false;
+        if (octet < 5 && text[base + 2] != sep) return false;
+    }
+    size_t end = pos + kMacLen;
+    if (end < text.size()) {
+        if (isAsciiAlnum(text[end])) return false;
+        if (text[end] == sep && end + 1 < text.size() && isAsciiHex(text[end + 1])) return false;
+    }
+    outEnd = end;
+    return true;
+}
+
+inline bool matchIpv4Address(std::wstring_view text, size_t pos, size_t& outEnd) {
+    if (pos >= text.size() || !isAsciiDigit(text[pos])) return false;
+    if (pos > 0 && (isAsciiAlnum(text[pos - 1]) || text[pos - 1] == L'.')) return false;
+    size_t cur = pos;
+    for (int octet = 0; octet < 4; ++octet) {
+        if (octet > 0) {
+            if (cur >= text.size() || text[cur] != L'.') return false;
+            ++cur;
+        }
+        size_t digitStart = cur;
+        int val = 0;
+        while (cur < text.size() && isAsciiDigit(text[cur]) && (cur - digitStart) < 3) {
+            val = val * 10 + static_cast<int>(text[cur] - L'0');
+            ++cur;
+        }
+        if (cur == digitStart || val > 255) return false;
+        if (cur < text.size() && isAsciiDigit(text[cur])) return false;
+    }
+    if (cur < text.size()) {
+        if (isAsciiAlnum(text[cur])) return false;
+        if (text[cur] == L'.' && cur + 1 < text.size() && isAsciiDigit(text[cur + 1])) return false;
+    }
+    outEnd = cur;
+    return true;
+}
+
+inline bool isKnownSafeDiagnosticEndpoint(std::wstring_view detail) {
+    if (detail == L"paused" || detail == L"usb" || detail == L"adb-missing" || detail == L"usb-bridge-starting" ||
+        detail == L"wifi-unpaired" || detail == L"bt-list-empty" || detail == L"<ip>" || detail == L"<mac>" ||
+        detail == L"<redacted>") {
+        return true;
+    }
+    if (detail.size() > 5 && detail.substr(0, 5) == L"port:") {
+        return std::all_of(detail.begin() + 5, detail.end(), isAsciiDigit);
+    }
+    if (detail.size() > 5 && detail.substr(0, 5) == L"<ip>:") {
+        return std::all_of(detail.begin() + 5, detail.end(), isAsciiDigit);
+    }
+    return false;
+}
+
+} // namespace diag_detail
+
+inline std::wstring scrubDiagnosticText(const std::wstring& input) {
+    if (input.empty()) return input;
+    std::wstring_view view(input);
+    std::wstring out;
+    out.reserve(input.size());
+
+    size_t i = 0;
+    const size_t n = view.size();
+    while (i < n) {
+        size_t prefixEnd = 0;
+        size_t segEnd = 0;
+        size_t matchEnd = 0;
+
+        if (diag_detail::matchWindowsUserProfile(view, i, prefixEnd, segEnd)) {
+            out.append(view.substr(i, prefixEnd - i));
+            out.append(L"<redacted>");
+            i = segEnd;
+            continue;
+        }
+        if (diag_detail::matchPosixUserProfile(view, i, prefixEnd, segEnd)) {
+            out.append(view.substr(i, prefixEnd - i));
+            out.append(L"<redacted>");
+            i = segEnd;
+            continue;
+        }
+        if (diag_detail::matchKeyedSerialToken(view, i, prefixEnd, segEnd)) {
+            out.append(view.substr(i, prefixEnd - i));
+            out.append(L"<redacted>");
+            i = segEnd;
+            continue;
+        }
+        if (diag_detail::matchMacAddress(view, i, matchEnd)) {
+            out.append(L"<mac>");
+            i = matchEnd;
+            continue;
+        }
+        if (diag_detail::matchIpv4Address(view, i, matchEnd)) {
+            out.append(L"<ip>");
+            i = matchEnd;
+            continue;
+        }
+
+        out.push_back(view[i]);
+        ++i;
+    }
+    return out;
+}
+
+inline std::wstring scrubDiagnosticEndpoint(const std::wstring& detail) {
+    if (detail.empty()) return detail;
+    std::wstring scrubbed = scrubDiagnosticText(detail);
+    if (scrubbed != detail) return scrubbed;
+    if (diag_detail::isKnownSafeDiagnosticEndpoint(scrubbed)) return scrubbed;
+    const bool hasWhitespace = std::any_of(scrubbed.begin(), scrubbed.end(), diag_detail::isAsciiSpace);
+    if (!hasWhitespace) {
+        return L"<redacted>";
+    }
+    return scrubbed;
 }
 
 inline std::wstring formatLocalTimestampNow() {
@@ -97,12 +348,13 @@ public:
 
     bool recordAt(DiagSeverity severity, const std::wstring& subsystem, const std::wstring& code,
                   const std::wstring& message, uint64_t minIntervalMs, uint64_t nowMs) {
+        const std::wstring scrubbedMessage = scrubDiagnosticText(message);
         std::lock_guard<std::mutex> lk(mtx_);
 
         if (severity == DiagSeverity::Error) {
             activeErrorSubsystem_ = subsystem;
             activeErrorCode_ = code;
-            activeErrorSummary_ = message;
+            activeErrorSummary_ = scrubbedMessage;
         }
 
         if (minIntervalMs > 0ULL) {
@@ -118,13 +370,13 @@ public:
                         return false;
                     }
                     entry.lastRecordedMs = nowMs;
-                    size_t slot = pushLocked(severity, subsystem, code, message);
+                    size_t slot = pushLocked(severity, subsystem, code, scrubbedMessage);
                     entry.lastSlot = slot;
                     entry.lastSeq = buf_[slot].seq;
                     return true;
                 }
             }
-            size_t slot = pushLocked(severity, subsystem, code, message);
+            size_t slot = pushLocked(severity, subsystem, code, scrubbedMessage);
             RateLimitEntry rl;
             rl.subsystem = subsystem;
             rl.code = code;
@@ -138,7 +390,7 @@ public:
             return true;
         }
 
-        pushLocked(severity, subsystem, code, message);
+        pushLocked(severity, subsystem, code, scrubbedMessage);
         return true;
     }
 
@@ -299,17 +551,17 @@ inline std::wstring formatDiagnosticReport(const DiagReportContext& ctx, const s
     line(L"Transport State: " + std::wstring(ctx.connected ? L"Connected" : L"Disconnected") + L" (" +
          (ctx.transport.empty() ? L"N/A" : ctx.transport) + L")");
     if (!ctx.detail.empty()) {
-        line(L"Transport Detail: " + ctx.detail);
+        line(L"Transport Detail: " + scrubDiagnosticText(ctx.detail));
     }
     if (!ctx.diagnosticDetail.empty()) {
-        line(L"Diagnostic Endpoint: " + ctx.diagnosticDetail);
+        line(L"Diagnostic Endpoint: " + scrubDiagnosticEndpoint(ctx.diagnosticDetail));
     }
     if (ctx.lastErrorCode.empty()) {
         line(L"Last Error: None");
     } else {
         std::wstring errLine = L"Last Error: " + ctx.lastErrorCode;
         if (!ctx.lastErrorSummary.empty()) {
-            errLine += L" (" + ctx.lastErrorSummary + L")";
+            errLine += L" (" + scrubDiagnosticText(ctx.lastErrorSummary) + L")";
         }
         line(errLine);
     }
@@ -324,7 +576,7 @@ inline std::wstring formatDiagnosticReport(const DiagReportContext& ctx, const s
             std::wstring row = L"[" + ev.timestamp + L"] [" + diagSeverityToString(ev.severity) + L"] [" +
                                ev.subsystem + L"] " + ev.code;
             if (!ev.message.empty()) {
-                row += L": " + ev.message;
+                row += L": " + scrubDiagnosticText(ev.message);
             }
             if (ev.repeatCount > 1) {
                 row += L" (x" + std::to_wstring(ev.repeatCount) + L")";
