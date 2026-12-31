@@ -110,13 +110,20 @@ public:
         // Protect sustained vowels even when the neural VAD misses them.
         // Conversely, band-limited broadband noise sometimes pins VAD near
         // unity. Require a longer unvoiced, steady interval in that case.
-        const bool voiced = updatePitch(dry);
-        const bool stationary = filled_ == kFrames && variance < 4.0f && std::fabs(level - mean) < 5.0f;
+        pushPitchHistory(dry);
+        const float levelDiff = std::fabs(level - mean);
+        const bool levelJump = levelDiff > 5.0f;
+        const bool stationary = filled_ == kFrames && variance < 4.0f && levelDiff < 5.0f;
         const bool speech = vad >= 0.4f;
         const bool onset = speech && !prevSpeech_;
         prevSpeech_ = speech;
+        // Skip the pitch search whenever voiced cannot alter steadyFrames_,
+        // speechHold_, or any future stationary frame (early warm-up frames
+        // where filled_ + 12 < kFrames decay any speechHold_ before frame 20).
+        const bool skipPitch = levelJump || (!stationary && speech) || onset || filled_ + 12 < kFrames;
+        const bool voiced = skipPitch ? false : detectPitch();
         steadyFrames_ = stationary && !voiced && !onset ? std::min(30u, steadyFrames_ + 1) : 0;
-        if (voiced || std::fabs(level - mean) > 5.0f || (speech && steadyFrames_ < 30))
+        if (voiced || levelJump || (speech && steadyFrames_ < 30))
             speechHold_ = 12;
         else if (speechHold_ > 0)
             --speechHold_;
@@ -135,32 +142,80 @@ public:
     }
 
 private:
-    // Normalized autocorrelation on a 20 ms window at 8 kHz. A six-sample
-    // box filter before decimation is used only for detection.
-    bool updatePitch(const float* dry) {
-        std::memmove(history_, history_ + 80, 240 * sizeof(float));
-        float energy = 0;
+    static constexpr size_t kPitchHistory = 320;
+
+    // Decimate 480 samples at 48 kHz to 80 samples at 8 kHz with a 6-sample
+    // box filter and append into the doubled ring buffer without memmove.
+    void pushPitchHistory(const float* dry) {
         for (size_t i = 0; i < 80; ++i) {
-            float sum = 0;
+            float sum = 0.0f;
             for (size_t j = 0; j < 6; ++j) sum += dry[6 * i + j];
-            history_[240 + i] = sum / 6;
+            const float sample = sum / 6.0f;
+            history_[histHead_ + i] = sample;
+            history_[histHead_ + kPitchHistory + i] = sample;
         }
-        const float* window = history_ + 160;
-        for (size_t i = 0; i < 160; ++i) energy += window[i] * window[i];
-        if (energy < 160) return false;
-        for (int lag = 16; lag <= 128; ++lag) {
-            const float* delayed = window - lag;
-            float cross = 0, delayedEnergy = 0;
+        histHead_ += 80;
+        if (histHead_ == kPitchHistory) histHead_ = 0;
+    }
+
+    // Normalized autocorrelation on a 20 ms window at 8 kHz using O(1)
+    // prefix-sum energy lookups and 4-lag unrolling.
+    bool detectPitch() const {
+        const float* hist = history_ + histHead_;
+        const float* slice = hist + 32;
+        double prefixSq[289];
+        prefixSq[0] = 0.0;
+        for (size_t i = 0; i < 288; ++i) {
+            const double s = static_cast<double>(slice[i]);
+            prefixSq[i + 1] = prefixSq[i] + s * s;
+        }
+        const float energy = static_cast<float>(prefixSq[288] - prefixSq[128]);
+        if (energy < 160.0f) return false;
+
+        constexpr float kPitchThresholdSq = 0.55f * 0.55f;
+        const float threshEnergy = kPitchThresholdSq * energy;
+        const float* window = hist + 160;
+        for (int lag = 16; lag <= 124; lag += 4) {
+            const float* d0 = window - lag;
+            const float* d1 = d0 - 1;
+            const float* d2 = d0 - 2;
+            const float* d3 = d0 - 3;
+            float c0 = 0.0f;
+            float c1 = 0.0f;
+            float c2 = 0.0f;
+            float c3 = 0.0f;
+            for (size_t i = 0; i < 160; ++i) {
+                const float w = window[i];
+                c0 += w * d0[i];
+                c1 += w * d1[i];
+                c2 += w * d2[i];
+                c3 += w * d3[i];
+            }
+            const size_t base = static_cast<size_t>(128 - lag);
+            const float e0 = static_cast<float>(prefixSq[base + 160] - prefixSq[base]);
+            if (c0 > 0.0f && c0 * c0 > threshEnergy * e0) return true;
+            const float e1 = static_cast<float>(prefixSq[base + 159] - prefixSq[base - 1]);
+            if (c1 > 0.0f && c1 * c1 > threshEnergy * e1) return true;
+            const float e2 = static_cast<float>(prefixSq[base + 158] - prefixSq[base - 2]);
+            if (c2 > 0.0f && c2 * c2 > threshEnergy * e2) return true;
+            const float e3 = static_cast<float>(prefixSq[base + 157] - prefixSq[base - 3]);
+            if (c3 > 0.0f && c3 * c3 > threshEnergy * e3) return true;
+        }
+        // Scalar remainder for lag = 128.
+        {
+            const float* delayed = window - 128;
+            float cross = 0.0f;
             for (size_t i = 0; i < 160; ++i) {
                 cross += window[i] * delayed[i];
-                delayedEnergy += delayed[i] * delayed[i];
             }
-            if (cross > 0 && cross * cross > 0.55f * 0.55f * energy * delayedEnergy) return true;
+            const float delayedEnergy = static_cast<float>(prefixSq[160] - prefixSq[0]);
+            if (cross > 0.0f && cross * cross > threshEnergy * delayedEnergy) return true;
         }
         return false;
     }
 
-    float history_[320]{};
+    float history_[2 * kPitchHistory]{};
+    size_t histHead_ = 0;
     bool prevSpeech_ = false;
     unsigned steadyFrames_ = 0;
     static constexpr size_t kFrames = 20;

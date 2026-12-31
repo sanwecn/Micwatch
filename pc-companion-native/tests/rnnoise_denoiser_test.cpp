@@ -919,10 +919,204 @@ void testRnnoiseWetDryBlendingAndCustomGateThreshold() {
     std::printf("[PASS] RNNoise wet/dry blending, time alignment, and custom LegacyGate thresholds\n");
 }
 
+// Reference copy of the original StationaryNoiseLimiter algorithm.
+class ReferenceStationaryNoiseLimiter {
+public:
+    void reset() { *this = {}; }
+
+    static constexpr size_t kSamples = 480;
+    void apply(const float* dry, float* wet, float vad) {
+        float inputPower = 0.0f;
+        float outputPower = 0.0f;
+        for (size_t i = 0; i < kSamples; ++i) {
+            inputPower += dry[i] * dry[i];
+            outputPower += wet[i] * wet[i];
+        }
+        const float level = 10.0f * std::log10(1.0f + inputPower / kSamples);
+        levels_[next_] = level;
+        next_ = (next_ + 1) % kFrames;
+        filled_ = std::min(kFrames, filled_ + 1);
+        const float mean = std::accumulate(levels_, levels_ + kFrames, 0.0f) / kFrames;
+        const float variance =
+            std::accumulate(levels_, levels_ + kFrames, 0.0f,
+                            [mean](float sum, float db) { return sum + (db - mean) * (db - mean); }) /
+            kFrames;
+
+        const bool voiced = updatePitch(dry);
+        const bool stationary = filled_ == kFrames && variance < 4.0f && std::fabs(level - mean) < 5.0f;
+        const bool speech = vad >= 0.4f;
+        const bool onset = speech && !prevSpeech_;
+        prevSpeech_ = speech;
+        steadyFrames_ = stationary && !voiced && !onset ? std::min(30u, steadyFrames_ + 1) : 0;
+        if (voiced || std::fabs(level - mean) > 5.0f || (speech && steadyFrames_ < 30))
+            speechHold_ = 12;
+        else if (speechHold_ > 0)
+            --speechHold_;
+        float target = 1.0f;
+        if (stationary && speechHold_ == 0 && outputPower > 0.0f) {
+            target = std::min(1.0f, 0.178f * std::sqrt(inputPower / outputPower));
+        }
+        const float end = gain_ + (target - gain_) * (target > gain_ ? 1.0f : 0.25f);
+        const float step = (end - gain_) / kSamples;
+        for (size_t i = 0; i < kSamples; ++i) {
+            wet[i] *= gain_ + step * (i + 1);
+        }
+        gain_ = end;
+    }
+
+private:
+    bool updatePitch(const float* dry) {
+        std::memmove(history_, history_ + 80, 240 * sizeof(float));
+        float energy = 0.0f;
+        for (size_t i = 0; i < 80; ++i) {
+            float sum = 0.0f;
+            for (size_t j = 0; j < 6; ++j) sum += dry[6 * i + j];
+            history_[240 + i] = sum / 6.0f;
+        }
+        const float* window = history_ + 160;
+        for (size_t i = 0; i < 160; ++i) energy += window[i] * window[i];
+        if (energy < 160.0f) return false;
+        for (int lag = 16; lag <= 128; ++lag) {
+            const float* delayed = window - lag;
+            float cross = 0.0f;
+            float delayedEnergy = 0.0f;
+            for (size_t i = 0; i < 160; ++i) {
+                cross += window[i] * delayed[i];
+                delayedEnergy += delayed[i] * delayed[i];
+            }
+            if (cross > 0.0f && cross * cross > 0.55f * 0.55f * energy * delayedEnergy) return true;
+        }
+        return false;
+    }
+
+    float history_[320]{};
+    bool prevSpeech_ = false;
+    unsigned steadyFrames_ = 0;
+    static constexpr size_t kFrames = 20;
+    float levels_[kFrames]{};
+    size_t next_ = 0;
+    size_t filled_ = 0;
+    unsigned speechHold_ = 0;
+    float gain_ = 1.0f;
+};
+
+void testStationaryNoiseLimiterEquivalenceAndZeroAlloc() {
+
+    nomi::StationaryNoiseLimiter opt;
+    ReferenceStationaryNoiseLimiter ref;
+    SimpleRng rng;
+    constexpr size_t kN = nomi::StationaryNoiseLimiter::kSamples;
+    float dry[kN]{};
+    float wetOpt[kN]{};
+    float wetRef[kN]{};
+    size_t sampleClock = 0;
+
+    auto runFrame = [&](float vad, float residualScale) {
+        for (size_t i = 0; i < kN; ++i) {
+            wetOpt[i] = dry[i] * residualScale;
+            wetRef[i] = wetOpt[i];
+        }
+        g_allocCount.store(0, std::memory_order_relaxed);
+        g_trackAllocs.store(true, std::memory_order_release);
+        opt.apply(dry, wetOpt, vad);
+        g_trackAllocs.store(false, std::memory_order_release);
+        assert(g_allocCount.load(std::memory_order_relaxed) == 0);
+
+        ref.apply(dry, wetRef, vad);
+        for (size_t i = 0; i < kN; ++i) {
+            assert(std::fabs(wetOpt[i] - wetRef[i]) < 1e-5f);
+        }
+    };
+
+    auto fillNoise = [&](float amp) {
+        for (size_t i = 0; i < kN; ++i) dry[i] = amp * rng.nextUniform();
+        sampleClock += kN;
+    };
+    auto fillVowel = [&](float amp, float freqHz) {
+        for (size_t i = 0; i < kN; ++i) {
+            const float t = static_cast<float>(sampleClock + i) / 48000.0f;
+            dry[i] = amp * std::sin(2.0f * kPi * freqHz * t);
+        }
+        sampleClock += kN;
+    };
+    auto fillSilence = [&]() {
+        std::memset(dry, 0, sizeof(dry));
+        sampleClock += kN;
+    };
+
+    // 1. Warm-up + stationary broadband noise (including ring buffer wrap-around and suppression)
+    for (int f = 0; f < 60; ++f) {
+        fillNoise(500.0f);
+        runFrame(0.05f, 1.0f);
+    }
+
+    // 2. Persistent false-positive VAD on stationary noise
+    for (int f = 0; f < 45; ++f) {
+        fillNoise(500.0f);
+        runFrame(0.95f, 1.0f);
+    }
+
+    // 3. Non-stationary level-jump bursts and speech onsets
+    for (int f = 0; f < 30; ++f) {
+        const bool burst = (f % 4) == 0;
+        fillNoise(burst ? 4000.0f : 300.0f);
+        runFrame(burst ? 0.9f : 0.1f, 0.8f);
+    }
+
+    // 4. Voiced speech across multiple pitch frequencies including low pitch near lag = 128 (~62.5 Hz)
+    for (int f = 0; f < 25; ++f) {
+        fillVowel(2000.0f, 180.0f);
+        runFrame(0.1f, 1.0f);
+    }
+    for (int f = 0; f < 25; ++f) {
+        fillVowel(2000.0f, 62.5f);
+        runFrame(0.05f, 1.0f);
+    }
+
+    // 5. Large impulse followed by quiet vowel to test double prefix-sum precision
+    fillSilence();
+    dry[0] = 32767.0f;
+    dry[1] = -32767.0f;
+    runFrame(0.0f, 1.0f);
+    for (int f = 0; f < 30; ++f) {
+        fillVowel(300.0f, 200.0f);
+        runFrame(0.0f, 1.0f);
+    }
+
+    // 6. Silence frames
+    for (int f = 0; f < 25; ++f) {
+        fillSilence();
+        runFrame(0.0f, 1.0f);
+    }
+
+    // 7. Reset mid-stream, then verify non-stationary voiced frame at filled_ >= 8 sets speechHold_ = 12
+    g_allocCount.store(0, std::memory_order_relaxed);
+    g_trackAllocs.store(true, std::memory_order_release);
+    opt.reset();
+    g_trackAllocs.store(false, std::memory_order_release);
+    assert(g_allocCount.load(std::memory_order_relaxed) == 0);
+    ref.reset();
+
+    for (int f = 0; f < 10; ++f) {
+        fillNoise(500.0f);
+        runFrame(0.0f, 1.0f);
+    }
+    // Frame 11 (filled_ == 11 >= 8): voiced vowel with low VAD while still !stationary
+    fillVowel(500.0f, 200.0f);
+    runFrame(0.0f, 1.0f);
+    for (int f = 0; f < 30; ++f) {
+        fillNoise(500.0f);
+        runFrame(0.0f, 1.0f);
+    }
+
+    std::printf("[PASS] StationaryNoiseLimiter reference equivalence and zero-allocation check\n");
+}
+
 } // namespace
 
 int main() {
     testWifiMicStationaryNoise();
+    testStationaryNoiseLimiterEquivalenceAndZeroAlloc();
     testAllocationFree48kAnd16kAndReset();
     testUpsampler3xSpectrumAndThd();
     testUpsampler3xBitExactRingBufferAndReset();
