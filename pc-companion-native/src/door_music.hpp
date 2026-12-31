@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <cwctype>
 #include <string>
@@ -13,7 +14,8 @@ inline bool validDoorMusicFile(const std::wstring& path, uint64_t bytes) {
     const auto dot = path.rfind(L'.');
     if (dot == std::wstring::npos) return false;
     std::wstring ext = path.substr(dot);
-    for (auto& ch : ext) ch = static_cast<wchar_t>(std::towlower(ch));
+    std::transform(ext.begin(), ext.end(), ext.begin(),
+                   [](wchar_t ch) { return static_cast<wchar_t>(std::towlower(ch)); });
     return ext == L".mp3" || ext == L".m4a" || ext == L".aac" || ext == L".wav" || ext == L".ogg" || ext == L".flac";
 }
 
