@@ -224,6 +224,7 @@ public final class PresenceLightDetectorTest {
             svc.startBarometerMonitor();
             TestSupport.setField(svc, "doorSentinelEnabled", true);
             TestSupport.setField(svc, "connected", true);
+            TestSupport.setField(svc, "sensorLiveStreamEnabled", true);
             ((AtomicBoolean) TestSupport.getField(svc, "running")).set(true);
 
             // Still capability-only until first samples arrive
@@ -341,6 +342,153 @@ public final class PresenceLightDetectorTest {
         }
     }
 
+    private static void assertLightSnapshotMatchesGetters(String label, PresenceLightDetector det) {
+        PresenceLightDetector.Snapshot snap = new PresenceLightDetector.Snapshot();
+        det.readSnapshot(snap);
+        TestSupport.assertEquals(label + ": initialized", det.isInitialized(), snap.initialized);
+        TestSupport.assertTrue(label + ": currentLux",
+                Math.abs(det.getCurrentLux() - snap.currentLux) <= 1e-6f);
+        TestSupport.assertTrue(label + ": baselineLux",
+                Math.abs(det.getBaselineLux() - snap.baselineLux) <= 1e-6f);
+    }
+
+    private static void testReadSnapshotParity() {
+        PresenceLightDetector det = new PresenceLightDetector();
+        det.readSnapshot(null); // must be a safe no-op
+        assertLightSnapshotMatchesGetters("uninitialized", det);
+
+        det.onSample(300f, 0L);
+        assertLightSnapshotMatchesGetters("first-sample", det);
+
+        det.onSample(310f, 1500L);
+        assertLightSnapshotMatchesGetters("post-warmup", det);
+
+        PresenceLightDetector.Event ev = det.onSample(60f, 2000L);
+        TestSupport.assertTrue("sudden drop triggers", ev != null);
+        assertLightSnapshotMatchesGetters("post-trigger", det);
+
+        det.reset();
+        assertLightSnapshotMatchesGetters("post-reset", det);
+    }
+
+    @SuppressWarnings("unchecked")
+    private static byte[] getLatestSnapshotRef(AudioBridgeService svc) throws Exception {
+        AtomicReference<byte[]> ref =
+                (AtomicReference<byte[]>) TestSupport.getField(svc, "latestSensorLiveSnapshot");
+        return ref.get();
+    }
+
+    private static void testLiveSnapshotGatingThrottlingAndPayloadReuse() throws Exception {
+        final SensorManager fakeSm = new SensorManager();
+        fakeSm.lightWakeSensor = new Sensor(Sensor.TYPE_LIGHT, true);
+        fakeSm.pressureSensor = new Sensor(Sensor.TYPE_PRESSURE, false);
+
+        AudioBridgeService svc = new AudioBridgeService() {
+            @Override
+            public Object getSystemService(String name) {
+                if (Context.SENSOR_SERVICE.equals(name)) {
+                    return fakeSm;
+                }
+                return super.getSystemService(name);
+            }
+        };
+
+        try {
+            svc.onCreate();
+            svc.startPresenceLightMonitor();
+            svc.startBarometerMonitor();
+            TestSupport.setField(svc, "doorSentinelEnabled", true);
+            TestSupport.setField(svc, "connected", true);
+            ((AtomicBoolean) TestSupport.getField(svc, "running")).set(true);
+
+            // 1. Streaming disabled by default: samples and trigger events must do ZERO rebuilds
+            int buildsBeforeOffSamples = svc.getSensorLiveSnapshotBuildCountForTest();
+            byte[] refBeforeOffSamples = getLatestSnapshotRef(svc);
+            svc.onAmbientLightSample(400f, 0L);
+            svc.onAmbientLightSample(400f, 1500L);
+            svc.onAmbientLightSample(50f, 2000L); // triggers LIGHT_DROP while streaming is off
+            svc.onBarometerSample(1004.90f, 2000L);
+            svc.onBarometerSample(1004.92f, 2040L);
+            TestSupport.assertEquals(
+                    "zero snapshot rebuilds while sensorLiveStreamEnabled is false",
+                    buildsBeforeOffSamples,
+                    svc.getSensorLiveSnapshotBuildCountForTest());
+            TestSupport.assertTrue(
+                    "snapshot reference unchanged while streaming is off",
+                    refBeforeOffSamples == getLatestSnapshotRef(svc));
+
+            // 2. Enabling live stream via ACOUSTIC_CMD_SET_SENSOR_LIVE immediately publishes latest readings
+            byte[] liveOnCmd = new byte[]{
+                    Protocol.ACOUSTIC_CMD_VERSION,
+                    (byte) Protocol.ACOUSTIC_CMD_SET_SENSOR_LIVE,
+                    1,
+                    0
+            };
+            svc.handleAcousticCmdPayload(liveOnCmd, 0, liveOnCmd.length, true);
+            TestSupport.assertEquals(
+                    "enabling live stream must trigger immediate snapshot rebuild",
+                    buildsBeforeOffSamples + 1,
+                    svc.getSensorLiveSnapshotBuildCountForTest());
+            byte[] buf = new byte[Protocol.SENSOR_LIVE_PAYLOAD_LEN];
+            TestSupport.assertTrue("live payload available after enable", svc.encodeCurrentSensorLivePayload(buf, 0));
+            TestSupport.assertEquals("curLux reflects latest off-stream reading",
+                    50, ((buf[2] & 0xFF) << 8) | (buf[3] & 0xFF));
+            TestSupport.assertEquals("baroBaseOffset reflects latest off-stream reading",
+                    20490, ((buf[10] & 0xFF) << 8) | (buf[11] & 0xFF));
+
+            // 3. Restart monitors while streaming is enabled: simultaneous first light + baro samples at same nowMs must both publish
+            svc.startPresenceLightMonitor();
+            svc.startBarometerMonitor();
+            int buildsAfterRestart = svc.getSensorLiveSnapshotBuildCountForTest();
+            svc.onAmbientLightSample(400f, 5000L);
+            TestSupport.assertEquals("first light sample forces publish",
+                    buildsAfterRestart + 1, svc.getSensorLiveSnapshotBuildCountForTest());
+            svc.onBarometerSample(1005.00f, 5000L);
+            TestSupport.assertEquals("simultaneous first baro sample at same nowMs also forces publish",
+                    buildsAfterRestart + 2, svc.getSensorLiveSnapshotBuildCountForTest());
+            TestSupport.assertTrue("encoded after simultaneous first samples", svc.encodeCurrentSensorLivePayload(buf, 0));
+            TestSupport.assertTrue("HAS_LIGHT set", (buf[1] & Protocol.SENSOR_LIVE_HAS_LIGHT) != 0);
+            TestSupport.assertTrue("HAS_BARO set", (buf[1] & Protocol.SENSOR_LIVE_HAS_BARO) != 0);
+
+            // 4. 8 Hz (125 ms) throttling: samples within < 125 ms do not rebuild, sample at >= 125 ms rebuilds
+            int buildsBeforeThrottle = svc.getSensorLiveSnapshotBuildCountForTest();
+            svc.onBarometerSample(1005.01f, 5040L);
+            svc.onBarometerSample(1005.02f, 5080L);
+            svc.onAmbientLightSample(400f, 5120L);
+            TestSupport.assertEquals("samples within 125 ms window must be throttled",
+                    buildsBeforeThrottle, svc.getSensorLiveSnapshotBuildCountForTest());
+            svc.onAmbientLightSample(400f, 5125L);
+            TestSupport.assertEquals("sample at 125 ms boundary must rebuild",
+                    buildsBeforeThrottle + 1, svc.getSensorLiveSnapshotBuildCountForTest());
+
+            // 5. Unchanged payload reuse: rebuild with identical encoded bytes must reuse the existing byte[] reference
+            byte[] refAfterSteady = getLatestSnapshotRef(svc);
+            int buildsBeforeUnchanged = svc.getSensorLiveSnapshotBuildCountForTest();
+            svc.onAmbientLightSample(400f, 5250L);
+            TestSupport.assertEquals("125 ms elapsed triggers rebuild check",
+                    buildsBeforeUnchanged + 1, svc.getSensorLiveSnapshotBuildCountForTest());
+            TestSupport.assertTrue(
+                    "unchanged 12-byte payload must reuse existing byte[] reference without reallocating",
+                    refAfterSteady == getLatestSnapshotRef(svc));
+
+            // 6. Trigger event inside throttle window forces immediate publish
+            svc.onAmbientLightSample(400f, 7000L); // past warmup (5000 + 1200 = 6200)
+            int buildsBeforeTrigger = svc.getSensorLiveSnapshotBuildCountForTest();
+            svc.onAmbientLightSample(50f, 7040L); // 40 ms after 7000L, triggers LIGHT_DROP
+            TestSupport.assertEquals("detector trigger event inside 125 ms window must force immediate publish",
+                    buildsBeforeTrigger + 1, svc.getSensorLiveSnapshotBuildCountForTest());
+
+            // 7. Non-monotonic timestamp (nowMs < lastSensorLivePublishMs) is treated as due and never stalls
+            int buildsBeforeNonMono = svc.getSensorLiveSnapshotBuildCountForTest();
+            svc.onAmbientLightSample(60f, 100L);
+            TestSupport.assertEquals("non-monotonic timestamp must be treated as due",
+                    buildsBeforeNonMono + 1, svc.getSensorLiveSnapshotBuildCountForTest());
+        } finally {
+            svc.onDestroy();
+            ((ExecutorService) TestSupport.getField(svc, "controlExecutor")).awaitTermination(5, TimeUnit.SECONDS);
+        }
+    }
+
     public static void main(String[] args) throws Exception {
         testWarmupAndNormalJitterIgnored();
         testSlowDaylightDriftIgnored();
@@ -351,6 +499,8 @@ public final class PresenceLightDetectorTest {
         testServiceSensorLifecycle();
         testSensorsRegisterWithBackgroundHandlerThread();
         testLiveSnapshotWaitFreeAndNoTornReads();
+        testReadSnapshotParity();
+        testLiveSnapshotGatingThrottlingAndPayloadReuse();
         System.out.println("PresenceLightDetectorTest PASSED");
     }
 }

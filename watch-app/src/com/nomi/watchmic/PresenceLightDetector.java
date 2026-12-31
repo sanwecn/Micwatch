@@ -51,6 +51,12 @@ public final class PresenceLightDetector {
         cooldownUntilMs = 0L;
     }
 
+    public static final class Snapshot {
+        public boolean initialized;
+        public float currentLux;
+        public float baselineLux;
+    }
+
     public synchronized float getCurrentLux() {
         return currentLux;
     }
@@ -61,6 +67,15 @@ public final class PresenceLightDetector {
 
     public synchronized boolean isInitialized() {
         return initialized;
+    }
+
+    public synchronized void readSnapshot(Snapshot out) {
+        if (out == null) {
+            return;
+        }
+        out.initialized = initialized;
+        out.currentLux = currentLux;
+        out.baselineLux = baselineLux;
     }
 
     /**

@@ -9,6 +9,7 @@ public class WatchTelemetryTest {
         testEncodeTelemetryPayloadAndClamping();
         testServiceTelemetrySchedulingAndEncoding();
         testSensorCapabilitiesWirelessLightGatingAndWatchOptOut();
+        testSensorCapabilityCachingPerSensorManager();
         System.out.println("WatchTelemetryTest PASSED");
     }
 
@@ -205,6 +206,92 @@ public class WatchTelemetryTest {
                     sm.lastRegisteredSensor == sm.lightWakeSensor && sm.lastRegisteredSensor.isWakeUpSensor());
         } finally {
             svc.onDestroy();
+        }
+    }
+
+    private static final class CountingSensorManager extends android.hardware.SensorManager {
+        int getDefaultSensorCalls = 0;
+
+        @Override
+        public android.hardware.Sensor getDefaultSensor(int type) {
+            getDefaultSensorCalls++;
+            return super.getDefaultSensor(type);
+        }
+
+        @Override
+        public android.hardware.Sensor getDefaultSensor(int type, boolean wakeUp) {
+            getDefaultSensorCalls++;
+            return super.getDefaultSensor(type, wakeUp);
+        }
+    }
+
+    private static void testSensorCapabilityCachingPerSensorManager() throws Exception {
+        // 1. onCreate() populates cached capabilities once; repeated queries/telemetry/snapshots do 0 extra lookups
+        final CountingSensorManager sm1 = new CountingSensorManager();
+        sm1.lightWakeSensor = new android.hardware.Sensor(android.hardware.Sensor.TYPE_LIGHT, true);
+        sm1.pressureSensor = new android.hardware.Sensor(android.hardware.Sensor.TYPE_PRESSURE, false);
+
+        AudioBridgeService svc = new AudioBridgeService() {
+            @Override
+            public Object getSystemService(String name) {
+                if (android.content.Context.SENSOR_SERVICE.equals(name)) {
+                    return sm1;
+                }
+                return super.getSystemService(name);
+            }
+        };
+        try {
+            svc.onCreate();
+            int callsAfterCreate = sm1.getDefaultSensorCalls;
+            TestSupport.assertEquals("onCreate queries light(wake) + pressure once", 2, callsAfterCreate);
+
+            byte[] telBuf = new byte[Protocol.TELEMETRY_PAYLOAD_LEN];
+            byte[] liveBuf = new byte[Protocol.SENSOR_LIVE_PAYLOAD_LEN];
+            for (int i = 0; i < 10; i++) {
+                TestSupport.assertTrue("cached hasLight", svc.hasLightSensorHardware());
+                TestSupport.assertTrue("cached hasPressure", svc.hasPressureSensorHardware());
+                svc.encodeSessionTelemetry(
+                        telBuf, 0, Mode.USB, false, false, false, false,
+                        90, 90, 48000, 1000L, 0, 0, 100L, 0L, 0);
+                TestSupport.assertTrue("live payload encodes", svc.encodeCurrentSensorLivePayload(liveBuf, 0));
+            }
+            TestSupport.assertEquals(
+                    "repeated capability/telemetry/snapshot calls must perform 0 additional getDefaultSensor calls",
+                    callsAfterCreate,
+                    sm1.getDefaultSensorCalls);
+        } finally {
+            svc.onDestroy();
+        }
+
+        // 2. Reflection-injected SensorManager without onCreate() populates lazily once and refreshes on SM change
+        AudioBridgeService refSvc = new AudioBridgeService();
+        try {
+            CountingSensorManager emptySm = new CountingSensorManager();
+            TestSupport.setField(refSvc, "sensorManager", emptySm);
+            TestSupport.assertTrue("emptySm has no light", !refSvc.hasLightSensorHardware());
+            TestSupport.assertTrue("emptySm has no pressure", !refSvc.hasPressureSensorHardware());
+            int callsAfterEmptyInit = emptySm.getDefaultSensorCalls;
+            TestSupport.assertEquals("emptySm queries 3 light variants + 1 pressure once", 4, callsAfterEmptyInit);
+
+            TestSupport.assertTrue("second hasLight uses cache", !refSvc.hasLightSensorHardware());
+            TestSupport.assertTrue("second hasPressure uses cache", !refSvc.hasPressureSensorHardware());
+            TestSupport.assertEquals("no extra queries for same emptySm",
+                    callsAfterEmptyInit, emptySm.getDefaultSensorCalls);
+
+            CountingSensorManager hwSm = new CountingSensorManager();
+            hwSm.lightNonWakeSensor = new android.hardware.Sensor(android.hardware.Sensor.TYPE_LIGHT, false);
+            hwSm.pressureSensor = new android.hardware.Sensor(android.hardware.Sensor.TYPE_PRESSURE, false);
+            TestSupport.setField(refSvc, "sensorManager", hwSm);
+            TestSupport.assertTrue("swapped SensorManager refreshes hasLight", refSvc.hasLightSensorHardware());
+            TestSupport.assertTrue("swapped SensorManager refreshes hasPressure", refSvc.hasPressureSensorHardware());
+            int callsAfterSwap = hwSm.getDefaultSensorCalls;
+            TestSupport.assertEquals("hwSm queries light(wake miss + non-wake hit) + pressure once", 3, callsAfterSwap);
+
+            TestSupport.assertTrue("cached hasLight after swap", refSvc.hasLightSensorHardware());
+            TestSupport.assertTrue("cached hasPressure after swap", refSvc.hasPressureSensorHardware());
+            TestSupport.assertEquals("no extra queries for same hwSm", callsAfterSwap, hwSm.getDefaultSensorCalls);
+        } finally {
+            refSvc.onDestroy();
         }
     }
 }

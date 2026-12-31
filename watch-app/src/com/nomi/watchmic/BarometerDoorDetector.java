@@ -142,6 +142,13 @@ public final class BarometerDoorDetector {
         pulsePeakDeltaPa = 0.0;
     }
 
+    public static final class Snapshot {
+        public boolean initialized;
+        public double currentDeltaPa;
+        public double baselinePa;
+        public double currentThresholdPa;
+    }
+
     public synchronized boolean isInitialized() {
         return initialized;
     }
@@ -156,6 +163,16 @@ public final class BarometerDoorDetector {
 
     public synchronized double getCurrentThresholdPa() {
         return Math.max(minThresholdPa, noiseMadPa * snrMultiplier);
+    }
+
+    public synchronized void readSnapshot(Snapshot out) {
+        if (out == null) {
+            return;
+        }
+        out.initialized = initialized;
+        out.currentDeltaPa = initialized ? (fastPa - baselinePa) : 0.0;
+        out.baselinePa = baselinePa;
+        out.currentThresholdPa = Math.max(minThresholdPa, noiseMadPa * snrMultiplier);
     }
 
     /**

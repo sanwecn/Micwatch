@@ -452,6 +452,40 @@ public final class BarometerDoorDetectorTest {
         TestSupport.assertEquals("Jittered cached detector must trigger door close event", 1, jitterEvents);
     }
 
+    private static void assertBaroSnapshotMatchesGetters(String label, BarometerDoorDetector det) {
+        BarometerDoorDetector.Snapshot snap = new BarometerDoorDetector.Snapshot();
+        det.readSnapshot(snap);
+        TestSupport.assertEquals(label + ": initialized", det.isInitialized(), snap.initialized);
+        TestSupport.assertTrue(label + ": currentDeltaPa",
+                Math.abs(det.getCurrentDeltaPa() - snap.currentDeltaPa) <= 1e-12);
+        TestSupport.assertTrue(label + ": baselinePa",
+                Math.abs(det.getBaselinePa() - snap.baselinePa) <= 1e-12);
+        TestSupport.assertTrue(label + ": currentThresholdPa",
+                Math.abs(det.getCurrentThresholdPa() - snap.currentThresholdPa) <= 1e-12);
+    }
+
+    private static void testReadSnapshotParity() {
+        BarometerDoorDetector det = new BarometerDoorDetector();
+        det.readSnapshot(null); // must be a safe no-op
+        assertBaroSnapshotMatchesGetters("uninitialized", det);
+
+        det.setSensitivityCode(Protocol.DOOR_SENSITIVITY_HIGH);
+        assertBaroSnapshotMatchesGetters("high-sensitivity-uninitialized", det);
+
+        long t = 1000L;
+        det.onSampleHpa(1004.90f, t);
+        assertBaroSnapshotMatchesGetters("first-sample", det);
+
+        feedQuietRoom(det, t + 40L, 80, 1004.90f);
+        assertBaroSnapshotMatchesGetters("post-warmup", det);
+
+        det.onSampleHpa(1004.84f, t + 81L * 40L);
+        assertBaroSnapshotMatchesGetters("in-pulse", det);
+
+        det.reset();
+        assertBaroSnapshotMatchesGetters("post-reset", det);
+    }
+
     public static void main(String[] args) {
         testQuietRoomAndSlowDriftNeverTrigger();
         testSingleSampleGlitchRejected();
@@ -460,6 +494,7 @@ public final class BarometerDoorDetectorTest {
         testPermanentPressureStepTriggersOnlyOnce();
         testSensitivityPresetsAndWireCodes();
         testCachedDecayFactorsSteady40msAndJittered();
+        testReadSnapshotParity();
         System.out.println("BarometerDoorDetectorTest PASSED");
     }
 }
