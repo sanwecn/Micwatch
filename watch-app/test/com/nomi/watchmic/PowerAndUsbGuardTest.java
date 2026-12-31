@@ -126,6 +126,18 @@ public class PowerAndUsbGuardTest {
                 WatchPolicy.shouldResumeFaceAnimation(Mode.WIFI_MIC, false));
         TestSupport.assertTrue("Face animation must resume in BLUETOOTH mode when recovery overlay is hidden",
                 WatchPolicy.shouldResumeFaceAnimation(Mode.BLUETOOTH, false));
+        TestSupport.assertTrue("Face animation must not resume in USB mode while CalibrationOverlayView is visible",
+                !WatchPolicy.shouldResumeFaceAnimation(Mode.USB, false, false, true));
+        TestSupport.assertTrue("Face animation must not resume in USB mode while WifiPairingView is visible",
+                !WatchPolicy.shouldResumeFaceAnimation(Mode.USB, false, true, false));
+        TestSupport.assertTrue("Face animation must not resume in USB mode while RecoveryOverlayView is visible",
+                !WatchPolicy.shouldResumeFaceAnimation(Mode.USB, true, false, false));
+        TestSupport.assertTrue("Face animation must not resume when activeMode is null (4-arg)",
+                !WatchPolicy.shouldResumeFaceAnimation(null, false, false, false));
+        TestSupport.assertTrue("Face animation must not resume when activeMode is Mode.NONE (4-arg)",
+                !WatchPolicy.shouldResumeFaceAnimation(Mode.NONE, false, false, false));
+        TestSupport.assertTrue("Face animation must resume in USB mode once all modal overlays clear",
+                WatchPolicy.shouldResumeFaceAnimation(Mode.USB, false, false, false));
         System.out.println("PASS testResumeFaceAnimationPolicy");
     }
 
