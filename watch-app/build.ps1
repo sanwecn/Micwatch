@@ -9,6 +9,43 @@ $ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent $MyInvocation.MyCommand.Path
 $ProjRoot = Split-Path -Parent $Root
 
+# Resolve SOURCE_DATE_EPOCH: environment variable -> git commit timestamp -> fixed UTC fallback (2024-01-01T00:00:00Z)
+$DefaultSourceDateEpoch = [int64]1704067200
+$MinZipEpoch = [int64]315532800 # 1980-01-01T00:00:00Z (minimum DOS ZIP timestamp)
+[int64]$SourceDateEpoch = $DefaultSourceDateEpoch
+$SourceDateOrigin = "fallback"
+
+if (-not [string]::IsNullOrWhiteSpace($env:SOURCE_DATE_EPOCH)) {
+    $RawEpoch = $env:SOURCE_DATE_EPOCH.Trim()
+    [int64]$ParsedEpoch = 0
+    if (-not [int64]::TryParse($RawEpoch, [ref]$ParsedEpoch) -or $ParsedEpoch -lt 0) {
+        throw "Invalid SOURCE_DATE_EPOCH value '$RawEpoch'. Expected a non-negative integer Unix timestamp."
+    }
+    $SourceDateEpoch = $ParsedEpoch
+    $SourceDateOrigin = "env"
+} elseif (Get-Command git -ErrorAction SilentlyContinue) {
+    $PrevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        $GitEpochOut = & git -C $ProjRoot log -1 --format=%ct 2>$null
+        if ($LASTEXITCODE -eq 0 -and $GitEpochOut) {
+            $GitEpochText = (($GitEpochOut | Select-Object -First 1).ToString()).Trim()
+            [int64]$ParsedEpoch = 0
+            if ([int64]::TryParse($GitEpochText, [ref]$ParsedEpoch) -and $ParsedEpoch -ge 0) {
+                $SourceDateEpoch = $ParsedEpoch
+                $SourceDateOrigin = "git"
+            }
+        }
+    } finally {
+        $ErrorActionPreference = $PrevEap
+    }
+}
+
+$env:SOURCE_DATE_EPOCH = $SourceDateEpoch.ToString()
+$ZipTimestampEpoch = if ($SourceDateEpoch -lt $MinZipEpoch) { $MinZipEpoch } else { $SourceDateEpoch }
+$SourceDateUtc = [DateTimeOffset]::FromUnixTimeSeconds($ZipTimestampEpoch).UtcDateTime
+Write-Host "Using SOURCE_DATE_EPOCH: $SourceDateEpoch ($($SourceDateUtc.ToString('yyyy-MM-ddTHH:mm:ssZ')), source: $SourceDateOrigin)"
+
 $ReleaseEnvVars = @(
     "ANDROID_KEYSTORE_PATH",
     "ANDROID_KEYSTORE_PASSWORD",
@@ -153,23 +190,49 @@ $JavacLintHelp = (& javac --help-lint) -join "`n"
 if ($LASTEXITCODE -eq 0 -and $JavacLintHelp -match '\bthis-escape\b') {
     $JavacXlint = "$JavacXlint,-this-escape"
 }
-$JavaFiles = @(Get-ChildItem -Path (Join-Path $Root "src"), $GenDir -Filter "*.java" -Recurse | ForEach-Object { $_.FullName })
+$JavaFiles = [string[]]@(Get-ChildItem -Path (Join-Path $Root "src"), $GenDir -Filter "*.java" -Recurse | ForEach-Object { $_.FullName })
+[Array]::Sort($JavaFiles, [System.StringComparer]::Ordinal)
 & javac --release 8 -encoding UTF-8 $JavacXlint -Werror -classpath $AndroidJar -d $ClassesDir $JavaFiles
 if ($LASTEXITCODE -ne 0) { throw "javac failed" }
 
 Write-Host "[4/6] Converting bytecode to DEX with d8..."
 # d8.bat expands its arguments through cmd.exe, which limits the command line to 8191 characters.
 $ClassesJar = Join-Path $BuildDir "classes.jar"
-& jar cf $ClassesJar -C $ClassesDir .
-if ($LASTEXITCODE -ne 0) { throw "jar cf classes.jar failed" }
+$ClassesDirFull = (Resolve-Path -LiteralPath $ClassesDir).ProviderPath.TrimEnd('\', '/')
+$ClassFileItems = @(Get-ChildItem -LiteralPath $ClassesDirFull -File -Recurse)
+foreach ($Item in $ClassFileItems) {
+    $Item.LastWriteTimeUtc = $SourceDateUtc
+}
+$ClassRelPaths = [string[]]@(
+    $ClassFileItems | ForEach-Object {
+        $_.FullName.Substring($ClassesDirFull.Length + 1) -replace '\\', '/'
+    }
+)
+[Array]::Sort($ClassRelPaths, [System.StringComparer]::Ordinal)
+$ClassesListPath = Join-Path $BuildDir "classes.list"
+[System.IO.File]::WriteAllLines($ClassesListPath, $ClassRelPaths, (New-Object System.Text.UTF8Encoding($false)))
+
+Push-Location $ClassesDirFull
+try {
+    & jar -J-Duser.timezone=UTC cfM $ClassesJar "@$ClassesListPath"
+    if ($LASTEXITCODE -ne 0) { throw "jar cf classes.jar failed" }
+} finally {
+    Pop-Location
+}
 & $D8 --min-api 26 --lib $AndroidJar --output $DexDir $ClassesJar
 if ($LASTEXITCODE -ne 0) { throw "d8 failed" }
 
 Write-Host "[5/6] Packaging classes.dex into APK & zipalign..."
+$ClassesDexPath = Join-Path $DexDir "classes.dex"
+(Get-Item -LiteralPath $ClassesDexPath).LastWriteTimeUtc = $SourceDateUtc
+(Get-Item -LiteralPath $UnalignedApk).LastWriteTimeUtc = $SourceDateUtc
 Push-Location $DexDir
-& jar uf $UnalignedApk "classes.dex"
-if ($LASTEXITCODE -ne 0) { Pop-Location; throw "jar uf failed" }
-Pop-Location
+try {
+    & jar -J-Duser.timezone=UTC uf $UnalignedApk "classes.dex"
+    if ($LASTEXITCODE -ne 0) { throw "jar uf failed" }
+} finally {
+    Pop-Location
+}
 
 $AlignedApk = Join-Path $BuildDir "app-aligned.apk"
 & $ZipAlign -f 4 $UnalignedApk $AlignedApk

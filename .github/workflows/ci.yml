@@ -27,6 +27,17 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      - name: Export SOURCE_DATE_EPOCH from Git commit
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $epoch = (& git log -1 --format=%ct).Trim()
+          if ($LASTEXITCODE -ne 0 -or $epoch -notmatch '^\d+$') {
+            throw "Failed to resolve SOURCE_DATE_EPOCH from git commit (got '$epoch')."
+          }
+          "SOURCE_DATE_EPOCH=$epoch" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Write-Host "Exported SOURCE_DATE_EPOCH=$epoch"
+
       - name: Set up LLVM-MinGW UCRT toolchain
         uses: ./.github/actions/setup-llvm-mingw
 
@@ -39,22 +50,41 @@ jobs:
         shell: pwsh
         run: node --test scripts/push-telemetry-to-stitch.test.mjs
 
-      - name: Build NomiWatchMic.exe via pc-companion-native/build.ps1
+      - name: Build and verify deterministic NomiWatchMic.exe via pc-companion-native/build.ps1
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
+          $DistDir = "pc-companion-native/dist"
+          $OutExe = "pc-companion-native/dist/NomiWatchMic.exe"
+
+          if (Test-Path -LiteralPath $DistDir) {
+            Remove-Item -LiteralPath $DistDir -Recurse -Force
+          }
           powershell -ExecutionPolicy Bypass -File pc-companion-native/build.ps1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Test-Path -LiteralPath $OutExe -PathType Leaf) -or (Get-Item -LiteralPath $OutExe).Length -le 0) {
+            throw "Expected non-empty build output from build 1: $OutExe"
+          }
+          $Hash1 = (Get-FileHash -Algorithm SHA256 -LiteralPath $OutExe).Hash.ToLowerInvariant()
+          $Size1 = (Get-Item -LiteralPath $OutExe).Length
+          Write-Host "Build 1 $OutExe ($Size1 bytes) SHA-256: $Hash1"
 
-          $OutExe = "pc-companion-native/dist/NomiWatchMic.exe"
-          if (-not (Test-Path $OutExe)) {
-            throw "Expected build output missing: $OutExe"
+          Start-Sleep -Seconds 3
+
+          Remove-Item -LiteralPath $DistDir -Recurse -Force
+          powershell -ExecutionPolicy Bypass -File pc-companion-native/build.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Test-Path -LiteralPath $OutExe -PathType Leaf) -or (Get-Item -LiteralPath $OutExe).Length -le 0) {
+            throw "Expected non-empty build output from build 2: $OutExe"
           }
-          $Size = (Get-Item $OutExe).Length
-          if ($Size -le 0) {
-            throw "Expected non-empty build output: $OutExe"
+          $Hash2 = (Get-FileHash -Algorithm SHA256 -LiteralPath $OutExe).Hash.ToLowerInvariant()
+          $Size2 = (Get-Item -LiteralPath $OutExe).Length
+          Write-Host "Build 2 $OutExe ($Size2 bytes) SHA-256: $Hash2"
+
+          if ($Hash1 -ne $Hash2) {
+            throw "Non-deterministic NomiWatchMic.exe build detected: Build 1 ($Hash1) != Build 2 ($Hash2)"
           }
-          Write-Host "Verified $OutExe ($Size bytes)"
+          Write-Host "Verified deterministic $OutExe ($Size2 bytes, SHA-256: $Hash2)"
 
       - name: Compile and run native C++20 unit tests on Windows
         shell: pwsh
@@ -79,6 +109,17 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      - name: Export SOURCE_DATE_EPOCH from Git commit
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $epoch = (& git log -1 --format=%ct).Trim()
+          if ($LASTEXITCODE -ne 0 -or $epoch -notmatch '^\d+$') {
+            throw "Failed to resolve SOURCE_DATE_EPOCH from git commit (got '$epoch')."
+          }
+          "SOURCE_DATE_EPOCH=$epoch" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Write-Host "Exported SOURCE_DATE_EPOCH=$epoch"
+
       - name: Set up Temurin JDK 17
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
@@ -88,22 +129,42 @@ jobs:
       - name: Set up Android SDK
         uses: ./.github/actions/setup-android-sdk
 
-      - name: Build NomiWatchMic.apk via watch-app/build.ps1
+      - name: Build and verify deterministic NomiWatchMic.apk via watch-app/build.ps1
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
+          $BuildDir = "watch-app/build"
+          $OutApk = "watch-app/build/NomiWatchMic.apk"
+
+          if (Test-Path -LiteralPath $BuildDir) {
+            Remove-Item -LiteralPath $BuildDir -Recurse -Force
+          }
           powershell -ExecutionPolicy Bypass -File watch-app/build.ps1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Test-Path -LiteralPath $OutApk -PathType Leaf) -or (Get-Item -LiteralPath $OutApk).Length -le 0) {
+            throw "Expected non-empty APK output from build 1: $OutApk"
+          }
+          $Hash1 = (Get-FileHash -Algorithm SHA256 -LiteralPath $OutApk).Hash.ToLowerInvariant()
+          $Size1 = (Get-Item -LiteralPath $OutApk).Length
+          Write-Host "Build 1 $OutApk ($Size1 bytes) SHA-256: $Hash1"
 
-          $OutApk = "watch-app/build/NomiWatchMic.apk"
-          if (-not (Test-Path $OutApk)) {
-            throw "Expected APK output missing: $OutApk"
+          Start-Sleep -Seconds 3
+
+          # Clean build output while keeping watch-app/debug.keystore so both builds sign with the same key.
+          Remove-Item -LiteralPath $BuildDir -Recurse -Force
+          powershell -ExecutionPolicy Bypass -File watch-app/build.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Test-Path -LiteralPath $OutApk -PathType Leaf) -or (Get-Item -LiteralPath $OutApk).Length -le 0) {
+            throw "Expected non-empty APK output from build 2: $OutApk"
           }
-          $Size = (Get-Item $OutApk).Length
-          if ($Size -le 0) {
-            throw "Expected non-empty APK output: $OutApk"
+          $Hash2 = (Get-FileHash -Algorithm SHA256 -LiteralPath $OutApk).Hash.ToLowerInvariant()
+          $Size2 = (Get-Item -LiteralPath $OutApk).Length
+          Write-Host "Build 2 $OutApk ($Size2 bytes) SHA-256: $Hash2"
+
+          if ($Hash1 -ne $Hash2) {
+            throw "Non-deterministic NomiWatchMic.apk build detected: Build 1 ($Hash1) != Build 2 ($Hash2)"
           }
-          Write-Host "Verified $OutApk ($Size bytes)"
+          Write-Host "Verified deterministic $OutApk ($Size2 bytes, SHA-256: $Hash2)"
 
       - name: Run Wear OS JVM unit tests
         shell: pwsh

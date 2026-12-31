@@ -101,6 +101,37 @@ Requires Node.js 22+ (no external npm dependencies):
 node --test scripts/push-telemetry-to-stitch.test.mjs
 ```
 
+### 7. Reproducible Builds & Double-Build Verification
+
+Both `pc-companion-native/build.ps1` and `watch-app/build.ps1` produce bit-for-bit reproducible binaries when invoked with identical inputs and signing keys:
+
+- **`SOURCE_DATE_EPOCH` resolution**: Both scripts resolve `SOURCE_DATE_EPOCH` from the environment variable first, then from the checked-out Git commit timestamp (`git log -1 --format=%ct`), and finally from the fixed UTC fallback `1704067200` (`2024-01-01T00:00:00Z`). Both `.github/workflows/ci.yml` and `.github/workflows/release.yml` export `SOURCE_DATE_EPOCH` from the checked-out Git commit.
+- **Native Windows (`pc-companion-native/build.ps1`)**: Compiles C and C++ sources with `-ffile-prefix-map` to strip host/runner paths, links with `-Wl,--no-insert-timestamp` to zero PE/COFF link timestamps, and zeroes the COFF header `TimeDateStamp` in the `llvm-windres` resource object.
+- **Watch App APK (`watch-app/build.ps1`)**: Sorts collected `.java` source paths with ordinal comparison before `javac`, normalizes file modification times to `SOURCE_DATE_EPOCH` (clamped to DOS ZIP minimum `1980-01-01T00:00:00Z`), sorts `classes.jar` inputs via an `@argfile`, and invokes `jar -J-Duser.timezone=UTC cfM` and `jar -J-Duser.timezone=UTC uf`.
+- **CI double-build gate**: `pc-companion-native-build` and `watch-app-build-and-test` in `.github/workflows/ci.yml` (as well as `dry_run: true` runs of `.github/workflows/release.yml`) build each binary twice with a 3-second delay and fail if the SHA-256 digests differ. Both watch builds reuse the same local `watch-app/debug.keystore` without uploading it.
+
+To verify determinism locally on Windows PowerShell:
+
+```powershell
+# Verify NomiWatchMic.exe determinism
+powershell -ExecutionPolicy Bypass -File pc-companion-native/build.ps1
+$h1 = (Get-FileHash -Algorithm SHA256 pc-companion-native/dist/NomiWatchMic.exe).Hash
+Start-Sleep -Seconds 3
+Remove-Item -Recurse -Force pc-companion-native/dist
+powershell -ExecutionPolicy Bypass -File pc-companion-native/build.ps1
+$h2 = (Get-FileHash -Algorithm SHA256 pc-companion-native/dist/NomiWatchMic.exe).Hash
+if ($h1 -ne $h2) { throw "EXE mismatch: $h1 != $h2" }
+
+# Verify NomiWatchMic.apk determinism (reuses watch-app/debug.keystore across both builds)
+powershell -ExecutionPolicy Bypass -File watch-app/build.ps1
+$a1 = (Get-FileHash -Algorithm SHA256 watch-app/build/NomiWatchMic.apk).Hash
+Start-Sleep -Seconds 3
+Remove-Item -Recurse -Force watch-app/build
+powershell -ExecutionPolicy Bypass -File watch-app/build.ps1
+$a2 = (Get-FileHash -Algorithm SHA256 watch-app/build/NomiWatchMic.apk).Hash
+if ($a1 -ne $a2) { throw "APK mismatch: $a1 != $a2" }
+```
+
 ## Release Process
 
 `watch-app/AndroidManifest.xml` is the single source of truth for `android:versionCode` and `android:versionName`. Pushing a git tag `vX.Y.Z` matching `android:versionName` triggers `.github/workflows/release.yml`, which runs a fast `ubuntu-latest` `preflight` job before running the shared Linux unit test gate (`test` via `.github/workflows/unit-tests.yml`) in parallel with `build-watch` and `build-pc`, then generating `SHA256SUMS.txt`, attesting SLSA provenance, and publishing the GitHub Release.

@@ -1,12 +1,54 @@
 $ErrorActionPreference = "Stop"
 
 $ProjectDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+$RepoRoot = [System.IO.Path]::GetFullPath((Split-Path -Parent $ProjectDir)).TrimEnd('\', '/')
 $DistDir = Join-Path $ProjectDir "dist"
 $OutExe = Join-Path $DistDir "NomiWatchMic.exe"
 $SrcDir = Join-Path $ProjectDir "src"
 $SrcMain = Join-Path $SrcDir "main.cpp"
 $SrcRc = Join-Path $SrcDir "app.rc"
 $ResObj = Join-Path $DistDir "app.res.o"
+
+# Resolve SOURCE_DATE_EPOCH: environment variable -> git commit timestamp -> fixed UTC fallback (2024-01-01T00:00:00Z)
+$DefaultSourceDateEpoch = [int64]1704067200
+[int64]$SourceDateEpoch = $DefaultSourceDateEpoch
+$SourceDateOrigin = "fallback"
+
+if (-not [string]::IsNullOrWhiteSpace($env:SOURCE_DATE_EPOCH)) {
+    $RawEpoch = $env:SOURCE_DATE_EPOCH.Trim()
+    [int64]$ParsedEpoch = 0
+    if (-not [int64]::TryParse($RawEpoch, [ref]$ParsedEpoch) -or $ParsedEpoch -lt 0) {
+        throw "Invalid SOURCE_DATE_EPOCH value '$RawEpoch'. Expected a non-negative integer Unix timestamp."
+    }
+    $SourceDateEpoch = $ParsedEpoch
+    $SourceDateOrigin = "env"
+} elseif (Get-Command git -ErrorAction SilentlyContinue) {
+    $PrevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        $GitEpochOut = & git -C $RepoRoot log -1 --format=%ct 2>$null
+        if ($LASTEXITCODE -eq 0 -and $GitEpochOut) {
+            $GitEpochText = (($GitEpochOut | Select-Object -First 1).ToString()).Trim()
+            [int64]$ParsedEpoch = 0
+            if ([int64]::TryParse($GitEpochText, [ref]$ParsedEpoch) -and $ParsedEpoch -ge 0) {
+                $SourceDateEpoch = $ParsedEpoch
+                $SourceDateOrigin = "git"
+            }
+        }
+    } finally {
+        $ErrorActionPreference = $PrevEap
+    }
+}
+
+$env:SOURCE_DATE_EPOCH = $SourceDateEpoch.ToString()
+$SourceDateUtc = [DateTimeOffset]::FromUnixTimeSeconds($SourceDateEpoch).UtcDateTime
+Write-Host "Using SOURCE_DATE_EPOCH: $SourceDateEpoch ($($SourceDateUtc.ToString('yyyy-MM-ddTHH:mm:ssZ')), source: $SourceDateOrigin)"
+
+$PrefixMapFlags = @("-ffile-prefix-map=$RepoRoot=.")
+$RepoRootFwd = $RepoRoot -replace '\\', '/'
+if ($RepoRootFwd -ne $RepoRoot) {
+    $PrefixMapFlags += "-ffile-prefix-map=$RepoRootFwd=."
+}
 
 if (!(Test-Path $DistDir)) {
     New-Item -ItemType Directory -Path $DistDir | Out-Null
@@ -88,6 +130,15 @@ try {
     if ($LASTEXITCODE -ne 0) {
         throw "Resource compilation failed with exit code $LASTEXITCODE"
     }
+    # Zero the 4-byte COFF header TimeDateStamp (offsets 4..7) so resource objects are bit-deterministic.
+    $ResBytes = [System.IO.File]::ReadAllBytes($ResObj)
+    if ($ResBytes.Length -ge 20) {
+        $ResBytes[4] = 0
+        $ResBytes[5] = 0
+        $ResBytes[6] = 0
+        $ResBytes[7] = 0
+        [System.IO.File]::WriteAllBytes($ResObj, $ResBytes)
+    }
 
     foreach ($FileName in $RnnoiseFiles) {
         $CPath = Join-Path $RnnoiseSrc $FileName
@@ -103,7 +154,8 @@ try {
             "-flto",
             "-ffunction-sections",
             "-fdata-sections",
-            "-D_USE_MATH_DEFINES",
+            "-D_USE_MATH_DEFINES"
+        ) + $PrefixMapFlags + @(
             "-I", $RnnoiseInc,
             "-I", $RnnoiseSrc,
             "-c", $CPath,
@@ -132,10 +184,12 @@ try {
         "-static-libgcc",
         "-static-libstdc++",
         "-Wl,--gc-sections",
+        "-Wl,--no-insert-timestamp",
         "-Wall",
         "-Wextra",
         "-Wno-unused-parameter",
-        "-Werror",
+        "-Werror"
+    ) + $PrefixMapFlags + @(
         "-I", $RnnoiseInc,
         $SrcMain
     ) + $RnnoiseObjs + @(
