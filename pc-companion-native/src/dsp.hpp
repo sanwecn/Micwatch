@@ -102,10 +102,15 @@ public:
         lastSample_ = 0.0f;
     }
 
+    bool isPrimed() const noexcept { return primed_; }
+
     float pull(AudioRingBuffer& rb, float* dstMono, size_t outCount, uint32_t srcRate, uint32_t dstRate, float targetMs,
-               bool countUnderruns = true, bool primeToTarget = false) {
+               bool countUnderruns = true, bool primeToTarget = false, bool* outSilent = nullptr) {
         if (srcRate == 0 || dstRate == 0) {
-            std::memset(dstMono, 0, outCount * sizeof(float));
+            if (outCount > 0) {
+                std::memset(dstMono, 0, outCount * sizeof(float));
+            }
+            if (outSilent) *outSilent = true;
             return 0.0f;
         }
 
@@ -121,17 +126,34 @@ public:
             // jitter reserve without inserting silence during playback.
             const double primeSamples = std::max({64.0, targetSamples * (primeToTarget ? 1.0 : 0.85), firstPull});
             if (static_cast<double>(avail) < primeSamples) {
-                // Smooth fade to zero while waiting / during DTX mute
+                // Smooth fade to zero while waiting / during DTX mute; short-circuit pure silence.
                 float lastSample = lastSample_;
+                if (std::fabs(lastSample) < 1e-6f) {
+                    lastSample_ = 0.0f;
+                    if (outCount > 0) {
+                        std::memset(dstMono, 0, outCount * sizeof(float));
+                    }
+                    if (outSilent) *outSilent = true;
+                    return static_cast<float>(avail * 1000.0 / srcRate);
+                }
+                bool allSilent = true;
                 for (size_t i = 0; i < outCount; ++i) {
                     lastSample *= 0.92f;
+                    if (std::fabs(lastSample) < 1e-6f) {
+                        lastSample = 0.0f;
+                        std::memset(dstMono + i, 0, (outCount - i) * sizeof(float));
+                        break;
+                    }
                     dstMono[i] = lastSample;
+                    allSilent = false;
                 }
                 lastSample_ = lastSample;
+                if (outSilent) *outSilent = allSilent;
                 return static_cast<float>(avail * 1000.0 / srcRate);
             }
             primed_ = true;
         }
+        if (outSilent) *outSilent = false;
 
         // PI clock-drift controller: positive error means buffer fuller than target -> consume slightly faster
         double err = (static_cast<double>(avail) - targetSamples) / std::max(100.0, targetSamples);
