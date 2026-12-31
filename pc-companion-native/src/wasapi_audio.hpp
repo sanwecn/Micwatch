@@ -469,7 +469,7 @@ public:
             initialSuppressed = shouldSuppressMonitorEndpoint(outputDeviceId_, monitorDeviceId_);
         }
         monitorRing_.clear();
-        resetMonitorResampler_.store(true, std::memory_order_relaxed);
+        resetMonitorResampler_.store(true, std::memory_order_release);
         monitorSuppressed_.store(initialSuppressed, std::memory_order_release);
         monitorReopen_.store(false, std::memory_order_relaxed);
         if (monitorWakeEvent_) ResetEvent(monitorWakeEvent_);
@@ -548,7 +548,7 @@ public:
 
     void startRoomSweepCalibration() {
         std::lock_guard<std::mutex> pushLock(pushMtx_);
-        sweepCalibrator_.start(srcSampleRate_.load(std::memory_order_relaxed));
+        sweepCalibrator_.start(srcSampleRate_.load(std::memory_order_acquire));
         sweepActive_.store(sweepCalibrator_.isActive(), std::memory_order_release);
     }
 
@@ -635,11 +635,12 @@ public:
             }
 
             const uint32_t expectedRate = effectiveMicRingSampleRate(srcRate, noiseMode, &denoiser_);
+            srcSampleRate_.store(expectedRate, std::memory_order_release);
             if (expectedRate != lastEffectiveRate_) {
                 ring_.clear();
-                resetResampler_.store(true, std::memory_order_relaxed);
+                resetResampler_.store(true, std::memory_order_release);
                 monitorRing_.clear();
-                resetMonitorResampler_.store(true, std::memory_order_relaxed);
+                resetMonitorResampler_.store(true, std::memory_order_release);
                 denoiser_.reset();
                 roomEq_.resetState();
                 lastEffectiveRate_ = expectedRate;
@@ -657,7 +658,6 @@ public:
             }
             lastPacketSamples_.store(samples, std::memory_order_relaxed);
             lastPacketSrcRate_.store(srcRate, std::memory_order_relaxed);
-            srcSampleRate_.store(expectedRate, std::memory_order_relaxed);
             float targetMs =
                 effectiveTargetBufferMs(preset, isWirelessMode, deliverySamples, srcRate, deliverySamples > samples);
             const bool wifiDesktop = wifiMicOnly && preset == BufferPreset::Balanced &&
@@ -682,7 +682,9 @@ public:
                                      &effectiveRate, &roomEq_, outMeter, rnnoiseStrength, gateThreshold,
                                      batchedUsbSession_);
             if (effectiveRate != expectedRate) {
-                srcSampleRate_.store(effectiveRate, std::memory_order_relaxed);
+                srcSampleRate_.store(effectiveRate, std::memory_order_release);
+                resetResampler_.store(true, std::memory_order_release);
+                resetMonitorResampler_.store(true, std::memory_order_release);
                 lastEffectiveRate_ = effectiveRate;
             }
         }
@@ -700,9 +702,9 @@ public:
         packetReserve_.reset();
         batchedUsbSession_ = false;
         ring_.clear();
-        resetResampler_.store(true);
+        resetResampler_.store(true, std::memory_order_release);
         monitorRing_.clear();
-        resetMonitorResampler_.store(true);
+        resetMonitorResampler_.store(true, std::memory_order_release);
         denoiser_.reset();
         gateGain_ = 1.0f;
         resetDenoiser_.store(false, std::memory_order_release);
@@ -874,7 +876,7 @@ private:
                 }
                 // Clear again right on exit so no stale buffered audio plays on resume
                 ring_.clear();
-                resetResampler_.store(true, std::memory_order_relaxed);
+                resetResampler_.store(true, std::memory_order_release);
                 continue;
             }
             outputPaused_.store(false, std::memory_order_relaxed);
@@ -935,7 +937,7 @@ private:
                     if (!running_.load() || renderReopen_.load()) break;
                     if (waitRes != WAIT_OBJECT_0 && waitRes != WAIT_TIMEOUT) break;
 
-                    if (resetResampler_.exchange(false)) {
+                    if (resetResampler_.exchange(false, std::memory_order_acq_rel)) {
                         resampler_.reset();
                     }
 
@@ -958,7 +960,7 @@ private:
                         break;
                     }
 
-                    uint32_t srcRate = srcSampleRate_.load(std::memory_order_relaxed);
+                    uint32_t srcRate = srcSampleRate_.load(std::memory_order_acquire);
                     float tgtMs = targetBufferMs_.load(std::memory_order_relaxed);
                     bool countUnderruns = !telemetrySuppressed_.load(std::memory_order_relaxed);
                     const bool fullPrime =
@@ -1349,11 +1351,11 @@ private:
                 if (suppressed) {
                     monitorSuppressed_.store(true, std::memory_order_release);
                     monitorRing_.clear();
-                    resetMonitorResampler_.store(true, std::memory_order_relaxed);
+                    resetMonitorResampler_.store(true, std::memory_order_release);
                 } else {
                     if (monitorSuppressed_.exchange(false, std::memory_order_acq_rel)) {
                         monitorRing_.clear();
-                        resetMonitorResampler_.store(true, std::memory_order_relaxed);
+                        resetMonitorResampler_.store(true, std::memory_order_release);
                     }
                     HRESULT hrDev = monId.empty() ? monitorEnum->GetDefaultAudioEndpoint(eRender, eConsole, &ep.device)
                                                   : monitorEnum->GetDevice(monId.c_str(), &ep.device);
@@ -1424,7 +1426,7 @@ private:
                         if (waitRes != WAIT_OBJECT_0 && waitRes != WAIT_TIMEOUT) break;
                     }
 
-                    if (resetMonitorResampler_.exchange(false, std::memory_order_relaxed)) {
+                    if (resetMonitorResampler_.exchange(false, std::memory_order_acq_rel)) {
                         resampler.reset();
                     }
 
@@ -1437,7 +1439,7 @@ private:
                     BYTE* pData = nullptr;
                     if (FAILED(rc->GetBuffer(avail, &pData)) || !pData) break;
 
-                    uint32_t srcRate = srcSampleRate_.load(std::memory_order_relaxed);
+                    uint32_t srcRate = srcSampleRate_.load(std::memory_order_acquire);
                     float tgtMs = targetBufferMs_.load(std::memory_order_relaxed);
                     const bool fullPrime =
                         bufferPreset_.load(std::memory_order_relaxed) == BufferPreset::Balanced && tgtMs > 45.0f;

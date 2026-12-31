@@ -24,12 +24,47 @@ public:
     static constexpr size_t kCap = 32768;
     static constexpr size_t kMask = kCap - 1;
 
-    void clear() { readIdx_.store(writeIdx_.load(std::memory_order_acquire), std::memory_order_release); }
+    struct ReadSnapshot {
+        uint64_t readPos = 0;
+        size_t available = 0;
+    };
+
+    void clear() {
+        uint64_t w = writePos_.load(std::memory_order_acquire);
+        advanceFloor(w);
+    }
 
     size_t available() const {
-        size_t w = writeIdx_.load(std::memory_order_acquire);
-        size_t r = readIdx_.load(std::memory_order_acquire);
-        return (w - r) & kMask;
+        uint64_t w = writePos_.load(std::memory_order_acquire);
+        uint64_t eff = effectiveReadPos();
+        return (w > eff) ? static_cast<size_t>(w - eff) : 0u;
+    }
+
+    ReadSnapshot readSnapshot() const {
+        uint64_t w = writePos_.load(std::memory_order_acquire);
+        uint64_t eff = effectiveReadPos();
+        size_t avail = (w > eff) ? static_cast<size_t>(w - eff) : 0u;
+        return {eff, avail};
+    }
+
+    ReadSnapshot beginRead() {
+        uint64_t eff = effectiveReadPos();
+        readPos_.store(eff, std::memory_order_release);
+        reading_.store(true, std::memory_order_seq_cst);
+        return readSnapshot();
+    }
+
+    void commitRead(uint64_t targetPos) {
+        uint64_t w = writePos_.load(std::memory_order_acquire);
+        uint64_t eff = effectiveReadPos();
+        uint64_t next = std::max(eff, targetPos);
+        if (next > w) next = w;
+        readPos_.store(next, std::memory_order_release);
+    }
+
+    void endRead(uint64_t targetPos) {
+        commitRead(targetPos);
+        reading_.store(false, std::memory_order_release);
     }
 
     void push(const float* samples, size_t count, size_t maxLatencySamples) {
@@ -40,51 +75,95 @@ public:
             count = kMaxPush;
         }
 
-        size_t w = writeIdx_.load(std::memory_order_relaxed);
-        size_t r = readIdx_.load(std::memory_order_acquire);
-        size_t avail = (w - r) & kMask;
+        uint64_t w = writePos_.load(std::memory_order_relaxed);
+        uint64_t r = readPos_.load(std::memory_order_acquire);
+        uint64_t f = floorPos_.load(std::memory_order_acquire);
+        uint64_t eff = std::max(r, f);
+        uint64_t avail = (w > eff) ? (w - eff) : 0ULL;
+
+        // Guard against overwriting slots currently being read by an active consumer pull()
+        if (reading_.load(std::memory_order_seq_cst) && w >= r && (w - r) + count > kCap) {
+            overflowDrops_.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
 
         // Hard cap to prevent runaway latency on OS sleep/resume
+        bool dropped = false;
         if (avail + count > maxLatencySamples) {
-            size_t target = maxLatencySamples / 2;
-            size_t drop = (avail + count > target) ? (avail + count - target) : 0;
+            uint64_t target = maxLatencySamples / 2;
+            uint64_t drop = (avail + count > target) ? (avail + count - target) : 0ULL;
             if (drop > avail) drop = avail;
             if (drop > 0) {
-                r = (r + drop) & kMask;
-                readIdx_.store(r, std::memory_order_release);
-                overflowDrops_.fetch_add(1, std::memory_order_relaxed);
+                eff += drop;
+                advanceFloor(eff);
+                avail -= drop;
+                dropped = true;
             }
         }
 
-        size_t first = std::min(count, kCap - w);
-        std::memcpy(buf_ + w, samples, first * sizeof(float));
+        // Never allow unread span to exceed kCap - 1
+        if (avail + count > kMaxPush) {
+            uint64_t extraDrop = (avail + count) - kMaxPush;
+            if (extraDrop > avail) extraDrop = avail;
+            if (extraDrop > 0) {
+                eff += extraDrop;
+                advanceFloor(eff);
+                dropped = true;
+            }
+        }
+
+        if (dropped) {
+            overflowDrops_.fetch_add(1, std::memory_order_relaxed);
+        }
+
+        size_t writeIdx = static_cast<size_t>(w & kMask);
+        size_t first = std::min(count, kCap - writeIdx);
+        std::memcpy(buf_ + writeIdx, samples, first * sizeof(float));
         if (first < count) {
             std::memcpy(buf_, samples + first, (count - first) * sizeof(float));
         }
-        writeIdx_.store((w + count) & kMask, std::memory_order_release);
+        writePos_.store(w + count, std::memory_order_release);
     }
 
-    // Peek sample at offset from readIdx without advancing
+    // Peek sample at offset from effective read position without advancing
     float peekAt(size_t offset) const {
-        size_t r = readIdx_.load(std::memory_order_relaxed);
-        return buf_[(r + offset) & kMask];
+        uint64_t eff = effectiveReadPos();
+        return buf_[static_cast<size_t>((eff + offset) & kMask)];
     }
 
-    size_t readIndex() const { return readIdx_.load(std::memory_order_relaxed); }
+    size_t readIndex() const { return static_cast<size_t>(effectiveReadPos() & kMask); }
 
     const float* data() const { return buf_; }
 
     void advance(size_t n) {
-        size_t r = readIdx_.load(std::memory_order_relaxed);
-        readIdx_.store((r + n) & kMask, std::memory_order_release);
+        uint64_t w = writePos_.load(std::memory_order_acquire);
+        uint64_t eff = effectiveReadPos();
+        uint64_t next = eff + n;
+        if (next > w) next = w;
+        readPos_.store(next, std::memory_order_release);
     }
 
     uint32_t overflowDrops() const { return overflowDrops_.load(std::memory_order_relaxed); }
 
 private:
+    uint64_t effectiveReadPos() const {
+        uint64_t r = readPos_.load(std::memory_order_acquire);
+        uint64_t f = floorPos_.load(std::memory_order_acquire);
+        return std::max(r, f);
+    }
+
+    void advanceFloor(uint64_t target) {
+        uint64_t cur = floorPos_.load(std::memory_order_acquire);
+        while (cur < target &&
+               !floorPos_.compare_exchange_weak(cur, target, std::memory_order_acq_rel, std::memory_order_acquire)) {
+        }
+    }
+
     float buf_[kCap]{};
-    alignas(64) std::atomic<size_t> writeIdx_{0};
-    alignas(64) std::atomic<size_t> readIdx_{0};
+    alignas(64) std::atomic<uint64_t> writePos_{0};
+    alignas(64) std::atomic<uint64_t> floorPos_{0};
+    alignas(64) std::atomic<uint64_t> readPos_{0};
+    std::atomic<bool> reading_{false};
     std::atomic<uint32_t> overflowDrops_{0};
 };
 
@@ -109,7 +188,9 @@ public:
             return 0.0f;
         }
 
-        size_t avail = rb.available();
+        const AudioRingBuffer::ReadSnapshot snap = rb.beginRead();
+        const uint64_t readBasePos = snap.readPos;
+        const size_t avail = snap.available;
         double targetSamples = (static_cast<double>(srcRate) * targetMs) / 1000.0;
 
         if (!primed_) {
@@ -121,6 +202,7 @@ public:
             // jitter reserve without inserting silence during playback.
             const double primeSamples = std::max({64.0, targetSamples * (primeToTarget ? 1.0 : 0.85), firstPull});
             if (static_cast<double>(avail) < primeSamples) {
+                rb.endRead(readBasePos);
                 // Smooth fade to zero while waiting / during DTX mute
                 float lastSample = lastSample_;
                 for (size_t i = 0; i < outCount; ++i) {
@@ -142,7 +224,7 @@ public:
         size_t consumed = 0;
         double pos = fracPos_;
         float lastSample = lastSample_;
-        const size_t readBase = rb.readIndex();
+        const size_t readBase = static_cast<size_t>(readBasePos & AudioRingBuffer::kMask);
         const float* buf = rb.data();
         constexpr size_t kMask = AudioRingBuffer::kMask;
 
@@ -211,9 +293,7 @@ public:
             fracPos_ = 0.0;
         }
 
-        if (consumed > 0) {
-            rb.advance(consumed);
-        }
+        rb.endRead(readBasePos + consumed);
 
         size_t rem = rb.available();
         return static_cast<float>(rem * 1000.0 / srcRate);
