@@ -183,6 +183,58 @@ void testSensorRenderCacheTransitions() {
     std::printf("[PASS] SensorRenderCache DpiResourceCacheState transitions on DPI, GDI+ fallback, and themeGen\n");
 }
 
+void testPaintBandIntersects() {
+    // Representative stacked layout bands (half-open [top, bottom) intervals):
+    // header: [0, 134), sensor: [136, 286), banner: [292, 380), wifiMismatch: [420, 452), monitorAccent: [510, 566)
+    constexpr int headerTop = 0, headerBot = 134;
+    constexpr int sensorTop = 136, sensorBot = 286;
+    constexpr int bannerTop = 292, bannerBot = 380;
+    constexpr int wifiTop = 420, wifiBot = 452;
+    constexpr int monTop = 510, monBot = 566;
+
+    // Sensor-only repaint (e.g. 16.7 Hz Room EQ calibration / live telemetry invalidation)
+    assert(!nomi::paintBandIntersects(sensorTop, sensorBot, headerTop, headerBot));
+    assert(nomi::paintBandIntersects(sensorTop, sensorBot, sensorTop, sensorBot));
+    assert(!nomi::paintBandIntersects(sensorTop, sensorBot, bannerTop, bannerBot));
+    assert(!nomi::paintBandIntersects(sensorTop, sensorBot, wifiTop, wifiBot));
+    assert(!nomi::paintBandIntersects(sensorTop, sensorBot, monTop, monBot));
+
+    // Header-only repaint culls all lower bands
+    assert(nomi::paintBandIntersects(0, headerBot, headerTop, headerBot));
+    assert(!nomi::paintBandIntersects(0, headerBot, sensorTop, sensorBot));
+    assert(!nomi::paintBandIntersects(0, headerBot, bannerTop, bannerBot));
+
+    // Touching half-open edges do not intersect
+    assert(!nomi::paintBandIntersects(0, 100, 100, 200));
+    assert(!nomi::paintBandIntersects(200, 300, 100, 200));
+    assert(!nomi::paintBandIntersects(100, 200, 200, 300));
+    assert(!nomi::paintBandIntersects(100, 200, 0, 100));
+
+    // 1px and partial overlaps intersect
+    assert(nomi::paintBandIntersects(99, 101, 100, 200));
+    assert(nomi::paintBandIntersects(199, 201, 100, 200));
+    assert(nomi::paintBandIntersects(50, 150, 100, 200));
+    assert(nomi::paintBandIntersects(150, 250, 100, 200));
+    assert(nomi::paintBandIntersects(120, 180, 100, 200));
+    assert(nomi::paintBandIntersects(100, 200, 120, 180));
+
+    // Full-window repaint intersects all non-empty bands
+    assert(nomi::paintBandIntersects(0, 700, headerTop, headerBot));
+    assert(nomi::paintBandIntersects(0, 700, sensorTop, sensorBot));
+    assert(nomi::paintBandIntersects(0, 700, bannerTop, bannerBot));
+    assert(nomi::paintBandIntersects(0, 700, wifiTop, wifiBot));
+    assert(nomi::paintBandIntersects(0, 700, monTop, monBot));
+
+    // Empty or inverted paint rects and bands never intersect
+    assert(!nomi::paintBandIntersects(150, 150, 100, 200));
+    assert(!nomi::paintBandIntersects(180, 120, 100, 200));
+    assert(!nomi::paintBandIntersects(0, 700, 200, 200));
+    assert(!nomi::paintBandIntersects(0, 700, 250, 200));
+    assert(!nomi::paintBandIntersects(0, 0, 0, 0));
+
+    std::printf("[PASS] paintBandIntersects culling for sensor-only, touching edges, partial, full, and empty bands\n");
+}
+
 } // namespace
 
 int main() {
@@ -191,6 +243,7 @@ int main() {
     testHaloPenCacheTransitions();
     testThemeGenerationCacheInvalidation();
     testSensorRenderCacheTransitions();
+    testPaintBandIntersects();
     std::printf("ALL RENDER CACHE TESTS PASSED\n");
     return 0;
 }

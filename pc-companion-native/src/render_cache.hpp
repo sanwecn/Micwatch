@@ -78,4 +78,11 @@ struct HaloPenCacheState {
     void invalidate() { valid = false; }
 };
 
+constexpr bool paintBandIntersects(int paintTop, int paintBottom, int bandTop, int bandBottom) noexcept {
+    if (paintBottom <= paintTop || bandBottom <= bandTop) {
+        return false;
+    }
+    return paintTop < bandBottom && paintBottom > bandTop;
+}
+
 } // namespace nomi
