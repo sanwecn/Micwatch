@@ -349,4 +349,56 @@ inline bool syncUsbWifiKeyWithDeferredConfirm(std::mutex& cryptoMtx, const std::
     return true;
 }
 
+/**
+ * Validates that an explicit PSK generation is still active and pending confirmation,
+ * snapshots the key bytes for async persistence, and marks confirmingGeneration so a
+ * concurrent single-click cancel cannot race and delete the pairing being saved.
+ *
+ * Never falls back to the current generation when expectedGeneration == 0.
+ */
+inline bool preparePendingWifiKeyConfirmSnapshot(
+    std::mutex& cryptoMtx, const std::atomic<bool>& pskReady, const std::atomic<bool>& pendingConfirmation,
+    const std::atomic<uint64_t>& generation, std::atomic<uint64_t>& confirmingGeneration,
+    const std::array<uint8_t, WIFI_CRYPTO_KEY_LEN>& currentPsk, uint64_t expectedGeneration,
+    const std::array<uint8_t, WIFI_CRYPTO_KEY_LEN>* expectedKey, std::array<uint8_t, WIFI_CRYPTO_KEY_LEN>& outKeyCopy) {
+    if (expectedGeneration == 0) {
+        return false;
+    }
+    std::lock_guard<std::mutex> cryptoLk(cryptoMtx);
+    if (!pskReady.load(std::memory_order_acquire) || !pendingConfirmation.load(std::memory_order_acquire) ||
+        generation.load(std::memory_order_acquire) != expectedGeneration) {
+        return false;
+    }
+    outKeyCopy = (expectedKey != nullptr) ? *expectedKey : currentPsk;
+    confirmingGeneration.store(expectedGeneration, std::memory_order_release);
+    return true;
+}
+
+/**
+ * Cancels a single-click pending Wi-Fi pairing ONLY if the exact expectedGeneration is still
+ * active, unconfirmed, not currently being persisted, and not in a save-failed state.
+ * Enforces lock order wifiKeyPersistMtx_ -> wifiCryptoMtx_.
+ */
+template <typename ClearLockedFn>
+inline bool
+cancelPendingWifiKeyIfUnconfirmed(std::mutex& persistMtx, std::mutex& cryptoMtx, const std::atomic<bool>& pskReady,
+                                  const std::atomic<bool>& pendingConfirmation, const std::atomic<bool>& persistFailed,
+                                  const std::atomic<uint64_t>& generation,
+                                  const std::atomic<uint64_t>& confirmingGeneration, uint64_t expectedGeneration,
+                                  ClearLockedFn&& clearLockedFn) {
+    if (expectedGeneration == 0) {
+        return false;
+    }
+    std::lock_guard<std::mutex> persistLk(persistMtx);
+    std::lock_guard<std::mutex> cryptoLk(cryptoMtx);
+    if (!pskReady.load(std::memory_order_acquire) || !pendingConfirmation.load(std::memory_order_acquire) ||
+        persistFailed.load(std::memory_order_acquire) ||
+        generation.load(std::memory_order_acquire) != expectedGeneration ||
+        confirmingGeneration.load(std::memory_order_acquire) == expectedGeneration) {
+        return false;
+    }
+    clearLockedFn();
+    return true;
+}
+
 } // namespace nomi

@@ -1403,6 +1403,51 @@ void testPendingWifiPairingLayoutAutoActivationAndI18n() {
                                  L"重试保存"));
         assert(containsSubstring(formatPlainDiagnosticError(L"WIFI_PSK_SAVE_FAIL", ResolvedLanguage::English),
                                  L"Retry Save"));
+
+        // Even if a pairing code display string is passed, save failure must NEVER be shadowed by waiting-for-code hint
+        const auto footerSaveFailWithCode =
+            resolveStatusFooter(stSaveFail, L"", false, ResolvedLanguage::Chinese, L"123 456");
+        assert(footerSaveFailWithCode.tone == StatusFooterTone::Error);
+        assert(containsSubstring(footerSaveFailWithCode.text, L"重试保存"));
+        assert(!containsSubstring(footerSaveFailWithCode.text, L"123 456"));
+    }
+
+    // 6. Pending pairing footer hint is generated ONLY in active pending state (no 6s validationHint residual),
+    //    and wifiKeyPersistInFlight disables single-click cancel and hides the pending code hint immediately.
+    {
+        EngineStatus stPending;
+        stPending.vbcableFound = true;
+        stPending.wifiPaired = true;
+        stPending.wifiPairingPending = true;
+        stPending.wifiPskGeneration = 5;
+
+        const auto footerPendingZh = resolveStatusFooter(stPending, L"", false, ResolvedLanguage::Chinese, L"123 456");
+        assert(footerPendingZh.tone == StatusFooterTone::Warning);
+        assert(containsSubstring(footerPendingZh.text, L"正在等待手表输入配对码"));
+        assert(containsSubstring(footerPendingZh.text, L"123 456"));
+
+        const auto footerPendingEn = resolveStatusFooter(stPending, L"", false, ResolvedLanguage::English, L"123 456");
+        assert(footerPendingEn.tone == StatusFooterTone::Warning);
+        assert(containsSubstring(footerPendingEn.text, L"Waiting for watch to enter code"));
+        assert(containsSubstring(footerPendingEn.text, L"123 456"));
+
+        // Once persistence is in-flight, single-click cancel is disabled and waiting-for-code hint disappears
+        EngineStatus stInFlight = stPending;
+        stInFlight.wifiKeyPersistInFlight = true;
+        assert(!isWifiPairingPendingForUi(stInFlight));
+        assert(!shouldAllowSingleClickWifiPairingCancel(stInFlight));
+        assert(shouldClearPendingWifiPairingCode(stInFlight));
+        const auto footerInFlight = resolveStatusFooter(stInFlight, L"", false, ResolvedLanguage::Chinese, L"123 456");
+        assert(!containsSubstring(footerInFlight.text, L"正在等待手表输入配对码"));
+        assert(!containsSubstring(footerInFlight.text, L"123 456"));
+
+        // Once confirmed (wifiPairingPending=false), waiting-for-code hint is not shown even if code string were passed
+        EngineStatus stConfirmed = stPending;
+        stConfirmed.wifiPairingPending = false;
+        const auto footerConfirmed =
+            resolveStatusFooter(stConfirmed, L"", false, ResolvedLanguage::Chinese, L"123 456");
+        assert(footerConfirmed.tone == StatusFooterTone::Subtle);
+        assert(!containsSubstring(footerConfirmed.text, L"正在等待手表输入配对码"));
     }
 
     std::printf("[PASS] Pending Wi-Fi pairing layout, auto-activation gating, USB-sync confirm, and save-failure UI\n");

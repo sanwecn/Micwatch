@@ -718,6 +718,261 @@ void testUsbKeySyncDeferredConfirmAndRefreshRace() {
     std::printf("[PASS] USB key sync defers confirmation until send succeeds and guards against refresh races\n");
 }
 
+void testWifiConfirmRefreshBetweenClaimAndEnqueueRejectsNewGen() {
+    std::mutex persistMtx;
+    std::mutex cryptoMtx;
+    std::atomic<bool> pskReady{true};
+    std::atomic<bool> pendingConfirmation{true};
+    std::atomic<uint64_t> generation{5};
+    std::atomic<uint64_t> confirmingGen{0};
+    auto currentPsk = makeKey(0x55);
+
+    uint64_t savedGen = 0;
+    std::array<uint8_t, nomi::WIFI_CRYPTO_KEY_LEN> savedKey{};
+    int persistCalls = 0;
+
+    // 1. Session claims generation 5; before confirm enqueues, control thread refreshes to generation 6.
+    //    Calling preparePendingWifiKeyConfirmSnapshot with claimedGen=5 MUST reject and never persist gen 6.
+    const uint64_t claimedGen = 5;
+    {
+        std::lock_guard<std::mutex> lk(cryptoMtx);
+        currentPsk = makeKey(0x66);
+        pendingConfirmation.store(true, std::memory_order_release);
+        confirmingGen.store(0, std::memory_order_release);
+        generation.store(6, std::memory_order_release);
+    }
+
+    nomi::SensitiveKey keyCopy;
+    assert(!nomi::preparePendingWifiKeyConfirmSnapshot(cryptoMtx, pskReady, pendingConfirmation, generation,
+                                                       confirmingGen, currentPsk, claimedGen, nullptr, keyCopy.bytes));
+    assert(confirmingGen.load() == 0);
+    assert(savedGen == 0);
+    assert(persistCalls == 0);
+    assert(pendingConfirmation.load());
+    assert(generation.load() == 6);
+
+    // 2. expectedGeneration == 0 must NEVER fall back to the current generation
+    assert(!nomi::preparePendingWifiKeyConfirmSnapshot(cryptoMtx, pskReady, pendingConfirmation, generation,
+                                                       confirmingGen, currentPsk, 0, nullptr, keyCopy.bytes));
+    assert(confirmingGen.load() == 0);
+    assert(pendingConfirmation.load());
+
+    // 3. Confirm enqueued for generation 6, then refreshed to generation 7 before worker runs -> rejected
+    assert(nomi::preparePendingWifiKeyConfirmSnapshot(cryptoMtx, pskReady, pendingConfirmation, generation,
+                                                      confirmingGen, currentPsk, 6, nullptr, keyCopy.bytes));
+    assert(confirmingGen.load() == 6);
+    {
+        std::lock_guard<std::mutex> lk(cryptoMtx);
+        currentPsk = makeKey(0x77);
+        pendingConfirmation.store(true, std::memory_order_release);
+        confirmingGen.store(0, std::memory_order_release);
+        generation.store(7, std::memory_order_release);
+    }
+    bool writeFailed = false;
+    assert(!nomi::persistConfirmedWifiKeyIfGenerationMatches(
+        persistMtx, cryptoMtx, pskReady, pendingConfirmation, generation, 6, keyCopy.bytes,
+        [&](const std::array<uint8_t, nomi::WIFI_CRYPTO_KEY_LEN>& k) {
+            ++persistCalls;
+            savedGen = 6;
+            savedKey = k;
+            return true;
+        },
+        &writeFailed));
+    assert(!writeFailed);
+    assert(persistCalls == 0);
+    assert(savedGen == 0);
+    assert(pendingConfirmation.load());
+
+    // 4. Matching generation 7 without intervening refresh persists cleanly
+    assert(nomi::preparePendingWifiKeyConfirmSnapshot(cryptoMtx, pskReady, pendingConfirmation, generation,
+                                                      confirmingGen, currentPsk, 7, nullptr, keyCopy.bytes));
+    assert(confirmingGen.load() == 7);
+    assert(nomi::persistConfirmedWifiKeyIfGenerationMatches(
+        persistMtx, cryptoMtx, pskReady, pendingConfirmation, generation, 7, keyCopy.bytes,
+        [&](const std::array<uint8_t, nomi::WIFI_CRYPTO_KEY_LEN>& k) {
+            ++persistCalls;
+            savedGen = 7;
+            savedKey = k;
+            return true;
+        },
+        &writeFailed));
+    {
+        std::lock_guard<std::mutex> lk(cryptoMtx);
+        if (confirmingGen.load(std::memory_order_acquire) == 7) {
+            confirmingGen.store(0, std::memory_order_release);
+        }
+    }
+    assert(!writeFailed);
+    assert(persistCalls == 1);
+    assert(savedGen == 7);
+    assert(savedKey == makeKey(0x77));
+    assert(!pendingConfirmation.load());
+    assert(confirmingGen.load() == 0);
+
+    std::printf("[PASS] Refresh between Wi-Fi claim and confirm enqueue never persists new generation\n");
+}
+
+void testQueuedConfirmFollowedBySingleClickCancelPreservesSavedKey() {
+    nomi::ControlWorker worker;
+    worker.start();
+    nomi::WifiKeyOpTracker tracker;
+
+    std::mutex persistMtx;
+    std::mutex cryptoMtx;
+    std::atomic<bool> pskReady{true};
+    std::atomic<bool> pendingConfirmation{true};
+    std::atomic<bool> persistFailed{false};
+    std::atomic<uint64_t> generation{5};
+    std::atomic<uint64_t> confirmingGen{0};
+    auto currentPsk = makeKey(0x55);
+
+    bool hasSavedKey = false;
+    uint64_t savedGen = 0;
+    std::array<uint8_t, nomi::WIFI_CRYPTO_KEY_LEN> savedKey{};
+    std::atomic<int> stateNotifyCount{0};
+
+    auto waitForOpDone = [&](uint64_t reqId) {
+        while (tracker.getStatus().completedRequestId < reqId) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        return tracker.getStatus();
+    };
+
+    // Case 1: Confirm(5) queued first on ControlWorker, single-click cancel(5) queued behind it.
+    // Confirm saves gen 5; queued cancel MUST NOT delete saved gen 5 and must trigger UI refresh.
+    {
+        std::mutex gateMtx;
+        std::condition_variable gateCv;
+        bool workerBlocked = false;
+        bool releaseWorker = false;
+        assert(worker.enqueue([&]() {
+            std::unique_lock<std::mutex> lk(gateMtx);
+            workerBlocked = true;
+            gateCv.notify_all();
+            gateCv.wait(lk, [&]() { return releaseWorker; });
+        }));
+        {
+            std::unique_lock<std::mutex> lk(gateMtx);
+            gateCv.wait(lk, [&]() { return workerBlocked; });
+        }
+
+        auto keyCopy = std::make_shared<nomi::SensitiveKey>();
+        assert(nomi::preparePendingWifiKeyConfirmSnapshot(cryptoMtx, pskReady, pendingConfirmation, generation,
+                                                          confirmingGen, currentPsk, 5, nullptr, keyCopy->bytes));
+        assert(confirmingGen.load() == 5);
+        assert(worker.enqueue([&, keyCopy]() {
+            bool writeFailed = false;
+            const bool persisted = nomi::persistConfirmedWifiKeyIfGenerationMatches(
+                persistMtx, cryptoMtx, pskReady, pendingConfirmation, generation, 5, keyCopy->bytes,
+                [&](const std::array<uint8_t, nomi::WIFI_CRYPTO_KEY_LEN>& k) {
+                    hasSavedKey = true;
+                    savedGen = 5;
+                    savedKey = k;
+                    return true;
+                },
+                &writeFailed);
+            keyCopy->zeroNow();
+            {
+                std::lock_guard<std::mutex> lk(cryptoMtx);
+                if (confirmingGen.load(std::memory_order_acquire) == 5) {
+                    confirmingGen.store(0, std::memory_order_release);
+                }
+            }
+            assert(persisted && !writeFailed);
+            stateNotifyCount.fetch_add(1, std::memory_order_acq_rel);
+        }));
+
+        // Before confirm runs, UI still saw pending=true, gen=5 and dispatches single-click cancel(5)
+        const int notifyBeforeCancel = stateNotifyCount.load(std::memory_order_acquire);
+        const uint64_t cancelReq = nomi::dispatchWifiKeyOpOnWorker(
+            worker, tracker, nomi::WifiKeyOpKind::CancelPendingPairing, []() {},
+            [&]() { stateNotifyCount.fetch_add(1, std::memory_order_acq_rel); },
+            [&](bool& /*outUsbSynced*/) {
+                return nomi::cancelPendingWifiKeyIfUnconfirmed(persistMtx, cryptoMtx, pskReady, pendingConfirmation,
+                                                               persistFailed, generation, confirmingGen, 5, [&]() {
+                                                                   hasSavedKey = false;
+                                                                   savedGen = 0;
+                                                                   pskReady.store(false, std::memory_order_release);
+                                                                   pendingConfirmation.store(false,
+                                                                                             std::memory_order_release);
+                                                                   generation.fetch_add(1, std::memory_order_acq_rel);
+                                                               });
+            });
+        assert(cancelReq != 0);
+
+        {
+            std::lock_guard<std::mutex> lk(gateMtx);
+            releaseWorker = true;
+        }
+        gateCv.notify_all();
+
+        const auto st = waitForOpDone(cancelReq);
+        assert(st.completedKind == nomi::WifiKeyOpKind::CancelPendingPairing);
+        assert(!st.completedSuccess);
+        assert(hasSavedKey);
+        assert(savedGen == 5);
+        assert(savedKey == makeKey(0x55));
+        assert(pskReady.load());
+        assert(!pendingConfirmation.load());
+        assert(generation.load() == 5);
+        assert(stateNotifyCount.load(std::memory_order_acquire) > notifyBeforeCancel);
+    }
+
+    // Case 2: Save failed (pendingConfirmation=true, persistFailed=true) -> single-click cancel(5) preserves key
+    {
+        pendingConfirmation.store(true, std::memory_order_release);
+        persistFailed.store(true, std::memory_order_release);
+        const bool cancelled = nomi::cancelPendingWifiKeyIfUnconfirmed(
+            persistMtx, cryptoMtx, pskReady, pendingConfirmation, persistFailed, generation, confirmingGen, 5,
+            [&]() { pskReady.store(false, std::memory_order_release); });
+        assert(!cancelled);
+        assert(pskReady.load());
+        assert(persistFailed.load());
+    }
+
+    // Case 3: Generation moved to 6 -> stale single-click cancel(5) preserves generation 6
+    {
+        persistFailed.store(false, std::memory_order_release);
+        pendingConfirmation.store(true, std::memory_order_release);
+        currentPsk = makeKey(0x66);
+        generation.store(6, std::memory_order_release);
+        const bool cancelled = nomi::cancelPendingWifiKeyIfUnconfirmed(
+            persistMtx, cryptoMtx, pskReady, pendingConfirmation, persistFailed, generation, confirmingGen, 5,
+            [&]() { pskReady.store(false, std::memory_order_release); });
+        assert(!cancelled);
+        assert(pskReady.load());
+        assert(pendingConfirmation.load());
+        assert(generation.load() == 6);
+    }
+
+    // Case 4: Truly pending generation 6 (not confirming, not failed) -> single-click cancel(6) succeeds
+    {
+        const uint64_t cancelReq = nomi::dispatchWifiKeyOpOnWorker(
+            worker, tracker, nomi::WifiKeyOpKind::CancelPendingPairing, []() {},
+            [&]() { stateNotifyCount.fetch_add(1, std::memory_order_acq_rel); },
+            [&](bool& /*outUsbSynced*/) {
+                return nomi::cancelPendingWifiKeyIfUnconfirmed(persistMtx, cryptoMtx, pskReady, pendingConfirmation,
+                                                               persistFailed, generation, confirmingGen, 6, [&]() {
+                                                                   pskReady.store(false, std::memory_order_release);
+                                                                   pendingConfirmation.store(false,
+                                                                                             std::memory_order_release);
+                                                                   generation.fetch_add(1, std::memory_order_acq_rel);
+                                                               });
+            });
+        assert(cancelReq != 0);
+        const auto st = waitForOpDone(cancelReq);
+        assert(st.completedKind == nomi::WifiKeyOpKind::CancelPendingPairing);
+        assert(st.completedSuccess);
+        assert(!pskReady.load());
+        assert(!pendingConfirmation.load());
+        assert(generation.load() == 7);
+    }
+
+    worker.stop();
+    std::printf("[PASS] Queued confirm followed by single-click cancel preserves saved key while true pending still "
+                "cancels in one click\n");
+}
+
 } // namespace
 
 int main() {
@@ -728,6 +983,8 @@ int main() {
     testSensitiveBufferZeroingAndCleanShutdownWait();
     testPersistConfirmedWifiKeyGenerationGuard();
     testUsbKeySyncDeferredConfirmAndRefreshRace();
+    testWifiConfirmRefreshBetweenClaimAndEnqueueRejectsNewGen();
+    testQueuedConfirmFollowedBySingleClickCancelPreservesSavedKey();
     std::printf("ALL WIFI KEY OPS TESTS PASSED\n");
     return 0;
 }

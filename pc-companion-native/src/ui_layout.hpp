@@ -852,7 +852,7 @@ inline std::wstring formatWifiPairStatusLabel(bool wifiPaired, const std::wstrin
 }
 
 inline bool isWifiPairingPendingForUi(const EngineStatus& st) {
-    return st.wifiPaired && st.wifiPairingPending && !st.wifiKeyPersistFailed;
+    return st.wifiPaired && st.wifiPairingPending && !st.wifiKeyPersistFailed && !st.wifiKeyPersistInFlight;
 }
 
 inline bool shouldAllowSingleClickWifiPairingCancel(const EngineStatus& st) {
@@ -865,7 +865,7 @@ inline bool shouldAutoActivateWifiPairingCode(bool showWifiUnpairedControls, boo
 }
 
 inline bool shouldClearPendingWifiPairingCode(const EngineStatus& st) {
-    if (!st.wifiPaired || !st.wifiPairingPending || st.wifiKeyPersistFailed) {
+    if (!isWifiPairingPendingForUi(st)) {
         return true;
     }
     return st.connected &&
@@ -1230,7 +1230,8 @@ struct StatusFooterDisplay {
 };
 
 inline StatusFooterDisplay resolveStatusFooter(const EngineStatus& st, const std::wstring& validationHint,
-                                               bool validationHintActive, ResolvedLanguage lang = getActiveLanguage()) {
+                                               bool validationHintActive, ResolvedLanguage lang = getActiveLanguage(),
+                                               const std::wstring& pendingPairingCodeDisplay = L"") {
     if (validationHintActive && !validationHint.empty()) {
         return {StatusFooterTone::Warning, validationHint};
     }
@@ -1249,6 +1250,10 @@ inline StatusFooterDisplay resolveStatusFooter(const EngineStatus& st, const std
             return {StatusFooterTone::Warning, tr(StrId::FooterWifiInitFailed, lang)};
         }
         return {StatusFooterTone::Warning, st.wifiError};
+    }
+    if (isWifiPairingPendingForUi(st) && !pendingPairingCodeDisplay.empty()) {
+        return {StatusFooterTone::Warning,
+                std::wstring(tr(StrId::DetailWaitingPairingCodePrefix, lang)) + pendingPairingCodeDisplay};
     }
     const LocalMonitorUiState monState = classifyLocalMonitorUiState(st.localMonitorActive, st.localMonitorSuppressed,
                                                                      st.localMonitorPlaying, st.errorCode);

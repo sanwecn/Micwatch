@@ -2857,10 +2857,7 @@ void syncUiFromStatus(AppState& app, bool invalidateIfVisible) {
                 if (app.edWifiPairCode) {
                     setWifiPairCodeEditTextSilently(app, L"");
                 }
-                if (!app.pendingWifiPairingCodeDisplay.empty()) {
-                    setValidationHint(app, std::wstring(nomi::tr(nomi::StrId::DetailWaitingPairingCodePrefix)) +
-                                               app.pendingWifiPairingCodeDisplay);
-                }
+                setValidationHint(app, L"");
             } else {
                 clearInFlightWifiPairingCode(app);
                 setValidationHint(app, nomi::tr(nomi::StrId::HintPairDeriveFailed));
@@ -2881,6 +2878,14 @@ void syncUiFromStatus(AppState& app, bool invalidateIfVisible) {
         case nomi::WifiKeyOpKind::Unpair:
             clearInFlightWifiPairingCode(app);
             setValidationHint(app, nomi::tr(nomi::StrId::HintUnpairedCleared));
+            break;
+        case nomi::WifiKeyOpKind::CancelPendingPairing:
+            clearInFlightWifiPairingCode(app);
+            if (st.wifiKeyOp.completedSuccess) {
+                setValidationHint(app, nomi::tr(nomi::StrId::HintUnpairedCleared));
+            } else if (st.wifiPaired) {
+                app.wifiPairingAutoProvisionSuppressed = false;
+            }
             break;
         case nomi::WifiKeyOpKind::PersistKey:
             if (st.wifiKeyOp.completedSuccess) {
@@ -4213,7 +4218,8 @@ void drawStatusHeader(HDC hdc, const RECT& rc, const RECT& rcPaint, AppState& ap
     int footY = showSpeakerMeter ? 123 : 104;
     RECT rFoot{scaleDpi(132, dpi), scaleDpi(footY, dpi), w - scaleDpi(26, dpi), scaleDpi(footY + 17, dpi)};
     bool showValidationHint = !app.validationHint.empty() && GetTickCount64() < app.validationHintUntilMs;
-    const nomi::StatusFooterDisplay footer = nomi::resolveStatusFooter(st, app.validationHint, showValidationHint);
+    const nomi::StatusFooterDisplay footer = nomi::resolveStatusFooter(
+        st, app.validationHint, showValidationHint, nomi::getActiveLanguage(), app.pendingWifiPairingCodeDisplay);
 
     COLORREF footerColor = static_cast<COLORREF>(theme.subText);
     if (footer.tone == nomi::StatusFooterTone::Error) {
@@ -6155,7 +6161,17 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             if (code == BN_CLICKED && app->lastStatus.wifiPaired && !isWifiKeyOpBusy(*app)) {
                 const bool isPendingPair = nomi::shouldAllowSingleClickWifiPairingCancel(app->lastStatus);
                 const ULONGLONG nowMs = GetTickCount64();
-                if (!isPendingPair && !app->wifiKeyConfirm.onActionClicked(nomi::WifiKeyConfirmAction::Unpair, nowMs)) {
+                if (isPendingPair) {
+                    app->wifiPairingAutoProvisionSuppressed = true;
+                    app->wifiKeyConfirm.disarm();
+                    clearPendingWifiPairingCode(*app);
+                    clearInFlightWifiPairingCode(*app);
+                    const uint64_t reqId = app->engine.cancelPendingWifiPairing(app->lastStatus.wifiPskGeneration);
+                    if (reqId != 0) {
+                        app->pendingWifiKeyOpRequestId = reqId;
+                    }
+                    syncUiFromStatus(*app, true);
+                } else if (!app->wifiKeyConfirm.onActionClicked(nomi::WifiKeyConfirmAction::Unpair, nowMs)) {
                     const bool usbConnected = (app->lastStatus.activeTransport == nomi::ActiveTransport::Usb);
                     setValidationHint(*app, nomi::tr(usbConnected ? nomi::StrId::HintConfirmUnpairUsb
                                                                   : nomi::StrId::HintConfirmUnpairNoUsb));
