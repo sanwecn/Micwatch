@@ -1,6 +1,8 @@
 package com.nomi.watchmic;
 
 import android.content.Context;
+import android.content.res.Configuration;
+import android.graphics.Canvas;
 import android.graphics.Paint;
 import android.text.TextUtils;
 import android.widget.LinearLayout;
@@ -22,6 +24,9 @@ public class WatchLayoutGeometryTest {
         testNomiOverlaySpClamping();
         testNomiBottomTextBaselineSquareRoundAndChin();
         testNomiSingleLineFittingOnSquareAndRound();
+        testNomiOverlayFittedTextCacheParityAndSteadyStateCounts();
+        testNomiFittedTextCacheInvalidationAndEdgeCases();
+        testNomiRenderFrameOverlayBaselineAndSizeParity();
         testNomiRoundHudArcRadius();
         testRecoveryOverlayActionButtons();
         testBloubAuraRadiusBoundedAcrossDisplays();
@@ -297,5 +302,320 @@ public class WatchLayoutGeometryTest {
         TestSupport.assertFloatNear("negative dims baseR", 0f, BloubCloudRenderer.computeBaseRadius(-100, 384, false), 0.001f);
         TestSupport.assertFloatNear("tiny dims baseR", 0f, BloubCloudRenderer.computeBaseRadius(10, 10, true), 0.001f);
         TestSupport.assertFloatNear("zero baseR extent", 0f, BloubCloudRenderer.computePeakAuraExtentPx(0f, 384, true), 0.001f);
+    }
+
+    private static final class CountingPaint extends Paint {
+        int measureTextCalls = 0;
+        int fontMetricsCalls = 0;
+
+        @Override
+        public float measureText(String text, int start, int end) {
+            measureTextCalls++;
+            return super.measureText(text, start, end);
+        }
+
+        @Override
+        public float getFontMetrics(FontMetrics metrics) {
+            fontMetricsCalls++;
+            return super.getFontMetrics(metrics);
+        }
+
+        void resetCounts() {
+            measureTextCalls = 0;
+            fontMetricsCalls = 0;
+        }
+    }
+
+    private static final class RecordingCanvas extends Canvas {
+        String lastText;
+        float lastTextY;
+        float lastTextSize;
+        int textDrawCount;
+
+        @Override
+        public void drawText(String text, float x, float y, Paint paint) {
+            super.drawText(text, x, y, paint);
+            this.lastText = text;
+            this.lastTextY = y;
+            this.lastTextSize = (paint != null) ? paint.getTextSize() : 0f;
+            this.textDrawCount++;
+        }
+
+        void resetRecording() {
+            ops.clear();
+            lastText = null;
+            lastTextY = 0f;
+            lastTextSize = 0f;
+            textDrawCount = 0;
+        }
+    }
+
+    private static void testNomiOverlayFittedTextCacheParityAndSteadyStateCounts() {
+        int[][] displays = new int[][]{
+                {368, 448, 0}, // 368x448 square
+                {384, 384, 1}, // 384x384 round
+                {280, 280, 1}  // 280x280 small round
+        };
+        float density = 2.0f;
+        float minReadablePx = 8f * density;
+        float edgeMarginPx = 6f * density;
+        float hintSpPx = NomiFaceView.computeClampedSpPx(
+                10f, density, density, NomiFaceView.MAX_OVERLAY_FONT_SCALE);
+        float gestureSpPx = NomiFaceView.computeClampedSpPx(
+                9f, density, density, NomiFaceView.MAX_OVERLAY_FONT_SCALE);
+
+        CountingPaint paint = new CountingPaint();
+        Paint refPaint = new Paint();
+        Paint.FontMetrics scratchFm = new Paint.FontMetrics();
+        Paint.FontMetrics refFm = new Paint.FontMetrics();
+
+        for (int[] d : displays) {
+            int w = d[0];
+            int h = d[1];
+            boolean round = (d[2] != 0);
+            String dispTag = w + "x" + h + (round ? " round" : " square");
+
+            for (WatchStrings.Lang lang : new WatchStrings.Lang[]{WatchStrings.Lang.ZH, WatchStrings.Lang.EN}) {
+                String tag = dispTag + " " + lang.name();
+
+                // 1. Status banner pill: fitSingleLineText with baseline metrics
+                String bannerLabel = WatchStrings.muteBanner(true, lang);
+                float bannerSize = Math.min(hintSpPx, h * 0.075f);
+                float bannerPillH = Math.max(32f, bannerSize * 2.1f);
+                float bannerBottomY = NomiFaceView.computeBottomTextBaselineY(w, h, round, 0, 32f, bannerSize);
+                float bannerCy = Math.max(h * 0.72f, bannerBottomY - bannerPillH * 0.32f);
+                float bannerAvailW = NomiFaceView.computeSafeLineWidthPx(
+                        w, h, round, bannerCy - bannerPillH * 0.5f, bannerCy + bannerPillH * 0.5f, 0f, edgeMarginPx);
+                float bannerInnerW = Math.max(0f, Math.min(w * 0.76f, bannerAvailW) - bannerPillH * 0.9f);
+                float bannerMinSize = Math.min(bannerSize, minReadablePx);
+
+                NomiFaceView.FittedText refBanner = NomiFaceView.fitSingleLineText(
+                        refPaint, bannerLabel, bannerSize, bannerMinSize, bannerInnerW, null);
+                refPaint.setTextSize(refBanner.fittedSizePx);
+                refPaint.getFontMetrics(refFm);
+                float refBannerBaselineOffset = -(refFm.ascent + refFm.descent) * 0.5f;
+
+                NomiFaceView.FittedText bannerCache = new NomiFaceView.FittedText();
+                paint.resetCounts();
+                NomiFaceView.FittedText firstBanner = NomiFaceView.fitSingleLineText(
+                        paint, bannerLabel, bannerSize, bannerMinSize, bannerInnerW, scratchFm, 1, bannerCache);
+                TestSupport.assertTrue(tag + " banner frame 1 measures text", paint.measureTextCalls > 0);
+                TestSupport.assertEquals(tag + " banner frame 1 calls getFontMetrics once", 1L, paint.fontMetricsCalls);
+                TestSupport.assertEquals(tag + " banner fitted text parity", refBanner.fittedText, firstBanner.fittedText);
+                TestSupport.assertFloatNear(tag + " banner size parity", refBanner.fittedSizePx, firstBanner.fittedSizePx, 0.01f);
+                TestSupport.assertFloatNear(tag + " banner width parity", refBanner.fittedWidthPx, firstBanner.fittedWidthPx, 0.01f);
+                TestSupport.assertFloatNear(tag + " banner baseline offset parity",
+                        refBannerBaselineOffset, firstBanner.baselineCenterOffsetPx, 0.01f);
+
+                paint.resetCounts();
+                String firstBannerRef = firstBanner.fittedText;
+                for (int frame = 2; frame <= 100; frame++) {
+                    NomiFaceView.FittedText steady = NomiFaceView.fitSingleLineText(
+                            paint, bannerLabel, bannerSize, bannerMinSize, bannerInnerW, scratchFm, 1, bannerCache);
+                    TestSupport.assertSame(tag + " banner steady reuses FittedText", firstBanner, steady);
+                    TestSupport.assertSame(tag + " banner steady reuses fittedText", firstBannerRef, steady.fittedText);
+                }
+                TestSupport.assertEquals(tag + " banner frames 2..100 measureText == 0", 0L, paint.measureTextCalls);
+                TestSupport.assertEquals(tag + " banner frames 2..100 getFontMetrics == 0", 0L, paint.fontMetricsCalls);
+
+                // 2. Bottom gesture hint: fitScaledSingleLineText (no min floor, no ellipsis, no baseline metrics)
+                String hintText = WatchStrings.gestureHintVolume(lang);
+                float gSize = Math.min(gestureSpPx, h * 0.068f);
+                float maxHintW = round ? (w * 0.72f) : (w * 0.90f);
+
+                refPaint.setTextSize(gSize);
+                float refMeasuredW = refPaint.measureText(hintText);
+                float refHintSize = gSize;
+                if (refMeasuredW > maxHintW && refMeasuredW > 0f) {
+                    refHintSize *= (maxHintW / refMeasuredW);
+                }
+                refPaint.setTextSize(refHintSize);
+                float refHintW = refPaint.measureText(hintText);
+
+                NomiFaceView.FittedText hintCache = new NomiFaceView.FittedText();
+                paint.resetCounts();
+                NomiFaceView.FittedText firstHint = NomiFaceView.fitScaledSingleLineText(
+                        paint, hintText, gSize, maxHintW, null, 1, hintCache);
+                TestSupport.assertTrue(tag + " hint frame 1 measures text", paint.measureTextCalls >= 1);
+                TestSupport.assertEquals(tag + " hint frame 1 skips getFontMetrics when scratchMetrics is null",
+                        0L, paint.fontMetricsCalls);
+                TestSupport.assertEquals(tag + " hint never truncates with ellipsis", hintText, firstHint.fittedText);
+                TestSupport.assertFloatNear(tag + " hint size parity", refHintSize, firstHint.fittedSizePx, 0.01f);
+                TestSupport.assertFloatNear(tag + " hint width parity", refHintW, firstHint.fittedWidthPx, 0.01f);
+
+                paint.resetCounts();
+                for (int frame = 2; frame <= 100; frame++) {
+                    NomiFaceView.FittedText steady = NomiFaceView.fitScaledSingleLineText(
+                            paint, hintText, gSize, maxHintW, null, 1, hintCache);
+                    TestSupport.assertSame(tag + " hint steady reuses FittedText", firstHint, steady);
+                }
+                TestSupport.assertEquals(tag + " hint frames 2..100 measureText == 0", 0L, paint.measureTextCalls);
+                TestSupport.assertEquals(tag + " hint frames 2..100 getFontMetrics == 0", 0L, paint.fontMetricsCalls);
+
+                // 3. Echo-suppression pill: fitScaledSingleLineText with baseline metrics
+                String echoText = WatchStrings.echoSuppressedLabel(lang);
+                float badgeSize = Math.min(gestureSpPx, h * 0.068f);
+                float maxEchoW = round ? (w * 0.64f) : (w * 0.78f);
+
+                refPaint.setTextSize(badgeSize);
+                float refEchoW = refPaint.measureText(echoText);
+                float refEchoSize = badgeSize;
+                if (refEchoW > maxEchoW && refEchoW > 0f) {
+                    refEchoSize *= (maxEchoW / refEchoW);
+                    refPaint.setTextSize(refEchoSize);
+                    refEchoW = refPaint.measureText(echoText);
+                }
+                refPaint.getFontMetrics(refFm);
+                float refEchoBaselineOffset = -(refFm.ascent + refFm.descent) * 0.5f;
+
+                NomiFaceView.FittedText echoCache = new NomiFaceView.FittedText();
+                paint.resetCounts();
+                NomiFaceView.FittedText firstEcho = NomiFaceView.fitScaledSingleLineText(
+                        paint, echoText, badgeSize, maxEchoW, scratchFm, 1, echoCache);
+                TestSupport.assertTrue(tag + " echo frame 1 measures text", paint.measureTextCalls >= 1);
+                TestSupport.assertEquals(tag + " echo frame 1 calls getFontMetrics once", 1L, paint.fontMetricsCalls);
+                TestSupport.assertEquals(tag + " echo never truncates with ellipsis", echoText, firstEcho.fittedText);
+                TestSupport.assertFloatNear(tag + " echo size parity", refEchoSize, firstEcho.fittedSizePx, 0.01f);
+                TestSupport.assertFloatNear(tag + " echo width parity", refEchoW, firstEcho.fittedWidthPx, 0.01f);
+                TestSupport.assertFloatNear(tag + " echo baseline offset parity",
+                        refEchoBaselineOffset, firstEcho.baselineCenterOffsetPx, 0.01f);
+
+                paint.resetCounts();
+                for (int frame = 2; frame <= 100; frame++) {
+                    NomiFaceView.FittedText steady = NomiFaceView.fitScaledSingleLineText(
+                            paint, echoText, badgeSize, maxEchoW, scratchFm, 1, echoCache);
+                    TestSupport.assertSame(tag + " echo steady reuses FittedText", firstEcho, steady);
+                }
+                TestSupport.assertEquals(tag + " echo frames 2..100 measureText == 0", 0L, paint.measureTextCalls);
+                TestSupport.assertEquals(tag + " echo frames 2..100 getFontMetrics == 0", 0L, paint.fontMetricsCalls);
+            }
+        }
+    }
+
+    private static void testNomiFittedTextCacheInvalidationAndEdgeCases() {
+        CountingPaint paint = new CountingPaint();
+        Paint.FontMetrics fm = new Paint.FontMetrics();
+        NomiFaceView.FittedText cache = new NomiFaceView.FittedText();
+
+        // 1. Edge cases: null, empty string, maxWidthPx <= 0f (must not divide by zero)
+        NomiFaceView.FittedText nullRes = NomiFaceView.fitScaledSingleLineText(paint, null, 18f, 200f, fm, 1, cache);
+        TestSupport.assertEquals("null text returns empty string", "", nullRes.fittedText);
+        TestSupport.assertFloatNear("null text width is 0", 0f, nullRes.fittedWidthPx, 0.001f);
+        TestSupport.assertFloatNear("null text baseline offset is 0", 0f, nullRes.baselineCenterOffsetPx, 0.001f);
+
+        NomiFaceView.FittedText emptyRes = NomiFaceView.fitScaledSingleLineText(paint, "", 18f, 200f, fm, 1, cache);
+        TestSupport.assertEquals("empty text returns empty string", "", emptyRes.fittedText);
+        TestSupport.assertFloatNear("empty text width is 0", 0f, emptyRes.fittedWidthPx, 0.001f);
+        TestSupport.assertFloatNear("empty text baseline offset is 0", 0f, emptyRes.baselineCenterOffsetPx, 0.001f);
+
+        NomiFaceView.FittedText zeroWRes = NomiFaceView.fitScaledSingleLineText(paint, "Echo Guard", 18f, 0f, fm, 1, cache);
+        TestSupport.assertEquals("zero maxWidth returns empty string", "", zeroWRes.fittedText);
+        TestSupport.assertFloatNear("zero maxWidth width is 0", 0f, zeroWRes.fittedWidthPx, 0.001f);
+        TestSupport.assertFloatNear("zero maxWidth baseline offset is 0", 0f, zeroWRes.baselineCenterOffsetPx, 0.001f);
+
+        NomiFaceView.FittedText negWRes = NomiFaceView.fitScaledSingleLineText(paint, "Echo Guard", 18f, -50f, fm, 1, cache);
+        TestSupport.assertEquals("negative maxWidth returns empty string", "", negWRes.fittedText);
+        TestSupport.assertFloatNear("negative maxWidth width is 0", 0f, negWRes.fittedWidthPx, 0.001f);
+        TestSupport.assertFloatNear("negative maxWidth baseline offset is 0", 0f, negWRes.baselineCenterOffsetPx, 0.001f);
+
+        // 2. Small-screen proportional scaling has no minOverlayTextSizePx floor and no ellipsis
+        NomiFaceView.FittedText tinyScaled = NomiFaceView.fitScaledSingleLineText(
+                paint, "2x tap mute · Hold exit · Crown vol", 18f, 120f, fm, 1, cache);
+        TestSupport.assertEquals("proportional scaling preserves full text",
+                "2x tap mute · Hold exit · Crown vol", tinyScaled.fittedText);
+        TestSupport.assertTrue("proportional scaling can shrink below 16px floor (got " + tinyScaled.fittedSizePx + ")",
+                tinyScaled.fittedSizePx < 16f && tinyScaled.fittedSizePx > 0f);
+        TestSupport.assertTrue("proportional scaled width fits maxWidthPx", tinyScaled.fittedWidthPx <= 120.01f);
+
+        // 3. Cache invalidation on text change, maxWidth change, metricsVersion bump, and baseline upgrade
+        NomiFaceView.FittedText invCache = new NomiFaceView.FittedText();
+        paint.resetCounts();
+        NomiFaceView.fitScaledSingleLineText(paint, "Echo Guard", 18f, 200f, null, 1, invCache);
+        TestSupport.assertTrue("initial miss measures", paint.measureTextCalls > 0);
+        TestSupport.assertEquals("initial without fm skips getFontMetrics", 0L, paint.fontMetricsCalls);
+
+        // Upgrade same entry to request baseline metrics -> must recompute once, then hit cache
+        paint.resetCounts();
+        NomiFaceView.fitScaledSingleLineText(paint, "Echo Guard", 18f, 200f, fm, 1, invCache);
+        TestSupport.assertEquals("baseline upgrade calls getFontMetrics once", 1L, paint.fontMetricsCalls);
+        paint.resetCounts();
+        NomiFaceView.fitScaledSingleLineText(paint, "Echo Guard", 18f, 200f, fm, 1, invCache);
+        TestSupport.assertEquals("post-upgrade cache hit measureText == 0", 0L, paint.measureTextCalls);
+        TestSupport.assertEquals("post-upgrade cache hit getFontMetrics == 0", 0L, paint.fontMetricsCalls);
+
+        // Text change -> invalidates
+        paint.resetCounts();
+        NomiFaceView.fitScaledSingleLineText(paint, "防回声静音", 18f, 200f, fm, 1, invCache);
+        TestSupport.assertTrue("text change invalidates cache", paint.measureTextCalls > 0 && paint.fontMetricsCalls == 1);
+
+        // Screen/maxWidth change -> invalidates
+        paint.resetCounts();
+        NomiFaceView.fitScaledSingleLineText(paint, "防回声静音", 18f, 140f, fm, 1, invCache);
+        TestSupport.assertTrue("maxWidth change invalidates cache", paint.measureTextCalls > 0 && paint.fontMetricsCalls == 1);
+
+        // overlayMetricsVersion increment -> invalidates
+        paint.resetCounts();
+        NomiFaceView.fitScaledSingleLineText(paint, "防回声静音", 18f, 140f, fm, 2, invCache);
+        TestSupport.assertTrue("metricsVersion bump invalidates fitScaledSingleLineText cache",
+                paint.measureTextCalls > 0 && paint.fontMetricsCalls == 1);
+
+        // Same metricsVersion invalidation for fitSingleLineText
+        NomiFaceView.FittedText bannerInvCache = new NomiFaceView.FittedText();
+        NomiFaceView.fitSingleLineText(paint, "已静音", 20f, 16f, 220f, fm, 1, bannerInvCache);
+        paint.resetCounts();
+        NomiFaceView.fitSingleLineText(paint, "已静音", 20f, 16f, 220f, fm, 2, bannerInvCache);
+        TestSupport.assertTrue("metricsVersion bump invalidates fitSingleLineText cache",
+                paint.measureTextCalls > 0 && paint.fontMetricsCalls == 1);
+
+        // 4. NomiFaceView.onConfigurationChanged increments overlayMetricsVersion
+        Context ctx = new Context();
+        NomiFaceView view = new NomiFaceView(ctx);
+        int v1 = view.getOverlayMetricsVersion();
+        Configuration cfg = new Configuration();
+        cfg.screenRound = true;
+        view.onConfigurationChanged(cfg);
+        int v2 = view.getOverlayMetricsVersion();
+        TestSupport.assertTrue("onConfigurationChanged increments overlayMetricsVersion (" + v1 + " -> " + v2 + ")",
+                v2 > v1);
+    }
+
+    private static void testNomiRenderFrameOverlayBaselineAndSizeParity() {
+        WatchStrings.setActiveLangForTest(WatchStrings.Lang.ZH);
+        try {
+            Context ctx = new Context();
+            NomiFaceView view = new NomiFaceView(ctx);
+            RecordingCanvas canvas = new RecordingCanvas();
+
+            // 1. Status banner pill rendered across two consecutive frames
+            String bannerText = WatchStrings.muteBanner(true, WatchStrings.Lang.ZH);
+            view.setMode(Mode.WIFI);
+            view.setConnected(true);
+            view.showStatusBanner(bannerText);
+
+            canvas.resetRecording();
+            view.renderFrame(canvas, 368, 448);
+            TestSupport.assertEquals("renderFrame banner draws expected text", bannerText, canvas.lastText);
+            float bannerY1 = canvas.lastTextY;
+            float bannerSize1 = canvas.lastTextSize;
+
+            canvas.resetRecording();
+            view.renderFrame(canvas, 368, 448);
+            TestSupport.assertEquals("renderFrame banner frame 2 draws identical text", bannerText, canvas.lastText);
+            TestSupport.assertFloatNear("renderFrame banner frame 2 preserves baseline Y", bannerY1, canvas.lastTextY, 0.01f);
+            TestSupport.assertFloatNear("renderFrame banner frame 2 preserves textSize", bannerSize1, canvas.lastTextSize, 0.01f);
+
+            // 2. Configuration change to round 280x280 updates overlay sizing cleanly
+            Configuration roundCfg = new Configuration();
+            roundCfg.screenRound = true;
+            view.onConfigurationChanged(roundCfg);
+            canvas.resetRecording();
+            view.renderFrame(canvas, 280, 280);
+            TestSupport.assertEquals("renderFrame round 280x280 banner draws text", bannerText, canvas.lastText);
+            TestSupport.assertTrue("renderFrame round 280x280 banner baseline inside screen",
+                    canvas.lastTextY > 0f && canvas.lastTextY < 280f);
+            TestSupport.assertTrue("renderFrame round 280x280 banner size valid", canvas.lastTextSize > 0f);
+        } finally {
+            WatchStrings.setLanguagePref(WatchStrings.LangPref.AUTO);
+        }
     }
 }
