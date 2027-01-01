@@ -1,5 +1,12 @@
 package com.nomi.watchmic;
 
+import android.content.Context;
+import android.graphics.Paint;
+import android.text.TextUtils;
+import android.widget.LinearLayout;
+import android.widget.ScrollView;
+import android.widget.TextView;
+
 /**
  * JVM unit tests verifying round/square watch layout geometry, chin insets,
  * density-scaled touch thresholds, clamped overlay SP sizing, and bounded
@@ -14,7 +21,9 @@ public class WatchLayoutGeometryTest {
         testNomiTouchThresholdsDensityScaling();
         testNomiOverlaySpClamping();
         testNomiBottomTextBaselineSquareRoundAndChin();
+        testNomiSingleLineFittingOnSquareAndRound();
         testNomiRoundHudArcRadius();
+        testRecoveryOverlayActionButtons();
         testBloubAuraRadiusBoundedAcrossDisplays();
         testBloubAuraEdgeDimensions();
         System.out.println("WatchLayoutGeometryTest: all " + TestSupport.passedCount() + " assertions passed.");
@@ -142,6 +151,106 @@ public class WatchLayoutGeometryTest {
                 NomiFaceView.computeBottomTextBaselineY(0, 0, true, 20, 32f, 20f), 0.001f);
         TestSupport.assertFloatNear("negative dims baseline", 0f,
                 NomiFaceView.computeBottomTextBaselineY(-100, 384, true, 20, 32f, 20f), 0.001f);
+    }
+
+    private static void testNomiSingleLineFittingOnSquareAndRound() {
+        Paint paint = new Paint();
+        float density = 2.0f;
+        float minReadablePx = 8f * density; // 16px
+        float edgeMarginPx = 6f * density;  // 12px
+
+        // 1. Primary 368x448 square Mi Watch status pill: 64-byte ZH/EN desk alerts & keyMismatchBanner
+        int sqW = 368;
+        int sqH = 448;
+        String[] longLabels = new String[]{
+                "会议室 A 有人敲门，请尽快到前台签收快递并确认回执单",
+                "Meeting starting in 5 mins in Conference Room B - please join now",
+                WatchStrings.keyMismatchBanner(WatchStrings.Lang.ZH),
+                WatchStrings.keyMismatchBanner(WatchStrings.Lang.EN)
+        };
+        float bannerSize135 = NomiFaceView.computeClampedSpPx(
+                10f, density, density * 1.35f, NomiFaceView.MAX_OVERLAY_FONT_SCALE);
+        float bannerTextSize = Math.min(bannerSize135, sqH * 0.075f);
+        float pillH = Math.max(32f, bannerTextSize * 2.1f);
+        float safeBottomY = NomiFaceView.computeBottomTextBaselineY(sqW, sqH, false, 0, 32f, bannerTextSize);
+        float pillCy = Math.max(sqH * 0.72f, safeBottomY - pillH * 0.32f);
+        float sqAvailW = NomiFaceView.computeSafeLineWidthPx(
+                sqW, sqH, false, pillCy - pillH * 0.5f, pillCy + pillH * 0.5f, 0f, edgeMarginPx);
+        TestSupport.assertFloatNear("368x448 square available line width", 344f, sqAvailW, 0.01f);
+        float maxPillW = Math.min(sqW * 0.76f, sqAvailW);
+        float innerMaxW = Math.max(0f, maxPillW - pillH * 0.9f);
+
+        NomiFaceView.FittedText cache = new NomiFaceView.FittedText();
+        for (String label : longLabels) {
+            NomiFaceView.FittedText fitted = NomiFaceView.fitSingleLineText(
+                    paint, label, bannerTextSize, Math.min(bannerTextSize, minReadablePx), innerMaxW, cache);
+            TestSupport.assertTrue("368x448 pill label fits inner width (" + fitted.fittedWidthPx + " <= " + innerMaxW + ")",
+                    fitted.fittedWidthPx <= innerMaxW + 0.01f);
+            TestSupport.assertTrue("368x448 fitted font size >= readable floor",
+                    fitted.fittedSizePx >= Math.min(bannerTextSize, minReadablePx) - 0.01f);
+            if (!fitted.fittedText.equals(label)) {
+                TestSupport.assertTrue("truncated pill text ends with ellipsis",
+                        fitted.fittedText.endsWith("\u2026"));
+            }
+        }
+
+        // 2. Cache hit returns identical FittedText instance and fittedText reference (zero allocations)
+        NomiFaceView.FittedText first = NomiFaceView.fitSingleLineText(
+                paint, longLabels[0], 27f, 16f, innerMaxW, cache);
+        String firstFittedRef = first.fittedText;
+        NomiFaceView.FittedText second = NomiFaceView.fitSingleLineText(
+                paint, longLabels[0], 27f, 16f, innerMaxW, cache);
+        TestSupport.assertTrue("cache hit reuses FittedText instance", first == second);
+        TestSupport.assertTrue("cache hit reuses fittedText reference", firstFittedRef == second.fittedText);
+
+        // 3. 368x448 square disconnected waitingText + IP at 1.35x font scale stay within screen width
+        float driftOffset = NomiFaceView.MAX_WAITING_DRIFT_OFFSET_PX;
+        float waitSize135 = NomiFaceView.computeClampedSpPx(
+                10f, density, density * 1.35f, NomiFaceView.MAX_OVERLAY_FONT_SCALE);
+        float ipSize135 = NomiFaceView.computeClampedSpPx(
+                9f, density, density * 1.35f, NomiFaceView.MAX_OVERLAY_FONT_SCALE);
+        float bottomY = NomiFaceView.computeBottomTextBaselineY(sqW, sqH, false, 0, 32f, ipSize135);
+        float topY = bottomY - ipSize135 * 1.28f;
+        float availWaitW = NomiFaceView.computeSafeLineWidthPx(
+                sqW, sqH, false, topY - waitSize135 * 0.85f, topY + waitSize135 * 0.25f, driftOffset, edgeMarginPx);
+        for (Mode m : new Mode[]{Mode.USB, Mode.WIFI, Mode.WIFI_MIC, Mode.BLUETOOTH}) {
+            for (WatchStrings.Lang lang : new WatchStrings.Lang[]{WatchStrings.Lang.ZH, WatchStrings.Lang.EN}) {
+                String waiting = m.getWaitingLabel(lang);
+                NomiFaceView.FittedText fitted = NomiFaceView.fitSingleLineText(
+                        paint, waiting, waitSize135, Math.min(waitSize135, minReadablePx), availWaitW, cache);
+                TestSupport.assertTrue("368x448 waiting label fits (" + waiting + ")",
+                        fitted.fittedWidthPx <= availWaitW + 0.01f);
+            }
+        }
+        float availIpW = NomiFaceView.computeSafeLineWidthPx(
+                sqW, sqH, false, bottomY - ipSize135 * 0.85f, bottomY + ipSize135 * 0.25f, driftOffset, edgeMarginPx);
+        NomiFaceView.FittedText fittedIp = NomiFaceView.fitSingleLineText(
+                paint, "192.168.100.254", ipSize135, Math.min(ipSize135, minReadablePx), availIpW, cache);
+        TestSupport.assertTrue("368x448 IPv4 fits safely", fittedIp.fittedWidthPx <= availIpW + 0.01f);
+
+        // 4. Existing round-screen chord compatibility remains intact
+        float roundChordW = NomiFaceView.computeSafeLineWidthPx(384, 384, true, 260f, 300f, 0f, edgeMarginPx);
+        TestSupport.assertTrue("round 384 chord width stays positive and strictly narrower than square",
+                roundChordW > 180f && roundChordW < 384f - edgeMarginPx * 2f);
+    }
+
+    private static void testRecoveryOverlayActionButtons() {
+        Context ctx = new Context(); // 368x448 square, density 2.0f -> 40dp = 80px
+        RecoveryOverlayView recovery = new RecoveryOverlayView(ctx);
+        recovery.showError(BridgeError.MIC_PERMISSION_DENIED, true);
+        ScrollView scroll = (ScrollView) recovery.getChildAt(0);
+        LinearLayout container = (LinearLayout) scroll.getChildAt(0);
+        // Children: 0=badge, 1=title, 2=message, 3=spacer, 4=primaryButton, 5=backButton
+        TextView primaryBtn = (TextView) container.getChildAt(4);
+        TextView backBtn = (TextView) container.getChildAt(5);
+        TestSupport.assertTrue("RecoveryOverlay primaryButton minHeight >= 40dp (80px at 2.0x)",
+                primaryBtn.getMinHeight() >= 80 && primaryBtn.getMinimumHeight() >= 80);
+        TestSupport.assertTrue("RecoveryOverlay backButton minHeight >= 40dp (80px at 2.0x)",
+                backBtn.getMinHeight() >= 80 && backBtn.getMinimumHeight() >= 80);
+        TestSupport.assertEquals("RecoveryOverlay primaryButton enables END ellipsize",
+                TextUtils.TruncateAt.END, primaryBtn.getEllipsize());
+        TestSupport.assertEquals("RecoveryOverlay backButton enables END ellipsize",
+                TextUtils.TruncateAt.END, backBtn.getEllipsize());
     }
 
     private static void testNomiRoundHudArcRadius() {

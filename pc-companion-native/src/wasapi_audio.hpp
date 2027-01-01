@@ -1069,23 +1069,7 @@ private:
                         releasedSilentTail = true;
                     } else {
                         releasedSilentTail = false;
-                        if (useFloat) {
-                            float* out = reinterpret_cast<float*>(pData);
-                            for (UINT32 f = 0; f < avail; ++f) {
-                                float s = monoBuf[f];
-                                for (uint16_t c = 0; c < dstCh; ++c) {
-                                    *out++ = (c < 2) ? s : 0.0f;
-                                }
-                            }
-                        } else {
-                            int16_t* out = reinterpret_cast<int16_t*>(pData);
-                            for (UINT32 f = 0; f < avail; ++f) {
-                                int16_t s = static_cast<int16_t>(std::clamp(monoBuf[f], -1.0f, 1.0f) * 32767.0f);
-                                for (uint16_t c = 0; c < dstCh; ++c) {
-                                    *out++ = (c < 2) ? s : 0;
-                                }
-                            }
-                        }
+                        writeMonoFramesToRenderBuffer(monoBuf, avail, pData, dstCh, useFloat);
                         hrRel = rc->ReleaseBuffer(avail, 0);
                     }
                     if (FAILED(hrRel)) {
@@ -1562,24 +1546,8 @@ private:
                         bufferPreset_.load(std::memory_order_relaxed) == BufferPreset::Balanced && tgtMs > 45.0f;
                     resampler.pull(monitorRing_, monoBuf, avail, srcRate, dstRate, tgtMs, false, fullPrime);
 
-                    const float monGain = clampMonitorGain(monitorGain.load(std::memory_order_relaxed));
-                    if (useFloat) {
-                        float* out = reinterpret_cast<float*>(pData);
-                        for (UINT32 f = 0; f < avail; ++f) {
-                            float s = scaleMonitorSampleFloat(monoBuf[f], monGain);
-                            for (uint16_t c = 0; c < dstCh; ++c) {
-                                *out++ = (c < 2) ? s : 0.0f;
-                            }
-                        }
-                    } else {
-                        int16_t* out = reinterpret_cast<int16_t*>(pData);
-                        for (UINT32 f = 0; f < avail; ++f) {
-                            int16_t s = scaleMonitorSampleInt16(monoBuf[f], monGain);
-                            for (uint16_t c = 0; c < dstCh; ++c) {
-                                *out++ = (c < 2) ? s : 0;
-                            }
-                        }
-                    }
+                    const float monGain = monitorGain.load(std::memory_order_relaxed);
+                    writeMonoFramesToRenderBuffer(monoBuf, avail, pData, dstCh, useFloat, monGain);
 
                     if (FAILED(rc->ReleaseBuffer(avail, 0))) break;
                 }

@@ -23,6 +23,10 @@ enum class DoorSentinelSensitivity : uint8_t {
     High = DOOR_SENSITIVITY_HIGH,     // 2.0 Pa
 };
 
+constexpr float DOOR_SENSITIVITY_LOW_THRESHOLD_PA = 5.0f;
+constexpr float DOOR_SENSITIVITY_MEDIUM_THRESHOLD_PA = 3.2f;
+constexpr float DOOR_SENSITIVITY_HIGH_THRESHOLD_PA = 2.0f;
+
 enum class DoorSentinelDecision : uint8_t {
     Disabled = 0,
     Cooldown = 1,
@@ -86,12 +90,12 @@ inline DoorSentinelSensitivity parseDoorSentinelSensitivity(const std::wstring& 
 inline float doorSentinelSensitivityThresholdPa(DoorSentinelSensitivity sensitivity) noexcept {
     switch (sensitivity) {
     case DoorSentinelSensitivity::Low:
-        return 5.0f;
+        return DOOR_SENSITIVITY_LOW_THRESHOLD_PA;
     case DoorSentinelSensitivity::High:
-        return 2.0f;
+        return DOOR_SENSITIVITY_HIGH_THRESHOLD_PA;
     case DoorSentinelSensitivity::Medium:
     default:
-        return 3.2f;
+        return DOOR_SENSITIVITY_MEDIUM_THRESHOLD_PA;
     }
 }
 

@@ -72,6 +72,7 @@ public final class Protocol {
     public static final int SENSOR_LIVE_HW_HAS_LIGHT = 0x08;
     public static final int SENSOR_LIVE_HW_HAS_PRESSURE = 0x10;
     public static final int SENSOR_LIVE_PAUSED_ON_WATCH = 0x20;
+    public static final double SENSOR_LIVE_BARO_BASE_HPA = 800.0;
 
     public static final byte TELEMETRY_VERSION = 0x01;
     public static final int TELEMETRY_PAYLOAD_LEN = 24;

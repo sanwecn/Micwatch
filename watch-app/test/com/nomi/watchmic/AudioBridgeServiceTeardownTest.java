@@ -940,7 +940,7 @@ public class AudioBridgeServiceTeardownTest {
             TestSupport.waitUntil(() -> wifiHarness.getCurrentMode() == Mode.WIFI_MIC, 2000, "WIFI_MIC should start");
             int gen = ((AtomicInteger) TestSupport.getField(wifiHarness, "sessionGen")).get();
 
-            byte[] psk = WifiCrypto.generatePsk();
+            byte[] psk = WifiCrypto.randomBytes(Protocol.WIFI_CRYPTO_KEY_LEN);
             byte[] wn = WifiCrypto.generateHandshakeNonce();
             byte[] pn = WifiCrypto.generateHandshakeNonce();
             TestSupport.setField(wifiHarness, "wifiCryptoSession", new WifiCrypto.Session(psk, wn, pn));
