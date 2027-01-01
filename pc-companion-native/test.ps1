@@ -53,6 +53,7 @@ try {
         ) + $RnnoiseObjs + @(
             "-o", $TestExe,
             "-lws2_32",
+            "-ladvapi32",
             "-lbcrypt",
             "-lcrypt32"
         )
