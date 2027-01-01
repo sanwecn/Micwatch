@@ -39,12 +39,15 @@ enum class DeskAlertStatus : uint8_t {
     Timeout = 4,
     ServerUnavailable = 5,
     IoError = 6,
+    SendFailed = 7,
 };
 
 struct DeskAlertSendResult {
     DeskAlertStatus status = DeskAlertStatus::IoError;
     std::string rawReply;
 
+    // True when the companion accepted and dispatched the alert packet to the active watch
+    // transport (USB/Wi-Fi/BT). Note: TYPE_DESK_ALERT has no watch-side delivery ACK.
     bool ok() const noexcept { return status == DeskAlertStatus::Ok; }
 };
 
@@ -62,6 +65,8 @@ inline std::string formatDeskAlertPipeReply(DeskAlertStatus status) {
         return "ERR:TIMEOUT\n";
     case DeskAlertStatus::ServerUnavailable:
         return "ERR:UNAVAILABLE\n";
+    case DeskAlertStatus::SendFailed:
+        return "ERR:SEND_FAILED\n";
     case DeskAlertStatus::IoError:
     default:
         return "ERR:INTERNAL\n";
@@ -97,6 +102,9 @@ inline DeskAlertStatus parseDeskAlertPipeReply(const std::string& rawReply) {
     if (s == "ERR:UNAVAILABLE") {
         return DeskAlertStatus::ServerUnavailable;
     }
+    if (s == "ERR:SEND_FAILED") {
+        return DeskAlertStatus::SendFailed;
+    }
     return DeskAlertStatus::IoError;
 }
 
@@ -114,6 +122,8 @@ inline const char* deskAlertStatusReasonAscii(DeskAlertStatus status) {
         return "timeout";
     case DeskAlertStatus::ServerUnavailable:
         return "companion_not_running";
+    case DeskAlertStatus::SendFailed:
+        return "transport_send_failed";
     case DeskAlertStatus::IoError:
     default:
         return "pipe_io_error";
@@ -134,6 +144,8 @@ inline const wchar_t* deskAlertStatusReasonWide(DeskAlertStatus status) {
         return L"timeout";
     case DeskAlertStatus::ServerUnavailable:
         return L"unavailable";
+    case DeskAlertStatus::SendFailed:
+        return L"send_failed";
     case DeskAlertStatus::IoError:
     default:
         return L"io_error";
@@ -289,8 +301,20 @@ inline bool parseDeskAlertCliArgs(const std::vector<std::wstring>& args, DeskAle
 
 #ifdef _WIN32
 
-inline DeskAlertSendResult sendDeskAlertViaPipeEx(const DeskAlertRequest& req, uint32_t timeoutMs = 1500u) {
+inline void cancelOverlappedIoAndWait(HANDLE hPipe, OVERLAPPED& ov) {
+    // Request cancellation of this specific overlapped operation and block until the kernel
+    // finishes unwinding the IRP (or returns immediately if it already completed), ensuring
+    // the kernel no longer references ov, its event handle, or the caller's I/O buffer before
+    // they are reused or go out of scope.
+    CancelIoEx(hPipe, &ov);
+    DWORD dummy = 0;
+    GetOverlappedResult(hPipe, &ov, &dummy, TRUE);
+}
+
+inline DeskAlertSendResult sendDeskAlertViaPipeEx(const DeskAlertRequest& req, uint32_t timeoutMs = 1500u,
+                                                  const wchar_t* pipeName = kDeskAlertPipeName) {
     DeskAlertSendResult result{};
+    const wchar_t* targetPipe = (pipeName && pipeName[0] != L'\0') ? pipeName : kDeskAlertPipeName;
     std::string line = formatDeskAlertPipeLine(req);
     if (line.empty()) {
         result.status = DeskAlertStatus::Invalid;
@@ -305,8 +329,8 @@ inline DeskAlertSendResult sendDeskAlertViaPipeEx(const DeskAlertRequest& req, u
 
     HANDLE hPipe = INVALID_HANDLE_VALUE;
     while (true) {
-        hPipe = CreateFileW(kDeskAlertPipeName, GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
-                            FILE_FLAG_OVERLAPPED, nullptr);
+        hPipe = CreateFileW(targetPipe, GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED,
+                            nullptr);
         if (hPipe != INVALID_HANDLE_VALUE) {
             break;
         }
@@ -320,7 +344,7 @@ inline DeskAlertSendResult sendDeskAlertViaPipeEx(const DeskAlertRequest& req, u
             return result;
         }
         DWORD waitMs = remainingMs();
-        if (waitMs == 0 || !WaitNamedPipeW(kDeskAlertPipeName, waitMs)) {
+        if (waitMs == 0 || !WaitNamedPipeW(targetPipe, waitMs)) {
             DWORD werr = GetLastError();
             result.status =
                 (werr == ERROR_FILE_NOT_FOUND) ? DeskAlertStatus::ServerUnavailable : DeskAlertStatus::Timeout;
@@ -337,6 +361,12 @@ inline DeskAlertSendResult sendDeskAlertViaPipeEx(const DeskAlertRequest& req, u
 
     bool writeOk = false;
     {
+        if (remainingMs() == 0) {
+            CloseHandle(ioEvent);
+            CloseHandle(hPipe);
+            result.status = DeskAlertStatus::Timeout;
+            return result;
+        }
         OVERLAPPED wov{};
         wov.hEvent = ioEvent;
         ResetEvent(ioEvent);
@@ -350,7 +380,7 @@ inline DeskAlertSendResult sendDeskAlertViaPipeEx(const DeskAlertRequest& req, u
                 if (wr == WAIT_OBJECT_0) {
                     ok = GetOverlappedResult(hPipe, &wov, &written, FALSE);
                 } else {
-                    CancelIoEx(hPipe, &wov);
+                    cancelOverlappedIoAndWait(hPipe, wov);
                     result.status = DeskAlertStatus::Timeout;
                     CloseHandle(ioEvent);
                     CloseHandle(hPipe);
@@ -387,7 +417,7 @@ inline DeskAlertSendResult sendDeskAlertViaPipeEx(const DeskAlertRequest& req, u
             if (rerr == ERROR_IO_PENDING) {
                 DWORD wr = WaitForSingleObject(ioEvent, waitMs);
                 if (wr != WAIT_OBJECT_0) {
-                    CancelIoEx(hPipe, &rov);
+                    cancelOverlappedIoAndWait(hPipe, rov);
                     timedOut = true;
                     break;
                 }
@@ -423,14 +453,16 @@ inline DeskAlertSendResult sendDeskAlertViaPipeEx(const DeskAlertRequest& req, u
     return result;
 }
 
-inline bool sendDeskAlertViaPipe(const DeskAlertRequest& req, uint32_t timeoutMs = 1500u) {
-    return sendDeskAlertViaPipeEx(req, timeoutMs).ok();
+inline bool sendDeskAlertViaPipe(const DeskAlertRequest& req, uint32_t timeoutMs = 1500u,
+                                 const wchar_t* pipeName = kDeskAlertPipeName) {
+    return sendDeskAlertViaPipeEx(req, timeoutMs, pipeName).ok();
 }
 
 /**
  * Local-only bidirectional Windows Named Pipe server (PIPE_ACCESS_DUPLEX | PIPE_REJECT_REMOTE_CLIENTS)
  * using overlapped I/O so it consumes zero idle CPU, returns synchronous single-line receipts,
- * and shuts down immediately when stop() is called.
+ * keeps teardown bounded even if a peer does not read the receipt, and shuts down immediately
+ * when stop() is called.
  */
 class DeskAlertPipeServer {
 public:
@@ -442,15 +474,26 @@ public:
     DeskAlertPipeServer(const DeskAlertPipeServer&) = delete;
     DeskAlertPipeServer& operator=(const DeskAlertPipeServer&) = delete;
 
-    void start(Callback cb) {
+    void start(Callback cb, std::wstring pipeName = kDeskAlertPipeName) {
         stop();
         callback_ = std::move(cb);
+        pipeName_ = pipeName.empty() ? std::wstring(kDeskAlertPipeName) : std::move(pipeName);
         stopEvent_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-        if (!stopEvent_) {
+        readyEvent_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (!stopEvent_ || !readyEvent_) {
+            if (stopEvent_) {
+                CloseHandle(stopEvent_);
+                stopEvent_ = nullptr;
+            }
+            if (readyEvent_) {
+                CloseHandle(readyEvent_);
+                readyEvent_ = nullptr;
+            }
             return;
         }
         running_.store(true, std::memory_order_release);
         worker_ = std::thread(&DeskAlertPipeServer::serveLoop, this);
+        WaitForSingleObject(readyEvent_, 500);
     }
 
     void stop() {
@@ -465,13 +508,17 @@ public:
             CloseHandle(stopEvent_);
             stopEvent_ = nullptr;
         }
+        if (readyEvent_) {
+            CloseHandle(readyEvent_);
+            readyEvent_ = nullptr;
+        }
         callback_ = nullptr;
     }
 
 private:
     static constexpr DWORD kPipeIoTimeoutMs = 500u;
 
-    void writeReply(HANDLE hPipe, HANDLE ioEvent, DeskAlertStatus status) {
+    bool writeReply(HANDLE hPipe, HANDLE ioEvent, DeskAlertStatus status) {
         const std::string reply = formatDeskAlertPipeReply(status);
         OVERLAPPED wov{};
         wov.hEvent = ioEvent;
@@ -484,33 +531,71 @@ private:
                 HANDLE waits[2] = {stopEvent_, ioEvent};
                 DWORD wr = WaitForMultipleObjects(2, waits, FALSE, kPipeIoTimeoutMs);
                 if (wr != WAIT_OBJECT_0 + 1) {
-                    CancelIoEx(hPipe, &wov);
-                    return;
+                    cancelOverlappedIoAndWait(hPipe, wov);
+                    return false;
                 }
                 if (!GetOverlappedResult(hPipe, &wov, &written, FALSE)) {
-                    return;
+                    return false;
                 }
             } else {
-                return;
+                return false;
             }
         }
-        if (written == static_cast<DWORD>(reply.size())) {
-            FlushFileBuffers(hPipe);
+        return written == static_cast<DWORD>(reply.size());
+    }
+
+    void waitForClientCloseBounded(HANDLE hPipe, HANDLE ioEvent) {
+        if (!running_.load(std::memory_order_acquire)) {
+            return;
+        }
+        // Wait boundedly for the client to finish reading the reply and close its handle
+        // (completing ReadFile immediately with ERROR_BROKEN_PIPE). Unlike FlushFileBuffers,
+        // this wakes immediately on stopEvent_ and caps teardown at kPipeIoTimeoutMs when a
+        // client never reads the receipt.
+        char drainByte = 0;
+        OVERLAPPED eofOv{};
+        eofOv.hEvent = ioEvent;
+        ResetEvent(ioEvent);
+        DWORD got = 0;
+        BOOL rdOk = ReadFile(hPipe, &drainByte, 1, &got, &eofOv);
+        if (!rdOk) {
+            DWORD rerr = GetLastError();
+            if (rerr == ERROR_IO_PENDING) {
+                HANDLE waits[2] = {stopEvent_, ioEvent};
+                DWORD wr = WaitForMultipleObjects(2, waits, FALSE, kPipeIoTimeoutMs);
+                if (wr != WAIT_OBJECT_0 + 1) {
+                    cancelOverlappedIoAndWait(hPipe, eofOv);
+                    return;
+                }
+                GetOverlappedResult(hPipe, &eofOv, &got, FALSE);
+            }
         }
     }
 
     void serveLoop() {
         HANDLE ioEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
         if (!ioEvent) {
+            if (readyEvent_) {
+                SetEvent(readyEvent_);
+            }
             return;
         }
+        bool signaledReady = false;
+        HANDLE hPipe = INVALID_HANDLE_VALUE;
         while (running_.load(std::memory_order_acquire)) {
-            DWORD openMode = PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED;
-            DWORD pipeMode = PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS;
-            HANDLE hPipe = CreateNamedPipeW(kDeskAlertPipeName, openMode, pipeMode, 4, 256, 512, 0, nullptr);
             if (hPipe == INVALID_HANDLE_VALUE) {
-                WaitForSingleObject(stopEvent_, 500);
-                continue;
+                DWORD openMode = PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED;
+                DWORD pipeMode = PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS;
+                hPipe = CreateNamedPipeW(pipeName_.c_str(), openMode, pipeMode, PIPE_UNLIMITED_INSTANCES, 256, 512, 0,
+                                         nullptr);
+                if (!signaledReady && readyEvent_) {
+                    SetEvent(readyEvent_);
+                    signaledReady = true;
+                }
+                if (hPipe == INVALID_HANDLE_VALUE) {
+                    WaitForSingleObject(stopEvent_, 500);
+                    continue;
+                }
             }
 
             OVERLAPPED ov{};
@@ -523,14 +608,17 @@ private:
                     HANDLE waits[2] = {stopEvent_, ioEvent};
                     DWORD wr = WaitForMultipleObjects(2, waits, FALSE, INFINITE);
                     if (wr != WAIT_OBJECT_0 + 1) {
-                        CancelIoEx(hPipe, &ov);
-                        CloseHandle(hPipe);
+                        cancelOverlappedIoAndWait(hPipe, ov);
                         break;
                     }
                     DWORD dummy = 0;
                     connected = GetOverlappedResult(hPipe, &ov, &dummy, FALSE);
                 } else if (err == ERROR_PIPE_CONNECTED) {
                     connected = TRUE;
+                } else {
+                    CloseHandle(hPipe);
+                    hPipe = INVALID_HANDLE_VALUE;
+                    continue;
                 }
             }
 
@@ -549,7 +637,7 @@ private:
                             HANDLE waits[2] = {stopEvent_, ioEvent};
                             DWORD wr = WaitForMultipleObjects(2, waits, FALSE, kPipeIoTimeoutMs);
                             if (wr != WAIT_OBJECT_0 + 1) {
-                                CancelIoEx(hPipe, &rov);
+                                cancelOverlappedIoAndWait(hPipe, rov);
                                 break;
                             }
                             if (!GetOverlappedResult(hPipe, &rov, &got, FALSE)) {
@@ -571,9 +659,17 @@ private:
                     if (parseDeskAlertPipeLine(std::string(buf, total), req)) {
                         replyStatus = callback_ ? callback_(req) : DeskAlertStatus::ServerUnavailable;
                     }
-                    writeReply(hPipe, ioEvent, replyStatus);
+                    if (writeReply(hPipe, ioEvent, replyStatus)) {
+                        waitForClientCloseBounded(hPipe, ioEvent);
+                    }
                 }
             }
+            if (!DisconnectNamedPipe(hPipe)) {
+                CloseHandle(hPipe);
+                hPipe = INVALID_HANDLE_VALUE;
+            }
+        }
+        if (hPipe != INVALID_HANDLE_VALUE) {
             DisconnectNamedPipe(hPipe);
             CloseHandle(hPipe);
         }
@@ -582,6 +678,8 @@ private:
 
     std::atomic<bool> running_{false};
     HANDLE stopEvent_ = nullptr;
+    HANDLE readyEvent_ = nullptr;
+    std::wstring pipeName_{kDeskAlertPipeName};
     std::thread worker_;
     Callback callback_;
 };

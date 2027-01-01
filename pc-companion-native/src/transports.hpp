@@ -782,7 +782,19 @@ public:
 
     bool isRoomSweepCalibrationActive() const noexcept { return audio_.isRoomSweepCalibrationActive(); }
 
-    DeskAlertStatus sendDeskAlertDetailed(uint8_t kind, const std::string& utf8Label) {
+    /**
+     * Dispatches a TYPE_DESK_ALERT packet on controlWorker_ and waits up to waitTimeoutMs for the
+     * actual PC->Watch transport write result.
+     *
+     * Semantics:
+     * - DeskAlertStatus::Ok means the packet was written to the active PC->Watch transport socket
+     *   (USB/Wi-Fi/BT). TYPE_DESK_ALERT is one-way with no watch-side delivery ACK, so Ok does NOT
+     *   guarantee the watch received or rendered the alert.
+     * - DeskAlertStatus::Timeout means the worker did not finish sending within waitTimeoutMs.
+     * - When waitTimeoutMs == 0 (see enqueueDeskAlert), returns Ok as soon as the task is queued;
+     *   any subsequent worker-side transport send failure is recorded in diag_ as DESK_ALERT_SEND_FAILED.
+     */
+    DeskAlertStatus sendDeskAlertDetailed(uint8_t kind, const std::string& utf8Label, uint32_t waitTimeoutMs = 800u) {
         if (!isAnyTransportConnected()) {
             return DeskAlertStatus::Disconnected;
         }
@@ -791,17 +803,87 @@ public:
             return DeskAlertStatus::Invalid;
         }
         ensureControlWorkerStarted();
-        const bool enqueued = controlWorker_.enqueue([this, kind, utf8Label]() {
+
+        if (waitTimeoutMs == 0u) {
+            const bool enqueued = controlWorker_.enqueue([this, kind, utf8Label]() {
+                uint8_t payload[DESK_ALERT_HEADER_LEN + DESK_ALERT_MAX_LABEL_BYTES]{};
+                size_t len = encodeDeskAlertPayload(kind, utf8Label, payload, sizeof(payload));
+                if (len == 0) return;
+                const DeskAlertStatus sendStatus =
+                    sendPayloadToActiveWatchOnWorker(TYPE_DESK_ALERT, payload, static_cast<uint16_t>(len));
+                if (sendStatus != DeskAlertStatus::Ok) {
+                    diag_.record(DiagSeverity::Warn, L"ALERT", L"DESK_ALERT_SEND_FAILED",
+                                 L"kind=" + std::to_wstring(kind) + L" len=" + std::to_wstring(utf8Label.size()) +
+                                     L" reason=" + std::wstring(deskAlertStatusReasonWide(sendStatus)));
+                }
+            });
+            return enqueued ? DeskAlertStatus::Ok : DeskAlertStatus::QueueFull;
+        }
+
+        struct PendingSend {
+            std::mutex mtx;
+            std::condition_variable cv;
+            bool done = false;
+            bool timedOut = false;
+            DeskAlertStatus status = DeskAlertStatus::ServerUnavailable;
+        };
+        struct CompletionGuard {
+            std::shared_ptr<PendingSend> state;
+            void complete(DeskAlertStatus st) {
+                if (!state) return;
+                {
+                    std::lock_guard<std::mutex> lk(state->mtx);
+                    state->status = st;
+                    state->done = true;
+                }
+                state->cv.notify_all();
+                state.reset();
+            }
+            ~CompletionGuard() { complete(DeskAlertStatus::ServerUnavailable); }
+        };
+
+        auto pending = std::make_shared<PendingSend>();
+        auto guard = std::make_shared<CompletionGuard>(CompletionGuard{pending});
+        const bool enqueued = controlWorker_.enqueue([this, kind, utf8Label, pending, guard]() {
             uint8_t payload[DESK_ALERT_HEADER_LEN + DESK_ALERT_MAX_LABEL_BYTES]{};
             size_t len = encodeDeskAlertPayload(kind, utf8Label, payload, sizeof(payload));
-            if (len == 0) return;
-            sendPayloadToActiveWatchOnWorker(TYPE_DESK_ALERT, payload, static_cast<uint16_t>(len));
+            const DeskAlertStatus sendStatus =
+                (len == 0) ? DeskAlertStatus::Invalid
+                           : sendPayloadToActiveWatchOnWorker(TYPE_DESK_ALERT, payload, static_cast<uint16_t>(len));
+            bool callerTimedOut = false;
+            {
+                std::lock_guard<std::mutex> lk(pending->mtx);
+                callerTimedOut = pending->timedOut;
+            }
+            guard->complete(sendStatus);
+            if (callerTimedOut && sendStatus != DeskAlertStatus::Ok) {
+                diag_.record(DiagSeverity::Warn, L"ALERT", L"DESK_ALERT_SEND_FAILED",
+                             L"kind=" + std::to_wstring(kind) + L" len=" + std::to_wstring(utf8Label.size()) +
+                                 L" late=1 reason=" + std::wstring(deskAlertStatusReasonWide(sendStatus)));
+            }
         });
-        return enqueued ? DeskAlertStatus::Ok : DeskAlertStatus::QueueFull;
+        if (!enqueued) {
+            return DeskAlertStatus::QueueFull;
+        }
+
+        std::unique_lock<std::mutex> lk(pending->mtx);
+        if (!pending->cv.wait_for(lk, std::chrono::milliseconds(waitTimeoutMs), [&]() { return pending->done; })) {
+            pending->timedOut = true;
+            return DeskAlertStatus::Timeout;
+        }
+        return pending->status;
+    }
+
+    /**
+     * Non-blocking UI-safe enqueue onto controlWorker_. Returns Ok when enqueued (not yet sent);
+     * subsequent transport send failures are logged as DESK_ALERT_SEND_FAILED in diag_.
+     */
+    DeskAlertStatus enqueueDeskAlert(uint8_t kind, const std::string& utf8Label) {
+        return sendDeskAlertDetailed(kind, utf8Label, 0u);
     }
 
     bool sendDeskAlert(uint8_t kind, const std::string& utf8Label) {
-        return sendDeskAlertDetailed(kind, utf8Label) == DeskAlertStatus::Ok;
+        return enqueueDeskAlert(kind, utf8Label) == DeskAlertStatus::Ok;
     }
 
     bool sendAcousticCmd(uint8_t cmd, uint8_t arg0, uint8_t arg1) {
@@ -3778,29 +3860,38 @@ private:
         }
     }
 
-    void sendPayloadToActiveWatchOnWorker(uint8_t type, const uint8_t* payload, uint16_t payloadLen) {
-        if (!payload || payloadLen == 0) return;
+    DeskAlertStatus sendPayloadToActiveWatchOnWorker(uint8_t type, const uint8_t* payload, uint16_t payloadLen) {
+        if (!payload || payloadLen == 0) return DeskAlertStatus::Invalid;
+        bool attempted = false;
         if (usbConnected_.load(std::memory_order_acquire)) {
             SOCKET s = usbStreamSock_.load(std::memory_order_acquire);
             if (s != INVALID_SOCKET) {
-                sendStreamPacketWithPayload(s, type, 0, 0, 48, payload, payloadLen);
-                return;
+                attempted = true;
+                if (sendStreamPacketWithPayload(s, type, 0, 0, 48, payload, payloadLen)) {
+                    return DeskAlertStatus::Ok;
+                }
             }
         }
         if (wifiConnected_.load(std::memory_order_acquire)) {
             SOCKET s = INVALID_SOCKET;
             sockaddr_in dst{};
             if (resolveWifiDownlinkTarget(s, dst)) {
-                sendWifiDownlinkPacket(s, dst, type, 0, payload, payloadLen);
-                return;
+                attempted = true;
+                if (sendWifiDownlinkPacket(s, dst, type, 0, payload, payloadLen)) {
+                    return DeskAlertStatus::Ok;
+                }
             }
         }
         if (btConnected_.load(std::memory_order_acquire)) {
             SOCKET s = btSock_.load(std::memory_order_acquire);
             if (s != INVALID_SOCKET) {
-                sendStreamPacketWithPayload(s, type, 0, 0, 16, payload, payloadLen);
+                attempted = true;
+                if (sendStreamPacketWithPayload(s, type, 0, 0, 16, payload, payloadLen)) {
+                    return DeskAlertStatus::Ok;
+                }
             }
         }
+        return attempted ? DeskAlertStatus::SendFailed : DeskAlertStatus::Disconnected;
     }
 
     void sendWifiHeartbeat() {

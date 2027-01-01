@@ -6279,9 +6279,9 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             swprintf_s(body, nomi::tr(nomi::StrId::BalloonDoorDryRunBodyFmt), deltaStr.c_str());
             showTrayWarningBalloon(*app, nomi::tr(nomi::StrId::BalloonDoorDryRunTitle), body);
             const nomi::DeskAlertStatus alertStatus =
-                app->engine.sendDeskAlertDetailed(nomi::DESK_ALERT_DOOR, nomi::formatDoorWatchBannerUtf8(simEv, true));
+                app->engine.enqueueDeskAlert(nomi::DESK_ALERT_DOOR, nomi::formatDoorWatchBannerUtf8(simEv, true));
             if (alertStatus != nomi::DeskAlertStatus::Ok) {
-                app->engine.diagnosticsPtr()->record(nomi::DiagSeverity::Warn, L"DOOR", L"DOOR_ALERT_FAILED",
+                app->engine.diagnosticsPtr()->record(nomi::DiagSeverity::Warn, L"DOOR", L"DOOR_ALERT_ENQUEUE_FAILED",
                                                      L"dry_run=1 reason=" +
                                                          std::wstring(nomi::deskAlertStatusReasonWide(alertStatus)));
             }
@@ -6344,10 +6344,10 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             break;
 
         case ID_TRAY_LAB_TEST_ALERT: {
-            const nomi::DeskAlertStatus alertStatus = app->engine.sendDeskAlertDetailed(
-                nomi::DESK_ALERT_SUCCESS, nomi::trUtf8(nomi::StrId::WatchAlertTestOk));
+            const nomi::DeskAlertStatus alertStatus =
+                app->engine.enqueueDeskAlert(nomi::DESK_ALERT_SUCCESS, nomi::trUtf8(nomi::StrId::WatchAlertTestOk));
             if (alertStatus != nomi::DeskAlertStatus::Ok) {
-                app->engine.diagnosticsPtr()->record(nomi::DiagSeverity::Warn, L"ALERT", L"DESK_ALERT_FAILED",
+                app->engine.diagnosticsPtr()->record(nomi::DiagSeverity::Warn, L"ALERT", L"DESK_ALERT_ENQUEUE_FAILED",
                                                      L"kind=" + std::to_wstring(nomi::DESK_ALERT_SUCCESS) +
                                                          L" reason=" +
                                                          std::wstring(nomi::deskAlertStatusReasonWide(alertStatus)));
@@ -6453,10 +6453,10 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     swprintf_s(body, nomi::tr(nomi::StrId::BalloonDoorBodyFmt), deltaStr.c_str());
                     showTrayWarningBalloon(*app, nomi::tr(nomi::StrId::BalloonDoorTitle), body);
                     const nomi::DeskAlertStatus alertStatus =
-                        app->engine.sendDeskAlertDetailed(nomi::DESK_ALERT_DOOR, nomi::formatDoorWatchBannerUtf8(*ev));
+                        app->engine.enqueueDeskAlert(nomi::DESK_ALERT_DOOR, nomi::formatDoorWatchBannerUtf8(*ev));
                     if (alertStatus != nomi::DeskAlertStatus::Ok) {
                         app->engine.diagnosticsPtr()->record(
-                            nomi::DiagSeverity::Warn, L"DOOR", L"DOOR_ALERT_FAILED",
+                            nomi::DiagSeverity::Warn, L"DOOR", L"DOOR_ALERT_ENQUEUE_FAILED",
                             L"reason=" + std::wstring(nomi::deskAlertStatusReasonWide(alertStatus)));
                     }
                 }
@@ -6471,16 +6471,16 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         nomi::DeskAlertStatus status = nomi::DeskAlertStatus::Invalid;
         if (req) {
             if (app && !app->quitting) {
-                status = app->engine.sendDeskAlertDetailed(req->kind, req->utf8Label);
+                status = app->engine.enqueueDeskAlert(req->kind, req->utf8Label);
                 if (status == nomi::DeskAlertStatus::Ok) {
-                    app->engine.diagnosticsPtr()->record(nomi::DiagSeverity::Info, L"ALERT", L"DESK_ALERT",
+                    app->engine.diagnosticsPtr()->record(nomi::DiagSeverity::Info, L"ALERT", L"DESK_ALERT_ENQUEUED",
                                                          L"kind=" + std::to_wstring(req->kind) + L" len=" +
                                                              std::to_wstring(req->utf8Label.size()));
                 } else {
-                    app->engine.diagnosticsPtr()->record(nomi::DiagSeverity::Warn, L"ALERT", L"DESK_ALERT_FAILED",
-                                                         L"kind=" + std::to_wstring(req->kind) + L" len=" +
-                                                             std::to_wstring(req->utf8Label.size()) + L" reason=" +
-                                                             std::wstring(nomi::deskAlertStatusReasonWide(status)));
+                    app->engine.diagnosticsPtr()->record(
+                        nomi::DiagSeverity::Warn, L"ALERT", L"DESK_ALERT_ENQUEUE_FAILED",
+                        L"kind=" + std::to_wstring(req->kind) + L" len=" + std::to_wstring(req->utf8Label.size()) +
+                            L" reason=" + std::wstring(nomi::deskAlertStatusReasonWide(status)));
                 }
             } else {
                 status = nomi::DeskAlertStatus::ServerUnavailable;
@@ -6801,11 +6801,11 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow) 
         if (app.quitting.load(std::memory_order_acquire)) {
             return nomi::DeskAlertStatus::ServerUnavailable;
         }
-        const nomi::DeskAlertStatus status = app.engine.sendDeskAlertDetailed(req.kind, req.utf8Label);
+        const nomi::DeskAlertStatus status = app.engine.sendDeskAlertDetailed(req.kind, req.utf8Label, 800u);
         if (status == nomi::DeskAlertStatus::Ok) {
-            app.engine.diagnosticsPtr()->record(nomi::DiagSeverity::Info, L"ALERT", L"DESK_ALERT",
+            app.engine.diagnosticsPtr()->record(nomi::DiagSeverity::Info, L"ALERT", L"DESK_ALERT_SENT",
                                                 L"kind=" + std::to_wstring(req.kind) + L" len=" +
-                                                    std::to_wstring(req.utf8Label.size()));
+                                                    std::to_wstring(req.utf8Label.size()) + L" stage=transport_sent");
         } else {
             app.engine.diagnosticsPtr()->record(nomi::DiagSeverity::Warn, L"ALERT", L"DESK_ALERT_FAILED",
                                                 L"kind=" + std::to_wstring(req.kind) + L" len=" +
