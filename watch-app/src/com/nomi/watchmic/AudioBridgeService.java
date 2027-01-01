@@ -2156,6 +2156,7 @@ public class AudioBridgeService extends Service {
                         }
                         if (!sleepInterruptibly(100)) break;
                     }
+                    desktop.clearRetryCooldown();
                     if (!isStreamSessionAlive(gen, sessionAlive, sessionToken)) break;
                     if (isPeerHeartbeatTimedOut(peerHeartbeatArmed.get(), lastPeerRxMs.get(), clockElapsedMs())) break;
                     recorder = reopenDesktopRecorder(
@@ -2408,6 +2409,7 @@ public class AudioBridgeService extends Service {
         boolean duplexAudioRoutingActive;
         boolean peerWasActive;
         long disconnectedSinceMs;
+        long nextDuplexRoutingRetryMs = Long.MIN_VALUE;
     }
 
     private void resetWifiPeerAudioState(WifiPeerAudioState state, boolean allowDuplex) {
@@ -2416,7 +2418,20 @@ public class AudioBridgeService extends Service {
         state.duplexAudioRoutingActive = false;
         state.peerWasActive = false;
         state.disconnectedSinceMs = clockElapsedMs();
+        state.nextDuplexRoutingRetryMs = Long.MIN_VALUE;
         wakeWifiDiscoverySocket();
+    }
+
+    private void maybeSetupDuplexAudioRouting(WifiPeerAudioState peerState) {
+        if (peerState.duplexAudioRoutingActive) return;
+        long nowMs = clockElapsedMs();
+        if (nowMs < peerState.nextDuplexRoutingRetryMs) return;
+        if (setupDuplexAudioRouting()) {
+            peerState.duplexAudioRoutingActive = true;
+            peerState.nextDuplexRoutingRetryMs = Long.MIN_VALUE;
+        } else {
+            peerState.nextDuplexRoutingRetryMs = nowMs + DesktopCapture.FOCUS_RETRY_COOLDOWN_MS;
+        }
     }
 
     private void cleanupWifiPeerAudio(AudioRecord recorder, boolean duplexAudioRoutingActive, boolean allowDuplex) {
@@ -2641,8 +2656,8 @@ public class AudioBridgeService extends Service {
                 }
                 boolean duplexNow = allowDuplex && wifiDuplexActive;
                 if (peerState.recorder == null) {
-                    if (duplexNow && !peerState.duplexAudioRoutingActive && !desktop.callOwnsRoute()) {
-                        peerState.duplexAudioRoutingActive = setupDuplexAudioRouting();
+                    if (duplexNow) {
+                        maybeSetupDuplexAudioRouting(peerState);
                     }
                     resetDspForRate(sampleRate, Protocol.WIRELESS_FRAME_MS);
                     peerState.recorder = createWifiAudioRecord(sampleRate, frameBytes, gen);
@@ -2680,10 +2695,9 @@ public class AudioBridgeService extends Service {
                 } else if (!duplexNow) {
                     peerState.duplexAudioRoutingActive =
                             teardownWifiDuplexPlayback(peerState.duplexAudioRoutingActive);
+                    peerState.nextDuplexRoutingRetryMs = Long.MIN_VALUE;
                 } else {
-                    if (!peerState.duplexAudioRoutingActive && !desktop.callOwnsRoute()) {
-                        peerState.duplexAudioRoutingActive = setupDuplexAudioRouting();
-                    }
+                    maybeSetupDuplexAudioRouting(peerState);
                     if (wifiPlayer == null && canCreateWifiPlayer(clockElapsedMs())) {
                         boolean recovering = wifiPlayerRecoveryPending;
                         try {
@@ -2726,6 +2740,8 @@ public class AudioBridgeService extends Service {
                         }
                         sleepQuietly(100);
                     }
+                    desktop.clearRetryCooldown();
+                    peerState.nextDuplexRoutingRetryMs = Long.MIN_VALUE;
                     if (!isSessionActive(gen)) break;
                     if (peer != wifiPeerSnapshot || session != wifiCryptoSession || session.isClosed()
                             || clockElapsedMs() - lastWifiPeerSeenMs > wifiPeerTimeoutMs) {
@@ -3648,7 +3664,8 @@ public class AudioBridgeService extends Service {
         private final LongSupplier clockMs;
         private final Object focusLock = new Object();
         private AudioFocusRequest request;
-        private boolean requested;
+        private volatile boolean requested;
+        private volatile boolean hasFocusState;
         private boolean focusLostOrFailed;
         private long nextFocusRetryMs = Long.MIN_VALUE;
         private final AtomicBoolean resumed = new AtomicBoolean();
@@ -3670,6 +3687,12 @@ public class AudioBridgeService extends Service {
             }
         }
 
+        void clearRetryCooldown() {
+            synchronized (focusLock) {
+                nextFocusRetryMs = Long.MIN_VALUE;
+            }
+        }
+
         private void onFocusChange(AudioFocusRequest source, int change) {
             synchronized (focusLock) {
                 if (source != null && request != source) {
@@ -3678,11 +3701,13 @@ public class AudioBridgeService extends Service {
                 if (change == AudioManager.AUDIOFOCUS_GAIN) {
                     focusLostOrFailed = false;
                     resumed.set(true);
+                    hasFocusState = true;
                 } else if (change == AudioManager.AUDIOFOCUS_LOSS) {
                     request = null;
                     requested = false;
                     focusLostOrFailed = true;
                     nextFocusRetryMs = clockMs.getAsLong() + FOCUS_RETRY_COOLDOWN_MS;
+                    hasFocusState = true;
                 }
             }
         }
@@ -3690,6 +3715,7 @@ public class AudioBridgeService extends Service {
         void updateFocus(boolean capture) {
             if (manager == null) return;
             if (!capture) {
+                if (!hasFocusState) return;
                 AudioFocusRequest toAbandon;
                 synchronized (focusLock) {
                     toAbandon = request;
@@ -3699,6 +3725,7 @@ public class AudioBridgeService extends Service {
                     nextFocusRetryMs = Long.MIN_VALUE;
                     resumed.set(false);
                     checkSilenceMs = 0;
+                    hasFocusState = false;
                 }
                 if (toAbandon != null) {
                     try { manager.abandonAudioFocusRequest(toAbandon); }
@@ -3706,11 +3733,20 @@ public class AudioBridgeService extends Service {
                 }
                 return;
             }
+            if (requested) return;
             long nowMs = clockMs.getAsLong();
             synchronized (focusLock) {
                 if (requested || nowMs < nextFocusRetryMs) return;
             }
-            if (callOwnsRoute()) return;
+            if (callOwnsRoute()) {
+                synchronized (focusLock) {
+                    if (!requested) {
+                        nextFocusRetryMs = nowMs + FOCUS_RETRY_COOLDOWN_MS;
+                        hasFocusState = true;
+                    }
+                }
+                return;
+            }
             try {
                 final AudioFocusRequest[] holder = new AudioFocusRequest[1];
                 AudioFocusRequest candidate = new AudioFocusRequest.Builder(
@@ -3729,10 +3765,12 @@ public class AudioBridgeService extends Service {
                         requested = false;
                         focusLostOrFailed = true;
                         nextFocusRetryMs = clockMs.getAsLong() + FOCUS_RETRY_COOLDOWN_MS;
+                        hasFocusState = true;
                     } else {
                         request = candidate;
-                        requested = true;
                         nextFocusRetryMs = Long.MIN_VALUE;
+                        hasFocusState = true;
+                        requested = true;
                         if (focusLostOrFailed && result == AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
                             focusLostOrFailed = false;
                             resumed.set(true);
@@ -3745,6 +3783,7 @@ public class AudioBridgeService extends Service {
                     requested = false;
                     focusLostOrFailed = true;
                     nextFocusRetryMs = clockMs.getAsLong() + FOCUS_RETRY_COOLDOWN_MS;
+                    hasFocusState = true;
                 }
                 Log.w(TAG, "Desktop capture continuing without audio focus");
             }
