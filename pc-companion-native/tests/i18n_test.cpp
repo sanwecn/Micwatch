@@ -418,6 +418,25 @@ void testDualLanguageFormatters() {
                nomi::tr(nomi::StrId::StatusWifiDuplexWatchSpeakerPaused, nomi::ResolvedLanguage::Chinese));
     }
 
+    // Shared dual-view state derivation & collapse monitor notification strings (EN vs ZH)
+    for (nomi::StrId id : {nomi::StrId::TrayTipEchoBlockedSuffix, nomi::StrId::TrayMonitorAutoOffTitle,
+                           nomi::StrId::TrayMonitorAutoOffBody, nomi::StrId::TrayMenuPauseSearch,
+                           nomi::StrId::BtnPauseSearch, nomi::StrId::TrayLabRoomEqSuffixBusy,
+                           nomi::StrId::TrayLabRoomEqSuffixUsbRequired, nomi::StrId::TrayLabRoomEqSuffixWatchMuted}) {
+        const std::wstring enStr = nomi::tr(id, nomi::ResolvedLanguage::English);
+        const std::wstring zhStr = nomi::tr(id, nomi::ResolvedLanguage::Chinese);
+        assert(!enStr.empty() && !containsCjk(enStr));
+        assert(!zhStr.empty() && containsCjk(zhStr));
+    }
+    assert(std::wstring(nomi::tr(nomi::mainWindowConnectButtonStrId(false, false), nomi::ResolvedLanguage::English)) ==
+           L"Pause");
+    assert(std::wstring(nomi::tr(nomi::mainWindowConnectButtonStrId(false, false), nomi::ResolvedLanguage::Chinese)) ==
+           L"暂停搜索");
+    assert(std::wstring(nomi::tr(nomi::trayConnectMenuStrId(false, false), nomi::ResolvedLanguage::English)) ==
+           L"Pause Search");
+    assert(std::wstring(nomi::tr(nomi::trayConnectMenuStrId(false, false), nomi::ResolvedLanguage::Chinese)) ==
+           L"暂停搜索");
+
     std::printf("[PASS] dual-language English and Chinese formatters\n");
 }
 

@@ -4168,8 +4168,11 @@ private:
                 if (frame.kind == WifiDownlinkFrameKind::Audio &&
                     lastDownlinkActiveMs_.load(std::memory_order_relaxed) == frame.timestampMs &&
                     shouldBlockEchoInterlock(true, false, echoInterlock_.load(std::memory_order_relaxed), true)) {
-                    echoBlocked_.store(true, std::memory_order_release);
+                    const bool wasEchoBlocked = echoBlocked_.exchange(true, std::memory_order_acq_rel);
                     lastEchoBlockedMs_.store(frame.timestampMs, std::memory_order_release);
+                    if (!wasEchoBlocked) {
+                        notifyStateChanged();
+                    }
                 }
             }
             if (!running_.load(std::memory_order_acquire)) break;
@@ -4477,11 +4480,14 @@ private:
                 const WifiUplinkEchoGateResult echoGate =
                     evaluateWifiUplinkEchoGate(type, dec.payloadLen, isMuted, wantDuplex, localMon,
                                                echoInterlock_.load(std::memory_order_relaxed), lastDlMs, now);
+                bool notifyEchoTransition = false;
                 if (echoGate.echoInterlockActive) {
-                    echoBlocked_.store(true, std::memory_order_release);
+                    const bool wasEchoBlocked = echoBlocked_.exchange(true, std::memory_order_acq_rel);
                     lastEchoBlockedMs_.store(now, std::memory_order_release);
+                    notifyEchoTransition = !wasEchoBlocked;
                 } else {
-                    echoBlocked_.store(false, std::memory_order_release);
+                    const bool wasEchoBlocked = echoBlocked_.exchange(false, std::memory_order_acq_rel);
+                    notifyEchoTransition = wasEchoBlocked;
                 }
                 if (echoGate.dropMicPacket) {
                     audio_.setTelemetrySuppressed(true);
@@ -4492,6 +4498,9 @@ private:
                     if (echoGate.passedNonMutedMicAudio) {
                         lastPassedMicMs_.store(now, std::memory_order_release);
                     }
+                }
+                if (notifyEchoTransition) {
+                    notifyStateChanged();
                 }
             };
 

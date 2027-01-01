@@ -1049,6 +1049,7 @@ struct AppState {
     HICON hIconIdle = nullptr;
     HICON hIconConnected = nullptr;
     HICON hIconMuted = nullptr;
+    HICON hIconEchoBlocked = nullptr;
     HICON hIconLowBattery = nullptr;
 
     HFONT hFont = nullptr;
@@ -1356,7 +1357,7 @@ void refreshTheme(AppState& app, bool force = false) {
     }
 }
 
-// Programmatic 4-state NOMI 32x32 ARGB icon (zero Pillow / zero .ico file!)
+// Programmatic 5-state NOMI 32x32 ARGB icon (zero Pillow / zero .ico file!)
 HICON createNomiIcon(nomi::TrayIconState state = nomi::TrayIconState::Idle) {
     constexpr int W = 32, H = 32;
     BITMAPV5HEADER bi{};
@@ -1398,6 +1399,11 @@ HICON createNomiIcon(nomi::TrayIconState state = nomi::TrayIconState::Idle) {
     case nomi::TrayIconState::Muted:
         ringCol = 0xFF69707D; // Muted gray halo
         eyeCol = 0xFF9AA4B4;
+        closedEyes = true;
+        break;
+    case nomi::TrayIconState::EchoBlocked:
+        ringCol = 0xFFF0B85C; // Echo-guard amber halo (matches theme.echoBlocked)
+        eyeCol = 0xFFFFE6B8;
         closedEyes = true;
         break;
     case nomi::TrayIconState::LowBattery:
@@ -1445,6 +1451,8 @@ HICON trayIconHandleForState(const AppState& app, nomi::TrayIconState state) {
         return app.hIconConnected ? app.hIconConnected : app.hIconIdle;
     case nomi::TrayIconState::Muted:
         return app.hIconMuted ? app.hIconMuted : app.hIconIdle;
+    case nomi::TrayIconState::EchoBlocked:
+        return app.hIconEchoBlocked ? app.hIconEchoBlocked : app.hIconIdle;
     case nomi::TrayIconState::LowBattery:
         return app.hIconLowBattery ? app.hIconLowBattery : app.hIconIdle;
     case nomi::TrayIconState::Idle:
@@ -3008,9 +3016,9 @@ void syncUiFromStatus(AppState& app, bool invalidateIfVisible) {
     }
     syncWifiKeyActionButtons(app, GetTickCount64());
 
-    // Connect / Disconnect button label
+    // Connect / Pause Search / Disconnect button label (shared with tray menu)
     if (app.btnConnect) {
-        const std::wstring wantText = nomi::tr(st.paused ? nomi::StrId::BtnConnect : nomi::StrId::BtnDisconnect);
+        const std::wstring wantText = nomi::tr(nomi::mainWindowConnectButtonStrId(st.connected, st.paused));
         if (app.lastBtnConnectText != wantText) {
             app.lastBtnConnectText = wantText;
             SetWindowTextW(app.btnConnect, wantText.c_str());
@@ -3352,13 +3360,29 @@ bool handleModeRadioCommand(AppState& app, int id, int code) {
     return true;
 }
 
-void hideToTray(AppState& app) {
+bool disableLocalMonitorOnWindowCollapse(AppState& app) {
+    const bool monitorActive = isLocalMonitorChecked(app) || app.engine.getStatus().localMonitorActive;
+    const nomi::CollapseMonitorDecision decision =
+        nomi::evaluateWindowCollapseMonitorPolicy(monitorActive, app.trayAdded);
+    if (!decision.shouldDisableMonitor) {
+        return false;
+    }
     disableLocalMonitor(app);
+    if (decision.shouldNotifyUser) {
+        showTrayBalloon(app, nomi::tr(nomi::StrId::TrayMonitorAutoOffTitle),
+                        nomi::tr(nomi::StrId::TrayMonitorAutoOffBody), NIIF_INFO);
+    }
+    return true;
+}
+
+bool hideToTray(AppState& app) {
+    const bool monitorAutoDisabled = disableLocalMonitorOnWindowCollapse(app);
     // Zero-wakeup tray: kill the UI timer and pause watch 8 Hz live sensor telemetry while hidden!
     applyUiTimerAction(app, app.uiTimer.onHideToTray());
     app.uiVisible = false;
     syncSensorLiveStreamState(app);
     ShowWindow(app.hwnd, SW_HIDE);
+    return monitorAutoDisabled;
 }
 
 void restoreFromTray(AppState& app) {
@@ -4760,7 +4784,7 @@ void createUiControls(HWND hwnd, AppState& app) {
                                       WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON);
 
     // Bottom buttons
-    app.btnConnect = mkButton(ID_BTN_CONNECT, nomi::tr(nomi::StrId::BtnDisconnect),
+    app.btnConnect = mkButton(ID_BTN_CONNECT, nomi::tr(nomi::mainWindowConnectButtonStrId(false, false)),
                               WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON);
     app.btnMute = mkButton(ID_BTN_MUTE, nomi::tr(nomi::StrId::BtnMuteMic),
                            WS_CHILD | WS_VISIBLE | WS_DISABLED | WS_TABSTOP | BS_PUSHBUTTON);
@@ -5451,8 +5475,7 @@ void showTrayMenu(AppState& app) {
 
     HMENU menu = CreatePopupMenu();
     AppendMenuW(menu, MF_STRING, ID_TRAY_SHOW, nomi::tr(nomi::StrId::TrayMenuOpen));
-    AppendMenuW(menu, MF_STRING, ID_TRAY_CONNECT,
-                nomi::tr(paused ? nomi::StrId::TrayMenuConnect : nomi::StrId::TrayMenuDisconnect));
+    AppendMenuW(menu, MF_STRING, ID_TRAY_CONNECT, nomi::tr(nomi::trayConnectMenuStrId(connected, paused)));
     const std::wstring muteLabel = nomi::formatTrayMuteMenuLabel(muted, app.activeMuteHotkey);
     AppendMenuW(menu, muteFlags, ID_TRAY_MUTE, muteLabel.c_str());
     AppendMenuW(menu, MF_STRING, ID_TRAY_EXPORT_DIAG, nomi::tr(nomi::StrId::TrayMenuExportDiag));
@@ -5487,12 +5510,12 @@ void showTrayMenu(AppState& app) {
                 ID_TRAY_LAB_DOOR_SENS_HIGH, nomi::tr(nomi::StrId::TrayLabDoorSensHigh));
     AppendMenuW(labMenu, MF_STRING, ID_TRAY_LAB_DOOR_DRY_RUN, nomi::tr(nomi::StrId::TrayLabDoorDryRun));
     AppendMenuW(labMenu, MF_SEPARATOR, 0, nullptr);
-    const bool canCalibrateRoomEq =
-        (app.lastStatus.activeTransport == nomi::ActiveTransport::Usb) && !app.lastStatus.muted && !app.roomCalBusy;
+    const nomi::TrayRoomCalMenuState roomCalMenu =
+        nomi::deriveTrayRoomCalMenuState(app.lastStatus.activeTransport, app.lastStatus.muted, app.roomCalBusy);
     AppendMenuW(labMenu, MF_STRING | (app.config.roomEqEnabled ? MF_CHECKED : 0), ID_TRAY_LAB_ROOM_EQ,
                 nomi::tr(nomi::StrId::TrayLabRoomEqEnabled));
-    AppendMenuW(labMenu, MF_STRING | (canCalibrateRoomEq ? MF_ENABLED : MF_GRAYED), ID_TRAY_LAB_ROOM_CAL,
-                nomi::tr(nomi::StrId::TrayLabRoomEqCalibrate));
+    AppendMenuW(labMenu, MF_STRING | (roomCalMenu.enabled ? MF_ENABLED : MF_GRAYED), ID_TRAY_LAB_ROOM_CAL,
+                roomCalMenu.label.c_str());
     AppendMenuW(labMenu, MF_SEPARATOR, 0, nullptr);
     const UINT musicFlags = MF_STRING | (app.doorMusicBusy ? MF_GRAYED : MF_ENABLED);
     AppendMenuW(labMenu, musicFlags, ID_TRAY_LAB_DOOR_UPLOAD, nomi::tr(nomi::StrId::TrayLabDoorUpload));
@@ -5862,6 +5885,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     case WM_SIZE: {
         if (app && !app->quitting) {
             if (wParam == SIZE_MINIMIZED) {
+                disableLocalMonitorOnWindowCollapse(*app);
                 applyUiTimerAction(*app, app->uiTimer.onSizeMinimized());
                 syncSensorLiveStreamState(*app);
             } else if (wParam == SIZE_RESTORED || wParam == SIZE_MAXIMIZED) {
@@ -5892,8 +5916,9 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             app->engine.pollRoomSweepTimeout();
             syncWifiKeyActionButtons(*app, nowMs);
             const nomi::LiveMeters meters = app->engine.getLiveMeters();
-            const bool stateMismatch =
-                (meters.connected != app->lastStatus.connected) || (meters.muted != app->lastStatus.muted);
+            const bool stateMismatch = (meters.connected != app->lastStatus.connected) ||
+                                       (meters.muted != app->lastStatus.muted) ||
+                                       (meters.echoBlocked != app->lastStatus.echoBlocked);
             if (stateMismatch || app->uiTimer.shouldPeriodicFullRefresh(meters.connected, nowMs)) {
                 syncUiFromStatus(*app, false);
             }
@@ -6796,8 +6821,10 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
     case WM_CLOSE: {
         if (app && !app->quitting) {
-            hideToTray(*app);
-            showFirstTrayNotice(*app);
+            const bool monitorAutoDisabled = hideToTray(*app);
+            if (!monitorAutoDisabled) {
+                showFirstTrayNotice(*app);
+            }
             flushDirtyConfig(*app);
             return 0;
         }
@@ -6944,6 +6971,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow) 
     app.hIconIdle = createNomiIcon(nomi::TrayIconState::Idle);
     app.hIconConnected = createNomiIcon(nomi::TrayIconState::Connected);
     app.hIconMuted = createNomiIcon(nomi::TrayIconState::Muted);
+    app.hIconEchoBlocked = createNomiIcon(nomi::TrayIconState::EchoBlocked);
     app.hIconLowBattery = createNomiIcon(nomi::TrayIconState::LowBattery);
     rebuildThemeBrushes(app);
     createFontsForDpi(app.dpi, app.hFont, app.hFontBold, app.hFontSmall);
@@ -7093,6 +7121,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow) 
     if (app.hIconIdle) DestroyIcon(app.hIconIdle);
     if (app.hIconConnected) DestroyIcon(app.hIconConnected);
     if (app.hIconMuted) DestroyIcon(app.hIconMuted);
+    if (app.hIconEchoBlocked) DestroyIcon(app.hIconEchoBlocked);
     if (app.hIconLowBattery) DestroyIcon(app.hIconLowBattery);
     if (gdiplusOk) {
         Gdiplus::GdiplusShutdown(gdiplusToken);
