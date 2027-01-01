@@ -43,6 +43,8 @@ public final class WifiCrypto {
 
     private static final byte[] PAIR_CODE_SALT = "NomiWatchMic-WiFi-PairCode-v1".getBytes(StandardCharsets.US_ASCII);
     private static final int PAIR_CODE_ITERATIONS = 100_000;
+    private static final int PAIR_CODE_MIN_LEN = 6;
+    private static final long REPLAY_WINDOW_SIZE = 64L;
 
     private static final SecureRandom SECURE_RANDOM = new SecureRandom();
     private static final char[] HEX_CHARS = "0123456789abcdef".toCharArray();
@@ -75,9 +77,9 @@ public final class WifiCrypto {
                 buf[len++] = Character.toUpperCase(c);
             }
         }
-        if (len < 6) {
+        if (len < PAIR_CODE_MIN_LEN) {
             Arrays.fill(buf, '\0');
-            throw new IllegalArgumentException("Pairing code too short (min 6 chars)");
+            throw new IllegalArgumentException("Pairing code too short (min " + PAIR_CODE_MIN_LEN + " chars)");
         }
         char[] passChars = (len == buf.length) ? buf : Arrays.copyOf(buf, len);
         try {
@@ -398,7 +400,7 @@ public final class WifiCrypto {
                 return true;
             }
             long delta = maxCounter - counter;
-            if (Long.compareUnsigned(delta, 64L) >= 0) {
+            if (Long.compareUnsigned(delta, REPLAY_WINDOW_SIZE) >= 0) {
                 return false;
             }
             return (windowMask & (1L << (int) delta)) == 0L;
@@ -413,7 +415,7 @@ public final class WifiCrypto {
                 windowMask = 1L;
             } else if (Long.compareUnsigned(counter, maxCounter) > 0) {
                 long shift = counter - maxCounter;
-                if (Long.compareUnsigned(shift, 64L) >= 0) {
+                if (Long.compareUnsigned(shift, REPLAY_WINDOW_SIZE) >= 0) {
                     windowMask = 1L;
                 } else {
                     windowMask = (windowMask << (int) shift) | 1L;
@@ -421,7 +423,7 @@ public final class WifiCrypto {
                 maxCounter = counter;
             } else {
                 long delta = maxCounter - counter;
-                if (Long.compareUnsigned(delta, 64L) < 0) {
+                if (Long.compareUnsigned(delta, REPLAY_WINDOW_SIZE) < 0) {
                     windowMask |= (1L << (int) delta);
                 }
             }

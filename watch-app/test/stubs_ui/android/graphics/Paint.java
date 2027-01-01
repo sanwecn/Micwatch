@@ -56,7 +56,14 @@ public class Paint {
     public float getTextSize() { return textSize; }
 
     public float measureText(String text) {
-        return text != null ? text.length() * textSize * 0.6f : 0f;
+        return text != null ? measureText(text, 0, text.length()) : 0f;
+    }
+
+    public float measureText(String text, int start, int end) {
+        if (text == null || start < 0 || end < start || end > text.length()) {
+            return 0f;
+        }
+        return (end - start) * textSize * 0.6f;
     }
 
     public float getFontMetrics(FontMetrics metrics) {

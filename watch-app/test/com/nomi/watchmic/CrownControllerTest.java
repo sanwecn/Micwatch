@@ -84,6 +84,7 @@ public class CrownControllerTest {
             testStaleRefreshSyncsHudToRealSystemVolume();
             testStaleBoundaryRefreshNeverSilentlyChangesVolumeAndShowsBoundaryHud();
             testSpeakerVolumeDispatchPostDestroyIsNonBlockingAndSafe();
+            testCrownRoutingPolicyCoversModalOverlaysAndActiveModes();
             System.out.println("CrownControllerTest: all " + TestSupport.passedCount() + " assertions passed.");
         } finally {
             SystemClock.resetToSystemClock();
@@ -448,5 +449,69 @@ public class CrownControllerTest {
         TestSupport.assertEquals("Post-destroy calls must not invoke setStreamVolume",
                 0, audioManager.setStreamVolumeCalls.get());
         System.out.println("PASS testSpeakerVolumeDispatchPostDestroyIsNonBlockingAndSafe");
+    }
+
+    private static void testCrownRoutingPolicyCoversModalOverlaysAndActiveModes() {
+        // 1. Recovery overlay has highest priority (even if calibration or pairing overlay is also visible)
+        TestSupport.assertEquals("Recovery overlay takes priority over active USB mode",
+                WatchPolicy.CrownAction.RECOVERY_FOCUS,
+                WatchPolicy.resolveCrownAction(true, false, false, Mode.USB, false));
+        TestSupport.assertEquals("Recovery overlay takes priority over calibration overlay",
+                WatchPolicy.CrownAction.RECOVERY_FOCUS,
+                WatchPolicy.resolveCrownAction(true, true, false, Mode.USB, false));
+        TestSupport.assertEquals("Recovery overlay takes priority over Wi-Fi pairing overlay",
+                WatchPolicy.CrownAction.RECOVERY_FOCUS,
+                WatchPolicy.resolveCrownAction(true, false, true, Mode.NONE, false));
+
+        // 2. Calibration overlay suppresses crown input (no gain/volume mutation or vibration)
+        TestSupport.assertEquals("Calibration overlay blocks crown during active USB mode",
+                WatchPolicy.CrownAction.IGNORE,
+                WatchPolicy.resolveCrownAction(false, true, false, Mode.USB, false));
+        TestSupport.assertEquals("Calibration overlay blocks crown during Wi-Fi duplex mode",
+                WatchPolicy.CrownAction.IGNORE,
+                WatchPolicy.resolveCrownAction(false, true, false, Mode.WIFI, true));
+        TestSupport.assertEquals("Calibration overlay blocks crown during Wi-Fi mic mode",
+                WatchPolicy.CrownAction.IGNORE,
+                WatchPolicy.resolveCrownAction(false, true, false, Mode.WIFI_MIC, false));
+        TestSupport.assertEquals("Calibration overlay blocks crown during Mode.NONE",
+                WatchPolicy.CrownAction.IGNORE,
+                WatchPolicy.resolveCrownAction(false, true, false, Mode.NONE, false));
+        TestSupport.assertEquals("Calibration overlay takes priority over Wi-Fi pairing",
+                WatchPolicy.CrownAction.IGNORE,
+                WatchPolicy.resolveCrownAction(false, true, true, Mode.USB, false));
+
+        // 3. Wi-Fi pairing overlay receives crown focus movement
+        TestSupport.assertEquals("Wi-Fi pairing overlay routes crown to pairing focus",
+                WatchPolicy.CrownAction.WIFI_PAIRING_FOCUS,
+                WatchPolicy.resolveCrownAction(false, false, true, Mode.NONE, false));
+        TestSupport.assertEquals("Wi-Fi pairing overlay takes priority over active mode",
+                WatchPolicy.CrownAction.WIFI_PAIRING_FOCUS,
+                WatchPolicy.resolveCrownAction(false, false, true, Mode.WIFI, true));
+
+        // 4. Mode picker receives crown focus movement when Mode.NONE (or null)
+        TestSupport.assertEquals("Mode.NONE routes crown to mode picker focus",
+                WatchPolicy.CrownAction.MODE_PICKER_FOCUS,
+                WatchPolicy.resolveCrownAction(false, false, false, Mode.NONE, false));
+        TestSupport.assertEquals("null mode routes crown to mode picker focus",
+                WatchPolicy.CrownAction.MODE_PICKER_FOCUS,
+                WatchPolicy.resolveCrownAction(false, false, false, null, false));
+
+        // 5. Normal active streaming routes to speaker volume (Wi-Fi duplex) or mic gain
+        TestSupport.assertEquals("Wi-Fi duplex active routes crown to speaker volume",
+                WatchPolicy.CrownAction.SPEAKER_VOLUME,
+                WatchPolicy.resolveCrownAction(false, false, false, Mode.WIFI, true));
+        TestSupport.assertEquals("Wi-Fi without duplex routes crown to mic gain",
+                WatchPolicy.CrownAction.MIC_GAIN,
+                WatchPolicy.resolveCrownAction(false, false, false, Mode.WIFI, false));
+        TestSupport.assertEquals("USB mode routes crown to mic gain",
+                WatchPolicy.CrownAction.MIC_GAIN,
+                WatchPolicy.resolveCrownAction(false, false, false, Mode.USB, false));
+        TestSupport.assertEquals("Bluetooth mode routes crown to mic gain",
+                WatchPolicy.CrownAction.MIC_GAIN,
+                WatchPolicy.resolveCrownAction(false, false, false, Mode.BLUETOOTH, false));
+        TestSupport.assertEquals("Wi-Fi mic-only mode routes crown to mic gain",
+                WatchPolicy.CrownAction.MIC_GAIN,
+                WatchPolicy.resolveCrownAction(false, false, false, Mode.WIFI_MIC, false));
+        System.out.println("PASS testCrownRoutingPolicyCoversModalOverlaysAndActiveModes");
     }
 }
