@@ -339,6 +339,31 @@ void testDualLanguageFormatters() {
         assert(zhBtSt.diagnosticDetail == L"bt-list-empty");
     }
 
+    // Virtual mic route mismatch warning & dismissible default-mic hint strings in EN and ZH
+    for (nomi::StrId id :
+         {nomi::StrId::BannerVbNotRouted, nomi::StrId::BannerVbNotRoutedDesc, nomi::StrId::BannerVbUseCableBtn,
+          nomi::StrId::BannerDismissDefaultMicBtn, nomi::StrId::FooterOutputNotVbCable}) {
+        const std::wstring enStr = nomi::tr(id, nomi::ResolvedLanguage::English);
+        const std::wstring zhStr = nomi::tr(id, nomi::ResolvedLanguage::Chinese);
+        assert(!enStr.empty() && !containsCjk(enStr));
+        assert(!zhStr.empty() && containsCjk(zhStr));
+    }
+    {
+        nomi::EngineStatus misroutedSt;
+        misroutedSt.vbcableFound = true;
+        misroutedSt.outputIsVbCable = false;
+        misroutedSt.vbCableHealth.probed = true;
+        misroutedSt.vbCableHealth.status = nomi::VbCableHealthStatus::Healthy;
+        const auto enWarn = nomi::resolveStatusFooter(misroutedSt, L"", false, nomi::ResolvedLanguage::English);
+        const auto zhWarn = nomi::resolveStatusFooter(misroutedSt, L"", false, nomi::ResolvedLanguage::Chinese);
+        assert(enWarn.tone == nomi::StatusFooterTone::Warning);
+        assert(zhWarn.tone == nomi::StatusFooterTone::Warning);
+        assert(!containsCjk(enWarn.text) && enWarn.text.find(L"CABLE Input") != std::wstring::npos);
+        assert(containsCjk(zhWarn.text) && zhWarn.text.find(L"CABLE Input") != std::wstring::npos);
+        assert(enWarn.text != nomi::tr(nomi::StrId::FooterVirtualMicReady, nomi::ResolvedLanguage::English));
+        assert(zhWarn.text != nomi::tr(nomi::StrId::FooterVirtualMicReady, nomi::ResolvedLanguage::Chinese));
+    }
+
     // Auto mode scope, Wi-Fi Duplex local monitor pause, and monitor open failure copy (EN vs ZH)
     assert(std::wstring(nomi::tr(nomi::StrId::ModeAuto, nomi::ResolvedLanguage::English)) == L"Auto (USB/Wi-Fi)");
     assert(std::wstring(nomi::tr(nomi::StrId::ModeAuto, nomi::ResolvedLanguage::Chinese)) == L"自动 (USB/Wi-Fi)");
