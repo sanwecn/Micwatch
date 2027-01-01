@@ -358,6 +358,7 @@ enum class StrId : size_t {
     HintVbRepairErrDeviceMissing,
     HintVbRepairErrDeviceBusy,
     HintVbRepairErrGeneric,
+    HintAutostartUpdateFailed,
 
     // Plain diagnostic errors & status footer
     ErrWasapiOpenFail,
@@ -685,8 +686,8 @@ inline constexpr StrEntry kStrTable[static_cast<size_t>(StrId::Count)] = {
     {L"Rotate Key", L"轮换密钥"},
     {L"Confirm", L"确认轮换"},
     {L"Retry Save", L"重试保存"},
-    {L"Unpair", L"取消配对"},
-    {L"Confirm", L"确认取消"},
+    {L"Unpair", L"解除配对"},
+    {L"Confirm", L"确认解除"},
     {L"Auto USB Sync", L"切到自动同步"},
     {L"6-digit code", L"6位数字配对码"},
     {L"Refresh", L"刷新"},
@@ -713,7 +714,7 @@ inline constexpr StrEntry kStrTable[static_cast<size_t>(StrId::Count)] = {
     {L"Watch Volume:", L"手表外放音量:"},
     {L"Monitor Vol:", L"监听音量:"},
     {L"Echo Interlock (Wi-Fi)", L"防回声互锁 (Wi-Fi)"},
-    {L"Start Minimized", L"开机自启(静默托盘)"},
+    {L"Start with Windows (Minimized)", L"开机自启(静默托盘)"},
     {L"Speaker Monitor (Local Test)", L"扬声器监听 (本机试音)"},
     {L"Light Presence Wake", L"光感人来唤醒桌面"},
     {L"Loop Telemetry (30m)", L"遥测上传 Loop (30分)"},
@@ -785,6 +786,7 @@ inline constexpr StrEntry kStrTable[static_cast<size_t>(StrId::Count)] = {
      L"VB-Cable 端点正被占用或音频服务异常，请关闭占用程序后重试，或在声音设置中检查"},
     {L"VB-Cable repair failed. Retry as Administrator, check Sound Settings, or click Export Diag.",
      L"VB-Cable 修复失败，请以管理员身份重试、检查声音设置，或点击「导出诊断」排障"},
+    {L"Hint: Failed to update Windows startup setting.", L"提示: 更新 Windows 开机自启设置失败。"},
 
     // Plain diagnostic errors & status footer
     {L"Failed to open audio output. Check virtual mic device or click Refresh.",

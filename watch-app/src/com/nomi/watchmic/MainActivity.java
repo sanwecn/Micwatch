@@ -65,6 +65,7 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
     private final WatchPolicy.WifiRepairFlow wifiPairingFlow = new WatchPolicy.WifiRepairFlow();
     private Mode pendingWifiModeAfterPskReady = Mode.NONE;
     private boolean wifiPairingStateInitialized = false;
+    private boolean lastWifiDuplexActive = false;
     private boolean keepScreenOnPref = false;
     private boolean sensorsPausedPref = false;
     private boolean appliedKeepScreenOn = false;
@@ -567,7 +568,9 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
             fresh.setConnected(bridgeService.isConnected());
             fresh.setMuted(bridgeService.isMuted());
             fresh.setLocalIp(bridgeService.getLocalWifiIp());
-            fresh.setWifiDuplexActive(bridgeService.isWifiDuplexActive());
+            boolean duplexActive = bridgeService.isWifiDuplexActive();
+            lastWifiDuplexActive = duplexActive;
+            fresh.setWifiDuplexActive(duplexActive);
         }
         nomiFaceView = fresh;
         int overlayIdx = root.indexOfChild(recoveryOverlayView);
@@ -747,6 +750,7 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
             modePickerView.setVisibility(View.GONE);
         }
         if (nomiFaceView != null) {
+            lastWifiDuplexActive = duplexActive;
             nomiFaceView.setSkin(activeSkin);
             nomiFaceView.setMode(mode);
             nomiFaceView.setConnected(connected);
@@ -866,6 +870,7 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
             suppressAutoUsb = true;
         }
         activeMode = Mode.NONE;
+        lastWifiDuplexActive = false;
         if (bridgeService != null) {
             bridgeService.stopBridge();
         }
@@ -1303,6 +1308,7 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
             if (stoppedMode != null && activeMode != stoppedMode) return;
             if (bridgeService != null && bridgeService.getCurrentMode() != Mode.NONE) return;
             activeMode = Mode.NONE;
+            lastWifiDuplexActive = false;
             showModePickerUi();
         });
     }
@@ -1361,10 +1367,15 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
     public void onWifiDuplexChanged(boolean duplexActive) {
         runOnUiThread(() -> {
             if (isFinishing() || isDestroyed()) return;
+            boolean previousDuplexActive = lastWifiDuplexActive;
+            lastWifiDuplexActive = duplexActive;
             if (nomiFaceView != null) {
                 nomiFaceView.setWifiDuplexActive(duplexActive);
-                if (activeMode == Mode.WIFI && !duplexActive) {
-                    nomiFaceView.showStatusBanner(WatchStrings.wifiDuplexDowngradedBanner());
+                boolean isConnected = bridgeService != null && bridgeService.isConnected();
+                String banner = NomiFaceView.resolveWifiDuplexTransitionBanner(
+                        activeMode, previousDuplexActive, duplexActive, isConnected);
+                if (banner != null) {
+                    nomiFaceView.showStatusBanner(banner);
                 }
             }
         });

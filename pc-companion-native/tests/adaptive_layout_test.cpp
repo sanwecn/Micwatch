@@ -695,7 +695,7 @@ void testWifiKeyConfirmStateAndMismatchLayout() {
     nomi::WifiKeyConfirmState confirm;
     assert(!confirm.isAnyArmed(1000ULL));
     assert(confirm.buttonLabel(nomi::WifiKeyConfirmAction::RotateKey, 1000ULL) == L"轮换密钥");
-    assert(confirm.buttonLabel(nomi::WifiKeyConfirmAction::Unpair, 1000ULL) == L"取消配对");
+    assert(confirm.buttonLabel(nomi::WifiKeyConfirmAction::Unpair, 1000ULL) == L"解除配对");
 
     // First click arms RotateKey without confirming
     assert(!confirm.onActionClicked(nomi::WifiKeyConfirmAction::RotateKey, 1000ULL));
@@ -708,7 +708,7 @@ void testWifiKeyConfirmStateAndMismatchLayout() {
     assert(!confirm.onActionClicked(nomi::WifiKeyConfirmAction::Unpair, 2500ULL));
     assert(confirm.isArmed(nomi::WifiKeyConfirmAction::Unpair, 2500ULL));
     assert(!confirm.isArmed(nomi::WifiKeyConfirmAction::RotateKey, 2500ULL));
-    assert(confirm.buttonLabel(nomi::WifiKeyConfirmAction::Unpair, 2500ULL) == L"确认取消 (5s)");
+    assert(confirm.buttonLabel(nomi::WifiKeyConfirmAction::Unpair, 2500ULL) == L"确认解除 (5s)");
 
     // Second click on Unpair within 5s confirms and disarms
     assert(confirm.onActionClicked(nomi::WifiKeyConfirmAction::Unpair, 6000ULL));
@@ -1125,7 +1125,7 @@ void testDynamicTextMeasurementWidthHints() {
     enHints.btnSetupDismissDefaultMicW = 102;
     enHints.btnSetupBtSettingsW = 132;
     enHints.chkEchoW = 172;
-    enHints.chkAutostartW = 128;
+    enHints.chkAutostartW = 216;
     enHints.chkMonitorW = 198;
 
     // 1. Duplex checkboxes wrap cleanly to two columns when three columns exceed kClientWidth
@@ -1139,7 +1139,17 @@ void testDynamicTextMeasurementWidthHints() {
     assert(loEnDuplex.chkEcho.w >= enHints.chkEchoW);
     assert(loEnDuplex.chkAutostart.w >= enHints.chkAutostartW);
     assert(loEnDuplex.chkMonitor.w >= enHints.chkMonitorW);
+    assert(!rectsOverlap(loEnDuplex.chkEcho, loEnDuplex.chkAutostart));
+    assert(!rectsOverlap(loEnDuplex.chkAutostart, loEnDuplex.chkMonitor));
+    assert(loEnDuplex.chkAutostart.x + loEnDuplex.chkAutostart.w <= kClientWidth - 14);
     assert(loEnDuplex.clientHeight > loDefDuplex.clientHeight);
+
+    // Non-duplex mode also accommodates widened English ChkAutostart without overlap
+    const WindowLayout loEnUsb = computeWindowLayout(ModePref::Usb, false, SetupBannerState{}, false, true, false,
+                                                     SensorPanelConfig{}, false, enHints);
+    assert(loEnUsb.chkAutostart.w >= enHints.chkAutostartW);
+    assert(!rectsOverlap(loEnUsb.chkAutostart, loEnUsb.chkMonitor));
+    assert(loEnUsb.chkAutostart.x + loEnUsb.chkAutostart.w <= kClientWidth - 14);
 
     // 2. Setup banner Sound Settings button expands to fit measured English text without overlapping Quick Fix
     const SetupBannerState repairBanner =
@@ -1320,6 +1330,18 @@ void testPendingWifiPairingLayoutAutoActivationAndI18n() {
     assert(std::wstring(tr(StrId::BtnWifiPairCancel, ResolvedLanguage::English)) == L"Cancel");
     assert(containsSubstring(tr(StrId::HintPairCodeEditingNotActive, ResolvedLanguage::Chinese), L"尚未激活"));
     assert(containsSubstring(tr(StrId::HintPairCodeEditingNotActive, ResolvedLanguage::English), L"not active yet"));
+
+    // 3b. Wi-Fi pairing status warning highlight helper covers persist failure and pairing code suppression
+    assert(!shouldHighlightWifiPairStatus(/*wifiPaired=*/false, true, true, false));
+    assert(!shouldHighlightWifiPairStatus(/*wifiPaired=*/false, true, false, false));
+    assert(!shouldHighlightWifiPairStatus(/*wifiPaired=*/false, false, true, false));
+    assert(shouldHighlightWifiPairStatus(/*wifiPaired=*/true, /*wifiKeyPersistFailed=*/true, false, false));
+    assert(shouldHighlightWifiPairStatus(/*wifiPaired=*/true, /*wifiKeyPersistFailed=*/true, true, true));
+    assert(shouldHighlightWifiPairStatus(/*wifiPaired=*/true, false, /*wifiKeySyncPending=*/true,
+                                         /*hasPendingPairingCode=*/false));
+    assert(!shouldHighlightWifiPairStatus(/*wifiPaired=*/true, false, /*wifiKeySyncPending=*/true,
+                                          /*hasPendingPairingCode=*/true));
+    assert(!shouldHighlightWifiPairStatus(/*wifiPaired=*/true, false, false, false));
 
     // 4. Auto-mode USB sync -> unplug (no Wi-Fi connection): display code clears and 1st Unpair click cannot delete
     {

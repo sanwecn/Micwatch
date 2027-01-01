@@ -151,6 +151,7 @@ public class WatchStringsTest {
                 WatchStrings.sensorsChipLabel(false, en),
                 WatchStrings.sensorsChipLabel(true, en),
                 WatchStrings.notifSensorsActiveSuffix(en),
+                WatchStrings.notifWifiMicOnlyParen(en),
                 WatchStrings.pickerFooter(en),
                 WatchStrings.gestureHintVolume(en),
                 WatchStrings.gestureHintGain(en),
@@ -163,6 +164,8 @@ public class WatchStringsTest {
                 WatchStrings.keySyncedBanner("12345678", en),
                 WatchStrings.keyMismatchBanner(en),
                 WatchStrings.wifiDuplexDowngradedBanner(en),
+                WatchStrings.wifiDuplexRestoredBanner(en),
+                WatchStrings.wifiDuplexDowngradedBadgeLabel(en),
                 WatchStrings.pairingTitle(en),
                 WatchStrings.pairingHintDefault(en),
                 WatchStrings.pairingHintDeriving(en),
@@ -193,6 +196,28 @@ public class WatchStringsTest {
         }
         TestSupport.assertTrue("ZH wifiDuplexDowngradedBanner non-empty",
                 !WatchStrings.wifiDuplexDowngradedBanner(zh).isEmpty());
+        TestSupport.assertEquals("ZH wifiDuplexRestoredBanner", "外放已恢复",
+                WatchStrings.wifiDuplexRestoredBanner(zh));
+        TestSupport.assertEquals("EN wifiDuplexRestoredBanner", "Speaker restored",
+                WatchStrings.wifiDuplexRestoredBanner(en));
+        TestSupport.assertEquals("ZH wifiDuplexDowngradedBadgeLabel", "纯麦降级",
+                WatchStrings.wifiDuplexDowngradedBadgeLabel(zh));
+        TestSupport.assertEquals("EN wifiDuplexDowngradedBadgeLabel", "Mic Only",
+                WatchStrings.wifiDuplexDowngradedBadgeLabel(en));
+        TestSupport.assertEquals("ZH notifWifiMicOnlyParen", " (纯麦)",
+                WatchStrings.notifWifiMicOnlyParen(zh));
+        TestSupport.assertEquals("EN notifWifiMicOnlyParen", " (Mic Only)",
+                WatchStrings.notifWifiMicOnlyParen(en));
+        WatchStrings.setActiveLangForTest(zh);
+        TestSupport.assertEquals("Active ZH badge follows language", "纯麦降级",
+                WatchStrings.wifiDuplexDowngradedBadgeLabel());
+        TestSupport.assertEquals("Active ZH restored banner follows language", "外放已恢复",
+                WatchStrings.wifiDuplexRestoredBanner());
+        WatchStrings.setActiveLangForTest(en);
+        TestSupport.assertEquals("Active EN badge follows language", "Mic Only",
+                WatchStrings.wifiDuplexDowngradedBadgeLabel());
+        TestSupport.assertEquals("Active EN restored banner follows language", "Speaker restored",
+                WatchStrings.wifiDuplexRestoredBanner());
         TestSupport.assertTrue("ZH wifiKeyMismatchMessage includes short ID",
                 WatchStrings.wifiKeyMismatchMessage("A1B2C3D499887766", zh).contains("A1B2C3D4"));
         TestSupport.assertTrue("EN wifiKeyMismatchMessage includes short ID",

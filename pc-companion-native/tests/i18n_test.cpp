@@ -156,6 +156,51 @@ void testFixedCopyAndNewStrIds() {
     assert(std::wstring(nomi::tr(nomi::StrId::LblMonitorVol, nomi::ResolvedLanguage::English)) == L"Monitor Vol:");
     assert(std::wstring(nomi::tr(nomi::StrId::LblMonitorVol, nomi::ResolvedLanguage::Chinese)) == L"监听音量:");
 
+    // Autostart copy accurately reflects Windows startup behavior in EN and failure hint exists in both languages
+    const std::wstring autostartEn = nomi::tr(nomi::StrId::ChkAutostart, nomi::ResolvedLanguage::English);
+    const std::wstring autostartZh = nomi::tr(nomi::StrId::ChkAutostart, nomi::ResolvedLanguage::Chinese);
+    assert(autostartEn == L"Start with Windows (Minimized)");
+    assert(autostartEn.find(L"Windows") != std::wstring::npos);
+    assert(autostartZh == L"开机自启(静默托盘)");
+    const std::wstring autostartFailEn =
+        nomi::tr(nomi::StrId::HintAutostartUpdateFailed, nomi::ResolvedLanguage::English);
+    const std::wstring autostartFailZh =
+        nomi::tr(nomi::StrId::HintAutostartUpdateFailed, nomi::ResolvedLanguage::Chinese);
+    assert(!autostartFailEn.empty() && !containsCjk(autostartFailEn));
+    assert(!autostartFailZh.empty() && containsCjk(autostartFailZh));
+
+    // Destructive Wi-Fi unpair vs single-click pairing cancel must be distinct in both EN and ZH
+    const std::wstring unpairZh = nomi::tr(nomi::StrId::BtnWifiUnpair, nomi::ResolvedLanguage::Chinese);
+    const std::wstring confirmUnpairZh = nomi::tr(nomi::StrId::BtnWifiConfirmUnpair, nomi::ResolvedLanguage::Chinese);
+    const std::wstring pairCancelZh = nomi::tr(nomi::StrId::BtnWifiPairCancel, nomi::ResolvedLanguage::Chinese);
+    assert(unpairZh == L"解除配对");
+    assert(confirmUnpairZh == L"确认解除");
+    assert(pairCancelZh == L"取消配对");
+    assert(unpairZh != pairCancelZh);
+    assert(std::wstring(nomi::tr(nomi::StrId::BtnWifiUnpair, nomi::ResolvedLanguage::English)) !=
+           std::wstring(nomi::tr(nomi::StrId::BtnWifiPairCancel, nomi::ResolvedLanguage::English)));
+
+    // Transport diagnostic StrIds update dynamically when active language changes
+    const nomi::ResolvedLanguage prevLang = nomi::getActiveLanguage();
+    const nomi::StrId kDiagIds[] = {
+        nomi::StrId::DiagUsbUnauthorized,     nomi::StrId::DiagUsbDisconnectedReconnecting,
+        nomi::StrId::DiagUsbResettingChannel, nomi::StrId::DiagUsbErrorReplug,
+        nomi::StrId::DiagUsbDockNotReady,     nomi::StrId::DiagUsbUnresponsive,
+        nomi::StrId::DiagWifiSocketFailed,    nomi::StrId::DiagWifiBindIpInvalidPrefix,
+        nomi::StrId::DiagWifiPortBindFailed,
+    };
+    for (nomi::StrId diagId : kDiagIds) {
+        nomi::setActiveLanguage(nomi::ResolvedLanguage::English);
+        const std::wstring enDiag = nomi::tr(diagId);
+        assert(!enDiag.empty() && !containsCjk(enDiag));
+
+        nomi::setActiveLanguage(nomi::ResolvedLanguage::Chinese);
+        const std::wstring zhDiag = nomi::tr(diagId);
+        assert(!zhDiag.empty() && containsCjk(zhDiag));
+        assert(enDiag != zhDiag);
+    }
+    nomi::setActiveLanguage(prevLang);
+
     std::printf("[PASS] fixed translations, formal Door Sentinel copy, and new EN/ZH StrIds\n");
 }
 
