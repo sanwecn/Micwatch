@@ -1513,12 +1513,16 @@ public:
             if (!activeUsbSerial_.empty()) {
                 in.activeUsbSerial = utf8ToWide(activeUsbSerial_);
             }
-            in.usbDiagState = usbDiagState_;
+            in.usbDiagState = (usbDiagStateId_ != StrId::Count) ? std::wstring(tr(usbDiagStateId_)) : L"";
             if (!wifiPeerIp_.empty()) {
                 in.wifiPeerIp = utf8ToWide(wifiPeerIp_);
             }
-            st.wifiError = wifiError_;
-            in.wifiError = wifiError_;
+            std::wstring wifiErr;
+            if (wifiErrorId_ != StrId::Count) {
+                wifiErr = std::wstring(tr(wifiErrorId_)) + wifiErrorDetail_;
+            }
+            st.wifiError = wifiErr;
+            in.wifiError = std::move(wifiErr);
             const bool usbReadyForAppCheck = st.adbReachable && in.hasUsbDevice && !in.usbConnected;
             st.watchAppMissing = usbReadyForAppCheck && (watchAppState_ == WatchAppState::Missing) &&
                                  !resolveApkInstallTarget(usbDevices_, usbTargetSerial_).empty();
@@ -2623,7 +2627,7 @@ private:
                     if (len > 0 && !recvExact(s, payload.data(), len)) break;
 
                     std::vector<std::string> foundUsb;
-                    std::wstring diag;
+                    StrId diagId = StrId::Count;
                     bool hasOfflineUsb = false;
                     bool hasUnauthorizedUsb = false;
                     size_t lineStart = 0;
@@ -2644,10 +2648,10 @@ private:
                             foundUsb.push_back(serial);
                         } else if (state == "unauthorized") {
                             hasUnauthorizedUsb = true;
-                            if (diag.empty()) diag = tr(StrId::DiagUsbUnauthorized);
+                            if (diagId == StrId::Count) diagId = StrId::DiagUsbUnauthorized;
                         } else if (state == "offline") {
                             hasOfflineUsb = true;
-                            if (diag.empty()) diag = tr(StrId::DiagUsbDisconnectedReconnecting);
+                            if (diagId == StrId::Count) diagId = StrId::DiagUsbDisconnectedReconnecting;
                         }
                     }
 
@@ -2715,9 +2719,9 @@ private:
                                 serialToProbe = target.serial;
                             }
                         }
-                        if (!diag.empty() || !usbDiagState_.empty()) {
+                        if (diagId != StrId::Count || usbDiagStateId_ != StrId::Count) {
                             if (!(hasOfflineUsb && adbRecoveryAttempts_.load() >= 2)) {
-                                usbDiagState_ = diag;
+                                usbDiagStateId_ = diagId;
                             }
                         }
                         if (!activeUsbSerial_.empty() &&
@@ -2766,7 +2770,7 @@ private:
                     watchAppInstallErrorId_ = StrId::Count;
                 }
                 if (adbRecoveryAttempts_.load() < 2) {
-                    usbDiagState_.clear();
+                    usbDiagStateId_ = StrId::Count;
                 }
             }
             if (hadUsbDevices) {
@@ -2831,7 +2835,7 @@ private:
                         (adbReachable_.load(std::memory_order_acquire) || !findAdbExecutable().empty())) {
                         {
                             std::lock_guard<std::mutex> lk(statusMtx_);
-                            usbDiagState_ = tr(StrId::DiagUsbResettingChannel);
+                            usbDiagStateId_ = StrId::DiagUsbResettingChannel;
                         }
                         restartAdbServerCleanly();
                     }
@@ -2872,8 +2876,8 @@ private:
                     }
                     {
                         std::lock_guard<std::mutex> lk(statusMtx_);
-                        usbDiagState_ = tr(decision.setErrorDiag ? StrId::DiagUsbErrorReplug
-                                                                 : StrId::DiagUsbDisconnectedReconnecting);
+                        usbDiagStateId_ =
+                            decision.setErrorDiag ? StrId::DiagUsbErrorReplug : StrId::DiagUsbDisconnectedReconnecting;
                     }
                     restartAdbServerCleanly();
                     timedWake = false;
@@ -2881,7 +2885,7 @@ private:
                 }
                 if (decision.setErrorDiag) {
                     std::lock_guard<std::mutex> lk(statusMtx_);
-                    usbDiagState_ = tr(StrId::DiagUsbErrorReplug);
+                    usbDiagStateId_ = StrId::DiagUsbErrorReplug;
                 }
                 nextWaitMs = decision.nextWaitMs;
             } else if (usbPresent) {
@@ -2898,7 +2902,7 @@ private:
                     adbRecoveryAttempts_.store(attempts + 1, std::memory_order_release);
                     {
                         std::lock_guard<std::mutex> lk(statusMtx_);
-                        usbDiagState_ = tr(StrId::DiagUsbDockNotReady);
+                        usbDiagStateId_ = StrId::DiagUsbDockNotReady;
                     }
                     restartAdbServerCleanly();
                     timedWake = false;
@@ -2906,7 +2910,7 @@ private:
                 }
                 if (decision.setErrorDiag) {
                     std::lock_guard<std::mutex> lk(statusMtx_);
-                    usbDiagState_ = tr(StrId::DiagUsbUnresponsive);
+                    usbDiagStateId_ = StrId::DiagUsbUnresponsive;
                 }
                 nextWaitMs = decision.nextWaitMs;
             } else {
@@ -2914,9 +2918,9 @@ private:
                 adbRecoveryAttempts_.store(0, std::memory_order_release);
                 {
                     std::lock_guard<std::mutex> lk(statusMtx_);
-                    if (!usbDiagState_.empty() && !hasOfflineUsb_.load(std::memory_order_acquire) &&
+                    if (usbDiagStateId_ != StrId::Count && !hasOfflineUsb_.load(std::memory_order_acquire) &&
                         !hasUnauthorizedUsb_.load(std::memory_order_acquire)) {
-                        usbDiagState_.clear();
+                        usbDiagStateId_ = StrId::Count;
                     }
                 }
                 nextWaitMs = kInfiniteWaitMs;
@@ -4212,9 +4216,10 @@ private:
         }
     }
 
-    void setWifiError(const std::wstring& err) {
+    void setWifiError(StrId errId, std::wstring detail = {}) {
         std::lock_guard<std::mutex> lk(statusMtx_);
-        wifiError_ = err;
+        wifiErrorId_ = errId;
+        wifiErrorDetail_ = (errId == StrId::Count) ? std::wstring{} : std::move(detail);
     }
 
     void wifiUplinkLoop() {
@@ -4249,7 +4254,7 @@ private:
                 hadBindError = true;
                 activeWifiUplinkPort_.store(0, std::memory_order_release);
                 wifiPortFallbackActive_.store(false, std::memory_order_release);
-                setWifiError(tr(StrId::DiagWifiSocketFailed));
+                setWifiError(StrId::DiagWifiSocketFailed);
                 diag_.record(DiagSeverity::Error, L"WIFI", L"UDP_SOCKET_FAIL",
                              L"uplink socket WSA=" + std::to_wstring(err), DiagRingBuffer::kDefaultRetryCooldownMs);
                 waitWifiRetry(1000, bindSeq, wifiUplinkWakeEvent_);
@@ -4265,7 +4270,7 @@ private:
                 hadBindError = true;
                 activeWifiUplinkPort_.store(0, std::memory_order_release);
                 wifiPortFallbackActive_.store(false, std::memory_order_release);
-                setWifiError(std::wstring(tr(StrId::DiagWifiBindIpInvalidPrefix)) + utf8ToWide(bindIp));
+                setWifiError(StrId::DiagWifiBindIpInvalidPrefix, utf8ToWide(bindIp));
                 diag_.record(DiagSeverity::Error, L"WIFI", L"UDP_BIND_IP_INVALID", L"bindIp=" + utf8ToWide(bindIp),
                              DiagRingBuffer::kDefaultRetryCooldownMs);
                 waitWifiRetry(1000, bindSeq, wifiUplinkWakeEvent_);
@@ -4287,7 +4292,7 @@ private:
                     hadBindError = true;
                     activeWifiUplinkPort_.store(0, std::memory_order_release);
                     wifiPortFallbackActive_.store(false, std::memory_order_release);
-                    setWifiError(tr(StrId::DiagWifiPortBindFailed));
+                    setWifiError(StrId::DiagWifiPortBindFailed);
                     diag_.record(DiagSeverity::Error, L"WIFI", L"UDP_BIND_FAIL",
                                  L"port " + std::to_wstring(desiredPort) + L" WSA=" + std::to_wstring(err),
                                  DiagRingBuffer::kDefaultRetryCooldownMs);
@@ -4317,7 +4322,7 @@ private:
             diag_.clearActiveErrorForSubsystem(L"WIFI");
             activeWifiUplinkPort_.store(actualPort, std::memory_order_release);
             wifiPortFallbackActive_.store(usedFallback, std::memory_order_release);
-            setWifiError(L"");
+            setWifiError(StrId::Count);
             wifiUplinkSock_.store(s, std::memory_order_release);
             wifiProbeSeq_.fetch_add(1, std::memory_order_acq_rel);
             notifyWifiDiscWake();
@@ -5205,8 +5210,9 @@ private:
     WatchAppState watchAppState_ = WatchAppState::Unknown;
     std::atomic<bool> watchAppInstalling_{false};
     StrId watchAppInstallErrorId_ = StrId::Count;
-    std::wstring usbDiagState_;
-    std::wstring wifiError_;
+    StrId usbDiagStateId_ = StrId::Count;
+    StrId wifiErrorId_ = StrId::Count;
+    std::wstring wifiErrorDetail_;
     std::string wifiPeerIp_;
     std::atomic<uint32_t> wifiPeerAddr_{0};
     std::atomic<uint32_t> pendingSavePeerAddr_{0};

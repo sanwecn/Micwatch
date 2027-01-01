@@ -1465,23 +1465,27 @@ bool isAutostartEnabled() {
     return exists;
 }
 
-void setAutostartEnabled(bool enable) {
+bool setAutostartEnabled(bool enable) {
     HKEY hKey = nullptr;
     if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Run", 0, KEY_WRITE, &hKey) !=
         ERROR_SUCCESS) {
-        return;
+        return false;
     }
+    bool ok = false;
     if (enable) {
         wchar_t exePath[MAX_PATH]{};
-        if (GetModuleFileNameW(nullptr, exePath, MAX_PATH) > 0) {
+        const DWORD len = GetModuleFileNameW(nullptr, exePath, MAX_PATH);
+        if (len > 0 && len < MAX_PATH) {
             std::wstring val = L"\"" + std::wstring(exePath) + L"\" --minimized";
-            RegSetValueExW(hKey, L"NomiWatchMic", 0, REG_SZ, reinterpret_cast<const BYTE*>(val.c_str()),
-                           static_cast<DWORD>((val.size() + 1) * sizeof(wchar_t)));
+            ok = (RegSetValueExW(hKey, L"NomiWatchMic", 0, REG_SZ, reinterpret_cast<const BYTE*>(val.c_str()),
+                                 static_cast<DWORD>((val.size() + 1) * sizeof(wchar_t))) == ERROR_SUCCESS);
         }
     } else {
-        RegDeleteValueW(hKey, L"NomiWatchMic");
+        const LSTATUS delStatus = RegDeleteValueW(hKey, L"NomiWatchMic");
+        ok = (delStatus == ERROR_SUCCESS || delStatus == ERROR_FILE_NOT_FOUND);
     }
     RegCloseKey(hKey);
+    return ok;
 }
 
 void saveConfig(AppState& app) {
@@ -2959,9 +2963,8 @@ void syncUiFromStatus(AppState& app, bool invalidateIfVisible) {
         std::wstring pairText =
             nomi::formatWifiPairStatusLabel(st.wifiPaired, st.wifiKeyIdHex, app.pendingWifiPairingCodeDisplay,
                                             st.wifiKeySyncPending, nomi::getActiveLanguage(), st.wifiKeyPersistFailed);
-        const bool pendingHighlight =
-            st.wifiPaired &&
-            (st.wifiKeyPersistFailed || (st.wifiKeySyncPending && app.pendingWifiPairingCodeDisplay.empty()));
+        const bool pendingHighlight = nomi::shouldHighlightWifiPairStatus(
+            st.wifiPaired, st.wifiKeyPersistFailed, st.wifiKeySyncPending, !app.pendingWifiPairingCodeDisplay.empty());
         const bool highlightChanged = (app.lastWifiPairPendingHighlight != pendingHighlight);
         app.lastWifiPairPendingHighlight = pendingHighlight;
         if (app.lastWifiPairStatusText != pairText) {
@@ -5580,10 +5583,10 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 SetBkColor(hdc, static_cast<COLORREF>(disabled ? app->theme.disabledBg : app->theme.control));
                 return reinterpret_cast<LRESULT>(disabled && app->hBrDisabledBg ? app->hBrDisabledBg : app->hBrControl);
             }
-            const bool syncPendingWarn = !disabled && (ctl == app->lblWifiPairStatus) && app->lastStatus.wifiPaired &&
-                                         app->lastStatus.wifiKeySyncPending;
+            const bool pairStatusWarn =
+                !disabled && (ctl == app->lblWifiPairStatus) && app->lastWifiPairPendingHighlight;
             const nomi::ColorRgb txtCol =
-                disabled ? app->theme.disabledText : (syncPendingWarn ? app->theme.warn : app->theme.text);
+                disabled ? app->theme.disabledText : (pairStatusWarn ? app->theme.warn : app->theme.text);
             SetTextColor(hdc, static_cast<COLORREF>(txtCol));
             SetBkColor(hdc, static_cast<COLORREF>(app->theme.bg));
             return reinterpret_cast<LRESULT>(app->hBrBg);
@@ -6272,7 +6275,11 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
         case ID_CHK_AUTOSTART:
             if (code == BN_CLICKED) {
-                setAutostartEnabled(SendMessageW(app->chkAutostart, BM_GETCHECK, 0, 0) == BST_CHECKED);
+                const bool want = (SendMessageW(app->chkAutostart, BM_GETCHECK, 0, 0) == BST_CHECKED);
+                if (!setAutostartEnabled(want)) {
+                    SendMessageW(app->chkAutostart, BM_SETCHECK, isAutostartEnabled() ? BST_CHECKED : BST_UNCHECKED, 0);
+                    setValidationHint(*app, nomi::tr(nomi::StrId::HintAutostartUpdateFailed));
+                }
             }
             break;
 

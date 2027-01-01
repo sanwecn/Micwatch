@@ -851,6 +851,11 @@ inline std::wstring formatWifiPairStatusLabel(bool wifiPaired, const std::wstrin
                            : (std::wstring(tr(StrId::WifiPairPairedIdPrefix, lang)) + shortId + L")");
 }
 
+inline bool shouldHighlightWifiPairStatus(bool wifiPaired, bool wifiKeyPersistFailed, bool wifiKeySyncPending,
+                                          bool hasPendingPairingCode) {
+    return wifiPaired && (wifiKeyPersistFailed || (wifiKeySyncPending && !hasPendingPairingCode));
+}
+
 inline bool isWifiPairingPendingForUi(const EngineStatus& st) {
     return st.wifiPaired && st.wifiPairingPending && !st.wifiKeyPersistFailed && !st.wifiKeyPersistInFlight;
 }
