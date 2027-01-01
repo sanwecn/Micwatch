@@ -178,7 +178,7 @@ public:
         bool releasedOwnership = false;
         {
             std::lock_guard<std::mutex> transitionLk(audioStateTransitionMtx);
-            releasedOwnership = token.valid() && ownership.releaseWifiSession(token.sessionGen);
+            releasedOwnership = token.valid() && ownership.release(token);
             if (releasedOwnership) {
                 lastDisconnectExpected.store(expected, std::memory_order_release);
                 setTelemetrySuppressedGuarded(true);
@@ -281,7 +281,7 @@ public:
                 const uint64_t nextPacked = nomi::packTransportOwnership(token);
                 if (!wifiOwnerToken.compare_exchange_strong(expectedPacked, nextPacked, std::memory_order_acq_rel,
                                                             std::memory_order_acquire)) {
-                    (void)ownership.releaseWifiSession(token.sessionGen);
+                    (void)ownership.release(token);
                     return false;
                 }
             }
@@ -311,7 +311,7 @@ public:
                     uint64_t expectedPacked = nomi::packTransportOwnership(token);
                     wifiOwnerToken.compare_exchange_strong(expectedPacked, 0ULL, std::memory_order_acq_rel,
                                                            std::memory_order_acquire);
-                    releasedOnAbort = ownership.releaseWifiSession(token.sessionGen);
+                    releasedOnAbort = ownership.release(token);
                 } else {
                     wifiConnected.store(true, std::memory_order_release);
                     lastDisconnectExpected.store(false, std::memory_order_release);
@@ -446,7 +446,6 @@ void testAtomicClaimModePauseAndMonotonicGeneration() {
 
     // Stale Wi-Fi release must fail and leave USB intact
     assert(!ownership.release(wifiTok));
-    assert(!ownership.releaseWifiSession(wifiTok.sessionGen));
     assert(ownership.isOwnedBy(usbTok));
 
     // USB release transitions to (None, 2), preserving monotonic sessionGen

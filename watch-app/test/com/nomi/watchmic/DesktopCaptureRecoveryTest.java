@@ -531,7 +531,7 @@ public class DesktopCaptureRecoveryTest {
         svc.wifiDiscoverySocketTimeoutMs = 20;
         svc.wifiPeerTimeoutMs = 60_000L;
 
-        byte[] psk = WifiCrypto.generatePsk();
+        byte[] psk = WifiCrypto.randomBytes(Protocol.WIFI_CRYPTO_KEY_LEN);
         byte[] wn = WifiCrypto.generateHandshakeNonce();
         byte[] pn = WifiCrypto.generateHandshakeNonce();
         WifiCrypto.Session watchSession = new WifiCrypto.Session(psk, wn, pn);

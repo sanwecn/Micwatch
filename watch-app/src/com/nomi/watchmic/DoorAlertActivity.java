@@ -88,7 +88,6 @@ public final class DoorAlertActivity extends Activity {
                 LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
         btnLp.gravity = Gravity.CENTER_HORIZONTAL;
         panel.addView(stopButton, btnLp);
-
         setContentView(panel);
         showAlert(getIntent());
     }

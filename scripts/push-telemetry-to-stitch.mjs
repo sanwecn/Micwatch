@@ -1,11 +1,21 @@
 #!/usr/bin/env node
 /**
- * Repeatable Stitch Loop telemetry ingestion script for Micwatch.
+ * Repeatable offline/manual Stitch Loop telemetry backfill script for Micwatch.
  *
  * Collects the privacy-safe rolling telemetry snapshot produced by NomiWatchMic.exe
- * (%APPDATA%\NomiWatchMic\telemetry\latest_snapshot.json) and pushes it to the
- * bound Stitch Loop workspace via `stitch create context` (first run) or
+ * (%APPDATA%\NomiWatchMic\telemetry\latest_snapshot.json), or falls back to parsing
+ * micwatch_diagnostics.txt when no snapshot exists, and pushes it to the bound
+ * Stitch Loop workspace via `stitch create context` (first run) or
  * `stitch edit context <id>` (subsequent runs, refreshing the rolling snapshot in place).
+ *
+ * Context ID resolution & state boundary:
+ *   1. `--context-id <id>` CLI override (unless `--reset-context` is set).
+ *   2. `config.ini` `telemetry_context_id` — the cross-client shared primary key
+ *      managed by NomiWatchMic.exe. This script reads `config.ini` read-only and
+ *      never writes or mutates it.
+ *   3. `telemetry/stitch_state.json` — a script-private fallback cache maintained
+ *      exclusively by this script for offline backfills (skipped under `--dry-run`).
+ *      The native PC companion (`NomiWatchMic.exe`) never reads or writes this file.
  *
  * Usage:
  *   node scripts/push-telemetry-to-stitch.mjs --dry-run
@@ -26,6 +36,13 @@ const DEFAULT_DATA_SOURCE = 'micwatch-telemetry';
 const DEFAULT_SCHEMA = 'micwatch.telemetry.snapshot.v1';
 const DEFAULT_DESCRIPTION =
   'Micwatch rolling operational telemetry snapshot (Wear OS watch + Windows PC companion, PII-free)';
+const DEFAULT_ANNOTATIONS = Object.freeze({
+  app: 'micwatch',
+  platform: 'wearos-windows',
+  stream: 'audio-bridge',
+});
+const DIAG_LINE_RE = /^\[[^\]]+\]\s+\[(WARN|ERROR)\]\s+\[([A-Za-z0-9_.-]+)\]\s+([A-Za-z0-9_.-]+)(.*)$/;
+const DIAG_REPEAT_SUFFIX_RE = /\s+\(x([1-9]\d*)\)$/;
 const SAFE_IDENTIFIER_RE = /^[A-Za-z0-9._-]+$/;
 const STITCH_REL_PARTS = ['node_modules', '@google', 'stitch', 'dist', 'stitch.js'];
 const MAX_SHIM_BYTES = 65536;
@@ -58,7 +75,16 @@ function parseArgs(argv) {
     else if (a === '--expire-hours' && i + 1 < argv.length) opts.expireHours = Number(argv[++i]) || 0;
     else if (a === '--help' || a === '-h') {
       console.log(
-        'Usage: node scripts/push-telemetry-to-stitch.mjs [--dry-run] [--workspace <id>] [--context-id <id>] [--input <path>] [--reset-context] [--expire-hours <n>]',
+        [
+          'Usage: node scripts/push-telemetry-to-stitch.mjs [--dry-run] [--workspace <id>] [--context-id <id>] [--input <path>] [--reset-context] [--expire-hours <n>]',
+          '',
+          'Offline/manual telemetry backfill uploader for Micwatch.',
+          'Context ID resolution order (unless --reset-context is passed):',
+          '  1. --context-id <id>',
+          '  2. config.ini telemetry_context_id (cross-client shared primary key; read-only, never modified by this script)',
+          '  3. telemetry/stitch_state.json (private fallback cache maintained only by this script; not read by NomiWatchMic.exe)',
+          'Pass --dry-run to preview without uploading or writing telemetry/stitch_state.json.',
+        ].join('\n'),
       );
       process.exit(0);
     }
@@ -239,31 +265,40 @@ function readIniKey(iniPath, keyName) {
   return '';
 }
 
+function parseDiagnosticsErrorCounts(text) {
+  const errorCounts = {};
+  if (typeof text !== 'string' || !text) return errorCounts;
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    const m = DIAG_LINE_RE.exec(line);
+    if (!m) continue;
+    const key = `${m[2]}:${m[3]}`;
+    const repeatMatch = DIAG_REPEAT_SUFFIX_RE.exec(m[4]);
+    let increment = 1;
+    if (repeatMatch) {
+      const parsed = Number.parseInt(repeatMatch[1], 10);
+      if (Number.isSafeInteger(parsed) && parsed >= 1) {
+        increment = parsed;
+      }
+    }
+    errorCounts[key] = (errorCounts[key] || 0) + increment;
+  }
+  return errorCounts;
+}
+
 function buildFallbackPayload(appDir) {
   const diagPath = path.join(appDir, 'micwatch_diagnostics.txt');
-  const errorCounts = {};
+  let errorCounts = {};
   let diagPresent = false;
   if (fs.existsSync(diagPath)) {
     diagPresent = true;
-    const lines = fs.readFileSync(diagPath, 'utf8').split(/\r?\n/);
-    const re = /^\[[^\]]+\]\s+\[(WARN|ERROR)\]\s+\[([A-Za-z0-9_.-]+)\]\s+([A-Za-z0-9_.-]+)/;
-    for (const line of lines) {
-      const m = re.exec(line.trim());
-      if (m) {
-        const key = `${m[2]}:${m[3]}`;
-        errorCounts[key] = (errorCounts[key] || 0) + 1;
-      }
-    }
+    errorCounts = parseDiagnosticsErrorCounts(fs.readFileSync(diagPath, 'utf8'));
   }
   return {
     dataSource: DEFAULT_DATA_SOURCE,
     description: DEFAULT_DESCRIPTION,
     schema: DEFAULT_SCHEMA,
-    annotations: {
-      app: 'micwatch',
-      platform: 'wearos-windows',
-      stream: 'audio-bridge',
-    },
+    annotations: { ...DEFAULT_ANNOTATIONS },
     data: {
       schemaVersion: 1,
       updatedAtUtc: new Date().toISOString().replace(/\.\d{3}Z$/, 'Z'),
@@ -298,11 +333,7 @@ function loadPayload(inputPath, appDir, expireHours) {
   payload.dataSource = payload.dataSource || DEFAULT_DATA_SOURCE;
   payload.description = payload.description || DEFAULT_DESCRIPTION;
   payload.schema = payload.schema || DEFAULT_SCHEMA;
-  payload.annotations = payload.annotations || {
-    app: 'micwatch',
-    platform: 'wearos-windows',
-    stream: 'audio-bridge',
-  };
+  payload.annotations = payload.annotations || { ...DEFAULT_ANNOTATIONS };
   if (expireHours > 0) {
     payload.expireTime = new Date(Date.now() + expireHours * 3600 * 1000).toISOString();
   }
@@ -358,12 +389,16 @@ function main() {
   const appDir = getAppConfigDir();
   const telemetryDir = path.join(appDir, 'telemetry');
   const snapshotPath = opts.input || path.join(telemetryDir, 'latest_snapshot.json');
+  // Private fallback cache maintained solely by this offline backfill script.
+  // The native PC companion (NomiWatchMic.exe) never reads or writes stitch_state.json;
+  // config.ini `telemetry_context_id` is the cross-client shared primary key.
   const statePath = path.join(telemetryDir, 'stitch_state.json');
 
   const workspaceId = resolveWorkspaceId(opts.workspace);
 
   let savedContextId = '';
   if (!opts.resetContext) {
+    // Prefer CLI override, then read-only shared key from config.ini, then script-private cache.
     savedContextId = opts.contextId || readIniKey(path.join(appDir, 'config.ini'), 'telemetry_context_id');
     if (!savedContextId && fs.existsSync(statePath)) {
       try {
@@ -408,6 +443,7 @@ function main() {
     const newId = extractContextId(res.stdout || '');
     if (newId) {
       validateIdentifier(newId, 'contextId');
+      // Persist only to the script-private stitch_state.json cache; never mutate config.ini.
       fs.mkdirSync(telemetryDir, { recursive: true });
       fs.writeFileSync(
         statePath,
@@ -428,11 +464,17 @@ function isDirectExecution() {
 }
 
 export {
+  DEFAULT_ANNOTATIONS,
+  DEFAULT_DATA_SOURCE,
+  DEFAULT_DESCRIPTION,
+  DEFAULT_SCHEMA,
   SAFE_IDENTIFIER_RE,
+  buildFallbackPayload,
   extractContextId,
   locateStitchJs,
   main,
   parseArgs,
+  parseDiagnosticsErrorCounts,
   resolveWorkspaceId,
   runStitch,
   validateIdentifier,

@@ -435,18 +435,15 @@ void testMuteHotkeyParsingAndFormatting() {
     // Named keys and aliases
     assert(nomi::parseHotkeyString(L"Alt+Ins", b));
     assert(nomi::formatHotkeyBinding(b) == L"Alt+Insert");
-    assert(nomi::isHotkeyExtendedKey(b.vk));
 
     assert(nomi::parseHotkeyString(L"Ctrl+Shift+Del", b));
     assert(nomi::formatHotkeyBinding(b) == L"Ctrl+Shift+Delete");
-    assert(nomi::isHotkeyExtendedKey(b.vk));
 
     assert(nomi::parseHotkeyString(L"Ctrl+PgUp", b));
     assert(nomi::formatHotkeyBinding(b) == L"Ctrl+PageUp");
 
     assert(nomi::parseHotkeyString(L"Ctrl+Space", b));
     assert(nomi::formatHotkeyBinding(b) == L"Ctrl+Space");
-    assert(!nomi::isHotkeyExtendedKey(b.vk));
 
     assert(nomi::parseHotkeyString(L"Ctrl+Num0", b));
     assert(nomi::formatHotkeyBinding(b) == L"Ctrl+Num0");
@@ -586,7 +583,85 @@ void testMuteHotkeyParsingAndFormatting() {
         // Disabling unregisters cleanly
         assert(nomi::applyHotkeyBindingTransaction(state, nomi::HotkeyBinding{}, regOk, unreg) ==
                nomi::HotkeyApplyStatus::Disabled);
-        assert(!state.registered && state.binding.isDisabled());
+        assert(!state.registered && !state.suspended && state.binding.isDisabled());
+    }
+
+    // Modal capture isolation: suspend on focus, suppress WM_HOTKEY, commit/clear while focused, resume failure cleanup
+    {
+        nomi::HotkeyRegistrationState state;
+        nomi::HotkeyBinding initial{nomi::kHotkeyModCtrl | nomi::kHotkeyModShift, static_cast<uint32_t>(L'M')};
+        nomi::HotkeyBinding updated{nomi::kHotkeyModCtrl | nomi::kHotkeyModAlt, static_cast<uint32_t>(L'K')};
+
+        int regCalls = 0;
+        int unregCalls = 0;
+        auto regOk = [&](const nomi::HotkeyBinding&) {
+            ++regCalls;
+            return true;
+        };
+        auto regFail = [&](const nomi::HotkeyBinding&) {
+            ++regCalls;
+            return false;
+        };
+        auto unreg = [&]() { ++unregCalls; };
+
+        // Register initial hotkey
+        assert(nomi::applyHotkeyBindingTransaction(state, initial, regOk, unreg) ==
+               nomi::HotkeyApplyStatus::Registered);
+        assert(state.registered && !state.suspended && state.binding == initial);
+        assert(nomi::shouldDispatchMuteHotkey(state, /*hotkeyInputFocused=*/false));
+        // Queued WM_HOTKEY while edit control is focused must still be suppressed even before suspend runs
+        assert(!nomi::shouldDispatchMuteHotkey(state, /*hotkeyInputFocused=*/true));
+
+        // Focus edit control -> suspend unregisters OS hotkey while keeping logical active binding intact
+        assert(nomi::suspendHotkeyRegistration(state, unreg));
+        assert(state.registered && state.suspended && state.binding == initial);
+        assert(unregCalls == 1);
+        assert(!nomi::shouldDispatchMuteHotkey(state, /*hotkeyInputFocused=*/false));
+        assert(!nomi::shouldDispatchMuteHotkey(state, /*hotkeyInputFocused=*/true));
+        // Idempotent second suspend does not double-unregister
+        assert(!nomi::suspendHotkeyRegistration(state, unreg));
+        assert(unregCalls == 1);
+
+        // Pressing/committing the same active hotkey while suspended returns AlreadyActive with no conflict or OS churn
+        assert(nomi::applyHotkeyBindingTransaction(state, initial, regOk, unreg) ==
+               nomi::HotkeyApplyStatus::AlreadyActive);
+        assert(state.registered && state.suspended && state.binding == initial);
+        assert(regCalls == 1 && unregCalls == 1);
+
+        // Committing a new binding while focused skips redundant unregister, validates via registerFn, then re-suspends
+        assert(nomi::applyHotkeyBindingTransaction(state, updated, regOk, unreg) ==
+               nomi::HotkeyApplyStatus::Registered);
+        assert(state.registered && !state.suspended && state.binding == updated);
+        assert(regCalls == 2 && unregCalls == 1);
+        assert(nomi::suspendHotkeyRegistration(state, unreg));
+        assert(state.registered && state.suspended && state.binding == updated);
+        assert(unregCalls == 2);
+
+        // Blur edit control -> resume re-registers updated hotkey
+        assert(nomi::resumeHotkeyRegistration(state, regOk) == nomi::HotkeyResumeStatus::Resumed);
+        assert(state.registered && !state.suspended && state.binding == updated);
+        assert(regCalls == 3);
+        assert(nomi::shouldDispatchMuteHotkey(state, /*hotkeyInputFocused=*/false));
+        // Resuming when not suspended is a no-op
+        assert(nomi::resumeHotkeyRegistration(state, regOk) == nomi::HotkeyResumeStatus::NotSuspended);
+        assert(regCalls == 3);
+
+        // Clearing while suspended does not double-unregister and leaves state cleanly disabled
+        assert(nomi::suspendHotkeyRegistration(state, unreg));
+        assert(unregCalls == 3);
+        assert(nomi::applyHotkeyBindingTransaction(state, nomi::HotkeyBinding{}, regOk, unreg) ==
+               nomi::HotkeyApplyStatus::Disabled);
+        assert(!state.registered && !state.suspended && state.binding.isDisabled());
+        assert(unregCalls == 3);
+        assert(nomi::resumeHotkeyRegistration(state, regOk) == nomi::HotkeyResumeStatus::NotSuspended);
+
+        // Resume failure (hotkey stolen by another app while hkMute was focused) clears state cleanly
+        assert(nomi::applyHotkeyBindingTransaction(state, initial, regOk, unreg) ==
+               nomi::HotkeyApplyStatus::Registered);
+        assert(nomi::suspendHotkeyRegistration(state, unreg));
+        assert(nomi::resumeHotkeyRegistration(state, regFail) == nomi::HotkeyResumeStatus::FailedLost);
+        assert(!state.registered && !state.suspended && state.binding.isDisabled());
+        assert(!nomi::shouldDispatchMuteHotkey(state, /*hotkeyInputFocused=*/false));
     }
 
     std::printf("[PASS] muteHotkeyParsingAndFormatting\n");
