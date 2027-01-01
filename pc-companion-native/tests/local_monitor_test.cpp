@@ -1,7 +1,9 @@
 // Unit tests for local speaker monitor PCM teeing, duplicate-device suppression
 // (including paused empty primary output semantics), and Wi-Fi duplex loopback pause/resume.
 
+#include "../src/alert_policy.hpp"
 #include "../src/dsp.hpp"
+#include "../src/idle_wait_policy.hpp"
 #include "../src/monitor_logic.hpp"
 #include "../src/protocol.hpp"
 #include "../src/ui_timer_policy.hpp"
@@ -850,6 +852,209 @@ void testEchoBlockedToPassThroughLinkage() {
     std::printf("[PASS] echoBlocked blocked-to-pass-through linkage restores live state and mic level immediately\n");
 }
 
+void testHiddenTrayEchoBlockedEffectiveNotificationAndZeroIdlePolling() {
+    constexpr size_t kMicFrameBytes = 640u; // 20ms @ 16kHz PCM16
+
+    // Confirm UI timer polling is completely disabled when hidden to tray
+    nomi::UiTimerPolicy uiTimer;
+    uiTimer.onWindowShown(false);
+    assert(uiTimer.isTimerRunning());
+    const nomi::UiTimerAction hideAction = uiTimer.onHideToTray();
+    assert(hideAction.killTimer);
+    assert(!hideAction.startTimer);
+    assert(!uiTimer.isTimerRunning());
+    assert(!uiTimer.shouldPollTimerTick(false));
+
+    struct HiddenTraySim {
+        bool duplexConnected = true;
+        bool paused = false;
+        bool echoInterlockEnabled = true;
+        bool localMonitorEnabled = false;
+        bool muted = false;
+        bool echoBlockedActive = false;
+        bool notifiedEchoBlocked = false;
+        uint64_t lastDownlinkActiveMs = 0ULL;
+        uint64_t lastEchoBlockedMs = 0ULL;
+        uint64_t lastPassedMicMs = 0ULL;
+
+        int notifyCount = 0;
+        nomi::TrayAlertPolicy trayPolicy;
+        nomi::TrayIconState trayIcon = nomi::TrayIconState::Idle;
+        std::wstring trayTipEn;
+        std::wstring trayTipZh;
+
+        bool effectiveEchoBlocked(uint64_t nowMs) const {
+            return nomi::resolveEchoBlockedWithHold(duplexConnected, paused, echoInterlockEnabled, localMonitorEnabled,
+                                                    echoBlockedActive, lastDownlinkActiveMs, lastEchoBlockedMs,
+                                                    lastPassedMicMs, nowMs);
+        }
+
+        void deliverStateChangedNotification(uint64_t nowMs) {
+            ++notifyCount;
+            nomi::EngineStatus st{};
+            st.connected = duplexConnected && !paused;
+            st.paused = paused;
+            st.muted = muted;
+            st.battery = 85;
+            st.activeTransport = duplexConnected ? nomi::ActiveTransport::WifiDuplex : nomi::ActiveTransport::None;
+            st.echoBlocked = effectiveEchoBlocked(nowMs);
+            const auto upd = trayPolicy.update(st);
+            trayIcon = upd.iconState;
+            trayTipEn = nomi::formatTrayTooltip(st, 127, nomi::ResolvedLanguage::English);
+            trayTipZh = nomi::formatTrayTooltip(st, 127, nomi::ResolvedLanguage::Chinese);
+        }
+
+        void syncAndNotify(uint64_t nowMs) {
+            if (nomi::syncEffectiveEchoBlockedState(notifiedEchoBlocked, duplexConnected, paused, echoInterlockEnabled,
+                                                    localMonitorEnabled, echoBlockedActive, lastDownlinkActiveMs,
+                                                    lastEchoBlockedMs, lastPassedMicMs, nowMs)) {
+                deliverStateChangedNotification(nowMs);
+            }
+        }
+
+        void onDownlinkAudio(uint64_t nowMs) {
+            lastDownlinkActiveMs = nowMs;
+            echoBlockedActive = true;
+            lastEchoBlockedMs = nowMs;
+            syncAndNotify(nowMs);
+        }
+
+        void onUplinkPacket(uint8_t packetType, size_t payloadLen, uint64_t nowMs) {
+            const auto gate =
+                nomi::evaluateWifiUplinkEchoGate(packetType, payloadLen, muted, duplexConnected, localMonitorEnabled,
+                                                 echoInterlockEnabled, lastDownlinkActiveMs, nowMs);
+            if (gate.echoInterlockActive) {
+                echoBlockedActive = true;
+                lastEchoBlockedMs = nowMs;
+            } else {
+                echoBlockedActive = false;
+                if (gate.passedNonMutedMicAudio) {
+                    lastPassedMicMs = nowMs;
+                }
+            }
+            syncAndNotify(nowMs);
+        }
+
+        uint32_t expiryWaitMs(uint64_t nowMs) const {
+            return nomi::computeEchoBlockedExpiryWaitMs(
+                notifiedEchoBlocked, duplexConnected, paused, echoInterlockEnabled, localMonitorEnabled,
+                echoBlockedActive, lastDownlinkActiveMs, lastEchoBlockedMs, lastPassedMicMs, nowMs);
+        }
+    };
+
+    // Case 1: Exact reviewer timeline — first passed-through non-muted mic audio packet
+    // clears effective echoBlocked while UI polling is off.
+    {
+        HiddenTraySim sim;
+        // 1000 ms: last downlink audio activates echo-guard
+        sim.onDownlinkAudio(1000ULL);
+        assert(sim.notifyCount == 1);
+        assert(sim.notifiedEchoBlocked);
+        assert(sim.trayIcon == nomi::TrayIconState::EchoBlocked);
+        assert(sim.trayTipEn.find(L" [Echo Guard]") != std::wstring::npos);
+        assert(sim.trayTipZh.find(L" [\x9632\x56DE\x58F0\x9759\x97F3]") != std::wstring::npos);
+
+        // 1400 ms: mic packet still within 420 ms window -> blocked, extends hold to 1760 ms
+        sim.onUplinkPacket(nomi::TYPE_MIC_AUDIO, kMicFrameBytes, 1400ULL);
+        assert(sim.notifyCount == 1);
+        assert(sim.lastEchoBlockedMs == 1400ULL);
+        assert(sim.trayIcon == nomi::TrayIconState::EchoBlocked);
+
+        // 1421 ms: heartbeat arrives after 420 ms window -> raw echoBlockedActive becomes false,
+        // but 360 ms hold keeps effective state true -> MUST NOT emit premature notification
+        sim.onUplinkPacket(nomi::TYPE_HEARTBEAT, 0u, 1421ULL);
+        assert(!sim.echoBlockedActive);
+        assert(sim.effectiveEchoBlocked(1421ULL));
+        assert(sim.notifiedEchoBlocked);
+        assert(sim.notifyCount == 1);
+        assert(sim.trayIcon == nomi::TrayIconState::EchoBlocked);
+
+        // 1440 ms: first non-muted mic audio passes through -> effective state becomes false immediately
+        // -> MUST emit second notification even though raw echoBlockedActive was already false
+        sim.onUplinkPacket(nomi::TYPE_MIC_AUDIO, kMicFrameBytes, 1440ULL);
+        assert(!sim.effectiveEchoBlocked(1440ULL));
+        assert(!sim.notifiedEchoBlocked);
+        assert(sim.notifyCount == 2);
+        assert(sim.trayIcon == nomi::TrayIconState::Connected);
+        assert(sim.trayTipEn.find(L" [Echo Guard]") == std::wstring::npos);
+        assert(sim.trayTipZh.find(L" [\x9632\x56DE\x58F0\x9759\x97F3]") == std::wstring::npos);
+
+        // 1900 ms: remains Connected with no extra notifications and infinite expiry wait
+        sim.syncAndNotify(1900ULL);
+        assert(sim.notifyCount == 2);
+        assert(sim.trayIcon == nomi::TrayIconState::Connected);
+        assert(sim.expiryWaitMs(1900ULL) == nomi::kInfiniteWaitMs);
+    }
+
+    // Case 2: Hold-expiry-only (no passed-through mic audio arrives after 1421 ms heartbeat)
+    {
+        HiddenTraySim sim;
+        sim.onDownlinkAudio(1000ULL);
+        sim.onUplinkPacket(nomi::TYPE_MIC_AUDIO, kMicFrameBytes, 1400ULL);
+        sim.onUplinkPacket(nomi::TYPE_HEARTBEAT, 0u, 1421ULL);
+        assert(sim.notifyCount == 1);
+        assert(sim.trayIcon == nomi::TrayIconState::EchoBlocked);
+        // Exact remaining time until hold expires at 1400 + 360 = 1760 ms
+        assert(sim.expiryWaitMs(1421ULL) == 339u);
+
+        // 1759 ms: 1 ms left in hold -> still EchoBlocked, no notification yet
+        assert(sim.expiryWaitMs(1759ULL) == 1u);
+        sim.syncAndNotify(1759ULL);
+        assert(sim.notifyCount == 1);
+        assert(sim.trayIcon == nomi::TrayIconState::EchoBlocked);
+
+        // 1760 ms: hold expires -> downlink worker wakes on exact deadline (wait == 0) and notifies
+        assert(sim.expiryWaitMs(1760ULL) == 0u);
+        sim.syncAndNotify(1760ULL);
+        assert(!sim.notifiedEchoBlocked);
+        assert(sim.notifyCount == 2);
+        assert(sim.trayIcon == nomi::TrayIconState::Connected);
+        assert(sim.trayTipEn.find(L" [Echo Guard]") == std::wstring::npos);
+        assert(sim.trayTipZh.find(L" [\x9632\x56DE\x58F0\x9759\x97F3]") == std::wstring::npos);
+
+        // After expiry notification, expiryWaitMs returns kInfiniteWaitMs (zero extra wakeups)
+        assert(sim.expiryWaitMs(1760ULL) == nomi::kInfiniteWaitMs);
+        assert(sim.expiryWaitMs(1900ULL) == nomi::kInfiniteWaitMs);
+    }
+
+    // Case 3: Active interlock window expiry with zero uplink packets after downlink audio
+    {
+        HiddenTraySim sim;
+        sim.onDownlinkAudio(1000ULL);
+        assert(sim.notifyCount == 1);
+        assert(sim.trayIcon == nomi::TrayIconState::EchoBlocked);
+        // Active interlock ends at 1000 + 420 = 1420 ms (> hold 1360 ms)
+        assert(sim.expiryWaitMs(1419ULL) == 1u);
+        sim.syncAndNotify(1419ULL);
+        assert(sim.notifyCount == 1);
+
+        assert(sim.expiryWaitMs(1420ULL) == 0u);
+        sim.syncAndNotify(1420ULL);
+        assert(!sim.notifiedEchoBlocked);
+        assert(sim.notifyCount == 2);
+        assert(sim.trayIcon == nomi::TrayIconState::Connected);
+        assert(sim.expiryWaitMs(1420ULL) == nomi::kInfiniteWaitMs);
+    }
+
+    // Case 4: Zero idle polling invariants (UI timer stopped + infinite wait when idle/disconnected)
+    {
+        assert(!uiTimer.shouldPollTimerTick(false));
+        assert(nomi::computeWifiDownlinkWaitMs(false, 5000ULL, 1000ULL, 1000ULL, 0.0f) == nomi::kInfiniteWaitMs);
+        assert(nomi::computeEchoBlockedExpiryWaitMs(false, false, false, true, false, false, 1000ULL, 1400ULL, 0ULL,
+                                                    5000ULL) == nomi::kInfiniteWaitMs);
+        // Connected & idle (notifiedEchoBlocked == false): does not shorten downlink wait
+        const uint32_t baseDownlinkWait =
+            nomi::computeWifiDownlinkWaitMs(true, 2000ULL, 1000ULL, 1900ULL, 0.0f, 220ULL, 350ULL);
+        const uint32_t idleEchoWait = nomi::computeEchoBlockedExpiryWaitMs(false, true, false, true, false, false,
+                                                                           1000ULL, 1400ULL, 1440ULL, 2000ULL);
+        assert(idleEchoWait == nomi::kInfiniteWaitMs);
+        assert(std::min(baseDownlinkWait, idleEchoWait) == baseDownlinkWait);
+    }
+
+    std::printf("[PASS] hidden-to-tray effective echoBlocked notifications (pass-through, hold expiry, zero idle "
+                "polling)\n");
+}
+
 } // namespace
 
 int main() {
@@ -862,6 +1067,7 @@ int main() {
     testWriteMonoFramesToRenderBuffer();
     testEchoBlockedDebounceHoldAndImmediateClear();
     testEchoBlockedToPassThroughLinkage();
+    testHiddenTrayEchoBlockedEffectiveNotificationAndZeroIdlePolling();
     std::printf("ALL LOCAL MONITOR TESTS PASSED\n");
     return 0;
 }
