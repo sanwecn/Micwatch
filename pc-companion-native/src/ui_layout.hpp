@@ -80,6 +80,7 @@ struct WindowLayout {
     bool showBt = false;
     bool showWifi = false;
     bool showWifiPairedControls = false;
+    bool showWifiPendingPairControls = false;
     bool showWifiUnpairedControls = false;
     bool showWifiMismatch = false;
     bool showSpeaker = false;
@@ -288,7 +289,8 @@ computeWindowLayout(ModePref mode, bool duplexActive, const SetupBannerState& ba
                     bool localMonitorEnabled = false, bool wifiPaired = true, bool showWifiMismatch = false,
                     const SensorPanelConfig& sensorPanel = SensorPanelConfig{}, bool showTelemetry = false,
                     const LayoutWidthHints& widthHints = LayoutWidthHints{},
-                    NoiseSuppressionMode noiseSuppression = NoiseSuppressionMode::Off) {
+                    NoiseSuppressionMode noiseSuppression = NoiseSuppressionMode::Off,
+                    bool wifiPairingPending = false) {
     WindowLayout lo;
     lo.showTelemetry = showTelemetry;
     lo.showNoiseLevel = shouldShowNoiseLevelSlider(noiseSuppression);
@@ -305,7 +307,8 @@ computeWindowLayout(ModePref mode, bool duplexActive, const SetupBannerState& ba
     lo.showUsb = shouldShowUsbRow(mode);
     lo.showBt = shouldShowBluetoothRow(mode);
     lo.showWifi = shouldShowWifiControls(mode);
-    lo.showWifiPairedControls = lo.showWifi && wifiPaired;
+    lo.showWifiPendingPairControls = lo.showWifi && wifiPaired && wifiPairingPending;
+    lo.showWifiPairedControls = lo.showWifi && wifiPaired && !wifiPairingPending;
     lo.showWifiUnpairedControls = lo.showWifi && !wifiPaired;
     lo.showWifiMismatch = lo.showWifiPairedControls && showWifiMismatch;
     lo.showSpeaker = shouldShowSpeakerControls(mode, duplexActive);
@@ -470,6 +473,11 @@ computeWindowLayout(ModePref mode, bool duplexActive, const SetupBannerState& ba
             lo.lblWifiPair = {18, y + 4, 72, 20};
             lo.lblWifiPairStatus = {94, y + 4, 162, 20};
             lo.btnWifiRotateKey = {260, y, 100, 24};
+            lo.btnWifiUnpair = {366, y, 100, 24};
+        } else if (lo.showWifiPendingPairControls) {
+            lo.lblWifiPair = {18, y + 4, 72, 20};
+            lo.lblWifiPairStatus = {94, y + 4, 162, 20};
+            lo.btnWifiPairRefresh = {260, y, 100, 24};
             lo.btnWifiUnpair = {366, y, 100, 24};
         } else {
             lo.lblWifiPair = {18, y + 4, 96, 20};
@@ -820,14 +828,20 @@ inline bool generateRandomWifiPairingCodeDisplayWithRng(RngFn&& fillRandom, std:
 inline std::wstring formatWifiPairStatusLabel(bool wifiPaired, const std::wstring& wifiKeyIdHex,
                                               const std::wstring& pendingPairingCodeDisplay = L"",
                                               bool wifiKeySyncPending = false,
-                                              ResolvedLanguage lang = getActiveLanguage()) {
+                                              ResolvedLanguage lang = getActiveLanguage(),
+                                              bool wifiKeyPersistFailed = false) {
     if (!wifiPaired) {
         return tr(StrId::WifiPairUnpaired, lang);
+    }
+    std::wstring shortId = (wifiKeyIdHex.size() > 8) ? wifiKeyIdHex.substr(0, 8) : wifiKeyIdHex;
+    if (wifiKeyPersistFailed) {
+        return shortId.empty() ? std::wstring(tr(StrId::WifiPairPairedNotSaved, lang))
+                               : (std::wstring(tr(StrId::WifiPairPairedIdPrefix, lang)) + shortId +
+                                  tr(StrId::WifiPairPairedNotSavedSuffix, lang));
     }
     if (!pendingPairingCodeDisplay.empty()) {
         return std::wstring(tr(StrId::WifiPairCodePrefix, lang)) + pendingPairingCodeDisplay;
     }
-    std::wstring shortId = (wifiKeyIdHex.size() > 8) ? wifiKeyIdHex.substr(0, 8) : wifiKeyIdHex;
     if (wifiKeySyncPending) {
         return shortId.empty() ? std::wstring(tr(StrId::WifiPairPairedPending, lang))
                                : (std::wstring(tr(StrId::WifiPairPairedIdPrefix, lang)) + shortId +
@@ -837,8 +851,27 @@ inline std::wstring formatWifiPairStatusLabel(bool wifiPaired, const std::wstrin
                            : (std::wstring(tr(StrId::WifiPairPairedIdPrefix, lang)) + shortId + L")");
 }
 
+inline bool isWifiPairingPendingForUi(const EngineStatus& st) {
+    return st.wifiPaired && st.wifiPairingPending && !st.wifiKeyPersistFailed && !st.wifiKeyPersistInFlight;
+}
+
+inline bool shouldAllowSingleClickWifiPairingCancel(const EngineStatus& st) {
+    return isWifiPairingPendingForUi(st);
+}
+
+inline bool shouldAutoActivateWifiPairingForMode(ModePref mode) {
+    return mode == ModePref::Wifi || mode == ModePref::WifiMic;
+}
+
+inline bool shouldAutoActivateWifiPairingCode(ModePref mode, bool showWifiUnpairedControls, bool uiVisible,
+                                              bool wifiPaired, bool keyOpBusy, bool autoProvisionSuppressed,
+                                              bool hasManualEditText) {
+    return shouldAutoActivateWifiPairingForMode(mode) && showWifiUnpairedControls && uiVisible && !wifiPaired &&
+           !keyOpBusy && !autoProvisionSuppressed && !hasManualEditText;
+}
+
 inline bool shouldClearPendingWifiPairingCode(const EngineStatus& st) {
-    if (!st.wifiPaired) {
+    if (!isWifiPairingPendingForUi(st)) {
         return true;
     }
     return st.connected &&
@@ -848,7 +881,7 @@ inline bool shouldClearPendingWifiPairingCode(const EngineStatus& st) {
 inline void applyPendingWifiPairingOverlay(EngineStatus& st, ModePref mode,
                                            const std::wstring& pendingPairingCodeDisplay,
                                            ResolvedLanguage lang = getActiveLanguage()) {
-    if (st.connected || st.paused || !st.wifiPaired || pendingPairingCodeDisplay.empty()) {
+    if (st.connected || st.paused || !isWifiPairingPendingForUi(st) || pendingPairingCodeDisplay.empty()) {
         return;
     }
     if ((mode == ModePref::Wifi || mode == ModePref::WifiMic || mode == ModePref::Auto) && st.wifiError.empty()) {
@@ -1182,6 +1215,9 @@ inline std::wstring formatPlainDiagnosticError(const std::wstring& errorCode,
     if (errorCode == L"UDP_BIND_IP_INVALID") {
         return tr(StrId::ErrUdpBindIpInvalid, lang);
     }
+    if (errorCode == L"WIFI_PSK_SAVE_FAIL") {
+        return tr(StrId::ErrWifiKeySaveFail, lang);
+    }
     if (!errorCode.empty()) {
         return tr(StrId::ErrGenericAudioOrNet, lang);
     }
@@ -1200,12 +1236,16 @@ struct StatusFooterDisplay {
 };
 
 inline StatusFooterDisplay resolveStatusFooter(const EngineStatus& st, const std::wstring& validationHint,
-                                               bool validationHintActive, ResolvedLanguage lang = getActiveLanguage()) {
+                                               bool validationHintActive, ResolvedLanguage lang = getActiveLanguage(),
+                                               const std::wstring& pendingPairingCodeDisplay = L"") {
     if (validationHintActive && !validationHint.empty()) {
         return {StatusFooterTone::Warning, validationHint};
     }
     if (!st.errorCode.empty()) {
         return {StatusFooterTone::Error, formatPlainDiagnosticError(st.errorCode, lang)};
+    }
+    if (st.wifiPaired && st.wifiKeyPersistFailed) {
+        return {StatusFooterTone::Error, tr(StrId::FooterWifiKeyPersistFailed, lang)};
     }
     if (!st.wifiError.empty()) {
         const bool hasRawCode = (st.wifiError.find(L"WSA") != std::wstring::npos) ||
@@ -1216,6 +1256,10 @@ inline StatusFooterDisplay resolveStatusFooter(const EngineStatus& st, const std
             return {StatusFooterTone::Warning, tr(StrId::FooterWifiInitFailed, lang)};
         }
         return {StatusFooterTone::Warning, st.wifiError};
+    }
+    if (isWifiPairingPendingForUi(st) && !pendingPairingCodeDisplay.empty()) {
+        return {StatusFooterTone::Warning,
+                std::wstring(tr(StrId::DetailWaitingPairingCodePrefix, lang)) + pendingPairingCodeDisplay};
     }
     const LocalMonitorUiState monState = classifyLocalMonitorUiState(st.localMonitorActive, st.localMonitorSuppressed,
                                                                      st.localMonitorPlaying, st.errorCode);

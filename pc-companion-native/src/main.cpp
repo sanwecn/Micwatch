@@ -1134,6 +1134,7 @@ struct AppState {
     nomi::ModePref layoutMode = nomi::ModePref::Auto;
     bool layoutDuplexActive = false;
     bool layoutWifiPaired = false;
+    bool layoutWifiPairingPending = false;
     bool layoutWifiMismatch = false;
     bool layoutMonitorEnabled = false;
     bool layoutShowTelemetry = false;
@@ -1205,6 +1206,8 @@ struct AppState {
     int lastEdWifiPairCodeEnabled = -1;
     std::wstring lastBtnWifiRotateText;
     std::wstring lastBtnWifiUnpairText;
+    bool wifiPairingAutoProvisionSuppressed = false;
+    bool suppressWifiPairCodeEditHint = false;
     nomi::WifiKeyConfirmState wifiKeyConfirm;
 
     // Audio controls
@@ -1986,33 +1989,78 @@ void clearInFlightWifiPairingCode(AppState& app) {
 }
 
 bool isWifiKeyOpBusy(const AppState& app) {
-    return app.lastStatus.wifiKeyOp.inFlight || app.pendingWifiKeyOpRequestId != 0;
+    return app.lastStatus.wifiKeyOp.inFlight || app.pendingWifiKeyOpRequestId != 0 ||
+           app.lastStatus.wifiKeyPersistInFlight;
 }
 
 bool generateRandomWifiPairingCodeDisplay(std::wstring& outDisplay) {
     return nomi::generateRandomWifiPairingCodeDisplayWithRng(nomi::crypto_detail::fillRandomBytes, outDisplay);
 }
 
-bool ensureWifiPairingCodePopulated(AppState& app, bool forceRegenerate) {
-    if (!app.edWifiPairCode) return false;
-    if (!forceRegenerate && GetWindowTextLengthW(app.edWifiPairCode) > 0) {
-        return true;
-    }
-    std::wstring codeDisplay;
-    if (!generateRandomWifiPairingCodeDisplay(codeDisplay)) {
-        if (forceRegenerate) {
-            SetWindowTextW(app.edWifiPairCode, L"");
-        }
-        setValidationHint(app, nomi::tr(nomi::StrId::HintPairCodeGenFailed));
+void setWifiPairCodeEditTextSilently(AppState& app, const wchar_t* text) {
+    if (!app.edWifiPairCode) return;
+    app.suppressWifiPairCodeEditHint = true;
+    SetWindowTextW(app.edWifiPairCode, text ? text : L"");
+    app.suppressWifiPairCodeEditHint = false;
+}
+
+bool activateWifiPairingCode(AppState& app, std::string& normalizedDigits, uint64_t expectedGen = 0) {
+    if (isWifiKeyOpBusy(app)) {
+        nomi::crypto_detail::secureZero(normalizedDigits.data(), normalizedDigits.size());
+        normalizedDigits.clear();
         return false;
     }
-    SetWindowTextW(app.edWifiPairCode, codeDisplay.c_str());
-    nomi::crypto_detail::secureZero(codeDisplay.data(), codeDisplay.size() * sizeof(wchar_t));
+    std::wstring formattedDisplay = nomi::formatWifiPairingCodeDisplay(normalizedDigits);
+    const uint64_t reqId = app.engine.setWifiPairingCode(normalizedDigits, expectedGen);
+    nomi::crypto_detail::secureZero(normalizedDigits.data(), normalizedDigits.size());
+    normalizedDigits.clear();
+    if (reqId == 0) {
+        if (!formattedDisplay.empty()) {
+            nomi::crypto_detail::secureZero(formattedDisplay.data(), formattedDisplay.size() * sizeof(wchar_t));
+        }
+        return false;
+    }
+    app.wifiPairingAutoProvisionSuppressed = false;
+    clearInFlightWifiPairingCode(app);
+    app.inFlightWifiPairingCodeDisplay = std::move(formattedDisplay);
+    app.pendingWifiKeyOpRequestId = reqId;
+    app.wifiKeyConfirm.disarm();
     return true;
 }
 
+bool generateAndActivateWifiPairingCode(AppState& app, uint64_t expectedGen = 0) {
+    if (isWifiKeyOpBusy(app)) return false;
+    std::wstring codeDisplay;
+    if (!generateRandomWifiPairingCodeDisplay(codeDisplay)) {
+        setValidationHint(app, nomi::tr(nomi::StrId::HintPairCodeGenFailed));
+        return false;
+    }
+    std::string normalized;
+    const bool valid = nomi::normalizeWifiPairingCodeInput(codeDisplay, normalized);
+    nomi::crypto_detail::secureZero(codeDisplay.data(), codeDisplay.size() * sizeof(wchar_t));
+    if (!valid) {
+        setValidationHint(app, nomi::tr(nomi::StrId::HintPairCodeGenFailed));
+        return false;
+    }
+    setWifiPairCodeEditTextSilently(app, L"");
+    return activateWifiPairingCode(app, normalized, expectedGen);
+}
+
+void maybeAutoActivateWifiPairingCode(AppState& app, bool showWifiUnpairedControls) {
+    const bool wifiPaired = app.lastStatus.wifiPaired;
+    const bool hasManualEditText = app.edWifiPairCode && GetWindowTextLengthW(app.edWifiPairCode) > 0;
+    const bool windowVisible = app.uiVisible && (!app.hwnd || IsIconic(app.hwnd) == FALSE);
+    if (nomi::shouldAutoActivateWifiPairingCode(app.config.mode, showWifiUnpairedControls, windowVisible, wifiPaired,
+                                                isWifiKeyOpBusy(app), app.wifiPairingAutoProvisionSuppressed,
+                                                hasManualEditText)) {
+        generateAndActivateWifiPairingCode(app, /*expectedGen=*/0);
+    } else if (wifiPaired && hasManualEditText) {
+        setWifiPairCodeEditTextSilently(app, L"");
+    }
+}
+
 void applyWifiPairingCodeFromUi(AppState& app) {
-    if (!app.edWifiPairCode || isWifiKeyOpBusy(app)) return;
+    if (!app.edWifiPairCode || isWifiKeyOpBusy(app) || app.lastStatus.wifiPaired) return;
     wchar_t codeBuf[64]{};
     GetWindowTextW(app.edWifiPairCode, codeBuf, static_cast<int>(std::size(codeBuf)));
 
@@ -2025,20 +2073,7 @@ void applyWifiPairingCodeFromUi(AppState& app) {
         return;
     }
 
-    std::wstring formattedDisplay = nomi::formatWifiPairingCodeDisplay(normalized);
-    const uint64_t reqId = app.engine.setWifiPairingCode(normalized);
-    nomi::crypto_detail::secureZero(normalized.data(), normalized.size());
-    if (reqId == 0) {
-        if (!formattedDisplay.empty()) {
-            nomi::crypto_detail::secureZero(formattedDisplay.data(), formattedDisplay.size() * sizeof(wchar_t));
-        }
-        return;
-    }
-
-    clearInFlightWifiPairingCode(app);
-    app.inFlightWifiPairingCodeDisplay = std::move(formattedDisplay);
-    app.pendingWifiKeyOpRequestId = reqId;
-    app.wifiKeyConfirm.disarm();
+    (void)activateWifiPairingCode(app, normalized, /*expectedGen=*/0);
 }
 
 void syncNoiseLevelControl(AppState& app) {
@@ -2472,11 +2507,13 @@ void applyAdaptiveLayout(AppState& app, bool force = false, const RECT* dpiSugge
         nextBanner.needWatchApp && (app.lastStatus.watchAppInstalling != app.lastBannerWatchAppInstalling ||
                                     app.lastStatus.watchAppInstallError != app.lastBannerWatchAppError);
 
+    const bool wifiPairingPending = nomi::isWifiPairingPendingForUi(app.lastStatus);
     if (!force && app.layoutInitialized && !dpiChanged && !langChanged && app.layoutMode == app.config.mode &&
         app.layoutDuplexActive == duplex && app.layoutMonitorEnabled == monitorEnabled &&
-        app.layoutWifiPaired == wifiPaired && app.layoutWifiMismatch == wifiMismatch &&
-        app.layoutShowTelemetry == app.showDevTelemetry && app.layoutNoiseSuppression == app.config.noiseSuppression &&
-        app.layoutSensorPanel == sensorCfg && app.bannerState == nextBanner) {
+        app.layoutWifiPaired == wifiPaired && app.layoutWifiPairingPending == wifiPairingPending &&
+        app.layoutWifiMismatch == wifiMismatch && app.layoutShowTelemetry == app.showDevTelemetry &&
+        app.layoutNoiseSuppression == app.config.noiseSuppression && app.layoutSensorPanel == sensorCfg &&
+        app.bannerState == nextBanner) {
         if ((usbPresentChanged || watchAppBannerTextChanged) && app.uiVisible && !IsIconic(app.hwnd)) {
             app.lastBannerUsbPresent = app.lastStatus.usbHardwarePresent;
             app.lastBannerWatchAppInstalling = app.lastStatus.watchAppInstalling;
@@ -2489,15 +2526,16 @@ void applyAdaptiveLayout(AppState& app, bool force = false, const RECT* dpiSugge
         return;
     }
 
-    const nomi::WindowLayout layout =
-        nomi::computeWindowLayout(app.config.mode, duplex, nextBanner, monitorEnabled, wifiPaired, wifiMismatch,
-                                  sensorCfg, app.showDevTelemetry, app.layoutWidthHints, app.config.noiseSuppression);
+    const nomi::WindowLayout layout = nomi::computeWindowLayout(
+        app.config.mode, duplex, nextBanner, monitorEnabled, wifiPaired, wifiMismatch, sensorCfg, app.showDevTelemetry,
+        app.layoutWidthHints, app.config.noiseSuppression, wifiPairingPending);
     app.layoutInitialized = true;
     app.layoutDpi = app.dpi;
     app.layoutLanguage = activeLang;
     app.layoutMode = app.config.mode;
     app.layoutDuplexActive = duplex;
     app.layoutWifiPaired = wifiPaired;
+    app.layoutWifiPairingPending = wifiPairingPending;
     app.layoutWifiMismatch = wifiMismatch;
     app.layoutMonitorEnabled = monitorEnabled;
     app.layoutShowTelemetry = app.showDevTelemetry;
@@ -2569,16 +2607,20 @@ void applyAdaptiveLayout(AppState& app, bool force = false, const RECT* dpiSugge
                             isWindowOrChildFocused(app.cbWifiBind, focused);
         }
         if (!layout.showWifiPairedControls) {
-            hidingFocused = hidingFocused || isWindowOrChildFocused(app.btnWifiRotateKey, focused) ||
-                            isWindowOrChildFocused(app.btnWifiUnpair, focused);
+            hidingFocused = hidingFocused || isWindowOrChildFocused(app.btnWifiRotateKey, focused);
+        }
+        if (!layout.showWifiPairedControls && !layout.showWifiPendingPairControls) {
+            hidingFocused = hidingFocused || isWindowOrChildFocused(app.btnWifiUnpair, focused);
         }
         if (!layout.showWifiMismatch) {
             hidingFocused = hidingFocused || isWindowOrChildFocused(app.btnWifiMismatchUsb, focused);
         }
         if (!layout.showWifiUnpairedControls) {
             hidingFocused = hidingFocused || isWindowOrChildFocused(app.edWifiPairCode, focused) ||
-                            isWindowOrChildFocused(app.btnWifiPairRefresh, focused) ||
                             isWindowOrChildFocused(app.btnWifiPairConfirm, focused);
+        }
+        if (!layout.showWifiUnpairedControls && !layout.showWifiPendingPairControls) {
+            hidingFocused = hidingFocused || isWindowOrChildFocused(app.btnWifiPairRefresh, focused);
         }
         if (!layout.showLoopDevice) {
             hidingFocused = hidingFocused || isWindowOrChildFocused(app.cbLoop, focused) ||
@@ -2673,18 +2715,16 @@ void applyAdaptiveLayout(AppState& app, bool force = false, const RECT* dpiSugge
     place(app.lblWifiBind, layout.lblWifiBind, layout.showWifi);
     place(app.cbWifiBind, layout.cbWifiBind, layout.showWifi);
     place(app.lblWifiPair, layout.lblWifiPair, layout.showWifi);
-    place(app.lblWifiPairStatus, layout.lblWifiPairStatus, layout.showWifiPairedControls);
+    const bool showPairStatusRow = layout.showWifiPairedControls || layout.showWifiPendingPairControls;
+    place(app.lblWifiPairStatus, layout.lblWifiPairStatus, showPairStatusRow);
     place(app.btnWifiRotateKey, layout.btnWifiRotateKey, layout.showWifiPairedControls);
-    place(app.btnWifiUnpair, layout.btnWifiUnpair, layout.showWifiPairedControls);
+    place(app.btnWifiUnpair, layout.btnWifiUnpair, showPairStatusRow);
     place(app.btnWifiMismatchUsb, layout.btnWifiMismatchUsb, layout.showWifiMismatch);
     place(app.edWifiPairCode, layout.edWifiPairCode, layout.showWifiUnpairedControls);
-    place(app.btnWifiPairRefresh, layout.btnWifiPairRefresh, layout.showWifiUnpairedControls);
+    place(app.btnWifiPairRefresh, layout.btnWifiPairRefresh,
+          layout.showWifiUnpairedControls || layout.showWifiPendingPairControls);
     place(app.btnWifiPairConfirm, layout.btnWifiPairConfirm, layout.showWifiUnpairedControls);
-    if (layout.showWifiUnpairedControls) {
-        ensureWifiPairingCodePopulated(app, false);
-    } else if (wifiPaired && app.edWifiPairCode && GetWindowTextLengthW(app.edWifiPairCode) > 0) {
-        SetWindowTextW(app.edWifiPairCode, L"");
-    }
+    maybeAutoActivateWifiPairingCode(app, layout.showWifiUnpairedControls);
 
     place(app.lblAudioTitle, layout.lblAudioTitle, true);
     place(app.lblOut, layout.lblOut, true);
@@ -2759,7 +2799,9 @@ void applyAdaptiveLayout(AppState& app, bool force = false, const RECT* dpiSugge
 void syncWifiKeyActionButtons(AppState& app, ULONGLONG nowMs) {
     app.wifiKeyConfirm.expireIfNeeded(nowMs);
     if (app.btnWifiRotateKey) {
-        std::wstring want = app.wifiKeyConfirm.buttonLabel(nomi::WifiKeyConfirmAction::RotateKey, nowMs);
+        std::wstring want = (app.lastStatus.wifiPaired && app.lastStatus.wifiKeyPersistFailed)
+                                ? std::wstring(nomi::tr(nomi::StrId::BtnWifiRetrySave))
+                                : app.wifiKeyConfirm.buttonLabel(nomi::WifiKeyConfirmAction::RotateKey, nowMs);
         if (app.lastBtnWifiRotateText != want) {
             app.lastBtnWifiRotateText = want;
             SetWindowTextW(app.btnWifiRotateKey, want.c_str());
@@ -2767,7 +2809,9 @@ void syncWifiKeyActionButtons(AppState& app, ULONGLONG nowMs) {
         }
     }
     if (app.btnWifiUnpair) {
-        std::wstring want = app.wifiKeyConfirm.buttonLabel(nomi::WifiKeyConfirmAction::Unpair, nowMs);
+        const bool isPendingPair = nomi::shouldAllowSingleClickWifiPairingCancel(app.lastStatus);
+        std::wstring want = isPendingPair ? std::wstring(nomi::tr(nomi::StrId::BtnWifiPairCancel))
+                                          : app.wifiKeyConfirm.buttonLabel(nomi::WifiKeyConfirmAction::Unpair, nowMs);
         if (app.lastBtnWifiUnpairText != want) {
             app.lastBtnWifiUnpairText = want;
             SetWindowTextW(app.btnWifiUnpair, want.c_str());
@@ -2814,18 +2858,21 @@ void syncUiFromStatus(AppState& app, bool invalidateIfVisible) {
         case nomi::WifiKeyOpKind::SetPairingCode:
             if (st.wifiKeyOp.completedSuccess) {
                 clearPendingWifiPairingCode(app);
-                app.pendingWifiPairingCodeDisplay = std::move(app.inFlightWifiPairingCodeDisplay);
+                if (nomi::isWifiPairingPendingForUi(st)) {
+                    app.pendingWifiPairingCodeDisplay = std::move(app.inFlightWifiPairingCodeDisplay);
+                }
                 clearInFlightWifiPairingCode(app);
                 if (app.edWifiPairCode) {
-                    SetWindowTextW(app.edWifiPairCode, L"");
+                    setWifiPairCodeEditTextSilently(app, L"");
                 }
-                setValidationHint(app, std::wstring(nomi::tr(nomi::StrId::DetailWaitingPairingCodePrefix)) +
-                                           app.pendingWifiPairingCodeDisplay);
+                setValidationHint(app, L"");
             } else {
                 clearInFlightWifiPairingCode(app);
-                setValidationHint(app, nomi::tr(nomi::StrId::HintPairDeriveFailed));
-                if (app.edWifiPairCode && IsWindowVisible(app.edWifiPairCode)) {
-                    SetFocus(app.edWifiPairCode);
+                if (!st.wifiPaired) {
+                    setValidationHint(app, nomi::tr(nomi::StrId::HintPairDeriveFailed));
+                    if (app.edWifiPairCode && IsWindowVisible(app.edWifiPairCode)) {
+                        SetFocus(app.edWifiPairCode);
+                    }
                 }
             }
             break;
@@ -2841,6 +2888,21 @@ void syncUiFromStatus(AppState& app, bool invalidateIfVisible) {
         case nomi::WifiKeyOpKind::Unpair:
             clearInFlightWifiPairingCode(app);
             setValidationHint(app, nomi::tr(nomi::StrId::HintUnpairedCleared));
+            break;
+        case nomi::WifiKeyOpKind::CancelPendingPairing:
+            clearInFlightWifiPairingCode(app);
+            if (st.wifiKeyOp.completedSuccess) {
+                setValidationHint(app, nomi::tr(nomi::StrId::HintUnpairedCleared));
+            } else if (st.wifiPaired) {
+                app.wifiPairingAutoProvisionSuppressed = false;
+            }
+            break;
+        case nomi::WifiKeyOpKind::PersistKey:
+            if (st.wifiKeyOp.completedSuccess) {
+                setValidationHint(app, nomi::tr(nomi::StrId::HintWifiKeySaveSucceeded));
+            } else {
+                setValidationHint(app, nomi::tr(nomi::StrId::HintWifiKeySaveFailed));
+            }
             break;
         case nomi::WifiKeyOpKind::None:
             break;
@@ -2889,15 +2951,17 @@ void syncUiFromStatus(AppState& app, bool invalidateIfVisible) {
     }
 
     // Wi-Fi pairing status & rotate/unpair/pair button enabled state
-    const bool keyOpBusy = st.wifiKeyOp.inFlight || (app.pendingWifiKeyOpRequestId != 0);
+    const bool keyOpBusy = st.wifiKeyOp.inFlight || (app.pendingWifiKeyOpRequestId != 0) || st.wifiKeyPersistInFlight;
     if (!st.wifiPaired || keyOpBusy) {
         app.wifiKeyConfirm.disarm();
     }
     if (app.lblWifiPairStatus) {
-        std::wstring pairText = nomi::formatWifiPairStatusLabel(
-            st.wifiPaired, st.wifiKeyIdHex, app.pendingWifiPairingCodeDisplay, st.wifiKeySyncPending);
+        std::wstring pairText =
+            nomi::formatWifiPairStatusLabel(st.wifiPaired, st.wifiKeyIdHex, app.pendingWifiPairingCodeDisplay,
+                                            st.wifiKeySyncPending, nomi::getActiveLanguage(), st.wifiKeyPersistFailed);
         const bool pendingHighlight =
-            st.wifiPaired && st.wifiKeySyncPending && app.pendingWifiPairingCodeDisplay.empty();
+            st.wifiPaired &&
+            (st.wifiKeyPersistFailed || (st.wifiKeySyncPending && app.pendingWifiPairingCodeDisplay.empty()));
         const bool highlightChanged = (app.lastWifiPairPendingHighlight != pendingHighlight);
         app.lastWifiPairPendingHighlight = pendingHighlight;
         if (app.lastWifiPairStatusText != pairText) {
@@ -3249,6 +3313,9 @@ void setModeFromUi(AppState& app, nomi::ModePref mode, bool updateRadios) {
         SendMessageW(app.rbBt, BM_SETCHECK, (mode == nomi::ModePref::Bluetooth) ? BST_CHECKED : BST_UNCHECKED, 0);
     }
     app.config.mode = mode;
+    if (!nomi::shouldAutoActivateWifiPairingForMode(mode)) {
+        app.wifiPairingAutoProvisionSuppressed = false;
+    }
     app.engine.setMode(mode);
     saveConfig(app);
     syncUiFromStatus(app, true);
@@ -3301,6 +3368,7 @@ void restoreFromTray(AppState& app) {
     app.uiVisible = true;
     ShowWindow(app.hwnd, SW_RESTORE);
     SetForegroundWindow(app.hwnd);
+    maybeAutoActivateWifiPairingCode(app, app.currentLayout.showWifiUnpairedControls);
     applyUiTimerAction(app, action);
     syncSensorLiveStreamState(app);
     populateDeviceCombos(app, false);
@@ -4161,7 +4229,8 @@ void drawStatusHeader(HDC hdc, const RECT& rc, const RECT& rcPaint, AppState& ap
     int footY = showSpeakerMeter ? 123 : 104;
     RECT rFoot{scaleDpi(132, dpi), scaleDpi(footY, dpi), w - scaleDpi(26, dpi), scaleDpi(footY + 17, dpi)};
     bool showValidationHint = !app.validationHint.empty() && GetTickCount64() < app.validationHintUntilMs;
-    const nomi::StatusFooterDisplay footer = nomi::resolveStatusFooter(st, app.validationHint, showValidationHint);
+    const nomi::StatusFooterDisplay footer = nomi::resolveStatusFooter(
+        st, app.validationHint, showValidationHint, nomi::getActiveLanguage(), app.pendingWifiPairingCodeDisplay);
 
     COLORREF footerColor = static_cast<COLORREF>(theme.subText);
     if (footer.tone == nomi::StatusFooterTone::Error) {
@@ -6072,6 +6141,15 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
         case ID_BTN_WIFI_ROTATE_KEY:
             if (code == BN_CLICKED && app->lastStatus.wifiPaired && !isWifiKeyOpBusy(*app)) {
+                if (app->lastStatus.wifiKeyPersistFailed) {
+                    app->wifiKeyConfirm.disarm();
+                    const uint64_t reqId = app->engine.retryPersistWifiKey();
+                    if (reqId != 0) {
+                        app->pendingWifiKeyOpRequestId = reqId;
+                    }
+                    syncUiFromStatus(*app, true);
+                    break;
+                }
                 const ULONGLONG nowMs = GetTickCount64();
                 if (!app->wifiKeyConfirm.onActionClicked(nomi::WifiKeyConfirmAction::RotateKey, nowMs)) {
                     const bool usbConnected = (app->lastStatus.activeTransport == nomi::ActiveTransport::Usb);
@@ -6092,13 +6170,26 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
         case ID_BTN_WIFI_UNPAIR:
             if (code == BN_CLICKED && app->lastStatus.wifiPaired && !isWifiKeyOpBusy(*app)) {
+                const bool isPendingPair = nomi::shouldAllowSingleClickWifiPairingCancel(app->lastStatus);
                 const ULONGLONG nowMs = GetTickCount64();
-                if (!app->wifiKeyConfirm.onActionClicked(nomi::WifiKeyConfirmAction::Unpair, nowMs)) {
+                if (isPendingPair) {
+                    app->wifiPairingAutoProvisionSuppressed = true;
+                    app->wifiKeyConfirm.disarm();
+                    clearPendingWifiPairingCode(*app);
+                    clearInFlightWifiPairingCode(*app);
+                    const uint64_t reqId = app->engine.cancelPendingWifiPairing(app->lastStatus.wifiPskGeneration);
+                    if (reqId != 0) {
+                        app->pendingWifiKeyOpRequestId = reqId;
+                    }
+                    syncUiFromStatus(*app, true);
+                } else if (!app->wifiKeyConfirm.onActionClicked(nomi::WifiKeyConfirmAction::Unpair, nowMs)) {
                     const bool usbConnected = (app->lastStatus.activeTransport == nomi::ActiveTransport::Usb);
                     setValidationHint(*app, nomi::tr(usbConnected ? nomi::StrId::HintConfirmUnpairUsb
                                                                   : nomi::StrId::HintConfirmUnpairNoUsb));
                     syncWifiKeyActionButtons(*app, nowMs);
                 } else {
+                    app->wifiPairingAutoProvisionSuppressed = true;
+                    app->wifiKeyConfirm.disarm();
                     clearPendingWifiPairingCode(*app);
                     clearInFlightWifiPairingCode(*app);
                     const uint64_t reqId = app->engine.unpairWifi();
@@ -6119,14 +6210,29 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             }
             break;
 
+        case ID_EDIT_WIFI_PAIR_CODE:
+            if (code == EN_CHANGE && !app->suppressWifiPairCodeEditHint && !app->lastStatus.wifiPaired) {
+                if (app->edWifiPairCode && GetWindowTextLengthW(app->edWifiPairCode) > 0) {
+                    app->wifiPairingAutoProvisionSuppressed = true;
+                    setValidationHint(*app, nomi::tr(nomi::StrId::HintPairCodeEditingNotActive));
+                } else if (app->validationHint == nomi::tr(nomi::StrId::HintPairCodeEditingNotActive)) {
+                    setValidationHint(*app, L"");
+                }
+            }
+            break;
+
         case ID_BTN_WIFI_PAIR_REFRESH:
             if (code == BN_CLICKED && !isWifiKeyOpBusy(*app)) {
-                if (ensureWifiPairingCodePopulated(*app, true)) {
-                    setValidationHint(*app, L"");
-                    if (app->edWifiPairCode) {
-                        SetFocus(app->edWifiPairCode);
-                        SendMessageW(app->edWifiPairCode, EM_SETSEL, 0, -1);
+                if (app->lastStatus.wifiPaired) {
+                    if (nomi::isWifiPairingPendingForUi(app->lastStatus) && app->lastStatus.wifiPskGeneration != 0) {
+                        if (generateAndActivateWifiPairingCode(*app, app->lastStatus.wifiPskGeneration)) {
+                            syncUiFromStatus(*app, true);
+                        }
+                    } else {
+                        syncUiFromStatus(*app, true);
                     }
+                } else if (generateAndActivateWifiPairingCode(*app, /*expectedGen=*/0)) {
+                    syncUiFromStatus(*app, true);
                 }
             }
             break;
@@ -6307,12 +6413,8 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             break;
 
         case ID_BTN_SETUP_WIFI:
+            app->wifiPairingAutoProvisionSuppressed = false;
             setModeFromUi(*app, nomi::ModePref::Wifi, true);
-            if (!app->lastStatus.wifiPaired && app->edWifiPairCode) {
-                ensureWifiPairingCodePopulated(*app, false);
-                SetFocus(app->edWifiPairCode);
-                SendMessageW(app->edWifiPairCode, EM_SETSEL, 0, -1);
-            }
             break;
 
         case ID_BTN_SETUP_INSTALL_APK: {
@@ -6955,6 +7057,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow) 
     copyWideTrunc(app.nid.szTip, app.trayTooltip.c_str());
     app.trayAdded = (Shell_NotifyIconW(NIM_ADD, &app.nid) == TRUE);
 
+    app.uiVisible = !startMinimized;
     syncUiFromStatus(app, false);
     applyAdaptiveLayout(app, true, nullptr, /*centerInWorkArea=*/true);
 

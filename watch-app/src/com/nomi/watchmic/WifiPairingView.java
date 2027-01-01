@@ -47,10 +47,17 @@ public final class WifiPairingView extends WatchOverlayView {
     private final TextView[] focusTargets = new TextView[FOCUS_COUNT];
     private final View[] focusRows = new View[FOCUS_COUNT];
 
+    private enum BusyPhase {
+        NONE,
+        DERIVING,
+        VERIFYING
+    }
+
     private final char[] digits = new char[CODE_LENGTH];
     private int digitCount = 0;
     private int focusedIndex = FOCUS_KEY_1;
     private boolean busy = false;
+    private BusyPhase busyPhase = BusyPhase.NONE;
     private boolean showingError = false;
     private Listener listener;
 
@@ -192,6 +199,7 @@ public final class WifiPairingView extends WatchOverlayView {
     public void reset() {
         clearDigits();
         busy = false;
+        busyPhase = BusyPhase.NONE;
         showingError = false;
         int prev = focusedIndex;
         focusedIndex = FOCUS_KEY_1;
@@ -214,7 +222,9 @@ public final class WifiPairingView extends WatchOverlayView {
             focusTargets[FOCUS_BTN_BACK].setText(WatchStrings.pairingBtnBack());
         }
         if (busy) {
-            setHint(WatchStrings.pairingHintDeriving(), false);
+            setHint(busyPhase == BusyPhase.VERIFYING
+                    ? WatchStrings.pairingHintVerifying()
+                    : WatchStrings.pairingHintDeriving(), false);
         } else if (!showingError) {
             setHint(WatchStrings.pairingHintDefault(), false);
         }
@@ -229,12 +239,26 @@ public final class WifiPairingView extends WatchOverlayView {
     public void setBusy(boolean busy) {
         this.busy = busy;
         if (busy) {
+            this.busyPhase = BusyPhase.DERIVING;
             setHint(WatchStrings.pairingHintDeriving(), false);
+        } else {
+            this.busyPhase = BusyPhase.NONE;
         }
+    }
+
+    public void setVerifying() {
+        this.busy = true;
+        this.busyPhase = BusyPhase.VERIFYING;
+        setHint(WatchStrings.pairingHintVerifying(), false);
+    }
+
+    public boolean isBusy() {
+        return busy;
     }
 
     public void showValidationError(String message) {
         busy = false;
+        busyPhase = BusyPhase.NONE;
         setHint(message != null ? message : WatchStrings.pairingErrSixDigits(), true);
     }
 
@@ -281,6 +305,20 @@ public final class WifiPairingView extends WatchOverlayView {
     }
 
     private void handleAction(int index) {
+        if (index == FOCUS_BTN_USB) {
+            clearDigits();
+            if (listener != null) {
+                listener.onSwitchToUsb();
+            }
+            return;
+        }
+        if (index == FOCUS_BTN_BACK) {
+            clearDigits();
+            if (listener != null) {
+                listener.onCancel();
+            }
+            return;
+        }
         if (busy) return;
         if (index >= 0 && index <= 8) {
             appendDigit((char) ('1' + index));
@@ -290,16 +328,6 @@ public final class WifiPairingView extends WatchOverlayView {
             deleteLastDigit();
         } else if (index == FOCUS_KEY_CONFIRM) {
             submitCode();
-        } else if (index == FOCUS_BTN_USB) {
-            clearDigits();
-            if (listener != null) {
-                listener.onSwitchToUsb();
-            }
-        } else if (index == FOCUS_BTN_BACK) {
-            clearDigits();
-            if (listener != null) {
-                listener.onCancel();
-            }
         }
     }
 
