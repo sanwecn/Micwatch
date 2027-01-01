@@ -1725,6 +1725,176 @@ void testTieredFeedbackDismissDefaultMicVbRepairAndHotkeyWarningLayout() {
     std::printf("[PASS] Tiered feedback, dismissDefaultMicHint footer sync, VB-Cable error map & hotkey warn layout\n");
 }
 
+void testWifiKeyConfirmFeedbackLifecycle() {
+    using nomi::ResolvedLanguage;
+    using nomi::StatusFeedbackState;
+    using nomi::StatusFooterTone;
+    using nomi::WifiKeyConfirmAction;
+    using nomi::WifiKeyConfirmState;
+
+    nomi::EngineStatus diagSt;
+    diagSt.vbcableFound = true;
+    diagSt.outputIsVbCable = true;
+    diagSt.vbCableHealth.status = nomi::VbCableHealthStatus::Healthy;
+    diagSt.errorCode = L"UDP_BIND_FAIL";
+
+    for (ResolvedLanguage lang : {ResolvedLanguage::English, ResolvedLanguage::Chinese}) {
+        const std::wstring expectedDiag = nomi::tr(nomi::StrId::ErrUdpBindFail, lang);
+
+        struct ConfirmCase {
+            WifiKeyConfirmAction action;
+            nomi::StrId idleLabelId;
+            nomi::StrId armedLabelId;
+            nomi::StrId hintId;
+        };
+        const ConfirmCase cases[] = {
+            {WifiKeyConfirmAction::RotateKey, nomi::StrId::BtnWifiRotateKey, nomi::StrId::BtnWifiConfirmRotate,
+             nomi::StrId::HintConfirmRotateUsb},
+            {WifiKeyConfirmAction::RotateKey, nomi::StrId::BtnWifiRotateKey, nomi::StrId::BtnWifiConfirmRotate,
+             nomi::StrId::HintConfirmRotateNoUsb},
+            {WifiKeyConfirmAction::Unpair, nomi::StrId::BtnWifiUnpair, nomi::StrId::BtnWifiConfirmUnpair,
+             nomi::StrId::HintConfirmUnpairUsb},
+            {WifiKeyConfirmAction::Unpair, nomi::StrId::BtnWifiUnpair, nomi::StrId::BtnWifiConfirmUnpair,
+             nomi::StrId::HintConfirmUnpairNoUsb},
+        };
+
+        for (const auto& c : cases) {
+            // 1. Boundary transitions at +4999 ms, +5000 ms, +5001 ms: button and footer stay synchronized
+            {
+                WifiKeyConfirmState confirm;
+                StatusFeedbackState feedback;
+                const uint64_t t0 = 10000ULL;
+                const std::wstring confirmHint = nomi::tr(c.hintId, lang);
+                const std::wstring idleBtn = nomi::tr(c.idleLabelId, lang);
+                const std::wstring armed1sBtn = std::wstring(nomi::tr(c.armedLabelId, lang)) + L" (1s)";
+
+                assert(!confirm.onActionClicked(c.action, t0));
+                feedback.setPersistent(confirmHint, StatusFooterTone::Warning);
+
+                // 4999 ms: still armed (1s left) and footer shows confirm hint
+                assert(!nomi::expireWifiKeyConfirmAndSyncFeedback(confirm, feedback, t0 + 4999ULL, lang));
+                assert(confirm.isArmed(c.action, t0 + 4999ULL));
+                assert(confirm.buttonLabel(c.action, t0 + 4999ULL, lang) == armed1sBtn);
+                assert(feedback.isActive(t0 + 4999ULL));
+                const auto foot4999 = nomi::resolveStatusFooter(diagSt, feedback.text, feedback.isActive(t0 + 4999ULL),
+                                                                lang, L"", false, feedback.tone);
+                assert(foot4999.tone == StatusFooterTone::Warning);
+                assert(foot4999.text == confirmHint);
+
+                // 5000 ms: expireIfNeeded() returns true -> button reverts and confirm hint clears, revealing diag
+                assert(nomi::expireWifiKeyConfirmAndSyncFeedback(confirm, feedback, t0 + 5000ULL, lang));
+                assert(!confirm.isAnyArmed(t0 + 5000ULL));
+                assert(confirm.buttonLabel(c.action, t0 + 5000ULL, lang) == idleBtn);
+                assert(!feedback.isActive(t0 + 5000ULL));
+                assert(feedback.text.empty());
+                const auto foot5000 = nomi::resolveStatusFooter(diagSt, feedback.text, feedback.isActive(t0 + 5000ULL),
+                                                                lang, L"", false, feedback.tone);
+                assert(foot5000.tone == StatusFooterTone::Error);
+                assert(foot5000.text == expectedDiag);
+
+                // 5001 ms: remains disarmed, button idle, and underlying diagnostic remains visible
+                assert(!nomi::expireWifiKeyConfirmAndSyncFeedback(confirm, feedback, t0 + 5001ULL, lang));
+                assert(!confirm.isAnyArmed(t0 + 5001ULL));
+                assert(confirm.buttonLabel(c.action, t0 + 5001ULL, lang) == idleBtn);
+                assert(!feedback.isActive(t0 + 5001ULL));
+                const auto foot5001 = nomi::resolveStatusFooter(diagSt, feedback.text, feedback.isActive(t0 + 5001ULL),
+                                                                lang, L"", false, feedback.tone);
+                assert(foot5001.tone == StatusFooterTone::Error);
+                assert(foot5001.text == expectedDiag);
+            }
+
+            // 2. Active cancel / disarm before expiry clears that action's confirm hint immediately
+            {
+                WifiKeyConfirmState confirm;
+                StatusFeedbackState feedback;
+                const uint64_t t0 = 20000ULL;
+                assert(!confirm.onActionClicked(c.action, t0));
+                feedback.setPersistent(nomi::tr(c.hintId, lang), StatusFooterTone::Warning);
+
+                assert(nomi::disarmWifiKeyConfirmAndSyncFeedback(confirm, feedback, lang));
+                assert(!confirm.isAnyArmed(t0 + 1000ULL));
+                assert(confirm.buttonLabel(c.action, t0 + 1000ULL, lang) == nomi::tr(c.idleLabelId, lang));
+                assert(!feedback.isActive(t0 + 1000ULL));
+                const auto footAfterDisarm = nomi::resolveStatusFooter(
+                    diagSt, feedback.text, feedback.isActive(t0 + 1000ULL), lang, L"", false, feedback.tone);
+                assert(footAfterDisarm.tone == StatusFooterTone::Error);
+                assert(footAfterDisarm.text == expectedDiag);
+            }
+
+            // 3. Second-click confirmation clears that action's confirm hint without touching other messages
+            {
+                WifiKeyConfirmState confirm;
+                StatusFeedbackState feedback;
+                const uint64_t t0 = 25000ULL;
+                assert(!confirm.onActionClicked(c.action, t0));
+                feedback.setPersistent(nomi::tr(c.hintId, lang), StatusFooterTone::Warning);
+                assert(confirm.onActionClicked(c.action, t0 + 1500ULL));
+                assert(nomi::clearWifiKeyConfirmFeedback(feedback, c.action, lang));
+                assert(!feedback.isActive(t0 + 1500ULL));
+            }
+
+            // 4. Replaced by a new error from another source: expiry at 5000 ms preserves the new error
+            {
+                WifiKeyConfirmState confirm;
+                StatusFeedbackState feedback;
+                const uint64_t t0 = 30000ULL;
+                const std::wstring otherError = nomi::formatVbCableRepairErrorHint(0x80070005u, lang);
+
+                assert(!confirm.onActionClicked(c.action, t0));
+                feedback.setPersistent(nomi::tr(c.hintId, lang), StatusFooterTone::Warning);
+                feedback.setPersistent(otherError, StatusFooterTone::Error);
+
+                // 4999 ms: button still armed, footer shows new error
+                assert(!nomi::expireWifiKeyConfirmAndSyncFeedback(confirm, feedback, t0 + 4999ULL, lang));
+                assert(confirm.isArmed(c.action, t0 + 4999ULL));
+                assert(feedback.text == otherError);
+
+                // 5000 ms: confirm disarms and button reverts, but new error from another source is preserved
+                assert(!nomi::expireWifiKeyConfirmAndSyncFeedback(confirm, feedback, t0 + 5000ULL, lang));
+                assert(!confirm.isAnyArmed(t0 + 5000ULL));
+                assert(confirm.buttonLabel(c.action, t0 + 5000ULL, lang) == nomi::tr(c.idleLabelId, lang));
+                assert(feedback.isActive(t0 + 5000ULL));
+                const auto foot5000 = nomi::resolveStatusFooter(diagSt, feedback.text, feedback.isActive(t0 + 5000ULL),
+                                                                lang, L"", false, feedback.tone);
+                assert(foot5000.tone == StatusFooterTone::Error);
+                assert(foot5000.text == otherError);
+
+                // 5001 ms: new error remains preserved
+                assert(!nomi::expireWifiKeyConfirmAndSyncFeedback(confirm, feedback, t0 + 5001ULL, lang));
+                assert(feedback.isActive(t0 + 5001ULL));
+                const auto foot5001 = nomi::resolveStatusFooter(diagSt, feedback.text, feedback.isActive(t0 + 5001ULL),
+                                                                lang, L"", false, feedback.tone);
+                assert(foot5001.tone == StatusFooterTone::Error);
+                assert(foot5001.text == otherError);
+            }
+
+            // 5. Replaced by a new error from another source: active disarm preserves the new error
+            {
+                WifiKeyConfirmState confirm;
+                StatusFeedbackState feedback;
+                const uint64_t t0 = 40000ULL;
+                const std::wstring otherError = nomi::tr(nomi::StrId::HintInvalidPort, lang);
+
+                assert(!confirm.onActionClicked(c.action, t0));
+                feedback.setPersistent(nomi::tr(c.hintId, lang), StatusFooterTone::Warning);
+                feedback.setPersistent(otherError, StatusFooterTone::Warning);
+
+                assert(!nomi::disarmWifiKeyConfirmAndSyncFeedback(confirm, feedback, lang));
+                assert(!confirm.isAnyArmed(t0 + 500ULL));
+                assert(confirm.buttonLabel(c.action, t0 + 500ULL, lang) == nomi::tr(c.idleLabelId, lang));
+                assert(feedback.isActive(t0 + 500ULL));
+                const auto footAfterDisarm = nomi::resolveStatusFooter(
+                    diagSt, feedback.text, feedback.isActive(t0 + 500ULL), lang, L"", false, feedback.tone);
+                assert(footAfterDisarm.tone == StatusFooterTone::Warning);
+                assert(footAfterDisarm.text == otherError);
+            }
+        }
+    }
+
+    std::printf(
+        "[PASS] Wi-Fi key confirm expiry (4999/5000/5001 ms), active disarm & error-replacement preservation\n");
+}
+
 } // namespace
 
 int main() {
@@ -1745,6 +1915,7 @@ int main() {
     testNoiseLevelSliderConditionalLayout();
     testPendingWifiPairingLayoutAutoActivationAndI18n();
     testTieredFeedbackDismissDefaultMicVbRepairAndHotkeyWarningLayout();
+    testWifiKeyConfirmFeedbackLifecycle();
     std::printf("ALL ADAPTIVE LAYOUT TESTS PASSED\n");
     return 0;
 }

@@ -1153,6 +1153,8 @@ public:
         return false;
     }
 
+    WifiKeyConfirmAction armedAction() const { return armedAction_; }
+
     void disarm() {
         armedAction_ = WifiKeyConfirmAction::None;
         expireMs_ = 0;
@@ -1298,6 +1300,42 @@ struct StatusFeedbackState {
         return nowMs < expireMs;
     }
 };
+
+inline bool isWifiKeyConfirmFeedback(const std::wstring& text, WifiKeyConfirmAction action,
+                                     ResolvedLanguage lang = getActiveLanguage()) {
+    if (action == WifiKeyConfirmAction::RotateKey) {
+        return text == tr(StrId::HintConfirmRotateUsb, lang) || text == tr(StrId::HintConfirmRotateNoUsb, lang);
+    }
+    if (action == WifiKeyConfirmAction::Unpair) {
+        return text == tr(StrId::HintConfirmUnpairUsb, lang) || text == tr(StrId::HintConfirmUnpairNoUsb, lang);
+    }
+    return false;
+}
+
+inline bool clearWifiKeyConfirmFeedback(StatusFeedbackState& feedback, WifiKeyConfirmAction action,
+                                        ResolvedLanguage lang = getActiveLanguage()) {
+    if (action == WifiKeyConfirmAction::None || !isWifiKeyConfirmFeedback(feedback.text, action, lang)) {
+        return false;
+    }
+    feedback.clear();
+    return true;
+}
+
+inline bool expireWifiKeyConfirmAndSyncFeedback(WifiKeyConfirmState& confirm, StatusFeedbackState& feedback,
+                                                uint64_t nowMs, ResolvedLanguage lang = getActiveLanguage()) {
+    const WifiKeyConfirmAction prevAction = confirm.armedAction();
+    if (!confirm.expireIfNeeded(nowMs)) {
+        return false;
+    }
+    return clearWifiKeyConfirmFeedback(feedback, prevAction, lang);
+}
+
+inline bool disarmWifiKeyConfirmAndSyncFeedback(WifiKeyConfirmState& confirm, StatusFeedbackState& feedback,
+                                                ResolvedLanguage lang = getActiveLanguage()) {
+    const WifiKeyConfirmAction prevAction = confirm.armedAction();
+    confirm.disarm();
+    return clearWifiKeyConfirmFeedback(feedback, prevAction, lang);
+}
 
 inline std::wstring formatHotkeyConflictHint(const HotkeyBinding& binding, bool isAlreadyRegisteredConflict,
                                              ResolvedLanguage lang = getActiveLanguage()) {

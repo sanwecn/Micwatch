@@ -1675,10 +1675,18 @@ void setPersistentFeedback(AppState& app, const std::wstring& hint,
     invalidateHeaderArea(app);
 }
 
-bool isWifiKeyConfirmFeedback(const std::wstring& text) {
-    return text == nomi::tr(nomi::StrId::HintConfirmRotateUsb) ||
-           text == nomi::tr(nomi::StrId::HintConfirmRotateNoUsb) ||
-           text == nomi::tr(nomi::StrId::HintConfirmUnpairUsb) || text == nomi::tr(nomi::StrId::HintConfirmUnpairNoUsb);
+void clearWifiKeyConfirmFeedbackIfMatches(AppState& app, nomi::WifiKeyConfirmAction action) {
+    if (nomi::clearWifiKeyConfirmFeedback(app.feedback, action)) {
+        ++app.headerStatusRevision;
+        invalidateHeaderArea(app);
+    }
+}
+
+void disarmWifiKeyConfirm(AppState& app) {
+    if (nomi::disarmWifiKeyConfirmAndSyncFeedback(app.wifiKeyConfirm, app.feedback)) {
+        ++app.headerStatusRevision;
+        invalidateHeaderArea(app);
+    }
 }
 
 void syncHotkeyInlineWarning(AppState& app, bool reflowLayout) {
@@ -2097,7 +2105,7 @@ bool activateWifiPairingCode(AppState& app, std::string& normalizedDigits, uint6
     clearInFlightWifiPairingCode(app);
     app.inFlightWifiPairingCodeDisplay = std::move(formattedDisplay);
     app.pendingWifiKeyOpRequestId = reqId;
-    app.wifiKeyConfirm.disarm();
+    disarmWifiKeyConfirm(app);
     return true;
 }
 
@@ -2873,13 +2881,9 @@ void applyAdaptiveLayout(AppState& app, bool force, const RECT* dpiSuggested, bo
 }
 
 void syncWifiKeyActionButtons(AppState& app, ULONGLONG nowMs) {
-    const bool wasArmed = app.wifiKeyConfirm.isArmed(nomi::WifiKeyConfirmAction::RotateKey, nowMs) ||
-                          app.wifiKeyConfirm.isArmed(nomi::WifiKeyConfirmAction::Unpair, nowMs);
-    app.wifiKeyConfirm.expireIfNeeded(nowMs);
-    const bool isArmed = app.wifiKeyConfirm.isArmed(nomi::WifiKeyConfirmAction::RotateKey, nowMs) ||
-                         app.wifiKeyConfirm.isArmed(nomi::WifiKeyConfirmAction::Unpair, nowMs);
-    if (wasArmed && !isArmed && isWifiKeyConfirmFeedback(app.feedback.text)) {
-        clearFeedback(app);
+    if (nomi::expireWifiKeyConfirmAndSyncFeedback(app.wifiKeyConfirm, app.feedback, nowMs)) {
+        ++app.headerStatusRevision;
+        invalidateHeaderArea(app);
     }
     if (app.btnWifiRotateKey) {
         std::wstring want = (app.lastStatus.wifiPaired && app.lastStatus.wifiKeyPersistFailed)
@@ -3037,7 +3041,7 @@ void syncUiFromStatus(AppState& app, bool invalidateIfVisible) {
     // Wi-Fi pairing status & rotate/unpair/pair button enabled state
     const bool keyOpBusy = st.wifiKeyOp.inFlight || (app.pendingWifiKeyOpRequestId != 0) || st.wifiKeyPersistInFlight;
     if (!st.wifiPaired || keyOpBusy) {
-        app.wifiKeyConfirm.disarm();
+        disarmWifiKeyConfirm(app);
     }
     if (app.lblWifiPairStatus) {
         std::wstring pairText =
@@ -6303,7 +6307,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         case ID_BTN_WIFI_ROTATE_KEY:
             if (code == BN_CLICKED && app->lastStatus.wifiPaired && !isWifiKeyOpBusy(*app)) {
                 if (app->lastStatus.wifiKeyPersistFailed) {
-                    app->wifiKeyConfirm.disarm();
+                    disarmWifiKeyConfirm(*app);
                     const uint64_t reqId = app->engine.retryPersistWifiKey();
                     if (reqId != 0) {
                         app->pendingWifiKeyOpRequestId = reqId;
@@ -6318,6 +6322,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                                                                       : nomi::StrId::HintConfirmRotateNoUsb));
                     syncWifiKeyActionButtons(*app, nowMs);
                 } else {
+                    clearWifiKeyConfirmFeedbackIfMatches(*app, nomi::WifiKeyConfirmAction::RotateKey);
                     clearPendingWifiPairingCode(*app);
                     clearInFlightWifiPairingCode(*app);
                     const uint64_t reqId = app->engine.rotateWifiKey();
@@ -6335,7 +6340,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 const ULONGLONG nowMs = GetTickCount64();
                 if (isPendingPair) {
                     app->wifiPairingAutoProvisionSuppressed = true;
-                    app->wifiKeyConfirm.disarm();
+                    disarmWifiKeyConfirm(*app);
                     clearPendingWifiPairingCode(*app);
                     clearInFlightWifiPairingCode(*app);
                     const uint64_t reqId = app->engine.cancelPendingWifiPairing(app->lastStatus.wifiPskGeneration);
@@ -6350,7 +6355,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     syncWifiKeyActionButtons(*app, nowMs);
                 } else {
                     app->wifiPairingAutoProvisionSuppressed = true;
-                    app->wifiKeyConfirm.disarm();
+                    clearWifiKeyConfirmFeedbackIfMatches(*app, nomi::WifiKeyConfirmAction::Unpair);
                     clearPendingWifiPairingCode(*app);
                     clearInFlightWifiPairingCode(*app);
                     const uint64_t reqId = app->engine.unpairWifi();
