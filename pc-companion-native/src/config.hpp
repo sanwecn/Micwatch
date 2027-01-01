@@ -740,6 +740,7 @@ inline HotkeyCaptureAction classifyHotkeyCaptureKey(uint32_t vk, uint32_t modifi
 
 struct HotkeyRegistrationState {
     bool registered = false;
+    bool suspended = false;
     HotkeyBinding binding{};
 };
 
@@ -753,6 +754,43 @@ enum class HotkeyApplyStatus : int {
     RegisterFailedLost = 6
 };
 
+enum class HotkeyResumeStatus : int { NotSuspended = 0, Resumed = 1, FailedLost = 2 };
+
+inline bool shouldDispatchMuteHotkey(const HotkeyRegistrationState& state, bool hotkeyInputFocused) {
+    return state.registered && !state.suspended && !hotkeyInputFocused;
+}
+
+template <typename UnregisterFn>
+inline bool suspendHotkeyRegistration(HotkeyRegistrationState& state, UnregisterFn&& unregisterFn) {
+    if (!state.registered || state.suspended) {
+        return false;
+    }
+    unregisterFn();
+    state.suspended = true;
+    return true;
+}
+
+template <typename RegisterFn>
+inline HotkeyResumeStatus resumeHotkeyRegistration(HotkeyRegistrationState& state, RegisterFn&& registerFn) {
+    if (!state.registered || !state.suspended) {
+        return HotkeyResumeStatus::NotSuspended;
+    }
+    if (state.binding.isDisabled()) {
+        state.registered = false;
+        state.suspended = false;
+        state.binding = HotkeyBinding{};
+        return HotkeyResumeStatus::NotSuspended;
+    }
+    if (registerFn(state.binding)) {
+        state.suspended = false;
+        return HotkeyResumeStatus::Resumed;
+    }
+    state.registered = false;
+    state.suspended = false;
+    state.binding = HotkeyBinding{};
+    return HotkeyResumeStatus::FailedLost;
+}
+
 template <typename RegisterFn, typename UnregisterFn>
 inline HotkeyApplyStatus applyHotkeyBindingTransaction(HotkeyRegistrationState& state, const HotkeyBinding& requested,
                                                        RegisterFn&& registerFn, UnregisterFn&& unregisterFn) {
@@ -763,8 +801,11 @@ inline HotkeyApplyStatus applyHotkeyBindingTransaction(HotkeyRegistrationState& 
 
     if (requested.isDisabled()) {
         if (state.registered) {
-            unregisterFn();
+            if (!state.suspended) {
+                unregisterFn();
+            }
             state.registered = false;
+            state.suspended = false;
             state.binding = HotkeyBinding{};
         }
         return HotkeyApplyStatus::Disabled;
@@ -776,13 +817,17 @@ inline HotkeyApplyStatus applyHotkeyBindingTransaction(HotkeyRegistrationState& 
 
     const HotkeyRegistrationState prev = state;
     if (state.registered) {
-        unregisterFn();
+        if (!state.suspended) {
+            unregisterFn();
+        }
         state.registered = false;
+        state.suspended = false;
         state.binding = HotkeyBinding{};
     }
 
     if (registerFn(requested)) {
         state.registered = true;
+        state.suspended = false;
         state.binding = requested;
         return HotkeyApplyStatus::Registered;
     }
@@ -791,10 +836,12 @@ inline HotkeyApplyStatus applyHotkeyBindingTransaction(HotkeyRegistrationState& 
     if (prev.registered && !prev.binding.isDisabled()) {
         if (registerFn(prev.binding)) {
             state.registered = true;
+            state.suspended = false;
             state.binding = prev.binding;
             return HotkeyApplyStatus::RegisterFailedRestored;
         }
         state.registered = false;
+        state.suspended = false;
         state.binding = HotkeyBinding{};
         return HotkeyApplyStatus::RegisterFailedLost;
     }
