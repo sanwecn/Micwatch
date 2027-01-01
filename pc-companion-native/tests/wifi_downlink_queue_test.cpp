@@ -1,6 +1,7 @@
 // Unit tests and microbenchmark for lock-free Wi-Fi downlink SPSC queue,
 // atomic IPv4 target resolution, frame processing cadence, and non-blocking onLoopbackFrame.
 
+#include "../src/idle_wait_policy.hpp"
 #include "../src/protocol.hpp"
 #include "../src/wifi_downlink.hpp"
 
@@ -331,6 +332,131 @@ void testOnLoopbackFrameNonBlockingMicrobenchmark() {
                 p50, p99, maxUs, queue.overflowDrops(), simulatedSends.load());
 }
 
+void testProducerPreFilteringAndTimeoutMaintenance() {
+    nomi::WifiDownlinkQueue<16> q;
+    uint32_t wakeCount = 0;
+    uint32_t nowCallCount = 0;
+    uint64_t fakeNowMs = 1000ULL;
+
+    auto nowFn = [&]() -> uint64_t {
+        ++nowCallCount;
+        return fakeNowMs;
+    };
+    auto wakeFn = [&]() { ++wakeCount; };
+
+    int16_t quietPcm[nomi::WifiDownlinkFrame::kPcmSamples]{};
+    int16_t activePcm[nomi::WifiDownlinkFrame::kPcmSamples]{};
+    for (size_t i = 0; i < nomi::WifiDownlinkFrame::kPcmSamples; ++i) {
+        quietPcm[i] = static_cast<int16_t>((i % 2 == 0) ? 10 : -10);
+        activePcm[i] = static_cast<int16_t>((i % 2 == 0) ? 3000 : -3000);
+    }
+
+    // 1. Empty callback and invalid sample counts are dropped before timestamp/push/wake
+    assert(!nomi::shouldEnqueueWifiDownlinkAudio(nullptr, 0, 0.0f));
+    assert(!nomi::enqueueWifiDownlinkAudioIfAboveThreshold(q, nullptr, 0, 0.0f, nowFn, wakeFn));
+    assert(!nomi::enqueueWifiDownlinkAudioIfAboveThreshold(q, activePcm, 160, 0.5f, nowFn, wakeFn));
+    assert(!nomi::enqueueWifiDownlinkAudioIfAboveThreshold(q, activePcm, 319, 0.5f, nowFn, wakeFn));
+    assert(q.empty());
+    assert(wakeCount == 0);
+    assert(nowCallCount == 0);
+
+    // 2. Low-volume 50 Hz stream (500 frames = 10 seconds at rms <= 0.0045f) produces 0 pushes, 0 wakes, 0 copies
+    constexpr uint32_t kLowVolFrames = 500;
+    uint32_t afterPushes = 0;
+    for (uint32_t i = 0; i < kLowVolFrames; ++i) {
+        const float rms = (i % 3 == 0) ? 0.0f : ((i % 3 == 1) ? 0.002f : nomi::kWifiDownlinkRmsThreshold);
+        if (nomi::enqueueWifiDownlinkAudioIfAboveThreshold(q, quietPcm, nomi::WifiDownlinkFrame::kPcmSamples, rms,
+                                                           nowFn, wakeFn)) {
+            ++afterPushes;
+        }
+        fakeNowMs += 20ULL;
+    }
+    assert(afterPushes == 0);
+    assert(q.empty());
+    assert(wakeCount == 0);
+    assert(nowCallCount == 0);
+
+    // 3. Active audio above 0.0045f enqueues intact PCM, RMS, and timestamp and signals wake
+    fakeNowMs = 1000ULL;
+    assert(nomi::enqueueWifiDownlinkAudioIfAboveThreshold(q, activePcm, nomi::WifiDownlinkFrame::kPcmSamples, 0.10f,
+                                                          nowFn, wakeFn));
+    assert(q.size() == 1);
+    assert(wakeCount == 1);
+    assert(nowCallCount == 1);
+
+    nomi::WifiDownlinkFrame popped{};
+    assert(q.pop(popped));
+    assert(popped.kind == nomi::WifiDownlinkFrameKind::Audio);
+    assert(std::fabs(popped.rms - 0.10f) < 1e-6f);
+    assert(popped.timestampMs == 1000ULL);
+    assert(std::memcmp(popped.pcm, activePcm, nomi::WifiDownlinkFrame::kPcmBytes) == 0);
+    assert(q.empty());
+
+    // 4. End-to-end timeout-driven decay & heartbeat maintenance with zero further loopback frames
+    std::atomic<uint64_t> lastActiveMs{0};
+    std::atomic<uint64_t> lastSentMs{0};
+    std::atomic<float> spkLevel{0.0f};
+    uint32_t audioPackets = 0;
+    uint32_t heartbeatPackets = 0;
+    auto sendFn = [&](uint8_t type, uint8_t, const uint8_t*, size_t) {
+        if (type == nomi::TYPE_SPK_AUDIO) ++audioPackets;
+        if (type == nomi::TYPE_HEARTBEAT) ++heartbeatPackets;
+    };
+
+    nomi::processWifiDownlinkFrame(popped, lastActiveMs, lastSentMs, spkLevel, sendFn);
+    assert(audioPackets == 1);
+    assert(heartbeatPackets == 0);
+    assert(spkLevel.load() > 0.4f);
+
+    uint64_t simNow = 1000ULL;
+    // First wait expires at 221 ms for meter decay
+    uint32_t waitMs =
+        nomi::computeWifiDownlinkWaitMs(true, simNow, lastActiveMs.load(), lastSentMs.load(), spkLevel.load(),
+                                        nomi::kWifiDownlinkMeterDecayMs, nomi::kWifiDownlinkHeartbeatIntervalMs);
+    assert(waitMs == 221u);
+    simNow += waitMs;
+    assert(simNow == 1221ULL);
+    assert(nomi::computeWifiDownlinkWaitMs(true, simNow, lastActiveMs.load(), lastSentMs.load(), spkLevel.load(),
+                                           nomi::kWifiDownlinkMeterDecayMs,
+                                           nomi::kWifiDownlinkHeartbeatIntervalMs) == 0u);
+
+    nomi::WifiDownlinkFrame maint{};
+    maint.kind = nomi::WifiDownlinkFrameKind::HeartbeatCheck;
+    maint.rms = 0.0f;
+    maint.timestampMs = simNow;
+    nomi::processWifiDownlinkFrame(maint, lastActiveMs, lastSentMs, spkLevel, sendFn);
+    assert(spkLevel.load() == 0.0f);
+    assert(heartbeatPackets == 0);
+
+    // Next wait expires at 129 ms (simNow = 1350 ms) for first heartbeat
+    waitMs = nomi::computeWifiDownlinkWaitMs(true, simNow, lastActiveMs.load(), lastSentMs.load(), spkLevel.load(),
+                                             nomi::kWifiDownlinkMeterDecayMs, nomi::kWifiDownlinkHeartbeatIntervalMs);
+    assert(waitMs == 129u);
+    simNow += waitMs;
+    assert(simNow == 1350ULL);
+    maint.timestampMs = simNow;
+    nomi::processWifiDownlinkFrame(maint, lastActiveMs, lastSentMs, spkLevel, sendFn);
+    assert(heartbeatPackets == 1);
+    assert(lastSentMs.load() == 1350ULL);
+
+    // Subsequent 5 silent heartbeats wake strictly every 350 ms with 0 wasted wakeups
+    for (uint32_t i = 0; i < 5; ++i) {
+        waitMs =
+            nomi::computeWifiDownlinkWaitMs(true, simNow, lastActiveMs.load(), lastSentMs.load(), spkLevel.load(),
+                                            nomi::kWifiDownlinkMeterDecayMs, nomi::kWifiDownlinkHeartbeatIntervalMs);
+        assert(waitMs == 350u);
+        simNow += waitMs;
+        maint.timestampMs = simNow;
+        nomi::processWifiDownlinkFrame(maint, lastActiveMs, lastSentMs, spkLevel, sendFn);
+    }
+    assert(heartbeatPackets == 6);
+
+    const size_t beforeCopiedBytes = static_cast<size_t>(kLowVolFrames) * sizeof(nomi::WifiDownlinkFrame) * 3u;
+    std::printf("[PASS] Producer RMS pre-filtering & timeout maintenance "
+                "(10s low-vol 50Hz: before=%u wakes / %zu B copied -> after=%u wakes / 0 B copied)\n",
+                kLowVolFrames, beforeCopiedBytes, afterPushes);
+}
+
 } // namespace
 
 int main() {
@@ -340,6 +466,7 @@ int main() {
     testFillIpv4Sockaddr();
     testDownlinkFrameProcessingCadence();
     testOnLoopbackFrameNonBlockingMicrobenchmark();
+    testProducerPreFilteringAndTimeoutMaintenance();
     std::printf("ALL WIFI DOWNLINK QUEUE TESTS PASSED\n");
     return 0;
 }

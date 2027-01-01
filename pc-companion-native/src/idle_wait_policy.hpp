@@ -60,6 +60,64 @@ inline uint32_t computeWifiUplinkWaitMs(bool wifiConnected, uint64_t nowMs, uint
     return clampWaitMs(peerTimeoutMs - elapsed + 1ULL);
 }
 
+/**
+ * Computes how long wifiDownlinkLoop should wait when the downlink queue is empty:
+ * - When downlink is inactive (!wifiConnected || !wifiDuplexActive || localMonitorEnabled):
+ *   returns kInfiniteWaitMs (0 Hz idle park).
+ * - When active: computes the exact remaining time until the next 350 ms heartbeat and,
+ *   if spkLevel > 0.0f, the exact remaining time until the 220 ms speaker meter decay
+ *   (strictly > meterDecayMs, i.e. meterDecayMs + 1 ms), returning the minimum of the two.
+ * - Returns 0 when either maintenance milestone is already due.
+ */
+inline uint32_t computeWifiDownlinkWaitMs(bool downlinkActive, uint64_t nowMs, uint64_t lastActiveMs,
+                                          uint64_t lastSentMs, float spkLevel, uint64_t meterDecayMs = 220ULL,
+                                          uint64_t heartbeatIntervalMs = 350ULL) {
+    if (!downlinkActive) {
+        return kInfiniteWaitMs;
+    }
+
+    uint64_t hbWaitMs = heartbeatIntervalMs;
+    if (nowMs >= lastSentMs) {
+        const uint64_t sentElapsed = nowMs - lastSentMs;
+        hbWaitMs = (sentElapsed >= heartbeatIntervalMs) ? 0ULL : (heartbeatIntervalMs - sentElapsed);
+    }
+
+    uint64_t waitMs = hbWaitMs;
+    if (spkLevel > 0.0f) {
+        uint64_t decayWaitMs = meterDecayMs + 1ULL;
+        if (nowMs >= lastActiveMs) {
+            const uint64_t activeElapsed = nowMs - lastActiveMs;
+            decayWaitMs = (activeElapsed > meterDecayMs) ? 0ULL : (meterDecayMs - activeElapsed + 1ULL);
+        }
+        waitMs = std::min(waitMs, decayWaitMs);
+    }
+
+    return clampWaitMs(waitMs);
+}
+
+inline constexpr uint32_t kLoopbackFallbackMinPollMs = 5u;
+inline constexpr uint32_t kLoopbackFallbackMaxPollMs = 40u;
+inline constexpr uint32_t kLoopbackFallbackGracePolls = 10u;
+
+/**
+ * Computes the waitable-timer poll period (in ms) for the non-event-driven WASAPI loopback
+ * fallback path after observing emptyPollStreak consecutive pktLen == 0 polls.
+ * Keeps 5 ms during a brief grace period (50 ms) to avoid jitter on active audio, then
+ * steps 5 -> 10 -> 20 -> 40 ms (below the 50 ms shared loopback buffer duration).
+ */
+inline uint32_t computeLoopbackFallbackPollMs(uint32_t emptyPollStreak) {
+    if (emptyPollStreak <= kLoopbackFallbackGracePolls) {
+        return kLoopbackFallbackMinPollMs;
+    }
+    if (emptyPollStreak <= kLoopbackFallbackGracePolls + 6u) {
+        return 10u;
+    }
+    if (emptyPollStreak <= kLoopbackFallbackGracePolls + 12u) {
+        return 20u;
+    }
+    return kLoopbackFallbackMaxPollMs;
+}
+
 struct UsbRecoveryDecision {
     bool triggerRestart = false;
     bool incrementAttempts = false;

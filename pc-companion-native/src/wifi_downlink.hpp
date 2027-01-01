@@ -154,6 +154,27 @@ inline bool fillIpv4Sockaddr(uint32_t ipv4NetOrder, uint16_t port, sockaddr_in& 
     return true;
 }
 
+inline bool shouldEnqueueWifiDownlinkAudio(const int16_t* pcm16k, size_t samples, float rms) {
+    return pcm16k != nullptr && samples == WifiDownlinkFrame::kPcmSamples && rms > kWifiDownlinkRmsThreshold;
+}
+
+template <size_t Capacity, typename NowMsFn, typename WakeFn>
+inline bool enqueueWifiDownlinkAudioIfAboveThreshold(WifiDownlinkQueue<Capacity>& queue, const int16_t* pcm16k,
+                                                     size_t samples, float rms, NowMsFn&& nowMsFn,
+                                                     WakeFn&& notifyWake) {
+    if (!shouldEnqueueWifiDownlinkAudio(pcm16k, samples, rms)) {
+        return false;
+    }
+    WifiDownlinkFrame frame{};
+    frame.kind = WifiDownlinkFrameKind::Audio;
+    std::memcpy(frame.pcm, pcm16k, WifiDownlinkFrame::kPcmBytes);
+    frame.rms = rms;
+    frame.timestampMs = nowMsFn();
+    queue.push(frame);
+    notifyWake();
+    return true;
+}
+
 /**
  * Enforces the 0.0045 RMS threshold, 220 ms speaker meter decay, and 350 ms heartbeat
  * cadence on a dequeued Wi-Fi downlink frame.

@@ -3669,6 +3669,7 @@ private:
             audio_.startLoopback(lbId,
                                  [this](const int16_t* pcm, size_t cnt, float rms) { onLoopbackFrame(pcm, cnt, rms); });
             wifiLoopbackRunning_ = true;
+            notifyWifiDownlinkWake();
         } else if (!shouldRun && wifiLoopbackRunning_) {
             audio_.stopLoopback();
             wifiLoopbackRunning_ = false;
@@ -3676,6 +3677,7 @@ private:
             spkLevel_.store(0.0f, std::memory_order_relaxed);
             lastDownlinkActiveMs_.store(0, std::memory_order_relaxed);
             clearEchoBlockedState();
+            notifyWifiDownlinkWake();
         }
     }
 
@@ -3882,18 +3884,9 @@ private:
             localMonitorEnabled_.load(std::memory_order_acquire)) {
             return;
         }
-        WifiDownlinkFrame frame{};
-        frame.timestampMs = GetTickCount64();
-        if (pcm16k && samples == WifiDownlinkFrame::kPcmSamples) {
-            frame.kind = WifiDownlinkFrameKind::Audio;
-            std::memcpy(frame.pcm, pcm16k, WifiDownlinkFrame::kPcmBytes);
-            frame.rms = rms;
-        } else {
-            frame.kind = WifiDownlinkFrameKind::HeartbeatCheck;
-            frame.rms = 0.0f;
-        }
-        wifiDownlinkQueue_.push(frame);
-        notifyWifiDownlinkWake();
+        enqueueWifiDownlinkAudioIfAboveThreshold(
+            wifiDownlinkQueue_, pcm16k, samples, rms, []() { return GetTickCount64(); },
+            [this]() { notifyWifiDownlinkWake(); });
     }
 
     void wifiDownlinkLoop() {
@@ -3926,10 +3919,39 @@ private:
             }
             if (!running_.load(std::memory_order_acquire)) break;
             if (!poppedAny) {
+                const bool downlinkActive = shouldRunWifiLoopback(wifiConnected_.load(std::memory_order_acquire),
+                                                                  wifiDuplexActive_.load(std::memory_order_acquire),
+                                                                  localMonitorEnabled_.load(std::memory_order_acquire));
+                uint32_t waitMs = kInfiniteWaitMs;
+                if (downlinkActive) {
+                    const uint64_t nowMs = GetTickCount64();
+                    waitMs = computeWifiDownlinkWaitMs(
+                        true, nowMs, lastDownlinkActiveMs_.load(std::memory_order_relaxed),
+                        lastDownlinkSentMs_.load(std::memory_order_relaxed), spkLevel_.load(std::memory_order_relaxed),
+                        kWifiDownlinkMeterDecayMs, kWifiDownlinkHeartbeatIntervalMs);
+                    if (waitMs == 0) {
+                        SOCKET s = INVALID_SOCKET;
+                        sockaddr_in dst{};
+                        if (resolveWifiDownlinkTarget(s, dst)) {
+                            frame.kind = WifiDownlinkFrameKind::HeartbeatCheck;
+                            frame.rms = 0.0f;
+                            frame.timestampMs = nowMs;
+                            processWifiDownlinkFrame(frame, lastDownlinkActiveMs_, lastDownlinkSentMs_, spkLevel_,
+                                                     [this, s, &dst](uint8_t type, uint8_t flags,
+                                                                     const uint8_t* payload, size_t payloadLen) {
+                                                         sendWifiDownlinkPacket(s, dst, type, flags, payload,
+                                                                                payloadLen);
+                                                     });
+                            continue;
+                        }
+                        waitMs = static_cast<uint32_t>(kWifiDownlinkHeartbeatIntervalMs);
+                    }
+                }
                 if (wifiDownlinkWakeEvent_) {
-                    WaitForSingleObject(wifiDownlinkWakeEvent_, INFINITE);
+                    const DWORD timeout = (waitMs == kInfiniteWaitMs) ? INFINITE : static_cast<DWORD>(waitMs);
+                    WaitForSingleObject(wifiDownlinkWakeEvent_, timeout);
                 } else {
-                    Sleep(5);
+                    Sleep((waitMs == kInfiniteWaitMs) ? 5u : std::min<DWORD>(waitMs, 5u));
                 }
             }
         }

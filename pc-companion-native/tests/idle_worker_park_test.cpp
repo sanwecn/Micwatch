@@ -101,6 +101,84 @@ void testIdleWaitPolicy() {
     std::printf("[PASS] idle_wait_policy.hpp mode gating, deadlines, and USB recovery timers\n");
 }
 
+void testWifiDownlinkWaitPolicyAndFallbackBackoff() {
+    // 1. Inactive downlink always returns kInfiniteWaitMs (0 Hz park)
+    assert(nomi::computeWifiDownlinkWaitMs(false, 1000, 1000, 1000, 0.5f) == nomi::kInfiniteWaitMs);
+    assert(nomi::computeWifiDownlinkWaitMs(false, 5000, 0, 0, 0.0f) == nomi::kInfiniteWaitMs);
+
+    // 2. Active right after audio: 220 ms meter decay (+1 ms for strict '>') is sooner than 350 ms heartbeat
+    assert(nomi::computeWifiDownlinkWaitMs(true, 1000, 1000, 1000, 0.42f) == 221u);
+    assert(nomi::computeWifiDownlinkWaitMs(true, 1100, 1000, 1000, 0.42f) == 121u);
+    assert(nomi::computeWifiDownlinkWaitMs(true, 1220, 1000, 1000, 0.42f) == 1u);
+    assert(nomi::computeWifiDownlinkWaitMs(true, 1221, 1000, 1000, 0.42f) == 0u);
+
+    // 3. After meter has decayed to 0.0f: exact remaining wait until 350 ms heartbeat
+    assert(nomi::computeWifiDownlinkWaitMs(true, 1221, 1000, 1000, 0.0f) == 129u);
+    assert(nomi::computeWifiDownlinkWaitMs(true, 1349, 1000, 1000, 0.0f) == 1u);
+    assert(nomi::computeWifiDownlinkWaitMs(true, 1350, 1000, 1000, 0.0f) == 0u);
+    assert(nomi::computeWifiDownlinkWaitMs(true, 1350, 1000, 1350, 0.0f) == 350u);
+
+    // 4. When heartbeat is due sooner than meter decay, returns heartbeat remaining time
+    assert(nomi::computeWifiDownlinkWaitMs(true, 1300, 1250, 1000, 0.5f) == 50u);
+
+    // 5. Clock inversion / concurrent newer timestamp never underflows
+    assert(nomi::computeWifiDownlinkWaitMs(true, 900, 1000, 1000, 0.5f) == 221u);
+    assert(nomi::computeWifiDownlinkWaitMs(true, 900, 1000, 1000, 0.0f) == 350u);
+
+    // 6. Fresh connection with lastSentMs == 0 triggers immediate heartbeat when nowMs >= 350
+    assert(nomi::computeWifiDownlinkWaitMs(true, 5000, 0, 0, 0.0f) == 0u);
+
+    // 7. Non-event-driven loopback fallback backoff progression and immediate reset
+    for (uint32_t s = 0; s <= nomi::kLoopbackFallbackGracePolls; ++s) {
+        assert(nomi::computeLoopbackFallbackPollMs(s) == nomi::kLoopbackFallbackMinPollMs);
+    }
+    assert(nomi::computeLoopbackFallbackPollMs(nomi::kLoopbackFallbackGracePolls + 1u) == 10u);
+    assert(nomi::computeLoopbackFallbackPollMs(nomi::kLoopbackFallbackGracePolls + 6u) == 10u);
+    assert(nomi::computeLoopbackFallbackPollMs(nomi::kLoopbackFallbackGracePolls + 7u) == 20u);
+    assert(nomi::computeLoopbackFallbackPollMs(nomi::kLoopbackFallbackGracePolls + 12u) == 20u);
+    assert(nomi::computeLoopbackFallbackPollMs(nomi::kLoopbackFallbackGracePolls + 13u) ==
+           nomi::kLoopbackFallbackMaxPollMs);
+    assert(nomi::computeLoopbackFallbackPollMs(1000u) == nomi::kLoopbackFallbackMaxPollMs);
+    assert(nomi::kLoopbackFallbackMaxPollMs < 50u); // strictly below 50 ms kLoopbackBufDur
+    // Reset to streak 0 when pktLen > 0 immediately returns 5 ms
+    assert(nomi::computeLoopbackFallbackPollMs(0u) == 5u);
+
+    // 8. Quantify 10-second silence wakeup frequency (before vs after)
+    constexpr uint64_t kWindowMs = 10000ULL;
+    const double eventDrivenBeforeHz = (1000.0 / 60.0) + (1000.0 / 140.0); // 23.81 Hz
+    uint64_t dlTimeMs = 1000ULL;
+    uint64_t dlLastSentMs = 1000ULL;
+    uint32_t dlWakeups = 0;
+    while (dlTimeMs < 1000ULL + kWindowMs) {
+        const uint32_t w = nomi::computeWifiDownlinkWaitMs(true, dlTimeMs, 0ULL, dlLastSentMs, 0.0f);
+        if (w == 0) {
+            dlLastSentMs = dlTimeMs;
+            ++dlWakeups;
+        } else {
+            dlTimeMs += w;
+        }
+    }
+    const double eventDrivenAfterHz = static_cast<double>(dlWakeups) / 10.0;
+    assert(eventDrivenAfterHz < 3.0);
+    assert(eventDrivenAfterHz / eventDrivenBeforeHz < 0.15); // >= 85% reduction (~88.0%)
+
+    uint64_t fbTimeMs = 0;
+    uint32_t fbStreak = 0;
+    uint32_t fbWakeups = 0;
+    while (fbTimeMs < kWindowMs) {
+        ++fbStreak;
+        fbTimeMs += nomi::computeLoopbackFallbackPollMs(fbStreak);
+        ++fbWakeups;
+    }
+    const double fallbackBeforeHz = (1000.0 / 5.0) + (1000.0 / 140.0); // 207.14 Hz
+    const double fallbackAfterHz = (static_cast<double>(fbWakeups) / 10.0) + eventDrivenAfterHz;
+    assert(fallbackAfterHz < 30.0);
+
+    std::printf("[PASS] Wi-Fi downlink wait policy & loopback fallback backoff "
+                "(event-driven: %.2f Hz -> %.2f Hz; fallback: %.2f Hz -> %.2f Hz)\n",
+                eventDrivenBeforeHz, eventDrivenAfterHz, fallbackBeforeHz, fallbackAfterHz);
+}
+
 // ---------------------------------------------------------------------------
 // 2. BT & USB worker parking + cancellable backoff tests
 // ---------------------------------------------------------------------------
@@ -953,6 +1031,7 @@ int main() {
     nomi::test::ScopedWinsock wsaGuard;
 
     testIdleWaitPolicy();
+    testWifiDownlinkWaitPolicyAndFallbackBackoff();
     testBtAndUsbWorkerParking();
     testEventDrivenAdbWatchdog();
     testWifiEventDrivenUdpWait();
