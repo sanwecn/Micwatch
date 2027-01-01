@@ -350,6 +350,7 @@ enum class StrId : size_t {
     HintVbRepairRepairedSuffix,
     HintVbRepairAlreadyHealthy,
     HintVbRepairFailedPrefix,
+    HintAutostartUpdateFailed,
 
     // Plain diagnostic errors & status footer
     ErrWasapiOpenFail,
@@ -677,8 +678,8 @@ inline constexpr StrEntry kStrTable[static_cast<size_t>(StrId::Count)] = {
     {L"Rotate Key", L"轮换密钥"},
     {L"Confirm", L"确认轮换"},
     {L"Retry Save", L"重试保存"},
-    {L"Unpair", L"取消配对"},
-    {L"Confirm", L"确认取消"},
+    {L"Unpair", L"解除配对"},
+    {L"Confirm", L"确认解除"},
     {L"Auto USB Sync", L"切到自动同步"},
     {L"6-digit code", L"6位数字配对码"},
     {L"Refresh", L"刷新"},
@@ -705,7 +706,7 @@ inline constexpr StrEntry kStrTable[static_cast<size_t>(StrId::Count)] = {
     {L"Watch Volume:", L"手表外放音量:"},
     {L"Monitor Vol:", L"监听音量:"},
     {L"Echo Interlock (Wi-Fi)", L"防回声互锁 (Wi-Fi)"},
-    {L"Start Minimized", L"开机自启(静默托盘)"},
+    {L"Start with Windows (Minimized)", L"开机自启(静默托盘)"},
     {L"Speaker Monitor (Local Test)", L"扬声器监听 (本机试音)"},
     {L"Light Presence Wake", L"光感人来唤醒桌面"},
     {L"Loop Telemetry (30m)", L"遥测上传 Loop (30分)"},
@@ -765,6 +766,7 @@ inline constexpr StrEntry kStrTable[static_cast<size_t>(StrId::Count)] = {
     {L" endpoint(s) restored)", L" 个端点已恢复)"},
     {L"VB-Cable endpoints are already healthy.", L"VB-Cable 端点状态正常，无需修复"},
     {L"VB-Cable repair failed (hr=", L"VB-Cable 修复失败 (hr="},
+    {L"Hint: Failed to update Windows startup setting.", L"提示: 更新 Windows 开机自启设置失败。"},
 
     // Plain diagnostic errors & status footer
     {L"Failed to open audio output. Check virtual mic device or click Refresh.",
