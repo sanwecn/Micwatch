@@ -1,14 +1,13 @@
-#!/usr/bin/env python3
 """Unit tests for scripts/check_version_sync.py."""
 
 from __future__ import annotations
 
 import contextlib
 import io
-from pathlib import Path
 import sys
 import tempfile
 import unittest
+from pathlib import Path
 
 SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(SCRIPTS_DIR) not in sys.path:
@@ -28,7 +27,9 @@ def _android_manifest_xml(version_code: str = "9", version_name: str = "1.8.1") 
     )
 
 
-def _app_manifest_xml(version: str | None = "1.8.1.0", include_identity: bool = True) -> str:
+def _app_manifest_xml(
+    version: str | None = "1.8.1.0", include_identity: bool = True
+) -> str:
     identity = ""
     if include_identity:
         version_attr = f'    version="{version}"\n' if version is not None else ""
@@ -67,10 +68,7 @@ def _audio_bridge_java(version_code: int | None = 9) -> str:
         else ""
     )
     return (
-        "package com.nomi.watchmic;\n"
-        "public class AudioBridgeService {\n"
-        f"{field}"
-        "}\n"
+        f"package com.nomi.watchmic;\npublic class AudioBridgeService {{\n{field}}}\n"
     )
 
 
@@ -146,29 +144,33 @@ class CheckVersionSyncTests(unittest.TestCase):
     def test_invalid_version_name_formats_rejected(self) -> None:
         invalid_names = ["1.8", "1.8.1.0", "1.8.1-beta", "v1.8.1", " 1.8.1", ""]
         for bad_name in invalid_names:
-            with self.subTest(version_name=bad_name):
-                with tempfile.TemporaryDirectory() as tmpdir:
-                    paths = self._write_fixture(
-                        tmpdir,
-                        _android_manifest_xml(version_code="9", version_name=bad_name),
-                        _app_manifest_xml(version="1.8.1.0"),
-                        _audio_bridge_java(version_code=9),
-                    )
-                    with self.assertRaises(ValueError):
-                        check_version_sync.check_version_sync(*paths)
+            with (
+                self.subTest(version_name=bad_name),
+                tempfile.TemporaryDirectory() as tmpdir,
+            ):
+                paths = self._write_fixture(
+                    tmpdir,
+                    _android_manifest_xml(version_code="9", version_name=bad_name),
+                    _app_manifest_xml(version="1.8.1.0"),
+                    _audio_bridge_java(version_code=9),
+                )
+                with self.assertRaises(ValueError):
+                    check_version_sync.check_version_sync(*paths)
 
     def test_invalid_version_code_rejected(self) -> None:
         for bad_code in ["0", "abc", ""]:
-            with self.subTest(version_code=bad_code):
-                with tempfile.TemporaryDirectory() as tmpdir:
-                    paths = self._write_fixture(
-                        tmpdir,
-                        _android_manifest_xml(version_code=bad_code, version_name="1.8.1"),
-                        _app_manifest_xml(version="1.8.1.0"),
-                        _audio_bridge_java(version_code=9),
-                    )
-                    with self.assertRaises(ValueError):
-                        check_version_sync.check_version_sync(*paths)
+            with (
+                self.subTest(version_code=bad_code),
+                tempfile.TemporaryDirectory() as tmpdir,
+            ):
+                paths = self._write_fixture(
+                    tmpdir,
+                    _android_manifest_xml(version_code=bad_code, version_name="1.8.1"),
+                    _app_manifest_xml(version="1.8.1.0"),
+                    _audio_bridge_java(version_code=9),
+                )
+                with self.assertRaises(ValueError):
+                    check_version_sync.check_version_sync(*paths)
 
     def test_missing_assembly_identity_fails_clearly(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:

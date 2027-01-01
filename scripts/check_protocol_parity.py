@@ -15,10 +15,10 @@ from __future__ import annotations
 
 import argparse
 import ast
-from dataclasses import dataclass
-from pathlib import Path
 import re
 import sys
+from dataclasses import dataclass
+from pathlib import Path
 
 CPP_ONLY_PROTOCOL_CONSTANTS: frozenset[str] = frozenset({"ADB_SERVER_PORT"})
 JAVA_ONLY_PROTOCOL_CONSTANTS: frozenset[str] = frozenset(
@@ -69,9 +69,7 @@ _JAVA_GET_BYTES_RE = re.compile(
     r'^("(?:\\.|[^"\\])*")\s*\.getBytes\s*\(\s*StandardCharsets\.US_ASCII\s*\)$'
 )
 
-_INT_LITERAL_TOKEN_RE = re.compile(
-    r"\b(0[xX][0-9a-fA-F_]+|\d[\d_]*)(?:[uUlL]{1,3})?\b"
-)
+_INT_LITERAL_TOKEN_RE = re.compile(r"\b(0[xX][0-9a-fA-F_]+|\d[\d_]*)(?:[uUlL]{1,3})?\b")
 
 _ORDINAL_CALL_RE = re.compile(r"\.\s*(ordinal)\s*\(")
 
@@ -236,7 +234,9 @@ def _parse_packet_type_disjunction(
     if len(parts) > 1:
         result: set[str] = set()
         for part in parts:
-            result.update(_parse_packet_type_disjunction(part, path, branch_name, type_param))
+            result.update(
+                _parse_packet_type_disjunction(part, path, branch_name, type_param)
+            )
         return frozenset(result)
 
     clause = parts[0].strip()
@@ -329,7 +329,11 @@ def _extract_top_level_of_block(block_body: str) -> str:
 def _eval_int_ast(node: ast.AST, env: dict[str, ConstantValue]) -> int:
     if isinstance(node, ast.Expression):
         return _eval_int_ast(node.body, env)
-    if isinstance(node, ast.Constant) and isinstance(node.value, int) and not isinstance(node.value, bool):
+    if (
+        isinstance(node, ast.Constant)
+        and isinstance(node.value, int)
+        and not isinstance(node.value, bool)
+    ):
         return int(node.value)
     if isinstance(node, ast.Name):
         val = env.get(node.id)
@@ -370,7 +374,9 @@ def _eval_int_ast(node: ast.AST, env: dict[str, ConstantValue]) -> int:
     raise ValueError(f"Unsupported AST node: {type(node).__name__}")
 
 
-def _normalize_constant_value(raw_expr: str, resolved: dict[str, ConstantValue]) -> ConstantValue:
+def _normalize_constant_value(
+    raw_expr: str, resolved: dict[str, ConstantValue]
+) -> ConstantValue:
     expr = " ".join(raw_expr.strip().split())
 
     # Java "<str>".getBytes(StandardCharsets.US_ASCII)
@@ -423,7 +429,9 @@ def parse_cpp_protocol_constants(path: Path) -> dict[str, ConstantValue]:
         if not UPPER_SNAKE_RE.fullmatch(name):
             continue
         if name in constants:
-            raise ValueError(f"{path}: duplicate protocol constant declaration '{name}'.")
+            raise ValueError(
+                f"{path}: duplicate protocol constant declaration '{name}'."
+            )
         constants[name] = _normalize_constant_value(raw_expr, constants)
     return constants
 
@@ -442,7 +450,9 @@ def parse_java_protocol_constants(path: Path) -> dict[str, ConstantValue]:
         if not UPPER_SNAKE_RE.fullmatch(name):
             continue
         if name in constants:
-            raise ValueError(f"{path}: duplicate protocol constant declaration '{name}'.")
+            raise ValueError(
+                f"{path}: duplicate protocol constant declaration '{name}'."
+            )
         constants[name] = _normalize_constant_value(raw_expr, constants)
     return constants
 
@@ -517,12 +527,16 @@ def parse_wifi_packet_type_whitelist(path: Path) -> PacketTypeWhitelist:
             f"{path}: isValidWifiPacketType must start with bidirectional 'if (...) {{ return true; }}' branch."
         )
     both_cond, pos = _extract_paren_block(body, both_if.end() - 1)
-    both_ret = re.match(r"\s*(?:\{\s*return\s+true\s*;\s*\}|return\s+true\s*;)", body[pos:])
+    both_ret = re.match(
+        r"\s*(?:\{\s*return\s+true\s*;\s*\}|return\s+true\s*;)", body[pos:]
+    )
     if not both_ret:
         raise ValueError(
             f"{path}: isValidWifiPacketType bidirectional branch must return true."
         )
-    both_types = _parse_packet_type_disjunction(both_cond, path, "bidirectional", type_param)
+    both_types = _parse_packet_type_disjunction(
+        both_cond, path, "bidirectional", type_param
+    )
 
     # Branch 2: PC->Watch 'if (!watchToPc) return <cond>;' (or with braces)
     remainder = body[pos + both_ret.end() :].lstrip()
@@ -545,7 +559,9 @@ def parse_wifi_packet_type_whitelist(path: Path) -> PacketTypeWhitelist:
             f"{path}: isValidWifiPacketType PC->Watch branch must return a packet-type condition."
         )
     p2w_cond = p2w_ret.group(1) if p2w_ret.group(1) is not None else p2w_ret.group(2)
-    p2w_types = _parse_packet_type_disjunction(p2w_cond, path, f"PC->Watch (!{dir_param})", type_param)
+    p2w_types = _parse_packet_type_disjunction(
+        p2w_cond, path, f"PC->Watch (!{dir_param})", type_param
+    )
 
     # Branch 3: Watch->PC 'return <cond>;' with no unexpected trailing statements
     tail = remainder[pos2 + p2w_ret.end() :].strip()
@@ -554,24 +570,32 @@ def parse_wifi_packet_type_whitelist(path: Path) -> PacketTypeWhitelist:
         raise ValueError(
             f"{path}: isValidWifiPacketType must end with Watch->PC 'return ...;' branch, got {tail!r}."
         )
-    w2p_types = _parse_packet_type_disjunction(w2p_match.group(1), path, f"Watch->PC ({dir_param})", type_param)
+    w2p_types = _parse_packet_type_disjunction(
+        w2p_match.group(1), path, f"Watch->PC ({dir_param})", type_param
+    )
 
     return PacketTypeWhitelist(both=both_types, p2w=p2w_types, w2p=w2p_types)
 
 
 def parse_java_enum_wire_codes(path: Path, enum_name: str) -> dict[int, str]:
     cleaned = _strip_comments(_read_text(path))
-    enum_match = re.search(rf"\bpublic\s+enum\s+{re.escape(enum_name)}\b[^{{]*\{{", cleaned)
+    enum_match = re.search(
+        rf"\bpublic\s+enum\s+{re.escape(enum_name)}\b[^{{]*\{{", cleaned
+    )
     if not enum_match:
         raise ValueError(f"{path}: could not find 'public enum {enum_name} {{'.")
     body = _extract_brace_block(cleaned, enum_match.end() - 1)
 
     if not re.search(r"\bpublic\s+final\s+int\s+wireCode\s*;", body):
-        raise ValueError(f"{path}: enum {enum_name} must declare 'public final int wireCode;'.")
+        raise ValueError(
+            f"{path}: enum {enum_name} must declare 'public final int wireCode;'."
+        )
 
     semi_idx = body.find(";")
     if semi_idx < 0:
-        raise ValueError(f"{path}: enum {enum_name} is missing ';' terminating constant list.")
+        raise ValueError(
+            f"{path}: enum {enum_name} is missing ';' terminating constant list."
+        )
     entries_block = body[:semi_idx]
 
     mapping: dict[int, str] = {}
@@ -698,7 +722,7 @@ def check_protocol_parity(
 
     if w2p_literal_count != 1:
         errors.append(
-            f"{cpp_wifi_crypto}: expected string literal \"NOMI_HS_W2P_V1\" to be defined exactly once, "
+            f'{cpp_wifi_crypto}: expected string literal "NOMI_HS_W2P_V1" to be defined exactly once, '
             f"found {w2p_literal_count} occurrences."
         )
 
@@ -738,7 +762,9 @@ def check_protocol_parity(
     # 4. Telemetry enum wireCode parity (Mode & BridgeError vs telemetry.hpp)
     mode_map = parse_java_enum_wire_codes(java_mode, "Mode")
     bridge_error_map = parse_java_enum_wire_codes(java_bridge_error, "BridgeError")
-    cpp_mode_switch = parse_cpp_telemetry_switch(cpp_telemetry, "watchModeTelemetryName")
+    cpp_mode_switch = parse_cpp_telemetry_switch(
+        cpp_telemetry, "watchModeTelemetryName"
+    )
     cpp_error_switch = parse_cpp_telemetry_switch(cpp_telemetry, "watchBridgeErrorName")
 
     # Mode: NONE maps to wireCode 0 (handled by default: "none" or explicit case 0: "none")
@@ -813,11 +839,19 @@ def main(argv: list[str] | None = None) -> int:
         description="Verify cross-platform protocol parity between pc-companion-native and watch-app."
     )
     parser.add_argument("--cpp-protocol", type=Path, default=pc_src / "protocol.hpp")
-    parser.add_argument("--java-protocol", type=Path, default=watch_pkg / "Protocol.java")
-    parser.add_argument("--cpp-wifi-crypto", type=Path, default=pc_src / "wifi_crypto.hpp")
-    parser.add_argument("--java-wifi-crypto", type=Path, default=watch_pkg / "WifiCrypto.java")
+    parser.add_argument(
+        "--java-protocol", type=Path, default=watch_pkg / "Protocol.java"
+    )
+    parser.add_argument(
+        "--cpp-wifi-crypto", type=Path, default=pc_src / "wifi_crypto.hpp"
+    )
+    parser.add_argument(
+        "--java-wifi-crypto", type=Path, default=watch_pkg / "WifiCrypto.java"
+    )
     parser.add_argument("--java-mode", type=Path, default=watch_pkg / "Mode.java")
-    parser.add_argument("--java-bridge-error", type=Path, default=watch_pkg / "BridgeError.java")
+    parser.add_argument(
+        "--java-bridge-error", type=Path, default=watch_pkg / "BridgeError.java"
+    )
     parser.add_argument("--cpp-telemetry", type=Path, default=pc_src / "telemetry.hpp")
     parser.add_argument(
         "--java-audio-bridge-service",

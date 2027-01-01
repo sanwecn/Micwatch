@@ -9,11 +9,11 @@ watch-app/AndroidManifest.xml is the single source of truth for:
 from __future__ import annotations
 
 import argparse
-from dataclasses import dataclass
-from pathlib import Path
 import re
 import sys
 import xml.etree.ElementTree as ET
+from dataclasses import dataclass
+from pathlib import Path
 
 ANDROID_NS = "http://schemas.android.com/apk/res/android"
 VERSION_NAME_RE = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+$")
