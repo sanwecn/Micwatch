@@ -167,6 +167,7 @@ public class AudioBridgeService extends Service {
         default void onWifiPairingChanged(boolean paired, String keyIdHex) {}
         default void onWifiDuplexChanged(boolean duplexActive) {}
         default void onWifiKeyMismatchHint(boolean active) {}
+        default void onEchoSuppressedChanged(boolean suppressed) {}
         default void onSpeakerVolumeChanged(float volume01) {}
         default void onDeskAlert(int kind, String label) {}
         default void onRoomCalibrationChanged(boolean active, float progress01) {}
@@ -187,6 +188,7 @@ public class AudioBridgeService extends Service {
     private volatile float micGain = DEFAULT_MIC_GAIN; // 6.0 .. 50.0 calibrated for Mi Watch -45dBFS MEMS mic
     private volatile boolean connected = false;
     private volatile boolean wifiDuplexActive = false;
+    private volatile boolean echoSuppressed = false;
     private volatile BridgeError activeError = null;
     private volatile boolean activeErrorRecoverable = false;
     private volatile Mode lastFailedMode = Mode.NONE;
@@ -625,6 +627,10 @@ public class AudioBridgeService extends Service {
 
     public boolean isWifiDuplexActive() {
         return wifiDuplexActive;
+    }
+
+    public boolean isEchoSuppressed() {
+        return echoSuppressed;
     }
 
     public boolean isWifiKeyMismatchHintActive() {
@@ -1471,6 +1477,7 @@ public class AudioBridgeService extends Service {
         lastSpkVis = 0f;
         lastSpkAudioMs = 0L;
         lastSpkActiveMs = 0L;
+        notifyEchoSuppressed(false);
     }
 
     /**
@@ -2770,12 +2777,14 @@ public class AudioBridgeService extends Service {
 
                 duplexNow = allowDuplex && wifiDuplexActive;
                 if (!duplexNow) {
+                    notifyEchoSuppressed(false);
                     peerState.duplexAudioRoutingActive =
                             teardownWifiDuplexPlayback(peerState.duplexAudioRoutingActive);
                 }
 
                 long sinceSpk = now - lastSpkActiveMs;
-                boolean echoSuppressed = duplexNow && (sinceSpk < 360L);
+                boolean echoSuppressedNow = duplexNow && (sinceSpk < 360L);
+                notifyEchoSuppressed(echoSuppressedNow);
                 byte flags = (byte) ((muted ? Protocol.FLAG_MUTED : 0) | (duplexNow ? Protocol.FLAG_DUPLEX : 0));
                 wifiTotalFrames++;
 
@@ -2809,11 +2818,11 @@ public class AudioBridgeService extends Service {
                     }
                 }
 
-                if (muted || echoSuppressed) {
+                if (muted || echoSuppressedNow) {
                     wifiDtxFrames++;
                     // DTX during mute or speaker echo-interlock: zero radio spam & freeze AGC
                     echoReleaseGain = 0f;
-                    if (!muted && echoSuppressed) {
+                    if (!muted && echoSuppressedNow) {
                         notifyLevel(readCurrentSpkVis(now));
                     } else {
                         notifyLevel(0f);
@@ -2831,7 +2840,7 @@ public class AudioBridgeService extends Service {
                         lastTelemetryMs = now;
                         seq = (seq + 1) & 0xFFFF;
                         emitWifiTelemetry(
-                                session, peer, flags, battPct, sampleRate, seq, duplexNow, echoSuppressed,
+                                session, peer, flags, battPct, sampleRate, seq, duplexNow, echoSuppressedNow,
                                 wifiStartBattPct, now - wifiSessionStartMs, wifiAudioReadErrors,
                                 wifiTotalFrames, wifiDtxFrames, wifiHandshakesAtStart,
                                 telemetryPayload, wirePkt, hbDp);
@@ -4055,9 +4064,23 @@ public class AudioBridgeService extends Service {
 
     private void notifyConnected(boolean conn) {
         this.connected = conn;
+        if (!conn) {
+            notifyEchoSuppressed(false);
+        }
         BridgeCallback cb = callback;
         if (cb != null) cb.onConnectionChanged(conn);
         refreshForegroundNotification();
+    }
+
+    private void notifyEchoSuppressed(boolean suppressed) {
+        if (this.echoSuppressed == suppressed) {
+            return;
+        }
+        this.echoSuppressed = suppressed;
+        BridgeCallback cb = callback;
+        if (cb != null) {
+            cb.onEchoSuppressedChanged(suppressed);
+        }
     }
 
     private void notifyLevel(float level) {

@@ -748,6 +748,60 @@ void runBeforeAfterBenchmark() {
                 afterDiscBreathingHz, afterConnSilentBreathingHz, afterHighContrastBreathingHz);
 }
 
+void testEchoBlockedHeaderVisualKeyAndPriority() {
+    constexpr int kTrackW = 270;
+    nomi::HeaderDirtyTracker tracker;
+
+    // 1. Disconnected > echoBlocked: disconnected must suppress echoBlocked
+    auto kDisc = nomi::computeHeaderVisualKey(false, false, 0.0f, 0.0f, 0.0f, kTrackW, true, false, 1, 0.0f, 0.0f,
+                                              false, false, true);
+    assert(!kDisc.connected);
+    assert(!kDisc.echoBlocked);
+
+    // 2. Connected + echoBlocked -> active echoBlocked, mic bar/peak/clip zeroed, ringBright steady 0
+    auto kEcho = nomi::computeHeaderVisualKey(true, false, 0.4f, 0.6f, 0.5f, kTrackW, true, false, 2, 0.5f, 0.7f, true,
+                                              false, true);
+    assert(kEcho.connected);
+    assert(!kEcho.muted);
+    assert(kEcho.echoBlocked);
+    assert(kEcho.ringBright == 0);
+    assert(kEcho.micBarPx == 0);
+    assert(kEcho.micPeakPx == 0);
+    assert(!kEcho.micClipActive);
+    assert(kEcho.spkBarPx > 0);
+    tracker.recordPainted(kEcho);
+
+    // Steady echoBlocked with changing animPhase -> None (zero extra repaints)
+    auto kEchoSteady = nomi::computeHeaderVisualKey(true, false, 0.4f, 0.6f, 1.8f, kTrackW, true, false, 2, 0.5f, 0.7f,
+                                                    true, false, true);
+    assert(tracker.classifyDirty(kEchoSteady) == nomi::HeaderDirtyRegion::None);
+
+    // 3. Manual mute > echoBlocked: muting during echoBlocked clears echoBlocked and classifies as FullHeader
+    auto kMuted = nomi::computeHeaderVisualKey(true, true, 0.4f, 0.6f, 1.8f, kTrackW, true, false, 2, 0.5f, 0.7f, true,
+                                               false, true);
+    assert(kMuted.muted);
+    assert(!kMuted.echoBlocked);
+    assert(tracker.classifyDirty(kMuted) == nomi::HeaderDirtyRegion::FullHeader);
+    tracker.recordPainted(kMuted);
+
+    // 4. Unmuting back into echoBlocked -> FullHeader; exiting echoBlocked -> FullHeader
+    assert(tracker.classifyDirty(kEchoSteady) == nomi::HeaderDirtyRegion::FullHeader);
+    tracker.recordPainted(kEchoSteady);
+    auto kNormal = nomi::computeHeaderVisualKey(true, false, 0.0f, 0.6f, 1.8f, kTrackW, true, false, 2, 0.0f, 0.0f,
+                                                false, false, false);
+    assert(!kNormal.echoBlocked);
+    assert(tracker.classifyDirty(kNormal) == nomi::HeaderDirtyRegion::FullHeader);
+
+    // 5. hasHeaderStatusChanged detects echoBlocked transitions
+    nomi::EngineStatus s1;
+    s1.connected = true;
+    nomi::EngineStatus s2 = s1;
+    s2.echoBlocked = true;
+    assert(nomi::hasHeaderStatusChanged(s1, s2));
+
+    std::printf("[PASS] echoBlocked HeaderVisualKey priority and dirty classification\n");
+}
+
 } // namespace
 
 int main() {
@@ -762,6 +816,7 @@ int main() {
     testQuantizedRingBrightAndHighContrast();
     testHeaderDirtyRegionClassification();
     testHeaderHaloRectBoundsAcrossDpi();
+    testEchoBlockedHeaderVisualKeyAndPriority();
     runBeforeAfterBenchmark();
     std::printf("ALL UI TIMER POLICY TESTS PASSED\n");
     return 0;

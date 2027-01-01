@@ -1,4 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">NOMI 麦克风</string>
+    <string name="status_echo_suppressed">防回声静音</string>
 </resources>

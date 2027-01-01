@@ -79,6 +79,7 @@ public class WifiDuplexRecoveryTest {
         testWriteFailureDoesNotRefreshEchoInterlockAndResetsSpkVis();
         testDeadObjectReleasesPlayerWithoutDeadlockingWifiPlayerLock();
         testRunWifiLoopRecoversPlayerWithRateLimitingAndKeepsMicUnmuted();
+        testEchoSuppressedCallbackDeduplicationAndReset();
         System.out.println("WifiDuplexRecoveryTest: ALL TESTS PASSED");
     }
 
@@ -425,5 +426,62 @@ public class WifiDuplexRecoveryTest {
         }
 
         System.out.println("PASS testRunWifiLoopRecoversPlayerWithRateLimitingAndKeepsMicUnmuted");
+    }
+
+    private static void testEchoSuppressedCallbackDeduplicationAndReset() throws Exception {
+        AudioBridgeService service = new AudioBridgeService();
+        List<Boolean> events = Collections.synchronizedList(new ArrayList<>());
+        service.setCallback(new AudioBridgeService.BridgeCallback() {
+            @Override public void onConnectionChanged(boolean connected) {}
+            @Override public void onAudioLevel(float level) {}
+            @Override public void onMuteChanged(boolean muted) {}
+            @Override public void onEchoSuppressedChanged(boolean suppressed) {
+                events.add(suppressed);
+            }
+        });
+
+        try {
+            TestSupport.assertTrue("Initial isEchoSuppressed must be false", !service.isEchoSuppressed());
+
+            java.lang.reflect.Method notifyEcho = AudioBridgeService.class.getDeclaredMethod(
+                    "notifyEchoSuppressed", boolean.class);
+            notifyEcho.setAccessible(true);
+            java.lang.reflect.Method resetSpk = AudioBridgeService.class.getDeclaredMethod("resetSpeakerVisualState");
+            resetSpk.setAccessible(true);
+            java.lang.reflect.Method notifyConn = AudioBridgeService.class.getDeclaredMethod(
+                    "notifyConnected", boolean.class);
+            notifyConn.setAccessible(true);
+
+            // Repeated false is a no-op
+            notifyEcho.invoke(service, false);
+            TestSupport.assertTrue("Unchanged false must not dispatch callback", events.isEmpty());
+
+            // Transition to true dispatches once; repeated true is deduplicated
+            notifyEcho.invoke(service, true);
+            notifyEcho.invoke(service, true);
+            notifyEcho.invoke(service, true);
+            TestSupport.assertTrue("isEchoSuppressed must be true", service.isEchoSuppressed());
+            TestSupport.assertEquals("Repeated true must dispatch exactly once", 1, events.size());
+            TestSupport.assertEquals("First event must be true", Boolean.TRUE, events.get(0));
+
+            // resetSpeakerVisualState resets to false and dispatches once
+            resetSpk.invoke(service);
+            resetSpk.invoke(service);
+            TestSupport.assertTrue("resetSpeakerVisualState must clear echoSuppressed", !service.isEchoSuppressed());
+            TestSupport.assertEquals("Reset to false must dispatch once", 2, events.size());
+            TestSupport.assertEquals("Second event must be false", Boolean.FALSE, events.get(1));
+
+            // notifyConnected(false) also clears echoSuppressed immediately
+            notifyEcho.invoke(service, true);
+            TestSupport.assertTrue("isEchoSuppressed true before disconnect", service.isEchoSuppressed());
+            notifyConn.invoke(service, false);
+            TestSupport.assertTrue("Disconnect must clear echoSuppressed", !service.isEchoSuppressed());
+            TestSupport.assertEquals("Disconnect must dispatch false transition", 4, events.size());
+            TestSupport.assertEquals("Fourth event must be false", Boolean.FALSE, events.get(3));
+        } finally {
+            service.onDestroy();
+        }
+
+        System.out.println("PASS testEchoSuppressedCallbackDeduplicationAndReset");
     }
 }

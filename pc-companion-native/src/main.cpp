@@ -487,6 +487,7 @@ struct HeaderRenderCache {
     std::unique_ptr<Gdiplus::SolidBrush> gpEyeBrush;
     std::unique_ptr<Gdiplus::SolidBrush> gpMeterFillBrush;
     std::unique_ptr<Gdiplus::Pen> gpTickPen;
+    std::unique_ptr<Gdiplus::Pen> gpEchoBorderPen;
     std::unique_ptr<Gdiplus::GraphicsPath> gpScratchPath;
 
     // Persistent GDI fallback resources
@@ -496,9 +497,11 @@ struct HeaderRenderCache {
     HBRUSH hBrEyeIdle = nullptr;
     HBRUSH hBrEyeConnected = nullptr;
     HBRUSH hBrEyeMuted = nullptr;
+    HBRUSH hBrEyeEchoBlocked = nullptr;
     HPEN hPenEyeIdle = nullptr;
     HPEN hPenEyeConnected = nullptr;
     HPEN hPenEyeMuted = nullptr;
+    HPEN hPenEyeEchoBlocked = nullptr;
     HBRUSH hBrTrack = nullptr;
     HBRUSH hBrMicActive = nullptr;
     HBRUSH hBrMicMuted = nullptr;
@@ -507,6 +510,7 @@ struct HeaderRenderCache {
     HBRUSH hBrMicRed = nullptr;
     HBRUSH hBrMicPeak = nullptr;
     HPEN hPenMeterTick = nullptr;
+    HPEN hPenEchoBorder = nullptr;
     HBRUSH hBrSpk = nullptr;
     HBRUSH hBrBufOk = nullptr;
     HBRUSH hBrBufWarn = nullptr;
@@ -598,9 +602,11 @@ struct HeaderRenderCache {
 
             float tickPenW = std::max(1.0f, scaleDpiF(1.0f, dpi));
             ensureGpPen(gpTickPen, theme.micMeterTick, tickPenW);
+            float echoBorderW = std::max(1.25f, scaleDpiF(1.4f, dpi));
+            ensureGpPen(gpEchoBorderPen, theme.echoBlocked, echoBorderW);
 
             if (!gpCardBrush || !gpCardPen || !gpFaceBrush || !gpTrackBrush || !gpRingPen || !gpEyePen || !gpEyeBrush ||
-                !gpMeterFillBrush || !gpTickPen || !gpScratchPath) {
+                !gpMeterFillBrush || !gpTickPen || !gpEchoBorderPen || !gpScratchPath) {
                 return false;
             }
         } else {
@@ -619,19 +625,23 @@ struct HeaderRenderCache {
             replaceGdiBrush(hBrEyeIdle, theme.eyeIdle);
             replaceGdiBrush(hBrEyeConnected, theme.eyeConnected);
             replaceGdiBrush(hBrEyeMuted, theme.eyeMuted);
+            replaceGdiBrush(hBrEyeEchoBlocked, theme.eyeEchoBlocked);
 
             int borderW = std::max(1, scaleDpi(1, dpi));
             int eyeWpx = std::max(1, scaleDpi(2, dpi));
             replaceGdiPen(hPenBorder, borderW, theme.border);
             replaceGdiPen(hPenMeterTick, borderW, theme.micMeterTick);
+            replaceGdiPen(hPenEchoBorder, borderW, theme.echoBlocked);
             replaceGdiPen(hPenEyeIdle, eyeWpx, theme.eyeIdle);
             replaceGdiPen(hPenEyeConnected, eyeWpx, theme.eyeConnected);
             replaceGdiPen(hPenEyeMuted, eyeWpx, theme.eyeMuted);
+            replaceGdiPen(hPenEyeEchoBlocked, eyeWpx, theme.eyeEchoBlocked);
             gdiRingPenState.invalidate();
 
             if (!hBrFace || !hBrTrack || !hBrMicActive || !hBrMicMuted || !hBrBufOk || !hBrBufWarn || !hBrMicGreen ||
                 !hBrMicYellow || !hBrMicRed || !hBrMicPeak || !hBrSpk || !hBrEyeIdle || !hBrEyeConnected ||
-                !hBrEyeMuted || !hPenBorder || !hPenMeterTick || !hPenEyeIdle || !hPenEyeConnected || !hPenEyeMuted) {
+                !hBrEyeMuted || !hBrEyeEchoBlocked || !hPenBorder || !hPenMeterTick || !hPenEchoBorder ||
+                !hPenEyeIdle || !hPenEyeConnected || !hPenEyeMuted || !hPenEyeEchoBlocked) {
                 return false;
             }
         }
@@ -660,6 +670,7 @@ struct HeaderRenderCache {
 
     void releaseGdiplus() {
         gpScratchPath.reset();
+        gpEchoBorderPen.reset();
         gpTickPen.reset();
         gpMeterFillBrush.reset();
         gpEyeBrush.reset();
@@ -678,9 +689,11 @@ struct HeaderRenderCache {
         releaseGdiObject(hBrEyeIdle);
         releaseGdiObject(hBrEyeConnected);
         releaseGdiObject(hBrEyeMuted);
+        releaseGdiObject(hBrEyeEchoBlocked);
         releaseGdiObject(hPenEyeIdle);
         releaseGdiObject(hPenEyeConnected);
         releaseGdiObject(hPenEyeMuted);
+        releaseGdiObject(hPenEyeEchoBlocked);
         releaseGdiObject(hBrTrack);
         releaseGdiObject(hBrMicActive);
         releaseGdiObject(hBrMicMuted);
@@ -689,6 +702,7 @@ struct HeaderRenderCache {
         releaseGdiObject(hBrMicRed);
         releaseGdiObject(hBrMicPeak);
         releaseGdiObject(hPenMeterTick);
+        releaseGdiObject(hPenEchoBorder);
         releaseGdiObject(hBrSpk);
         releaseGdiObject(hBrBufOk);
         releaseGdiObject(hBrBufWarn);
@@ -1513,10 +1527,11 @@ void applyUiTimerAction(AppState& app, const nomi::UiTimerAction& action) {
 nomi::HeaderVisualKey currentHeaderVisualKey(const AppState& app, uint64_t nowMs) {
     const int trackWidthPx = std::max(0, scaleDpi(app.currentLayout.clientWidth - 190 - 28, app.dpi));
     const bool hintActive = !app.validationHint.empty() && nowMs < app.validationHintUntilMs;
-    return nomi::computeHeaderVisualKey(
-        app.lastStatus.connected, app.lastStatus.muted, app.smoothMic, app.smoothSpk, app.animPhase, trackWidthPx,
-        app.currentLayout.showSpeakerMeter, hintActive, app.headerStatusRevision, app.micMeter.displayFraction(),
-        app.micMeter.peakHoldFraction(), app.micMeter.isClipFlashActive(nowMs), app.theme.highContrast);
+    return nomi::computeHeaderVisualKey(app.lastStatus.connected, app.lastStatus.muted, app.smoothMic, app.smoothSpk,
+                                        app.animPhase, trackWidthPx, app.currentLayout.showSpeakerMeter, hintActive,
+                                        app.headerStatusRevision, app.micMeter.displayFraction(),
+                                        app.micMeter.peakHoldFraction(), app.micMeter.isClipFlashActive(nowMs),
+                                        app.theme.highContrast, app.lastStatus.echoBlocked);
 }
 
 void invalidateHeaderArea(AppState& app) {
@@ -3742,16 +3757,24 @@ void drawStatusHeader(HDC hdc, const RECT& rc, const RECT& rcPaint, AppState& ap
 
     const auto& st = app.lastStatus;
     const bool effectiveMuted = st.connected && st.muted;
+    const bool effectiveEchoBlocked = st.connected && !st.muted && st.echoBlocked;
 
     int ringBright = nomi::computeRingBright(st.connected, st.muted, app.smoothMic, app.smoothSpk, app.animPhase,
-                                             theme.highContrast);
+                                             theme.highContrast, effectiveEchoBlocked);
     nomi::ColorRgb ringCol =
         theme.highContrast
-            ? (effectiveMuted ? theme.ringMuted : (st.connected ? theme.ringConnected : theme.ringIdle))
+            ? (effectiveMuted ? theme.ringMuted
+                              : (effectiveEchoBlocked ? theme.ringEchoBlocked
+                                                      : (st.connected ? theme.ringConnected : theme.ringIdle)))
             : (effectiveMuted ? theme.ringMuted
-                              : nomi::rgb(static_cast<uint8_t>(ringBright), static_cast<uint8_t>(ringBright),
-                                          static_cast<uint8_t>(std::min(255, ringBright + 10))));
-    nomi::ColorRgb eyeCol = effectiveMuted ? theme.eyeMuted : (st.connected ? theme.eyeConnected : theme.eyeIdle);
+                              : (effectiveEchoBlocked
+                                     ? theme.ringEchoBlocked
+                                     : nomi::rgb(static_cast<uint8_t>(ringBright), static_cast<uint8_t>(ringBright),
+                                                 static_cast<uint8_t>(std::min(255, ringBright + 10)))));
+    nomi::ColorRgb eyeCol =
+        effectiveMuted
+            ? theme.eyeMuted
+            : (effectiveEchoBlocked ? theme.eyeEchoBlocked : (st.connected ? theme.eyeConnected : theme.eyeIdle));
 
     auto drawHaloAndEyesGp = [&](Gdiplus::Graphics& gfx) {
         // Dynamic halo ring
@@ -3784,8 +3807,14 @@ void drawStatusHeader(HDC hdc, const RECT& rc, const RECT& rcPaint, AppState& ap
 
     auto drawHaloAndEyesGdi = [&](HDC targetDc) {
         HPEN penRing = cache.ensureGdiRingPen(ringCol, st.connected ? cache.gdiRingWConnected : cache.gdiRingWIdle);
-        HBRUSH brEye = effectiveMuted ? cache.hBrEyeMuted : (st.connected ? cache.hBrEyeConnected : cache.hBrEyeIdle);
-        HPEN penEye = effectiveMuted ? cache.hPenEyeMuted : (st.connected ? cache.hPenEyeConnected : cache.hPenEyeIdle);
+        HBRUSH brEye = effectiveMuted
+                           ? cache.hBrEyeMuted
+                           : (effectiveEchoBlocked ? cache.hBrEyeEchoBlocked
+                                                   : (st.connected ? cache.hBrEyeConnected : cache.hBrEyeIdle));
+        HPEN penEye = effectiveMuted
+                          ? cache.hPenEyeMuted
+                          : (effectiveEchoBlocked ? cache.hPenEyeEchoBlocked
+                                                  : (st.connected ? cache.hPenEyeConnected : cache.hPenEyeIdle));
 
         HGDIOBJ oldBr = SelectObject(targetDc, GetStockObject(NULL_BRUSH));
         HGDIOBJ oldPen = SelectObject(targetDc, penRing);
@@ -3839,9 +3868,10 @@ void drawStatusHeader(HDC hdc, const RECT& rc, const RECT& rcPaint, AppState& ap
     nomi::ColorRgb spkBarCol = theme.spkBar;
 
     const uint64_t nowMs = GetTickCount64();
-    const float micFrac = (st.connected && !effectiveMuted) ? app.micMeter.displayFraction() : 0.0f;
-    const float micPeakFrac = (st.connected && !effectiveMuted) ? app.micMeter.peakHoldFraction() : 0.0f;
-    const bool micClipFlash = st.connected && !effectiveMuted && app.micMeter.isClipFlashActive(nowMs);
+    const bool micActive = st.connected && !st.muted && !st.echoBlocked;
+    const float micFrac = micActive ? app.micMeter.displayFraction() : 0.0f;
+    const float micPeakFrac = micActive ? app.micMeter.peakHoldFraction() : 0.0f;
+    const bool micClipFlash = micActive && app.micMeter.isClipFlashActive(nowMs);
     const float yellowFrac = nomi::dbfsToMeterFraction(nomi::kMicZoneYellowDbfs);
     const float redFrac = nomi::dbfsToMeterFraction(nomi::kMicZoneRedDbfs);
     const int subY0 = scaleDpi(48, dpi);
@@ -3932,6 +3962,12 @@ void drawStatusHeader(HDC hdc, const RECT& rc, const RECT& rcPaint, AppState& ap
                                   cache.micMeterBy, clipW, cache.meterBh);
                 gfx.Restore(clipState);
             }
+            if (effectiveEchoBlocked) {
+                cache.gpScratchPath->Reset();
+                addRoundedRectPath(*cache.gpScratchPath, cache.meterBx0, cache.micMeterBy, cache.meterBw, cache.meterBh,
+                                   cache.meterBr);
+                gfx.DrawPath(cache.gpEchoBorderPen.get(), cache.gpScratchPath.get());
+            }
         }
 
         // Dynamic speaker meter fill
@@ -4008,6 +4044,13 @@ void drawStatusHeader(HDC hdc, const RECT& rc, const RECT& rcPaint, AppState& ap
                 RECT rClip{cache.gdiMeterBx1 - clipW, cache.gdiMicTop, cache.gdiMeterBx1, cache.gdiMicBottom};
                 FillRect(mem, &rClip, cache.hBrMicRed);
             }
+            if (effectiveEchoBlocked) {
+                HGDIOBJ prevBrush = SelectObject(mem, GetStockObject(NULL_BRUSH));
+                HGDIOBJ prevPen = SelectObject(mem, cache.hPenEchoBorder);
+                Rectangle(mem, cache.gdiMeterBx0, cache.gdiMicTop, cache.gdiMeterBx1, cache.gdiMicBottom);
+                SelectObject(mem, prevPen);
+                SelectObject(mem, prevBrush);
+            }
         }
 
         auto drawGdiMeterFill = [&](int top, int bottom, float level, HBRUSH fillBrush) {
@@ -4049,8 +4092,24 @@ void drawStatusHeader(HDC hdc, const RECT& rc, const RECT& rcPaint, AppState& ap
     SetTextColor(mem, static_cast<COLORREF>(st.connected ? theme.ok : (wifiAttentionHeader ? theme.warn : theme.text)));
     RECT rTitle{scaleDpi(132, dpi), scaleDpi(22, dpi), w - scaleDpi(26, dpi), scaleDpi(46, dpi)};
     std::wstring title = st.transport;
-    if (effectiveMuted) title += nomi::tr(nomi::StrId::StatusMutedBadge);
-    DrawTextW(mem, title.c_str(), -1, &rTitle, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    if (effectiveMuted) {
+        title += nomi::tr(nomi::StrId::StatusMutedBadge);
+        DrawTextW(mem, title.c_str(), -1, &rTitle, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    } else if (effectiveEchoBlocked) {
+        DrawTextW(mem, title.c_str(), -1, &rTitle, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        SIZE transportSz{};
+        if (GetTextExtentPoint32W(mem, title.c_str(), static_cast<int>(title.size()), &transportSz)) {
+            RECT rBadge = rTitle;
+            rBadge.left = std::min(rTitle.right, rTitle.left + transportSz.cx);
+            if (rBadge.left < rBadge.right) {
+                SetTextColor(mem, static_cast<COLORREF>(theme.echoBlocked));
+                DrawTextW(mem, nomi::tr(nomi::StrId::StatusEchoBlockedBadge), -1, &rBadge,
+                          DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            }
+        }
+    } else {
+        DrawTextW(mem, title.c_str(), -1, &rTitle, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    }
 
     SelectObject(mem, app.hFontSmall);
     if (st.connected) {
@@ -4088,10 +4147,11 @@ void drawStatusHeader(HDC hdc, const RECT& rc, const RECT& rcPaint, AppState& ap
     }
 
     // Meter labels
-    SetTextColor(mem, static_cast<COLORREF>(theme.subText));
+    SetTextColor(mem, static_cast<COLORREF>(effectiveEchoBlocked ? theme.echoBlocked : theme.subText));
     RECT rMicLbl{scaleDpi(132, dpi), scaleDpi(76, dpi), scaleDpi(186, dpi), scaleDpi(92, dpi)};
     DrawTextW(mem, nomi::tr(nomi::StrId::MeterWatchMic), -1, &rMicLbl, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
     if (showSpeakerMeter) {
+        SetTextColor(mem, static_cast<COLORREF>(theme.subText));
         RECT rSpkLbl{scaleDpi(132, dpi), scaleDpi(100, dpi), scaleDpi(186, dpi), scaleDpi(116, dpi)};
         DrawTextW(mem, nomi::tr(nomi::StrId::MeterSpeakerOut), -1, &rSpkLbl, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
     }
@@ -5773,6 +5833,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             app->lastStatus.spkLevel = meters.spkLevel;
             app->lastStatus.bufferMs = meters.bufferMs;
             app->lastStatus.battery = meters.battery;
+            app->lastStatus.echoBlocked = meters.echoBlocked;
 
             const bool effectiveMuted = app->lastStatus.connected && app->lastStatus.muted;
             if (!effectiveMuted) {
@@ -5781,7 +5842,8 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             }
             app->smoothMic += (meters.micLevel - app->smoothMic) * 0.35f;
             app->smoothSpk += (meters.spkLevel - app->smoothSpk) * 0.35f;
-            app->micMeter.update(meters.connected, meters.muted, meters.micPeakDbfs, meters.micClipCount, nowMs);
+            app->micMeter.update(meters.connected, meters.muted || meters.echoBlocked, meters.micPeakDbfs,
+                                 meters.micClipCount, nowMs);
 
             const nomi::HeaderVisualKey key = currentHeaderVisualKey(*app, nowMs);
             const nomi::HeaderDirtyRegion dirty = app->headerDirty.classifyDirty(key);

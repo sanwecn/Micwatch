@@ -357,6 +357,14 @@ public final class WatchStrings {
         return muted ? "Muted" : "Unmuted";
     }
 
+    public static String echoSuppressedLabel() {
+        return echoSuppressedLabel(activeLang);
+    }
+
+    public static String echoSuppressedLabel(Lang lang) {
+        return isZh(lang) ? "防回声静音" : "Echo Guard";
+    }
+
     public static String longPressExit() {
         return longPressExit(activeLang);
     }

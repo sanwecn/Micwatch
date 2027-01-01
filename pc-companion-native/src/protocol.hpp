@@ -365,6 +365,7 @@ struct LiveMeters {
     float spkLevel = 0.0f;
     bool connected = false;
     bool muted = false;
+    bool echoBlocked = false;
     float bufferMs = 0.0f;
     int battery = -1;
 };
@@ -403,6 +404,7 @@ struct EngineStatus {
     std::wstring errorSummary;
     int battery = -1;
     bool muted = false;
+    bool echoBlocked = false;
     float micLevel = 0.0f;
     float spkLevel = 0.0f;
     float bufferMs = 0.0f;

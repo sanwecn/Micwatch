@@ -48,6 +48,12 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
     private static final int FG_B = 255;
     private static final int COLOR_FG = 0xFF000000 | (FG_R << 16) | (FG_G << 8) | FG_B;
 
+    // Distinct warm-amber tone for Wi-Fi duplex echo-interlock visual feedback (never confused with mic pickup or mute)
+    private static final int ECHO_R = 240;
+    private static final int ECHO_G = 184;
+    private static final int ECHO_B = 88;
+    private static final int COLOR_ECHO = 0xFF000000 | (ECHO_R << 16) | (ECHO_G << 8) | ECHO_B;
+
     static final float MAX_OVERLAY_FONT_SCALE = 1.35f;
     static final float ROUND_BOTTOM_INSET_FACTOR = 0.15f;
     private static final float HINT_TEXT_SP = 10f;
@@ -116,6 +122,11 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
     private final Paint textPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint bannerFillPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint bannerStrokePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint echoHaloPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint echoHaloGlowPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint echoPillFillPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint echoPillStrokePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint echoTextPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint.FontMetrics tempFontMetrics = new Paint.FontMetrics();
     private final FittedText cachedBannerText = new FittedText();
     private final FittedText cachedWaitingText = new FittedText();
@@ -144,6 +155,7 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
     private volatile boolean connected = false;
     private volatile boolean muted = false;
     private volatile boolean wifiDuplexActive = false;
+    private volatile boolean echoSuppressed = false;
     private volatile float targetLevel = 0f;
     private volatile String localIp = "";
 
@@ -172,6 +184,7 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
     private long lastAudioSignalMs = 0L;
 
     private float muteBlend = 0f;
+    private float echoBlend = 0f;
     private float sleepBlend = 0f;
     private float connectBlend = 0f;
 
@@ -286,6 +299,27 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
         bannerStrokePaint.setStyle(Paint.Style.STROKE);
         bannerStrokePaint.setColor(COLOR_FG);
         bannerStrokePaint.setStrokeWidth(2.2f);
+
+        echoHaloPaint.setStyle(Paint.Style.STROKE);
+        echoHaloPaint.setColor(COLOR_ECHO);
+        echoHaloPaint.setStrokeCap(Paint.Cap.ROUND);
+        echoHaloPaint.setStrokeJoin(Paint.Join.ROUND);
+
+        echoHaloGlowPaint.setStyle(Paint.Style.STROKE);
+        echoHaloGlowPaint.setColor(COLOR_ECHO);
+        echoHaloGlowPaint.setStrokeCap(Paint.Cap.ROUND);
+        echoHaloGlowPaint.setStrokeJoin(Paint.Join.ROUND);
+
+        echoPillFillPaint.setStyle(Paint.Style.FILL);
+        echoPillFillPaint.setColor(Color.rgb(34, 26, 14));
+
+        echoPillStrokePaint.setStyle(Paint.Style.STROKE);
+        echoPillStrokePaint.setColor(COLOR_ECHO);
+        echoPillStrokePaint.setStrokeWidth(2.0f);
+
+        echoTextPaint.setColor(COLOR_ECHO);
+        echoTextPaint.setTextAlign(Paint.Align.CENTER);
+        echoTextPaint.setTextSize(hintTextSizePx);
     }
 
     private void refreshOverlayMetrics() {
@@ -527,6 +561,14 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
         return WatchStrings.muteBanner(muted);
     }
 
+    static String getEchoSuppressedLabel() {
+        return WatchStrings.echoSuppressedLabel();
+    }
+
+    static boolean isEffectiveEchoSuppressed(boolean connected, boolean muted, boolean echoSuppressed) {
+        return connected && !muted && echoSuppressed;
+    }
+
     static boolean shouldTriggerSingleTapHint(
             boolean singleTapPending, boolean pointerDown, long lastTapUpMs, long nowMs) {
         return singleTapPending && !pointerDown && (nowMs - lastTapUpMs) > DOUBLE_TAP_WINDOW_MS;
@@ -638,6 +680,18 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
         if (this.muted != muted) {
             this.muted = muted;
             if (muted) activeExpr = EXPR_NONE;
+            wakeUp();
+        }
+    }
+
+    public boolean isEchoSuppressed() {
+        return echoSuppressed;
+    }
+
+    public void setEchoSuppressed(boolean suppressed) {
+        if (this.echoSuppressed != suppressed) {
+            this.echoSuppressed = suppressed;
+            if (suppressed) activeExpr = EXPR_NONE;
             wakeUp();
         }
     }
@@ -794,7 +848,30 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
             long nowMs,
             long hudExpireTime,
             long gestureHintExpireTime) {
+        return computeTargetFrameIntervalMs(
+                skin, audioBlend, waveBlend, connectBlend, exprBlend, muteBlend, 0f, sleepBlend,
+                blinking, isGazeMoving, pointerDown, singleTapPending,
+                nowMs, hudExpireTime, gestureHintExpireTime);
+    }
+
+    static long computeTargetFrameIntervalMs(
+            Skin skin,
+            float audioBlend,
+            float waveBlend,
+            float connectBlend,
+            float exprBlend,
+            float muteBlend,
+            float echoBlend,
+            float sleepBlend,
+            boolean blinking,
+            boolean isGazeMoving,
+            boolean pointerDown,
+            boolean singleTapPending,
+            long nowMs,
+            long hudExpireTime,
+            long gestureHintExpireTime) {
         boolean isTransitioning = (muteBlend > 0.01f && muteBlend < 0.99f)
+                || (echoBlend > 0.01f && echoBlend < 0.99f)
                 || (sleepBlend > 0.01f && sleepBlend < 0.99f)
                 || (connectBlend > 0.01f && connectBlend < 0.99f)
                 || (waveBlend > 0.01f && waveBlend < 0.99f)
@@ -881,7 +958,7 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
             long nowLoop = SystemClock.uptimeMillis();
             long targetMs = computeTargetFrameIntervalMs(
                     skin,
-                    audioBlend, waveBlend, connectBlend, exprBlend, muteBlend, sleepBlend,
+                    audioBlend, waveBlend, connectBlend, exprBlend, muteBlend, echoBlend, sleepBlend,
                     blinking, isGazeMoving, pointerDown, singleTapPending,
                     nowLoop, hudExpireTime, gestureHintExpireTime);
             long spent = SystemClock.uptimeMillis() - frameStart;
@@ -990,6 +1067,9 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
             wakeUp();
         }
 
+        // Priority: Disconnected > Manual Mute > Echo-Guard Auto-Mute > Normal Pickup
+        boolean effectiveEcho = isEffectiveEchoSuppressed(connected, muted, echoSuppressed);
+
         // Pre-AGC SNR-gated acoustic energy -> restrained halo fade & gentle eye life
         float lvlIn = (connected && !muted) ? targetLevel : 0f;
         float lvlRate = lvlIn > smoothLevel ? 14f : 5.5f;
@@ -999,12 +1079,16 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
             lastAudioSignalMs = now;
             lastActivityMs = now;
         }
-        boolean isAudioActive = connected && !muted && lastAudioSignalMs > 0L
+        if (effectiveEcho) {
+            lastActivityMs = now;
+        }
+        boolean isAudioActive = connected && !muted && !effectiveEcho && lastAudioSignalMs > 0L
                 && (now - lastAudioSignalMs) <= AUDIO_HOLD_MS;
-        boolean isWaving = connected && !muted && !isAudioActive && now < waveHelloEndMs;
+        boolean isWaving = connected && !muted && !effectiveEcho && !isAudioActive && now < waveHelloEndMs;
 
         audioBlend = approach(audioBlend, isAudioActive ? 1f : 0f, dt, isAudioActive ? 5.8f : 3.2f);
         muteBlend = approach(muteBlend, muted ? 1f : 0f, dt, 7.0f);
+        echoBlend = approach(echoBlend, effectiveEcho ? 1f : 0f, dt, effectiveEcho ? 9.5f : 6.0f);
         connectBlend = approach(connectBlend, connected ? 1f : 0f, dt, 4.5f);
         waveBlend = approach(waveBlend, isWaving ? 1f : 0f, dt, isWaving ? 8.0f : 5.0f);
 
@@ -1020,14 +1104,14 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
         // Advance gentle halo ripple phase
         haloPhase += dt * (1.8f + smoothLevel * 2.4f);
 
-        boolean shouldSleep = connected && !muted && !isAudioActive && !isWaving
+        boolean shouldSleep = connected && !muted && !effectiveEcho && !isAudioActive && !isWaving
                 && (now - lastActivityMs > IDLE_SLEEP_DELAY_MS)
                 && (now > hudExpireTime) && (now >= gestureHintExpireTime) && !pointerDown;
         sleepBlend = approach(sleepBlend, shouldSleep ? 1f : 0f, dt, shouldSleep ? 1.1f : 6.5f);
 
         // Idle micro-expression scheduler (only in calm connected idle)
         boolean deskAlertActive = now < deskAlertUntilMs && hudExpireTime == deskAlertUntilMs;
-        boolean canExpress = deskAlertActive || (connected && !muted && !isAudioActive && !isWaving
+        boolean canExpress = deskAlertActive || (connected && !muted && !effectiveEcho && !isAudioActive && !isWaving
                 && !shouldSleep && now > hudExpireTime);
         if (!canExpress) {
             activeExpr = EXPR_NONE;
@@ -1422,6 +1506,37 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
                         w, h, roundScreen, chinInsetPx, squareBottomMarginPx, gSize);
                 textPaint.setAlpha(Math.round(hintVis * 175f));
                 canvas.drawText(hintText, w * 0.5f, gY, textPaint);
+            } else if (echoBlend > 0.05f && connectBlend > 0.05f && muteBlend < 0.5f) {
+                float echoVis = echoBlend * connectBlend * (1f - muteBlend);
+                String echoText = getEchoSuppressedLabel();
+                float badgeTextSize = Math.min(gestureHintTextSizePx, h * 0.068f);
+                echoTextPaint.setTextSize(badgeTextSize);
+                float maxTextWidth = roundScreen ? (w * 0.64f) : (w * 0.78f);
+                float textW = echoTextPaint.measureText(echoText);
+                if (textW > maxTextWidth && textW > 0f) {
+                    badgeTextSize *= (maxTextWidth / textW);
+                    echoTextPaint.setTextSize(badgeTextSize);
+                    textW = echoTextPaint.measureText(echoText);
+                }
+                float pillH = Math.max(26f, badgeTextSize * 1.95f);
+                float pillW = Math.min(w * 0.76f, Math.max(pillH * 2.2f, textW + pillH * 0.9f));
+                float safeBottomY = computeBottomTextBaselineY(
+                        w, h, roundScreen, chinInsetPx, squareBottomMarginPx, badgeTextSize);
+                float pillCx = w * 0.5f;
+                float pillCy = Math.max(h * 0.73f, safeBottomY - pillH * 0.30f);
+                tempRect.set(pillCx - pillW * 0.5f, pillCy - pillH * 0.5f,
+                        pillCx + pillW * 0.5f, pillCy + pillH * 0.5f);
+
+                echoPillFillPaint.setAlpha(Math.round(echoVis * 215f));
+                canvas.drawRoundRect(tempRect, pillH * 0.5f, pillH * 0.5f, echoPillFillPaint);
+
+                echoPillStrokePaint.setAlpha(Math.round(echoVis * 195f));
+                canvas.drawRoundRect(tempRect, pillH * 0.5f, pillH * 0.5f, echoPillStrokePaint);
+
+                echoTextPaint.getFontMetrics(tempFontMetrics);
+                float textBaseline = pillCy - (tempFontMetrics.ascent + tempFontMetrics.descent) * 0.5f;
+                echoTextPaint.setAlpha(Math.round(echoVis * 235f));
+                canvas.drawText(echoText, pillCx, textBaseline, echoTextPaint);
             } else if (connectBlend < 0.98f) {
                 if (Float.isNaN(breatheWave)) {
                     breatheWave = (float) Math.sin(tSec * 1.75);
@@ -1658,8 +1773,8 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
         }
 
         // B. Ultra-fine restrained original NOMI wave halo: invisible when quiet, softly fades in when sound > noise floor
-        if (audioBlend > 0.01f && connectBlend > 0.05f) {
-            float vis = audioBlend * connectBlend;
+        if (audioBlend > 0.01f && echoBlend < 0.99f && connectBlend > 0.05f) {
+            float vis = audioBlend * (1f - echoBlend) * connectBlend;
             float waveAmp = (1.8f + smoothLevel * 4.2f) * audioBlend; // Restrained +/-2..6px ripple
             float expand = breathe * 1.4f + smoothLevel * 2.5f;
 
@@ -1674,6 +1789,23 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
             haloPaint.setStrokeWidth(2.5f);
             haloPaint.setAlpha(Math.round(baseAlpha * (0.48f + 0.30f * smoothLevel) * vis));
             canvas.drawPath(wavePath, haloPaint);
+        }
+
+        // C. Distinct warm-amber echo-guard halo during Wi-Fi duplex speaker playback (never disguised as mic pickup)
+        if (echoBlend > 0.01f && connectBlend > 0.05f && muteBlend < 0.95f) {
+            float vis = echoBlend * connectBlend * (1f - muteBlend);
+            float waveAmp = (0.9f + smoothLevel * 2.0f) * echoBlend;
+            float expand = breathe * 0.8f + smoothLevel * 1.2f;
+
+            buildAnimatedSquirclePath(wavePath, cx, cy, halfW + expand, halfH + expand, waveAmp, haloPhase * 0.65f);
+
+            echoHaloGlowPaint.setStrokeWidth(6.0f);
+            echoHaloGlowPaint.setAlpha(Math.round(baseAlpha * 0.14f * vis));
+            canvas.drawPath(wavePath, echoHaloGlowPaint);
+
+            echoHaloPaint.setStrokeWidth(2.2f);
+            echoHaloPaint.setAlpha(Math.round(baseAlpha * (0.42f + 0.22f * smoothLevel) * vis));
+            canvas.drawPath(wavePath, echoHaloPaint);
         }
     }
 
