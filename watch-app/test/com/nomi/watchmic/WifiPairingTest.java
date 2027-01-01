@@ -8,6 +8,7 @@ import java.net.DatagramSocket;
 import java.net.Inet4Address;
 import java.net.InetAddress;
 import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -27,6 +28,11 @@ import java.util.concurrent.atomic.AtomicReference;
  * short-TTL snapshot caching, discovery DatagramPacket reuse, and BridgeCallback defaults.
  */
 public class WifiPairingTest {
+    private static final String TEST_HANDSHAKE_VERSION = "v2";
+    private static final byte[] TEST_HS_LABEL_W2P = "NOMI_HS_W2P_V1".getBytes(StandardCharsets.US_ASCII);
+    private static final byte[] TEST_HS_LABEL_P2W = "NOMI_HS_P2W_V1".getBytes(StandardCharsets.US_ASCII);
+    private static final byte[] TEST_HS_LABEL_PAIR = "NOMI_HS_PAIR_V1".getBytes(StandardCharsets.US_ASCII);
+
     public static void main(String[] args) throws Exception {
         TestSupport.resetPassed();
         testResolveLocalIpv4Address();
@@ -503,7 +509,7 @@ public class WifiPairingTest {
 
             InetAddress loopback = InetAddress.getByName("127.0.0.1");
             byte[] pcNonce = WifiCrypto.generateHandshakeNonce();
-            byte[] unsolicitedBytes = WifiCrypto.buildPcHello(origPsk, pcUplinkPort, watchDownPort, pcNonce, null)
+            byte[] unsolicitedBytes = buildPcHelloForTest(origPsk, pcUplinkPort, watchDownPort, pcNonce, null)
                     .getBytes(StandardCharsets.UTF_8);
             pcDiscSock.send(new DatagramPacket(unsolicitedBytes, unsolicitedBytes.length, loopback, watchDiscPort));
 
@@ -511,12 +517,12 @@ public class WifiPairingTest {
             DatagramPacket rx = new DatagramPacket(rxBuf, rxBuf.length);
             pcDiscSock.receive(rx);
             String watchHello = new String(rx.getData(), 0, rx.getLength(), StandardCharsets.UTF_8);
-            byte[] watchNonce = WifiCrypto.parseAndVerifyWatchHello(watchHello, origPsk);
+            byte[] watchNonce = parseAndVerifyWatchHelloForTest(watchHello, origPsk);
             TestSupport.assertTrue("watch handshake replies authenticated with original PSK", watchNonce != null);
             TestSupport.assertTrue("watch handshake does not authenticate with canceled replacement PSK",
-                    WifiCrypto.parseAndVerifyWatchHello(watchHello, replacementPsk) == null);
+                    parseAndVerifyWatchHelloForTest(watchHello, replacementPsk) == null);
 
-            byte[] pairedReplyBytes = WifiCrypto.buildPcHello(origPsk, pcUplinkPort, watchDownPort, pcNonce, watchNonce)
+            byte[] pairedReplyBytes = buildPcHelloForTest(origPsk, pcUplinkPort, watchDownPort, pcNonce, watchNonce)
                     .getBytes(StandardCharsets.UTF_8);
             pcDiscSock.send(new DatagramPacket(pairedReplyBytes, pairedReplyBytes.length, loopback, watchDiscPort));
 
@@ -531,6 +537,58 @@ public class WifiPairingTest {
             watchDownSock.close();
             pcUplinkRx.close();
         }
+    }
+
+    private static String buildPcHelloForTest(
+            byte[] psk, int uplinkPort, int downlinkPort, byte[] pcNonce, byte[] watchNonce) {
+        if (psk == null || psk.length != Protocol.WIFI_CRYPTO_KEY_LEN
+                || pcNonce == null || pcNonce.length != Protocol.WIFI_CRYPTO_HS_NONCE_LEN) {
+            throw new IllegalArgumentException("Invalid PSK or pcNonce length");
+        }
+        byte[] portBytes = new byte[]{(byte) ((uplinkPort >>> 8) & 0xFF), (byte) (uplinkPort & 0xFF)};
+        byte[] pcAuth = Arrays.copyOf(
+                WifiCrypto.hmacSha256(psk, TEST_HS_LABEL_P2W, pcNonce, portBytes), Protocol.WIFI_CRYPTO_HS_AUTH_LEN);
+        StringBuilder sb = new StringBuilder();
+        sb.append(Protocol.DISCOVER_PC_PREFIX)
+                .append(uplinkPort).append(':').append(downlinkPort)
+                .append(':').append(TEST_HANDSHAKE_VERSION)
+                .append(':').append(WifiCrypto.toHex(pcNonce))
+                .append(':').append(WifiCrypto.toHex(pcAuth));
+        if (watchNonce != null) {
+            if (watchNonce.length != Protocol.WIFI_CRYPTO_HS_NONCE_LEN) {
+                throw new IllegalArgumentException("Invalid watchNonce length");
+            }
+            byte[] pairAuth = Arrays.copyOf(
+                    WifiCrypto.hmacSha256(psk, TEST_HS_LABEL_PAIR, watchNonce, pcNonce, portBytes),
+                    Protocol.WIFI_CRYPTO_HS_AUTH_LEN);
+            sb.append(':').append(WifiCrypto.toHex(watchNonce)).append(':').append(WifiCrypto.toHex(pairAuth));
+        }
+        return sb.toString();
+    }
+
+    private static byte[] parseAndVerifyWatchHelloForTest(String msg, byte[] psk) {
+        if (msg == null || psk == null || psk.length != Protocol.WIFI_CRYPTO_KEY_LEN) {
+            return null;
+        }
+        if (!msg.startsWith(Protocol.DISCOVER_WATCH_PREFIX)) {
+            return null;
+        }
+        String rest = msg.substring(Protocol.DISCOVER_WATCH_PREFIX.length()).trim();
+        String[] parts = rest.split(":");
+        if (parts.length != 5 || !TEST_HANDSHAKE_VERSION.equals(parts[2])) {
+            return null;
+        }
+        byte[] watchNonce = WifiCrypto.fromHex(parts[3], Protocol.WIFI_CRYPTO_HS_NONCE_LEN);
+        byte[] watchAuth = WifiCrypto.fromHex(parts[4], Protocol.WIFI_CRYPTO_HS_AUTH_LEN);
+        if (watchNonce == null || watchAuth == null) {
+            return null;
+        }
+        byte[] expectedAuth = Arrays.copyOf(
+                WifiCrypto.hmacSha256(psk, TEST_HS_LABEL_W2P, watchNonce), Protocol.WIFI_CRYPTO_HS_AUTH_LEN);
+        if (!MessageDigest.isEqual(watchAuth, expectedAuth)) {
+            return null;
+        }
+        return watchNonce;
     }
 
     private static final class RecordingDatagramSocket extends DatagramSocket {
