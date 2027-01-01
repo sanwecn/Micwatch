@@ -290,9 +290,13 @@ void testDualLanguageFormatters() {
 
     // Hotkey dirty hint & VB-Cable repair feedback strings (EN vs ZH)
     const nomi::StrId feedbackIds[] = {
-        nomi::StrId::BannerVbRepairBtnRepairing, nomi::StrId::HintHotkeyPendingApply,
-        nomi::StrId::HintVbRepairRepairedPrefix, nomi::StrId::HintVbRepairRepairedSuffix,
-        nomi::StrId::HintVbRepairAlreadyHealthy, nomi::StrId::HintVbRepairFailedPrefix,
+        nomi::StrId::BannerVbRepairBtnRepairing,  nomi::StrId::HintHotkeyPendingApply,
+        nomi::StrId::HotkeyInlineConflictPrefix,  nomi::StrId::HotkeyInlineConflictSuffix,
+        nomi::StrId::HotkeyInlineRegFailedPrefix, nomi::StrId::HotkeyInlineRegFailedSuffix,
+        nomi::StrId::HintVbRepairRepairedPrefix,  nomi::StrId::HintVbRepairRepairedSuffix,
+        nomi::StrId::HintVbRepairAlreadyHealthy,  nomi::StrId::HintVbRepairFailedPrefix,
+        nomi::StrId::HintVbRepairErrAccessDenied, nomi::StrId::HintVbRepairErrDeviceMissing,
+        nomi::StrId::HintVbRepairErrDeviceBusy,   nomi::StrId::HintVbRepairErrGeneric,
     };
     for (nomi::StrId id : feedbackIds) {
         const std::wstring enStr = nomi::tr(id, nomi::ResolvedLanguage::English);

@@ -1069,6 +1069,66 @@ void testStitchIdentifierValidationAndIniPreservation() {
     std::printf("[PASS] stitchIdentifierValidationAndIniPreservation\n");
 }
 
+void testHotkeyUiStatusStateMachine() {
+    nomi::HotkeyBinding defBinding;
+    nomi::HotkeyBinding altBinding;
+    assert(nomi::parseHotkeyString(nomi::kDefaultMuteHotkey, defBinding));
+    assert(nomi::parseHotkeyString(L"Ctrl+Alt+F9", altBinding));
+
+    nomi::HotkeyUiStatus uiStatus;
+    assert(uiStatus.health == nomi::HotkeyHealthStatus::Disabled);
+    assert(!uiStatus.hasInlineWarning());
+
+    // 1. Startup registration conflict -> Conflict with failedBinding recorded
+    uiStatus = nomi::transitionHotkeyUiStatusAfterApply(uiStatus, nomi::HotkeyApplyStatus::RegisterFailed, defBinding,
+                                                        /*isAlreadyRegisteredConflict=*/true);
+    assert(uiStatus.health == nomi::HotkeyHealthStatus::Conflict);
+    assert(uiStatus.failedBinding == defBinding);
+    assert(uiStatus.hasInlineWarning());
+
+    // 2. Invalid binding attempt preserves existing Conflict state
+    uiStatus = nomi::transitionHotkeyUiStatusAfterApply(uiStatus, nomi::HotkeyApplyStatus::InvalidBinding,
+                                                        nomi::HotkeyBinding{0u, static_cast<uint32_t>(L'M')}, false);
+    assert(uiStatus.health == nomi::HotkeyHealthStatus::Conflict);
+    assert(uiStatus.failedBinding == defBinding);
+
+    // 3. Successful registration of alternative hotkey -> Active, clears inline warning
+    uiStatus =
+        nomi::transitionHotkeyUiStatusAfterApply(uiStatus, nomi::HotkeyApplyStatus::Registered, altBinding, false);
+    assert(uiStatus.health == nomi::HotkeyHealthStatus::Active);
+    assert(uiStatus.failedBinding.isDisabled());
+    assert(!uiStatus.hasInlineWarning());
+
+    // 4. Attempting another occupied hotkey that rolls back cleanly -> remains Active without inline warning
+    uiStatus = nomi::transitionHotkeyUiStatusAfterApply(uiStatus, nomi::HotkeyApplyStatus::RegisterFailedRestored,
+                                                        defBinding, /*isAlreadyRegisteredConflict=*/true);
+    assert(uiStatus.health == nomi::HotkeyHealthStatus::Active);
+    assert(!uiStatus.hasInlineWarning());
+
+    // 5. Focus-blur resume failure (stolen by another app) -> Conflict with targetBinding
+    uiStatus = nomi::transitionHotkeyUiStatusAfterResume(uiStatus, nomi::HotkeyResumeStatus::FailedLost, altBinding,
+                                                         /*isAlreadyRegisteredConflict=*/true);
+    assert(uiStatus.health == nomi::HotkeyHealthStatus::Conflict);
+    assert(uiStatus.failedBinding == altBinding);
+    assert(uiStatus.hasInlineWarning());
+
+    // 6. Generic registration failure (non-conflict OS error) -> RegisterFailed
+    uiStatus = nomi::transitionHotkeyUiStatusAfterApply(uiStatus, nomi::HotkeyApplyStatus::RegisterFailedLost,
+                                                        defBinding, /*isAlreadyRegisteredConflict=*/false);
+    assert(uiStatus.health == nomi::HotkeyHealthStatus::RegisterFailed);
+    assert(uiStatus.failedBinding == defBinding);
+    assert(uiStatus.hasInlineWarning());
+
+    // 7. Clear / disable -> Disabled, clears inline warning
+    uiStatus = nomi::transitionHotkeyUiStatusAfterApply(uiStatus, nomi::HotkeyApplyStatus::Disabled,
+                                                        nomi::HotkeyBinding{}, false);
+    assert(uiStatus.health == nomi::HotkeyHealthStatus::Disabled);
+    assert(uiStatus.failedBinding.isDisabled());
+    assert(!uiStatus.hasInlineWarning());
+
+    std::printf("[PASS] hotkeyUiStatusStateMachine\n");
+}
+
 } // namespace
 
 int main() {
@@ -1083,6 +1143,7 @@ int main() {
     testParseIniMissingKeysAndInvalidFallbacks();
     testSerializeSanitizesNewlinesAndClampsGains();
     testMuteHotkeyParsingAndFormatting();
+    testHotkeyUiStatusStateMachine();
     testNoiseSuppressionConfigAndLegacyMigration();
     testNoiseStrengthAndGateThresholdPersistence();
     testStitchIdentifierValidationAndIniPreservation();

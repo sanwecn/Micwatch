@@ -1,5 +1,6 @@
 #pragma once
 
+#include "config.hpp"
 #include "protocol.hpp"
 #include "setup_logic.hpp"
 #include "win32_text_file_utils.hpp"
@@ -15,8 +16,9 @@
 namespace nomi {
 
 constexpr int kClientWidth = 488;
-constexpr int kHeaderHeightCompact = 134;
-constexpr int kHeaderHeightDuplex = 148;
+constexpr int kHeaderHeightCompact = 144;
+constexpr int kHeaderHeightDuplex = 164;
+constexpr int kHeaderFooterHeight = 34;
 constexpr int kComboVisualHeight = 24;
 constexpr int kSensorPanelRowHeight = 22;
 constexpr int kSensorPanelRoomEqHeight = 94;
@@ -91,6 +93,7 @@ struct WindowLayout {
     bool showSensorPanel = false;
     bool showTelemetry = false;
     bool showNoiseLevel = false;
+    bool showHotkeyWarning = false;
     SensorPanelConfig sensorPanel{};
 
     int headerHeight = kHeaderHeightCompact;
@@ -202,6 +205,7 @@ struct WindowLayout {
     UiRect hkMute;
     UiRect btnMuteHotkeyApply;
     UiRect btnMuteHotkeyClear;
+    UiRect lblMuteHotkeyWarn;
 
     UiRect btnConnect;
     UiRect btnMute;
@@ -289,11 +293,12 @@ computeWindowLayout(ModePref mode, bool duplexActive, const SetupBannerState& ba
                     bool localMonitorEnabled = false, bool wifiPaired = true, bool showWifiMismatch = false,
                     const SensorPanelConfig& sensorPanel = SensorPanelConfig{}, bool showTelemetry = false,
                     const LayoutWidthHints& widthHints = LayoutWidthHints{},
-                    NoiseSuppressionMode noiseSuppression = NoiseSuppressionMode::Off,
-                    bool wifiPairingPending = false) {
+                    NoiseSuppressionMode noiseSuppression = NoiseSuppressionMode::Off, bool wifiPairingPending = false,
+                    bool showHotkeyWarning = false) {
     WindowLayout lo;
     lo.showTelemetry = showTelemetry;
     lo.showNoiseLevel = shouldShowNoiseLevelSlider(noiseSuppression);
+    lo.showHotkeyWarning = showHotkeyWarning;
     lo.showBanner = banner.visible;
     lo.bannerCollapsed = banner.visible && banner.collapsed;
     lo.showBannerVbCable = banner.visible && !banner.collapsed && banner.needVbCable;
@@ -625,7 +630,15 @@ computeWindowLayout(ModePref mode, bool duplexActive, const SetupBannerState& ba
     lo.hkMute = {118, y, 186, 24};
     lo.btnMuteHotkeyApply = {312, y, 74, 24};
     lo.btnMuteHotkeyClear = {392, y, 74, 24};
-    y += 28;
+    y += 26;
+
+    if (lo.showHotkeyWarning) {
+        lo.lblMuteHotkeyWarn = {18, y, kClientWidth - 36, 18};
+        y += 22;
+    } else {
+        lo.lblMuteHotkeyWarn = {};
+        y += 2;
+    }
 
     lo.btnConnect = {18, y, 84, 32};
     lo.btnMute = {110, y, 84, 32};
@@ -644,7 +657,8 @@ inline bool shouldDefaultBannerCollapsed(ModePref mode, bool duplexActive, const
                                          const SensorPanelConfig& sensorPanel = SensorPanelConfig{},
                                          bool showTelemetry = false,
                                          const LayoutWidthHints& widthHints = LayoutWidthHints{},
-                                         NoiseSuppressionMode noiseSuppression = NoiseSuppressionMode::Off) {
+                                         NoiseSuppressionMode noiseSuppression = NoiseSuppressionMode::Off,
+                                         bool wifiPairingPending = false, bool showHotkeyWarning = false) {
     if (!banner.visible || maxClientHeight <= 0) {
         return false;
     }
@@ -652,9 +666,9 @@ inline bool shouldDefaultBannerCollapsed(ModePref mode, bool duplexActive, const
         mode, !banner.needVbCable && banner.vbCableHealth != VbCableHealthStatus::InputDisabled, banner.needAdb,
         /*collapsed=*/false, banner.vbCableHealth, banner.needWatchApp, banner.needDefaultMicHint, banner.needBtPairing,
         banner.needVbRouteFix, /*dismissDefaultMicHint=*/false);
-    const WindowLayout expandedLayout =
-        computeWindowLayout(mode, duplexActive, expanded, localMonitorEnabled, wifiPaired, showWifiMismatch,
-                            sensorPanel, showTelemetry, widthHints, noiseSuppression);
+    const WindowLayout expandedLayout = computeWindowLayout(
+        mode, duplexActive, expanded, localMonitorEnabled, wifiPaired, showWifiMismatch, sensorPanel, showTelemetry,
+        widthHints, noiseSuppression, wifiPairingPending, showHotkeyWarning);
     return expandedLayout.clientHeight > maxClientHeight;
 }
 
@@ -1230,6 +1244,103 @@ enum class StatusFooterTone {
     Error,
 };
 
+enum class StatusFeedbackTier : uint8_t {
+    None = 0,
+    Transient = 1,
+    Persistent = 2,
+};
+
+constexpr uint64_t kTransientFeedbackTimeoutMs = 6000ULL;
+
+struct StatusFeedbackState {
+    StatusFeedbackTier tier = StatusFeedbackTier::None;
+    StatusFooterTone tone = StatusFooterTone::Warning;
+    std::wstring text;
+    uint64_t expireMs = 0;
+
+    void clear() {
+        tier = StatusFeedbackTier::None;
+        tone = StatusFooterTone::Warning;
+        text.clear();
+        expireMs = 0;
+    }
+
+    void setTransient(std::wstring msg, uint64_t nowMs, StatusFooterTone msgTone = StatusFooterTone::Warning,
+                      uint64_t durationMs = kTransientFeedbackTimeoutMs) {
+        if (msg.empty()) {
+            clear();
+            return;
+        }
+        tier = StatusFeedbackTier::Transient;
+        tone = msgTone;
+        text = std::move(msg);
+        expireMs = nowMs + durationMs;
+    }
+
+    void setPersistent(std::wstring msg, StatusFooterTone msgTone = StatusFooterTone::Warning) {
+        if (msg.empty()) {
+            clear();
+            return;
+        }
+        tier = StatusFeedbackTier::Persistent;
+        tone = msgTone;
+        text = std::move(msg);
+        expireMs = 0;
+    }
+
+    bool isActive(uint64_t nowMs) const {
+        if (text.empty() || tier == StatusFeedbackTier::None) {
+            return false;
+        }
+        if (tier == StatusFeedbackTier::Persistent) {
+            return true;
+        }
+        return nowMs < expireMs;
+    }
+};
+
+inline std::wstring formatHotkeyConflictHint(const HotkeyBinding& binding, bool isAlreadyRegisteredConflict,
+                                             ResolvedLanguage lang = getActiveLanguage()) {
+    const std::wstring formatted = formatHotkeyBinding(binding);
+    const StrId suffixId =
+        isAlreadyRegisteredConflict ? StrId::HintHotkeyConflictSuffix : StrId::HintHotkeyRegFailedSuffix;
+    return std::wstring(tr(StrId::HintHotkeyConflictPrefix, lang)) + formatted + tr(suffixId, lang);
+}
+
+inline std::wstring formatHotkeyInlineWarning(const HotkeyUiStatus& status,
+                                              ResolvedLanguage lang = getActiveLanguage()) {
+    if (!status.hasInlineWarning()) {
+        return L"";
+    }
+    const std::wstring formatted = formatHotkeyBinding(status.failedBinding);
+    if (status.health == HotkeyHealthStatus::Conflict) {
+        return std::wstring(tr(StrId::HotkeyInlineConflictPrefix, lang)) + formatted +
+               tr(StrId::HotkeyInlineConflictSuffix, lang);
+    }
+    return std::wstring(tr(StrId::HotkeyInlineRegFailedPrefix, lang)) + formatted +
+           tr(StrId::HotkeyInlineRegFailedSuffix, lang);
+}
+
+inline std::wstring formatVbCableRepairErrorHint(uint32_t hr, ResolvedLanguage lang = getActiveLanguage()) {
+    switch (hr) {
+    case 0x80070005u: // E_ACCESSDENIED
+    case 0x800702E4u: // HRESULT_FROM_WIN32(ERROR_ELEVATION_REQUIRED)
+        return tr(StrId::HintVbRepairErrAccessDenied, lang);
+    case 0x80070490u: // E_NOTFOUND
+    case 0x80070491u: // HRESULT_FROM_WIN32(ERROR_NO_MATCH)
+    case 0x88890004u: // AUDCLNT_E_DEVICE_INVALIDATED
+    case 0x8889000Fu: // AUDCLNT_E_ENDPOINT_CREATE_FAILED
+        return tr(StrId::HintVbRepairErrDeviceMissing, lang);
+    case 0x8889000Au: // AUDCLNT_E_DEVICE_IN_USE
+    case 0x8889000Eu: // AUDCLNT_E_EXCLUSIVE_MODE_NOT_ALLOWED
+    case 0x88890010u: // AUDCLNT_E_SERVICE_NOT_RUNNING
+    case 0x800700AAu: // HRESULT_FROM_WIN32(ERROR_BUSY)
+        return tr(StrId::HintVbRepairErrDeviceBusy, lang);
+    default:
+        return tr(StrId::HintVbRepairErrGeneric, lang);
+    }
+}
+
 struct StatusFooterDisplay {
     StatusFooterTone tone = StatusFooterTone::Subtle;
     std::wstring text;
@@ -1237,9 +1348,11 @@ struct StatusFooterDisplay {
 
 inline StatusFooterDisplay resolveStatusFooter(const EngineStatus& st, const std::wstring& validationHint,
                                                bool validationHintActive, ResolvedLanguage lang = getActiveLanguage(),
-                                               const std::wstring& pendingPairingCodeDisplay = L"") {
+                                               const std::wstring& pendingPairingCodeDisplay = L"",
+                                               bool dismissDefaultMicHint = false,
+                                               StatusFooterTone validationHintTone = StatusFooterTone::Warning) {
     if (validationHintActive && !validationHint.empty()) {
-        return {StatusFooterTone::Warning, validationHint};
+        return {validationHintTone, validationHint};
     }
     if (!st.errorCode.empty()) {
         return {StatusFooterTone::Error, formatPlainDiagnosticError(st.errorCode, lang)};
@@ -1296,7 +1409,7 @@ inline StatusFooterDisplay resolveStatusFooter(const EngineStatus& st, const std
         if (!st.outputIsVbCable) {
             return {StatusFooterTone::Warning, tr(StrId::FooterOutputNotVbCable, lang)};
         }
-        if (st.vbCableHealth.needsDefaultCaptureHint()) {
+        if (!dismissDefaultMicHint && st.vbCableHealth.needsDefaultCaptureHint()) {
             return {StatusFooterTone::Subtle, tr(StrId::FooterVbNotDefaultMic, lang)};
         }
         break;

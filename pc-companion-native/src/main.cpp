@@ -72,6 +72,7 @@ constexpr UINT kAudioDeviceDebounceMs = 300;
 constexpr UINT kUsbDeviceDebounceMs = 200;
 constexpr int HOTKEY_ID_MUTE = 1;
 constexpr UINT_PTR kHotkeyEditSubclassId = 1;
+constexpr UINT_PTR kHeaderFooterTooltipId = 1;
 #ifndef MOD_NOREPEAT
 constexpr UINT MOD_NOREPEAT = 0x4000;
 #endif
@@ -1115,9 +1116,9 @@ struct AppState {
     std::wstring lastBtnMuteText;
     int lastBtnMuteEnabled = -1;
 
-    std::wstring validationHint;
-    ULONGLONG validationHintUntilMs = 0;
+    nomi::StatusFeedbackState feedback;
     nomi::HotkeyRegistrationState muteHotkeyState;
+    nomi::HotkeyUiStatus muteHotkeyUiStatus;
     nomi::HotkeyBinding pendingMuteHotkey;
     std::wstring activeMuteHotkey;
 
@@ -1138,6 +1139,7 @@ struct AppState {
     bool layoutWifiMismatch = false;
     bool layoutMonitorEnabled = false;
     bool layoutShowTelemetry = false;
+    bool layoutHotkeyWarning = false;
     nomi::NoiseSuppressionMode layoutNoiseSuppression = nomi::NoiseSuppressionMode::Off;
     nomi::SensorPanelConfig layoutSensorPanel;
     nomi::SetupBannerState bannerState;
@@ -1224,6 +1226,11 @@ struct AppState {
     HWND chkEcho = nullptr, chkAutostart = nullptr, chkMonitor = nullptr, chkPresenceWake = nullptr,
          chkTelemetry = nullptr;
     HWND lblMuteHotkey = nullptr, hkMute = nullptr, btnMuteHotkeyApply = nullptr, btnMuteHotkeyClear = nullptr;
+    HWND lblMuteHotkeyWarn = nullptr;
+    HWND hwndFooterTooltip = nullptr;
+    std::wstring lastFooterTooltipText;
+    RECT lastFooterTooltipRect{};
+    bool lastFooterTooltipActive = false;
     int lastBtnMuteHotkeyApplyEnabled = -1;
     int lastBtnMuteHotkeyClearEnabled = -1;
     HWND btnConnect = nullptr, btnMute = nullptr, btnRefresh = nullptr, btnExportDiag = nullptr, btnTray = nullptr;
@@ -1529,7 +1536,7 @@ void applyUiTimerAction(AppState& app, const nomi::UiTimerAction& action) {
 
 nomi::HeaderVisualKey currentHeaderVisualKey(const AppState& app, uint64_t nowMs) {
     const int trackWidthPx = std::max(0, scaleDpi(app.currentLayout.clientWidth - 190 - 28, app.dpi));
-    const bool hintActive = !app.validationHint.empty() && nowMs < app.validationHintUntilMs;
+    const bool hintActive = app.feedback.isActive(nowMs);
     return nomi::computeHeaderVisualKey(app.lastStatus.connected, app.lastStatus.muted, app.smoothMic, app.smoothSpk,
                                         app.animPhase, trackWidthPx, app.currentLayout.showSpeakerMeter, hintActive,
                                         app.headerStatusRevision, app.micMeter.displayFraction(),
@@ -1634,11 +1641,57 @@ void invalidateSensorPanelArea(AppState& app) {
     InvalidateRect(app.hwnd, &rc, FALSE);
 }
 
-void setValidationHint(AppState& app, const std::wstring& hint) {
-    app.validationHint = hint;
-    app.validationHintUntilMs = hint.empty() ? 0 : (GetTickCount64() + 6000ULL);
+void applyAdaptiveLayout(AppState& app, bool force = false, const RECT* dpiSuggested = nullptr,
+                         bool centerInWorkArea = false);
+
+void clearFeedback(AppState& app) {
+    if (app.feedback.tier == nomi::StatusFeedbackTier::None && app.feedback.text.empty()) {
+        return;
+    }
+    app.feedback.clear();
     ++app.headerStatusRevision;
     invalidateHeaderArea(app);
+}
+
+void setTransientFeedback(AppState& app, const std::wstring& hint,
+                          nomi::StatusFooterTone tone = nomi::StatusFooterTone::Warning) {
+    if (hint.empty()) {
+        clearFeedback(app);
+        return;
+    }
+    app.feedback.setTransient(hint, GetTickCount64(), tone);
+    ++app.headerStatusRevision;
+    invalidateHeaderArea(app);
+}
+
+void setPersistentFeedback(AppState& app, const std::wstring& hint,
+                           nomi::StatusFooterTone tone = nomi::StatusFooterTone::Warning) {
+    if (hint.empty()) {
+        clearFeedback(app);
+        return;
+    }
+    app.feedback.setPersistent(hint, tone);
+    ++app.headerStatusRevision;
+    invalidateHeaderArea(app);
+}
+
+bool isWifiKeyConfirmFeedback(const std::wstring& text) {
+    return text == nomi::tr(nomi::StrId::HintConfirmRotateUsb) ||
+           text == nomi::tr(nomi::StrId::HintConfirmRotateNoUsb) ||
+           text == nomi::tr(nomi::StrId::HintConfirmUnpairUsb) || text == nomi::tr(nomi::StrId::HintConfirmUnpairNoUsb);
+}
+
+void syncHotkeyInlineWarning(AppState& app, bool reflowLayout) {
+    if (app.lblMuteHotkeyWarn) {
+        const std::wstring warnText = nomi::formatHotkeyInlineWarning(app.muteHotkeyUiStatus);
+        SetWindowTextW(app.lblMuteHotkeyWarn, warnText.c_str());
+    }
+    if (app.hkMute) {
+        InvalidateRect(app.hkMute, nullptr, TRUE);
+    }
+    if (reflowLayout && app.layoutInitialized && app.layoutHotkeyWarning != app.muteHotkeyUiStatus.hasInlineWarning()) {
+        applyAdaptiveLayout(app, false);
+    }
 }
 
 void applyMuteHotkeyFromUi(AppState& app);
@@ -1752,10 +1805,22 @@ LRESULT CALLBACK hotkeyEditSubclassProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
         case nomi::HotkeyCaptureAction::UnsupportedKey:
             return 0;
         case nomi::HotkeyCaptureAction::Cancel: {
-            nomi::HotkeyBinding currentBinding;
-            nomi::parseHotkeyString(app->config.muteHotkey, currentBinding);
+            nomi::HotkeyBinding currentBinding = activeMuteHotkeyBinding(*app);
+            if (currentBinding.isDisabled() && app->muteHotkeyUiStatus.hasInlineWarning()) {
+                currentBinding = app->muteHotkeyUiStatus.failedBinding;
+            } else if (currentBinding.isDisabled()) {
+                nomi::parseHotkeyString(app->config.muteHotkey, currentBinding);
+            }
             syncHotkeyControlFromBinding(*app, currentBinding);
-            setValidationHint(*app, L"");
+            if (app->muteHotkeyUiStatus.hasInlineWarning()) {
+                setPersistentFeedback(*app,
+                                      nomi::formatHotkeyConflictHint(app->muteHotkeyUiStatus.failedBinding,
+                                                                     app->muteHotkeyUiStatus.health ==
+                                                                         nomi::HotkeyHealthStatus::Conflict),
+                                      nomi::StatusFooterTone::Warning);
+            } else {
+                clearFeedback(*app);
+            }
             return 0;
         }
         case nomi::HotkeyCaptureAction::Clear:
@@ -1765,14 +1830,14 @@ LRESULT CALLBACK hotkeyEditSubclassProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
             applyMuteHotkeyFromUi(*app);
             return 0;
         case nomi::HotkeyCaptureAction::InvalidNeedsModifier:
-            setValidationHint(*app, nomi::tr(nomi::StrId::HintHotkeyNeedModifier));
+            setPersistentFeedback(*app, nomi::tr(nomi::StrId::HintHotkeyNeedModifier));
             return 0;
         case nomi::HotkeyCaptureAction::Accept:
             syncHotkeyControlFromBinding(*app, captured);
             if (captured != activeMuteHotkeyBinding(*app)) {
-                setValidationHint(*app, nomi::tr(nomi::StrId::HintHotkeyPendingApply));
+                setPersistentFeedback(*app, nomi::tr(nomi::StrId::HintHotkeyPendingApply));
             } else {
-                setValidationHint(*app, L"");
+                clearFeedback(*app);
             }
             return 0;
         }
@@ -1815,15 +1880,17 @@ void resumeMuteHotkey(AppState& app) {
             registerErr = GetLastError();
             return false;
         });
+    const bool isConflict = (registerErr == ERROR_HOTKEY_ALREADY_REGISTERED);
+    app.muteHotkeyUiStatus =
+        nomi::transitionHotkeyUiStatusAfterResume(app.muteHotkeyUiStatus, status, targetBinding, isConflict);
     if (status == nomi::HotkeyResumeStatus::FailedLost) {
         app.activeMuteHotkey.clear();
         syncHotkeyActionButtons(app);
-        const std::wstring formatted = nomi::formatHotkeyBinding(targetBinding);
-        const nomi::StrId suffixId = (registerErr == ERROR_HOTKEY_ALREADY_REGISTERED)
-                                         ? nomi::StrId::HintHotkeyConflictSuffix
-                                         : nomi::StrId::HintHotkeyRegFailedSuffix;
-        setValidationHint(app, std::wstring(nomi::tr(nomi::StrId::HintHotkeyConflictPrefix)) + formatted +
-                                   nomi::tr(suffixId));
+        syncHotkeyInlineWarning(app, true);
+        setPersistentFeedback(app, nomi::formatHotkeyConflictHint(targetBinding, isConflict),
+                              nomi::StatusFooterTone::Warning);
+    } else if (status == nomi::HotkeyResumeStatus::Resumed) {
+        syncHotkeyInlineWarning(app, true);
     }
 }
 
@@ -1832,6 +1899,7 @@ void unregisterMuteHotkey(AppState& app) {
         UnregisterHotKey(app.hwnd, HOTKEY_ID_MUTE);
     }
     app.muteHotkeyState = nomi::HotkeyRegistrationState{};
+    app.muteHotkeyUiStatus = nomi::HotkeyUiStatus{};
     app.activeMuteHotkey.clear();
 }
 
@@ -1855,6 +1923,9 @@ bool applyMuteHotkeyBinding(AppState& app, const nomi::HotkeyBinding& binding, b
 
     const nomi::HotkeyApplyStatus status =
         nomi::applyHotkeyBindingTransaction(app.muteHotkeyState, binding, doRegister, doUnregister);
+    const bool isConflict = (registerErr == ERROR_HOTKEY_ALREADY_REGISTERED);
+    app.muteHotkeyUiStatus =
+        nomi::transitionHotkeyUiStatusAfterApply(app.muteHotkeyUiStatus, status, binding, isConflict);
 
     if (app.muteHotkeyState.registered && !app.muteHotkeyState.suspended &&
         isWindowOrChildFocused(app.hkMute, GetFocus())) {
@@ -1864,7 +1935,7 @@ bool applyMuteHotkeyBinding(AppState& app, const nomi::HotkeyBinding& binding, b
     if (status == nomi::HotkeyApplyStatus::InvalidBinding) {
         syncHotkeyActionButtons(app);
         if (showFeedback) {
-            setValidationHint(app, nomi::tr(nomi::StrId::HintHotkeyNeedModifier));
+            setPersistentFeedback(app, nomi::tr(nomi::StrId::HintHotkeyNeedModifier));
         }
         return false;
     }
@@ -1873,11 +1944,14 @@ bool applyMuteHotkeyBinding(AppState& app, const nomi::HotkeyBinding& binding, b
         app.activeMuteHotkey.clear();
         app.config.muteHotkey.clear();
         syncHotkeyControlFromBinding(app, nomi::HotkeyBinding{});
+        syncHotkeyInlineWarning(app, true);
         if (saveToConfig) {
             saveConfig(app);
         }
         if (showFeedback) {
-            setValidationHint(app, nomi::tr(nomi::StrId::HintHotkeyDisabled));
+            setTransientFeedback(app, nomi::tr(nomi::StrId::HintHotkeyDisabled));
+        } else {
+            clearFeedback(app);
         }
         return true;
     }
@@ -1887,11 +1961,14 @@ bool applyMuteHotkeyBinding(AppState& app, const nomi::HotkeyBinding& binding, b
         app.activeMuteHotkey = formatted;
         app.config.muteHotkey = formatted;
         syncHotkeyControlFromBinding(app, binding);
+        syncHotkeyInlineWarning(app, true);
         if (saveToConfig) {
             saveConfig(app);
         }
         if (showFeedback) {
-            setValidationHint(app, std::wstring(nomi::tr(nomi::StrId::HintHotkeyEnabledPrefix)) + formatted + L")");
+            setTransientFeedback(app, std::wstring(nomi::tr(nomi::StrId::HintHotkeyEnabledPrefix)) + formatted + L")");
+        } else {
+            clearFeedback(app);
         }
         return true;
     }
@@ -1901,19 +1978,12 @@ bool applyMuteHotkeyBinding(AppState& app, const nomi::HotkeyBinding& binding, b
         syncHotkeyControlFromBinding(app, app.muteHotkeyState.binding);
     } else {
         app.activeMuteHotkey.clear();
-        if (saveToConfig) {
-            nomi::HotkeyBinding configured;
-            nomi::parseHotkeyString(app.config.muteHotkey, configured);
-            syncHotkeyControlFromBinding(app, configured);
-        }
+        syncHotkeyControlFromBinding(app, binding);
     }
 
-    const nomi::StrId suffixId = (registerErr == ERROR_HOTKEY_ALREADY_REGISTERED)
-                                     ? nomi::StrId::HintHotkeyConflictSuffix
-                                     : nomi::StrId::HintHotkeyRegFailedSuffix;
     syncHotkeyActionButtons(app);
-    setValidationHint(app,
-                      std::wstring(nomi::tr(nomi::StrId::HintHotkeyConflictPrefix)) + formatted + nomi::tr(suffixId));
+    syncHotkeyInlineWarning(app, true);
+    setPersistentFeedback(app, nomi::formatHotkeyConflictHint(binding, isConflict), nomi::StatusFooterTone::Warning);
     return false;
 }
 
@@ -1926,6 +1996,9 @@ void applyMuteHotkeyFromConfig(AppState& app) {
     syncHotkeyControlFromBinding(app, binding);
     if (!binding.isDisabled()) {
         applyMuteHotkeyBinding(app, binding, /*saveToConfig=*/false, /*showFeedback=*/false);
+    } else {
+        app.muteHotkeyUiStatus = nomi::HotkeyUiStatus{};
+        syncHotkeyInlineWarning(app, false);
     }
 }
 
@@ -1945,13 +2018,13 @@ void applyManualWifiSettingsFromUi(AppState& app) {
 
     std::wstring parsedIp;
     if (!nomi::parseOptionalIpv4(ipBuf, parsedIp)) {
-        setValidationHint(app, nomi::tr(nomi::StrId::HintInvalidIpv4));
+        setPersistentFeedback(app, nomi::tr(nomi::StrId::HintInvalidIpv4));
         return;
     }
 
     uint16_t parsedPort = nomi::UDP_UPLINK_PORT;
     if (!nomi::parseWifiPort(portBuf, nomi::UDP_UPLINK_PORT, parsedPort)) {
-        setValidationHint(app, nomi::tr(nomi::StrId::HintInvalidPort));
+        setPersistentFeedback(app, nomi::tr(nomi::StrId::HintInvalidPort));
         return;
     }
 
@@ -1966,7 +2039,7 @@ void applyManualWifiSettingsFromUi(AppState& app) {
 
     SetWindowTextW(app.edWifiIp, parsedIp.c_str());
     SetWindowTextW(app.edWifiPort, std::to_wstring(parsedPort).c_str());
-    setValidationHint(app, nomi::formatWifiAppliedHint(parsedIp, parsedPort));
+    setTransientFeedback(app, nomi::formatWifiAppliedHint(parsedIp, parsedPort));
 
     applyWifiConfigToEngine(app);
     saveConfig(app);
@@ -2032,14 +2105,14 @@ bool generateAndActivateWifiPairingCode(AppState& app, uint64_t expectedGen = 0)
     if (isWifiKeyOpBusy(app)) return false;
     std::wstring codeDisplay;
     if (!generateRandomWifiPairingCodeDisplay(codeDisplay)) {
-        setValidationHint(app, nomi::tr(nomi::StrId::HintPairCodeGenFailed));
+        setPersistentFeedback(app, nomi::tr(nomi::StrId::HintPairCodeGenFailed), nomi::StatusFooterTone::Error);
         return false;
     }
     std::string normalized;
     const bool valid = nomi::normalizeWifiPairingCodeInput(codeDisplay, normalized);
     nomi::crypto_detail::secureZero(codeDisplay.data(), codeDisplay.size() * sizeof(wchar_t));
     if (!valid) {
-        setValidationHint(app, nomi::tr(nomi::StrId::HintPairCodeGenFailed));
+        setPersistentFeedback(app, nomi::tr(nomi::StrId::HintPairCodeGenFailed), nomi::StatusFooterTone::Error);
         return false;
     }
     setWifiPairCodeEditTextSilently(app, L"");
@@ -2068,7 +2141,7 @@ void applyWifiPairingCodeFromUi(AppState& app) {
     bool valid = nomi::normalizeWifiPairingCodeInput(codeBuf, normalized);
     nomi::crypto_detail::secureZero(codeBuf, sizeof(codeBuf));
     if (!valid) {
-        setValidationHint(app, nomi::tr(nomi::StrId::HintEnter6Digits));
+        setPersistentFeedback(app, nomi::tr(nomi::StrId::HintEnter6Digits));
         SetFocus(app.edWifiPairCode);
         return;
     }
@@ -2485,6 +2558,8 @@ void applyAdaptiveLayout(AppState& app, bool force = false, const RECT* dpiSugge
                                   !app.lastStatus.outputIsVbCable;
     const bool outputNotDefaultCapture = app.lastStatus.vbCableHealth.needsDefaultCaptureHint();
     const bool btPairingMissing = app.btDevices.empty() && !app.lastStatus.connected;
+    const bool wifiPairingPending = nomi::isWifiPairingPendingForUi(app.lastStatus);
+    const bool showHotkeyWarning = app.muteHotkeyUiStatus.hasInlineWarning();
     const nomi::SetupBannerState expandedBanner = nomi::computeSetupBannerState(
         app.config.mode, app.lastStatus.vbcableFound, app.lastStatus.adbMissing, false,
         app.lastStatus.vbCableHealth.status, watchAppMissingForBanner, outputNotDefaultCapture, btPairingMissing,
@@ -2495,7 +2570,8 @@ void applyAdaptiveLayout(AppState& app, bool force = false, const RECT* dpiSugge
     } else if (!app.bannerCollapseUserOverride) {
         app.bannerCollapsed = nomi::shouldDefaultBannerCollapsed(
             app.config.mode, duplex, expandedBanner, maxClientH, monitorEnabled, wifiPaired, wifiMismatch, sensorCfg,
-            app.showDevTelemetry, app.layoutWidthHints, app.config.noiseSuppression);
+            app.showDevTelemetry, app.layoutWidthHints, app.config.noiseSuppression, wifiPairingPending,
+            showHotkeyWarning);
     }
     const nomi::SetupBannerState nextBanner = nomi::computeSetupBannerState(
         app.config.mode, app.lastStatus.vbcableFound, app.lastStatus.adbMissing, app.bannerCollapsed,
@@ -2507,13 +2583,12 @@ void applyAdaptiveLayout(AppState& app, bool force = false, const RECT* dpiSugge
         nextBanner.needWatchApp && (app.lastStatus.watchAppInstalling != app.lastBannerWatchAppInstalling ||
                                     app.lastStatus.watchAppInstallError != app.lastBannerWatchAppError);
 
-    const bool wifiPairingPending = nomi::isWifiPairingPendingForUi(app.lastStatus);
     if (!force && app.layoutInitialized && !dpiChanged && !langChanged && app.layoutMode == app.config.mode &&
         app.layoutDuplexActive == duplex && app.layoutMonitorEnabled == monitorEnabled &&
         app.layoutWifiPaired == wifiPaired && app.layoutWifiPairingPending == wifiPairingPending &&
         app.layoutWifiMismatch == wifiMismatch && app.layoutShowTelemetry == app.showDevTelemetry &&
-        app.layoutNoiseSuppression == app.config.noiseSuppression && app.layoutSensorPanel == sensorCfg &&
-        app.bannerState == nextBanner) {
+        app.layoutHotkeyWarning == showHotkeyWarning && app.layoutNoiseSuppression == app.config.noiseSuppression &&
+        app.layoutSensorPanel == sensorCfg && app.bannerState == nextBanner) {
         if ((usbPresentChanged || watchAppBannerTextChanged) && app.uiVisible && !IsIconic(app.hwnd)) {
             app.lastBannerUsbPresent = app.lastStatus.usbHardwarePresent;
             app.lastBannerWatchAppInstalling = app.lastStatus.watchAppInstalling;
@@ -2528,7 +2603,7 @@ void applyAdaptiveLayout(AppState& app, bool force = false, const RECT* dpiSugge
 
     const nomi::WindowLayout layout = nomi::computeWindowLayout(
         app.config.mode, duplex, nextBanner, monitorEnabled, wifiPaired, wifiMismatch, sensorCfg, app.showDevTelemetry,
-        app.layoutWidthHints, app.config.noiseSuppression, wifiPairingPending);
+        app.layoutWidthHints, app.config.noiseSuppression, wifiPairingPending, showHotkeyWarning);
     app.layoutInitialized = true;
     app.layoutDpi = app.dpi;
     app.layoutLanguage = activeLang;
@@ -2539,6 +2614,7 @@ void applyAdaptiveLayout(AppState& app, bool force = false, const RECT* dpiSugge
     app.layoutWifiMismatch = wifiMismatch;
     app.layoutMonitorEnabled = monitorEnabled;
     app.layoutShowTelemetry = app.showDevTelemetry;
+    app.layoutHotkeyWarning = showHotkeyWarning;
     app.layoutNoiseSuppression = app.config.noiseSuppression;
     app.layoutSensorPanel = sensorCfg;
     app.bannerState = nextBanner;
@@ -2767,6 +2843,7 @@ void applyAdaptiveLayout(AppState& app, bool force = false, const RECT* dpiSugge
     place(app.hkMute, layout.hkMute, true);
     place(app.btnMuteHotkeyApply, layout.btnMuteHotkeyApply, true);
     place(app.btnMuteHotkeyClear, layout.btnMuteHotkeyClear, true);
+    place(app.lblMuteHotkeyWarn, layout.lblMuteHotkeyWarn, layout.showHotkeyWarning);
 
     place(app.btnConnect, layout.btnConnect, true);
     place(app.btnMute, layout.btnMute, true);
@@ -2797,7 +2874,14 @@ void applyAdaptiveLayout(AppState& app, bool force = false, const RECT* dpiSugge
 }
 
 void syncWifiKeyActionButtons(AppState& app, ULONGLONG nowMs) {
+    const bool wasArmed = app.wifiKeyConfirm.isArmed(nomi::WifiKeyConfirmAction::RotateKey, nowMs) ||
+                          app.wifiKeyConfirm.isArmed(nomi::WifiKeyConfirmAction::Unpair, nowMs);
     app.wifiKeyConfirm.expireIfNeeded(nowMs);
+    const bool isArmed = app.wifiKeyConfirm.isArmed(nomi::WifiKeyConfirmAction::RotateKey, nowMs) ||
+                         app.wifiKeyConfirm.isArmed(nomi::WifiKeyConfirmAction::Unpair, nowMs);
+    if (wasArmed && !isArmed && isWifiKeyConfirmFeedback(app.feedback.text)) {
+        clearFeedback(app);
+    }
     if (app.btnWifiRotateKey) {
         std::wstring want = (app.lastStatus.wifiPaired && app.lastStatus.wifiKeyPersistFailed)
                                 ? std::wstring(nomi::tr(nomi::StrId::BtnWifiRetrySave))
@@ -2865,11 +2949,12 @@ void syncUiFromStatus(AppState& app, bool invalidateIfVisible) {
                 if (app.edWifiPairCode) {
                     setWifiPairCodeEditTextSilently(app, L"");
                 }
-                setValidationHint(app, L"");
+                clearFeedback(app);
             } else {
                 clearInFlightWifiPairingCode(app);
                 if (!st.wifiPaired) {
-                    setValidationHint(app, nomi::tr(nomi::StrId::HintPairDeriveFailed));
+                    setPersistentFeedback(app, nomi::tr(nomi::StrId::HintPairDeriveFailed),
+                                          nomi::StatusFooterTone::Error);
                     if (app.edWifiPairCode && IsWindowVisible(app.edWifiPairCode)) {
                         SetFocus(app.edWifiPairCode);
                     }
@@ -2879,29 +2964,29 @@ void syncUiFromStatus(AppState& app, bool invalidateIfVisible) {
         case nomi::WifiKeyOpKind::RotateKey:
             clearInFlightWifiPairingCode(app);
             if (st.wifiKeyOp.completedSuccess) {
-                setValidationHint(app, nomi::tr(st.wifiKeyOp.completedUsbSynced ? nomi::StrId::HintRotatedUsbSynced
-                                                                                : nomi::StrId::HintRotatedNeedSync));
+                setTransientFeedback(app, nomi::tr(st.wifiKeyOp.completedUsbSynced ? nomi::StrId::HintRotatedUsbSynced
+                                                                                   : nomi::StrId::HintRotatedNeedSync));
             } else {
-                setValidationHint(app, nomi::tr(nomi::StrId::HintPairDeriveFailed));
+                setPersistentFeedback(app, nomi::tr(nomi::StrId::HintPairDeriveFailed), nomi::StatusFooterTone::Error);
             }
             break;
         case nomi::WifiKeyOpKind::Unpair:
             clearInFlightWifiPairingCode(app);
-            setValidationHint(app, nomi::tr(nomi::StrId::HintUnpairedCleared));
+            setTransientFeedback(app, nomi::tr(nomi::StrId::HintUnpairedCleared));
             break;
         case nomi::WifiKeyOpKind::CancelPendingPairing:
             clearInFlightWifiPairingCode(app);
             if (st.wifiKeyOp.completedSuccess) {
-                setValidationHint(app, nomi::tr(nomi::StrId::HintUnpairedCleared));
+                setTransientFeedback(app, nomi::tr(nomi::StrId::HintUnpairedCleared));
             } else if (st.wifiPaired) {
                 app.wifiPairingAutoProvisionSuppressed = false;
             }
             break;
         case nomi::WifiKeyOpKind::PersistKey:
             if (st.wifiKeyOp.completedSuccess) {
-                setValidationHint(app, nomi::tr(nomi::StrId::HintWifiKeySaveSucceeded));
+                setTransientFeedback(app, nomi::tr(nomi::StrId::HintWifiKeySaveSucceeded));
             } else {
-                setValidationHint(app, nomi::tr(nomi::StrId::HintWifiKeySaveFailed));
+                setPersistentFeedback(app, nomi::tr(nomi::StrId::HintWifiKeySaveFailed), nomi::StatusFooterTone::Error);
             }
             break;
         case nomi::WifiKeyOpKind::None:
@@ -3292,14 +3377,15 @@ void applyDeviceRefreshSnapshot(AppState& app, uint64_t postedGen) {
         app.vbCableRepairInProgress = false;
         syncVbCableRepairButton(app);
         if (snap.vbCableEndpointsRepaired > 0) {
-            setValidationHint(app, std::wstring(nomi::tr(nomi::StrId::HintVbRepairRepairedPrefix)) +
-                                       std::to_wstring(snap.vbCableEndpointsRepaired) +
-                                       nomi::tr(nomi::StrId::HintVbRepairRepairedSuffix));
+            setTransientFeedback(app, std::wstring(nomi::tr(nomi::StrId::HintVbRepairRepairedPrefix)) +
+                                          std::to_wstring(snap.vbCableEndpointsRepaired) +
+                                          nomi::tr(nomi::StrId::HintVbRepairRepairedSuffix));
         } else if (FAILED(snap.vbCableRepairError)) {
-            setValidationHint(app, std::wstring(nomi::tr(nomi::StrId::HintVbRepairFailedPrefix)) +
-                                       nomi::formatHresultHex(static_cast<uint32_t>(snap.vbCableRepairError)) + L")");
+            setPersistentFeedback(app,
+                                  nomi::formatVbCableRepairErrorHint(static_cast<uint32_t>(snap.vbCableRepairError)),
+                                  nomi::StatusFooterTone::Error);
         } else {
-            setValidationHint(app, nomi::tr(nomi::StrId::HintVbRepairAlreadyHealthy));
+            setTransientFeedback(app, nomi::tr(nomi::StrId::HintVbRepairAlreadyHealthy));
         }
     }
 }
@@ -4224,13 +4310,14 @@ void drawStatusHeader(HDC hdc, const RECT& rc, const RECT& rcPaint, AppState& ap
         DrawTextW(mem, nomi::tr(nomi::StrId::MeterSpeakerOut), -1, &rSpkLbl, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
     }
 
-    // Footer line inside card (priority: validation hint > plain diagnostic error > Wi-Fi error > monitor suppressed >
-    // output paused > no VB-Cable > plain ready)
-    int footY = showSpeakerMeter ? 123 : 104;
-    RECT rFoot{scaleDpi(132, dpi), scaleDpi(footY, dpi), w - scaleDpi(26, dpi), scaleDpi(footY + 17, dpi)};
-    bool showValidationHint = !app.validationHint.empty() && GetTickCount64() < app.validationHintUntilMs;
+    // Multi-line footer inside card (up to 2 wrapped lines + hover tooltip on overflow)
+    const int footY = showSpeakerMeter ? 120 : 98;
+    RECT rFoot{scaleDpi(132, dpi), scaleDpi(footY, dpi), w - scaleDpi(26, dpi),
+               scaleDpi(footY + nomi::kHeaderFooterHeight, dpi)};
+    const bool showValidationHint = app.feedback.isActive(nowMs);
     const nomi::StatusFooterDisplay footer = nomi::resolveStatusFooter(
-        st, app.validationHint, showValidationHint, nomi::getActiveLanguage(), app.pendingWifiPairingCodeDisplay);
+        st, app.feedback.text, showValidationHint, nomi::getActiveLanguage(), app.pendingWifiPairingCodeDisplay,
+        app.config.dismissDefaultMicHint, app.feedback.tone);
 
     COLORREF footerColor = static_cast<COLORREF>(theme.subText);
     if (footer.tone == nomi::StatusFooterTone::Error) {
@@ -4239,7 +4326,30 @@ void drawStatusHeader(HDC hdc, const RECT& rc, const RECT& rcPaint, AppState& ap
         footerColor = static_cast<COLORREF>(theme.warn);
     }
     SetTextColor(mem, footerColor);
-    DrawTextW(mem, footer.text.c_str(), -1, &rFoot, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    const UINT footerFlags = DT_LEFT | DT_TOP | DT_WORDBREAK | DT_END_ELLIPSIS | DT_EDITCONTROL | DT_NOPREFIX;
+    RECT rCalc = rFoot;
+    DrawTextW(mem, footer.text.c_str(), -1, &rCalc,
+              DT_LEFT | DT_TOP | DT_WORDBREAK | DT_EDITCONTROL | DT_NOPREFIX | DT_CALCRECT);
+    const bool footerOverflowed = (rCalc.bottom > rFoot.bottom) || (rCalc.right > rFoot.right);
+    DrawTextW(mem, footer.text.c_str(), -1, &rFoot, footerFlags);
+
+    if (app.hwndFooterTooltip) {
+        const std::wstring tipText = footerOverflowed ? footer.text : L"";
+        if (tipText != app.lastFooterTooltipText || !EqualRect(&rFoot, &app.lastFooterTooltipRect) ||
+            footerOverflowed != app.lastFooterTooltipActive) {
+            app.lastFooterTooltipText = tipText;
+            app.lastFooterTooltipRect = rFoot;
+            app.lastFooterTooltipActive = footerOverflowed;
+            TTTOOLINFOW ti{};
+            ti.cbSize = sizeof(ti);
+            ti.hwnd = app.hwnd;
+            ti.uId = kHeaderFooterTooltipId;
+            ti.rect = rFoot;
+            ti.lpszText = const_cast<wchar_t*>(app.lastFooterTooltipText.c_str());
+            SendMessageW(app.hwndFooterTooltip, TTM_NEWTOOLRECTW, 0, reinterpret_cast<LPARAM>(&ti));
+            SendMessageW(app.hwndFooterTooltip, TTM_UPDATETIPTEXTW, 0, reinterpret_cast<LPARAM>(&ti));
+        }
+    }
 
     BitBlt(hdc, 0, 0, w, h, mem, 0, 0, SRCCOPY);
     cache.backbufferValid = true;
@@ -4758,6 +4868,26 @@ void createUiControls(HWND hwnd, AppState& app) {
                                       WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON);
     app.btnMuteHotkeyClear = mkButton(ID_BTN_MUTE_HOTKEY_CLEAR, nomi::tr(nomi::StrId::BtnMuteHotkeyClear),
                                       WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON);
+    {
+        HWND warnCtl = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | SS_LEFT | SS_ENDELLIPSIS | SS_NOPREFIX, 0, 0, 10,
+                                       10, hwnd, nullptr, app.hInst, nullptr);
+        app.lblMuteHotkeyWarn = registerControl(warnCtl, FontKind::Small, false, ControlThemeKind::None);
+    }
+
+    // Standard Win32 tooltip for overflowing multi-line status footer
+    app.hwndFooterTooltip =
+        CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASSW, nullptr, WS_POPUP | TTS_ALWAYSTIP | TTS_NOPREFIX, CW_USEDEFAULT,
+                        CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, hwnd, nullptr, app.hInst, nullptr);
+    if (app.hwndFooterTooltip) {
+        SendMessageW(app.hwndFooterTooltip, TTM_SETMAXTIPWIDTH, 0, scaleDpi(340, dpi));
+        TTTOOLINFOW ti{};
+        ti.cbSize = sizeof(ti);
+        ti.uFlags = TTF_SUBCLASS;
+        ti.hwnd = hwnd;
+        ti.uId = kHeaderFooterTooltipId;
+        ti.lpszText = const_cast<wchar_t*>(L"");
+        SendMessageW(app.hwndFooterTooltip, TTM_ADDTOOLW, 0, reinterpret_cast<LPARAM>(&ti));
+    }
 
     // Bottom buttons
     app.btnConnect = mkButton(ID_BTN_CONNECT, nomi::tr(nomi::StrId::BtnDisconnect),
@@ -4777,8 +4907,16 @@ void applyLanguageChange(AppState& app, nomi::AppLanguage newLang) {
     nomi::setAppLanguagePref(newLang);
     saveConfig(app);
 
-    // Clear stale validation hint from previous language
-    setValidationHint(app, L"");
+    // Re-localize unresolved hotkey conflict feedback, or clear stale hints from previous language
+    if (app.muteHotkeyUiStatus.hasInlineWarning()) {
+        setPersistentFeedback(
+            app,
+            nomi::formatHotkeyConflictHint(app.muteHotkeyUiStatus.failedBinding,
+                                           app.muteHotkeyUiStatus.health == nomi::HotkeyHealthStatus::Conflict),
+            nomi::StatusFooterTone::Warning);
+    } else {
+        clearFeedback(app);
+    }
 
     auto setText = [](HWND ctl, nomi::StrId id) {
         if (ctl) SetWindowTextW(ctl, nomi::tr(id));
@@ -4921,6 +5059,7 @@ void applyLanguageChange(AppState& app, nomi::AppLanguage newLang) {
     }
     setText(app.btnMuteHotkeyApply, nomi::StrId::BtnMuteHotkeyApply);
     setText(app.btnMuteHotkeyClear, nomi::StrId::BtnMuteHotkeyClear);
+    syncHotkeyInlineWarning(app, false);
 
     // Bottom buttons & inline Room Auto-EQ buttons
     setText(app.btnRoomEqCal, nomi::StrId::BtnRoomEqCalibrate);
@@ -5546,6 +5685,9 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 app->headerCache.invalidateForDpi();
                 app->sensorCache.invalidateForDpi();
                 app->trackbarCache.invalidateForDpi();
+                if (app->hwndFooterTooltip) {
+                    SendMessageW(app->hwndFooterTooltip, TTM_SETMAXTIPWIDTH, 0, scaleDpi(340, app->dpi));
+                }
                 const RECT* suggested = reinterpret_cast<const RECT*>(lParam);
                 applyAdaptiveLayout(*app, true, suggested);
             }
@@ -5576,9 +5718,29 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             HWND ctl = reinterpret_cast<HWND>(lParam);
             const bool disabled = ctl && (IsWindowEnabled(ctl) == FALSE);
             if (ctl == app->hkMute && app->hBrControl) {
-                SetTextColor(hdc, static_cast<COLORREF>(disabled ? app->theme.disabledText : app->theme.text));
-                SetBkColor(hdc, static_cast<COLORREF>(disabled ? app->theme.disabledBg : app->theme.control));
-                return reinterpret_cast<LRESULT>(disabled && app->hBrDisabledBg ? app->hBrDisabledBg : app->hBrControl);
+                const bool hkWarn = !disabled && app->muteHotkeyUiStatus.hasInlineWarning();
+                const nomi::ColorRgb hkText =
+                    disabled ? app->theme.disabledText
+                             : (hkWarn ? (app->muteHotkeyUiStatus.health == nomi::HotkeyHealthStatus::RegisterFailed
+                                              ? app->theme.err
+                                              : app->theme.warn)
+                                       : app->theme.text);
+                const bool useWarnSurface = hkWarn && !app->theme.highContrast && app->hBrBannerHeader;
+                SetTextColor(hdc, static_cast<COLORREF>(hkText));
+                SetBkColor(hdc, static_cast<COLORREF>(
+                                    disabled ? app->theme.disabledBg
+                                             : (useWarnSurface ? app->theme.bannerHeader : app->theme.control)));
+                return reinterpret_cast<LRESULT>(disabled && app->hBrDisabledBg
+                                                     ? app->hBrDisabledBg
+                                                     : (useWarnSurface ? app->hBrBannerHeader : app->hBrControl));
+            }
+            if (ctl == app->lblMuteHotkeyWarn) {
+                const nomi::ColorRgb warnCol =
+                    (app->muteHotkeyUiStatus.health == nomi::HotkeyHealthStatus::RegisterFailed) ? app->theme.err
+                                                                                                 : app->theme.warn;
+                SetTextColor(hdc, static_cast<COLORREF>(disabled ? app->theme.disabledText : warnCol));
+                SetBkColor(hdc, static_cast<COLORREF>(app->theme.bg));
+                return reinterpret_cast<LRESULT>(app->hBrBg);
             }
             const bool syncPendingWarn = !disabled && (ctl == app->lblWifiPairStatus) && app->lastStatus.wifiPaired &&
                                          app->lastStatus.wifiKeySyncPending;
@@ -6126,7 +6288,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 int sel = static_cast<int>(SendMessageW(app->cbWifiBind, CB_GETCURSEL, 0, 0));
                 if (sel >= 0 && static_cast<size_t>(sel) < app->bindComboIps.size()) {
                     app->config.wifiBindIp = app->bindComboIps[sel];
-                    setValidationHint(*app, L"");
+                    clearFeedback(*app);
                     applyWifiConfigToEngine(*app);
                     saveConfig(*app);
                 }
@@ -6153,8 +6315,8 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 const ULONGLONG nowMs = GetTickCount64();
                 if (!app->wifiKeyConfirm.onActionClicked(nomi::WifiKeyConfirmAction::RotateKey, nowMs)) {
                     const bool usbConnected = (app->lastStatus.activeTransport == nomi::ActiveTransport::Usb);
-                    setValidationHint(*app, nomi::tr(usbConnected ? nomi::StrId::HintConfirmRotateUsb
-                                                                  : nomi::StrId::HintConfirmRotateNoUsb));
+                    setPersistentFeedback(*app, nomi::tr(usbConnected ? nomi::StrId::HintConfirmRotateUsb
+                                                                      : nomi::StrId::HintConfirmRotateNoUsb));
                     syncWifiKeyActionButtons(*app, nowMs);
                 } else {
                     clearPendingWifiPairingCode(*app);
@@ -6184,8 +6346,8 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     syncUiFromStatus(*app, true);
                 } else if (!app->wifiKeyConfirm.onActionClicked(nomi::WifiKeyConfirmAction::Unpair, nowMs)) {
                     const bool usbConnected = (app->lastStatus.activeTransport == nomi::ActiveTransport::Usb);
-                    setValidationHint(*app, nomi::tr(usbConnected ? nomi::StrId::HintConfirmUnpairUsb
-                                                                  : nomi::StrId::HintConfirmUnpairNoUsb));
+                    setPersistentFeedback(*app, nomi::tr(usbConnected ? nomi::StrId::HintConfirmUnpairUsb
+                                                                      : nomi::StrId::HintConfirmUnpairNoUsb));
                     syncWifiKeyActionButtons(*app, nowMs);
                 } else {
                     app->wifiPairingAutoProvisionSuppressed = true;
@@ -6205,7 +6367,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             if (code == BN_CLICKED) {
                 app->engine.clearWifiKeyMismatch();
                 setModeFromUi(*app, nomi::ModePref::Auto, true);
-                setValidationHint(*app, nomi::tr(nomi::StrId::HintSwitchedToAutoSync));
+                setTransientFeedback(*app, nomi::tr(nomi::StrId::HintSwitchedToAutoSync));
                 syncUiFromStatus(*app, true);
             }
             break;
@@ -6214,9 +6376,9 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             if (code == EN_CHANGE && !app->suppressWifiPairCodeEditHint && !app->lastStatus.wifiPaired) {
                 if (app->edWifiPairCode && GetWindowTextLengthW(app->edWifiPairCode) > 0) {
                     app->wifiPairingAutoProvisionSuppressed = true;
-                    setValidationHint(*app, nomi::tr(nomi::StrId::HintPairCodeEditingNotActive));
-                } else if (app->validationHint == nomi::tr(nomi::StrId::HintPairCodeEditingNotActive)) {
-                    setValidationHint(*app, L"");
+                    setPersistentFeedback(*app, nomi::tr(nomi::StrId::HintPairCodeEditingNotActive));
+                } else if (app->feedback.text == nomi::tr(nomi::StrId::HintPairCodeEditingNotActive)) {
+                    clearFeedback(*app);
                 }
             }
             break;
@@ -6358,6 +6520,9 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             if (app->vbCableRepairInProgress) {
                 break;
             }
+            if (app->feedback.tone == nomi::StatusFooterTone::Error) {
+                clearFeedback(*app);
+            }
             app->vbCableRepairInProgress = true;
             syncVbCableRepairButton(*app);
             app->latestRequestedDeviceGen = app->engine.requestVbCableRepair();
@@ -6395,8 +6560,10 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             if (!app->config.dismissDefaultMicHint) {
                 app->config.dismissDefaultMicHint = true;
                 saveConfig(*app);
+                ++app->headerStatusRevision;
             }
             applyAdaptiveLayout(*app, true);
+            invalidateHeaderArea(*app);
             break;
         }
 
@@ -6861,6 +7028,10 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             app->engine.setDoorEventCallback(nullptr);
             app->engine.setRoomCalibrationCallback(nullptr);
             app->engine.setNotificationWindow(nullptr, 0, 0, 0);
+            if (app->hwndFooterTooltip) {
+                DestroyWindow(app->hwndFooterTooltip);
+                app->hwndFooterTooltip = nullptr;
+            }
             if (app->hDisplayPowerNotify) {
                 UnregisterPowerSettingNotification(app->hDisplayPowerNotify);
                 app->hDisplayPowerNotify = nullptr;

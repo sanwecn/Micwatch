@@ -1566,6 +1566,165 @@ void testLocalMonitorTopFooterConsistencyAndRecovery() {
     std::printf("[PASS] Local monitor top/footer consistency across suppression, open failure, playback & recovery\n");
 }
 
+void testTieredFeedbackDismissDefaultMicVbRepairAndHotkeyWarningLayout() {
+    using nomi::ResolvedLanguage;
+    using nomi::StatusFeedbackState;
+    using nomi::StatusFeedbackTier;
+    using nomi::StatusFooterTone;
+
+    // 1. Tiered feedback lifecycle: transient expires at 6000 ms; persistent survives indefinitely until cleared
+    {
+        StatusFeedbackState fb;
+        assert(!fb.isActive(0));
+        fb.setTransient(L"Global mute hotkey enabled (Ctrl+Shift+M)", 1000ULL, StatusFooterTone::Warning);
+        assert(fb.tier == StatusFeedbackTier::Transient);
+        assert(fb.isActive(1000ULL));
+        assert(fb.isActive(6999ULL));
+        assert(!fb.isActive(7000ULL));
+
+        // Persistent error (e.g. startup --minimized hotkey conflict or VB-Cable repair failure) never auto-expires
+        fb.setPersistent(L"Hint: Global hotkey Ctrl+Shift+M is in use", StatusFooterTone::Error);
+        assert(fb.tier == StatusFeedbackTier::Persistent);
+        assert(fb.isActive(0ULL));
+        assert(fb.isActive(7000ULL));
+        assert(fb.isActive(600000ULL));
+
+        nomi::EngineStatus st;
+        st.vbcableFound = true;
+        st.outputIsVbCable = true;
+        st.vbCableHealth.status = nomi::VbCableHealthStatus::Healthy;
+        const auto errFooter = nomi::resolveStatusFooter(st, fb.text, fb.isActive(600000ULL), ResolvedLanguage::English,
+                                                         L"", false, fb.tone);
+        assert(errFooter.tone == StatusFooterTone::Error);
+        assert(errFooter.text == fb.text);
+
+        fb.clear();
+        assert(!fb.isActive(600000ULL));
+        const auto readyFooter = nomi::resolveStatusFooter(st, fb.text, fb.isActive(600000ULL),
+                                                           ResolvedLanguage::English, L"", false, fb.tone);
+        assert(readyFooter.tone == StatusFooterTone::Subtle);
+        assert(readyFooter.text == nomi::tr(nomi::StrId::FooterVirtualMicReady, ResolvedLanguage::English));
+    }
+
+    // 2. dismissDefaultMicHint = true suppresses FooterVbNotDefaultMic in both EN and ZH
+    for (ResolvedLanguage lang : {ResolvedLanguage::English, ResolvedLanguage::Chinese}) {
+        nomi::EngineStatus st;
+        st.vbcableFound = true;
+        st.outputIsVbCable = true;
+        st.vbCableHealth.status = nomi::VbCableHealthStatus::Healthy;
+        st.vbCableHealth.probed = true;
+        st.vbCableHealth.outputIsDefaultConsole = false;
+        st.vbCableHealth.outputIsDefaultComm = false;
+        assert(st.vbCableHealth.needsDefaultCaptureHint());
+
+        const auto withHint = nomi::resolveStatusFooter(st, L"", false, lang, L"", /*dismissDefaultMicHint=*/false);
+        assert(withHint.tone == StatusFooterTone::Subtle);
+        assert(withHint.text == nomi::tr(nomi::StrId::FooterVbNotDefaultMic, lang));
+
+        const auto dismissed = nomi::resolveStatusFooter(st, L"", false, lang, L"", /*dismissDefaultMicHint=*/true);
+        assert(dismissed.tone == StatusFooterTone::Subtle);
+        assert(dismissed.text == nomi::tr(nomi::StrId::FooterVirtualMicReady, lang));
+    }
+
+    // 3. VB-Cable repair HRESULT error mapper returns human-readable guidance without raw "hr=0x"
+    {
+        const uint32_t sampleHrs[] = {
+            0x80070005u, // E_ACCESSDENIED
+            0x800702E4u, // ERROR_ELEVATION_REQUIRED
+            0x80070490u, // E_NOTFOUND
+            0x88890004u, // AUDCLNT_E_DEVICE_INVALIDATED
+            0x8889000Au, // AUDCLNT_E_DEVICE_IN_USE
+            0x88890010u, // AUDCLNT_E_SERVICE_NOT_RUNNING
+            0x80004005u, // E_FAIL (generic)
+        };
+        for (ResolvedLanguage lang : {ResolvedLanguage::English, ResolvedLanguage::Chinese}) {
+            for (uint32_t hr : sampleHrs) {
+                const std::wstring msg = nomi::formatVbCableRepairErrorHint(hr, lang);
+                assert(!msg.empty());
+                assert(!containsSubstring(msg, L"hr=0x"));
+                assert(!containsSubstring(msg, L"0x"));
+                assertNoForbiddenJargon(msg);
+            }
+            assert(nomi::formatVbCableRepairErrorHint(0x80070005u, lang) ==
+                   nomi::tr(nomi::StrId::HintVbRepairErrAccessDenied, lang));
+            assert(nomi::formatVbCableRepairErrorHint(0x80070490u, lang) ==
+                   nomi::tr(nomi::StrId::HintVbRepairErrDeviceMissing, lang));
+            assert(nomi::formatVbCableRepairErrorHint(0x8889000Au, lang) ==
+                   nomi::tr(nomi::StrId::HintVbRepairErrDeviceBusy, lang));
+            assert(nomi::formatVbCableRepairErrorHint(0x80004005u, lang) ==
+                   nomi::tr(nomi::StrId::HintVbRepairErrGeneric, lang));
+        }
+    }
+
+    // 4. Inline hotkey warning & expanded 2-line header card geometry across modes and tight height limits
+    {
+        nomi::HotkeyBinding defBinding;
+        assert(nomi::parseHotkeyString(nomi::kDefaultMuteHotkey, defBinding));
+        const nomi::HotkeyUiStatus conflictSt{nomi::HotkeyHealthStatus::Conflict, defBinding};
+        const nomi::HotkeyUiStatus regFailSt{nomi::HotkeyHealthStatus::RegisterFailed, defBinding};
+        const nomi::HotkeyUiStatus activeSt{nomi::HotkeyHealthStatus::Active, {}};
+
+        for (ResolvedLanguage lang : {ResolvedLanguage::English, ResolvedLanguage::Chinese}) {
+            assert(nomi::formatHotkeyInlineWarning(activeSt, lang).empty());
+            const std::wstring conflictWarn = nomi::formatHotkeyInlineWarning(conflictSt, lang);
+            const std::wstring regFailWarn = nomi::formatHotkeyInlineWarning(regFailSt, lang);
+            assert(containsSubstring(conflictWarn, L"Ctrl+Shift+M"));
+            assert(containsSubstring(regFailWarn, L"Ctrl+Shift+M"));
+            assert(conflictWarn != regFailWarn);
+        }
+
+        const nomi::SensorPanelConfig fullSensors{true, true, true};
+
+        for (nomi::ModePref mode : {nomi::ModePref::Auto, nomi::ModePref::Usb, nomi::ModePref::Wifi,
+                                    nomi::ModePref::WifiMic, nomi::ModePref::Bluetooth}) {
+            const nomi::SetupBannerState modeBanner = nomi::computeSetupBannerState(
+                mode, /*vbcableFound=*/false, /*adbMissing=*/true, /*collapsed=*/false,
+                nomi::VbCableHealthStatus::MissingDriver, /*watchAppMissing=*/true, /*outputNotDefaultCapture=*/false,
+                /*btPairingMissing=*/false, /*outputNotVbCable=*/false, /*dismissDefaultMicHint=*/false);
+            for (bool duplex : {false, true}) {
+                const auto loNormal = nomi::computeWindowLayout(
+                    mode, duplex, modeBanner, /*localMonitorEnabled=*/true, /*wifiPaired=*/true,
+                    /*showWifiMismatch=*/true, fullSensors, /*showTelemetry=*/true, nomi::LayoutWidthHints{},
+                    nomi::NoiseSuppressionMode::Rnnoise, /*wifiPairingPending=*/false, /*showHotkeyWarning=*/false);
+                const auto loWarn = nomi::computeWindowLayout(
+                    mode, duplex, modeBanner, /*localMonitorEnabled=*/true, /*wifiPaired=*/true,
+                    /*showWifiMismatch=*/true, fullSensors, /*showTelemetry=*/true, nomi::LayoutWidthHints{},
+                    nomi::NoiseSuppressionMode::Rnnoise, /*wifiPairingPending=*/false, /*showHotkeyWarning=*/true);
+
+                assert(loWarn.clientWidth == nomi::kClientWidth);
+                assert(loWarn.headerHeight ==
+                       (loWarn.showSpeakerMeter ? nomi::kHeaderHeightDuplex : nomi::kHeaderHeightCompact));
+                assert(!loNormal.showHotkeyWarning && loNormal.lblMuteHotkeyWarn.h == 0);
+                assert(loWarn.showHotkeyWarning && loWarn.lblMuteHotkeyWarn.h > 0 && loWarn.lblMuteHotkeyWarn.w > 0);
+                assert(loWarn.lblMuteHotkeyWarn.x >= 0 &&
+                       loWarn.lblMuteHotkeyWarn.x + loWarn.lblMuteHotkeyWarn.w <= loWarn.clientWidth);
+                assert(loWarn.lblMuteHotkeyWarn.y >= loWarn.hkMute.y + loWarn.hkMute.h);
+                assert(loWarn.lblMuteHotkeyWarn.y + loWarn.lblMuteHotkeyWarn.h <= loWarn.btnConnect.y);
+                assert(!rectsOverlap(loWarn.lblMuteHotkeyWarn, loWarn.hkMute));
+                assert(!rectsOverlap(loWarn.lblMuteHotkeyWarn, loWarn.btnMuteHotkeyApply));
+                assert(!rectsOverlap(loWarn.lblMuteHotkeyWarn, loWarn.btnMuteHotkeyClear));
+                assert(!rectsOverlap(loWarn.lblMuteHotkeyWarn, loWarn.btnConnect));
+                assert(!rectsOverlap(loWarn.lblMuteHotkeyWarn, loWarn.btnTray));
+                assert(loWarn.clientHeight == loNormal.clientHeight + 20);
+
+                // Tight maxClientHeight between normal and warning triggers banner auto-collapse
+                const bool collapseNormal = nomi::shouldDefaultBannerCollapsed(
+                    mode, duplex, modeBanner, loNormal.clientHeight, /*localMonitorEnabled=*/true, /*wifiPaired=*/true,
+                    /*showWifiMismatch=*/true, fullSensors, /*showTelemetry=*/true, nomi::LayoutWidthHints{},
+                    nomi::NoiseSuppressionMode::Rnnoise, /*wifiPairingPending=*/false, /*showHotkeyWarning=*/false);
+                const bool collapseWarn = nomi::shouldDefaultBannerCollapsed(
+                    mode, duplex, modeBanner, loNormal.clientHeight, /*localMonitorEnabled=*/true, /*wifiPaired=*/true,
+                    /*showWifiMismatch=*/true, fullSensors, /*showTelemetry=*/true, nomi::LayoutWidthHints{},
+                    nomi::NoiseSuppressionMode::Rnnoise, /*wifiPairingPending=*/false, /*showHotkeyWarning=*/true);
+                assert(!collapseNormal);
+                assert(collapseWarn);
+            }
+        }
+    }
+
+    std::printf("[PASS] Tiered feedback, dismissDefaultMicHint footer sync, VB-Cable error map & hotkey warn layout\n");
+}
+
 } // namespace
 
 int main() {
@@ -1585,6 +1744,7 @@ int main() {
     testDynamicTextMeasurementWidthHints();
     testNoiseLevelSliderConditionalLayout();
     testPendingWifiPairingLayoutAutoActivationAndI18n();
+    testTieredFeedbackDismissDefaultMicVbRepairAndHotkeyWarningLayout();
     std::printf("ALL ADAPTIVE LAYOUT TESTS PASSED\n");
     return 0;
 }

@@ -844,6 +844,60 @@ enum class HotkeyApplyStatus : int {
 
 enum class HotkeyResumeStatus : int { NotSuspended = 0, Resumed = 1, FailedLost = 2 };
 
+enum class HotkeyHealthStatus : uint8_t {
+    Disabled = 0,
+    Active = 1,
+    Conflict = 2,
+    RegisterFailed = 3,
+};
+
+struct HotkeyUiStatus {
+    HotkeyHealthStatus health = HotkeyHealthStatus::Disabled;
+    HotkeyBinding failedBinding{};
+
+    bool hasInlineWarning() const noexcept {
+        return health == HotkeyHealthStatus::Conflict || health == HotkeyHealthStatus::RegisterFailed;
+    }
+
+    bool operator==(const HotkeyUiStatus& other) const = default;
+};
+
+inline HotkeyUiStatus transitionHotkeyUiStatusAfterApply(const HotkeyUiStatus& current, HotkeyApplyStatus applyStatus,
+                                                         const HotkeyBinding& requested,
+                                                         bool isAlreadyRegisteredConflict) noexcept {
+    switch (applyStatus) {
+    case HotkeyApplyStatus::Disabled:
+        return {HotkeyHealthStatus::Disabled, HotkeyBinding{}};
+    case HotkeyApplyStatus::AlreadyActive:
+    case HotkeyApplyStatus::Registered:
+    case HotkeyApplyStatus::RegisterFailedRestored:
+        return {HotkeyHealthStatus::Active, HotkeyBinding{}};
+    case HotkeyApplyStatus::RegisterFailed:
+    case HotkeyApplyStatus::RegisterFailedLost:
+        return {isAlreadyRegisteredConflict ? HotkeyHealthStatus::Conflict : HotkeyHealthStatus::RegisterFailed,
+                requested};
+    case HotkeyApplyStatus::InvalidBinding:
+    default:
+        return current;
+    }
+}
+
+inline HotkeyUiStatus transitionHotkeyUiStatusAfterResume(const HotkeyUiStatus& current,
+                                                          HotkeyResumeStatus resumeStatus,
+                                                          const HotkeyBinding& targetBinding,
+                                                          bool isAlreadyRegisteredConflict) noexcept {
+    switch (resumeStatus) {
+    case HotkeyResumeStatus::Resumed:
+        return {HotkeyHealthStatus::Active, HotkeyBinding{}};
+    case HotkeyResumeStatus::FailedLost:
+        return {isAlreadyRegisteredConflict ? HotkeyHealthStatus::Conflict : HotkeyHealthStatus::RegisterFailed,
+                targetBinding};
+    case HotkeyResumeStatus::NotSuspended:
+    default:
+        return current;
+    }
+}
+
 inline bool shouldDispatchMuteHotkey(const HotkeyRegistrationState& state, bool hotkeyInputFocused) {
     return state.registered && !state.suspended && !hotkeyInputFocused;
 }
