@@ -18,6 +18,13 @@ public final class RecoveryOverlayView extends WatchOverlayView {
     public interface Listener {
         void onPrimaryAction(BridgeError error);
         void onBackToModes();
+        default void onWifiRepairRequested() {}
+    }
+
+    public enum ManualGuide {
+        NONE,
+        APP_SETTINGS,
+        BLUETOOTH_SETTINGS
     }
 
     private static final int BTN_PRIMARY = 0;
@@ -29,6 +36,10 @@ public final class RecoveryOverlayView extends WatchOverlayView {
     private final TextView backButton;
 
     private BridgeError currentError;
+    private boolean micPermissionRetryPrompt = false;
+    private boolean wifiKeyMismatch = false;
+    private ManualGuide manualGuide = ManualGuide.NONE;
+    private String wifiKeyIdShort = "";
     private boolean primaryVisible = false;
     private int focusedIndex = BTN_BACK;
     private Listener listener;
@@ -83,9 +94,7 @@ public final class RecoveryOverlayView extends WatchOverlayView {
                     focusedIndex = BTN_PRIMARY;
                     updateFocusStyles();
                 }
-                if (listener != null && currentError != null) {
-                    listener.onPrimaryAction(currentError);
-                }
+                dispatchPrimaryAction();
             }
         });
         LayoutParams primaryLp = new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT);
@@ -136,13 +145,62 @@ public final class RecoveryOverlayView extends WatchOverlayView {
         return currentError;
     }
 
+    public boolean isMicPermissionRetryPrompt() {
+        return currentError == BridgeError.MIC_PERMISSION_DENIED && micPermissionRetryPrompt;
+    }
+
+    public boolean isWifiKeyMismatchShown() {
+        return wifiKeyMismatch;
+    }
+
+    public ManualGuide getManualGuide() {
+        return manualGuide;
+    }
+
+    public String getWifiKeyIdShort() {
+        return wifiKeyIdShort;
+    }
+
     public void showError(BridgeError error, boolean recoverable) {
         if (error == null) return;
         this.currentError = error;
-        titleView.setText(error.getTitle());
-        messageView.setText(error.getMessage());
+        this.micPermissionRetryPrompt = false;
+        this.wifiKeyMismatch = false;
+        this.manualGuide = ManualGuide.NONE;
+        this.wifiKeyIdShort = "";
+        applyCurrentErrorPresentation(recoverable);
+    }
 
-        String actionLabel = error.getPrimaryActionLabel();
+    public void showMicPermissionDenied(boolean permanentlyDenied) {
+        this.currentError = BridgeError.MIC_PERMISSION_DENIED;
+        this.micPermissionRetryPrompt = !permanentlyDenied;
+        this.wifiKeyMismatch = false;
+        this.manualGuide = ManualGuide.NONE;
+        this.wifiKeyIdShort = "";
+        applyCurrentErrorPresentation(true);
+    }
+
+    public void showWifiKeyMismatch(String keyIdHex) {
+        this.currentError = null;
+        this.micPermissionRetryPrompt = false;
+        this.wifiKeyMismatch = true;
+        this.manualGuide = ManualGuide.NONE;
+        this.wifiKeyIdShort = WatchStrings.shortKeyId(keyIdHex);
+        applyCurrentErrorPresentation(true);
+    }
+
+    public void showManualGuide(ManualGuide guide) {
+        this.manualGuide = (guide != null) ? guide : ManualGuide.NONE;
+        if (currentError != null || wifiKeyMismatch) {
+            messageView.setText(resolveMessageText());
+        }
+    }
+
+    private void applyCurrentErrorPresentation(boolean recoverable) {
+        titleView.setText(resolveTitleText());
+        messageView.setText(resolveMessageText());
+
+        String actionLabel = resolvePrimaryActionLabel();
         primaryVisible = recoverable && actionLabel != null;
         if (primaryVisible) {
             primaryButton.setText(actionLabel);
@@ -156,14 +214,56 @@ public final class RecoveryOverlayView extends WatchOverlayView {
         scrollFocusedButtonIntoView();
     }
 
+    private String resolveTitleText() {
+        if (wifiKeyMismatch) {
+            return WatchStrings.wifiKeyMismatchTitle();
+        }
+        return (currentError != null) ? currentError.getTitle() : "";
+    }
+
+    private String resolveMessageText() {
+        if (manualGuide == ManualGuide.APP_SETTINGS) {
+            return WatchStrings.manualAppSettingsGuide();
+        }
+        if (manualGuide == ManualGuide.BLUETOOTH_SETTINGS) {
+            return WatchStrings.manualBluetoothSettingsGuide();
+        }
+        if (isMicPermissionRetryPrompt()) {
+            return WatchStrings.micPermissionRetryMessage();
+        }
+        if (wifiKeyMismatch) {
+            return WatchStrings.wifiKeyMismatchMessage(wifiKeyIdShort);
+        }
+        return (currentError != null) ? currentError.getMessage() : "";
+    }
+
+    private String resolvePrimaryActionLabel() {
+        if (isMicPermissionRetryPrompt()) {
+            return WatchStrings.micPermissionRetryAction();
+        }
+        if (wifiKeyMismatch) {
+            return WatchStrings.wifiKeyMismatchAction();
+        }
+        return (currentError != null) ? currentError.getPrimaryActionLabel() : null;
+    }
+
+    private void dispatchPrimaryAction() {
+        if (listener == null) return;
+        if (wifiKeyMismatch) {
+            listener.onWifiRepairRequested();
+        } else if (currentError != null) {
+            listener.onPrimaryAction(currentError);
+        }
+    }
+
     public void refreshLanguage() {
         if (backButton != null) {
             backButton.setText(WatchStrings.recoveryBackBtn());
         }
-        if (currentError != null) {
-            titleView.setText(currentError.getTitle());
-            messageView.setText(currentError.getMessage());
-            String actionLabel = currentError.getPrimaryActionLabel();
+        if (wifiKeyMismatch || currentError != null) {
+            titleView.setText(resolveTitleText());
+            messageView.setText(resolveMessageText());
+            String actionLabel = resolvePrimaryActionLabel();
             if (primaryVisible && actionLabel != null) {
                 primaryButton.setText(actionLabel);
             }
@@ -191,8 +291,8 @@ public final class RecoveryOverlayView extends WatchOverlayView {
 
     public void triggerFocusedAction() {
         if (listener == null) return;
-        if (primaryVisible && focusedIndex == BTN_PRIMARY && currentError != null) {
-            listener.onPrimaryAction(currentError);
+        if (primaryVisible && focusedIndex == BTN_PRIMARY && (wifiKeyMismatch || currentError != null)) {
+            dispatchPrimaryAction();
         } else {
             listener.onBackToModes();
         }

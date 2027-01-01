@@ -8,7 +8,6 @@ import java.net.DatagramSocket;
 import java.net.InetAddress;
 import java.net.SocketTimeoutException;
 import java.nio.charset.StandardCharsets;
-import java.security.MessageDigest;
 import java.util.Arrays;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -24,10 +23,6 @@ import java.util.concurrent.atomic.AtomicInteger;
  * 6. End-to-end loopback AudioBridgeService test with 1000 Hz tone AudioRecord
  */
 public class WifiCryptoTest {
-    private static final String TEST_HANDSHAKE_VERSION = "v2";
-    private static final byte[] TEST_HS_LABEL_W2P = "NOMI_HS_W2P_V1".getBytes(StandardCharsets.US_ASCII);
-    private static final byte[] TEST_HS_LABEL_P2W = "NOMI_HS_P2W_V1".getBytes(StandardCharsets.US_ASCII);
-    private static final byte[] TEST_HS_LABEL_PAIR = "NOMI_HS_PAIR_V1".getBytes(StandardCharsets.US_ASCII);
 
     public static void main(String[] args) throws Exception {
         TestSupport.resetPassed();
@@ -179,15 +174,15 @@ public class WifiCryptoTest {
         byte[] pcNonce = hex("a0b1c2d3e4f5061728394a5b6c7d8e9f");
 
         String watchHello = WifiCrypto.buildWatchHello(psk, 88, watchNonce);
-        byte[] parsedWatchNonce = parseAndVerifyWatchHelloForTest(watchHello, psk);
+        byte[] parsedWatchNonce = ServiceTestSupport.parseAndVerifyWatchHelloForTest(watchHello, psk);
         TestSupport.assertBytesEquals("watch hello verified", watchNonce, parsedWatchNonce);
         TestSupport.assertTrue("watch hello rejected with wrong PSK",
-                parseAndVerifyWatchHelloForTest(watchHello, wrongPsk) == null);
+                ServiceTestSupport.parseAndVerifyWatchHelloForTest(watchHello, wrongPsk) == null);
         TestSupport.assertTrue("legacy cleartext watch hello rejected",
-                parseAndVerifyWatchHelloForTest("NOMI_WATCH_HELLO:88:16", psk) == null);
+                ServiceTestSupport.parseAndVerifyWatchHelloForTest("NOMI_WATCH_HELLO:88:16", psk) == null);
 
         // Unsolicited PC hello (no pairAuth yet)
-        String pcBroadcast = buildPcHelloForTest(psk, 19679, 19680, pcNonce, null);
+        String pcBroadcast = ServiceTestSupport.buildPcHelloForTest(psk, 19679, 19680, pcNonce, null);
         WifiCrypto.PcHelloVerification verBroadcast = WifiCrypto.verifyPcHello(pcBroadcast, psk, watchNonce);
         TestSupport.assertTrue("unsolicited PC hello verified",
                 verBroadcast.status == WifiCrypto.PcHelloStatus.OK && verBroadcast.result != null);
@@ -195,7 +190,7 @@ public class WifiCryptoTest {
         TestSupport.assertTrue("unsolicited PC hello port", verBroadcast.result.uplinkPort == 19679);
 
         // Full paired PC hello
-        String pcReply = buildPcHelloForTest(psk, 24500, 19680, pcNonce, watchNonce);
+        String pcReply = ServiceTestSupport.buildPcHelloForTest(psk, 24500, 19680, pcNonce, watchNonce);
         WifiCrypto.PcHelloVerification verReply = WifiCrypto.verifyPcHello(pcReply, psk, watchNonce);
         TestSupport.assertTrue("paired PC hello verified",
                 verReply.status == WifiCrypto.PcHelloStatus.OK && verReply.result != null);
@@ -372,7 +367,7 @@ public class WifiCryptoTest {
         byte[] pcNonce = WifiCrypto.generateHandshakeNonce();
         byte[] watchNonce = WifiCrypto.generateHandshakeNonce();
 
-        String pcHelloA = buildPcHelloForTest(pskA, 19679, 19680, pcNonce, null);
+        String pcHelloA = ServiceTestSupport.buildPcHelloForTest(pskA, 19679, 19680, pcNonce, null);
         WifiCrypto.PcHelloVerification okVer = WifiCrypto.verifyPcHello(pcHelloA, pskA, watchNonce);
         TestSupport.assertTrue("matching PSK returns OK", okVer.status == WifiCrypto.PcHelloStatus.OK && okVer.result != null);
 
@@ -446,7 +441,7 @@ public class WifiCryptoTest {
             pcDiscSock.send(new DatagramPacket(malformed, malformed.length, loopback, watchDiscPort));
 
             // One mismatched packet must NOT trigger mismatch hint
-            byte[] wrongHello = buildPcHelloForTest(pskB, 19679, watchDownPort, pcNonce, null)
+            byte[] wrongHello = ServiceTestSupport.buildPcHelloForTest(pskB, 19679, watchDownPort, pcNonce, null)
                     .getBytes(StandardCharsets.UTF_8);
             pcDiscSock.send(new DatagramPacket(wrongHello, wrongHello.length, loopback, watchDiscPort));
             Thread.sleep(100);
@@ -470,7 +465,7 @@ public class WifiCryptoTest {
             pcDiscSock.send(new DatagramPacket(wrongHello, wrongHello.length, loopback, watchDiscPort));
             TestSupport.waitUntil(service::isWifiKeyMismatchHintActive, 2000, "mismatch hint should re-activate");
 
-            String legitUnsolicited = buildPcHelloForTest(pskA, 19679, watchDownPort, pcNonce, null);
+            String legitUnsolicited = ServiceTestSupport.buildPcHelloForTest(pskA, 19679, watchDownPort, pcNonce, null);
             byte[] legitBytes = legitUnsolicited.getBytes(StandardCharsets.UTF_8);
             pcDiscSock.send(new DatagramPacket(legitBytes, legitBytes.length, loopback, watchDiscPort));
 
@@ -478,7 +473,7 @@ public class WifiCryptoTest {
             DatagramPacket discRx = new DatagramPacket(discRxBuf, discRxBuf.length);
             pcDiscSock.receive(discRx);
             String watchHello = new String(discRx.getData(), 0, discRx.getLength(), StandardCharsets.UTF_8);
-            byte[] watchNonceReply = parseAndVerifyWatchHelloForTest(watchHello, pskA);
+            byte[] watchNonceReply = ServiceTestSupport.parseAndVerifyWatchHelloForTest(watchHello, pskA);
             TestSupport.assertTrue("watch still responds to legitimate PC after mismatched broadcasts", watchNonceReply != null);
             TestSupport.assertTrue("valid authenticated PC hello clears mismatch hint", !service.isWifiKeyMismatchHintActive());
         } finally {
@@ -531,7 +526,7 @@ public class WifiCryptoTest {
 
             // Step B: Complete authenticated v2 handshake
             byte[] pcNonce = WifiCrypto.generateHandshakeNonce();
-            String unsolicitedPcHello = buildPcHelloForTest(psk, pcUplinkPort, watchDownPort, pcNonce, null);
+            String unsolicitedPcHello = ServiceTestSupport.buildPcHelloForTest(psk, pcUplinkPort, watchDownPort, pcNonce, null);
             byte[] pcHelloBytes = unsolicitedPcHello.getBytes(StandardCharsets.UTF_8);
             pcDiscSock.send(new DatagramPacket(pcHelloBytes, pcHelloBytes.length, loopback, watchDiscPort));
 
@@ -540,11 +535,11 @@ public class WifiCryptoTest {
             DatagramPacket discRx = new DatagramPacket(discRxBuf, discRxBuf.length);
             pcDiscSock.receive(discRx);
             String watchHello = new String(discRx.getData(), 0, discRx.getLength(), StandardCharsets.UTF_8);
-            byte[] watchNonce = parseAndVerifyWatchHelloForTest(watchHello, psk);
+            byte[] watchNonce = ServiceTestSupport.parseAndVerifyWatchHelloForTest(watchHello, psk);
             TestSupport.assertTrue("watch replied with authenticated NOMI_WATCH_HELLO", watchNonce != null);
 
             // PC sends paired reply with pairAuth
-            String pairedPcReply = buildPcHelloForTest(psk, pcUplinkPort, watchDownPort, pcNonce, watchNonce);
+            String pairedPcReply = ServiceTestSupport.buildPcHelloForTest(psk, pcUplinkPort, watchDownPort, pcNonce, watchNonce);
             byte[] pairedReplyBytes = pairedPcReply.getBytes(StandardCharsets.UTF_8);
             pcDiscSock.send(new DatagramPacket(pairedReplyBytes, pairedReplyBytes.length, loopback, watchDiscPort));
 
@@ -812,7 +807,7 @@ public class WifiCryptoTest {
             int pcUplinkPort,
             int watchDownPort) throws Exception {
         byte[] pcNonce = WifiCrypto.generateHandshakeNonce();
-        String unsolicitedPcHello = buildPcHelloForTest(psk, pcUplinkPort, watchDownPort, pcNonce, null);
+        String unsolicitedPcHello = ServiceTestSupport.buildPcHelloForTest(psk, pcUplinkPort, watchDownPort, pcNonce, null);
         byte[] pcHelloBytes = unsolicitedPcHello.getBytes(StandardCharsets.UTF_8);
         pcDiscSock.send(new DatagramPacket(pcHelloBytes, pcHelloBytes.length, loopback, watchDiscPort));
 
@@ -820,10 +815,10 @@ public class WifiCryptoTest {
         DatagramPacket discRx = new DatagramPacket(discRxBuf, discRxBuf.length);
         pcDiscSock.receive(discRx);
         String watchHello = new String(discRx.getData(), 0, discRx.getLength(), StandardCharsets.UTF_8);
-        byte[] watchNonce = parseAndVerifyWatchHelloForTest(watchHello, psk);
+        byte[] watchNonce = ServiceTestSupport.parseAndVerifyWatchHelloForTest(watchHello, psk);
         TestSupport.assertTrue("watch replied with authenticated NOMI_WATCH_HELLO", watchNonce != null);
 
-        String pairedPcReply = buildPcHelloForTest(psk, pcUplinkPort, watchDownPort, pcNonce, watchNonce);
+        String pairedPcReply = ServiceTestSupport.buildPcHelloForTest(psk, pcUplinkPort, watchDownPort, pcNonce, watchNonce);
         byte[] pairedReplyBytes = pairedPcReply.getBytes(StandardCharsets.UTF_8);
         pcDiscSock.send(new DatagramPacket(pairedReplyBytes, pairedReplyBytes.length, loopback, watchDiscPort));
         return new WifiCrypto.Session(psk, watchNonce, pcNonce);
@@ -916,58 +911,6 @@ public class WifiCryptoTest {
         AudioRecord createWifiAudioRecord(int sampleRate, int frameBytes, int gen) {
             return new ToneAudioRecord();
         }
-    }
-
-    private static String buildPcHelloForTest(
-            byte[] psk, int uplinkPort, int downlinkPort, byte[] pcNonce, byte[] watchNonce) {
-        if (psk == null || psk.length != Protocol.WIFI_CRYPTO_KEY_LEN
-                || pcNonce == null || pcNonce.length != Protocol.WIFI_CRYPTO_HS_NONCE_LEN) {
-            throw new IllegalArgumentException("Invalid PSK or pcNonce length");
-        }
-        byte[] portBytes = new byte[]{(byte) ((uplinkPort >>> 8) & 0xFF), (byte) (uplinkPort & 0xFF)};
-        byte[] pcAuth = Arrays.copyOf(
-                WifiCrypto.hmacSha256(psk, TEST_HS_LABEL_P2W, pcNonce, portBytes), Protocol.WIFI_CRYPTO_HS_AUTH_LEN);
-        StringBuilder sb = new StringBuilder();
-        sb.append(Protocol.DISCOVER_PC_PREFIX)
-                .append(uplinkPort).append(':').append(downlinkPort)
-                .append(':').append(TEST_HANDSHAKE_VERSION)
-                .append(':').append(WifiCrypto.toHex(pcNonce))
-                .append(':').append(WifiCrypto.toHex(pcAuth));
-        if (watchNonce != null) {
-            if (watchNonce.length != Protocol.WIFI_CRYPTO_HS_NONCE_LEN) {
-                throw new IllegalArgumentException("Invalid watchNonce length");
-            }
-            byte[] pairAuth = Arrays.copyOf(
-                    WifiCrypto.hmacSha256(psk, TEST_HS_LABEL_PAIR, watchNonce, pcNonce, portBytes),
-                    Protocol.WIFI_CRYPTO_HS_AUTH_LEN);
-            sb.append(':').append(WifiCrypto.toHex(watchNonce)).append(':').append(WifiCrypto.toHex(pairAuth));
-        }
-        return sb.toString();
-    }
-
-    private static byte[] parseAndVerifyWatchHelloForTest(String msg, byte[] psk) {
-        if (msg == null || psk == null || psk.length != Protocol.WIFI_CRYPTO_KEY_LEN) {
-            return null;
-        }
-        if (!msg.startsWith(Protocol.DISCOVER_WATCH_PREFIX)) {
-            return null;
-        }
-        String rest = msg.substring(Protocol.DISCOVER_WATCH_PREFIX.length()).trim();
-        String[] parts = rest.split(":");
-        if (parts.length != 5 || !TEST_HANDSHAKE_VERSION.equals(parts[2])) {
-            return null;
-        }
-        byte[] watchNonce = WifiCrypto.fromHex(parts[3], Protocol.WIFI_CRYPTO_HS_NONCE_LEN);
-        byte[] watchAuth = WifiCrypto.fromHex(parts[4], Protocol.WIFI_CRYPTO_HS_AUTH_LEN);
-        if (watchNonce == null || watchAuth == null) {
-            return null;
-        }
-        byte[] expectedAuth = Arrays.copyOf(
-                WifiCrypto.hmacSha256(psk, TEST_HS_LABEL_W2P, watchNonce), Protocol.WIFI_CRYPTO_HS_AUTH_LEN);
-        if (!MessageDigest.isEqual(watchAuth, expectedAuth)) {
-            return null;
-        }
-        return watchNonce;
     }
 
     private static byte[] hex(String s) {

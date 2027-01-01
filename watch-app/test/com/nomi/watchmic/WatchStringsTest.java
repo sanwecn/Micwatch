@@ -171,6 +171,14 @@ public class WatchStringsTest {
                 WatchStrings.pairingBtnUsb(en),
                 WatchStrings.pairingBtnBack(en),
                 WatchStrings.recoveryBackBtn(en),
+                WatchStrings.micPermissionRetryMessage(en),
+                WatchStrings.micPermissionRetryAction(en),
+                WatchStrings.manualAppSettingsGuide(en),
+                WatchStrings.manualBluetoothSettingsGuide(en),
+                WatchStrings.wifiKeyMismatchTitle(en),
+                WatchStrings.wifiKeyMismatchMessage("A1B2C3D4", en),
+                WatchStrings.wifiKeyMismatchMessage("", en),
+                WatchStrings.wifiKeyMismatchAction(en),
                 WatchStrings.calibratingEqTitle(en),
                 WatchStrings.calibratingEqSublabel(en),
                 WatchStrings.calibratingEqStop(en),
@@ -178,6 +186,14 @@ public class WatchStringsTest {
         for (String s : enSamples) {
             TestSupport.assertTrue("EN sample non-empty and zero CJK: " + s, s != null && !s.isEmpty() && !containsCjk(s));
         }
+        TestSupport.assertTrue("ZH wifiKeyMismatchMessage includes short ID",
+                WatchStrings.wifiKeyMismatchMessage("A1B2C3D499887766", zh).contains("A1B2C3D4"));
+        TestSupport.assertTrue("EN wifiKeyMismatchMessage includes short ID",
+                WatchStrings.wifiKeyMismatchMessage("A1B2C3D499887766", en).contains("A1B2C3D4"));
+        TestSupport.assertTrue("ZH wifiKeyMismatchMessage does not assert PC changed pairing",
+                !WatchStrings.wifiKeyMismatchMessage("A1B2C3D4", zh).contains("电脑端配对已变更"));
+        TestSupport.assertTrue("EN wifiKeyMismatchMessage does not assert PC changed pairing",
+                !WatchStrings.wifiKeyMismatchMessage("A1B2C3D4", en).contains("PC pairing changed"));
         TestSupport.assertTrue("ZH calibratingEqTitle non-empty", !WatchStrings.calibratingEqTitle(zh).isEmpty());
         TestSupport.assertTrue("ZH calibratingEqSublabel non-empty", !WatchStrings.calibratingEqSublabel(zh).isEmpty());
         TestSupport.assertTrue("ZH calibratingEqStop non-empty", !WatchStrings.calibratingEqStop(zh).isEmpty());
