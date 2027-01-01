@@ -790,14 +790,16 @@ public:
 
     bool isRoomSweepCalibrationActive() const noexcept { return audio_.isRoomSweepCalibrationActive(); }
 
-    bool sendDeskAlert(uint8_t kind, const std::string& utf8Label) {
+    // All producers share one full-screen alert. Older CLI and pipe kind
+    // prefixes are accepted at the input boundary only.
+    bool sendWatchAlert(const std::string& utf8Label) {
         if (!isAnyTransportConnected()) {
             return false;
         }
         ensureControlWorkerStarted();
-        return controlWorker_.enqueue([this, kind, utf8Label]() {
+        return controlWorker_.enqueue([this, utf8Label]() {
             uint8_t payload[DESK_ALERT_HEADER_LEN + DESK_ALERT_MAX_LABEL_BYTES]{};
-            size_t len = encodeDeskAlertPayload(kind, utf8Label, payload, sizeof(payload));
+            size_t len = encodeDeskAlertPayload(DESK_ALERT_STRONG, utf8Label, payload, sizeof(payload));
             if (len == 0) return;
             sendPayloadToActiveWatchOnWorker(TYPE_DESK_ALERT, payload, static_cast<uint16_t>(len));
         });

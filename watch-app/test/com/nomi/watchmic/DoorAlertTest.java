@@ -36,13 +36,13 @@ public final class DoorAlertTest {
         Path file = dir.resolve("door-alert.audio");
         try {
             Files.write(part, new byte[]{1, 2});
-            sound.play(context, true);
+            sound.play(context);
             MediaPlayer first = MediaPlayer.latest;
             assertTrue("Incomplete upload ignored", !first.custom);
             Files.move(part, file);
-            sound.play(context, false);
-            assertTrue("generic strong alert does not use a door recording", !MediaPlayer.latest.custom);
-            sound.play(context, true);
+            sound.play(context);
+            assertTrue("Public alert reuses the existing upload without a kind or label", MediaPlayer.latest.custom);
+            sound.play(context);
             MediaPlayer custom = MediaPlayer.latest;
             assertTrue("New alert replaces pending playback", first.released && custom.custom);
             first.prepared.onPrepared(first);
@@ -56,12 +56,13 @@ public final class DoorAlertTest {
             assertTrue("No system sound uses beep", fallback.released && ToneGenerator.latest.started);
             sound.stop();
             assertTrue("Dismiss releases beep", ToneGenerator.latest.released);
-            sound.play(context, true);
+            sound.play(context);
             MediaPlayer next = MediaPlayer.latest;
+            assertTrue("next alert still uses the same uploaded sound", next.custom);
             next.prepared.onPrepared(next);
             next.completed.onCompletion(next);
             assertTrue("Completion releases player", next.released);
-            sound.play(context, true);
+            sound.play(context);
             MediaPlayer pending = MediaPlayer.latest;
             sound.stop();
             pending.error.onError(pending, 1, 0);

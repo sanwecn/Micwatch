@@ -200,8 +200,8 @@ inline bool parseDeskAlertPipeLine(const std::string& rawLine, DeskAlertRequest&
 
 /**
  * Parses CLI arguments for one-shot alert delivery:
- *   --alert <success|error|info|door|strong> [label...]
- *   --alert <label...>  (defaults kind to info)
+ *   --alert <label...>
+ * Legacy kind prefixes are accepted for compatibility with existing scripts.
  */
 inline bool parseDeskAlertCliArgs(const std::vector<std::wstring>& args, DeskAlertRequest& out) {
     for (size_t i = 0; i < args.size(); ++i) {

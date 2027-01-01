@@ -6,6 +6,7 @@ import android.graphics.PorterDuff;
 import android.graphics.PorterDuffXfermode;
 
 import java.util.ArrayList;
+import java.util.EnumSet;
 import java.util.List;
 
 /**
@@ -61,6 +62,7 @@ public class BloubCloudRendererTest {
         testGazeAngleCacheReuseAndInvalidation();
         testActiveBlendStatesComputeMotionAndAuras();
         testStrongAlert();
+        testCloudEffects();
         System.out.println("BloubCloudRendererTest: all " + TestSupport.passedCount() + " assertions passed.");
     }
 
@@ -69,9 +71,10 @@ public class BloubCloudRendererTest {
         Canvas first = new Canvas();
         Canvas second = new Canvas();
         Canvas repeated = new Canvas();
-        renderer.draw(first, 320, 206, Skin.BLOUB_CLOUD, 250L, 500L);
-        renderer.draw(second, 320, 206, Skin.BLOUB_CLOUD, 750L, 500L);
-        renderer.draw(repeated, 320, 206, Skin.BLOUB_CLOUD, 3250L, 500L);
+        StrongAlertRenderer.Effect bounce = StrongAlertRenderer.Effect.BOUNCE;
+        renderer.draw(first, 320, 206, Skin.BLOUB_CLOUD, bounce, 250L, 500L);
+        renderer.draw(second, 320, 206, Skin.BLOUB_CLOUD, bounce, 750L, 500L);
+        renderer.draw(repeated, 320, 206, Skin.BLOUB_CLOUD, bounce, 3250L, 500L);
         TestSupport.assertTrue("both flash phases reuse the same cloud contour",
                 bodyOutline(first) == bodyOutline(second) && bodyOutline(first) == bodyOutline(repeated));
         TestSupport.assertEquals("alert keeps the blue body", 0xFF1F87FC, filterOps(first, "path").get(0).color);
@@ -82,19 +85,55 @@ public class BloubCloudRendererTest {
                 first.rotations.get(0), repeated.rotations.get(0), 0.001f);
         TestSupport.assertEquals("airborne emphasis mark with outline", 2, filterOps(first, "line").size());
         Canvas landing = new Canvas();
-        renderer.draw(landing, 320, 206, Skin.BLOUB_CLOUD, 395L, 500L);
+        renderer.draw(landing, 320, 206, Skin.BLOUB_CLOUD, bounce, 395L, 500L);
         TestSupport.assertEquals("landing rays", 4, filterOps(landing, "line").size());
         Canvas nomi = new Canvas();
-        renderer.draw(nomi, 320, 206, Skin.NOMI, 250L, 500L);
+        renderer.draw(nomi, 320, 206, Skin.NOMI, bounce, 250L, 500L);
         TestSupport.assertEquals("NOMI draws its own capsule eyes", 2, filterOps(nomi, "roundRect").size());
         TestSupport.assertEquals("NOMI shares the emphasis mark", 2, filterOps(nomi, "line").size());
         TestSupport.assertEquals("NOMI does not render cloud eyes", 0, nomi.concats.size());
         Canvas small = new Canvas();
-        renderer.draw(small, 226, 54, Skin.BLOUB_CLOUD, 0L, 500L);
+        renderer.draw(small, 226, 54, Skin.BLOUB_CLOUD, bounce, 0L, 500L);
         TestSupport.assertEquals("short round-screen slot still renders both eyes", 2, small.concats.size());
         Canvas empty = new Canvas();
-        renderer.draw(empty, 226, 0, Skin.BLOUB_CLOUD, 0L, 500L);
+        renderer.draw(empty, 226, 0, Skin.BLOUB_CLOUD, bounce, 0L, 500L);
         TestSupport.assertEquals("no overlap when text consumes the remaining height", 0, empty.ops.size());
+    }
+
+    private static void testCloudEffects() {
+        StrongAlertRenderer.Shuffle shuffle = new StrongAlertRenderer.Shuffle();
+        StrongAlertRenderer.Effect previous = null;
+        for (int group = 0; group < 100; group++) {
+            EnumSet<StrongAlertRenderer.Effect> seen = EnumSet.noneOf(StrongAlertRenderer.Effect.class);
+            for (int i = 0; i < 3; i++) {
+                StrongAlertRenderer.Effect next = shuffle.next();
+                TestSupport.assertTrue("no consecutive repeat even between groups", previous != next);
+                seen.add(next);
+                previous = next;
+            }
+            TestSupport.assertEquals("all three reactions in each group", 3, seen.size());
+        }
+
+        StrongAlertRenderer renderer = new StrongAlertRenderer();
+        for (StrongAlertRenderer.Effect effect : StrongAlertRenderer.Effect.values()) {
+            for (long ms = 0; ms <= 4000; ms += 16) {
+                Canvas frame = new Canvas();
+                renderer.draw(frame, 368, 402, Skin.BLOUB_CLOUD, effect, ms, 500L);
+                TestSupport.assertTrue("cloud visible throughout " + effect, filterOps(frame, "path").stream()
+                        .anyMatch(op -> op.color == 0xFF1F87FC && op.path.cubicCount > 0));
+                for (float angle : frame.rotations) {
+                    TestSupport.assertTrue("upright throughout " + effect, Math.abs(angle) <= 20f);
+                }
+            }
+        }
+        Canvas chase = new Canvas();
+        renderer.draw(chase, 368, 402, Skin.BLOUB_CLOUD, StrongAlertRenderer.Effect.CHASE, 500L, 500L);
+        TestSupport.assertEquals("chase speed lines", 3, filterOps(chase, "line").size());
+        TestSupport.assertTrue("chase dust puffs", filterOps(chase, "circle").size() >= 8);
+        Canvas comic = new Canvas();
+        renderer.draw(comic, 368, 402, Skin.BLOUB_CLOUD, StrongAlertRenderer.Effect.COMIC, 400L, 500L);
+        TestSupport.assertTrue("comic halftone dots", filterOps(comic, "circle").size() >= 30);
+        TestSupport.assertEquals("comic ink burst", 0xffff4935, filterOps(comic, "path").get(0).color);
     }
 
     private static void testActiveStateNoMuteGlyph(BloubCloudRenderer renderer) {

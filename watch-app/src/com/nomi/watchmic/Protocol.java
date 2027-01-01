@@ -42,15 +42,12 @@ public final class Protocol {
     public static final byte DESK_ALERT_VERSION = 0x01;
     public static final int DESK_ALERT_HEADER_LEN = 3;
     public static final int DESK_ALERT_MAX_LABEL_BYTES = 64;
+    // Legacy kinds only supply fallback captions. All use the same full-screen alert.
     public static final int DESK_ALERT_SUCCESS = 0x01;
     public static final int DESK_ALERT_ERROR = 0x02;
     public static final int DESK_ALERT_INFO = 0x03;
     public static final int DESK_ALERT_DOOR = 0x04;
     public static final int DESK_ALERT_STRONG = 0x05;
-
-    public static boolean isStrongAlert(int kind) {
-        return kind == DESK_ALERT_DOOR || kind == DESK_ALERT_STRONG;
-    }
 
     public static final byte ACOUSTIC_CMD_VERSION = 0x01;
     public static final int ACOUSTIC_CMD_PAYLOAD_LEN = 4;

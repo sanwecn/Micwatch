@@ -17,12 +17,9 @@ final class StrongAlertSound {
     private MediaPlayer player;
     private ToneGenerator beep;
 
-    void play(Context context, boolean useDoorSound) {
+    void play(Context context) {
         stop();
-        if (!useDoorSound) {
-            prepare(context, null);
-            return;
-        }
+        // Keep the original file name so existing uploads survive the upgrade.
         try {
             File dir = context.getExternalFilesDir(null);
             if (dir != null) {
@@ -48,6 +45,7 @@ final class StrongAlertSound {
                 if (p != player) return;
                 try {
                     p.start();
+                    if (file != null) Log.i("StrongAlert", "Uploaded alert sound started");
                 } catch (RuntimeException e) {
                     fallback(context, file);
                 }

@@ -174,7 +174,7 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
         public void onServiceConnected(ComponentName name, IBinder binder) {
             bridgeService = ((AudioBridgeService.LocalBinder) binder).getService();
             serviceBound = true;
-            bridgeService.setCallback(MainActivity.this, resumed);
+            bridgeService.setCallback(MainActivity.this);
 
             SharedPreferences prefs = getSharedPreferences(WatchStrings.PREFS_NAME, MODE_PRIVATE);
             float savedGain = WatchPolicy.parseSavedMicGain(
@@ -628,9 +628,6 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
     protected void onResume() {
         super.onResume();
         resumed = true;
-        if (bridgeService != null) {
-            bridgeService.setCallbackUiVisible(true);
-        }
         boolean usbPlugged = isUsbPlugged();
         if (modePickerView != null) {
             modePickerView.setUsbDocked(usbPlugged);
@@ -674,9 +671,6 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
     @Override
     protected void onPause() {
         resumed = false;
-        if (bridgeService != null) {
-            bridgeService.setCallbackUiVisible(false);
-        }
         micGainDebouncer.flush();
         if (nomiFaceView != null) {
             nomiFaceView.stopAnimation();
@@ -687,9 +681,6 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
     @Override
     protected void onStop() {
         resumed = false;
-        if (bridgeService != null) {
-            bridgeService.setCallbackUiVisible(false);
-        }
         micGainDebouncer.flush();
         if (nomiFaceView != null) {
             nomiFaceView.stopAnimation();
@@ -1425,23 +1416,13 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
     public void onDeskAlert(int kind, String label) {
         runOnUiThread(() -> {
             if (isFinishing() || isDestroyed()) return;
-            if (kind == Protocol.DESK_ALERT_SUCCESS) {
-                vibratePattern(new long[]{0, 22, 55, 38}, new int[]{0, 165, 0, 235});
-            } else if (kind == Protocol.DESK_ALERT_ERROR) {
-                vibratePattern(new long[]{0, 42, 48, 42, 48, 60}, new int[]{0, 240, 0, 240, 0, 255});
-            } else if (Protocol.isStrongAlert(kind)) {
-                vibratePattern(new long[]{0, 55, 45, 55}, new int[]{0, 255, 0, 255});
-                startActivity(new Intent(this, StrongAlertActivity.class)
-                        .putExtra(Intent.EXTRA_TEXT, label)
-                        .putExtra(StrongAlertActivity.EXTRA_KIND, kind)
-                        .putExtra(StrongAlertActivity.EXTRA_SKIN, activeSkin.id));
-                return; // No stale face banner after early dismissal.
-            } else {
-                vibrateOneShot(26, 180);
+            if (vibrator != null && hasVibrator) {
+                vibrator.vibrate(AudioBridgeService.alertVibration());
             }
-            if (nomiFaceView != null && activeMode != Mode.NONE) {
-                nomiFaceView.triggerDeskAlert(kind, label);
-            }
+            startActivity(new Intent(this, StrongAlertActivity.class)
+                    .putExtra(Intent.EXTRA_TEXT, label)
+                    .putExtra(StrongAlertActivity.EXTRA_KIND, kind)
+                    .putExtra(StrongAlertActivity.EXTRA_SKIN, activeSkin.id));
         });
     }
 

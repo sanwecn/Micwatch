@@ -1,31 +1,37 @@
 <#
 .SYNOPSIS
-    Send an instant desk-companion alert (expression + banner + linear-motor haptic) to the
-    connected Mi Watch via Micwatch's per-user local Named Pipe (\\.\pipe\NomiWatchMic_Alert_v1_<USER_SID>).
+    Send a full-screen alert to the connected watch.
 .EXAMPLE
-    .\scripts\watch-alert.ps1 success "Build OK"
-    .\scripts\watch-alert.ps1 error "Unit tests failed"
-    .\scripts\watch-alert.ps1 info "AI Agent Done"
-    .\scripts\watch-alert.ps1 strong "Meeting starts in 5 minutes"
+    .\scripts\watch-alert.ps1 "Meeting starts in 5 minutes"
 #>
 param(
     [Parameter(Position = 0)]
-    [ValidateSet("success", "error", "info", "door", "strong")]
-    [string]$Kind = "info",
-
-    [Parameter(Position = 1)]
     [string]$Message = "Task Complete",
+
+    # Compatibility with older calls such as "success Build" and "-Kind info -Message Build".
+    [Parameter(Position = 1, DontShow = $true)]
+    [string]$LegacyMessage,
+
+    [Parameter(DontShow = $true)]
+    [ValidateSet("success", "error", "info", "door", "strong")]
+    [string]$Kind,
 
     [int]$TimeoutMs = 1500
 )
 
 $ErrorActionPreference = "Stop"
 
+if ($PSBoundParameters.ContainsKey("LegacyMessage")) {
+    if ($Message -notin @("success", "error", "info", "door", "strong")) {
+        throw "Pass the alert message as one quoted string."
+    }
+    $Message = $LegacyMessage
+}
 $cleanMsg = ($Message -replace "[\r\n\t]+", " ").Trim()
 if ([string]::IsNullOrEmpty($cleanMsg)) {
-    $cleanMsg = $Kind
+    $cleanMsg = "Alert"
 }
-$payload = "$Kind|$cleanMsg`n"
+$payload = "strong|$cleanMsg`n"
 $bytes = [System.Text.Encoding]::UTF8.GetBytes($payload)
 
 $identity = [System.Security.Principal.WindowsIdentity]::GetCurrent()
@@ -37,7 +43,7 @@ try {
     }
 }
 if ([string]::IsNullOrWhiteSpace($userSid) -or $userSid -notmatch '^S-\d+-(?:\d+|0x[0-9a-fA-F]+)(?:-\d+)*$') {
-    throw "Failed to resolve a valid current Windows user SID for the desk alert pipe."
+    throw "Failed to resolve a valid current Windows user SID for the watch alert pipe."
 }
 
 $pipeName = "NomiWatchMic_Alert_v1_$userSid"

@@ -29,7 +29,7 @@ public class AdaptiveFrameRateTest {
         testDeepRestTierAndRegressionGuard();
         testFpsReductionPercentages();
         testCachedWaitingLabelsZeroAllocation();
-        testDeskAlertLifetime();
+        testStatusBannerLifetime();
         testEchoSuppressedPriorityAndRender();
         testRenderThreadPauseAndResumeLifecycle();
         System.out.println("AdaptiveFrameRateTest: all " + TestSupport.passedCount() + " assertions passed.");
@@ -326,24 +326,17 @@ public class AdaptiveFrameRateTest {
         view.surfaceDestroyed(fakeHolder);
     }
 
-    private static void testDeskAlertLifetime() {
-        int[] kinds = {Protocol.DESK_ALERT_SUCCESS, Protocol.DESK_ALERT_ERROR,
-                Protocol.DESK_ALERT_DOOR, Protocol.DESK_ALERT_INFO};
-        int[] expressions = {NomiFaceView.EXPR_HAPPY, NomiFaceView.EXPR_CURIOUS,
-                NomiFaceView.EXPR_CURIOUS, NomiFaceView.EXPR_WINK};
-        for (int i = 0; i < kinds.length; i++) {
-            NomiFaceView view = new NomiFaceView(new Context());
-            view.setConnected(true);
-            view.triggerDeskAlert(kinds[i], "Test");
-            long start = (Long) TestSupport.getField(view, "hudStartTime");
-            for (long elapsed : new long[]{1, 3599}) {
-                view.stepAnimationAt(start + elapsed);
-                TestSupport.assertTrue("Alert expression must last until banner expiry",
-                        (Integer) TestSupport.getField(view, "activeExpr") == expressions[i]);
-            }
-            view.stepAnimationAt(start + 3600);
-            TestSupport.assertTrue("Alert expression must expire",
-                    (Integer) TestSupport.getField(view, "activeExpr") == NomiFaceView.EXPR_NONE);
+    private static void testStatusBannerLifetime() {
+        NomiFaceView view = new NomiFaceView(new Context());
+        view.setConnected(true);
+        view.showStatusBanner("USB");
+        long start = (Long) TestSupport.getField(view, "hudStartTime");
+        long expiry = (Long) TestSupport.getField(view, "hudExpireTime");
+        TestSupport.assertEquals("Status banners keep their own duration", start + 1600L, expiry);
+        for (long time : new long[]{start + 1, expiry - 1, expiry}) {
+            view.stepAnimationAt(time);
+            TestSupport.assertEquals("Status banner does not force an alert expression",
+                    NomiFaceView.EXPR_NONE, (int) TestSupport.getField(view, "activeExpr"));
         }
     }
 
