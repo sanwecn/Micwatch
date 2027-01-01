@@ -11,6 +11,7 @@
 #include <cwctype>
 #include <iterator>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #ifdef _WIN32
@@ -67,6 +68,92 @@ constexpr uint32_t kHotkeyModShift = 0x0004u;
 constexpr uint32_t kHotkeyModWin = 0x0008u;
 constexpr uint32_t kHotkeyModMask = kHotkeyModAlt | kHotkeyModCtrl | kHotkeyModShift | kHotkeyModWin;
 constexpr wchar_t kDefaultMuteHotkey[] = L"Ctrl+Shift+M";
+constexpr size_t kMaxStitchIdentifierLen = 128u;
+
+enum class StitchIdentifierState : uint8_t {
+    Empty = 0,
+    Valid = 1,
+    Invalid = 2,
+};
+
+inline bool isValidStitchIdentifier(std::string_view id) {
+    if (id.empty() || id.size() > kMaxStitchIdentifierLen) {
+        return false;
+    }
+    if (id[0] == '-' || id == "." || id == "..") {
+        return false;
+    }
+    return std::all_of(id.begin(), id.end(), [](char c) {
+        return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '_' ||
+               c == '-';
+    });
+}
+
+inline bool isValidStitchIdentifier(std::wstring_view id) {
+    if (id.empty() || id.size() > kMaxStitchIdentifierLen) {
+        return false;
+    }
+    if (id[0] == L'-' || id == L"." || id == L"..") {
+        return false;
+    }
+    return std::all_of(id.begin(), id.end(), [](wchar_t c) {
+        return (c >= L'A' && c <= L'Z') || (c >= L'a' && c <= L'z') || (c >= L'0' && c <= L'9') || c == L'.' ||
+               c == L'_' || c == L'-';
+    });
+}
+
+inline std::string_view trimStitchIdentifier(std::string_view raw) {
+    auto isAsciiSpace = [](char c) {
+        return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\f' || c == '\v';
+    };
+    size_t start = 0;
+    while (start < raw.size() && isAsciiSpace(raw[start])) {
+        ++start;
+    }
+    size_t end = raw.size();
+    while (end > start && isAsciiSpace(raw[end - 1])) {
+        --end;
+    }
+    return raw.substr(start, end - start);
+}
+
+inline std::wstring_view trimStitchIdentifier(std::wstring_view raw) {
+    size_t start = 0;
+    while (start < raw.size() && std::iswspace(raw[start])) {
+        ++start;
+    }
+    size_t end = raw.size();
+    while (end > start && std::iswspace(raw[end - 1])) {
+        --end;
+    }
+    return raw.substr(start, end - start);
+}
+
+inline StitchIdentifierState classifyStitchIdentifier(std::string_view raw) {
+    const std::string_view trimmed = trimStitchIdentifier(raw);
+    if (trimmed.empty()) {
+        return StitchIdentifierState::Empty;
+    }
+    return isValidStitchIdentifier(trimmed) ? StitchIdentifierState::Valid : StitchIdentifierState::Invalid;
+}
+
+inline StitchIdentifierState classifyStitchIdentifier(std::wstring_view raw) {
+    const std::wstring_view trimmed = trimStitchIdentifier(raw);
+    if (trimmed.empty()) {
+        return StitchIdentifierState::Empty;
+    }
+    return isValidStitchIdentifier(trimmed) ? StitchIdentifierState::Valid : StitchIdentifierState::Invalid;
+}
+
+inline std::string sanitizeStitchIdentifier(std::string_view raw) {
+    const std::string_view trimmed = trimStitchIdentifier(raw);
+    return isValidStitchIdentifier(trimmed) ? std::string(trimmed) : std::string();
+}
+
+inline std::wstring sanitizeStitchIdentifier(std::wstring_view raw) {
+    const std::wstring_view trimmed = trimStitchIdentifier(raw);
+    return isValidStitchIdentifier(trimmed) ? std::wstring(trimmed) : std::wstring();
+}
 
 struct HotkeyBinding {
     uint32_t modifiers = 0;

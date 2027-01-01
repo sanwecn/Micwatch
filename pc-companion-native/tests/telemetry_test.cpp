@@ -150,6 +150,20 @@ void testExtractStitchContextId() {
            "ctx-abc-123");
     assert(nomi::extractStitchContextIdFromJson("{\"name\":\"workspaces/99e359e4/contexts/ctx_999\"}") == "ctx_999");
     assert(nomi::extractStitchContextIdFromJson("{\"success\":false}") == "");
+
+    // Reject CLI option flags, whitespace, control characters, traversal, and overlong IDs
+    assert(nomi::extractStitchContextIdFromJson(R"({"id":"--inert-flag-check"})").empty());
+    assert(nomi::extractStitchContextIdFromJson(R"({"id":"-w"})").empty());
+    assert(nomi::extractStitchContextIdFromJson(R"({"name":"workspaces/ws-1/contexts/--inert-name-flag"})").empty());
+    assert(nomi::extractStitchContextIdFromJson(R"({"id":"ctx with space"})").empty());
+    assert(nomi::extractStitchContextIdFromJson(R"({"id":"../escape"})").empty());
+    assert(nomi::extractStitchContextIdFromJson(R"({"name":"workspaces/ws-1/contexts/.."})").empty());
+    assert(nomi::extractStitchContextIdFromJson(std::string("{\"id\":\"ctx\x01"
+                                                            "bad\"}"))
+               .empty());
+    assert(nomi::extractStitchContextIdFromJson("{\"id\":\"" + std::string(nomi::kMaxStitchIdentifierLen + 1u, 'a') +
+                                                "\"}")
+               .empty());
     std::printf("[PASS] extractStitchContextId\n");
 }
 
@@ -583,7 +597,167 @@ void testStitchUploadFallbackAndCancellation() {
         assert(exec.cancelled && !exec.ran && createCalls == 1);
     }
 
+    // 7. Invalid contextId (e.g. leading hyphen CLI flag) fails closed: 0 edit calls, 0 create calls
+    {
+        int editCalls = 0;
+        int createCalls = 0;
+        auto exec = nomi::executeStitchUploadWithFallback(
+            L"--inert-flag-check", []() { return false; },
+            [&](bool isEdit, const std::wstring&, uint32_t& code, std::string& out, bool& cancelled) -> bool {
+                cancelled = false;
+                if (isEdit) {
+                    ++editCalls;
+                } else {
+                    ++createCalls;
+                }
+                code = 0;
+                out = "{\"data\":{\"id\":\"should-not-run\"}}";
+                return true;
+            });
+        assert(!exec.ran && !exec.cancelled && !exec.usedEdit && exec.invalidContextId);
+        assert(editCalls == 0 && createCalls == 0);
+    }
+
     std::printf("[PASS] stitchUploadFallbackAndCancellation\n");
+}
+
+void testConfigIniToStitchUploadDecision() {
+    auto runDecision = [](const std::wstring& iniText, bool editSucceeds, int& editCalls, int& createCalls,
+                          std::wstring& lastEditCtxId, nomi::AppConfig& outParsed) {
+        editCalls = 0;
+        createCalls = 0;
+        lastEditCtxId.clear();
+        outParsed = nomi::parseAppConfigIni(iniText);
+        return nomi::executeStitchUploadWithFallback(
+            outParsed.telemetryContextId, []() { return false; },
+            [&](bool isEdit, const std::wstring& ctxId, uint32_t& code, std::string& out, bool& cancelled) -> bool {
+                cancelled = false;
+                if (isEdit) {
+                    ++editCalls;
+                    lastEditCtxId = ctxId;
+                    if (!editSucceeds) {
+                        code = 1;
+                        return true;
+                    }
+                    code = 0;
+                    out = "{\"data\":{\"id\":\"ctx-edited\"}}";
+                    return true;
+                }
+                ++createCalls;
+                assert(ctxId.empty());
+                code = 0;
+                out = "{\"data\":{\"id\":\"ctx-created\"}}";
+                return true;
+            });
+    };
+
+    // 1. Configured invalid contextId (--inert-flag-check) must fail closed: 0 edit, 0 create,
+    //    and remain invalid even after saving unrelated config changes (serialize + re-parse).
+    {
+        const std::wstring ini = L"[Settings]\r\n"
+                                 L"telemetry_enabled=1\r\n"
+                                 L"telemetry_workspace_id=ws-test\r\n"
+                                 L"telemetry_context_id=--inert-flag-check\r\n";
+        int editCalls = 0;
+        int createCalls = 0;
+        std::wstring lastEditCtxId;
+        nomi::AppConfig parsed;
+        auto exec = runDecision(ini, true, editCalls, createCalls, lastEditCtxId, parsed);
+        assert(parsed.telemetryEnabled);
+        assert(parsed.telemetryWorkspaceId == L"ws-test");
+        assert(parsed.telemetryContextId == L"--inert-flag-check");
+        assert(nomi::classifyStitchIdentifier(parsed.telemetryContextId) == nomi::StitchIdentifierState::Invalid);
+        assert(exec.invalidContextId && !exec.ran && !exec.usedEdit);
+        assert(editCalls == 0 && createCalls == 0);
+
+        // Save config (e.g. unrelated setting change) and re-parse: must NOT silently become empty/create!
+        parsed.micGain = 1.5f;
+        const std::wstring savedIni = nomi::serializeAppConfigIni(parsed);
+        nomi::AppConfig reparsed;
+        auto execAfterSave = runDecision(savedIni, true, editCalls, createCalls, lastEditCtxId, reparsed);
+        assert(reparsed.telemetryContextId == L"--inert-flag-check");
+        assert(execAfterSave.invalidContextId && !execAfterSave.ran && !execAfterSave.usedEdit);
+        assert(editCalls == 0 && createCalls == 0);
+    }
+
+    // 2. Other invalid contextIds (bare "..", shell metacharacters, spaces) also yield 0 edit, 0 create
+    for (const wchar_t* badCtx : {L".", L"..", L"bad&id", L"ctx with space", L"../escape"}) {
+        const std::wstring ini = L"[Settings]\r\n"
+                                 L"telemetry_enabled=1\r\n"
+                                 L"telemetry_workspace_id=ws-test\r\n"
+                                 L"telemetry_context_id=" +
+                                 std::wstring(badCtx) + L"\r\n";
+        int editCalls = 0;
+        int createCalls = 0;
+        std::wstring lastEditCtxId;
+        nomi::AppConfig parsed;
+        auto exec = runDecision(ini, true, editCalls, createCalls, lastEditCtxId, parsed);
+        assert(exec.invalidContextId && !exec.ran && !exec.usedEdit);
+        assert(editCalls == 0 && createCalls == 0);
+    }
+
+    // 3. Truly unconfigured contextId (empty or omitted) performs first-time create (0 edit, 1 create)
+    {
+        const std::wstring ini = L"[Settings]\r\n"
+                                 L"telemetry_enabled=1\r\n"
+                                 L"telemetry_workspace_id=ws-test\r\n"
+                                 L"telemetry_context_id=\r\n";
+        int editCalls = 0;
+        int createCalls = 0;
+        std::wstring lastEditCtxId;
+        nomi::AppConfig parsed;
+        auto exec = runDecision(ini, true, editCalls, createCalls, lastEditCtxId, parsed);
+        assert(parsed.telemetryContextId.empty());
+        assert(exec.ran && !exec.invalidContextId && !exec.usedEdit && exec.exitCode == 0);
+        assert(editCalls == 0 && createCalls == 1);
+    }
+
+    // 4. Valid contextId (ctx-123) edits in place (1 edit, 0 create)
+    {
+        const std::wstring ini = L"[Settings]\r\n"
+                                 L"telemetry_enabled=1\r\n"
+                                 L"telemetry_workspace_id=ws-test\r\n"
+                                 L"telemetry_context_id=ctx-123\r\n";
+        int editCalls = 0;
+        int createCalls = 0;
+        std::wstring lastEditCtxId;
+        nomi::AppConfig parsed;
+        auto exec = runDecision(ini, true, editCalls, createCalls, lastEditCtxId, parsed);
+        assert(exec.ran && !exec.invalidContextId && exec.usedEdit && exec.exitCode == 0);
+        assert(editCalls == 1 && createCalls == 0 && lastEditCtxId == L"ctx-123");
+    }
+
+    // 5. Dotted contextId (ctx..123) matches Node.js validation rules: valid -> 1 edit, 0 create
+    {
+        const std::wstring ini = L"[Settings]\r\n"
+                                 L"telemetry_enabled=1\r\n"
+                                 L"telemetry_workspace_id=ws-test\r\n"
+                                 L"telemetry_context_id=ctx..123\r\n";
+        int editCalls = 0;
+        int createCalls = 0;
+        std::wstring lastEditCtxId;
+        nomi::AppConfig parsed;
+        auto exec = runDecision(ini, true, editCalls, createCalls, lastEditCtxId, parsed);
+        assert(exec.ran && !exec.invalidContextId && exec.usedEdit && exec.exitCode == 0);
+        assert(editCalls == 1 && createCalls == 0 && lastEditCtxId == L"ctx..123");
+    }
+
+    // 6. Valid contextId whose remote edit fails still falls back to create (1 edit, 1 create)
+    {
+        const std::wstring ini = L"[Settings]\r\n"
+                                 L"telemetry_enabled=1\r\n"
+                                 L"telemetry_workspace_id=ws-test\r\n"
+                                 L"telemetry_context_id=ctx-123\r\n";
+        int editCalls = 0;
+        int createCalls = 0;
+        std::wstring lastEditCtxId;
+        nomi::AppConfig parsed;
+        auto exec = runDecision(ini, false, editCalls, createCalls, lastEditCtxId, parsed);
+        assert(exec.ran && !exec.invalidContextId && !exec.usedEdit && exec.exitCode == 0);
+        assert(editCalls == 1 && createCalls == 1 && lastEditCtxId == L"ctx-123");
+    }
+
+    std::printf("[PASS] configIniToStitchUploadDecision\n");
 }
 
 #ifdef _WIN32
@@ -784,7 +958,7 @@ void testWin32CancelSubprocessAndProcessTree() {
 
 void testWin32UploaderStopCancelsInFlightUpload() {
     const std::wstring selfExe = getSelfExePathWin32();
-    const std::wstring readyName = L"Local\\NomiWatchMicTestUploaderReady_" + std::to_wstring(GetCurrentProcessId());
+    const std::wstring readyName = L"NomiWatchMicTestUploaderReady_" + std::to_wstring(GetCurrentProcessId());
     HANDLE readyEvent = CreateEventW(nullptr, TRUE, FALSE, readyName.c_str());
     assert(readyEvent != nullptr);
 
@@ -850,10 +1024,18 @@ void testDevTelemetryOptInAndUploadStatus() {
     assert(nomi::shouldShowDevTelemetryUi(true, L""));
     assert(nomi::shouldShowDevTelemetryUi(true, L"   "));
 
-    // Shown when workspace ID is non-empty after trimming
+    // Shown when workspace ID is non-empty and valid after trimming
     assert(nomi::shouldShowDevTelemetryUi(false, L"ws-dev-123"));
     assert(nomi::shouldShowDevTelemetryUi(false, L"  ws-dev-123\t "));
     assert(nomi::trimTelemetryWorkspaceId(L"  ws-dev-123\t ") == L"ws-dev-123");
+
+    // Rejected when workspace ID starts with '-' or contains invalid characters
+    assert(nomi::trimTelemetryWorkspaceId(L"--inert-ws-check").empty());
+    assert(nomi::trimTelemetryWorkspaceId(L"  --inert-ws-check  ").empty());
+    assert(nomi::trimTelemetryWorkspaceId(L"../ws-dev").empty());
+    assert(nomi::trimTelemetryWorkspaceId(L"ws bad").empty());
+    assert(!nomi::shouldShowDevTelemetryUi(false, L"--inert-ws-check"));
+    assert(!nomi::shouldShowDevTelemetryUi(false, L"ws&whoami"));
 
     // CLI flag parser matches exact --dev-telemetry argument (ignoring argv[0])
     assert(!nomi::hasDevTelemetryCliFlag({}));
@@ -872,6 +1054,10 @@ void testDevTelemetryOptInAndUploadStatus() {
            nomi::StrId::TrayTelemetryUnauthenticatedBody);
     assert(nomi::telemetryUploadStatusStrId(nomi::UploadStatus::MissingWorkspaceId) ==
            nomi::StrId::TrayTelemetryMissingWorkspaceBody);
+    assert(nomi::telemetryUploadStatusStrId(nomi::UploadStatus::InvalidWorkspaceId) ==
+           nomi::StrId::TrayTelemetryInvalidWorkspaceBody);
+    assert(nomi::telemetryUploadStatusStrId(nomi::UploadStatus::InvalidContextId) ==
+           nomi::StrId::TrayTelemetryInvalidContextBody);
     assert(nomi::telemetryUploadStatusStrId(nomi::UploadStatus::UploadFailed) ==
            nomi::StrId::TrayTelemetryUploadFailedBody);
 
@@ -919,6 +1105,7 @@ int main(int argc, char** argv) {
     testSelectStitchCliLocation();
     testBoundedStdoutAndTimeoutBudget();
     testStitchUploadFallbackAndCancellation();
+    testConfigIniToStitchUploadDecision();
 #ifdef _WIN32
     testWin32OverlappedStdoutCaptureAndCap();
     testWin32CancelSubprocessAndProcessTree();

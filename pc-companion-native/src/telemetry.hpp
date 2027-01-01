@@ -51,18 +51,12 @@ enum class UploadStatus : uint8_t {
     Unauthenticated = 3,
     MissingWorkspaceId = 4,
     UploadFailed = 5,
+    InvalidWorkspaceId = 6,
+    InvalidContextId = 7,
 };
 
 inline std::wstring trimTelemetryWorkspaceId(const std::wstring& workspaceId) {
-    size_t start = 0;
-    while (start < workspaceId.size() && std::iswspace(workspaceId[start])) {
-        ++start;
-    }
-    size_t end = workspaceId.size();
-    while (end > start && std::iswspace(workspaceId[end - 1])) {
-        --end;
-    }
-    return workspaceId.substr(start, end - start);
+    return sanitizeStitchIdentifier(workspaceId);
 }
 
 inline bool shouldShowDevTelemetryUi(bool cliDevFlag, const std::wstring& telemetryWorkspaceId) {
@@ -90,6 +84,10 @@ inline StrId telemetryUploadStatusStrId(UploadStatus status) {
         return StrId::TrayTelemetryUnauthenticatedBody;
     case UploadStatus::MissingWorkspaceId:
         return StrId::TrayTelemetryMissingWorkspaceBody;
+    case UploadStatus::InvalidWorkspaceId:
+        return StrId::TrayTelemetryInvalidWorkspaceBody;
+    case UploadStatus::InvalidContextId:
+        return StrId::TrayTelemetryInvalidContextBody;
     case UploadStatus::UploadFailed:
     default:
         return StrId::TrayTelemetryUploadFailedBody;
@@ -507,13 +505,14 @@ inline std::string extractStitchContextIdFromJson(const std::string& json) {
 
     std::string id = extractStringField("id");
     if (!id.empty()) {
-        return id;
+        return isValidStitchIdentifier(id) ? id : "";
     }
     std::string name = extractStringField("name");
     const std::string marker = "/contexts/";
     size_t idx = name.rfind(marker);
     if (idx != std::string::npos) {
-        return name.substr(idx + marker.size());
+        std::string extracted = name.substr(idx + marker.size());
+        return isValidStitchIdentifier(extracted) ? extracted : "";
     }
     return "";
 }
@@ -828,6 +827,7 @@ struct StitchUploadExecution {
     bool ran = false;
     bool cancelled = false;
     bool usedEdit = false;
+    bool invalidContextId = false;
     uint32_t exitCode = 1u;
     std::string stdoutStr;
 };
@@ -841,10 +841,19 @@ inline StitchUploadExecution executeStitchUploadWithFallback(const std::wstring&
         return exec;
     }
 
-    if (!contextId.empty()) {
+    const StitchIdentifierState ctxState = classifyStitchIdentifier(contextId);
+    if (ctxState == StitchIdentifierState::Invalid) {
+        exec.invalidContextId = true;
+        exec.ran = false;
+        exec.usedEdit = false;
+        return exec;
+    }
+
+    if (ctxState == StitchIdentifierState::Valid) {
+        const std::wstring effectiveContextId(trimStitchIdentifier(contextId));
         exec.usedEdit = true;
         bool callCancelled = false;
-        exec.ran = invokeFn(true, contextId, exec.exitCode, exec.stdoutStr, callCancelled);
+        exec.ran = invokeFn(true, effectiveContextId, exec.exitCode, exec.stdoutStr, callCancelled);
         if (callCancelled || isCancelled()) {
             exec.cancelled = true;
             exec.ran = false;
@@ -1262,8 +1271,8 @@ public:
         telemetryDir_ = telemetryDir;
         policy_.intervalMs = kPeriodicUploadIntervalMs;
         policy_.setEnabled(enabled, GetTickCount64());
-        workspaceId_ = workspaceId;
-        contextId_ = contextId;
+        workspaceId_ = std::wstring(trimStitchIdentifier(workspaceId));
+        contextId_ = std::wstring(trimStitchIdentifier(contextId));
         diag_ = diag;
         onContextIdSaved_ = std::move(onContextIdSaved);
         onManualUploadDone_ = std::move(onManualUploadDone);
@@ -1441,12 +1450,34 @@ private:
                 continue;
             }
 
-            const std::wstring effectiveWorkspace = trimTelemetryWorkspaceId(workspaceId);
-            if (effectiveWorkspace.empty()) {
-                result.status = UploadStatus::MissingWorkspaceId;
+            const StitchIdentifierState workspaceState = classifyStitchIdentifier(workspaceId);
+            if (workspaceState != StitchIdentifierState::Valid) {
+                const bool isInvalid = (workspaceState == StitchIdentifierState::Invalid);
+                result.status = isInvalid ? UploadStatus::InvalidWorkspaceId : UploadStatus::MissingWorkspaceId;
                 if (diag) {
-                    diag->record(DiagSeverity::Warn, L"TELEMETRY", L"STITCH_WORKSPACE_MISSING",
-                                 L"Saved locally; set telemetry_workspace_id in config.ini to push to Loop", 60000ULL);
+                    diag->record(DiagSeverity::Warn, L"TELEMETRY",
+                                 isInvalid ? L"STITCH_WORKSPACE_INVALID" : L"STITCH_WORKSPACE_MISSING",
+                                 isInvalid ? L"Saved locally; telemetry_workspace_id in config.ini is invalid"
+                                           : L"Saved locally; set telemetry_workspace_id in config.ini to push to Loop",
+                                 60000ULL);
+                }
+                if (periodicDue && !force) {
+                    std::lock_guard<std::mutex> lk(mtx_);
+                    policy_.onPeriodicTickHandled(GetTickCount64(), false);
+                }
+                if (force && onManualDone) onManualDone(result);
+                continue;
+            }
+            const std::wstring effectiveWorkspace(trimStitchIdentifier(workspaceId));
+
+            if (classifyStitchIdentifier(contextId) == StitchIdentifierState::Invalid) {
+                result.status = UploadStatus::InvalidContextId;
+                if (diag) {
+                    diag->record(
+                        DiagSeverity::Warn, L"TELEMETRY", L"STITCH_CONTEXT_INVALID",
+                        L"Saved locally; telemetry_context_id in config.ini is invalid; fix or clear it before "
+                        L"uploading",
+                        60000ULL);
                 }
                 if (periodicDue && !force) {
                     std::lock_guard<std::mutex> lk(mtx_);
@@ -1477,6 +1508,12 @@ private:
 
             auto invokeStitch = [&](bool isEdit, const std::wstring& ctxId, uint32_t& code, std::string& out,
                                     bool& cancelled) -> bool {
+                if (!isValidStitchIdentifier(effectiveWorkspace)) {
+                    return false;
+                }
+                if (isEdit && !isValidStitchIdentifier(ctxId)) {
+                    return false;
+                }
                 std::vector<std::wstring> args = {cli.nodeExe, cli.stitchJs};
                 if (isEdit) {
                     args.push_back(L"edit");
@@ -1506,6 +1543,22 @@ private:
             if (exec.cancelled || isStopping()) {
                 break;
             }
+            if (exec.invalidContextId) {
+                result.status = UploadStatus::InvalidContextId;
+                if (diag) {
+                    diag->record(
+                        DiagSeverity::Warn, L"TELEMETRY", L"STITCH_CONTEXT_INVALID",
+                        L"Saved locally; telemetry_context_id in config.ini is invalid; fix or clear it before "
+                        L"uploading",
+                        60000ULL);
+                }
+                if (periodicDue && !force) {
+                    std::lock_guard<std::mutex> lk(mtx_);
+                    policy_.onPeriodicTickHandled(GetTickCount64(), false);
+                }
+                if (force && onManualDone && !isStopping()) onManualDone(result);
+                continue;
+            }
 
             const bool ran = exec.ran;
             const bool usedEdit = exec.usedEdit;
@@ -1517,12 +1570,14 @@ private:
                 std::string returnedId = extractStitchContextIdFromJson(stdoutStr);
                 if (!returnedId.empty()) {
                     std::wstring returnedIdW = utf8ToWide(returnedId);
-                    {
-                        std::lock_guard<std::mutex> lk(mtx_);
-                        contextId_ = returnedIdW;
-                    }
-                    if (onContextIdSaved && returnedIdW != contextId && !isStopping()) {
-                        onContextIdSaved(returnedIdW);
+                    if (isValidStitchIdentifier(returnedIdW)) {
+                        {
+                            std::lock_guard<std::mutex> lk(mtx_);
+                            contextId_ = returnedIdW;
+                        }
+                        if (onContextIdSaved && returnedIdW != contextId && !isStopping()) {
+                            onContextIdSaved(returnedIdW);
+                        }
                     }
                 }
                 result.status = usedEdit ? UploadStatus::Updated : UploadStatus::Created;
