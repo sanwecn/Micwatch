@@ -619,14 +619,14 @@ public class WifiPairingTest {
     }
 
     private static void testServiceAndCoordinatorEndToEndHandshakeSuccess() throws Exception {
+        final byte[] expectedPsk = WifiCrypto.derivePskFromPairingCode("739184");
+        final String expectedFp = WifiCrypto.keyFingerprint(expectedPsk);
         final AtomicInteger saveCalls = new AtomicInteger(0);
         final AtomicReference<byte[]> savedPsk = new AtomicReference<>(null);
         final AtomicReference<Mode> confirmedMode = new AtomicReference<>(Mode.NONE);
         final AtomicReference<WifiPairingCoordinator> coordinatorRef = new AtomicReference<>(null);
-        final AtomicReference<byte[]> injectedPcHelloRef = new AtomicReference<>(null);
+        final AtomicReference<AudioBridgeService> serviceRef = new AtomicReference<>(null);
 
-        final byte[] watchNonce = new byte[Protocol.WIFI_CRYPTO_HS_NONCE_LEN];
-        Arrays.fill(watchNonce, (byte) 0x42);
         final byte[] pcNonce = new byte[Protocol.WIFI_CRYPTO_HS_NONCE_LEN];
         Arrays.fill(pcNonce, (byte) 0x24);
 
@@ -661,14 +661,26 @@ public class WifiPairingTest {
 
                         @Override
                         public void receive(DatagramPacket p) throws IOException {
-                            byte[] hello = injectedPcHelloRef.get();
-                            if (!delivered && hello != null) {
-                                delivered = true;
-                                System.arraycopy(hello, 0, p.getData(), p.getOffset(), hello.length);
-                                p.setLength(hello.length);
-                                p.setAddress(InetAddress.getByName("192.168.1.99"));
-                                p.setPort(Protocol.UDP_DISCOVERY_PORT);
-                                return;
+                            if (!delivered) {
+                                AudioBridgeService svc = serviceRef.get();
+                                byte[] currentWatchNonce = null;
+                                if (svc != null) {
+                                    try {
+                                        currentWatchNonce = (byte[]) TestSupport.getField(svc, "wifiWatchNonce");
+                                    } catch (Exception ignored) {}
+                                }
+                                if (currentWatchNonce != null
+                                        && currentWatchNonce.length == Protocol.WIFI_CRYPTO_HS_NONCE_LEN) {
+                                    String pcHello = ServiceTestSupport.buildPcHelloForTest(
+                                            expectedPsk, 54321, Protocol.UDP_DOWNLINK_PORT, pcNonce, currentWatchNonce);
+                                    byte[] hello = pcHello.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                                    delivered = true;
+                                    System.arraycopy(hello, 0, p.getData(), p.getOffset(), hello.length);
+                                    p.setLength(hello.length);
+                                    p.setAddress(InetAddress.getByName("192.168.1.99"));
+                                    p.setPort(Protocol.UDP_DISCOVERY_PORT);
+                                    return;
+                                }
                             }
                             throw new java.net.SocketTimeoutException("idle");
                         }
@@ -681,6 +693,7 @@ public class WifiPairingTest {
                 return sock;
             }
         };
+        serviceRef.set(service);
         ServiceTestSupport.wireServiceHandles(service);
         service.wifiIdlePollMs = 15L;
         service.wifiDiscoverySocketTimeoutMs = 20;
@@ -714,26 +727,13 @@ public class WifiPairingTest {
         });
 
         try {
-            byte[] expectedPsk = WifiCrypto.derivePskFromPairingCode("739184");
-            String expectedFp = WifiCrypto.keyFingerprint(expectedPsk);
-
             // Submit code -> installs pending PSK and starts Mode.WIFI_MIC
             long attemptId = coordinator.submitCode("739184".toCharArray(), Mode.WIFI_MIC);
             TestSupport.assertTrue("end-to-end attempt started", attemptId > 0L);
 
-            // Wait for discovery thread to start, then inject a real authenticated PcHello matching the watch's nonce
-            TestSupport.waitUntil(() -> {
-                try {
-                    byte[] currentWatchNonce = (byte[]) TestSupport.getField(service, "wifiWatchNonce");
-                    if (currentWatchNonce != null && currentWatchNonce.length == Protocol.WIFI_CRYPTO_HS_NONCE_LEN
-                            && injectedPcHelloRef.get() == null) {
-                        String pcHello = ServiceTestSupport.buildPcHelloForTest(
-                                expectedPsk, 54321, Protocol.UDP_DOWNLINK_PORT, pcNonce, currentWatchNonce);
-                        injectedPcHelloRef.set(pcHello.getBytes(java.nio.charset.StandardCharsets.UTF_8));
-                    }
-                } catch (Exception ignored) {}
-                return confirmedMode.get() == Mode.WIFI_MIC;
-            }, 3000, "Authenticated PcHello should confirm pending pairing end-to-end");
+            // Wait for discovery thread to receive the authenticated PcHello and confirm pending pairing
+            TestSupport.waitUntil(() -> confirmedMode.get() == Mode.WIFI_MIC,
+                    3000, "Authenticated PcHello should confirm pending pairing end-to-end");
 
             TestSupport.assertTrue("storage idle after end-to-end confirm", service.awaitStorageIdleForTest(2000L));
             TestSupport.assertEquals("UI received confirmed WIFI_MIC", Mode.WIFI_MIC, confirmedMode.get());
@@ -742,10 +742,10 @@ public class WifiPairingTest {
             TestSupport.assertEquals("confirmed fingerprint matches", expectedFp, service.getWifiKeyIdHex());
             TestSupport.assertEquals("WifiKeyStore.savePsk called once", 1, saveCalls.get());
             TestSupport.assertTrue("saved PSK matches derived key", Arrays.equals(expectedPsk, savedPsk.get()));
-            Arrays.fill(expectedPsk, (byte) 0);
         } finally {
             service.stopBridge();
             service.onDestroy();
+            Arrays.fill(expectedPsk, (byte) 0);
         }
     }
 
