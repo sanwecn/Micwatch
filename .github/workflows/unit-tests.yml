@@ -44,9 +44,10 @@ jobs:
           set -euo pipefail
           node --test scripts/push-telemetry-to-stitch.test.mjs
 
-      - name: Verify version parity and run Python script unit tests
+      - name: Verify version and protocol parity and run Python script unit tests
         shell: bash
         run: |
           set -euo pipefail
           python3 scripts/check_version_sync.py
+          python3 scripts/check_protocol_parity.py
           python3 -m unittest discover -s scripts -p 'test_*.py' -v

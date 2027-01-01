@@ -579,6 +579,117 @@ void testWifiDuplexFallbackKeepalivesWhenLoopbackFails() {
     std::printf("[PASS] Wi-Fi duplex fallback keepalives stay active when WASAPI loopback fails or stalls\n");
 }
 
+void testWriteMonoFramesToRenderBuffer() {
+    // 1. Null / zero-frame / zero-channel guards are safe no-ops
+    {
+        float dst[4] = {0.25f, 0.25f, 0.25f, 0.25f};
+        const float src[2] = {0.5f, -0.5f};
+        nomi::writeMonoFramesToRenderBuffer(nullptr, 2, dst, 2, true);
+        nomi::writeMonoFramesToRenderBuffer(src, 0, dst, 2, true);
+        nomi::writeMonoFramesToRenderBuffer(src, 2, nullptr, 2, true);
+        nomi::writeMonoFramesToRenderBuffer(src, 2, dst, 0, true);
+        for (float v : dst) {
+            assert(approxEq(v, 0.25f));
+        }
+    }
+
+    const float samples[5] = {0.0f, 0.5f, -0.75f, 1.5f, -2.0f};
+
+    // 2. Mono (1ch) float & int16 with unity default gain and boundary clipping
+    {
+        float outF[5]{};
+        nomi::writeMonoFramesToRenderBuffer(samples, 5, outF, 1, /*useFloat=*/true);
+        assert(approxEq(outF[0], 0.0f));
+        assert(approxEq(outF[1], 0.5f));
+        assert(approxEq(outF[2], -0.75f));
+        assert(approxEq(outF[3], 1.0f));
+        assert(approxEq(outF[4], -1.0f));
+
+        int16_t outI[5]{};
+        nomi::writeMonoFramesToRenderBuffer(samples, 5, outI, 1, /*useFloat=*/false);
+        assert(outI[0] == 0);
+        assert(outI[1] == static_cast<int16_t>(0.5f * 32767.0f));
+        assert(outI[2] == static_cast<int16_t>(-0.75f * 32767.0f));
+        assert(outI[3] == 32767);
+        assert(outI[4] == -32767);
+    }
+
+    // 3. Stereo (2ch) float & int16 with monitor gain scaling (0.5f)
+    {
+        float outF[5 * 2]{};
+        nomi::writeMonoFramesToRenderBuffer(samples, 5, outF, 2, /*useFloat=*/true, 0.5f);
+        for (size_t f = 0; f < 5; ++f) {
+            const float expected = nomi::scaleMonitorSampleFloat(samples[f], 0.5f);
+            assert(approxEq(outF[f * 2 + 0], expected));
+            assert(approxEq(outF[f * 2 + 1], expected));
+        }
+
+        int16_t outI[5 * 2]{};
+        nomi::writeMonoFramesToRenderBuffer(samples, 5, outI, 2, /*useFloat=*/false, 0.5f);
+        for (size_t f = 0; f < 5; ++f) {
+            const int16_t expected = nomi::scaleMonitorSampleInt16(samples[f], 0.5f);
+            assert(outI[f * 2 + 0] == expected);
+            assert(outI[f * 2 + 1] == expected);
+        }
+    }
+
+    // 4. Multichannel (6ch and 8ch) zero-padding for channels >= 2
+    for (uint16_t ch : {static_cast<uint16_t>(6), static_cast<uint16_t>(8)}) {
+        std::vector<float> outF(5 * ch, 99.0f);
+        nomi::writeMonoFramesToRenderBuffer(samples, 5, outF.data(), ch, /*useFloat=*/true, 1.0f);
+        for (size_t f = 0; f < 5; ++f) {
+            const float expected = nomi::scaleMonitorSampleFloat(samples[f], 1.0f);
+            assert(approxEq(outF[f * ch + 0], expected));
+            assert(approxEq(outF[f * ch + 1], expected));
+            for (uint16_t c = 2; c < ch; ++c) {
+                assert(outF[f * ch + c] == 0.0f);
+            }
+        }
+
+        std::vector<int16_t> outI(5 * ch, 12345);
+        nomi::writeMonoFramesToRenderBuffer(samples, 5, outI.data(), ch, /*useFloat=*/false, 0.75f);
+        for (size_t f = 0; f < 5; ++f) {
+            const int16_t expected = nomi::scaleMonitorSampleInt16(samples[f], 0.75f);
+            assert(outI[f * ch + 0] == expected);
+            assert(outI[f * ch + 1] == expected);
+            for (uint16_t c = 2; c < ch; ++c) {
+                assert(outI[f * ch + c] == 0);
+            }
+        }
+    }
+
+    // 5. Gain clamping edge cases (0.0, negative, NaN, Inf -> mute; >1.0 -> clamped to 1.0)
+    for (float muteGain : {0.0f, -0.5f, std::nanf(""), INFINITY}) {
+        float outF[5 * 6];
+        std::fill(std::begin(outF), std::end(outF), 1.0f);
+        nomi::writeMonoFramesToRenderBuffer(samples, 5, outF, 6, /*useFloat=*/true, muteGain);
+        for (float v : outF) {
+            assert(v == 0.0f);
+        }
+
+        int16_t outI[5 * 6];
+        std::fill(std::begin(outI), std::end(outI), static_cast<int16_t>(100));
+        nomi::writeMonoFramesToRenderBuffer(samples, 5, outI, 6, /*useFloat=*/false, muteGain);
+        for (int16_t v : outI) {
+            assert(v == 0);
+        }
+    }
+
+    {
+        float outOverF[5 * 2]{};
+        nomi::writeMonoFramesToRenderBuffer(samples, 5, outOverF, 2, /*useFloat=*/true, 3.0f);
+        assert(approxEq(outOverF[2], 0.5f));
+        assert(approxEq(outOverF[3], 0.5f));
+
+        int16_t outOverI[5 * 2]{};
+        nomi::writeMonoFramesToRenderBuffer(samples, 5, outOverI, 2, /*useFloat=*/false, 3.0f);
+        assert(outOverI[2] == static_cast<int16_t>(0.5f * 32767.0f));
+        assert(outOverI[3] == static_cast<int16_t>(0.5f * 32767.0f));
+    }
+
+    std::printf("[PASS] writeMonoFramesToRenderBuffer (mono/stereo/6ch/8ch, float/int16, clipping & gain)\n");
+}
+
 } // namespace
 
 int main() {
@@ -588,6 +699,7 @@ int main() {
     testMicPeakDbfsAndClipDetection();
     testMonitorGainScalingWithoutAlteringPrimaryRing();
     testWifiDuplexFallbackKeepalivesWhenLoopbackFails();
+    testWriteMonoFramesToRenderBuffer();
     std::printf("ALL LOCAL MONITOR TESTS PASSED\n");
     return 0;
 }

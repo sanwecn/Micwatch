@@ -682,7 +682,7 @@ public class PowerAndUsbGuardTest {
             InetAddress loopback = InetAddress.getLoopbackAddress();
 
             // Connect peer with an active encrypted Wi-Fi session so uplink targets pcPeerSocket
-            byte[] psk = WifiCrypto.generatePsk();
+            byte[] psk = WifiCrypto.randomBytes(Protocol.WIFI_CRYPTO_KEY_LEN);
             byte[] wn = WifiCrypto.generateHandshakeNonce();
             byte[] pn = WifiCrypto.generateHandshakeNonce();
             WifiCrypto.Session watchSession = new WifiCrypto.Session(psk, wn, pn);

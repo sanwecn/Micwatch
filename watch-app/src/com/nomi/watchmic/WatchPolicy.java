@@ -44,6 +44,42 @@ final class WatchPolicy {
                 && !calibrationOverlayVisible;
     }
 
+    enum CrownAction {
+        RECOVERY_FOCUS,
+        IGNORE,
+        WIFI_PAIRING_FOCUS,
+        MODE_PICKER_FOCUS,
+        SPEAKER_VOLUME,
+        MIC_GAIN
+    }
+
+    /**
+     * Resolves how a rotary crown tick should be routed based on modal overlay priority
+     * (matching MainActivity.onKeyDown) and active streaming mode.
+     */
+    static CrownAction resolveCrownAction(boolean recoveryOverlayVisible,
+                                          boolean calibrationOverlayVisible,
+                                          boolean wifiPairingVisible,
+                                          Mode activeMode,
+                                          boolean wifiDuplexActive) {
+        if (recoveryOverlayVisible) {
+            return CrownAction.RECOVERY_FOCUS;
+        }
+        if (calibrationOverlayVisible) {
+            return CrownAction.IGNORE;
+        }
+        if (wifiPairingVisible) {
+            return CrownAction.WIFI_PAIRING_FOCUS;
+        }
+        if (activeMode == null || activeMode == Mode.NONE) {
+            return CrownAction.MODE_PICKER_FOCUS;
+        }
+        if (activeMode == Mode.WIFI && wifiDuplexActive) {
+            return CrownAction.SPEAKER_VOLUME;
+        }
+        return CrownAction.MIC_GAIN;
+    }
+
     static boolean shouldPromptWifiPairing(Mode mode, boolean wifiPaired) {
         return (mode == Mode.WIFI || mode == Mode.WIFI_MIC) && !wifiPaired;
     }

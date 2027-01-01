@@ -4756,7 +4756,8 @@ public class AudioBridgeService extends Service {
             sFlags |= Protocol.SENSOR_LIVE_HAS_BARO;
             baroDeltaDpa = (int) Math.round(baroSnapshotScratch.currentDeltaPa * 10.0);
             double baseHpa = baroSnapshotScratch.baselinePa / 100.0;
-            baroBaseOffset = (int) Math.max(0L, Math.min(65535L, Math.round((baseHpa - 800.0) * 100.0)));
+            baroBaseOffset = (int) Math.max(
+                    0L, Math.min(65535L, Math.round((baseHpa - Protocol.SENSOR_LIVE_BARO_BASE_HPA) * 100.0)));
         }
         Protocol.encodeSensorLivePayload(
                 sensorLiveEncodeScratch, 0, sFlags, curLux, baseLux, baroDeltaDpa, baroThreshDpa, baroBaseOffset);
@@ -4865,10 +4866,17 @@ public class AudioBridgeService extends Service {
         return buildStreamingAudioTrack(attrs, fmt, bufferBytes, AudioTrack.PERFORMANCE_MODE_NONE);
     }
 
+    static final double RIR_SWEEP_MARKER_HZ = 4000.0;
+    static final double RIR_SWEEP_MARKER_SEC = 0.060;
+    static final double RIR_SWEEP_GAP_SEC = 0.040;
+    static final double RIR_SWEEP_DURATION_SEC = 0.600;
+    static final double RIR_SWEEP_START_HZ = 250.0;
+    static final double RIR_SWEEP_END_HZ = 12000.0;
+
     static byte[] synthesizeRirSweepPcm16Le(int sr) {
-        final int markerN = (int) Math.round(0.060 * sr);
-        final int gapN = (int) Math.round(0.040 * sr);
-        final int sweepN = (int) Math.round(0.600 * sr);
+        final int markerN = (int) Math.round(RIR_SWEEP_MARKER_SEC * sr);
+        final int gapN = (int) Math.round(RIR_SWEEP_GAP_SEC * sr);
+        final int sweepN = (int) Math.round(RIR_SWEEP_DURATION_SEC * sr);
         final int tailN = (int) Math.round(0.080 * sr);
         final int totalN = markerN + gapN + sweepN + tailN;
         byte[] pcmBytes = new byte[totalN * 2];
@@ -4876,7 +4884,7 @@ public class AudioBridgeService extends Service {
         final double amp = 0.22 * 32767.0;
         final int fadeN = 240; // 5 ms cosine fade-in/out prevents speaker clicks
         final double fadeStep = Math.PI / fadeN;
-        final double markerOmega = 2.0 * Math.PI * 4000.0 / sr;
+        final double markerOmega = 2.0 * Math.PI * RIR_SWEEP_MARKER_HZ / sr;
         // 4 kHz start marker
         for (int i = 0; i < markerN; i++) {
             double env = 1.0;
@@ -4887,9 +4895,9 @@ public class AudioBridgeService extends Service {
             pcmBytes[i * 2 + 1] = (byte) ((v >> 8) & 0xFF);
         }
         // 600 ms log-sine sweep 250 Hz -> 12,000 Hz
-        final double f0 = 250.0;
-        final double f1 = 12000.0;
-        final double dur = 0.600;
+        final double f0 = RIR_SWEEP_START_HZ;
+        final double f1 = RIR_SWEEP_END_HZ;
+        final double dur = RIR_SWEEP_DURATION_SEC;
         final double logRatio = Math.log(f1 / f0);
         final double phaseScale = 2.0 * Math.PI * (dur * f0 / logRatio);
         final double expStep = Math.exp(logRatio / (dur * sr));

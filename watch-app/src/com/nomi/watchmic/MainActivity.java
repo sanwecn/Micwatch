@@ -1075,35 +1075,47 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
     }
 
     private void onCrownTick(int step) {
+        boolean wifiDuplexActive = bridgeService != null && bridgeService.isWifiDuplexActive();
+        WatchPolicy.CrownAction action = WatchPolicy.resolveCrownAction(
+                isRecoveryOverlayVisible(),
+                isCalibrationOverlayVisible(),
+                isWifiPairingVisible(),
+                activeMode,
+                wifiDuplexActive);
+        if (action == WatchPolicy.CrownAction.IGNORE) {
+            return;
+        }
         vibrateOneShot(10, 85); // Crisp mechanical ratchet tick
-        if (isRecoveryOverlayVisible()) {
-            recoveryOverlayView.moveFocus(step);
-            return;
-        }
-        if (isWifiPairingVisible()) {
-            wifiPairingView.moveFocus(step);
-            return;
-        }
-        if (activeMode == Mode.NONE) {
-            modePickerView.moveFocus(step);
-            return;
-        }
-        if (bridgeService == null) return;
-
-        if (activeMode == Mode.WIFI && bridgeService.isWifiDuplexActive()) {
-            float vol = bridgeService.adjustSpeakerVolume(step);
-            if (!Float.isNaN(vol)) {
-                nomiFaceView.showCrownHud(WatchStrings.crownVolumeHud(Math.round(vol * 100)), vol);
-            }
-        } else {
-            float beforeGain = bridgeService.getMicGain();
-            float gain = bridgeService.adjustMicGain(step * 3.0f);
-            if (Float.compare(beforeGain, gain) != 0) {
-                micGainDebouncer.schedule(gain);
-            }
-            float norm = (gain - AudioBridgeService.MIC_GAIN_MIN)
-                    / (AudioBridgeService.MIC_GAIN_MAX - AudioBridgeService.MIC_GAIN_MIN);
-            nomiFaceView.showCrownHud(WatchStrings.crownGainHud(Math.round(gain)), norm);
+        switch (action) {
+            case RECOVERY_FOCUS:
+                recoveryOverlayView.moveFocus(step);
+                return;
+            case WIFI_PAIRING_FOCUS:
+                wifiPairingView.moveFocus(step);
+                return;
+            case MODE_PICKER_FOCUS:
+                modePickerView.moveFocus(step);
+                return;
+            case SPEAKER_VOLUME:
+                if (bridgeService == null) return;
+                float vol = bridgeService.adjustSpeakerVolume(step);
+                if (!Float.isNaN(vol)) {
+                    nomiFaceView.showCrownHud(WatchStrings.crownVolumeHud(Math.round(vol * 100)), vol);
+                }
+                return;
+            case MIC_GAIN:
+                if (bridgeService == null) return;
+                float beforeGain = bridgeService.getMicGain();
+                float gain = bridgeService.adjustMicGain(step * 3.0f);
+                if (Float.compare(beforeGain, gain) != 0) {
+                    micGainDebouncer.schedule(gain);
+                }
+                float norm = (gain - AudioBridgeService.MIC_GAIN_MIN)
+                        / (AudioBridgeService.MIC_GAIN_MAX - AudioBridgeService.MIC_GAIN_MIN);
+                nomiFaceView.showCrownHud(WatchStrings.crownGainHud(Math.round(gain)), norm);
+                return;
+            case IGNORE:
+                return;
         }
     }
 

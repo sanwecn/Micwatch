@@ -774,8 +774,11 @@ inline constexpr char WIFI_INFO_P2W_KEY[] = "nomi-wifi-aes256gcm-p2w-key-v1";
 inline constexpr char WIFI_INFO_W2P_IV[] = "nomi-wifi-aes256gcm-w2p-iv-v1";
 inline constexpr char WIFI_INFO_P2W_IV[] = "nomi-wifi-aes256gcm-p2w-iv-v1";
 
+inline constexpr char WIFI_HANDSHAKE_VERSION[] = "v2";
 inline constexpr char WIFI_PAIR_CODE_SALT[] = "NomiWatchMic-WiFi-PairCode-v1";
 inline constexpr uint32_t WIFI_PAIR_CODE_ITERATIONS = 100000u;
+inline constexpr size_t WIFI_PAIR_CODE_MIN_LEN = 6;
+inline constexpr uint64_t WIFI_REPLAY_WINDOW_SIZE = 64ULL;
 
 inline bool derivePskFromPairingCode(const std::string& rawCode, std::array<uint8_t, WIFI_CRYPTO_KEY_LEN>& outPsk) {
     std::string norm;
@@ -786,27 +789,12 @@ inline bool derivePskFromPairingCode(const std::string& rawCode, std::array<uint
             norm.push_back(static_cast<char>(std::toupper(uc)));
         }
     }
-    if (norm.size() < 6) return false;
+    if (norm.size() < WIFI_PAIR_CODE_MIN_LEN) return false;
     bool ok = pbkdf2HmacSha256(reinterpret_cast<const uint8_t*>(norm.data()), norm.size(),
                                reinterpret_cast<const uint8_t*>(WIFI_PAIR_CODE_SALT), sizeof(WIFI_PAIR_CODE_SALT) - 1,
                                WIFI_PAIR_CODE_ITERATIONS, outPsk.data(), outPsk.size());
     crypto_detail::secureZero(norm.data(), norm.size());
     return ok;
-}
-
-inline std::string buildWifiWatchHello(const std::array<uint8_t, WIFI_CRYPTO_KEY_LEN>& psk, int batteryPct,
-                                       const std::array<uint8_t, WIFI_CRYPTO_HS_NONCE_LEN>& watchNonce) {
-    uint8_t mac[32]{};
-    crypto_detail::hmacSha256Parts(
-        psk.data(), psk.size(),
-        {{reinterpret_cast<const uint8_t*>(WIFI_HS_LABEL_W2P), sizeof(WIFI_HS_LABEL_W2P) - 1},
-         {watchNonce.data(), watchNonce.size()}},
-        mac);
-    std::string msg = std::string(DISCOVER_WATCH_PREFIX) + std::to_string(batteryPct) +
-                      ":16:v2:" + crypto_detail::toHex(watchNonce.data(), watchNonce.size()) + ":" +
-                      crypto_detail::toHex(mac, WIFI_CRYPTO_HS_AUTH_LEN);
-    crypto_detail::secureZero(mac, sizeof(mac));
-    return msg;
 }
 
 inline std::string buildWifiPcHello(const std::array<uint8_t, WIFI_CRYPTO_KEY_LEN>& psk, uint16_t uplinkPort,
@@ -821,8 +809,9 @@ inline std::string buildWifiPcHello(const std::array<uint8_t, WIFI_CRYPTO_KEY_LE
          {portBe, 2}},
         pcMac);
     std::string msg = std::string(DISCOVER_PC_PREFIX) + std::to_string(uplinkPort) + ":" +
-                      std::to_string(downlinkPort) + ":v2:" + crypto_detail::toHex(pcNonce.data(), pcNonce.size()) +
-                      ":" + crypto_detail::toHex(pcMac, WIFI_CRYPTO_HS_AUTH_LEN);
+                      std::to_string(downlinkPort) + ":" + WIFI_HANDSHAKE_VERSION + ":" +
+                      crypto_detail::toHex(pcNonce.data(), pcNonce.size()) + ":" +
+                      crypto_detail::toHex(pcMac, WIFI_CRYPTO_HS_AUTH_LEN);
     crypto_detail::secureZero(pcMac, sizeof(pcMac));
     if (watchNonce != nullptr) {
         uint8_t pairMac[32]{};
@@ -869,7 +858,7 @@ inline WifiHelloVerifyStatus verifyWifiWatchHello(const std::string& msg,
         pos = colon + 1;
     }
     // Expected: [0]=batt, [1]=srKhz, [2]=v2, [3]=watchNonceHex, [4]=watchAuthHex
-    if (parts.size() != 5 || parts[2] != "v2") return WifiHelloVerifyStatus::Malformed;
+    if (parts.size() != 5 || parts[2] != WIFI_HANDSHAKE_VERSION) return WifiHelloVerifyStatus::Malformed;
     std::array<uint8_t, WIFI_CRYPTO_HS_NONCE_LEN> nonce{};
     uint8_t auth[WIFI_CRYPTO_HS_AUTH_LEN]{};
     if (!crypto_detail::fromHex(parts[3], nonce.data(), nonce.size()) ||
@@ -891,11 +880,6 @@ inline WifiHelloVerifyStatus verifyWifiWatchHello(const std::string& msg,
         return WifiHelloVerifyStatus::Ok;
     }
     return WifiHelloVerifyStatus::HmacMismatch;
-}
-
-inline bool parseAndVerifyWifiWatchHello(const std::string& msg, const std::array<uint8_t, WIFI_CRYPTO_KEY_LEN>& psk,
-                                         std::array<uint8_t, WIFI_CRYPTO_HS_NONCE_LEN>& outWatchNonce) {
-    return verifyWifiWatchHello(msg, psk, outWatchNonce) == WifiHelloVerifyStatus::Ok;
 }
 
 /**
@@ -973,7 +957,7 @@ public:
         if (counter == 0) return false;
         if (counter > maxCounter_) return true;
         uint64_t delta = maxCounter_ - counter;
-        if (delta >= 64ULL) return false;
+        if (delta >= WIFI_REPLAY_WINDOW_SIZE) return false;
         return (windowMask_ & (1ULL << delta)) == 0ULL;
     }
 
@@ -981,7 +965,7 @@ public:
         if (counter == 0) return;
         if (counter > maxCounter_) {
             uint64_t shift = counter - maxCounter_;
-            if (shift >= 64ULL) {
+            if (shift >= WIFI_REPLAY_WINDOW_SIZE) {
                 windowMask_ = 1ULL;
             } else {
                 windowMask_ = (windowMask_ << shift) | 1ULL;
@@ -989,7 +973,7 @@ public:
             maxCounter_ = counter;
         } else {
             uint64_t delta = maxCounter_ - counter;
-            if (delta < 64ULL) {
+            if (delta < WIFI_REPLAY_WINDOW_SIZE) {
                 windowMask_ |= (1ULL << delta);
             }
         }
