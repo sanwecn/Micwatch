@@ -96,7 +96,6 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
         t.setDaemon(true);
         return t;
     });
-    private boolean pairingInFlight = false;
     private boolean lastUsbDataConnected = false;
 
     private final Runnable delayedUsbCheck = () -> {
@@ -633,8 +632,8 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
         micGainDebouncer.flush();
         micGainDebouncer.cancel();
         uiHandler.removeCallbacks(delayedUsbCheck);
+        wifiPairingFlow.clear();
         pairingExecutor.shutdownNow();
-        pairingInFlight = false;
         try { unregisterReceiver(powerReceiver); } catch (Exception ignored) {}
         Mode serviceMode = (bridgeService != null) ? bridgeService.getCurrentMode() : Mode.NONE;
         if (serviceBound) {
@@ -876,6 +875,7 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
     }
 
     private void hideWifiPairingUi() {
+        wifiPairingFlow.clear();
         if (wifiPairingView != null) {
             wifiPairingView.clearDigits();
             wifiPairingView.setVisibility(View.GONE);
@@ -883,7 +883,7 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
     }
 
     private void handleWifiPairingCodeSubmitted(char[] codeDigits) {
-        if (pairingInFlight) {
+        if (wifiPairingFlow.isSubmissionInFlight()) {
             return;
         }
         if (codeDigits == null || codeDigits.length < WifiPairingView.CODE_LENGTH) {
@@ -899,11 +899,12 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
             }
             return;
         }
+        final WatchPolicy.WifiRepairFlow.PairingSubmission submission =
+                wifiPairingFlow.beginSubmission(Mode.WIFI);
+        if (submission == null) {
+            return;
+        }
         final char[] codeCopy = Arrays.copyOf(codeDigits, codeDigits.length);
-        final Mode targetMode = wifiPairingFlow.getPendingTargetMode() != Mode.NONE
-                ? wifiPairingFlow.getPendingTargetMode()
-                : Mode.WIFI;
-        pairingInFlight = true;
         if (wifiPairingView != null) {
             wifiPairingView.setBusy(true);
         }
@@ -912,27 +913,32 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
             pairingExecutor.execute(() -> {
                 boolean ok = false;
                 try {
-                    ok = svc.setWifiPairingCode(new String(codeCopy));
+                    ok = svc.setWifiPairingCode(new String(codeCopy), submission::isCanceled);
                 } finally {
                     Arrays.fill(codeCopy, '\0');
                 }
                 final boolean pairedOk = ok;
                 runOnUiThread(() -> {
-                    pairingInFlight = false;
-                    if (isFinishing() || isDestroyed()) return;
-                    Mode enterTarget = wifiPairingFlow.onSubmissionCompleted(
-                            pairedOk, isWifiPairingVisible(), targetMode);
+                    if (isFinishing() || isDestroyed()) {
+                        wifiPairingFlow.onSubmissionRejected(submission);
+                        return;
+                    }
+                    boolean uiVisible = isWifiPairingVisible();
+                    boolean showError = wifiPairingFlow.shouldShowSubmissionError(
+                            submission, pairedOk, uiVisible);
+                    Mode enterTarget = wifiPairingFlow.completeSubmission(
+                            submission, pairedOk, uiVisible);
                     if (enterTarget != Mode.NONE) {
                         hideWifiPairingUi();
                         enterMode(enterTarget);
-                    } else if (!pairedOk && wifiPairingView != null) {
+                    } else if (showError && wifiPairingView != null) {
                         wifiPairingView.showValidationError(WatchStrings.pairingErrInvalidCode());
                     }
                 });
             });
         } catch (RejectedExecutionException e) {
             Arrays.fill(codeCopy, '\0');
-            pairingInFlight = false;
+            wifiPairingFlow.onSubmissionRejected(submission);
             if (wifiPairingView != null && !isFinishing() && !isDestroyed()) {
                 wifiPairingView.showValidationError(WatchStrings.pairingErrCanceled());
             }

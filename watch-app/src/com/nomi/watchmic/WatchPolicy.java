@@ -1,5 +1,7 @@
 package com.nomi.watchmic;
 
+import java.util.concurrent.atomic.AtomicBoolean;
+
 /**
  * Pure JVM-testable policy helpers for MainActivity startup, USB auto-switch gating,
  * keep-screen-on creation decision, and saved preference parsing.
@@ -162,26 +164,94 @@ final class WatchPolicy {
     }
 
     /**
-     * Tracks the pending Wi-Fi mode across non-destructive pairing / re-pairing flows.
-     * Existing pairing credentials remain untouched until a valid 6-digit code is committed.
+     * Tracks the pending Wi-Fi mode and active async submission across non-destructive
+     * pairing / re-pairing flows. Existing pairing credentials remain untouched until a
+     * non-canceled valid 6-digit code is committed.
      */
     static final class WifiRepairFlow {
-        private Mode pendingTargetMode = Mode.NONE;
+        static final class PairingSubmission {
+            private final Mode targetMode;
+            private final AtomicBoolean canceled = new AtomicBoolean(false);
 
-        Mode beginForMode(Mode requestedMode) {
+            PairingSubmission(Mode targetMode) {
+                this.targetMode = targetMode;
+            }
+
+            void cancel() {
+                canceled.set(true);
+            }
+
+            boolean isCanceled() {
+                return canceled.get();
+            }
+
+            Mode getTargetMode() {
+                return targetMode;
+            }
+        }
+
+        private Mode pendingTargetMode = Mode.NONE;
+        private PairingSubmission activeSubmission = null;
+
+        synchronized Mode beginForMode(Mode requestedMode) {
             pendingTargetMode = resolveWifiRepairTargetMode(requestedMode);
             return pendingTargetMode;
         }
 
-        Mode getPendingTargetMode() {
+        synchronized Mode getPendingTargetMode() {
             return pendingTargetMode;
         }
 
-        void clear() {
-            pendingTargetMode = Mode.NONE;
+        synchronized boolean isSubmissionInFlight() {
+            return activeSubmission != null && !activeSubmission.isCanceled();
         }
 
-        Mode onSubmissionCompleted(boolean pairedOk, boolean pairingUiVisible, Mode fallbackTarget) {
+        synchronized PairingSubmission beginSubmission(Mode fallbackTarget) {
+            if (isSubmissionInFlight()) {
+                return null;
+            }
+            Mode target = (pendingTargetMode != Mode.NONE)
+                    ? pendingTargetMode
+                    : resolveWifiRepairTargetMode(fallbackTarget);
+            activeSubmission = new PairingSubmission(target);
+            return activeSubmission;
+        }
+
+        synchronized void clear() {
+            pendingTargetMode = Mode.NONE;
+            if (activeSubmission != null) {
+                activeSubmission.cancel();
+                activeSubmission = null;
+            }
+        }
+
+        synchronized void onSubmissionRejected(PairingSubmission submission) {
+            if (submission != null && submission == activeSubmission) {
+                activeSubmission = null;
+            }
+        }
+
+        synchronized boolean shouldShowSubmissionError(PairingSubmission submission,
+                                                       boolean pairedOk,
+                                                       boolean pairingUiVisible) {
+            return submission != null
+                    && submission == activeSubmission
+                    && !submission.isCanceled()
+                    && !pairedOk
+                    && pairingUiVisible;
+        }
+
+        synchronized Mode completeSubmission(PairingSubmission submission,
+                                             boolean pairedOk,
+                                             boolean pairingUiVisible) {
+            if (submission == null || submission != activeSubmission || submission.isCanceled()) {
+                return Mode.NONE;
+            }
+            activeSubmission = null;
+            return onSubmissionCompleted(pairedOk, pairingUiVisible, submission.getTargetMode());
+        }
+
+        synchronized Mode onSubmissionCompleted(boolean pairedOk, boolean pairingUiVisible, Mode fallbackTarget) {
             if (!pairedOk || !pairingUiVisible) {
                 return Mode.NONE;
             }
@@ -192,12 +262,13 @@ final class WatchPolicy {
             return enterTarget;
         }
 
-        Mode consumeOnPairingChanged(boolean paired, boolean pairingUiVisible) {
+        synchronized Mode consumeOnPairingChanged(boolean paired, boolean pairingUiVisible) {
             if (!paired || !pairingUiVisible || pendingTargetMode == Mode.NONE) {
                 return Mode.NONE;
             }
             Mode target = pendingTargetMode;
             pendingTargetMode = Mode.NONE;
+            activeSubmission = null;
             return target;
         }
     }

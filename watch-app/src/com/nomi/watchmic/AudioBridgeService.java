@@ -81,6 +81,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BooleanSupplier;
 import java.util.function.LongSupplier;
 
 /**
@@ -755,6 +756,10 @@ public class AudioBridgeService extends Service {
     }
 
     public boolean setWifiPsk(byte[] psk) {
+        return setWifiPsk(psk, null);
+    }
+
+    private boolean setWifiPsk(byte[] psk, BooleanSupplier isCanceled) {
         if (psk == null || psk.length != Protocol.WIFI_CRYPTO_KEY_LEN) {
             return false;
         }
@@ -762,6 +767,10 @@ public class AudioBridgeService extends Service {
         final long mutationEpoch;
         final CountDownLatch latchToOpen;
         synchronized (wifiCryptoLock) {
+            if (isCanceled != null && isCanceled.getAsBoolean()) {
+                Arrays.fill(copy, (byte) 0);
+                return false;
+            }
             mutationEpoch = wifiPskMutationEpoch.incrementAndGet();
             wifiPsk = copy;
             wifiPskReady.set(true);
@@ -799,11 +808,22 @@ public class AudioBridgeService extends Service {
         return true;
     }
 
+    byte[] deriveWifiPairingPsk(String pairingCode) {
+        return WifiCrypto.derivePskFromPairingCode(pairingCode);
+    }
+
     public boolean setWifiPairingCode(String pairingCode) {
+        return setWifiPairingCode(pairingCode, null);
+    }
+
+    public boolean setWifiPairingCode(String pairingCode, BooleanSupplier isCanceled) {
+        if (isCanceled != null && isCanceled.getAsBoolean()) {
+            return false;
+        }
         try {
-            byte[] derived = WifiCrypto.derivePskFromPairingCode(pairingCode);
+            byte[] derived = deriveWifiPairingPsk(pairingCode);
             try {
-                return setWifiPsk(derived);
+                return setWifiPsk(derived, isCanceled);
             } finally {
                 Arrays.fill(derived, (byte) 0);
             }
