@@ -1,14 +1,13 @@
-#!/usr/bin/env python3
 """Unit tests for scripts/check_protocol_parity.py."""
 
 from __future__ import annotations
 
 import contextlib
 import io
-from pathlib import Path
 import sys
 import tempfile
 import unittest
+from pathlib import Path
 
 SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(SCRIPTS_DIR) not in sys.path:
@@ -105,7 +104,11 @@ def _cpp_wifi_crypto_fixture(
     p2w_expr: str = "type == TYPE_DESK_ALERT || type == TYPE_ACOUSTIC_CMD",
     w2p_expr: str = "type == TYPE_TELEMETRY || type == TYPE_PRESENCE_WAKE || type == TYPE_DOOR_EVENT || type == TYPE_SENSOR_LIVE",
 ) -> str:
-    dup = 'inline void dup() { static constexpr char kDup[] = "NOMI_HS_W2P_V1"; (void)kDup; }\n' if duplicate_w2p_literal else ""
+    dup = (
+        'inline void dup() { static constexpr char kDup[] = "NOMI_HS_W2P_V1"; (void)kDup; }\n'
+        if duplicate_w2p_literal
+        else ""
+    )
     return (
         "namespace nomi {\n"
         "inline bool isValidWifiPacketType(uint8_t type, bool watchToPc) {\n"
@@ -328,19 +331,43 @@ class CheckProtocolParityTests(unittest.TestCase):
     ) -> dict[str, Path]:
         root = Path(tmpdir)
         files = {
-            "cpp_protocol": (root / "protocol.hpp", cpp_protocol or _cpp_protocol_fixture()),
-            "java_protocol": (root / "Protocol.java", java_protocol or _java_protocol_fixture()),
-            "cpp_wifi_crypto": (root / "wifi_crypto.hpp", cpp_wifi_crypto or _cpp_wifi_crypto_fixture()),
-            "java_wifi_crypto": (root / "WifiCrypto.java", java_wifi_crypto or _java_wifi_crypto_fixture()),
+            "cpp_protocol": (
+                root / "protocol.hpp",
+                cpp_protocol or _cpp_protocol_fixture(),
+            ),
+            "java_protocol": (
+                root / "Protocol.java",
+                java_protocol or _java_protocol_fixture(),
+            ),
+            "cpp_wifi_crypto": (
+                root / "wifi_crypto.hpp",
+                cpp_wifi_crypto or _cpp_wifi_crypto_fixture(),
+            ),
+            "java_wifi_crypto": (
+                root / "WifiCrypto.java",
+                java_wifi_crypto or _java_wifi_crypto_fixture(),
+            ),
             "java_mode": (root / "Mode.java", java_mode or _java_mode_fixture()),
-            "java_bridge_error": (root / "BridgeError.java", java_bridge_error or _java_bridge_error_fixture()),
-            "cpp_telemetry": (root / "telemetry.hpp", cpp_telemetry or _cpp_telemetry_fixture()),
+            "java_bridge_error": (
+                root / "BridgeError.java",
+                java_bridge_error or _java_bridge_error_fixture(),
+            ),
+            "cpp_telemetry": (
+                root / "telemetry.hpp",
+                cpp_telemetry or _cpp_telemetry_fixture(),
+            ),
             "java_audio_bridge_service": (
                 root / "AudioBridgeService.java",
                 java_audio_bridge or _java_audio_bridge_fixture(),
             ),
-            "cpp_room_eq": (root / "room_eq.hpp", cpp_room_eq or _cpp_room_eq_fixture()),
-            "cpp_door_sentinel": (root / "door_sentinel.hpp", cpp_door_sentinel or _cpp_door_sentinel_fixture()),
+            "cpp_room_eq": (
+                root / "room_eq.hpp",
+                cpp_room_eq or _cpp_room_eq_fixture(),
+            ),
+            "cpp_door_sentinel": (
+                root / "door_sentinel.hpp",
+                cpp_door_sentinel or _cpp_door_sentinel_fixture(),
+            ),
             "java_barometer_door_detector": (
                 root / "BarometerDoorDetector.java",
                 java_barometer_door_detector or _java_barometer_door_detector_fixture(),
@@ -398,7 +425,9 @@ class CheckProtocolParityTests(unittest.TestCase):
 
     def test_single_side_protocol_constant_drift_fails(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
-            paths = self._write_fixture(tmpdir, java_protocol=_java_protocol_fixture(type_sensor_live="0x0C"))
+            paths = self._write_fixture(
+                tmpdir, java_protocol=_java_protocol_fixture(type_sensor_live="0x0C")
+            )
             _, errors = check_protocol_parity.check_protocol_parity(**paths)
             self.assertEqual(len(errors), 1)
             self.assertIn("TYPE_SENSOR_LIVE", errors[0])
@@ -407,7 +436,9 @@ class CheckProtocolParityTests(unittest.TestCase):
 
     def test_computed_protocol_constant_drift_fails(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
-            paths = self._write_fixture(tmpdir, cpp_protocol=_cpp_protocol_fixture(header_len="12"))
+            paths = self._write_fixture(
+                tmpdir, cpp_protocol=_cpp_protocol_fixture(header_len="12")
+            )
             _, errors = check_protocol_parity.check_protocol_parity(**paths)
             joined = "\n".join(errors)
             self.assertIn("WIFI_CRYPTO_HEADER_LEN", joined)
@@ -417,34 +448,57 @@ class CheckProtocolParityTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             paths = self._write_fixture(
                 tmpdir,
-                cpp_protocol=_cpp_protocol_fixture(extra_const="constexpr uint8_t TYPE_ROGUE = 0x7F;\n"),
+                cpp_protocol=_cpp_protocol_fixture(
+                    extra_const="constexpr uint8_t TYPE_ROGUE = 0x7F;\n"
+                ),
             )
             _, errors = check_protocol_parity.check_protocol_parity(**paths)
             self.assertEqual(len(errors), 1)
-            self.assertIn("Unregistered C++-only protocol constant 'TYPE_ROGUE'", errors[0])
+            self.assertIn(
+                "Unregistered C++-only protocol constant 'TYPE_ROGUE'", errors[0]
+            )
 
     def test_unregistered_java_orphan_constant_fails(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             paths = self._write_fixture(
                 tmpdir,
-                java_protocol=_java_protocol_fixture(extra_const="    public static final byte TYPE_ROGUE = 0x7F;\n"),
+                java_protocol=_java_protocol_fixture(
+                    extra_const="    public static final byte TYPE_ROGUE = 0x7F;\n"
+                ),
             )
             _, errors = check_protocol_parity.check_protocol_parity(**paths)
             self.assertEqual(len(errors), 1)
-            self.assertIn("Unregistered Java-only protocol constant 'TYPE_ROGUE'", errors[0])
+            self.assertIn(
+                "Unregistered Java-only protocol constant 'TYPE_ROGUE'", errors[0]
+            )
 
     def test_wifi_crypto_parameter_mismatch_fails(self) -> None:
         cases = [
-            ("HS_LABEL_W2P", {"cpp_wifi_crypto": _cpp_wifi_crypto_fixture(hs_w2p="NOMI_HS_W2P_V2")}),
-            ("INFO_W2P_KEY", {"java_wifi_crypto": _java_wifi_crypto_fixture(info_w2p_key="nomi-wifi-aes256gcm-w2p-key-v2")}),
-            ("PAIR_CODE_ITERATIONS", {"java_wifi_crypto": _java_wifi_crypto_fixture(iterations="50_000")}),
+            (
+                "HS_LABEL_W2P",
+                {"cpp_wifi_crypto": _cpp_wifi_crypto_fixture(hs_w2p="NOMI_HS_W2P_V2")},
+            ),
+            (
+                "INFO_W2P_KEY",
+                {
+                    "java_wifi_crypto": _java_wifi_crypto_fixture(
+                        info_w2p_key="nomi-wifi-aes256gcm-w2p-key-v2"
+                    )
+                },
+            ),
+            (
+                "PAIR_CODE_ITERATIONS",
+                {"java_wifi_crypto": _java_wifi_crypto_fixture(iterations="50_000")},
+            ),
         ]
         for label, overrides in cases:
-            with self.subTest(param=label):
-                with tempfile.TemporaryDirectory() as tmpdir:
-                    paths = self._write_fixture(tmpdir, **overrides)
-                    _, errors = check_protocol_parity.check_protocol_parity(**paths)
-                    self.assertTrue(any(label in err for err in errors), msg=errors)
+            with (
+                self.subTest(param=label),
+                tempfile.TemporaryDirectory() as tmpdir,
+            ):
+                paths = self._write_fixture(tmpdir, **overrides)
+                _, errors = check_protocol_parity.check_protocol_parity(**paths)
+                self.assertTrue(any(label in err for err in errors), msg=errors)
 
     def test_duplicate_w2p_label_literal_in_cpp_fails(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -461,24 +515,38 @@ class CheckProtocolParityTests(unittest.TestCase):
         cases = [
             (
                 "bidirectional",
-                {"java_wifi_crypto": _java_wifi_crypto_fixture(both_expr="type == Protocol.TYPE_MIC_AUDIO || type == Protocol.TYPE_CTRL")},
+                {
+                    "java_wifi_crypto": _java_wifi_crypto_fixture(
+                        both_expr="type == Protocol.TYPE_MIC_AUDIO || type == Protocol.TYPE_CTRL"
+                    )
+                },
             ),
             (
                 "PC->Watch",
-                {"cpp_wifi_crypto": _cpp_wifi_crypto_fixture(p2w_expr="type == TYPE_DESK_ALERT")},
+                {
+                    "cpp_wifi_crypto": _cpp_wifi_crypto_fixture(
+                        p2w_expr="type == TYPE_DESK_ALERT"
+                    )
+                },
             ),
             (
                 "Watch->PC",
-                {"java_wifi_crypto": _java_wifi_crypto_fixture(w2p_expr="type == Protocol.TYPE_TELEMETRY")},
+                {
+                    "java_wifi_crypto": _java_wifi_crypto_fixture(
+                        w2p_expr="type == Protocol.TYPE_TELEMETRY"
+                    )
+                },
             ),
         ]
         for branch_name, overrides in cases:
-            with self.subTest(branch=branch_name):
-                with tempfile.TemporaryDirectory() as tmpdir:
-                    paths = self._write_fixture(tmpdir, **overrides)
-                    _, errors = check_protocol_parity.check_protocol_parity(**paths)
-                    self.assertEqual(len(errors), 1)
-                    self.assertIn(branch_name, errors[0])
+            with (
+                self.subTest(branch=branch_name),
+                tempfile.TemporaryDirectory() as tmpdir,
+            ):
+                paths = self._write_fixture(tmpdir, **overrides)
+                _, errors = check_protocol_parity.check_protocol_parity(**paths)
+                self.assertEqual(len(errors), 1)
+                self.assertIn(branch_name, errors[0])
 
     def test_wifi_packet_type_unsupported_condition_fails(self) -> None:
         cases = [
@@ -530,34 +598,42 @@ class CheckProtocolParityTests(unittest.TestCase):
             ),
         ]
         for label, overrides, expected_msg in cases:
-            with self.subTest(case=label):
-                with tempfile.TemporaryDirectory() as tmpdir:
-                    paths = self._write_fixture(tmpdir, **overrides)
-                    with self.assertRaises(ValueError) as ctx:
-                        check_protocol_parity.check_protocol_parity(**paths)
-                    self.assertIn(expected_msg, str(ctx.exception))
-                    code, stdout, stderr = self._run_cli(paths)
-                    self.assertEqual(code, 1)
-                    self.assertEqual(stdout, "")
-                    self.assertIn(expected_msg, stderr)
+            with (
+                self.subTest(case=label),
+                tempfile.TemporaryDirectory() as tmpdir,
+            ):
+                paths = self._write_fixture(tmpdir, **overrides)
+                with self.assertRaises(ValueError) as ctx:
+                    check_protocol_parity.check_protocol_parity(**paths)
+                self.assertIn(expected_msg, str(ctx.exception))
+                code, stdout, stderr = self._run_cli(paths)
+                self.assertEqual(code, 1)
+                self.assertEqual(stdout, "")
+                self.assertIn(expected_msg, stderr)
 
     def test_telemetry_mode_wire_code_mismatch_fails(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
-            paths = self._write_fixture(tmpdir, java_mode=_java_mode_fixture(wifi_code=9))
+            paths = self._write_fixture(
+                tmpdir, java_mode=_java_mode_fixture(wifi_code=9)
+            )
             _, errors = check_protocol_parity.check_protocol_parity(**paths)
             self.assertEqual(len(errors), 1)
             self.assertIn("Telemetry Mode wireCode drift", errors[0])
 
     def test_telemetry_bridge_error_wire_code_mismatch_fails(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
-            paths = self._write_fixture(tmpdir, java_bridge_error=_java_bridge_error_fixture(audio_init_code=8))
+            paths = self._write_fixture(
+                tmpdir, java_bridge_error=_java_bridge_error_fixture(audio_init_code=8)
+            )
             _, errors = check_protocol_parity.check_protocol_parity(**paths)
             self.assertEqual(len(errors), 1)
             self.assertIn("Telemetry BridgeError wireCode drift", errors[0])
 
     def test_ordinal_regression_in_audio_bridge_service_fails(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
-            paths = self._write_fixture(tmpdir, java_audio_bridge=_java_audio_bridge_fixture(use_ordinal=True))
+            paths = self._write_fixture(
+                tmpdir, java_audio_bridge=_java_audio_bridge_fixture(use_ordinal=True)
+            )
             _, errors = check_protocol_parity.check_protocol_parity(**paths)
             self.assertEqual(len(errors), 1)
             self.assertIn("Enum.ordinal()", errors[0])
@@ -616,46 +692,78 @@ class CheckProtocolParityTests(unittest.TestCase):
             ),
         ]
         for label, java_src, expected_line in cases:
-            with self.subTest(case=label):
-                with tempfile.TemporaryDirectory() as tmpdir:
-                    paths = self._write_fixture(tmpdir, java_audio_bridge=java_src)
-                    code, stdout, stderr = self._run_cli(paths)
-                    self.assertEqual(code, 1)
-                    self.assertEqual(stdout, "")
-                    self.assertIn("Enum.ordinal()", stderr)
-                    self.assertIn(expected_line, stderr)
+            with (
+                self.subTest(case=label),
+                tempfile.TemporaryDirectory() as tmpdir,
+            ):
+                paths = self._write_fixture(tmpdir, java_audio_bridge=java_src)
+                code, stdout, stderr = self._run_cli(paths)
+                self.assertEqual(code, 1)
+                self.assertEqual(stdout, "")
+                self.assertIn("Enum.ordinal()", stderr)
+                self.assertIn(expected_line, stderr)
 
     def test_rir_sweep_parameter_drift_fails(self) -> None:
         cases = [
-            ("cpp_marker_hz", "RIR_SWEEP_MARKER_HZ", {"cpp_room_eq": _cpp_room_eq_fixture(marker_hz="4500.0")}),
-            ("java_sweep_end_hz", "RIR_SWEEP_END_HZ", {"java_audio_bridge": _java_audio_bridge_fixture(sweep_end_hz="10000.0")}),
+            (
+                "cpp_marker_hz",
+                "RIR_SWEEP_MARKER_HZ",
+                {"cpp_room_eq": _cpp_room_eq_fixture(marker_hz="4500.0")},
+            ),
+            (
+                "java_sweep_end_hz",
+                "RIR_SWEEP_END_HZ",
+                {
+                    "java_audio_bridge": _java_audio_bridge_fixture(
+                        sweep_end_hz="10000.0"
+                    )
+                },
+            ),
         ]
         for label, expected_name, overrides in cases:
-            with self.subTest(case=label):
-                with tempfile.TemporaryDirectory() as tmpdir:
-                    paths = self._write_fixture(tmpdir, **overrides)
-                    code, stdout, stderr = self._run_cli(paths)
-                    self.assertEqual(code, 1)
-                    self.assertEqual(stdout, "")
-                    self.assertIn(expected_name, stderr)
+            with (
+                self.subTest(case=label),
+                tempfile.TemporaryDirectory() as tmpdir,
+            ):
+                paths = self._write_fixture(tmpdir, **overrides)
+                code, stdout, stderr = self._run_cli(paths)
+                self.assertEqual(code, 1)
+                self.assertEqual(stdout, "")
+                self.assertIn(expected_name, stderr)
 
     def test_door_sentinel_threshold_drift_fails(self) -> None:
         cases = [
-            ("cpp_medium_pa", "MEDIUM_SENSITIVITY_PA", {"cpp_door_sentinel": _cpp_door_sentinel_fixture(medium_pa="3.5f")}),
-            ("java_high_pa", "HIGH_SENSITIVITY_PA", {"java_barometer_door_detector": _java_barometer_door_detector_fixture(high_pa="1.8")}),
+            (
+                "cpp_medium_pa",
+                "MEDIUM_SENSITIVITY_PA",
+                {"cpp_door_sentinel": _cpp_door_sentinel_fixture(medium_pa="3.5f")},
+            ),
+            (
+                "java_high_pa",
+                "HIGH_SENSITIVITY_PA",
+                {
+                    "java_barometer_door_detector": _java_barometer_door_detector_fixture(
+                        high_pa="1.8"
+                    )
+                },
+            ),
         ]
         for label, expected_name, overrides in cases:
-            with self.subTest(case=label):
-                with tempfile.TemporaryDirectory() as tmpdir:
-                    paths = self._write_fixture(tmpdir, **overrides)
-                    code, stdout, stderr = self._run_cli(paths)
-                    self.assertEqual(code, 1)
-                    self.assertEqual(stdout, "")
-                    self.assertIn(expected_name, stderr)
+            with (
+                self.subTest(case=label),
+                tempfile.TemporaryDirectory() as tmpdir,
+            ):
+                paths = self._write_fixture(tmpdir, **overrides)
+                code, stdout, stderr = self._run_cli(paths)
+                self.assertEqual(code, 1)
+                self.assertEqual(stdout, "")
+                self.assertIn(expected_name, stderr)
 
     def test_baro_base_hpa_offset_drift_and_missing_fails(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
-            paths = self._write_fixture(tmpdir, java_protocol=_java_protocol_fixture(baro_base_hpa="850.0"))
+            paths = self._write_fixture(
+                tmpdir, java_protocol=_java_protocol_fixture(baro_base_hpa="850.0")
+            )
             code, stdout, stderr = self._run_cli(paths)
             self.assertEqual(code, 1)
             self.assertEqual(stdout, "")
@@ -672,40 +780,65 @@ class CheckProtocolParityTests(unittest.TestCase):
             code, stdout, stderr = self._run_cli(paths)
             self.assertEqual(code, 1)
             self.assertEqual(stdout, "")
-            self.assertIn("Missing barometer base offset constant 'SENSOR_LIVE_BARO_BASE_HPA'", stderr)
+            self.assertIn(
+                "Missing barometer base offset constant 'SENSOR_LIVE_BARO_BASE_HPA'",
+                stderr,
+            )
 
     def test_wifi_handshake_version_and_window_drift_fails(self) -> None:
         cases = [
-            ("HANDSHAKE_VERSION", {"cpp_wifi_crypto": _cpp_wifi_crypto_fixture(hs_version="v3")}),
-            ("PAIR_CODE_MIN_LEN", {"java_wifi_crypto": _java_wifi_crypto_fixture(pair_code_min_len="8")}),
-            ("REPLAY_WINDOW_SIZE", {"cpp_wifi_crypto": _cpp_wifi_crypto_fixture(replay_window_size="128ULL")}),
+            (
+                "HANDSHAKE_VERSION",
+                {"cpp_wifi_crypto": _cpp_wifi_crypto_fixture(hs_version="v3")},
+            ),
+            (
+                "PAIR_CODE_MIN_LEN",
+                {"java_wifi_crypto": _java_wifi_crypto_fixture(pair_code_min_len="8")},
+            ),
+            (
+                "REPLAY_WINDOW_SIZE",
+                {
+                    "cpp_wifi_crypto": _cpp_wifi_crypto_fixture(
+                        replay_window_size="128ULL"
+                    )
+                },
+            ),
         ]
         for label, overrides in cases:
-            with self.subTest(param=label):
-                with tempfile.TemporaryDirectory() as tmpdir:
-                    paths = self._write_fixture(tmpdir, **overrides)
-                    code, stdout, stderr = self._run_cli(paths)
-                    self.assertEqual(code, 1)
-                    self.assertEqual(stdout, "")
-                    self.assertIn(label, stderr)
+            with (
+                self.subTest(param=label),
+                tempfile.TemporaryDirectory() as tmpdir,
+            ):
+                paths = self._write_fixture(tmpdir, **overrides)
+                code, stdout, stderr = self._run_cli(paths)
+                self.assertEqual(code, 1)
+                self.assertEqual(stdout, "")
+                self.assertIn(label, stderr)
 
     def test_scattered_v2_literal_in_cpp_wifi_crypto_fails(self) -> None:
         cases = [
-            ("quoted_v2", 'inline bool bad(const char* p) { return p == std::string("v2"); }\n'),
+            (
+                "quoted_v2",
+                'inline bool bad(const char* p) { return p == std::string("v2"); }\n',
+            ),
             ("colon_v2", 'inline const char* bad2() { return ":16:v2:"; }\n'),
         ]
         for label, snippet in cases:
-            with self.subTest(case=label):
-                with tempfile.TemporaryDirectory() as tmpdir:
-                    paths = self._write_fixture(
-                        tmpdir,
-                        cpp_wifi_crypto=_cpp_wifi_crypto_fixture(scattered_v2_snippet=snippet),
-                    )
-                    code, stdout, stderr = self._run_cli(paths)
-                    self.assertEqual(code, 1)
-                    self.assertEqual(stdout, "")
-                    self.assertIn("WIFI_HANDSHAKE_VERSION", stderr)
-                    self.assertIn("found 2 occurrences", stderr)
+            with (
+                self.subTest(case=label),
+                tempfile.TemporaryDirectory() as tmpdir,
+            ):
+                paths = self._write_fixture(
+                    tmpdir,
+                    cpp_wifi_crypto=_cpp_wifi_crypto_fixture(
+                        scattered_v2_snippet=snippet
+                    ),
+                )
+                code, stdout, stderr = self._run_cli(paths)
+                self.assertEqual(code, 1)
+                self.assertEqual(stdout, "")
+                self.assertIn("WIFI_HANDSHAKE_VERSION", stderr)
+                self.assertIn("found 2 occurrences", stderr)
 
     def test_repository_files_are_in_sync(self) -> None:
         stdout = io.StringIO()
