@@ -4173,7 +4173,7 @@ private:
                     micPeakDbfs_.store(kMicMeterFloorDbfs, std::memory_order_relaxed);
                 } else {
                     handleWatchMicPacket(type, dec.payload, dec.payloadLen, srKhz, 16000u, true, isMuted, !wantDuplex);
-                    if (echoGate.passedNonMutedMicAudio && dec.payload != nullptr) {
+                    if (echoGate.passedNonMutedMicAudio) {
                         lastPassedMicMs_.store(now, std::memory_order_release);
                     }
                 }
