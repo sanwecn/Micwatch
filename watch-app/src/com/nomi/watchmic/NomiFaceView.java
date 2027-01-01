@@ -954,7 +954,6 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
     private void startRenderThreadLocked() {
         lastFrameMs = SystemClock.uptimeMillis();
         Thread t = new Thread(this::renderLoop, "NomiSurfaceRender");
-        t.setPriority(Thread.MIN_PRIORITY);
         renderThread = t;
         t.start();
     }
@@ -1030,10 +1029,31 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
                 : FRAME_INTERVAL_AWAKE_IDLE_NOMI_MS;
     }
 
+    static long computeFrameSleepMs(Skin skin, long targetMs, long spentMs) {
+        // Keep the software renderer off the CPU between frames, even when
+        // it misses a deadline. Count the normal pacing delay towards this audio headroom.
+        long minYieldMs;
+        if (skin == Skin.BLOUB_CLOUD && targetMs <= FRAME_INTERVAL_AWAKE_IDLE_BLOUB_MS) {
+            // Leave a third of the cycle free, increasing the delay on a throttled watch.
+            minYieldMs = Math.min(80L, Math.max((spentMs + 1L) / 2L, spentMs - targetMs));
+        } else {
+            minYieldMs = spentMs >= 10L ? Math.min(80L, spentMs * 2L) : 0L;
+        }
+        return Math.max(targetMs - spentMs, minYieldMs);
+    }
+
     private void renderLoop() {
         int consecutiveLockFails = 0;
-
-        while (running && surfaceReady && !Thread.currentThread().isInterrupted()) {
+        Thread renderer = Thread.currentThread();
+        Skin previousSkin = null;
+        while (running && surfaceReady && !renderer.isInterrupted()) {
+            Skin frameSkin = skin;
+            if (frameSkin != previousSkin) {
+                // On Wear 3100, background scheduling can extend a 17ms sleep to 50ms.
+                // Stay below the urgent audio threads and only use normal priority for Bloub.
+                renderer.setPriority(frameSkin == Skin.BLOUB_CLOUD ? Thread.NORM_PRIORITY : Thread.MIN_PRIORITY);
+                previousSkin = frameSkin;
+            }
             long frameStart = SystemClock.uptimeMillis();
             stepAnimation();
 
@@ -1090,16 +1110,12 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
                     || Math.abs(eyeSquash) > 0.01f || Math.abs(eyeSquashVel) > 0.02f;
             long nowLoop = SystemClock.uptimeMillis();
             long targetMs = computeTargetFrameIntervalMs(
-                    skin,
+                    frameSkin,
                     audioBlend, waveBlend, connectBlend, exprBlend, muteBlend, echoBlend, sleepBlend,
                     blinking, isGazeMoving, pointerDown, singleTapPending,
                     nowLoop, hudExpireTime, gestureHintExpireTime);
             long spent = SystemClock.uptimeMillis() - frameStart;
-            // Duty-cycle guard: on thermally-throttled Wear 3100 (800 MHz), software Skia frames
-            // can exceed targetMs; never spin with 0ms sleep (which pegs 100% CPU and starves
-            // AudioFlinger RecordThread causing USB/Wi-Fi audio stuttering).
-            long minYieldMs = (spent >= 10L) ? Math.min(80L, spent * 2L) : 0L;
-            long sleepMs = Math.max(targetMs - spent, minYieldMs);
+            long sleepMs = computeFrameSleepMs(frameSkin, targetMs, spent);
             if (sleepMs > 0L) {
                 try {
                     Thread.sleep(sleepMs);

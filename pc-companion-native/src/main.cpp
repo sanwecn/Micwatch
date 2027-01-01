@@ -154,7 +154,8 @@ enum ControlIds : int {
     ID_TRAY_LAB_DOOR_SENS_HIGH = 219,
     ID_TRAY_LAB_DOOR_DRY_RUN = 220,
     ID_TRAY_LAB_DOOR_UPLOAD = 221,
-    ID_TRAY_LAB_DOOR_RESET = 222
+    ID_TRAY_LAB_DOOR_RESET = 222,
+    ID_TRAY_LAB_TEST_STRONG_ALERT = 223
 };
 
 template <size_t N> void copyWideTrunc(wchar_t (&dst)[N], const wchar_t* src) {
@@ -5499,6 +5500,8 @@ void showTrayMenu(AppState& app) {
     AppendMenuW(labMenu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(labMenu, MF_STRING | (connected ? MF_ENABLED : MF_GRAYED), ID_TRAY_LAB_TEST_ALERT,
                 nomi::tr(nomi::StrId::TrayLabTestDeskAlert));
+    AppendMenuW(labMenu, MF_STRING | (connected ? MF_ENABLED : MF_GRAYED), ID_TRAY_LAB_TEST_STRONG_ALERT,
+                nomi::tr(nomi::StrId::TrayLabTestStrongAlert));
     AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(labMenu), nomi::tr(nomi::StrId::TrayMenuLab));
 
     HMENU langMenu = CreatePopupMenu();
@@ -6624,6 +6627,10 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             app->engine.sendDeskAlert(nomi::DESK_ALERT_SUCCESS, nomi::trUtf8(nomi::StrId::WatchAlertTestOk));
             break;
 
+        case ID_TRAY_LAB_TEST_STRONG_ALERT:
+            app->engine.sendDeskAlert(nomi::DESK_ALERT_STRONG, nomi::trUtf8(nomi::StrId::WatchAlertTestOk));
+            break;
+
         case ID_TRAY_EXIT:
             app->quitting = true;
             DestroyWindow(hwnd);
@@ -6893,7 +6900,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow) 
     // Enable Per-Monitor V2 DPI awareness before any UI or metric calls
     enablePerMonitorV2Dpi();
 
-    // Fast CLI one-shot desk-alert delivery: NomiWatchMic.exe --alert <success|error|info|door> "<text>"
+    // Fast CLI one-shot desk-alert delivery: NomiWatchMic.exe --alert <success|error|info|door|strong> "<text>"
     bool cliDevTelemetry = false;
     {
         int argc = 0;

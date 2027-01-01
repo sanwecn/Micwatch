@@ -1,6 +1,6 @@
 package com.nomi.watchmic;
 
-import android.graphics.Bitmap;
+import android.graphics.Path;
 import android.graphics.Canvas;
 import android.graphics.PorterDuff;
 import android.graphics.PorterDuffXfermode;
@@ -32,6 +32,21 @@ public class BloubCloudRendererTest {
         return out;
     }
 
+    private static List<Canvas.DrawOp> eyeArcs(Canvas canvas) {
+        List<Canvas.DrawOp> arcs = new ArrayList<>();
+        for (Canvas.DrawOp op : filterOps(canvas, "path")) {
+            if (op.path.quadCount > 0) arcs.add(op);
+        }
+        return arcs;
+    }
+
+    private static Path bodyOutline(Canvas canvas) {
+        List<Canvas.DrawOp> paths = filterOps(canvas, "path");
+        Path outline = paths.get(0).path;
+        TestSupport.assertTrue("cloud uses a cubic contour", outline.cubicCount > 0);
+        return outline;
+    }
+
     public static void main(String[] args) {
         TestSupport.resetPassed();
         BloubCloudRenderer renderer = new BloubCloudRenderer();
@@ -42,32 +57,70 @@ public class BloubCloudRendererTest {
         testSleepCurvedEyesAndNoGlyph(renderer);
         testMutedDuringSleepPrioritizesMute(renderer);
         testDisplayCacheReuseAndInvalidation();
-        testInvalidDimensionsPreserveCachedSprites();
+        testInvalidDimensionsPreserveCachedOutlines();
         testGazeAngleCacheReuseAndInvalidation();
         testActiveBlendStatesComputeMotionAndAuras();
+        testStrongAlert();
         System.out.println("BloubCloudRendererTest: all " + TestSupport.passedCount() + " assertions passed.");
+    }
+
+    private static void testStrongAlert() {
+        StrongAlertRenderer renderer = new StrongAlertRenderer();
+        Canvas first = new Canvas();
+        Canvas second = new Canvas();
+        Canvas repeated = new Canvas();
+        renderer.draw(first, 320, 206, Skin.BLOUB_CLOUD, 250L, 500L);
+        renderer.draw(second, 320, 206, Skin.BLOUB_CLOUD, 750L, 500L);
+        renderer.draw(repeated, 320, 206, Skin.BLOUB_CLOUD, 3250L, 500L);
+        TestSupport.assertTrue("both flash phases reuse the same cloud contour",
+                bodyOutline(first) == bodyOutline(second) && bodyOutline(first) == bodyOutline(repeated));
+        TestSupport.assertEquals("alert keeps the blue body", 0xFF1F87FC, filterOps(first, "path").get(0).color);
+        TestSupport.assertEquals("alert draws the two projected eyes", 2, first.concats.size());
+        TestSupport.assertTrue("the cloud turns the other way on the second flash",
+                first.rotations.get(0) > 0 && second.rotations.get(0) < 0);
+        TestSupport.assertFloatNear("skipped frames do not shift the phase",
+                first.rotations.get(0), repeated.rotations.get(0), 0.001f);
+        TestSupport.assertEquals("airborne emphasis mark with outline", 2, filterOps(first, "line").size());
+        Canvas landing = new Canvas();
+        renderer.draw(landing, 320, 206, Skin.BLOUB_CLOUD, 395L, 500L);
+        TestSupport.assertEquals("landing rays", 4, filterOps(landing, "line").size());
+        Canvas nomi = new Canvas();
+        renderer.draw(nomi, 320, 206, Skin.NOMI, 250L, 500L);
+        TestSupport.assertEquals("NOMI draws its own capsule eyes", 2, filterOps(nomi, "roundRect").size());
+        TestSupport.assertEquals("NOMI shares the emphasis mark", 2, filterOps(nomi, "line").size());
+        TestSupport.assertEquals("NOMI does not render cloud eyes", 0, nomi.concats.size());
+        Canvas small = new Canvas();
+        renderer.draw(small, 226, 54, Skin.BLOUB_CLOUD, 0L, 500L);
+        TestSupport.assertEquals("short round-screen slot still renders both eyes", 2, small.concats.size());
+        Canvas empty = new Canvas();
+        renderer.draw(empty, 226, 0, Skin.BLOUB_CLOUD, 0L, 500L);
+        TestSupport.assertEquals("no overlap when text consumes the remaining height", 0, empty.ops.size());
     }
 
     private static void testActiveStateNoMuteGlyph(BloubCloudRenderer renderer) {
         Canvas c = renderState(renderer, 1.0f, 0.0f, 0.0f);
-        List<Canvas.DrawOp> bitmaps = filterOps(c, "bitmap");
-        TestSupport.assertEquals("active draws single body sprite", 1, bitmaps.size());
-        TestSupport.assertTrue("active body sprite uses SRC_OVER (null xfermode)", bitmaps.get(0).xfermode == null);
-        TestSupport.assertEquals("active body alpha is 255", 255, bitmaps.get(0).alpha);
+        List<Canvas.DrawOp> passes = filterOps(c, "path");
+        TestSupport.assertEquals("active draws single body contour", 1, passes.size());
+        TestSupport.assertTrue("active body uses SRC_OVER (null xfermode)", passes.get(0).xfermode == null);
+        TestSupport.assertEquals("active body blue", 0xFF1F87FC, passes.get(0).color);
+        TestSupport.assertEquals("no transformed bitmaps", 0, filterOps(c, "bitmap").size());
+        TestSupport.assertEquals("active body alpha is 255", 255, passes.get(0).alpha);
         TestSupport.assertEquals("active draws no mute arc", 0, filterOps(c, "arc").size());
         TestSupport.assertEquals("active draws no mute lines", 0, filterOps(c, "line").size());
     }
 
     private static void testMidpointAdditiveBlend(BloubCloudRenderer renderer) {
         Canvas c = renderState(renderer, 1.0f, 0.50f, 0.0f);
-        List<Canvas.DrawOp> bitmaps = filterOps(c, "bitmap");
-        TestSupport.assertEquals("midpoint transition draws two sprites", 2, bitmaps.size());
-        TestSupport.assertTrue("first sprite pass uses SRC_OVER", bitmaps.get(0).xfermode == null);
-        TestSupport.assertTrue("second sprite pass uses PorterDuffXfermode",
-                bitmaps.get(1).xfermode instanceof PorterDuffXfermode);
-        TestSupport.assertTrue("second sprite pass uses PorterDuff.Mode.ADD",
-                ((PorterDuffXfermode) bitmaps.get(1).xfermode).mode == PorterDuff.Mode.ADD);
-        int sumAlpha = bitmaps.get(0).alpha + bitmaps.get(1).alpha;
+        List<Canvas.DrawOp> passes = filterOps(c, "path");
+        TestSupport.assertEquals("midpoint transition draws two passes", 2, passes.size());
+        TestSupport.assertTrue("both passes share the outline", passes.get(0).path == passes.get(1).path);
+        TestSupport.assertEquals("muted body color", 0xFF405674, passes.get(1).color);
+        TestSupport.assertTrue("first pass uses SRC_OVER", passes.get(0).xfermode == null);
+        TestSupport.assertTrue("second pass uses PorterDuffXfermode",
+                passes.get(1).xfermode instanceof PorterDuffXfermode);
+        TestSupport.assertTrue("second pass uses PorterDuff.Mode.ADD",
+                ((PorterDuffXfermode) passes.get(1).xfermode).mode == PorterDuff.Mode.ADD);
+        int sumAlpha = passes.get(0).alpha + passes.get(1).alpha;
         TestSupport.assertTrue("additive alpha sum preserves full luminance (got " + sumAlpha + ")",
                 sumAlpha >= 254 && sumAlpha <= 256);
     }
@@ -87,8 +140,9 @@ public class BloubCloudRendererTest {
 
     private static void testMutedFlatEyesAndGlyph(BloubCloudRenderer renderer) {
         Canvas c = renderState(renderer, 1.0f, 1.0f, 0.0f);
+        TestSupport.assertTrue("full mute resets additive blending", filterOps(c, "path").get(0).xfermode == null);
         // Flat horizontal mute eyes (targetBend = 0f) -> 2 roundRects for eyes + 1 roundRect for mic capsule
-        TestSupport.assertEquals("muted draws no curved eye paths", 0, filterOps(c, "path").size());
+        TestSupport.assertEquals("muted draws no curved eye paths", 0, eyeArcs(c).size());
         TestSupport.assertEquals("muted draws 2 flat capsule eyes + 1 mic capsule", 3, filterOps(c, "roundRect").size());
         TestSupport.assertEquals("muted draws 1 mic cradle arc", 1, filterOps(c, "arc").size());
         TestSupport.assertEquals("muted draws 3 mic lines (stem + cutout + slash)", 3, filterOps(c, "line").size());
@@ -97,7 +151,8 @@ public class BloubCloudRendererTest {
 
     private static void testSleepCurvedEyesAndNoGlyph(BloubCloudRenderer renderer) {
         Canvas c = renderState(renderer, 0.50f, 0.0f, 1.0f);
-        List<Canvas.DrawOp> paths = filterOps(c, "path");
+        TestSupport.assertEquals("sleep dims the body", 128, filterOps(c, "path").get(0).alpha);
+        List<Canvas.DrawOp> paths = eyeArcs(c);
         TestSupport.assertEquals("sleep draws 2 curved downward eyelid paths", 2, paths.size());
         TestSupport.assertTrue("sleep eyelids curve downward (quadCtrlY > moveY)",
                 paths.get(0).quadCtrlY > paths.get(0).moveY && paths.get(1).quadCtrlY > paths.get(1).moveY);
@@ -108,7 +163,7 @@ public class BloubCloudRendererTest {
 
     private static void testMutedDuringSleepPrioritizesMute(BloubCloudRenderer renderer) {
         Canvas c = renderState(renderer, 0.50f, 1.0f, 1.0f);
-        TestSupport.assertEquals("muted during sleep keeps flat eyes (0 curved paths)", 0, filterOps(c, "path").size());
+        TestSupport.assertEquals("muted during sleep keeps flat eyes (0 curved paths)", 0, eyeArcs(c).size());
         TestSupport.assertEquals("muted during sleep keeps mic glyph", 1, filterOps(c, "arc").size());
     }
 
@@ -144,29 +199,30 @@ public class BloubCloudRendererTest {
     private static void testDisplayCacheReuseAndInvalidation() {
         BloubCloudRenderer renderer = new BloubCloudRenderer();
 
-        // Repeated frames with identical display inputs reuse the exact same sprite Bitmap
+        // Repeated frames with identical display inputs reuse the exact same outline
         Canvas c1 = renderFull(renderer, 368, 448, false, 1.0, 0f, 0f, 0f, 0f, 1.0f, 0f, 0f, 0f, 0f, 0f);
         Canvas c2 = renderFull(renderer, 368, 448, false, 1.5, 0f, 0f, 0f, 0f, 1.0f, 0f, 0f, 0f, 0f, 0f);
-        Bitmap bmp1 = filterOps(c1, "bitmap").get(0).bitmap;
-        Bitmap bmp2 = filterOps(c2, "bitmap").get(0).bitmap;
-        TestSupport.assertTrue("same display inputs reuse cached body sprite", bmp1 == bmp2);
-        TestSupport.assertTrue("reused sprite is not recycled", !bmp1.recycled);
+        Path outline1 = bodyOutline(c1);
+        Path outline2 = bodyOutline(c2);
+        TestSupport.assertTrue("same display inputs reuse cached body outline", outline1 == outline2);
+        TestSupport.assertTrue("cached outline retains its geometry", outline1.lastMoveY < 0f);
 
-        // Changing dimensions invalidates display cache and recreates sprites
+        // Changing dimensions invalidates display cache and recreates outlines
         Canvas c3 = renderFull(renderer, 384, 384, true, 2.0, 0f, 0f, 0f, 0f, 1.0f, 0f, 0f, 0f, 0f, 0f);
-        Bitmap bmp3 = filterOps(c3, "bitmap").get(0).bitmap;
-        TestSupport.assertTrue("dimension change creates new body sprite", bmp3 != bmp1);
-        TestSupport.assertTrue("previous body sprite recycled on resize", bmp1.recycled);
+        Path outline3 = bodyOutline(c3);
+        TestSupport.assertTrue("dimension change creates new body outline", outline3 != outline1);
+        TestSupport.assertTrue("resize rescales cloud geometry", outline1.lastMoveY != outline3.lastMoveY);
 
         // Toggling isRound at identical (384, 384) invalidates display cache (round baseR < square baseR)
         Canvas c4 = renderFull(renderer, 384, 384, false, 2.5, 0f, 0f, 0f, 0f, 1.0f, 0f, 0f, 0f, 0f, 0f);
-        Bitmap bmp4 = filterOps(c4, "bitmap").get(0).bitmap;
-        TestSupport.assertTrue("isRound toggle invalidates display cache", bmp4 != bmp3);
-        TestSupport.assertTrue("previous round sprite recycled on isRound toggle", bmp3.recycled);
-        TestSupport.assertTrue("square 384 sprite is wider than round 384 sprite", bmp4.width > bmp3.width);
+        Path outline4 = bodyOutline(c4);
+        TestSupport.assertTrue("isRound toggle invalidates display cache", outline4 != outline3);
+        TestSupport.assertEquals("same cubic segments on both screens", outline3.cubicCount, outline4.cubicCount);
+        TestSupport.assertTrue("square 384 outline is larger than round 384 outline",
+                Math.abs(outline4.lastMoveY) > Math.abs(outline3.lastMoveY));
     }
 
-    private static void testInvalidDimensionsPreserveCachedSprites() {
+    private static void testInvalidDimensionsPreserveCachedOutlines() {
         // Fresh renderer receiving invalid initial dimensions (including sentinel -1, -1)
         BloubCloudRenderer fresh = new BloubCloudRenderer();
         Canvas negInit = renderFull(fresh, -1, -1, false, 0.5, 0f, 0f, 0f, 0f, 1.0f, 0f, 0f, 0f, 0f, 0f);
@@ -176,20 +232,20 @@ public class BloubCloudRendererTest {
         TestSupport.assertEquals("zero dims draw nothing", 0, zeroInit.ops.size());
         TestSupport.assertEquals("tiny dims draw nothing", 0, tinyInit.ops.size());
 
-        // Valid render afterwards initializes sprites cleanly
+        // Valid render afterwards initializes outlines cleanly
         Canvas valid1 = renderFull(fresh, 400, 400, true, 1.0, 0f, 0f, 0f, 0f, 1.0f, 0f, 0f, 0f, 0f, 0f);
-        Bitmap validBmp = filterOps(valid1, "bitmap").get(0).bitmap;
-        TestSupport.assertTrue("valid render after invalid dims creates sprite", validBmp != null && !validBmp.recycled);
+        Path validOutline = bodyOutline(valid1);
+        TestSupport.assertTrue("valid render after invalid dims creates outline", validOutline.lastMoveY < 0f);
 
-        // Transient invalid dimensions must not corrupt cached sprites
+        // Transient invalid dimensions must not corrupt cached outlines
         Canvas transientZero = renderFull(fresh, 0, 400, true, 1.1, 0f, 0f, 0f, 0f, 1.0f, 0f, 0f, 0f, 0f, 0f);
         Canvas transientTiny = renderFull(fresh, 10, 10, true, 1.2, 0f, 0f, 0f, 0f, 1.0f, 0f, 0f, 0f, 0f, 0f);
         TestSupport.assertEquals("transient zero width draws nothing", 0, transientZero.ops.size());
         TestSupport.assertEquals("transient tiny dims draw nothing", 0, transientTiny.ops.size());
 
         Canvas valid2 = renderFull(fresh, 400, 400, true, 1.3, 0f, 0f, 0f, 0f, 1.0f, 0f, 0f, 0f, 0f, 0f);
-        Bitmap validBmp2 = filterOps(valid2, "bitmap").get(0).bitmap;
-        TestSupport.assertTrue("cached sprite preserved after transient invalid dims", validBmp2 == validBmp && !validBmp2.recycled);
+        Path validOutline2 = bodyOutline(valid2);
+        TestSupport.assertTrue("cached outline preserved after transient invalid dims", validOutline2 == validOutline);
     }
 
     private static void testGazeAngleCacheReuseAndInvalidation() {
@@ -216,6 +272,18 @@ public class BloubCloudRendererTest {
         TestSupport.assertTrue("roll change updates left eye matrix", matricesDiffer(fPitch.concats.get(0), fRoll.concats.get(0)));
     }
 
+    private static void assertAuraAndBody(Canvas canvas) {
+        List<Canvas.DrawOp> paths = filterOps(canvas, "path");
+        TestSupport.assertEquals("glow, inner ring and body", 3, paths.size());
+        TestSupport.assertTrue("aura reuses the body contour",
+                paths.get(0).path == paths.get(2).path && paths.get(1).path == paths.get(2).path);
+        TestSupport.assertFloatNear("outer glow width", 6.5f, paths.get(0).strokeWidth, 0.01f);
+        TestSupport.assertFloatNear("inner ring width", 2.6f, paths.get(1).strokeWidth, 0.01f);
+        TestSupport.assertTrue("faint outer glow and brighter inner ring",
+                paths.get(0).alpha > 0 && paths.get(0).alpha < paths.get(1).alpha);
+        TestSupport.assertEquals("opaque body on top", 255, paths.get(2).alpha);
+    }
+
     private static void testActiveBlendStatesComputeMotionAndAuras() {
         BloubCloudRenderer renderer = new BloubCloudRenderer();
 
@@ -226,16 +294,16 @@ public class BloubCloudRendererTest {
         float expectedWaveDeg = (float) Math.sin(waveT * 7.5) * 6.5f;
         TestSupport.assertFloatNear("wave bodyTurnDeg matches sin(t*7.5)*6.5", expectedWaveDeg, waveCanvas.rotations.get(0), 1e-4f);
 
-        // Active audioBlend draws speaking aura + body sprite and applies attentive rotation
+        // Active audioBlend draws speaking aura + body outline and applies attentive rotation
         Canvas audioCanvas = renderFull(renderer, 400, 400, true, 1.0, 0.8f, 1.0f, 0f, 0f, 1.0f, 0f, 0f, 0f, 0f, 1.2f);
-        TestSupport.assertEquals("active audio draws aura + body sprites", 2, filterOps(audioCanvas, "bitmap").size());
+        assertAuraAndBody(audioCanvas);
         TestSupport.assertEquals("active audio rotates body", 1, audioCanvas.rotations.size());
         TestSupport.assertFloatNear("active audio bodyTurnDeg", -3.5f - 3.0f * 0.8f, audioCanvas.rotations.get(0), 1e-4f);
 
         // Disconnected waiting state (thinkFactor = 1.0) draws waiting aura and applies thinkSway turn
         double thinkT = 1.0;
         Canvas thinkCanvas = renderFull(renderer, 400, 400, true, thinkT, 0f, 0f, 0f, 0f, 0.0f, 0f, 0f, 0f, 0f, 0f);
-        TestSupport.assertEquals("disconnected think state draws waiting aura + body sprites", 2, filterOps(thinkCanvas, "bitmap").size());
+        assertAuraAndBody(thinkCanvas);
         TestSupport.assertEquals("disconnected think state rotates body", 1, thinkCanvas.rotations.size());
         float expectedThinkDeg = (float) Math.sin(thinkT * 1.15) * 5.2f;
         TestSupport.assertFloatNear("think bodyTurnDeg matches sin(t*1.15)*5.2", expectedThinkDeg, thinkCanvas.rotations.get(0), 1e-4f);

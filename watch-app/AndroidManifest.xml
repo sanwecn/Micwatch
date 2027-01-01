@@ -44,7 +44,7 @@
         </activity>
 
         <activity
-            android:name=".DoorAlertActivity"
+            android:name=".StrongAlertActivity"
             android:exported="false"
             android:launchMode="singleTop"
             android:noHistory="true"

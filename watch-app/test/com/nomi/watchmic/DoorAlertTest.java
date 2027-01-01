@@ -12,41 +12,37 @@ import static com.nomi.watchmic.TestSupport.assertTrue;
 
 public final class DoorAlertTest {
     public static void main(String[] args) throws Exception {
-        int bright = WatchPolicy.doorAlertColor(0);
-        int dim = WatchPolicy.doorAlertColor(500);
-        assertTrue("Visible distinct phases", bright != 0 && dim != 0 && bright != dim);
-        for (long t = 0; t < 4000; t += 1000) {
-            assertEquals("Bright", bright, WatchPolicy.doorAlertColor(t + 499));
-            assertEquals("Dim", dim, WatchPolicy.doorAlertColor(t + 999));
-        }
-        assertEquals("Timeout", 0, WatchPolicy.doorAlertColor(4000));
-        assertEquals("Delayed frame cannot restart alert", 0, WatchPolicy.doorAlertColor(9000));
+        assertEquals("Timeout", 4000L, WatchPolicy.STRONG_ALERT_DURATION_MS);
+        assertEquals("Eight animation beats", 8L,
+                WatchPolicy.STRONG_ALERT_DURATION_MS / WatchPolicy.STRONG_ALERT_PHASE_MS);
 
         // Anti-accidental-touch guard (600ms): ignored during guard window, allowed at/after 600ms
-        assertTrue("Stop blocked at negative elapsed", !WatchPolicy.isDoorAlertStopAllowed(-1));
-        assertTrue("Stop blocked at 0ms", !WatchPolicy.isDoorAlertStopAllowed(0));
-        assertTrue("Stop blocked at 599ms", !WatchPolicy.isDoorAlertStopAllowed(599));
-        assertTrue("Stop allowed at 600ms", WatchPolicy.isDoorAlertStopAllowed(600));
-        assertTrue("Stop allowed at 4000ms", WatchPolicy.isDoorAlertStopAllowed(4000));
+        assertTrue("Stop blocked at negative elapsed", !WatchPolicy.isStrongAlertStopAllowed(-1));
+        assertTrue("Stop blocked at 0ms", !WatchPolicy.isStrongAlertStopAllowed(0));
+        assertTrue("Stop blocked at 599ms", !WatchPolicy.isStrongAlertStopAllowed(599));
+        assertTrue("Stop allowed at 600ms", WatchPolicy.isStrongAlertStopAllowed(600));
+        assertTrue("Stop allowed at 4000ms", WatchPolicy.isStrongAlertStopAllowed(4000));
         assertEquals("ZH door alert title", "推门提醒", WatchStrings.doorAlertTitle(WatchStrings.Lang.ZH));
         assertEquals("EN door alert title", "Door alert", WatchStrings.doorAlertTitle(WatchStrings.Lang.EN));
-        assertEquals("ZH stop button", "停止提醒", WatchStrings.doorAlertStopButton(WatchStrings.Lang.ZH));
-        assertEquals("EN stop button", "Stop alert", WatchStrings.doorAlertStopButton(WatchStrings.Lang.EN));
+        assertEquals("ZH accessibility action", "停止提醒", WatchStrings.strongAlertStopButton(WatchStrings.Lang.ZH));
+        assertEquals("EN accessibility action", "Stop alert", WatchStrings.strongAlertStopButton(WatchStrings.Lang.EN));
 
         Path dir = Files.createTempDirectory("watch-alert-test");
         Context context = new Context() {
             @Override public File getExternalFilesDir(String type) { return dir.toFile(); }
         };
-        DoorAlertSound sound = new DoorAlertSound();
+        StrongAlertSound sound = new StrongAlertSound();
         Path part = dir.resolve("door-alert.audio.part");
         Path file = dir.resolve("door-alert.audio");
         try {
             Files.write(part, new byte[]{1, 2});
-            sound.play(context);
+            sound.play(context, true);
             MediaPlayer first = MediaPlayer.latest;
             assertTrue("Incomplete upload ignored", !first.custom);
             Files.move(part, file);
-            sound.play(context);
+            sound.play(context, false);
+            assertTrue("generic strong alert does not use a door recording", !MediaPlayer.latest.custom);
+            sound.play(context, true);
             MediaPlayer custom = MediaPlayer.latest;
             assertTrue("New alert replaces pending playback", first.released && custom.custom);
             first.prepared.onPrepared(first);
@@ -60,12 +56,12 @@ public final class DoorAlertTest {
             assertTrue("No system sound uses beep", fallback.released && ToneGenerator.latest.started);
             sound.stop();
             assertTrue("Dismiss releases beep", ToneGenerator.latest.released);
-            sound.play(context);
+            sound.play(context, true);
             MediaPlayer next = MediaPlayer.latest;
             next.prepared.onPrepared(next);
             next.completed.onCompletion(next);
             assertTrue("Completion releases player", next.released);
-            sound.play(context);
+            sound.play(context, true);
             MediaPlayer pending = MediaPlayer.latest;
             sound.stop();
             pending.error.onError(pending, 1, 0);

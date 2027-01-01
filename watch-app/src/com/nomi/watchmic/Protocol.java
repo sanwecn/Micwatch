@@ -46,6 +46,11 @@ public final class Protocol {
     public static final int DESK_ALERT_ERROR = 0x02;
     public static final int DESK_ALERT_INFO = 0x03;
     public static final int DESK_ALERT_DOOR = 0x04;
+    public static final int DESK_ALERT_STRONG = 0x05;
+
+    public static boolean isStrongAlert(int kind) {
+        return kind == DESK_ALERT_DOOR || kind == DESK_ALERT_STRONG;
+    }
 
     public static final byte ACOUSTIC_CMD_VERSION = 0x01;
     public static final int ACOUSTIC_CMD_PAYLOAD_LEN = 4;
@@ -252,7 +257,7 @@ public final class Protocol {
 
     /**
      * Parses a PC -> Watch TYPE_DESK_ALERT payload:
-     *   [0] version (0x01), [1] kind (1..4), [2] labelLen (0..64), [3..] UTF-8 text.
+     *   [0] version (0x01), [1] kind (1..5), [2] labelLen (0..64), [3..] UTF-8 text.
      */
     public static DeskAlertPayload parseDeskAlertPayload(byte[] data, int offset, int len) {
         if (data == null || offset < 0 || len < DESK_ALERT_HEADER_LEN || offset + len > data.length) {
@@ -262,7 +267,7 @@ public final class Protocol {
             return null;
         }
         int kind = data[offset + 1] & 0xFF;
-        if (kind < DESK_ALERT_SUCCESS || kind > DESK_ALERT_DOOR) {
+        if (kind < DESK_ALERT_SUCCESS || kind > DESK_ALERT_STRONG) {
             return null;
         }
         int labelLen = data[offset + 2] & 0xFF;

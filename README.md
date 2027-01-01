@@ -58,11 +58,42 @@
 - **虚拟声卡 VB-Cable（必需）**：下载并安装免费的 [VB-Cable](https://vb-audio.com/Cable/)（解压后以管理员身份运行 `VBCABLE_Setup_x64.exe`），用于将手表拾音安全路由为系统虚拟麦克风 **`CABLE Output (VB-Audio Virtual Cable)`**。未安装时，`NomiWatchMic.exe` 会自动暂停扬声器输出以防止啸叫，并在主窗口顶部提供一键下载与重新检测引导。
 - **Android Platform-Tools / `adb.exe`** 用于 USB 有线直连、USB 自动同步密钥、安装手表 APK 以及上传或重置推门提示音乐。可安装 [Android Platform-Tools](https://developer.android.com/tools/releases/platform-tools) 或执行 `winget install Google.PlatformTools`。使用 Wi-Fi 配对码或蓝牙连接本身无需 ADB。
 
+### 通用强提醒
+
+同步更新双端后，在电脑托盘的 **手表实验室 → 测试强提醒** 可预览。脚本和命令行都能发送自定义文字，无需开启气压计推门哨兵。
+
+```powershell
+.\scripts\watch-alert.ps1 strong "会议还有五分钟"
+.\pc-companion-native\dist\NomiWatchMic.exe --alert strong "构建需要确认"
+```
+
+强提醒使用当前皮肤的全屏动画、双振和系统提示音，消息显示在屏幕底部。提醒持续 4 秒，前 600 毫秒防误触，之后轻触屏幕任意位置即可停止。普通的 `success`、`error`、`info` 仍使用轻量提醒。手表界面未绑定服务时，强提醒会回退到系统通知和振动。
+
+#### Codex 任务完成提醒（可选）
+
+Windows 用户可以把 [watch_completion.py](scripts/watch_completion.py) 复制到自己的固定目录，例如 `C:\Micwatch\hooks`。将下面的 `Stop` 处理程序合并到用户目录下的 `.codex\hooks.json`，按实际安装位置替换 Python、脚本和电脑端 EXE 的绝对路径。保留已有钩子和 `config.toml` 中的 `notify`。
+
+```json
+{
+  "hooks": {
+    "Stop": [{
+      "hooks": [{
+        "type": "command",
+        "command": "C:\\Python312\\python.exe -I -B \"C:\\Micwatch\\hooks\\watch_completion.py\" Codex \"C:\\Micwatch\\NomiWatchMic.exe\"",
+        "timeout": 5
+      }]
+    }]
+  }
+}
+```
+
+在 Codex 的 `/hooks` 中核对并信任这条命令。电脑端运行且手表已连接时，每轮正常结束会显示「Codex 任务完成」。脚本不转发对话内容，只在脚本目录保存最近一次成功发送的标识摘要，用于过滤重复事件。要停用提醒，在 `/hooks` 中禁用这一项即可。
+
 ### 推门提醒与自定义音乐
 
 1. 更新手表 APK 和 Windows 客户端，保持两端连接。右键 Windows 托盘图标，进入 **手表实验室 → 气压计推门哨兵**。手表需配有气压计，并开启应用内的传感器。
 2. 如需自定义音乐，请用 USB 底座连接手表并授权调试，在同一菜单选择 **上传推门提示音乐 (USB)**。支持 MP3、M4A、AAC、WAV、OGG、FLAC，单个文件最大 20 MiB。建议使用开头就有声音的短片段。上传后音乐保存在手表上，切换到无线连接仍可播放。选择 **恢复默认推门提示音 (USB)** 可移除自定义文件。
-3. 点击 **测试推门哨兵 (模拟演练)** 即可试听，不会触发电脑的媒体按键或老板键。手表会振动两次，橙黄全屏每秒闪一次，播放音乐最多 4 秒。轻触屏幕可提前停止。
+3. 点击 **测试推门哨兵 (模拟演练)** 即可试听，不会触发电脑的媒体按键或老板键。推门提醒复用强提醒动画，显示气压差并优先播放已上传的推门提示音。轻触屏幕可提前停止。
 
 提醒使用手表的媒体音量。未上传文件或手表无法解码时使用系统提示音。手表会请求亮屏，锁屏显示受系统限制。气压变化也可能来自关门或气流，可在菜单中调整灵敏度。
 

@@ -1,0 +1,128 @@
+package com.nomi.watchmic;
+
+import android.app.Activity;
+import android.content.Intent;
+import android.graphics.Canvas;
+import android.graphics.Typeface;
+import android.os.Build;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.os.SystemClock;
+import android.text.TextUtils;
+import android.view.Gravity;
+import android.view.View;
+import android.view.WindowManager;
+import android.widget.LinearLayout;
+import android.widget.TextView;
+
+/** Short, dismissible alert. The bridge and the face's window flags stay untouched. */
+public final class StrongAlertActivity extends Activity {
+    static final String EXTRA_KIND = "com.nomi.watchmic.extra.ALERT_KIND";
+    static final String EXTRA_SKIN = "com.nomi.watchmic.extra.SKIN";
+    static final int DETAIL_MAX_LINES = 2;
+
+    private final Handler handler = new Handler(Looper.getMainLooper());
+    private final StrongAlertSound sound = new StrongAlertSound();
+    private LinearLayout panel;
+    private Skin skin;
+    private View animation;
+    private TextView detail;
+    private long startedAt;
+
+    @Override
+    @SuppressWarnings("deprecation") // API 26 predates manifest turnScreenOn/showWhenLocked.
+    protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+        if (Build.VERSION.SDK_INT < 27) {
+            getWindow().addFlags(WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON
+                    | WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED);
+        }
+        panel = new LinearLayout(this);
+        panel.setKeepScreenOn(true);
+        panel.setOrientation(LinearLayout.VERTICAL);
+        panel.setOnClickListener(v -> {
+            if (WatchPolicy.isStrongAlertStopAllowed(SystemClock.elapsedRealtime() - startedAt)) {
+                dismiss();
+            }
+        });
+
+        // Let the face reach the edges. Only the caption needs a text-safe inset.
+        boolean round = getResources().getConfiguration().isScreenRound();
+        animation = new View(this) {
+            private final StrongAlertRenderer renderer = new StrongAlertRenderer();
+
+            @Override
+            protected void onDraw(Canvas canvas) {
+                long elapsed = SystemClock.elapsedRealtime() - startedAt;
+                renderer.draw(canvas, getWidth(), getHeight(), skin,
+                        Math.min(elapsed, WatchPolicy.STRONG_ALERT_DURATION_MS), WatchPolicy.STRONG_ALERT_PHASE_MS);
+                if (!isFinishing() && elapsed < WatchPolicy.STRONG_ALERT_DURATION_MS) {
+                    postInvalidateDelayed(16L);
+                }
+            }
+        };
+        panel.addView(animation, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
+
+        detail = new TextView(this);
+        detail.setTextColor(0xfff6fbff);
+        detail.setTextSize(14);
+        detail.setTypeface(Typeface.DEFAULT_BOLD);
+        detail.setGravity(Gravity.CENTER);
+        detail.setIncludeFontPadding(false);
+        detail.setMaxLines(DETAIL_MAX_LINES);
+        detail.setEllipsize(TextUtils.TruncateAt.END);
+        int gap = Math.round(6f * getResources().getDisplayMetrics().density);
+        panel.setOnApplyWindowInsetsListener((v, insets) -> {
+            android.util.DisplayMetrics screen = getResources().getDisplayMetrics();
+            int[] pad = WatchOverlayView.computeSafePadding(
+                    screen.widthPixels, screen.heightPixels, round, insets.getSystemWindowInsetBottom(), gap, 0, gap);
+            detail.setPadding(pad[0], 0, pad[2], pad[3]);
+            return insets;
+        });
+        panel.addView(detail, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+        setContentView(panel);
+        showAlert(getIntent());
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        showAlert(intent);
+    }
+
+    private void showAlert(Intent intent) {
+        handler.removeCallbacksAndMessages(null);
+        int kind = intent.getIntExtra(EXTRA_KIND, Protocol.DESK_ALERT_STRONG);
+        skin = Skin.fromId(intent.getStringExtra(EXTRA_SKIN));
+        String title = WatchStrings.deskAlertNotifTitle(kind);
+        String text = intent.getStringExtra(Intent.EXTRA_TEXT);
+        String caption = TextUtils.isEmpty(text) ? title : text;
+        detail.setText(caption);
+        // Keep the action discoverable to screen readers without a visible button.
+        panel.setContentDescription((title.equals(caption) ? title : title + " " + caption)
+                + " " + WatchStrings.strongAlertStopButton());
+        detail.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        panel.setEnabled(false);
+        startedAt = SystemClock.elapsedRealtime();
+        animation.invalidate();
+        handler.postDelayed(() -> panel.setEnabled(true), WatchPolicy.STRONG_ALERT_TOUCH_GUARD_MS);
+        handler.postDelayed(this::dismiss, WatchPolicy.STRONG_ALERT_DURATION_MS);
+        sound.play(this, kind == Protocol.DESK_ALERT_DOOR);
+    }
+
+    private void dismiss() {
+        handler.removeCallbacksAndMessages(null);
+        sound.stop();
+        if (!isFinishing()) finish();
+    }
+
+    @Override
+    protected void onStop() {
+        dismiss();
+        super.onStop();
+    }
+}

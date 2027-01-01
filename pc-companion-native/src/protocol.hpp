@@ -49,6 +49,7 @@ constexpr uint8_t DESK_ALERT_SUCCESS = 0x01;
 constexpr uint8_t DESK_ALERT_ERROR = 0x02;
 constexpr uint8_t DESK_ALERT_INFO = 0x03;
 constexpr uint8_t DESK_ALERT_DOOR = 0x04;
+constexpr uint8_t DESK_ALERT_STRONG = 0x05;
 
 constexpr uint8_t ACOUSTIC_CMD_VERSION = 0x01;
 constexpr size_t ACOUSTIC_CMD_PAYLOAD_LEN = 4;
@@ -541,7 +542,7 @@ inline size_t encodeDeskAlertPayload(uint8_t kind, const std::string& utf8Label,
     if (!dst || dstCap < DESK_ALERT_HEADER_LEN) {
         return 0;
     }
-    if (kind < DESK_ALERT_SUCCESS || kind > DESK_ALERT_DOOR) {
+    if (kind < DESK_ALERT_SUCCESS || kind > DESK_ALERT_STRONG) {
         kind = DESK_ALERT_INFO;
     }
     // Sanitize control chars and truncate safely on UTF-8 character boundary <= DESK_ALERT_MAX_LABEL_BYTES

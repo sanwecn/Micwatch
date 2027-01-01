@@ -99,6 +99,8 @@ inline const char* deskAlertKindToAscii(uint8_t kind) {
         return "error";
     case DESK_ALERT_DOOR:
         return "door";
+    case DESK_ALERT_STRONG:
+        return "strong";
     case DESK_ALERT_INFO:
     default:
         return "info";
@@ -127,6 +129,10 @@ inline bool parseDeskAlertKindAscii(const std::string& raw, uint8_t& outKind) {
     }
     if (s == "door" || s == "warn" || s == "warning" || s == "alert" || s == "4") {
         outKind = DESK_ALERT_DOOR;
+        return true;
+    }
+    if (s == "strong" || s == "5") {
+        outKind = DESK_ALERT_STRONG;
         return true;
     }
     return false;
@@ -194,7 +200,7 @@ inline bool parseDeskAlertPipeLine(const std::string& rawLine, DeskAlertRequest&
 
 /**
  * Parses CLI arguments for one-shot alert delivery:
- *   --alert <success|error|info|door> [label...]
+ *   --alert <success|error|info|door|strong> [label...]
  *   --alert <label...>  (defaults kind to info)
  */
 inline bool parseDeskAlertCliArgs(const std::vector<std::wstring>& args, DeskAlertRequest& out) {

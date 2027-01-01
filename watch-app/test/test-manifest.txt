@@ -17,7 +17,7 @@ src/com/nomi/watchmic/WifiCrypto.java
 src/com/nomi/watchmic/WifiKeyStore.java
 src/com/nomi/watchmic/PresenceLightDetector.java
 src/com/nomi/watchmic/BarometerDoorDetector.java
-src/com/nomi/watchmic/DoorAlertSound.java
+src/com/nomi/watchmic/StrongAlertSound.java
 src/com/nomi/watchmic/AudioBridgeService.java
 
 [service_tests]
@@ -44,6 +44,7 @@ DesktopCaptureRecoveryTest
 WifiDuplexRecoveryTest
 
 [ui_sources]
+src/com/nomi/watchmic/StrongAlertRenderer.java
 src/com/nomi/watchmic/WatchStrings.java
 src/com/nomi/watchmic/Mode.java
 src/com/nomi/watchmic/Skin.java

@@ -13,12 +13,16 @@ import java.io.FileInputStream;
 import java.io.IOException;
 
 /** Owned by the alert window. All player operations and callbacks run on its main looper. */
-final class DoorAlertSound {
+final class StrongAlertSound {
     private MediaPlayer player;
     private ToneGenerator beep;
 
-    void play(Context context) {
+    void play(Context context, boolean useDoorSound) {
         stop();
+        if (!useDoorSound) {
+            prepare(context, null);
+            return;
+        }
         try {
             File dir = context.getExternalFilesDir(null);
             if (dir != null) {
@@ -29,7 +33,7 @@ final class DoorAlertSound {
                 }
             }
         } catch (RuntimeException e) {
-            Log.w("DoorAlert", "Custom sound unavailable: " + e);
+            Log.w("StrongAlert", "Custom sound unavailable: " + e);
         }
         prepare(context, null);
     }
@@ -71,7 +75,7 @@ final class DoorAlertSound {
     private void fallback(Context context, File failedFile) {
         stop();
         if (failedFile != null) {
-            Log.w("DoorAlert", "Cannot play uploaded audio, using system notification");
+            Log.w("StrongAlert", "Cannot play uploaded audio, using system notification");
             prepare(context, null);
             return;
         }
@@ -79,7 +83,7 @@ final class DoorAlertSound {
             beep = new ToneGenerator(AudioManager.STREAM_MUSIC, 85);
             beep.startTone(ToneGenerator.TONE_PROP_BEEP2);
         } catch (RuntimeException e) {
-            Log.w("DoorAlert", "No sound available: " + e);
+            Log.w("StrongAlert", "No sound available: " + e);
         }
     }
 
