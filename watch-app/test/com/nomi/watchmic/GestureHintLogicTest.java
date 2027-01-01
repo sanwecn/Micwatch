@@ -15,6 +15,8 @@ public class GestureHintLogicTest {
         testOnboardingHintAfterWaveHello();
         testLongPressRingAndLabelThresholds();
         testFadeVisibilityReturnsToZero();
+        testWifiDuplexDowngradedPredicateBoundaries();
+        testWifiDuplexTransitionBannerResolution();
         System.out.println("GestureHintLogicTest: all " + TestSupport.passedCount() + " assertions passed.");
     }
 
@@ -126,5 +128,63 @@ public class GestureHintLogicTest {
                 NomiFaceView.computeFadeVisibility(expire, start, expire, 220f, 450f), 1e-5f);
         TestSupport.assertFloatNear("past expiry stays 0", 0f,
                 NomiFaceView.computeFadeVisibility(expire + 500L, start, expire, 220f, 450f), 1e-5f);
+    }
+
+    private static void testWifiDuplexDowngradedPredicateBoundaries() {
+        // Only Mode.WIFI && connected && !wifiDuplexActive returns true
+        TestSupport.assertEquals("WIFI connected downgraded -> true", true,
+                NomiFaceView.isEffectiveWifiDuplexDowngraded(Mode.WIFI, true, false));
+        TestSupport.assertEquals("WIFI connected duplex active -> false", false,
+                NomiFaceView.isEffectiveWifiDuplexDowngraded(Mode.WIFI, true, true));
+        TestSupport.assertEquals("WIFI disconnected downgraded -> false", false,
+                NomiFaceView.isEffectiveWifiDuplexDowngraded(Mode.WIFI, false, false));
+        TestSupport.assertEquals("WIFI disconnected duplex active -> false", false,
+                NomiFaceView.isEffectiveWifiDuplexDowngraded(Mode.WIFI, false, true));
+
+        for (Mode nonWifi : new Mode[]{Mode.NONE, Mode.USB, Mode.WIFI_MIC, Mode.BLUETOOTH, null}) {
+            TestSupport.assertEquals("non-WIFI connected !duplex -> false (" + nonWifi + ")", false,
+                    NomiFaceView.isEffectiveWifiDuplexDowngraded(nonWifi, true, false));
+            TestSupport.assertEquals("non-WIFI connected duplex -> false (" + nonWifi + ")", false,
+                    NomiFaceView.isEffectiveWifiDuplexDowngraded(nonWifi, true, true));
+            TestSupport.assertEquals("non-WIFI disconnected !duplex -> false (" + nonWifi + ")", false,
+                    NomiFaceView.isEffectiveWifiDuplexDowngraded(nonWifi, false, false));
+        }
+    }
+
+    private static void testWifiDuplexTransitionBannerResolution() {
+        WatchStrings.setActiveLangForTest(WatchStrings.Lang.ZH);
+        try {
+            TestSupport.assertEquals("ZH WIFI true->false shows downgraded banner",
+                    WatchStrings.wifiDuplexDowngradedBanner(WatchStrings.Lang.ZH),
+                    NomiFaceView.resolveWifiDuplexTransitionBanner(Mode.WIFI, true, false, true));
+            TestSupport.assertEquals("ZH WIFI false->true connected shows restored banner",
+                    WatchStrings.wifiDuplexRestoredBanner(WatchStrings.Lang.ZH),
+                    NomiFaceView.resolveWifiDuplexTransitionBanner(Mode.WIFI, false, true, true));
+            TestSupport.assertEquals("WIFI false->true disconnected suppresses restored banner",
+                    null,
+                    NomiFaceView.resolveWifiDuplexTransitionBanner(Mode.WIFI, false, true, false));
+            TestSupport.assertEquals("WIFI duplicate false->false suppresses banner",
+                    null,
+                    NomiFaceView.resolveWifiDuplexTransitionBanner(Mode.WIFI, false, false, true));
+            TestSupport.assertEquals("WIFI duplicate true->true suppresses banner",
+                    null,
+                    NomiFaceView.resolveWifiDuplexTransitionBanner(Mode.WIFI, true, true, true));
+            TestSupport.assertEquals("WIFI_MIC transition suppresses banner",
+                    null,
+                    NomiFaceView.resolveWifiDuplexTransitionBanner(Mode.WIFI_MIC, true, false, true));
+            TestSupport.assertEquals("USB transition suppresses banner",
+                    null,
+                    NomiFaceView.resolveWifiDuplexTransitionBanner(Mode.USB, false, true, true));
+
+            WatchStrings.setActiveLangForTest(WatchStrings.Lang.EN);
+            TestSupport.assertEquals("EN WIFI true->false shows downgraded banner",
+                    WatchStrings.wifiDuplexDowngradedBanner(WatchStrings.Lang.EN),
+                    NomiFaceView.resolveWifiDuplexTransitionBanner(Mode.WIFI, true, false, true));
+            TestSupport.assertEquals("EN WIFI false->true connected shows restored banner",
+                    WatchStrings.wifiDuplexRestoredBanner(WatchStrings.Lang.EN),
+                    NomiFaceView.resolveWifiDuplexTransitionBanner(Mode.WIFI, false, true, true));
+        } finally {
+            WatchStrings.setActiveLangForTest(WatchStrings.Lang.ZH);
+        }
     }
 }

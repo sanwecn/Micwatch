@@ -133,6 +133,7 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
     private final FittedText cachedIpText = new FittedText();
     private final FittedText cachedGestureHintText = new FittedText();
     private final FittedText cachedEchoText = new FittedText();
+    private final FittedText cachedDowngradeText = new FittedText();
 
     private final Path tempPath = new Path();
     private final Path wavePath = new Path();
@@ -697,8 +698,61 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
         return WatchStrings.echoSuppressedLabel();
     }
 
+    static String getWifiDuplexDowngradedBadgeLabel() {
+        return WatchStrings.wifiDuplexDowngradedBadgeLabel();
+    }
+
     static boolean isEffectiveEchoSuppressed(boolean connected, boolean muted, boolean echoSuppressed) {
         return connected && !muted && echoSuppressed;
+    }
+
+    static boolean isEffectiveWifiDuplexDowngraded(Mode mode, boolean connected, boolean wifiDuplexActive) {
+        return mode == Mode.WIFI && connected && !wifiDuplexActive;
+    }
+
+    static String resolveWifiDuplexTransitionBanner(
+            Mode activeMode, boolean previousDuplexActive, boolean duplexActive, boolean connected) {
+        if (activeMode != Mode.WIFI || previousDuplexActive == duplexActive) {
+            return null;
+        }
+        if (!duplexActive) {
+            return WatchStrings.wifiDuplexDowngradedBanner();
+        }
+        return connected ? WatchStrings.wifiDuplexRestoredBanner() : null;
+    }
+
+    static float computeBottomPillMaxWidthPx(
+            int w,
+            int h,
+            boolean roundScreen,
+            int chinInsetPx,
+            float squareBottomMarginPx,
+            float textEdgeMarginPx,
+            float badgeTextSize) {
+        if (w <= 0 || h <= 0) return 0f;
+        float pillH = Math.max(26f, badgeTextSize * 1.95f);
+        float safeBottomY = computeBottomTextBaselineY(
+                w, h, roundScreen, chinInsetPx, squareBottomMarginPx, badgeTextSize);
+        float pillCy = Math.max(h * 0.73f, safeBottomY - pillH * 0.30f);
+        float chordAvailW = computeSafeLineWidthPx(
+                w, h, roundScreen, pillCy - pillH * 0.5f, pillCy + pillH * 0.5f, 0f, textEdgeMarginPx);
+        return Math.max(0f, Math.min(w * 0.76f, chordAvailW));
+    }
+
+    static float computeBottomPillMaxTextWidthPx(
+            int w,
+            int h,
+            boolean roundScreen,
+            int chinInsetPx,
+            float squareBottomMarginPx,
+            float textEdgeMarginPx,
+            float badgeTextSize) {
+        float maxPillW = computeBottomPillMaxWidthPx(
+                w, h, roundScreen, chinInsetPx, squareBottomMarginPx, textEdgeMarginPx, badgeTextSize);
+        float pillH = Math.max(26f, badgeTextSize * 1.95f);
+        float pillHorizPad = pillH * 0.45f;
+        float capTextW = roundScreen ? (w * 0.64f) : (w * 0.78f);
+        return Math.max(0f, Math.min(capTextW, maxPillW - pillHorizPad * 2f));
     }
 
     static boolean shouldTriggerSingleTapHint(
@@ -1642,6 +1696,38 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
                 float textBaseline = pillCy + fittedEcho.baselineCenterOffsetPx;
                 echoTextPaint.setAlpha(Math.round(echoVis * 235f));
                 canvas.drawText(fittedEcho.fittedText, pillCx, textBaseline, echoTextPaint);
+            } else if (isEffectiveWifiDuplexDowngraded(mode, connected, wifiDuplexActive) && connectBlend > 0.05f) {
+                float downgradeVis = connectBlend;
+                String badgeText = getWifiDuplexDowngradedBadgeLabel();
+                float badgeTextSize = Math.min(gestureHintTextSizePx, h * 0.068f);
+                float maxPillW = computeBottomPillMaxWidthPx(
+                        w, h, roundScreen, chinInsetPx, squareBottomMarginPx, textEdgeMarginPx, badgeTextSize);
+                float maxTextWidth = computeBottomPillMaxTextWidthPx(
+                        w, h, roundScreen, chinInsetPx, squareBottomMarginPx, textEdgeMarginPx, badgeTextSize);
+                FittedText fittedBadge = fitScaledSingleLineText(
+                        echoTextPaint, badgeText, badgeTextSize, maxTextWidth,
+                        tempFontMetrics, metricsVersion, cachedDowngradeText);
+                float fittedBadgeSize = fittedBadge.fittedSizePx;
+                float textW = fittedBadge.fittedWidthPx;
+                float pillH = Math.max(26f, fittedBadgeSize * 1.95f);
+                float pillW = Math.min(maxPillW, Math.max(Math.min(maxPillW, pillH * 2.2f), textW + pillH * 0.9f));
+                float safeBottomY = computeBottomTextBaselineY(
+                        w, h, roundScreen, chinInsetPx, squareBottomMarginPx, fittedBadgeSize);
+                float pillCx = w * 0.5f;
+                float pillCy = Math.max(h * 0.73f, safeBottomY - pillH * 0.30f);
+                tempRect.set(pillCx - pillW * 0.5f, pillCy - pillH * 0.5f,
+                        pillCx + pillW * 0.5f, pillCy + pillH * 0.5f);
+
+                echoPillFillPaint.setAlpha(Math.round(downgradeVis * 200f));
+                canvas.drawRoundRect(tempRect, pillH * 0.5f, pillH * 0.5f, echoPillFillPaint);
+
+                echoPillStrokePaint.setAlpha(Math.round(downgradeVis * 180f));
+                canvas.drawRoundRect(tempRect, pillH * 0.5f, pillH * 0.5f, echoPillStrokePaint);
+
+                echoTextPaint.setTextSize(fittedBadgeSize);
+                float textBaseline = pillCy + fittedBadge.baselineCenterOffsetPx;
+                echoTextPaint.setAlpha(Math.round(downgradeVis * 225f));
+                canvas.drawText(fittedBadge.fittedText, pillCx, textBaseline, echoTextPaint);
             } else if (connectBlend < 0.98f) {
                 if (Float.isNaN(breatheWave)) {
                     breatheWave = (float) Math.sin(tSec * 1.75);
