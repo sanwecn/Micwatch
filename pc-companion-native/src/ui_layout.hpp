@@ -838,12 +838,40 @@ inline void applyPendingWifiPairingOverlay(EngineStatus& st, ModePref mode,
     }
 }
 
+enum class LocalMonitorUiState : uint8_t {
+    Off = 0,
+    Suppressed = 1,
+    OpenFailed = 2,
+    Playing = 3,
+    PausedWatchSpeakerOnly = 4,
+};
+
+inline LocalMonitorUiState classifyLocalMonitorUiState(bool active, bool suppressed, bool playing,
+                                                       const std::wstring& errorCode) {
+    if (!active) {
+        return LocalMonitorUiState::Off;
+    }
+    if (errorCode == L"WASAPI_MONITOR_OPEN_FAIL") {
+        return LocalMonitorUiState::OpenFailed;
+    }
+    if (suppressed) {
+        return LocalMonitorUiState::Suppressed;
+    }
+    if (playing) {
+        return LocalMonitorUiState::Playing;
+    }
+    return LocalMonitorUiState::PausedWatchSpeakerOnly;
+}
+
 struct StatusCopyInput {
     bool paused = false;
     bool usbConnected = false;
     bool wifiConnected = false;
     bool wifiDuplexActive = false;
     bool localMonitorActive = false;
+    bool localMonitorSuppressed = false;
+    bool localMonitorPlaying = false;
+    std::wstring errorCode;
     bool btConnected = false;
     bool wifiPaired = false;
     ModePref mode = ModePref::Auto;
@@ -895,8 +923,15 @@ inline void populatePlainStatusCopy(const StatusCopyInput& in, EngineStatus& st,
         st.duplexActive = in.wifiDuplexActive;
         st.transport = tr(in.wifiDuplexActive ? StrId::StatusWifiDuplex : StrId::StatusWifiMicOnly, lang);
         if (in.wifiDuplexActive) {
-            st.detail = tr(
-                in.localMonitorActive ? StrId::StatusWifiDuplexMonitorPaused : StrId::StatusWifiDuplexConnected, lang);
+            const LocalMonitorUiState monState = classifyLocalMonitorUiState(
+                in.localMonitorActive, in.localMonitorSuppressed, in.localMonitorPlaying, in.errorCode);
+            if (monState == LocalMonitorUiState::Playing) {
+                st.detail = tr(StrId::StatusWifiDuplexMonitorPaused, lang);
+            } else if (monState != LocalMonitorUiState::Off) {
+                st.detail = tr(StrId::StatusWifiDuplexWatchSpeakerPaused, lang);
+            } else {
+                st.detail = tr(StrId::StatusWifiDuplexConnected, lang);
+            }
         } else {
             st.detail = tr(StrId::StatusWifiMicConnected, lang);
         }
@@ -1163,11 +1198,16 @@ inline StatusFooterDisplay resolveStatusFooter(const EngineStatus& st, const std
         }
         return {StatusFooterTone::Warning, st.wifiError};
     }
-    if (st.localMonitorActive && st.localMonitorSuppressed) {
+    const LocalMonitorUiState monState = classifyLocalMonitorUiState(st.localMonitorActive, st.localMonitorSuppressed,
+                                                                     st.localMonitorPlaying, st.errorCode);
+    if (monState == LocalMonitorUiState::Suppressed) {
         return {StatusFooterTone::Warning, tr(StrId::FooterMonitorSuppressed, lang)};
     }
-    if (st.connected && st.duplexActive && st.localMonitorActive) {
+    if (st.connected && st.duplexActive && monState == LocalMonitorUiState::Playing) {
         return {StatusFooterTone::Warning, tr(StrId::FooterMonitorPausesWatchSpeaker, lang)};
+    }
+    if (st.connected && st.duplexActive && monState == LocalMonitorUiState::PausedWatchSpeakerOnly) {
+        return {StatusFooterTone::Warning, tr(StrId::FooterWatchSpeakerPaused, lang)};
     }
     if (st.outputPaused) {
         return {StatusFooterTone::Warning, tr(StrId::FooterOutputPaused, lang)};

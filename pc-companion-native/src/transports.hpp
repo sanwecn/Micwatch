@@ -1358,6 +1358,7 @@ public:
         st.outputPaused = audio_.isOutputPaused();
         st.localMonitorActive = localMonitorEnabled_.load(std::memory_order_acquire);
         st.localMonitorSuppressed = audio_.isMonitorSuppressed();
+        st.localMonitorPlaying = st.localMonitorActive && !st.localMonitorSuppressed && audio_.isMonitorPlaying();
         st.battery = battery_.load();
         st.muted = muted_.load();
         st.micLevel = micLevel_.load();
@@ -1394,6 +1395,8 @@ public:
         in.wifiConnected = isWifiTransport(ownedTransport);
         in.wifiDuplexActive = (ownedTransport == ActiveTransport::WifiDuplex);
         in.localMonitorActive = st.localMonitorActive;
+        in.localMonitorSuppressed = st.localMonitorSuppressed;
+        in.localMonitorPlaying = st.localMonitorPlaying;
         in.btConnected = (ownedTransport == ActiveTransport::Bluetooth);
         in.hasPairedBtDevice = btPairedDevicesFound_.load(std::memory_order_acquire);
         in.wifiPaired = st.wifiPaired;
@@ -1439,8 +1442,9 @@ public:
             }
         }
 
-        populatePlainStatusCopy(in, st);
         diag_.getActiveError(st.errorCode, st.errorSummary);
+        in.errorCode = st.errorCode;
+        populatePlainStatusCopy(in, st);
         return st;
     }
 
