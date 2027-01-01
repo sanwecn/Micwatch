@@ -37,6 +37,12 @@ jobs:
           set -euo pipefail
           python3 scripts/check_version_sync.py
 
+      - name: Verify protocol parity
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/check_protocol_parity.py
+
       - name: Validate release tag and signing secrets
         id: validate
         shell: bash
