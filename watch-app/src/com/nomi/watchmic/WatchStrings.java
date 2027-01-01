@@ -711,9 +711,6 @@ public final class WatchStrings {
     }
 
     public static String deskAlertNotifTitle(int kind, Lang lang) {
-        if (kind == Protocol.DESK_ALERT_STRONG) {
-            return isZh(lang) ? "强提醒" : "Important alert";
-        }
         if (kind == Protocol.DESK_ALERT_DOOR) {
             return doorAlertTitle(lang);
         }
@@ -723,7 +720,7 @@ public final class WatchStrings {
         if (kind == Protocol.DESK_ALERT_ERROR) {
             return isZh(lang) ? "异常提醒" : "Error Alert";
         }
-        return isZh(lang) ? "桌面提醒" : "Desk Alert";
+        return isZh(lang) ? "提醒" : "Alert";
     }
 
     public static String doorAlertTitle() {

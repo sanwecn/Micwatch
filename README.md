@@ -56,18 +56,20 @@
 
 ### 首次运行前置条件（Windows）
 - **虚拟声卡 VB-Cable（必需）**：下载并安装免费的 [VB-Cable](https://vb-audio.com/Cable/)（解压后以管理员身份运行 `VBCABLE_Setup_x64.exe`），用于将手表拾音安全路由为系统虚拟麦克风 **`CABLE Output (VB-Audio Virtual Cable)`**。未安装时，`NomiWatchMic.exe` 会自动暂停扬声器输出以防止啸叫，并在主窗口顶部提供一键下载与重新检测引导。
-- **Android Platform-Tools / `adb.exe`** 用于 USB 有线直连、USB 自动同步密钥、安装手表 APK 以及上传或重置推门提示音乐。可安装 [Android Platform-Tools](https://developer.android.com/tools/releases/platform-tools) 或执行 `winget install Google.PlatformTools`。使用 Wi-Fi 配对码或蓝牙连接本身无需 ADB。
+- **Android Platform-Tools / `adb.exe`** 用于 USB 有线直连、USB 自动同步密钥、安装手表 APK 以及上传或重置提醒音。可安装 [Android Platform-Tools](https://developer.android.com/tools/releases/platform-tools) 或执行 `winget install Google.PlatformTools`。使用 Wi-Fi 配对码或蓝牙连接本身无需 ADB。
 
-### 通用强提醒
+### 手表提醒
 
-同步更新双端后，在电脑托盘的 **手表实验室 → 测试强提醒** 可预览。脚本和命令行都能发送自定义文字，无需开启气压计推门哨兵。
+在电脑托盘的 **手表实验室 → 测试提醒** 可预览。推门哨兵、Codex、声学 EQ 校准结果和自定义消息共用同一套提醒。发送自定义消息无需开启推门哨兵。
 
 ```powershell
-.\scripts\watch-alert.ps1 strong "会议还有五分钟"
-.\pc-companion-native\dist\NomiWatchMic.exe --alert strong "构建需要确认"
+.\scripts\watch-alert.ps1 "会议还有五分钟"
+.\pc-companion-native\dist\NomiWatchMic.exe --alert "构建需要确认"
 ```
 
-强提醒使用当前皮肤的全屏动画、双振和系统提示音，消息显示在屏幕底部。提醒持续 4 秒，前 600 毫秒防误触，之后轻触屏幕任意位置即可停止。普通的 `success`、`error`、`info` 仍使用轻量提醒。手表界面未绑定服务时，强提醒会回退到系统通知和振动。
+提醒使用当前皮肤的全屏动画和双振，消息显示在屏幕底部。云朵皮肤的弹跳、追逐和美漫冲击动作每三次随机各播放一次，相邻两次不重复。提醒持续 4 秒，前 600 毫秒防误触，之后轻触屏幕任意位置即可停止。手表会请求亮屏，锁屏显示受系统限制。手表界面未绑定服务时，使用系统通知和双振。旧脚本的 `success`、`error`、`info`、`door` 和 `strong` 前缀仍可使用，均触发同一提醒。
+
+如需自定义提醒音，请用 USB 底座连接手表并授权调试，在 **手表实验室 → 上传提醒音 (USB)** 选择文件。支持 MP3、M4A、AAC、WAV、OGG、FLAC，最大 20 MiB。声音使用手表的媒体音量，切换到无线连接后仍可播放。之前上传的推门提示音自动沿用。选择 **恢复默认提醒音 (USB)** 可移除自定义文件。未上传或播放失败时使用系统提示音。
 
 #### Codex 任务完成提醒（可选）
 
@@ -89,13 +91,12 @@ Windows 用户可以把 [watch_completion.py](scripts/watch_completion.py) 复�
 
 在 Codex 的 `/hooks` 中核对并信任这条命令。电脑端运行且手表已连接时，每轮正常结束会显示「Codex 任务完成」。脚本不转发对话内容，只在脚本目录保存最近一次成功发送的标识摘要，用于过滤重复事件。要停用提醒，在 `/hooks` 中禁用这一项即可。
 
-### 推门提醒与自定义音乐
+### 气压计推门哨兵
 
 1. 更新手表 APK 和 Windows 客户端，保持两端连接。右键 Windows 托盘图标，进入 **手表实验室 → 气压计推门哨兵**。手表需配有气压计，并开启应用内的传感器。
-2. 如需自定义音乐，请用 USB 底座连接手表并授权调试，在同一菜单选择 **上传推门提示音乐 (USB)**。支持 MP3、M4A、AAC、WAV、OGG、FLAC，单个文件最大 20 MiB。建议使用开头就有声音的短片段。上传后音乐保存在手表上，切换到无线连接仍可播放。选择 **恢复默认推门提示音 (USB)** 可移除自定义文件。
-3. 点击 **测试推门哨兵 (模拟演练)** 即可试听，不会触发电脑的媒体按键或老板键。推门提醒复用强提醒动画，显示气压差并优先播放已上传的推门提示音。轻触屏幕可提前停止。
+2. 点击 **测试推门哨兵 (模拟演练)** 可模拟气压变化，手表会显示气压差，不会触发电脑的媒体按键或老板键。
 
-提醒使用手表的媒体音量。未上传文件或手表无法解码时使用系统提示音。手表会请求亮屏，锁屏显示受系统限制。气压变化也可能来自关门或气流，可在菜单中调整灵敏度。
+气压变化也可能来自关门或气流，可在菜单中调整灵敏度。
 
 ---
 

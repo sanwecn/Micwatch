@@ -206,7 +206,7 @@ public class AudioBridgeNotificationTest {
             TestSupport.assertEquals("Background door alert should trigger vibration", 1, service.vibrator.getVibrateCount());
             TestSupport.assertTrue("Door vibration should be waveform", service.vibrator.getLastEffect().isWaveform);
 
-            // Success, Error, and Info background alerts use localized titles and matching vibration patterns
+            // Legacy source labels keep useful localized titles and share the public vibration.
             byte[] successPayload = encodeDeskAlert(Protocol.DESK_ALERT_SUCCESS, "Build OK");
             service.handleDeskAlertPayload(successPayload, 0, successPayload.length);
             TestSupport.assertEquals("Success alert title should match ZH",
@@ -224,20 +224,21 @@ public class AudioBridgeNotificationTest {
             TestSupport.assertEquals("Background info alert should post notification",
                     4, service.notificationManager.getNotifyCount());
             TestSupport.assertEquals("Info alert title should match ZH",
-                    "桌面提醒", String.valueOf(service.notificationManager.getLastNotification().contentTitle));
+                    "提醒", String.valueOf(service.notificationManager.getLastNotification().contentTitle));
             TestSupport.assertEquals("Info alert should vibrate", 4, service.vibrator.getVibrateCount());
-            TestSupport.assertTrue("Info vibration should be one-shot", !service.vibrator.getLastEffect().isWaveform);
+            TestSupport.assertTrue("Legacy info uses the shared double vibration",
+                    java.util.Arrays.equals(new long[]{0, 55, 45, 55}, service.vibrator.getLastEffect().timings));
 
             byte[] strongPayload = encodeDeskAlert(Protocol.DESK_ALERT_STRONG, "Meeting");
             service.handleDeskAlertPayload(strongPayload, 0, strongPayload.length);
             Notification strongNotif = service.notificationManager.getLastNotification();
-            TestSupport.assertEquals("generic strong alert title", "强提醒", String.valueOf(strongNotif.contentTitle));
+            TestSupport.assertEquals("generic alert title", "提醒", String.valueOf(strongNotif.contentTitle));
             TestSupport.assertEquals("generic strong alert detail", "Meeting", String.valueOf(strongNotif.contentText));
             TestSupport.assertTrue("strong alert uses waveform", service.vibrator.getLastEffect().isWaveform);
             TestSupport.assertTrue("unrecognized kind rejected", Protocol.parseDeskAlertPayload(
                     new byte[]{1, 6, 0}, 0, 3) == null);
 
-            // 3. Foreground visible (callback != null && callbackUiVisible == true):
+            // 3. While bound,
             //    forward to onDeskAlert once without posting duplicate background notification/vibration
             service.notificationManager.clear();
             service.vibrator.clear();
@@ -257,7 +258,7 @@ public class AudioBridgeNotificationTest {
                 public void onMuteChanged(boolean muted) {
                     cbMuteCount.incrementAndGet();
                 }
-            }, true);
+            });
             byte[] okPayload = encodeDeskAlert(Protocol.DESK_ALERT_SUCCESS, "Tests passed");
             service.handleDeskAlertPayload(okPayload, 0, okPayload.length);
             TestSupport.assertEquals("Foreground callback should be invoked once", 1, cbAlertCount.get());
@@ -270,10 +271,8 @@ public class AudioBridgeNotificationTest {
             TestSupport.assertEquals("Foreground alert must not interrupt active mic mode",
                     Mode.USB, service.getCurrentMode());
 
-            // 4. Stopped but still bound (MainActivity.onStop keeps callback bound, callbackUiVisible == false):
-            //    must post background notification + vibrate once, must NOT call onDeskAlert,
-            //    and must keep other service callbacks working normally.
-            service.setCallbackUiVisible(false);
+            // 4. The activity stays bound while the full-screen alert is covering it.
+            //    Replacements must use the same callback regardless of the legacy kind.
             service.notificationManager.clear();
             service.vibrator.clear();
             cbAlertCount.set(0);
@@ -281,16 +280,16 @@ public class AudioBridgeNotificationTest {
 
             byte[] stoppedPayload = encodeDeskAlert(Protocol.DESK_ALERT_SUCCESS, "Background build done");
             service.handleDeskAlertPayload(stoppedPayload, 0, stoppedPayload.length);
-            TestSupport.assertEquals("Stopped-but-bound must not invoke invisible onDeskAlert",
-                    0, cbAlertCount.get());
-            TestSupport.assertEquals("Stopped-but-bound must post 1 background notification",
-                    1, service.notificationManager.getNotifyCount());
-            TestSupport.assertEquals("Stopped-but-bound notification must use ALERT_CHANNEL_ID",
-                    AudioBridgeService.ALERT_CHANNEL_ID, service.notificationManager.getLastNotification().channelId);
-            TestSupport.assertEquals("Stopped-but-bound notification body should match label",
-                    "Background build done", String.valueOf(service.notificationManager.getLastNotification().contentText));
-            TestSupport.assertEquals("Stopped-but-bound must vibrate once",
-                    1, service.vibrator.getVibrateCount());
+            TestSupport.assertEquals("Bound legacy success must update the alert once", 1, cbAlertCount.get());
+            TestSupport.assertEquals("Bound alert label", "Background build done", cbLabel.get());
+            TestSupport.assertEquals("No duplicate system notification", 0, service.notificationManager.getNotifyCount());
+            TestSupport.assertEquals("No duplicate vibration", 0, service.vibrator.getVibrateCount());
+            service.handleDeskAlertPayload(errorPayload, 0, errorPayload.length);
+            service.handleDeskAlertPayload(infoPayload, 0, infoPayload.length);
+            TestSupport.assertEquals("Legacy error and info each update once", 3, cbAlertCount.get());
+            TestSupport.assertEquals("Last replacement wins", "Build finished", cbLabel.get());
+            TestSupport.assertEquals("No duplicate system notification", 0, service.notificationManager.getNotifyCount());
+            TestSupport.assertEquals("No duplicate vibration", 0, service.vibrator.getVibrateCount());
             TestSupport.assertEquals("Stopped-but-bound alert must not interrupt active mic mode",
                     Mode.USB, service.getCurrentMode());
 
@@ -300,9 +299,7 @@ public class AudioBridgeNotificationTest {
             TestSupport.assertEquals("Other service callbacks (onMuteChanged) must still fire while stopped-but-bound",
                     1, cbMuteCount.get());
 
-            // 4b. Stopped-but-bound DESK_ALERT_DOOR keeps the dedicated bound callback path
-            //     (so MainActivity launches StrongAlertActivity with screen-on, flash, and custom sound)
-            //     without posting duplicate background notification or service vibration.
+            // 4b. Door events use the same callback.
             service.notificationManager.clear();
             service.vibrator.clear();
             cbAlertCount.set(0);
@@ -324,10 +321,7 @@ public class AudioBridgeNotificationTest {
             TestSupport.assertEquals("Stopped-but-bound door alert must not interrupt active mic mode",
                     Mode.USB, service.getCurrentMode());
 
-            // 4c. Consecutive door alerts: first alert launches StrongAlertActivity (pausing MainActivity ->
-            //     callbackUiVisible == false), second alert must still reach onDeskAlert to refresh via onNewIntent
-            //     with zero duplicate background notifications or service vibrations.
-            service.setCallbackUiVisible(true);
+            // 4c. Consecutive door alerts update the same window.
             service.notificationManager.clear();
             service.vibrator.clear();
             cbAlertCount.set(0);
@@ -339,8 +333,6 @@ public class AudioBridgeNotificationTest {
             TestSupport.assertEquals("First door alert must invoke onDeskAlert once", 1, cbAlertCount.get());
             TestSupport.assertEquals("First door alert label must match", "DOOR #1 -6.5Pa", cbLabel.get());
 
-            // Simulate StrongAlertActivity coming to front and MainActivity.onPause() setting callbackUiVisible=false
-            service.setCallbackUiVisible(false);
             byte[] secondDoorPayload = encodeDeskAlert(Protocol.DESK_ALERT_DOOR, "DOOR #2 -8.2Pa");
             service.handleDeskAlertPayload(secondDoorPayload, 0, secondDoorPayload.length);
             TestSupport.assertEquals("Second consecutive door alert while paused must still invoke onDeskAlert",
@@ -361,21 +353,20 @@ public class AudioBridgeNotificationTest {
             TestSupport.assertEquals("no duplicate notification", 0, service.notificationManager.getNotifyCount());
             TestSupport.assertEquals("mic stays active", Mode.USB, service.getCurrentMode());
 
-            // Returning to foreground restores direct onDeskAlert delivery for normal alerts without background notification
-            service.setCallbackUiVisible(true);
+            // An older client can also replace a full-screen alert.
             service.notificationManager.clear();
             service.vibrator.clear();
             cbAlertCount.set(0);
             service.handleDeskAlertPayload(okPayload, 0, okPayload.length);
-            TestSupport.assertEquals("Resumed foreground callback should receive alert again", 1, cbAlertCount.get());
-            TestSupport.assertEquals("Resumed foreground alert must not post background notification",
+            TestSupport.assertEquals("Legacy replacement callback should receive alert again", 1, cbAlertCount.get());
+            TestSupport.assertEquals("Legacy replacement alert must not post background notification",
                     0, service.notificationManager.getNotifyCount());
-            TestSupport.assertEquals("Resumed foreground alert must not duplicate service vibration",
+            TestSupport.assertEquals("Legacy replacement alert must not duplicate service vibration",
                     0, service.vibrator.getVibrateCount());
 
             // 5. Notification failure (NotificationManager.notify throws RuntimeException):
             //    exception must be isolated, vibration must still run, and active mic capture must stay alive.
-            service.setCallbackUiVisible(false);
+            service.setCallback(null);
             service.notificationManager.clear();
             service.vibrator.clear();
             service.notificationManager.notifyException = new SecurityException("POST_NOTIFICATIONS denied");

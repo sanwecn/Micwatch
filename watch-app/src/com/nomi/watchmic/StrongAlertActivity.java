@@ -21,11 +21,14 @@ public final class StrongAlertActivity extends Activity {
     static final String EXTRA_KIND = "com.nomi.watchmic.extra.ALERT_KIND";
     static final String EXTRA_SKIN = "com.nomi.watchmic.extra.SKIN";
     static final int DETAIL_MAX_LINES = 2;
+    // A fresh activity may be created for every alert. Keep the shuffle across windows.
+    private static final StrongAlertRenderer.Shuffle EFFECTS = new StrongAlertRenderer.Shuffle();
 
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final StrongAlertSound sound = new StrongAlertSound();
     private LinearLayout panel;
     private Skin skin;
+    private StrongAlertRenderer.Effect effect;
     private View animation;
     private TextView detail;
     private long startedAt;
@@ -55,7 +58,7 @@ public final class StrongAlertActivity extends Activity {
             @Override
             protected void onDraw(Canvas canvas) {
                 long elapsed = SystemClock.elapsedRealtime() - startedAt;
-                renderer.draw(canvas, getWidth(), getHeight(), skin,
+                renderer.draw(canvas, getWidth(), getHeight(), skin, effect,
                         Math.min(elapsed, WatchPolicy.STRONG_ALERT_DURATION_MS), WatchPolicy.STRONG_ALERT_PHASE_MS);
                 if (!isFinishing() && elapsed < WatchPolicy.STRONG_ALERT_DURATION_MS) {
                     postInvalidateDelayed(16L);
@@ -98,6 +101,7 @@ public final class StrongAlertActivity extends Activity {
         handler.removeCallbacksAndMessages(null);
         int kind = intent.getIntExtra(EXTRA_KIND, Protocol.DESK_ALERT_STRONG);
         skin = Skin.fromId(intent.getStringExtra(EXTRA_SKIN));
+        effect = skin == Skin.BLOUB_CLOUD ? EFFECTS.next() : StrongAlertRenderer.Effect.BOUNCE;
         String title = WatchStrings.deskAlertNotifTitle(kind);
         String text = intent.getStringExtra(Intent.EXTRA_TEXT);
         String caption = TextUtils.isEmpty(text) ? title : text;
@@ -111,7 +115,7 @@ public final class StrongAlertActivity extends Activity {
         animation.invalidate();
         handler.postDelayed(() -> panel.setEnabled(true), WatchPolicy.STRONG_ALERT_TOUCH_GUARD_MS);
         handler.postDelayed(this::dismiss, WatchPolicy.STRONG_ALERT_DURATION_MS);
-        sound.play(this, kind == Protocol.DESK_ALERT_DOOR);
+        sound.play(this);
     }
 
     private void dismiss() {

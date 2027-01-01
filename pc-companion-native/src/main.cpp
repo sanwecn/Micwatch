@@ -155,7 +155,6 @@ enum ControlIds : int {
     ID_TRAY_LAB_DOOR_DRY_RUN = 220,
     ID_TRAY_LAB_DOOR_UPLOAD = 221,
     ID_TRAY_LAB_DOOR_RESET = 222,
-    ID_TRAY_LAB_TEST_STRONG_ALERT = 223
 };
 
 template <size_t N> void copyWideTrunc(wchar_t (&dst)[N], const wchar_t* src) {
@@ -5486,9 +5485,6 @@ void showTrayMenu(AppState& app) {
                 MF_STRING |
                     (app.config.doorSentinelSensitivity == nomi::DoorSentinelSensitivity::High ? MF_CHECKED : 0),
                 ID_TRAY_LAB_DOOR_SENS_HIGH, nomi::tr(nomi::StrId::TrayLabDoorSensHigh));
-    const UINT musicFlags = MF_STRING | (app.doorMusicBusy ? MF_GRAYED : MF_ENABLED);
-    AppendMenuW(labMenu, musicFlags, ID_TRAY_LAB_DOOR_UPLOAD, nomi::tr(nomi::StrId::TrayLabDoorUpload));
-    AppendMenuW(labMenu, musicFlags, ID_TRAY_LAB_DOOR_RESET, nomi::tr(nomi::StrId::TrayLabDoorReset));
     AppendMenuW(labMenu, MF_STRING, ID_TRAY_LAB_DOOR_DRY_RUN, nomi::tr(nomi::StrId::TrayLabDoorDryRun));
     AppendMenuW(labMenu, MF_SEPARATOR, 0, nullptr);
     const bool canCalibrateRoomEq =
@@ -5498,10 +5494,11 @@ void showTrayMenu(AppState& app) {
     AppendMenuW(labMenu, MF_STRING | (canCalibrateRoomEq ? MF_ENABLED : MF_GRAYED), ID_TRAY_LAB_ROOM_CAL,
                 nomi::tr(nomi::StrId::TrayLabRoomEqCalibrate));
     AppendMenuW(labMenu, MF_SEPARATOR, 0, nullptr);
+    const UINT musicFlags = MF_STRING | (app.doorMusicBusy ? MF_GRAYED : MF_ENABLED);
+    AppendMenuW(labMenu, musicFlags, ID_TRAY_LAB_DOOR_UPLOAD, nomi::tr(nomi::StrId::TrayLabDoorUpload));
+    AppendMenuW(labMenu, musicFlags, ID_TRAY_LAB_DOOR_RESET, nomi::tr(nomi::StrId::TrayLabDoorReset));
     AppendMenuW(labMenu, MF_STRING | (connected ? MF_ENABLED : MF_GRAYED), ID_TRAY_LAB_TEST_ALERT,
-                nomi::tr(nomi::StrId::TrayLabTestDeskAlert));
-    AppendMenuW(labMenu, MF_STRING | (connected ? MF_ENABLED : MF_GRAYED), ID_TRAY_LAB_TEST_STRONG_ALERT,
-                nomi::tr(nomi::StrId::TrayLabTestStrongAlert));
+                nomi::tr(nomi::StrId::TrayLabTestAlert));
     AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(labMenu), nomi::tr(nomi::StrId::TrayMenuLab));
 
     HMENU langMenu = CreatePopupMenu();
@@ -6564,7 +6561,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             wchar_t body[160]{};
             swprintf_s(body, nomi::tr(nomi::StrId::BalloonDoorDryRunBodyFmt), deltaStr.c_str());
             showTrayWarningBalloon(*app, nomi::tr(nomi::StrId::BalloonDoorDryRunTitle), body);
-            app->engine.sendDeskAlert(nomi::DESK_ALERT_DOOR, nomi::formatDoorWatchBannerUtf8(simEv, true));
+            app->engine.sendWatchAlert(nomi::formatDoorWatchBannerUtf8(simEv, true));
             break;
         }
 
@@ -6624,11 +6621,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             break;
 
         case ID_TRAY_LAB_TEST_ALERT:
-            app->engine.sendDeskAlert(nomi::DESK_ALERT_SUCCESS, nomi::trUtf8(nomi::StrId::WatchAlertTestOk));
-            break;
-
-        case ID_TRAY_LAB_TEST_STRONG_ALERT:
-            app->engine.sendDeskAlert(nomi::DESK_ALERT_STRONG, nomi::trUtf8(nomi::StrId::WatchAlertTestOk));
+            app->engine.sendWatchAlert(nomi::trUtf8(nomi::StrId::WatchAlertTestOk));
             break;
 
         case ID_TRAY_EXIT:
@@ -6732,7 +6725,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     wchar_t body[160]{};
                     swprintf_s(body, nomi::tr(nomi::StrId::BalloonDoorBodyFmt), deltaStr.c_str());
                     showTrayWarningBalloon(*app, nomi::tr(nomi::StrId::BalloonDoorTitle), body);
-                    app->engine.sendDeskAlert(nomi::DESK_ALERT_DOOR, nomi::formatDoorWatchBannerUtf8(*ev));
+                    app->engine.sendWatchAlert(nomi::formatDoorWatchBannerUtf8(*ev));
                 }
             }
             delete ev;
@@ -6744,7 +6737,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         auto* req = reinterpret_cast<nomi::DeskAlertRequest*>(lParam);
         if (req) {
             if (app && !app->quitting) {
-                app->engine.sendDeskAlert(req->kind, req->utf8Label);
+                app->engine.sendWatchAlert(req->utf8Label);
                 app->engine.diagnosticsPtr()->record(nomi::DiagSeverity::Info, L"ALERT", L"DESK_ALERT",
                                                      L"kind=" + std::to_wstring(req->kind) + L" len=" +
                                                          std::to_wstring(req->utf8Label.size()));
@@ -6776,8 +6769,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     applyAdaptiveLayout(*app, true);
                     syncUiFromStatus(*app, false);
                     invalidateSensorPanelArea(*app);
-                    app->engine.sendDeskAlert(nomi::DESK_ALERT_SUCCESS,
-                                              nomi::trUtf8(nomi::StrId::WatchAlertEqCalibrated));
+                    app->engine.sendWatchAlert(nomi::trUtf8(nomi::StrId::WatchAlertEqCalibrated));
                 } else {
                     const nomi::RoomCalibrationFailure fail = (res->failure != nomi::RoomCalibrationFailure::None)
                                                                   ? res->failure
@@ -6793,8 +6785,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     syncUiFromStatus(*app, false);
                     invalidateSensorPanelArea(*app);
                     if (fail != nomi::RoomCalibrationFailure::Canceled) {
-                        app->engine.sendDeskAlert(nomi::DESK_ALERT_ERROR,
-                                                  nomi::trUtf8(nomi::StrId::WatchAlertEqFailed));
+                        app->engine.sendWatchAlert(nomi::trUtf8(nomi::StrId::WatchAlertEqFailed));
                     }
                 }
             }

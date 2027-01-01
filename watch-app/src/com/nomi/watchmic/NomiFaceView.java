@@ -167,7 +167,6 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
     private volatile boolean hudShowBar = false;
     private volatile long hudStartTime = 0L;
     private volatile long hudExpireTime = 0L;
-    private volatile long deskAlertUntilMs;
 
     // Contextual bottom gesture hint (single-tap or one-time onboarding after wave-hello)
     private volatile long gestureHintStartTime = 0L;
@@ -855,45 +854,6 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
         wakeUp();
     }
 
-    public void triggerDeskAlert(int kind, String label) {
-        long now = SystemClock.uptimeMillis();
-        String display = (label != null) ? label.trim() : "";
-        if (display.isEmpty()) {
-            display = (kind == Protocol.DESK_ALERT_ERROR) ? "ERROR"
-                    : (kind == Protocol.DESK_ALERT_DOOR ? "DOOR" : "ALERT");
-        }
-        this.hudLabel = display;
-        this.hudShowBar = false;
-        this.hudStartTime = now;
-        this.hudExpireTime = now + 3600L;
-
-        if (kind == Protocol.DESK_ALERT_SUCCESS) {
-            this.waveHelloEndMs = now + WAVE_HELLO_DURATION_MS;
-            this.activeExpr = EXPR_HAPPY;
-            this.exprStartMs = now;
-            this.nextExprMs = now + 7500L;
-            this.eyeSquashVel = 3.2f;
-        } else if (kind == Protocol.DESK_ALERT_ERROR) {
-            this.activeExpr = EXPR_CURIOUS;
-            this.exprStartMs = now;
-            this.nextExprMs = now + 7500L;
-            this.eyeSquashVel = -2.4f;
-        } else if (kind == Protocol.DESK_ALERT_DOOR) {
-            this.activeExpr = EXPR_CURIOUS;
-            this.exprStartMs = now;
-            this.nextExprMs = now + 7500L;
-            this.eyeSquashVel = 3.6f;
-        } else {
-            this.activeExpr = EXPR_WINK;
-            this.exprStartMs = now;
-            this.nextExprMs = now + 6500L;
-            this.eyeSquashVel = 2.2f;
-        }
-        this.exprDurationMs = 3600L;
-        this.deskAlertUntilMs = now + exprDurationMs;
-        wakeUp();
-    }
-
     public void scheduleOnboardingGestureHint(long durationMs) {
         if (durationMs <= 0L) return;
         this.pendingOnboardingHintMs = durationMs;
@@ -1259,12 +1219,11 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
         sleepBlend = approach(sleepBlend, shouldSleep ? 1f : 0f, dt, shouldSleep ? 1.1f : 6.5f);
 
         // Idle micro-expression scheduler (only in calm connected idle)
-        boolean deskAlertActive = now < deskAlertUntilMs && hudExpireTime == deskAlertUntilMs;
-        boolean canExpress = deskAlertActive || (connected && !muted && !effectiveEcho && !isAudioActive && !isWaving
-                && !shouldSleep && now > hudExpireTime);
+        boolean canExpress = connected && !muted && !effectiveEcho && !isAudioActive && !isWaving
+                && !shouldSleep && now > hudExpireTime;
         if (!canExpress) {
             activeExpr = EXPR_NONE;
-        } else if (!deskAlertActive && activeExpr == EXPR_NONE && now >= nextExprMs) {
+        } else if (activeExpr == EXPR_NONE && now >= nextExprMs) {
             // Cycle cleanly through NIO NOMI's signature micro-expressions
             int[] pool = new int[]{EXPR_HAPPY, EXPR_CURIOUS, EXPR_WINK, EXPR_YAWN};
             activeExpr = pool[exprCounter % pool.length];
