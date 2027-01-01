@@ -4548,7 +4548,7 @@ public class AudioBridgeService extends Service {
         Protocol.DeskAlertPayload alert = Protocol.parseDeskAlertPayload(data, offset, len);
         if (alert == null) return;
         BridgeCallback cb = callback;
-        if (cb != null && callbackUiVisible) {
+        if (cb != null && (callbackUiVisible || alert.kind == Protocol.DESK_ALERT_DOOR)) {
             cb.onDeskAlert(alert.kind, alert.label);
             return;
         }

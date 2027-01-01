@@ -291,10 +291,65 @@ public class AudioBridgeNotificationTest {
             TestSupport.assertEquals("Other service callbacks (onMuteChanged) must still fire while stopped-but-bound",
                     1, cbMuteCount.get());
 
-            // Returning to foreground restores direct onDeskAlert delivery without background notification
+            // 4b. Stopped-but-bound DESK_ALERT_DOOR keeps the dedicated bound callback path
+            //     (so MainActivity launches DoorAlertActivity with screen-on, flash, and custom sound)
+            //     without posting duplicate background notification or service vibration.
+            service.notificationManager.clear();
+            service.vibrator.clear();
+            cbAlertCount.set(0);
+            cbKind.set(-1);
+            cbLabel.set(null);
+
+            byte[] bgDoorPayload = encodeDeskAlert(Protocol.DESK_ALERT_DOOR, "DOOR -7.1Pa");
+            service.handleDeskAlertPayload(bgDoorPayload, 0, bgDoorPayload.length);
+            TestSupport.assertEquals("Stopped-but-bound door alert must invoke bound onDeskAlert",
+                    1, cbAlertCount.get());
+            TestSupport.assertEquals("Stopped-but-bound door alert kind must be DESK_ALERT_DOOR",
+                    Protocol.DESK_ALERT_DOOR, cbKind.get());
+            TestSupport.assertEquals("Stopped-but-bound door alert label must match",
+                    "DOOR -7.1Pa", cbLabel.get());
+            TestSupport.assertEquals("Stopped-but-bound door alert must not post duplicate background notification",
+                    0, service.notificationManager.getNotifyCount());
+            TestSupport.assertEquals("Stopped-but-bound door alert must not duplicate service vibration",
+                    0, service.vibrator.getVibrateCount());
+            TestSupport.assertEquals("Stopped-but-bound door alert must not interrupt active mic mode",
+                    Mode.USB, service.getCurrentMode());
+
+            // 4c. Consecutive door alerts: first alert launches DoorAlertActivity (pausing MainActivity ->
+            //     callbackUiVisible == false), second alert must still reach onDeskAlert to refresh via onNewIntent
+            //     with zero duplicate background notifications or service vibrations.
             service.setCallbackUiVisible(true);
             service.notificationManager.clear();
             service.vibrator.clear();
+            cbAlertCount.set(0);
+            cbKind.set(-1);
+            cbLabel.set(null);
+
+            byte[] firstDoorPayload = encodeDeskAlert(Protocol.DESK_ALERT_DOOR, "DOOR #1 -6.5Pa");
+            service.handleDeskAlertPayload(firstDoorPayload, 0, firstDoorPayload.length);
+            TestSupport.assertEquals("First door alert must invoke onDeskAlert once", 1, cbAlertCount.get());
+            TestSupport.assertEquals("First door alert label must match", "DOOR #1 -6.5Pa", cbLabel.get());
+
+            // Simulate DoorAlertActivity coming to front and MainActivity.onPause() setting callbackUiVisible=false
+            service.setCallbackUiVisible(false);
+            byte[] secondDoorPayload = encodeDeskAlert(Protocol.DESK_ALERT_DOOR, "DOOR #2 -8.2Pa");
+            service.handleDeskAlertPayload(secondDoorPayload, 0, secondDoorPayload.length);
+            TestSupport.assertEquals("Second consecutive door alert while paused must still invoke onDeskAlert",
+                    2, cbAlertCount.get());
+            TestSupport.assertEquals("Second consecutive door alert kind must be DESK_ALERT_DOOR",
+                    Protocol.DESK_ALERT_DOOR, cbKind.get());
+            TestSupport.assertEquals("Second consecutive door alert label must update for onNewIntent",
+                    "DOOR #2 -8.2Pa", cbLabel.get());
+            TestSupport.assertEquals("Consecutive door alerts must not post duplicate background notifications",
+                    0, service.notificationManager.getNotifyCount());
+            TestSupport.assertEquals("Consecutive door alerts must not duplicate service vibrations",
+                    0, service.vibrator.getVibrateCount());
+
+            // Returning to foreground restores direct onDeskAlert delivery for normal alerts without background notification
+            service.setCallbackUiVisible(true);
+            service.notificationManager.clear();
+            service.vibrator.clear();
+            cbAlertCount.set(0);
             service.handleDeskAlertPayload(okPayload, 0, okPayload.length);
             TestSupport.assertEquals("Resumed foreground callback should receive alert again", 1, cbAlertCount.get());
             TestSupport.assertEquals("Resumed foreground alert must not post background notification",
