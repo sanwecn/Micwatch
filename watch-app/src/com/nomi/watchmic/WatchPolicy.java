@@ -1,5 +1,7 @@
 package com.nomi.watchmic;
 
+import java.util.concurrent.atomic.AtomicBoolean;
+
 /**
  * Pure JVM-testable policy helpers for MainActivity startup, USB auto-switch gating,
  * keep-screen-on creation decision, and saved preference parsing.
@@ -172,5 +174,138 @@ final class WatchPolicy {
 
     static float parseSavedMicGain(float savedGain) {
         return AudioBridgeService.clampMicGain(savedGain);
+    }
+
+    enum MicPermissionDenialAction {
+        RETRY_PROMPT,
+        OPEN_SETTINGS
+    }
+
+    /**
+     * Resolves the recovery action after RECORD_AUDIO is denied:
+     * when Android allows showing rationale (first-time/non-permanent denial), offer a direct
+     * re-request prompt; when permanently denied, guide the user to app settings.
+     */
+    static MicPermissionDenialAction resolveMicPermissionDenialAction(boolean shouldShowRationale) {
+        return shouldShowRationale
+                ? MicPermissionDenialAction.RETRY_PROMPT
+                : MicPermissionDenialAction.OPEN_SETTINGS;
+    }
+
+    /**
+     * Resolves which Wi-Fi mode should be resumed after one-tap re-pairing from a key mismatch.
+     */
+    static Mode resolveWifiRepairTargetMode(Mode activeMode) {
+        return (activeMode == Mode.WIFI_MIC) ? Mode.WIFI_MIC : Mode.WIFI;
+    }
+
+    /**
+     * Tracks the pending Wi-Fi mode and active async submission across non-destructive
+     * pairing / re-pairing flows. Existing pairing credentials remain untouched until a
+     * non-canceled valid 6-digit code is committed.
+     */
+    static final class WifiRepairFlow {
+        static final class PairingSubmission {
+            private final Mode targetMode;
+            private final AtomicBoolean canceled = new AtomicBoolean(false);
+
+            PairingSubmission(Mode targetMode) {
+                this.targetMode = targetMode;
+            }
+
+            void cancel() {
+                canceled.set(true);
+            }
+
+            boolean isCanceled() {
+                return canceled.get();
+            }
+
+            Mode getTargetMode() {
+                return targetMode;
+            }
+        }
+
+        private Mode pendingTargetMode = Mode.NONE;
+        private PairingSubmission activeSubmission = null;
+
+        synchronized Mode beginForMode(Mode requestedMode) {
+            pendingTargetMode = resolveWifiRepairTargetMode(requestedMode);
+            return pendingTargetMode;
+        }
+
+        synchronized Mode getPendingTargetMode() {
+            return pendingTargetMode;
+        }
+
+        synchronized boolean isSubmissionInFlight() {
+            return activeSubmission != null && !activeSubmission.isCanceled();
+        }
+
+        synchronized PairingSubmission beginSubmission(Mode fallbackTarget) {
+            if (isSubmissionInFlight()) {
+                return null;
+            }
+            Mode target = (pendingTargetMode != Mode.NONE)
+                    ? pendingTargetMode
+                    : resolveWifiRepairTargetMode(fallbackTarget);
+            activeSubmission = new PairingSubmission(target);
+            return activeSubmission;
+        }
+
+        synchronized void clear() {
+            pendingTargetMode = Mode.NONE;
+            if (activeSubmission != null) {
+                activeSubmission.cancel();
+                activeSubmission = null;
+            }
+        }
+
+        synchronized void onSubmissionRejected(PairingSubmission submission) {
+            if (submission != null && submission == activeSubmission) {
+                activeSubmission = null;
+            }
+        }
+
+        synchronized boolean shouldShowSubmissionError(PairingSubmission submission,
+                                                       boolean pairedOk,
+                                                       boolean pairingUiVisible) {
+            return submission != null
+                    && submission == activeSubmission
+                    && !submission.isCanceled()
+                    && !pairedOk
+                    && pairingUiVisible;
+        }
+
+        synchronized Mode completeSubmission(PairingSubmission submission,
+                                             boolean pairedOk,
+                                             boolean pairingUiVisible) {
+            if (submission == null || submission != activeSubmission || submission.isCanceled()) {
+                return Mode.NONE;
+            }
+            activeSubmission = null;
+            return onSubmissionCompleted(pairedOk, pairingUiVisible, submission.getTargetMode());
+        }
+
+        synchronized Mode onSubmissionCompleted(boolean pairedOk, boolean pairingUiVisible, Mode fallbackTarget) {
+            if (!pairedOk || !pairingUiVisible) {
+                return Mode.NONE;
+            }
+            Mode enterTarget = (pendingTargetMode != Mode.NONE)
+                    ? pendingTargetMode
+                    : resolveWifiRepairTargetMode(fallbackTarget);
+            pendingTargetMode = Mode.NONE;
+            return enterTarget;
+        }
+
+        synchronized Mode consumeOnPairingChanged(boolean paired, boolean pairingUiVisible) {
+            if (!paired || !pairingUiVisible || pendingTargetMode == Mode.NONE) {
+                return Mode.NONE;
+            }
+            Mode target = pendingTargetMode;
+            pendingTargetMode = Mode.NONE;
+            activeSubmission = null;
+            return target;
+        }
     }
 }

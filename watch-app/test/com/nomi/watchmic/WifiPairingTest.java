@@ -1,14 +1,22 @@
 package com.nomi.watchmic;
 
+import android.media.AudioRecord;
+
 import java.io.IOException;
 import java.net.DatagramPacket;
 import java.net.DatagramSocket;
 import java.net.Inet4Address;
 import java.net.InetAddress;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
@@ -26,6 +34,8 @@ public class WifiPairingTest {
         testSinglePassSnapshotPrecedenceAndBroadcastDeduplication();
         testWifiStartupAndFirstDiscoveryTickSingleSnapshotAndPacketReuse();
         testSnapshotCacheTtlExpiryAndSendFailureInvalidation();
+        testNonDestructiveWifiRepairCancelInvalidAndRestoreMode();
+        testCancelInFlightWifiRepairPreservesFingerprintPersistenceAndReconnect();
         System.out.println("WifiPairingTest: all " + TestSupport.passedCount() + " assertions passed.");
     }
 
@@ -247,6 +257,279 @@ public class WifiPairingTest {
         } finally {
             sock.close();
             service.onDestroy();
+        }
+    }
+
+    private static void testNonDestructiveWifiRepairCancelInvalidAndRestoreMode() {
+        AudioBridgeService service = new AudioBridgeService();
+        ServiceTestSupport.wireServiceHandles(service);
+        WatchPolicy.WifiRepairFlow flow = new WatchPolicy.WifiRepairFlow();
+        try {
+            // Establish initial Wi-Fi pairing with code "123456"
+            TestSupport.assertTrue("initial pairing code succeeds", service.setWifiPairingCode("123456"));
+            TestSupport.assertTrue("service reports paired after initial code", service.isWifiPaired());
+            String origFp = service.getWifiKeyIdHex();
+            TestSupport.assertTrue("initial fingerprint is 8-char non-empty hex",
+                    origFp != null && origFp.length() == 8);
+
+            // 1. Enter non-destructive re-pair from Mode.WIFI_MIC -> cancel -> original pairing preserved
+            Mode repairTarget = flow.beginForMode(Mode.WIFI_MIC);
+            TestSupport.assertEquals("re-pair target preserves WIFI_MIC", Mode.WIFI_MIC, repairTarget);
+            service.stopBridge(); // MainActivity stops bridge without calling unpairWifi()
+            TestSupport.assertTrue("entering re-pair does not clear existing pairing", service.isWifiPaired());
+            TestSupport.assertEquals("entering re-pair preserves original key fingerprint",
+                    origFp, service.getWifiKeyIdHex());
+
+            flow.clear(); // User presses Back / Cancel on WifiPairingView
+            TestSupport.assertEquals("cancel clears pending target mode", Mode.NONE, flow.getPendingTargetMode());
+            TestSupport.assertTrue("canceling re-pair preserves original pairing", service.isWifiPaired());
+            TestSupport.assertEquals("canceling re-pair preserves original key fingerprint",
+                    origFp, service.getWifiKeyIdHex());
+            TestSupport.assertTrue("original pairing remains directly usable for WIFI_MIC after cancel",
+                    !WatchPolicy.shouldPromptWifiPairing(Mode.WIFI_MIC, service.isWifiPaired()));
+            TestSupport.assertTrue("original pairing remains directly usable for WIFI after cancel",
+                    !WatchPolicy.shouldPromptWifiPairing(Mode.WIFI, service.isWifiPaired()));
+
+            // 2. Enter re-pair from Mode.WIFI_MIC -> submit invalid inputs -> original pairing & target mode preserved
+            TestSupport.assertEquals("re-pair starts for WIFI_MIC", Mode.WIFI_MIC, flow.beginForMode(Mode.WIFI_MIC));
+            TestSupport.assertTrue("short code rejected", !service.setWifiPairingCode("123"));
+            TestSupport.assertEquals("failed submission does not enter mode",
+                    Mode.NONE, flow.onSubmissionCompleted(false, true, Mode.WIFI_MIC));
+            TestSupport.assertTrue("hyphenated short code rejected", !service.setWifiPairingCode("12-34 "));
+            TestSupport.assertEquals("failed hyphenated submission does not enter mode",
+                    Mode.NONE, flow.onSubmissionCompleted(false, true, Mode.WIFI_MIC));
+            TestSupport.assertTrue("empty code rejected", !service.setWifiPairingCode(""));
+            TestSupport.assertTrue("null code rejected", !service.setWifiPairingCode(null));
+            TestSupport.assertEquals("pending WIFI_MIC target preserved after invalid attempts",
+                    Mode.WIFI_MIC, flow.getPendingTargetMode());
+            TestSupport.assertTrue("invalid submissions preserve original pairing", service.isWifiPaired());
+            TestSupport.assertEquals("invalid submissions preserve original key fingerprint",
+                    origFp, service.getWifiKeyIdHex());
+
+            // 3. Submit valid new 6-digit code -> replaces key and restores original Mode.WIFI_MIC
+            TestSupport.assertTrue("valid new pairing code succeeds", service.setWifiPairingCode("654321"));
+            String newFp = service.getWifiKeyIdHex();
+            TestSupport.assertTrue("new fingerprint differs from original",
+                    newFp != null && newFp.length() == 8 && !newFp.equals(origFp));
+            Mode resumedFromCallback = flow.consumeOnPairingChanged(service.isWifiPaired(), true);
+            TestSupport.assertEquals("valid code resumes original WIFI_MIC mode", Mode.WIFI_MIC, resumedFromCallback);
+            TestSupport.assertEquals("pending target cleared after resume", Mode.NONE, flow.getPendingTargetMode());
+            // Subsequent UI callback sees pairing view already hidden -> no duplicate mode entry
+            TestSupport.assertEquals("duplicate completion callback is a no-op when pairing UI is hidden",
+                    Mode.NONE, flow.onSubmissionCompleted(true, false, Mode.WIFI_MIC));
+
+            // 4. Enter re-pair from Mode.WIFI -> valid new code via onSubmissionCompleted restores Mode.WIFI
+            TestSupport.assertEquals("re-pair starts for WIFI", Mode.WIFI, flow.beginForMode(Mode.WIFI));
+            TestSupport.assertTrue("second valid code succeeds", service.setWifiPairingCode("246810"));
+            TestSupport.assertEquals("valid code restores Mode.WIFI",
+                    Mode.WIFI, flow.onSubmissionCompleted(true, true, Mode.WIFI));
+            TestSupport.assertEquals("pending target cleared after WIFI restore", Mode.NONE, flow.getPendingTargetMode());
+
+            // 5. Independent explicit unpairWifi() still clears pairing
+            service.unpairWifi();
+            TestSupport.assertTrue("explicit unpairWifi clears paired state", !service.isWifiPaired());
+            TestSupport.assertEquals("explicit unpairWifi clears fingerprint", "", service.getWifiKeyIdHex());
+        } finally {
+            service.stopBridge();
+            service.onDestroy();
+        }
+    }
+
+    private static void testCancelInFlightWifiRepairPreservesFingerprintPersistenceAndReconnect() throws Exception {
+        final DatagramSocket pcUplinkRx = new DatagramSocket(0, InetAddress.getByName("127.0.0.1"));
+        pcUplinkRx.setSoTimeout(300);
+        final int pcUplinkPort = pcUplinkRx.getLocalPort();
+
+        final DatagramSocket watchDownSock = new DatagramSocket(0, InetAddress.getByName("127.0.0.1"));
+        watchDownSock.setSoTimeout(100);
+        final int watchDownPort = watchDownSock.getLocalPort();
+
+        final DatagramSocket watchDiscSock = new DatagramSocket(0, InetAddress.getByName("127.0.0.1"));
+        watchDiscSock.setSoTimeout(50);
+        final int watchDiscPort = watchDiscSock.getLocalPort();
+
+        final DatagramSocket pcDiscSock = new DatagramSocket(0, InetAddress.getByName("127.0.0.1"));
+        pcDiscSock.setSoTimeout(1000);
+
+        final CountDownLatch deriveEntered = new CountDownLatch(1);
+        final CountDownLatch releaseDerive = new CountDownLatch(1);
+        final AtomicBoolean delayNextDerive = new AtomicBoolean(false);
+        final AtomicInteger saveCount = new AtomicInteger(0);
+        final AtomicReference<byte[]> persistedPsk = new AtomicReference<>(null);
+        final AtomicInteger pairingChangedCallbacks = new AtomicInteger(0);
+        final AtomicBoolean connectedCallback = new AtomicBoolean(false);
+
+        final AudioBridgeService service = new AudioBridgeService() {
+            @Override
+            WifiKeyStore createWifiKeyStore() {
+                return new WifiKeyStore(this) {
+                    @Override
+                    public synchronized boolean savePsk(byte[] psk) {
+                        saveCount.incrementAndGet();
+                        persistedPsk.set(psk == null ? null : Arrays.copyOf(psk, psk.length));
+                        return true;
+                    }
+
+                    @Override
+                    public synchronized byte[] loadPsk() {
+                        byte[] saved = persistedPsk.get();
+                        return saved == null ? null : Arrays.copyOf(saved, saved.length);
+                    }
+
+                    @Override
+                    public synchronized void clearPsk() {
+                        persistedPsk.set(null);
+                    }
+                };
+            }
+
+            @Override
+            byte[] deriveWifiPairingPsk(String pairingCode) {
+                if (delayNextDerive.compareAndSet(true, false)) {
+                    deriveEntered.countDown();
+                    try {
+                        releaseDerive.await(5, TimeUnit.SECONDS);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
+                }
+                return super.deriveWifiPairingPsk(pairingCode);
+            }
+
+            @Override
+            DatagramSocket createUdpBoundSocket(int port, boolean broadcast, int timeoutMs, int gen) {
+                return (port == Protocol.UDP_DISCOVERY_PORT) ? watchDiscSock : watchDownSock;
+            }
+
+            @Override
+            AudioRecord createWifiAudioRecord(int sampleRate, int frameBytes, int gen) {
+                return new AudioRecord(0, AudioRecord.STATE_INITIALIZED) {
+                    @Override
+                    public int read(short[] audioData, int offsetInShorts, int sizeInShorts) {
+                        Arrays.fill(audioData, offsetInShorts, offsetInShorts + sizeInShorts, (short) 0);
+                        try {
+                            Thread.sleep(20);
+                        } catch (InterruptedException e) {
+                            return 0;
+                        }
+                        return sizeInShorts;
+                    }
+                };
+            }
+
+            @Override
+            void sendDiscoveryBroadcast() {
+                // Suppress LAN broadcasts during loopback handshake test.
+            }
+        };
+        ServiceTestSupport.wireServiceHandles(service);
+        service.wifiIdleTimeoutMs = 30_000L;
+        service.wifiIdlePollMs = 20L;
+
+        ExecutorService pairingExecutor = Executors.newSingleThreadExecutor();
+        WatchPolicy.WifiRepairFlow flow = new WatchPolicy.WifiRepairFlow();
+        try {
+            // 1. Establish initial pairing ("123456") and wait for persistence.
+            TestSupport.assertTrue("initial pairing code succeeds", service.setWifiPairingCode("123456"));
+            TestSupport.assertTrue("initial persistence completes", service.awaitStorageIdleForTest(3000L));
+            final String origFp = service.getWifiKeyIdHex();
+            final byte[] origPsk = persistedPsk.get();
+            final byte[] replacementPsk = WifiCrypto.derivePskFromPairingCode("654321");
+            final String replacementFp = WifiCrypto.keyFingerprint(replacementPsk);
+            TestSupport.assertTrue("initial fingerprint is 8-char hex", origFp != null && origFp.length() == 8);
+            TestSupport.assertTrue("initial PSK persisted", origPsk != null && origPsk.length == Protocol.WIFI_CRYPTO_KEY_LEN);
+            TestSupport.assertEquals("initial savePsk called once", 1, saveCount.get());
+            TestSupport.assertTrue("replacement fingerprint differs", !origFp.equals(replacementFp));
+
+            service.setCallback(new ServiceTestSupport.BridgeCallbackAdapter() {
+                @Override
+                public void onWifiPairingChanged(boolean paired, String keyIdHex) {
+                    pairingChangedCallbacks.incrementAndGet();
+                }
+
+                @Override
+                public void onConnectionChanged(boolean connected) {
+                    if (connected) {
+                        connectedCallback.set(true);
+                    }
+                }
+            });
+
+            // 2. Enter non-destructive re-pair from mismatch prompt and submit new 6-digit code ("654321").
+            TestSupport.assertEquals("re-pair target is WIFI_MIC", Mode.WIFI_MIC, flow.beginForMode(Mode.WIFI_MIC));
+            service.stopBridge();
+            delayNextDerive.set(true);
+            WatchPolicy.WifiRepairFlow.PairingSubmission submission = flow.beginSubmission(Mode.WIFI_MIC);
+            TestSupport.assertTrue("submission handle created", submission != null);
+            TestSupport.assertTrue("flow marks submission in flight", flow.isSubmissionInFlight());
+
+            Future<Boolean> pairingTask = pairingExecutor.submit(
+                    () -> service.setWifiPairingCode("654321", submission::isCanceled));
+            TestSupport.assertTrue("background derivation entered",
+                    deriveEntered.await(3, TimeUnit.SECONDS));
+
+            // 3. Press hardware BACK before derivation completes (mirrors MainActivity KEYCODE_BACK).
+            flow.clear();
+            TestSupport.assertTrue("BACK cancels active submission token", submission.isCanceled());
+            TestSupport.assertEquals("BACK clears pending target mode", Mode.NONE, flow.getPendingTargetMode());
+            TestSupport.assertTrue("BACK clears in-flight state", !flow.isSubmissionInFlight());
+
+            // 4. Let the delayed background derivation finish and drain storageExecutor.
+            releaseDerive.countDown();
+            boolean pairedOk = pairingTask.get(3, TimeUnit.SECONDS);
+            TestSupport.assertTrue("canceled submission must return false without committing", !pairedOk);
+            TestSupport.assertTrue("canceled submission must not show UI validation error",
+                    !flow.shouldShowSubmissionError(submission, pairedOk, false));
+            TestSupport.assertEquals("canceled submission must not enter Wi-Fi mode",
+                    Mode.NONE, flow.completeSubmission(submission, pairedOk, false));
+            TestSupport.assertTrue("storageExecutor stays idle after canceled submission",
+                    service.awaitStorageIdleForTest(3000L));
+
+            // 5. Verify original fingerprint, in-memory state, and persisted PSK are completely untouched.
+            TestSupport.assertTrue("service remains paired after canceled re-pair", service.isWifiPaired());
+            TestSupport.assertEquals("in-memory fingerprint unchanged", origFp, service.getWifiKeyIdHex());
+            TestSupport.assertEquals("no pairing-changed callback emitted for canceled task",
+                    0, pairingChangedCallbacks.get());
+            TestSupport.assertEquals("savePsk not called again for canceled task", 1, saveCount.get());
+            byte[] savedAfterCancel = persistedPsk.get();
+            TestSupport.assertTrue("persisted PSK bytes unchanged", Arrays.equals(origPsk, savedAfterCancel));
+            TestSupport.assertEquals("persisted PSK fingerprint unchanged",
+                    origFp, WifiCrypto.keyFingerprint(savedAfterCancel));
+
+            // 6. Verify Wi-Fi reconnect still succeeds using the original pairing key (not replacement key).
+            service.startMode(Mode.WIFI_MIC);
+            TestSupport.waitUntil(() -> service.getCurrentMode() == Mode.WIFI_MIC,
+                    2000, "Mode.WIFI_MIC should start with original pairing");
+
+            InetAddress loopback = InetAddress.getByName("127.0.0.1");
+            byte[] pcNonce = WifiCrypto.generateHandshakeNonce();
+            byte[] unsolicitedBytes = ServiceTestSupport.buildPcHelloForTest(origPsk, pcUplinkPort, watchDownPort, pcNonce, null)
+                    .getBytes(StandardCharsets.UTF_8);
+            pcDiscSock.send(new DatagramPacket(unsolicitedBytes, unsolicitedBytes.length, loopback, watchDiscPort));
+
+            byte[] rxBuf = new byte[512];
+            DatagramPacket rx = new DatagramPacket(rxBuf, rxBuf.length);
+            pcDiscSock.receive(rx);
+            String watchHello = new String(rx.getData(), 0, rx.getLength(), StandardCharsets.UTF_8);
+            byte[] watchNonce = ServiceTestSupport.parseAndVerifyWatchHelloForTest(watchHello, origPsk);
+            TestSupport.assertTrue("watch handshake replies authenticated with original PSK", watchNonce != null);
+            TestSupport.assertTrue("watch handshake does not authenticate with canceled replacement PSK",
+                    ServiceTestSupport.parseAndVerifyWatchHelloForTest(watchHello, replacementPsk) == null);
+
+            byte[] pairedReplyBytes = ServiceTestSupport.buildPcHelloForTest(origPsk, pcUplinkPort, watchDownPort, pcNonce, watchNonce)
+                    .getBytes(StandardCharsets.UTF_8);
+            pcDiscSock.send(new DatagramPacket(pairedReplyBytes, pairedReplyBytes.length, loopback, watchDiscPort));
+
+            TestSupport.waitUntil(() -> service.isConnected() && connectedCallback.get(),
+                    2000, "watch should reconnect over Wi-Fi using original pairing after canceled re-pair");
+        } finally {
+            pairingExecutor.shutdownNow();
+            service.stopBridge();
+            service.onDestroy();
+            pcDiscSock.close();
+            watchDiscSock.close();
+            watchDownSock.close();
+            pcUplinkRx.close();
         }
     }
 
