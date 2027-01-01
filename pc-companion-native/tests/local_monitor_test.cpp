@@ -4,6 +4,7 @@
 #include "../src/dsp.hpp"
 #include "../src/monitor_logic.hpp"
 #include "../src/protocol.hpp"
+#include "../src/ui_timer_policy.hpp"
 
 #include <atomic>
 #include <cassert>
@@ -581,25 +582,161 @@ void testWifiDuplexFallbackKeepalivesWhenLoopbackFails() {
 
 void testEchoBlockedDebounceHoldAndImmediateClear() {
     // 1. Active downlink within interlock window -> true
-    assert(nomi::resolveEchoBlockedWithHold(true, false, true, false, true, 1000ULL, 1000ULL, 1100ULL));
-    assert(nomi::resolveEchoBlockedWithHold(true, false, true, false, true, 1000ULL, 1000ULL, 1419ULL));
+    assert(nomi::resolveEchoBlockedWithHold(true, false, true, false, true, 1000ULL, 1000ULL, 0ULL, 1100ULL));
+    assert(nomi::resolveEchoBlockedWithHold(true, false, true, false, true, 1000ULL, 1000ULL, 0ULL, 1419ULL));
 
-    // 2. Interlock ended (echoBlockedActive=false), within 360ms debounce hold -> stays true to avoid flicker
-    assert(nomi::resolveEchoBlockedWithHold(true, false, true, false, false, 1000ULL, 1300ULL, 1500ULL));
-    assert(nomi::resolveEchoBlockedWithHold(true, false, true, false, false, 1000ULL, 1300ULL, 1659ULL));
+    // 2. Interlock ended (echoBlockedActive=false), NO new mic frame passed through ->
+    //    360ms visual hold stays true until 1660ms to avoid flicker during DTX/silence
+    assert(nomi::resolveEchoBlockedWithHold(true, false, true, false, false, 1000ULL, 1300ULL, 0ULL, 1500ULL));
+    assert(nomi::resolveEchoBlockedWithHold(true, false, true, false, false, 1000ULL, 1300ULL, 0ULL, 1659ULL));
 
     // 3. Past 360ms hold window -> cleanly clears to false
-    assert(!nomi::resolveEchoBlockedWithHold(true, false, true, false, false, 1000ULL, 1300ULL, 1660ULL));
-    assert(!nomi::resolveEchoBlockedWithHold(true, false, true, false, true, 1000ULL, 1000ULL, 1420ULL));
+    assert(!nomi::resolveEchoBlockedWithHold(true, false, true, false, false, 1000ULL, 1300ULL, 0ULL, 1660ULL));
+    assert(!nomi::resolveEchoBlockedWithHold(true, false, true, false, true, 1000ULL, 1000ULL, 0ULL, 1420ULL));
 
-    // 4. Immediate clear on disconnect, pause, non-duplex, echoInterlock=false, localMonitor=true, or zero timestamp
-    assert(!nomi::resolveEchoBlockedWithHold(false, false, true, false, true, 1000ULL, 1000ULL, 1050ULL));
-    assert(!nomi::resolveEchoBlockedWithHold(true, true, true, false, true, 1000ULL, 1000ULL, 1050ULL));
-    assert(!nomi::resolveEchoBlockedWithHold(true, false, false, false, true, 1000ULL, 1000ULL, 1050ULL));
-    assert(!nomi::resolveEchoBlockedWithHold(true, false, true, true, true, 1000ULL, 1000ULL, 1050ULL));
-    assert(!nomi::resolveEchoBlockedWithHold(true, false, true, false, true, 1000ULL, 0ULL, 1050ULL));
+    // 4. First passed-through non-muted mic frame at 1500ms immediately cancels hold (no delay to 1660ms)
+    assert(!nomi::resolveEchoBlockedWithHold(true, false, true, false, false, 1000ULL, 1300ULL, 1500ULL, 1500ULL));
+    assert(!nomi::resolveEchoBlockedWithHold(true, false, true, false, false, 1000ULL, 1300ULL, 1500ULL, 1550ULL));
+
+    // 5. Older passed-through frame before lastEchoBlockedMs does NOT cancel a newer block/hold
+    assert(nomi::resolveEchoBlockedWithHold(true, false, true, false, false, 1000ULL, 1300ULL, 900ULL, 1500ULL));
+
+    // 6. Immediate clear on disconnect, pause, non-duplex, echoInterlock=false, localMonitor=true, or zero timestamp
+    assert(!nomi::resolveEchoBlockedWithHold(false, false, true, false, true, 1000ULL, 1000ULL, 0ULL, 1050ULL));
+    assert(!nomi::resolveEchoBlockedWithHold(true, true, true, false, true, 1000ULL, 1000ULL, 0ULL, 1050ULL));
+    assert(!nomi::resolveEchoBlockedWithHold(true, false, false, false, true, 1000ULL, 1000ULL, 0ULL, 1050ULL));
+    assert(!nomi::resolveEchoBlockedWithHold(true, false, true, true, true, 1000ULL, 1000ULL, 0ULL, 1050ULL));
+    assert(!nomi::resolveEchoBlockedWithHold(true, false, true, false, true, 1000ULL, 0ULL, 0ULL, 1050ULL));
 
     std::printf("[PASS] echoBlocked debounce hold and immediate clear conditions\n");
+}
+
+void testEchoBlockedToPassThroughLinkage() {
+    constexpr int kTrackW = 270;
+    constexpr size_t kMicFrameBytes = 640u; // 20ms @ 16kHz PCM16
+
+    // Simulated engine state matching transports.hpp + main.cpp
+    uint64_t lastDownlinkActiveMs = 0ULL;
+    bool echoBlockedActive = false;
+    uint64_t lastEchoBlockedMs = 0ULL;
+    uint64_t lastPassedMicMs = 0ULL;
+    nomi::MicMeterTracker micMeter;
+    nomi::HeaderDirtyTracker dirtyTracker;
+
+    auto resolveUiEchoBlocked = [&](bool connected, bool paused, uint64_t nowMs) {
+        return nomi::resolveEchoBlockedWithHold(connected, paused, true, false, echoBlockedActive, lastDownlinkActiveMs,
+                                                lastEchoBlockedMs, lastPassedMicMs, nowMs);
+    };
+
+    // Step 1 (1000 ms): active speaker downlink triggers echo interlock
+    lastDownlinkActiveMs = 1000ULL;
+    echoBlockedActive = true;
+    lastEchoBlockedMs = 1000ULL;
+
+    // Step 2 (1300 ms): uplink mic frame arrives within 420ms window -> dropped, echoBlocked=true, meter suppressed
+    {
+        const uint64_t now = 1300ULL;
+        const auto gate = nomi::evaluateWifiUplinkEchoGate(nomi::TYPE_MIC_AUDIO, kMicFrameBytes, false, true, false,
+                                                           true, lastDownlinkActiveMs, now);
+        assert(gate.echoInterlockActive);
+        assert(gate.dropMicPacket);
+        assert(!gate.passedNonMutedMicAudio);
+        echoBlockedActive = true;
+        lastEchoBlockedMs = now;
+
+        const bool uiEcho = resolveUiEchoBlocked(true, false, now);
+        assert(uiEcho);
+        micMeter.update(true, false || uiEcho, nomi::kMicMeterFloorDbfs, 0u, now);
+        const auto key = nomi::computeHeaderVisualKey(true, false, 0.0f, 0.5f, 0.4f, kTrackW, true, false, 1,
+                                                      micMeter.displayFraction(), micMeter.peakHoldFraction(),
+                                                      micMeter.isClipFlashActive(now), false, uiEcho);
+        assert(key.echoBlocked);
+        assert(key.micBarPx == 0);
+        assert(key.micPeakPx == 0);
+        dirtyTracker.recordPainted(key);
+    }
+
+    // Step 3 (1450 ms): 420ms audio window ended, heartbeat arrives (no new mic audio frame) ->
+    // visual debounce hold stays active to avoid flicker while idle/DTX
+    {
+        const uint64_t now = 1450ULL;
+        const auto gate = nomi::evaluateWifiUplinkEchoGate(nomi::TYPE_HEARTBEAT, 0u, false, true, false, true,
+                                                           lastDownlinkActiveMs, now);
+        assert(!gate.echoInterlockActive);
+        assert(!gate.dropMicPacket);
+        assert(!gate.passedNonMutedMicAudio);
+        echoBlockedActive = false;
+
+        assert(resolveUiEchoBlocked(true, false, now));
+    }
+
+    // Step 4 (1500 ms): first valid non-muted mic frame arrives after 420ms window ->
+    // NOT dropped (audio gating NOT extended), immediately cancels hold and restores real status & meter level
+    {
+        const uint64_t now = 1500ULL;
+        const auto gate = nomi::evaluateWifiUplinkEchoGate(nomi::TYPE_MIC_AUDIO, kMicFrameBytes, false, true, false,
+                                                           true, lastDownlinkActiveMs, now);
+        assert(!gate.echoInterlockActive);
+        assert(!gate.dropMicPacket);
+        assert(gate.passedNonMutedMicAudio);
+        echoBlockedActive = false;
+        lastPassedMicMs = now;
+
+        const bool uiEcho = resolveUiEchoBlocked(true, false, now);
+        assert(!uiEcho);
+
+        // Live speech peak (-12 dBFS) is immediately reflected in MicMeterTracker and HeaderVisualKey
+        micMeter.update(true, false || uiEcho, -12.0f, 0u, now);
+        assert(micMeter.displayFraction() > 0.5f);
+        assert(micMeter.peakHoldFraction() > 0.5f);
+
+        const auto key = nomi::computeHeaderVisualKey(true, false, 0.55f, 0.0f, 0.5f, kTrackW, true, false, 1,
+                                                      micMeter.displayFraction(), micMeter.peakHoldFraction(),
+                                                      micMeter.isClipFlashActive(now), false, uiEcho);
+        assert(!key.echoBlocked);
+        assert(!key.muted);
+        assert(key.micBarPx > 0);
+        assert(key.micPeakPx > 0);
+        assert(dirtyTracker.classifyDirty(key) == nomi::HeaderDirtyRegion::FullHeader);
+        dirtyTracker.recordPainted(key);
+    }
+
+    // Step 5 (1520 ms): new speaker downlink re-engages echo interlock, then at 1950 ms a MUTED mic frame arrives ->
+    // muted frame does NOT count as passedNonMutedMicAudio, and manual mute takes priority over echoBlocked
+    {
+        lastDownlinkActiveMs = 1520ULL;
+        echoBlockedActive = true;
+        lastEchoBlockedMs = 1800ULL;
+
+        const uint64_t now = 1950ULL;
+        const auto gate = nomi::evaluateWifiUplinkEchoGate(nomi::TYPE_MIC_AUDIO, kMicFrameBytes, true, true, false,
+                                                           true, lastDownlinkActiveMs, now);
+        assert(!gate.echoInterlockActive);
+        assert(!gate.dropMicPacket);
+        assert(!gate.passedNonMutedMicAudio);
+        echoBlockedActive = false;
+
+        // Still within hold (1950 - 1800 = 150 < 360), but manual mute dominates visual state & meter
+        const bool uiEcho = resolveUiEchoBlocked(true, false, now);
+        assert(uiEcho);
+        micMeter.update(true, true || uiEcho, -10.0f, 0u, now);
+        const auto keyMuted = nomi::computeHeaderVisualKey(true, true, 0.6f, 0.0f, 0.6f, kTrackW, true, false, 1,
+                                                           micMeter.displayFraction(), micMeter.peakHoldFraction(),
+                                                           micMeter.isClipFlashActive(now), false, uiEcho);
+        assert(keyMuted.muted);
+        assert(!keyMuted.echoBlocked);
+        assert(keyMuted.micBarPx == 0);
+
+        // Disconnect priority: disconnected clears echoBlocked immediately even during active window
+        assert(!resolveUiEchoBlocked(false, false, 1600ULL));
+        const auto keyDisc = nomi::computeHeaderVisualKey(false, false, 0.6f, 0.0f, 0.6f, kTrackW, true, false, 1, 0.5f,
+                                                          0.5f, false, false, true);
+        assert(!keyDisc.connected);
+        assert(!keyDisc.echoBlocked);
+        assert(keyDisc.micBarPx == 0);
+    }
+
+    std::printf("[PASS] echoBlocked blocked-to-pass-through linkage restores live state and mic level immediately\n");
 }
 
 } // namespace
@@ -612,6 +749,7 @@ int main() {
     testMonitorGainScalingWithoutAlteringPrimaryRing();
     testWifiDuplexFallbackKeepalivesWhenLoopbackFails();
     testEchoBlockedDebounceHoldAndImmediateClear();
+    testEchoBlockedToPassThroughLinkage();
     std::printf("ALL LOCAL MONITOR TESTS PASSED\n");
     return 0;
 }

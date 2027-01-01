@@ -1345,6 +1345,7 @@ public:
 
     LiveMeters getLiveMeters() const noexcept {
         LiveMeters m;
+        m.echoBlocked = isEchoBlockedNow(GetTickCount64());
         m.micLevel = micLevel_.load(std::memory_order_relaxed);
         m.micPeakDbfs = micPeakDbfs_.load(std::memory_order_relaxed);
         m.micClipCount = micClipCount_.load(std::memory_order_relaxed);
@@ -1352,7 +1353,6 @@ public:
         m.connected = !paused_.load(std::memory_order_relaxed) &&
                       (transportOwnership_.activeTransport() != ActiveTransport::None);
         m.muted = muted_.load(std::memory_order_relaxed);
-        m.echoBlocked = isEchoBlockedNow(GetTickCount64());
         m.bufferMs = audio_.getBufferMs();
         m.battery = battery_.load(std::memory_order_relaxed);
         return m;
@@ -1858,6 +1858,7 @@ private:
     void clearEchoBlockedState() noexcept {
         echoBlocked_.store(false, std::memory_order_release);
         lastEchoBlockedMs_.store(0, std::memory_order_release);
+        lastPassedMicMs_.store(0, std::memory_order_release);
     }
 
     bool isEchoBlockedNow(uint64_t nowMs) const noexcept {
@@ -1866,7 +1867,7 @@ private:
             duplexConnected, paused_.load(std::memory_order_acquire), echoInterlock_.load(std::memory_order_acquire),
             localMonitorEnabled_.load(std::memory_order_acquire), echoBlocked_.load(std::memory_order_acquire),
             lastDownlinkActiveMs_.load(std::memory_order_relaxed), lastEchoBlockedMs_.load(std::memory_order_acquire),
-            nowMs);
+            lastPassedMicMs_.load(std::memory_order_acquire), nowMs);
     }
 
     // Caller must hold audioStateTransitionMtx_ after transportOwnership_.release(...) returns true.
@@ -4157,22 +4158,24 @@ private:
                 }
 
                 const uint64_t lastDlMs = lastDownlinkActiveMs_.load(std::memory_order_relaxed);
-                bool recentDownlink = (lastDlMs > 0ULL && now >= lastDlMs && (now - lastDlMs) < kEchoInterlockWindowMs);
-                bool echoInterlockActive = shouldBlockEchoInterlock(
-                    wantDuplex, localMon, echoInterlock_.load(std::memory_order_relaxed), recentDownlink);
-                bool echoBlocked = (type == TYPE_MIC_AUDIO && dec.payloadLen > 0) && echoInterlockActive;
-                if (echoInterlockActive) {
+                const WifiUplinkEchoGateResult echoGate =
+                    evaluateWifiUplinkEchoGate(type, dec.payloadLen, isMuted, wantDuplex, localMon,
+                                               echoInterlock_.load(std::memory_order_relaxed), lastDlMs, now);
+                if (echoGate.echoInterlockActive) {
                     echoBlocked_.store(true, std::memory_order_release);
                     lastEchoBlockedMs_.store(now, std::memory_order_release);
                 } else {
                     echoBlocked_.store(false, std::memory_order_release);
                 }
-                if (echoBlocked) {
+                if (echoGate.dropMicPacket) {
                     audio_.setTelemetrySuppressed(true);
                     micLevel_.store(0.0f, std::memory_order_relaxed);
                     micPeakDbfs_.store(kMicMeterFloorDbfs, std::memory_order_relaxed);
                 } else {
                     handleWatchMicPacket(type, dec.payload, dec.payloadLen, srKhz, 16000u, true, isMuted, !wantDuplex);
+                    if (echoGate.passedNonMutedMicAudio && dec.payload != nullptr) {
+                        lastPassedMicMs_.store(now, std::memory_order_release);
+                    }
                 }
             };
 
@@ -4799,6 +4802,7 @@ private:
     std::atomic<bool> echoInterlock_{true};
     std::atomic<bool> echoBlocked_{false};
     std::atomic<uint64_t> lastEchoBlockedMs_{0};
+    std::atomic<uint64_t> lastPassedMicMs_{0};
     std::atomic<bool> localMonitorEnabled_{false};
 
     std::mutex monitorOpMtx_;
