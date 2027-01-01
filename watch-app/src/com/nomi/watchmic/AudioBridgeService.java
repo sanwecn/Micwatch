@@ -398,7 +398,7 @@ public class AudioBridgeService extends Service {
     private volatile int lastBridgeErrorOrdinal = 0xFF;
     private final AtomicInteger wifiHandshakeCount = new AtomicInteger(0);
     private volatile boolean wifiTrackLowLatency = false;
-    private volatile int appVersionCode = 9;
+    private volatile int appVersionCode = 10;
 
     private AudioManager audioManager;
     private final Object speakerVolumeLock = new Object();
