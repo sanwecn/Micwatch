@@ -1638,6 +1638,9 @@ void setValidationHint(AppState& app, const std::wstring& hint) {
 
 void applyMuteHotkeyFromUi(AppState& app);
 void clearMuteHotkeyFromUi(AppState& app);
+void suspendMuteHotkey(AppState& app);
+void resumeMuteHotkey(AppState& app);
+bool isWindowOrChildFocused(HWND target, HWND focused);
 
 nomi::HotkeyBinding activeMuteHotkeyBinding(const AppState& app) {
     return app.muteHotkeyState.registered ? app.muteHotkeyState.binding : nomi::HotkeyBinding{};
@@ -1702,7 +1705,22 @@ LRESULT CALLBACK hotkeyEditSubclassProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
     auto* app = reinterpret_cast<AppState*>(dwRefData);
 
     switch (msg) {
+    case WM_SETFOCUS:
+        if (app) {
+            suspendMuteHotkey(*app);
+        }
+        break;
+
+    case WM_KILLFOCUS:
+        if (app) {
+            resumeMuteHotkey(*app);
+        }
+        break;
+
     case WM_NCDESTROY:
+        if (app && !app->quitting) {
+            resumeMuteHotkey(*app);
+        }
         RemoveWindowSubclass(hwnd, hotkeyEditSubclassProc, uIdSubclass);
         break;
 
@@ -1769,8 +1787,43 @@ LRESULT CALLBACK hotkeyEditSubclassProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
     return DefSubclassProc(hwnd, msg, wParam, lParam);
 }
 
+void suspendMuteHotkey(AppState& app) {
+    nomi::suspendHotkeyRegistration(app.muteHotkeyState, [&]() {
+        if (app.hwnd) {
+            UnregisterHotKey(app.hwnd, HOTKEY_ID_MUTE);
+        }
+    });
+}
+
+void resumeMuteHotkey(AppState& app) {
+    if (!app.muteHotkeyState.registered || !app.muteHotkeyState.suspended) {
+        return;
+    }
+    const nomi::HotkeyBinding targetBinding = app.muteHotkeyState.binding;
+    DWORD registerErr = 0;
+    const nomi::HotkeyResumeStatus status =
+        nomi::resumeHotkeyRegistration(app.muteHotkeyState, [&](const nomi::HotkeyBinding& target) -> bool {
+            const UINT fsModifiers = static_cast<UINT>(target.modifiers) | MOD_NOREPEAT;
+            if (app.hwnd && RegisterHotKey(app.hwnd, HOTKEY_ID_MUTE, fsModifiers, static_cast<UINT>(target.vk))) {
+                return true;
+            }
+            registerErr = GetLastError();
+            return false;
+        });
+    if (status == nomi::HotkeyResumeStatus::FailedLost) {
+        app.activeMuteHotkey.clear();
+        syncHotkeyActionButtons(app);
+        const std::wstring formatted = nomi::formatHotkeyBinding(targetBinding);
+        const nomi::StrId suffixId = (registerErr == ERROR_HOTKEY_ALREADY_REGISTERED)
+                                         ? nomi::StrId::HintHotkeyConflictSuffix
+                                         : nomi::StrId::HintHotkeyRegFailedSuffix;
+        setValidationHint(app, std::wstring(nomi::tr(nomi::StrId::HintHotkeyConflictPrefix)) + formatted +
+                                   nomi::tr(suffixId));
+    }
+}
+
 void unregisterMuteHotkey(AppState& app) {
-    if (app.hwnd && app.muteHotkeyState.registered) {
+    if (app.hwnd && app.muteHotkeyState.registered && !app.muteHotkeyState.suspended) {
         UnregisterHotKey(app.hwnd, HOTKEY_ID_MUTE);
     }
     app.muteHotkeyState = nomi::HotkeyRegistrationState{};
@@ -1797,6 +1850,11 @@ bool applyMuteHotkeyBinding(AppState& app, const nomi::HotkeyBinding& binding, b
 
     const nomi::HotkeyApplyStatus status =
         nomi::applyHotkeyBindingTransaction(app.muteHotkeyState, binding, doRegister, doUnregister);
+
+    if (app.muteHotkeyState.registered && !app.muteHotkeyState.suspended &&
+        isWindowOrChildFocused(app.hkMute, GetFocus())) {
+        suspendMuteHotkey(app);
+    }
 
     if (status == nomi::HotkeyApplyStatus::InvalidBinding) {
         syncHotkeyActionButtons(app);
@@ -6413,6 +6471,10 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
     case WM_HOTKEY: {
         if (app && !app->quitting && wParam == static_cast<WPARAM>(HOTKEY_ID_MUTE)) {
+            if (!nomi::shouldDispatchMuteHotkey(app->muteHotkeyState,
+                                                isWindowOrChildFocused(app->hkMute, GetFocus()))) {
+                return 0;
+            }
             if (!app->engine.toggleWatchMute()) {
                 syncUiFromStatus(*app, true);
             }

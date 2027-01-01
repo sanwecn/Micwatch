@@ -84,7 +84,7 @@ public class WifiDuplexRecoveryTest {
     }
 
     private static void testDownlinkSeqFilterResetsAcrossSessionRotationAndEpochChanges() {
-        byte[] psk = WifiCrypto.generatePsk();
+        byte[] psk = WifiCrypto.randomBytes(Protocol.WIFI_CRYPTO_KEY_LEN);
         byte[] watchNonce1 = WifiCrypto.generateHandshakeNonce();
         byte[] pcNonce1 = WifiCrypto.generateHandshakeNonce();
         byte[] watchNonce2 = WifiCrypto.generateHandshakeNonce();
@@ -336,7 +336,7 @@ public class WifiDuplexRecoveryTest {
             service.wifiPeerTimeoutMs = 60_000L;
             service.wifiPlayerRecoveryCooldownMs = 1000L;
 
-            byte[] psk = WifiCrypto.generatePsk();
+            byte[] psk = WifiCrypto.randomBytes(Protocol.WIFI_CRYPTO_KEY_LEN);
             byte[] watchNonce = WifiCrypto.generateHandshakeNonce();
             byte[] pcNonce = WifiCrypto.generateHandshakeNonce();
             TestSupport.setField(service, "wifiPsk", psk);

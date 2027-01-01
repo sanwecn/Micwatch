@@ -75,6 +75,7 @@ constexpr uint8_t SENSOR_LIVE_CAP_KNOWN = 0x04;
 constexpr uint8_t SENSOR_LIVE_HW_HAS_LIGHT = 0x08;
 constexpr uint8_t SENSOR_LIVE_HW_HAS_PRESSURE = 0x10;
 constexpr uint8_t SENSOR_LIVE_PAUSED_ON_WATCH = 0x20;
+constexpr double SENSOR_LIVE_BARO_BASE_HPA = 800.0;
 
 constexpr uint8_t TELEMETRY_VERSION = 0x01;
 constexpr size_t TELEMETRY_PAYLOAD_LEN = 24;
@@ -625,7 +626,9 @@ struct SensorLivePacket {
     bool hwHasLight() const { return (flags & SENSOR_LIVE_HW_HAS_LIGHT) != 0u; }
     bool hwHasPressure() const { return (flags & SENSOR_LIVE_HW_HAS_PRESSURE) != 0u; }
     bool pausedOnWatch() const { return (flags & SENSOR_LIVE_PAUSED_ON_WATCH) != 0u; }
-    double baroBaseHpa() const { return 800.0 + static_cast<double>(baroBaseCentiHpaOffset) / 100.0; }
+    double baroBaseHpa() const {
+        return SENSOR_LIVE_BARO_BASE_HPA + static_cast<double>(baroBaseCentiHpaOffset) / 100.0;
+    }
 };
 
 inline bool parseSensorLivePayload(const uint8_t* data, size_t len, SensorLivePacket& out) {
