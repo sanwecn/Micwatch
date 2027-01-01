@@ -2,6 +2,7 @@ package com.nomi.watchmic;
 
 import android.content.Context;
 import android.graphics.Typeface;
+import android.text.TextUtils;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
@@ -72,6 +73,7 @@ public final class WifiPairingView extends WatchOverlayView {
         titleView.setTypeface(Typeface.DEFAULT_BOLD);
         titleView.setGravity(Gravity.CENTER);
         titleView.setSingleLine(true);
+        titleView.setEllipsize(TextUtils.TruncateAt.END);
         LayoutParams titleLp = new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT);
         titleLp.bottomMargin = dp(3f);
         contentContainer.addView(titleView, titleLp);
@@ -94,6 +96,7 @@ public final class WifiPairingView extends WatchOverlayView {
         hintView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f);
         hintView.setGravity(Gravity.CENTER);
         hintView.setSingleLine(true);
+        hintView.setEllipsize(TextUtils.TruncateAt.END);
         LayoutParams hintLp = new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT);
         hintLp.bottomMargin = dp(4f);
         contentContainer.addView(hintView, hintLp);
@@ -166,6 +169,7 @@ public final class WifiPairingView extends WatchOverlayView {
         btn.setTypeface(Typeface.DEFAULT_BOLD);
         btn.setGravity(Gravity.CENTER);
         btn.setSingleLine(true);
+        btn.setEllipsize(TextUtils.TruncateAt.END);
         int minH = dp(minHeightDp);
         btn.setMinHeight(minH);
         btn.setMinimumHeight(minH);

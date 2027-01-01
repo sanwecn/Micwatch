@@ -22,6 +22,17 @@ public final class DoorAlertTest {
         assertEquals("Timeout", 0, WatchPolicy.doorAlertColor(4000));
         assertEquals("Delayed frame cannot restart alert", 0, WatchPolicy.doorAlertColor(9000));
 
+        // Anti-accidental-touch guard (600ms): ignored during guard window, allowed at/after 600ms
+        assertTrue("Stop blocked at negative elapsed", !WatchPolicy.isDoorAlertStopAllowed(-1));
+        assertTrue("Stop blocked at 0ms", !WatchPolicy.isDoorAlertStopAllowed(0));
+        assertTrue("Stop blocked at 599ms", !WatchPolicy.isDoorAlertStopAllowed(599));
+        assertTrue("Stop allowed at 600ms", WatchPolicy.isDoorAlertStopAllowed(600));
+        assertTrue("Stop allowed at 4000ms", WatchPolicy.isDoorAlertStopAllowed(4000));
+        assertEquals("ZH door alert title", "推门提醒", WatchStrings.doorAlertTitle(WatchStrings.Lang.ZH));
+        assertEquals("EN door alert title", "Door alert", WatchStrings.doorAlertTitle(WatchStrings.Lang.EN));
+        assertEquals("ZH stop button", "停止提醒", WatchStrings.doorAlertStopButton(WatchStrings.Lang.ZH));
+        assertEquals("EN stop button", "Stop alert", WatchStrings.doorAlertStopButton(WatchStrings.Lang.EN));
+
         Path dir = Files.createTempDirectory("watch-alert-test");
         Context context = new Context() {
             @Override public File getExternalFilesDir(String type) { return dir.toFile(); }

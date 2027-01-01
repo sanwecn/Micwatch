@@ -111,6 +111,12 @@ void verifyLayoutGeometry(nomi::ModePref mode, bool duplexActive,
     if (lo.showBannerSoundSettings) {
         visible.push_back({"btnSetupSoundSettings", lo.btnSetupSoundSettings});
     }
+    if (lo.showBannerUseVbCable) {
+        visible.push_back({"btnSetupUseVbCable", lo.btnSetupUseVbCable});
+    }
+    if (lo.showBannerDismissDefaultMic) {
+        visible.push_back({"btnSetupDismissDefaultMic", lo.btnSetupDismissDefaultMic});
+    }
     if (lo.showBannerAdb) {
         visible.push_back({"btnSetupAdb", lo.btnSetupAdb});
         visible.push_back({"btnSetupWifi", lo.btnSetupWifi});
@@ -423,9 +429,22 @@ void testPlainStatusCopyAndStructuredFields() {
         assert(st.activeTransport == nomi::ActiveTransport::WifiDuplex);
         assert(st.duplexActive);
         assert(st.transport == L"Wi-Fi 双工");
+        assert(st.detail == L"双向音频已连接");
         assert(st.diagnosticDetail == L"192.168.1.42");
         assertNoForbiddenJargon(st.transport);
         assertNoForbiddenJargon(st.detail);
+
+        in.localMonitorActive = true;
+        in.localMonitorPlaying = true;
+        nomi::EngineStatus stMon;
+        nomi::populatePlainStatusCopy(in, stMon);
+        assert(stMon.connected);
+        assert(stMon.duplexActive);
+        assert(stMon.transport == L"Wi-Fi 双工");
+        assert(containsSubstring(stMon.detail, L"本机试音中"));
+        assert(containsSubstring(stMon.detail, L"已暂停手表外放"));
+        assertNoForbiddenJargon(stMon.transport);
+        assertNoForbiddenJargon(stMon.detail);
     }
 
     {
@@ -760,14 +779,19 @@ void assertNoRawFooterCodes(const std::wstring& text) {
 
 void testPlainDiagnosticErrorMappingAndFooterPrecedence() {
     const std::vector<std::wstring> allCodes = {
-        L"WASAPI_OPEN_FAIL", L"WASAPI_RENDER_ERR", L"WASAPI_LOOPBACK_OPEN_FAIL", L"WASAPI_LOOPBACK_ERR",
-        L"UDP_BIND_FAIL",    L"UDP_SOCKET_FAIL",   L"UDP_BIND_IP_INVALID",       L"UNKNOWN_DIAG_CODE",
+        L"WASAPI_OPEN_FAIL",    L"WASAPI_RENDER_ERR",        L"WASAPI_LOOPBACK_OPEN_FAIL",
+        L"WASAPI_LOOPBACK_ERR", L"WASAPI_MONITOR_OPEN_FAIL", L"UDP_BIND_FAIL",
+        L"UDP_SOCKET_FAIL",     L"UDP_BIND_IP_INVALID",      L"UNKNOWN_DIAG_CODE",
     };
     for (const auto& code : allCodes) {
         const std::wstring plain = nomi::formatPlainDiagnosticError(code);
         assert(!plain.empty());
         assertNoRawFooterCodes(plain);
     }
+    assert(nomi::formatPlainDiagnosticError(L"WASAPI_MONITOR_OPEN_FAIL") ==
+           nomi::tr(nomi::StrId::ErrWasapiMonitorOpenFail, nomi::ResolvedLanguage::Chinese));
+    assert(nomi::formatPlainDiagnosticError(L"WASAPI_MONITOR_OPEN_FAIL", nomi::ResolvedLanguage::English) ==
+           nomi::tr(nomi::StrId::ErrWasapiMonitorOpenFail, nomi::ResolvedLanguage::English));
     assert(nomi::formatPlainDiagnosticError(L"").empty());
 
     // Wi-Fi applied confirmation hint formatting
@@ -835,6 +859,34 @@ void testPlainDiagnosticErrorMappingAndFooterPrecedence() {
         assert(containsSubstring(fMon.text, L"已暂停本机监听"));
 
         st.localMonitorSuppressed = false;
+        st.connected = true;
+        st.duplexActive = true;
+        st.localMonitorPlaying = false;
+        const auto fMonPending = nomi::resolveStatusFooter(st, L"", false);
+        assert(fMonPending.tone == nomi::StatusFooterTone::Warning);
+        assert(containsSubstring(fMonPending.text, L"已暂停手表外放"));
+        assert(!containsSubstring(fMonPending.text, L"本机试音中"));
+
+        st.localMonitorPlaying = true;
+        const auto fMonPause = nomi::resolveStatusFooter(st, L"", false);
+        assert(fMonPause.tone == nomi::StatusFooterTone::Warning);
+        assert(containsSubstring(fMonPause.text, L"本机试音中"));
+        assert(containsSubstring(fMonPause.text, L"已暂停手表外放"));
+
+        // WASAPI_MONITOR_OPEN_FAIL error takes precedence over monitor-pauses-watch-speaker warning
+        st.localMonitorPlaying = false;
+        st.errorCode = L"WASAPI_MONITOR_OPEN_FAIL";
+        const auto fMonErr = nomi::resolveStatusFooter(st, L"", false);
+        assert(fMonErr.tone == nomi::StatusFooterTone::Error);
+        assert(fMonErr.text == nomi::formatPlainDiagnosticError(L"WASAPI_MONITOR_OPEN_FAIL"));
+        assertNoRawFooterCodes(fMonErr.text);
+
+        // Clearing monitor error and disabling local monitor restores normal footer states
+        st.errorCode.clear();
+        st.localMonitorActive = false;
+        st.localMonitorPlaying = false;
+        st.connected = false;
+        st.duplexActive = false;
         st.outputPaused = true;
         const auto fPaused = nomi::resolveStatusFooter(st, L"", false);
         assert(fPaused.tone == nomi::StatusFooterTone::Warning);
@@ -1068,6 +1120,8 @@ void testDynamicTextMeasurementWidthHints() {
     enHints.rbBtW = 94;
     enHints.btnSetupSoundSettingsW = 114;
     enHints.btnSetupVbRepairW = 84;
+    enHints.btnSetupUseVbCableW = 126;
+    enHints.btnSetupDismissDefaultMicW = 102;
     enHints.btnSetupBtSettingsW = 132;
     enHints.chkEchoW = 172;
     enHints.chkAutostartW = 128;
@@ -1105,6 +1159,46 @@ void testDynamicTextMeasurementWidthHints() {
     assert(loBtBanner.btnSetupBtSettings.w >= enHints.btnSetupBtSettingsW);
     assert(loBtBanner.btnSetupBtSettings.x + loBtBanner.btnSetupBtSettings.w <= 464);
     verifyLayoutGeometry(ModePref::Bluetooth, false, btBanner, false, true, false, false, enHints);
+
+    // 2c. Setup banner route-fix and dismissible default-mic hint rows stay within bounds and never overlap
+    const SetupBannerState routeFixBanner =
+        computeSetupBannerState(ModePref::Wifi, true, false, false, VbCableHealthStatus::Healthy, false, true, false,
+                                /*outputNotVbCable=*/true, /*dismissDefaultMicHint=*/true);
+    const WindowLayout loRouteFix = computeWindowLayout(ModePref::Wifi, false, routeFixBanner, false, true, false,
+                                                        SensorPanelConfig{}, false, enHints);
+    assert(loRouteFix.showBannerUseVbCable);
+    assert(!loRouteFix.showBannerSoundSettings && !loRouteFix.showBannerDismissDefaultMic);
+    assert(loRouteFix.btnSetupUseVbCable.w >= enHints.btnSetupUseVbCableW);
+    assert(loRouteFix.btnSetupUseVbCable.x + loRouteFix.btnSetupUseVbCable.w <= 464);
+    assert(shouldDefaultBannerCollapsed(ModePref::Wifi, false, routeFixBanner, loRouteFix.clientHeight - 1, false, true,
+                                        false, SensorPanelConfig{}, false, enHints));
+    assert(!shouldDefaultBannerCollapsed(ModePref::Wifi, false, routeFixBanner, loRouteFix.clientHeight, false, true,
+                                         false, SensorPanelConfig{}, false, enHints));
+    verifyLayoutGeometry(ModePref::Wifi, false, routeFixBanner, false, true, false, false, enHints);
+
+    const SetupBannerState defaultMicBanner =
+        computeSetupBannerState(ModePref::Wifi, true, false, false, VbCableHealthStatus::Healthy, false, true, false,
+                                /*outputNotVbCable=*/false, /*dismissDefaultMicHint=*/false);
+    const WindowLayout loDefaultMic = computeWindowLayout(ModePref::Wifi, false, defaultMicBanner, false, true, false,
+                                                          SensorPanelConfig{}, false, enHints);
+    assert(loDefaultMic.showBannerSoundSettings && loDefaultMic.showBannerDismissDefaultMic);
+    assert(loDefaultMic.btnSetupSoundSettings.w >= enHints.btnSetupSoundSettingsW);
+    assert(loDefaultMic.btnSetupDismissDefaultMic.w >= enHints.btnSetupDismissDefaultMicW);
+    assert(loDefaultMic.btnSetupDismissDefaultMic.x + loDefaultMic.btnSetupDismissDefaultMic.w <
+           loDefaultMic.btnSetupSoundSettings.x);
+    assert(loDefaultMic.btnSetupSoundSettings.x + loDefaultMic.btnSetupSoundSettings.w <= 464);
+    verifyLayoutGeometry(ModePref::Wifi, false, defaultMicBanner, false, true, false, false, enHints);
+
+    // Dismissing default-mic hint collapses the setup banner completely (layoutOffsetY: 96 -> 0)
+    const SetupBannerState dismissedBanner =
+        computeSetupBannerState(ModePref::Wifi, true, false, false, VbCableHealthStatus::Healthy, false, true, false,
+                                /*outputNotVbCable=*/false, /*dismissDefaultMicHint=*/true);
+    const WindowLayout loDismissed = computeWindowLayout(ModePref::Wifi, false, dismissedBanner, false, true, false,
+                                                         SensorPanelConfig{}, false, enHints);
+    assert(defaultMicBanner.layoutOffsetY == 96);
+    assert(dismissedBanner.layoutOffsetY == 0);
+    assert(!loDismissed.showBanner);
+    assert(loDefaultMic.clientHeight - loDismissed.clientHeight == defaultMicBanner.bannerHeight + 6);
 
     // 3. Zero overlaps across all modes, duplex states, and banners with widened English hints
     for (ModePref m : {ModePref::Auto, ModePref::Usb, ModePref::Wifi, ModePref::WifiMic, ModePref::Bluetooth}) {
@@ -1220,6 +1314,110 @@ void testPendingWifiPairingLayoutAutoActivationAndI18n() {
     std::printf("[PASS] Pending Wi-Fi pairing layout, auto-activation gating, and bilingual hints\n");
 }
 
+void testLocalMonitorTopFooterConsistencyAndRecovery() {
+    auto evalDuplexSnapshot = [](bool monActive, bool monSuppressed, bool monPlaying, const std::wstring& errCode,
+                                 nomi::ResolvedLanguage lang) {
+        nomi::EngineStatus st;
+        st.vbcableFound = true;
+        st.localMonitorActive = monActive;
+        st.localMonitorSuppressed = monSuppressed;
+        st.localMonitorPlaying = monActive && !monSuppressed && monPlaying;
+        st.errorCode = errCode;
+
+        nomi::StatusCopyInput in;
+        in.wifiConnected = true;
+        in.wifiDuplexActive = true;
+        in.wifiPeerIp = L"192.168.1.42";
+        in.localMonitorActive = st.localMonitorActive;
+        in.localMonitorSuppressed = st.localMonitorSuppressed;
+        in.localMonitorPlaying = st.localMonitorPlaying;
+        in.errorCode = st.errorCode;
+
+        nomi::populatePlainStatusCopy(in, st, lang);
+        const auto footer = nomi::resolveStatusFooter(st, L"", false, lang);
+        return std::make_pair(st, footer);
+    };
+
+    for (nomi::ResolvedLanguage lang : {nomi::ResolvedLanguage::Chinese, nomi::ResolvedLanguage::English}) {
+        const std::wstring topActiveClaim =
+            (lang == nomi::ResolvedLanguage::Chinese) ? L"本机试音中" : L"Local monitor active";
+        const std::wstring footerActiveClaim =
+            (lang == nomi::ResolvedLanguage::Chinese) ? L"本机试音中" : L"Local speaker monitor active";
+
+        // 1. Same-endpoint suppression -> pending reopen -> recovery -> disable
+        {
+            const auto [stSup, fSup] = evalDuplexSnapshot(true, true, false, L"", lang);
+            assert(stSup.detail == nomi::tr(nomi::StrId::StatusWifiDuplexWatchSpeakerPaused, lang));
+            assert(!containsSubstring(stSup.detail, topActiveClaim));
+            assert(fSup.tone == nomi::StatusFooterTone::Warning);
+            assert(fSup.text == nomi::tr(nomi::StrId::FooterMonitorSuppressed, lang));
+
+            // Even if playing flag were transiently true while suppressed, top & footer stay suppressed/paused
+            const auto [stSupRace, fSupRace] = evalDuplexSnapshot(true, true, true, L"", lang);
+            assert(stSupRace.detail == nomi::tr(nomi::StrId::StatusWifiDuplexWatchSpeakerPaused, lang));
+            assert(!containsSubstring(stSupRace.detail, topActiveClaim));
+            assert(fSupRace.tone == nomi::StatusFooterTone::Warning);
+            assert(fSupRace.text == nomi::tr(nomi::StrId::FooterMonitorSuppressed, lang));
+
+            // Monitor switched off conflicting endpoint, opening new stream (not yet playing)
+            const auto [stOpening, fOpening] = evalDuplexSnapshot(true, false, false, L"", lang);
+            assert(stOpening.detail == nomi::tr(nomi::StrId::StatusWifiDuplexWatchSpeakerPaused, lang));
+            assert(!containsSubstring(stOpening.detail, topActiveClaim));
+            assert(fOpening.tone == nomi::StatusFooterTone::Warning);
+            assert(fOpening.text == nomi::tr(nomi::StrId::FooterWatchSpeakerPaused, lang));
+            assert(!containsSubstring(fOpening.text, footerActiveClaim));
+
+            // Recovered: stream started playing on distinct endpoint
+            const auto [stRec, fRec] = evalDuplexSnapshot(true, false, true, L"", lang);
+            assert(stRec.detail == nomi::tr(nomi::StrId::StatusWifiDuplexMonitorPaused, lang));
+            assert(containsSubstring(stRec.detail, topActiveClaim));
+            assert(fRec.tone == nomi::StatusFooterTone::Warning);
+            assert(fRec.text == nomi::tr(nomi::StrId::FooterMonitorPausesWatchSpeaker, lang));
+            assert(containsSubstring(fRec.text, footerActiveClaim));
+
+            // Monitor disabled: back to normal Wi-Fi Duplex connected
+            const auto [stOff, fOff] = evalDuplexSnapshot(false, false, false, L"", lang);
+            assert(stOff.detail == nomi::tr(nomi::StrId::StatusWifiDuplexConnected, lang));
+            assert(fOff.tone == nomi::StatusFooterTone::Subtle);
+            assert(fOff.text == nomi::tr(nomi::StrId::FooterVirtualMicReady, lang));
+        }
+
+        // 2. Device open failure -> recovery -> disable
+        {
+            const auto [stFail, fFail] = evalDuplexSnapshot(true, false, false, L"WASAPI_MONITOR_OPEN_FAIL", lang);
+            assert(stFail.detail == nomi::tr(nomi::StrId::StatusWifiDuplexWatchSpeakerPaused, lang));
+            assert(!containsSubstring(stFail.detail, topActiveClaim));
+            assert(fFail.tone == nomi::StatusFooterTone::Error);
+            assert(fFail.text == nomi::tr(nomi::StrId::ErrWasapiMonitorOpenFail, lang));
+            assertNoRawFooterCodes(fFail.text);
+
+            // Even if playing flag were stale alongside WASAPI_MONITOR_OPEN_FAIL, top must not claim active
+            const auto [stFailRace, fFailRace] =
+                evalDuplexSnapshot(true, false, true, L"WASAPI_MONITOR_OPEN_FAIL", lang);
+            assert(stFailRace.detail == nomi::tr(nomi::StrId::StatusWifiDuplexWatchSpeakerPaused, lang));
+            assert(!containsSubstring(stFailRace.detail, topActiveClaim));
+            assert(fFailRace.tone == nomi::StatusFooterTone::Error);
+            assert(fFailRace.text == nomi::tr(nomi::StrId::ErrWasapiMonitorOpenFail, lang));
+
+            // Recovered after device reselected / reopened successfully
+            const auto [stRec, fRec] = evalDuplexSnapshot(true, false, true, L"", lang);
+            assert(stRec.detail == nomi::tr(nomi::StrId::StatusWifiDuplexMonitorPaused, lang));
+            assert(containsSubstring(stRec.detail, topActiveClaim));
+            assert(fRec.tone == nomi::StatusFooterTone::Warning);
+            assert(fRec.text == nomi::tr(nomi::StrId::FooterMonitorPausesWatchSpeaker, lang));
+            assert(containsSubstring(fRec.text, footerActiveClaim));
+
+            // Monitor disabled after failure/recovery
+            const auto [stOff, fOff] = evalDuplexSnapshot(false, false, false, L"", lang);
+            assert(stOff.detail == nomi::tr(nomi::StrId::StatusWifiDuplexConnected, lang));
+            assert(fOff.tone == nomi::StatusFooterTone::Subtle);
+            assert(fOff.text == nomi::tr(nomi::StrId::FooterVirtualMicReady, lang));
+        }
+    }
+
+    std::printf("[PASS] Local monitor top/footer consistency across suppression, open failure, playback & recovery\n");
+}
+
 } // namespace
 
 int main() {
@@ -1232,6 +1430,7 @@ int main() {
     testWifiKeyConfirmStateAndMismatchLayout();
     testInlineMonitorLayoutAndLabels();
     testPlainDiagnosticErrorMappingAndFooterPrecedence();
+    testLocalMonitorTopFooterConsistencyAndRecovery();
     testTrayMuteMenuLabelFormatting();
     testSensorTelemetryAdaptiveLayout();
     testPausedStatusCopyAndFiveButtonBar();

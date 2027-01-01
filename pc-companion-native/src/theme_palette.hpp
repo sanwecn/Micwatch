@@ -100,9 +100,12 @@ struct ThemePalette {
     ColorRgb eyeIdle = rgb(145, 155, 170);
     ColorRgb eyeConnected = rgb(248, 252, 255);
     ColorRgb eyeMuted = rgb(120, 128, 140);
+    ColorRgb eyeEchoBlocked = rgb(248, 224, 176);
     ColorRgb ringMuted = rgb(105, 112, 125);
+    ColorRgb ringEchoBlocked = rgb(236, 178, 88);
     ColorRgb ringIdle = rgb(180, 180, 190);
     ColorRgb ringConnected = rgb(235, 235, 245);
+    ColorRgb echoBlocked = rgb(240, 184, 92);
 
     // Setup banner surfaces
     ColorRgb bannerBg = rgb(24, 24, 27);     // #18181B
@@ -194,9 +197,12 @@ constexpr ThemePalette resolveThemePalette(bool highContrast,
     p.eyeIdle = sys.windowText;
     p.eyeConnected = sys.windowText;
     p.eyeMuted = sys.grayText;
+    p.eyeEchoBlocked = sys.windowText;
     p.ringMuted = sys.grayText;
+    p.ringEchoBlocked = focusCol;
     p.ringIdle = sys.windowText;
     p.ringConnected = accentCol;
+    p.echoBlocked = focusCol;
 
     p.bannerBg = sys.window;
     p.bannerHeader = sys.window;

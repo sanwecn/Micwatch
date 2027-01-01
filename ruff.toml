@@ -1,0 +1,10 @@
+target-version = "py312"
+indent-width = 4
+
+[lint]
+select = ["E", "F", "W", "I", "B", "UP", "SIM", "EXE", "RUF"]
+ignore = ["E501"]
+
+[format]
+indent-style = "space"
+line-ending = "lf"

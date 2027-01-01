@@ -2,6 +2,8 @@ package com.nomi.watchmic;
 
 import android.content.Context;
 import android.graphics.drawable.GradientDrawable;
+import android.text.TextUtils;
+import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
 
@@ -180,12 +182,21 @@ public class WifiPairingViewTest {
     private static void testTouchTargetHeights() {
         Context ctx = new Context();
         WifiPairingView view = new WifiPairingView(ctx);
+        ScrollView scroll = (ScrollView) view.getChildAt(0);
+        LinearLayout container = (LinearLayout) scroll.getChildAt(0);
+        TextView titleView = (TextView) container.getChildAt(0);
+        TextView hintView = (TextView) container.getChildAt(2);
+        TestSupport.assertEquals("titleView enables END ellipsize", TextUtils.TruncateAt.END, titleView.getEllipsize());
+        TestSupport.assertEquals("hintView enables END ellipsize", TextUtils.TruncateAt.END, hintView.getEllipsize());
+
         TextView[] targets = view.getFocusTargetsForTest();
         TestSupport.assertEquals("all 14 focus targets present", WifiPairingView.FOCUS_COUNT, targets.length);
         for (int i = 0; i < targets.length; i++) {
             TestSupport.assertTrue("target " + i + " non-null", targets[i] != null);
             TestSupport.assertTrue("target " + i + " minHeight >= 36dp", targets[i].getMinHeight() >= 36);
             TestSupport.assertTrue("target " + i + " minimumHeight >= 36dp", targets[i].getMinimumHeight() >= 36);
+            TestSupport.assertEquals("target " + i + " enables END ellipsize",
+                    TextUtils.TruncateAt.END, targets[i].getEllipsize());
         }
     }
 

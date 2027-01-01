@@ -39,6 +39,8 @@ import android.os.Looper;
 import android.os.PowerManager;
 import android.os.Process;
 import android.os.SystemClock;
+import android.os.VibrationEffect;
+import android.os.Vibrator;
 import android.system.ErrnoException;
 import android.system.Os;
 import android.system.OsConstants;
@@ -81,6 +83,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BooleanSupplier;
 import java.util.function.LongSupplier;
 
 /**
@@ -96,10 +99,13 @@ import java.util.function.LongSupplier;
 public class AudioBridgeService extends Service {
     private static final String TAG = "NomiAudioBridge";
     private static final String CHANNEL_ID = "nomi_mic_channel";
+    static final String ALERT_CHANNEL_ID = "nomi_desk_alert_channel";
     private static final int NOTIF_ID = 1001;
+    static final int ALERT_NOTIF_ID = 1004;
     static final int NOTIF_REQ_OPEN_APP = 0;
     static final int NOTIF_REQ_TOGGLE_MUTE = 1002;
     static final int NOTIF_REQ_STOP_BRIDGE = 1003;
+    static final int NOTIF_REQ_OPEN_ALERT = 1004;
     static final String ACTION_TOGGLE_MUTE = "com.nomi.watchmic.action.TOGGLE_MUTE";
     static final String ACTION_STOP_BRIDGE = "com.nomi.watchmic.action.STOP_BRIDGE";
     private static final long DTX_HEARTBEAT_MS = 350L;
@@ -163,6 +169,7 @@ public class AudioBridgeService extends Service {
         default void onWifiDuplexChanged(boolean duplexActive) {}
         default void onWifiKeyMismatchHint(boolean active) {}
         default void onWifiPairingKeyMismatch(long attemptId) {}
+        default void onEchoSuppressedChanged(boolean suppressed) {}
         default void onSpeakerVolumeChanged(float volume01) {}
         default void onDeskAlert(int kind, String label) {}
         default void onRoomCalibrationChanged(boolean active, float progress01) {}
@@ -176,12 +183,14 @@ public class AudioBridgeService extends Service {
 
     private final IBinder binder = new LocalBinder();
     private volatile BridgeCallback callback;
+    private volatile boolean callbackUiVisible = false;
 
     private volatile Mode currentMode = Mode.NONE;
     private volatile boolean muted = false;
     private volatile float micGain = DEFAULT_MIC_GAIN; // 6.0 .. 50.0 calibrated for Mi Watch -45dBFS MEMS mic
     private volatile boolean connected = false;
     private volatile boolean wifiDuplexActive = false;
+    private volatile boolean echoSuppressed = false;
     private volatile BridgeError activeError = null;
     private volatile boolean activeErrorRecoverable = false;
     private volatile Mode lastFailedMode = Mode.NONE;
@@ -597,7 +606,16 @@ public class AudioBridgeService extends Service {
     }
 
     public void setCallback(BridgeCallback cb) {
+        setCallback(cb, cb != null);
+    }
+
+    public void setCallback(BridgeCallback cb, boolean uiVisible) {
+        this.callbackUiVisible = (cb != null) && uiVisible;
         this.callback = cb;
+    }
+
+    public void setCallbackUiVisible(boolean visible) {
+        this.callbackUiVisible = visible && this.callback != null;
     }
 
     public Mode getCurrentMode() {
@@ -614,6 +632,10 @@ public class AudioBridgeService extends Service {
 
     public boolean isWifiDuplexActive() {
         return wifiDuplexActive;
+    }
+
+    public boolean isEchoSuppressed() {
+        return echoSuppressed;
     }
 
     public boolean isWifiKeyMismatchHintActive() {
@@ -781,6 +803,10 @@ public class AudioBridgeService extends Service {
     }
 
     public boolean setWifiPsk(byte[] psk) {
+        return setWifiPsk(psk, null);
+    }
+
+    private boolean setWifiPsk(byte[] psk, BooleanSupplier isCanceled) {
         if (psk == null || psk.length != Protocol.WIFI_CRYPTO_KEY_LEN) {
             return false;
         }
@@ -788,6 +814,10 @@ public class AudioBridgeService extends Service {
         final long mutationEpoch;
         final CountDownLatch latchToOpen;
         synchronized (wifiCryptoLock) {
+            if (isCanceled != null && isCanceled.getAsBoolean()) {
+                Arrays.fill(copy, (byte) 0);
+                return false;
+            }
             mutationEpoch = wifiPskMutationEpoch.incrementAndGet();
             wifiPsk = copy;
             pendingWifiPsk = null;
@@ -827,11 +857,22 @@ public class AudioBridgeService extends Service {
         return true;
     }
 
+    byte[] deriveWifiPairingPsk(String pairingCode) {
+        return WifiCrypto.derivePskFromPairingCode(pairingCode);
+    }
+
     public boolean setWifiPairingCode(String pairingCode) {
+        return setWifiPairingCode(pairingCode, null);
+    }
+
+    public boolean setWifiPairingCode(String pairingCode, BooleanSupplier isCanceled) {
+        if (isCanceled != null && isCanceled.getAsBoolean()) {
+            return false;
+        }
         try {
-            byte[] derived = WifiCrypto.derivePskFromPairingCode(pairingCode);
+            byte[] derived = deriveWifiPairingPsk(pairingCode);
             try {
-                return setWifiPsk(derived);
+                return setWifiPsk(derived, isCanceled);
             } finally {
                 Arrays.fill(derived, (byte) 0);
             }
@@ -1602,6 +1643,7 @@ public class AudioBridgeService extends Service {
         lastSpkVis = 0f;
         lastSpkAudioMs = 0L;
         lastSpkActiveMs = 0L;
+        notifyEchoSuppressed(false);
     }
 
     /**
@@ -2036,6 +2078,12 @@ public class AudioBridgeService extends Service {
                         disconnectedSinceMs = clockElapsedMs();
                         notifyConnected(false);
                     }
+                } catch (SecurityException e) {
+                    if (isSessionActive(gen)) {
+                        Log.w(TAG, "BT permission denied: " + e.getMessage());
+                        failSession(gen, BridgeError.BLUETOOTH_UNAVAILABLE, false);
+                    }
+                    return;
                 } catch (Exception e) {
                     if (isSessionActive(gen)) {
                         Log.w(TAG, "BT loop err: " + e.getMessage());
@@ -2057,6 +2105,11 @@ public class AudioBridgeService extends Service {
                     }
                     sleepQuietly(1000);
                 }
+            }
+        } catch (SecurityException e) {
+            if (isSessionActive(gen)) {
+                Log.w(TAG, "BT permission denied: " + e.getMessage());
+                failSession(gen, BridgeError.BLUETOOTH_UNAVAILABLE, false);
             }
         } finally {
             if (!handedOffToBtWait) {
@@ -2890,12 +2943,14 @@ public class AudioBridgeService extends Service {
 
                 duplexNow = allowDuplex && wifiDuplexActive;
                 if (!duplexNow) {
+                    notifyEchoSuppressed(false);
                     peerState.duplexAudioRoutingActive =
                             teardownWifiDuplexPlayback(peerState.duplexAudioRoutingActive);
                 }
 
                 long sinceSpk = now - lastSpkActiveMs;
-                boolean echoSuppressed = duplexNow && (sinceSpk < 360L);
+                boolean echoSuppressedNow = duplexNow && (sinceSpk < 360L);
+                notifyEchoSuppressed(echoSuppressedNow);
                 byte flags = (byte) ((muted ? Protocol.FLAG_MUTED : 0) | (duplexNow ? Protocol.FLAG_DUPLEX : 0));
                 wifiTotalFrames++;
 
@@ -2929,11 +2984,11 @@ public class AudioBridgeService extends Service {
                     }
                 }
 
-                if (muted || echoSuppressed) {
+                if (muted || echoSuppressedNow) {
                     wifiDtxFrames++;
                     // DTX during mute or speaker echo-interlock: zero radio spam & freeze AGC
                     echoReleaseGain = 0f;
-                    if (!muted && echoSuppressed) {
+                    if (!muted && echoSuppressedNow) {
                         notifyLevel(readCurrentSpkVis(now));
                     } else {
                         notifyLevel(0f);
@@ -2951,7 +3006,7 @@ public class AudioBridgeService extends Service {
                         lastTelemetryMs = now;
                         seq = (seq + 1) & 0xFFFF;
                         emitWifiTelemetry(
-                                session, peer, flags, battPct, sampleRate, seq, duplexNow, echoSuppressed,
+                                session, peer, flags, battPct, sampleRate, seq, duplexNow, echoSuppressedNow,
                                 wifiStartBattPct, now - wifiSessionStartMs, wifiAudioReadErrors,
                                 wifiTotalFrames, wifiDtxFrames, wifiHandshakesAtStart,
                                 telemetryPayload, wirePkt, hbDp);
@@ -4211,9 +4266,23 @@ public class AudioBridgeService extends Service {
 
     private void notifyConnected(boolean conn) {
         this.connected = conn;
+        if (!conn) {
+            notifyEchoSuppressed(false);
+        }
         BridgeCallback cb = callback;
         if (cb != null) cb.onConnectionChanged(conn);
         refreshForegroundNotification();
+    }
+
+    private void notifyEchoSuppressed(boolean suppressed) {
+        if (this.echoSuppressed == suppressed) {
+            return;
+        }
+        this.echoSuppressed = suppressed;
+        BridgeCallback cb = callback;
+        if (cb != null) {
+            cb.onEchoSuppressedChanged(suppressed);
+        }
     }
 
     private void notifyLevel(float level) {
@@ -4356,10 +4425,14 @@ public class AudioBridgeService extends Service {
     }
 
     private void createNotificationChannel() {
+        NotificationManager nm = getSystemService(NotificationManager.class);
+        if (nm == null) return;
         NotificationChannel ch = new NotificationChannel(
                 CHANNEL_ID, WatchStrings.notifChannelName(), NotificationManager.IMPORTANCE_LOW);
-        NotificationManager nm = getSystemService(NotificationManager.class);
-        if (nm != null) nm.createNotificationChannel(ch);
+        nm.createNotificationChannel(ch);
+        NotificationChannel alertCh = new NotificationChannel(
+                ALERT_CHANNEL_ID, WatchStrings.alertNotifChannelName(), NotificationManager.IMPORTANCE_HIGH);
+        nm.createNotificationChannel(alertCh);
     }
 
     public void refreshNotificationLanguage() {
@@ -4741,12 +4814,63 @@ public class AudioBridgeService extends Service {
         return Math.min(1.0f, (float) Math.sqrt(sumSq / samples) * 3.0f);
     }
 
-    private void handleDeskAlertPayload(byte[] data, int offset, int len) {
+    void handleDeskAlertPayload(byte[] data, int offset, int len) {
         Protocol.DeskAlertPayload alert = Protocol.parseDeskAlertPayload(data, offset, len);
         if (alert == null) return;
         BridgeCallback cb = callback;
-        if (cb != null) {
+        if (cb != null && (callbackUiVisible || alert.kind == Protocol.DESK_ALERT_DOOR)) {
             cb.onDeskAlert(alert.kind, alert.label);
+            return;
+        }
+        postBackgroundDeskAlert(alert.kind, alert.label);
+    }
+
+    private void postBackgroundDeskAlert(int kind, String label) {
+        if (destroying.get()) return;
+        String title = WatchStrings.deskAlertNotifTitle(kind);
+        String body = (label != null) ? label.trim() : "";
+        if (body.isEmpty()) {
+            body = title;
+        }
+        try {
+            NotificationManager nm = getSystemService(NotificationManager.class);
+            if (nm != null) {
+                Intent intent = new Intent(this, MainActivity.class);
+                PendingIntent pi = PendingIntent.getActivity(
+                        this, NOTIF_REQ_OPEN_ALERT, intent, PendingIntent.FLAG_UPDATE_CURRENT);
+                Notification notif = new Notification.Builder(this, ALERT_CHANNEL_ID)
+                        .setContentTitle(title)
+                        .setContentText(body)
+                        .setSmallIcon(R.drawable.ic_launcher)
+                        .setContentIntent(pi)
+                        .setAutoCancel(true)
+                        .build();
+                nm.notify(ALERT_NOTIF_ID, notif);
+            }
+        } catch (RuntimeException e) {
+            Log.w(TAG, "Background alert notification failed: " + e);
+        }
+        vibrateForDeskAlert(kind);
+    }
+
+    private void vibrateForDeskAlert(int kind) {
+        try {
+            Vibrator vibrator = getSystemService(Vibrator.class);
+            if (vibrator == null || !vibrator.hasVibrator()) return;
+            if (kind == Protocol.DESK_ALERT_SUCCESS) {
+                vibrator.vibrate(VibrationEffect.createWaveform(
+                        new long[]{0, 22, 55, 38}, new int[]{0, 165, 0, 235}, -1));
+            } else if (kind == Protocol.DESK_ALERT_ERROR) {
+                vibrator.vibrate(VibrationEffect.createWaveform(
+                        new long[]{0, 42, 48, 42, 48, 60}, new int[]{0, 240, 0, 240, 0, 255}, -1));
+            } else if (kind == Protocol.DESK_ALERT_DOOR) {
+                vibrator.vibrate(VibrationEffect.createWaveform(
+                        new long[]{0, 55, 45, 55}, new int[]{0, 255, 0, 255}, -1));
+            } else {
+                vibrator.vibrate(VibrationEffect.createOneShot(26, 180));
+            }
+        } catch (RuntimeException e) {
+            Log.w(TAG, "Background alert vibration failed: " + e);
         }
     }
 
@@ -4941,7 +5065,8 @@ public class AudioBridgeService extends Service {
             sFlags |= Protocol.SENSOR_LIVE_HAS_BARO;
             baroDeltaDpa = (int) Math.round(baroSnapshotScratch.currentDeltaPa * 10.0);
             double baseHpa = baroSnapshotScratch.baselinePa / 100.0;
-            baroBaseOffset = (int) Math.max(0L, Math.min(65535L, Math.round((baseHpa - 800.0) * 100.0)));
+            baroBaseOffset = (int) Math.max(
+                    0L, Math.min(65535L, Math.round((baseHpa - Protocol.SENSOR_LIVE_BARO_BASE_HPA) * 100.0)));
         }
         Protocol.encodeSensorLivePayload(
                 sensorLiveEncodeScratch, 0, sFlags, curLux, baseLux, baroDeltaDpa, baroThreshDpa, baroBaseOffset);
@@ -5050,10 +5175,17 @@ public class AudioBridgeService extends Service {
         return buildStreamingAudioTrack(attrs, fmt, bufferBytes, AudioTrack.PERFORMANCE_MODE_NONE);
     }
 
+    static final double RIR_SWEEP_MARKER_HZ = 4000.0;
+    static final double RIR_SWEEP_MARKER_SEC = 0.060;
+    static final double RIR_SWEEP_GAP_SEC = 0.040;
+    static final double RIR_SWEEP_DURATION_SEC = 0.600;
+    static final double RIR_SWEEP_START_HZ = 250.0;
+    static final double RIR_SWEEP_END_HZ = 12000.0;
+
     static byte[] synthesizeRirSweepPcm16Le(int sr) {
-        final int markerN = (int) Math.round(0.060 * sr);
-        final int gapN = (int) Math.round(0.040 * sr);
-        final int sweepN = (int) Math.round(0.600 * sr);
+        final int markerN = (int) Math.round(RIR_SWEEP_MARKER_SEC * sr);
+        final int gapN = (int) Math.round(RIR_SWEEP_GAP_SEC * sr);
+        final int sweepN = (int) Math.round(RIR_SWEEP_DURATION_SEC * sr);
         final int tailN = (int) Math.round(0.080 * sr);
         final int totalN = markerN + gapN + sweepN + tailN;
         byte[] pcmBytes = new byte[totalN * 2];
@@ -5061,7 +5193,7 @@ public class AudioBridgeService extends Service {
         final double amp = 0.22 * 32767.0;
         final int fadeN = 240; // 5 ms cosine fade-in/out prevents speaker clicks
         final double fadeStep = Math.PI / fadeN;
-        final double markerOmega = 2.0 * Math.PI * 4000.0 / sr;
+        final double markerOmega = 2.0 * Math.PI * RIR_SWEEP_MARKER_HZ / sr;
         // 4 kHz start marker
         for (int i = 0; i < markerN; i++) {
             double env = 1.0;
@@ -5072,9 +5204,9 @@ public class AudioBridgeService extends Service {
             pcmBytes[i * 2 + 1] = (byte) ((v >> 8) & 0xFF);
         }
         // 600 ms log-sine sweep 250 Hz -> 12,000 Hz
-        final double f0 = 250.0;
-        final double f1 = 12000.0;
-        final double dur = 0.600;
+        final double f0 = RIR_SWEEP_START_HZ;
+        final double f1 = RIR_SWEEP_END_HZ;
+        final double dur = RIR_SWEEP_DURATION_SEC;
         final double logRatio = Math.log(f1 / f0);
         final double phaseScale = 2.0 * Math.PI * (dur * f0 / logRatio);
         final double expStep = Math.exp(logRatio / (dur * sr));

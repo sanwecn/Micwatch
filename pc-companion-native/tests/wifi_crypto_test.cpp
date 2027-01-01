@@ -25,6 +25,21 @@ template <size_t N> std::array<uint8_t, N> hexToArray(const std::string& hex) {
     return out;
 }
 
+std::string buildWifiWatchHello(const std::array<uint8_t, WIFI_CRYPTO_KEY_LEN>& psk, int batteryPct,
+                                const std::array<uint8_t, WIFI_CRYPTO_HS_NONCE_LEN>& watchNonce) {
+    uint8_t mac[32]{};
+    crypto_detail::hmacSha256Parts(
+        psk.data(), psk.size(),
+        {{reinterpret_cast<const uint8_t*>(WIFI_HS_LABEL_W2P), sizeof(WIFI_HS_LABEL_W2P) - 1},
+         {watchNonce.data(), watchNonce.size()}},
+        mac);
+    std::string msg = std::string(DISCOVER_WATCH_PREFIX) + std::to_string(batteryPct) +
+                      ":16:v2:" + crypto_detail::toHex(watchNonce.data(), watchNonce.size()) + ":" +
+                      crypto_detail::toHex(mac, WIFI_CRYPTO_HS_AUTH_LEN);
+    crypto_detail::secureZero(mac, sizeof(mac));
+    return msg;
+}
+
 void testHexAndSha256Helpers() {
     // Empty inputs
     assert(crypto_detail::toHex(nullptr, 0).empty());
@@ -156,12 +171,12 @@ void testHandshakeAuth() {
 
     std::string watchHello = buildWifiWatchHello(psk, 88, watchNonce);
     std::array<uint8_t, 16> parsed{};
-    assert(parseAndVerifyWifiWatchHello(watchHello, psk, parsed));
+    assert(verifyWifiWatchHello(watchHello, psk, parsed) == WifiHelloVerifyStatus::Ok);
     assert(parsed == watchNonce);
 
-    // Wrong PSK or legacy cleartext discovery must fail
-    assert(!parseAndVerifyWifiWatchHello(watchHello, wrongPsk, parsed));
-    assert(!parseAndVerifyWifiWatchHello("NOMI_WATCH_HELLO:88:16", psk, parsed));
+    // Wrong PSK or legacy cleartext discovery must fail with precise status
+    assert(verifyWifiWatchHello(watchHello, wrongPsk, parsed) == WifiHelloVerifyStatus::HmacMismatch);
+    assert(verifyWifiWatchHello("NOMI_WATCH_HELLO:88:16", psk, parsed) == WifiHelloVerifyStatus::Malformed);
     std::cout << "[PASS] Mutually authenticated v2 discovery handshake" << std::endl;
 }
 
@@ -288,7 +303,7 @@ void testDiscoveryHmacMismatchClassificationAndTracker() {
     // Structurally valid v2 hello signed with a different PSK -> HmacMismatch
     parsedNonce.fill(0);
     assert(verifyWifiWatchHello(validHello, pskB, parsedNonce) == WifiHelloVerifyStatus::HmacMismatch);
-    assert(!parseAndVerifyWifiWatchHello(validHello, pskB, parsedNonce));
+    assert(parsedNonce == (std::array<uint8_t, WIFI_CRYPTO_HS_NONCE_LEN>{}));
 
     // Malformed / legacy v1 / truncated / non-hex packets -> Malformed (never HmacMismatch)
     assert(verifyWifiWatchHello("NOMI_MIC_WATCH:82:16", pskB, parsedNonce) == WifiHelloVerifyStatus::Malformed);

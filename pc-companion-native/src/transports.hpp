@@ -883,17 +883,29 @@ public:
         audio_.enumerateDevices(outputs, loopbacks, vbCableFound, &health);
         btDevices = listPairedBluetoothDevices();
         const bool btPairedFound = !btDevices.empty();
+        std::vector<std::wstring> vbCableOutputIds;
+        for (const auto& out : outputs) {
+            if (containsInsensitive(out.name, L"cable input")) {
+                vbCableOutputIds.push_back(out.id);
+            }
+        }
         bool healthChanged = false;
+        bool outputRouteChanged = false;
         {
             std::lock_guard<std::mutex> lk(statusMtx_);
             if (vbCableHealth_ != health) {
                 vbCableHealth_ = health;
                 healthChanged = true;
             }
+            vbCableOutputIds_ = std::move(vbCableOutputIds);
+            if (outputConfigured_) {
+                const bool routed = isCurrentOutputVbCableLocked();
+                outputRouteChanged = (outputIsVbCable_.exchange(routed, std::memory_order_acq_rel) != routed);
+            }
         }
         bool foundChanged = (vbCableFound_.exchange(vbCableFound) != vbCableFound);
         bool btChanged = (btPairedDevicesFound_.exchange(btPairedFound, std::memory_order_acq_rel) != btPairedFound);
-        if (foundChanged || healthChanged || btChanged) {
+        if (foundChanged || healthChanged || outputRouteChanged || btChanged) {
             notifyStateChanged();
         }
     }
@@ -942,6 +954,12 @@ public:
         {
             std::lock_guard<std::mutex> lbLk(wifiLoopbackMtx_);
             wifiLoopbackRunning_ = false;
+        }
+        {
+            std::lock_guard<std::mutex> lk(statusMtx_);
+            currentOutputDeviceId_ = outputDeviceId;
+            outputConfigured_ = true;
+            outputIsVbCable_.store(isCurrentOutputVbCableLocked(), std::memory_order_release);
         }
         audio_.start(outputDeviceId);
         // Zero overhead in USB/BT: WASAPI Loopback is only started while Wi-Fi necklace mode is connected!
@@ -997,6 +1015,7 @@ public:
             return;
         }
         if (paused) {
+            clearEchoBlockedState();
             usbExpectedDisconnect_.store(true, std::memory_order_release);
             btExpectedDisconnect_.store(true, std::memory_order_release);
             lastDisconnectExpected_.store(true, std::memory_order_release);
@@ -1027,6 +1046,9 @@ public:
     void setMode(ModePref mode) {
         if (mode_.exchange(mode, std::memory_order_acq_rel) != mode) {
             audio_.resetNoiseSuppressor();
+            if (mode != ModePref::Wifi && mode != ModePref::Auto) {
+                clearEchoBlockedState();
+            }
         }
         const bool isPausedNow = paused_.load(std::memory_order_acquire);
         // Kick active sockets immediately so transport loops abort without blocking the UI thread
@@ -1107,7 +1129,20 @@ public:
         notifyAdbWatchdog(true);
     }
 
-    void setOutputDevice(const std::wstring& devId) { audio_.setOutputDevice(devId); }
+    void setOutputDevice(const std::wstring& devId) {
+        bool routeChanged = false;
+        {
+            std::lock_guard<std::mutex> lk(statusMtx_);
+            currentOutputDeviceId_ = devId;
+            outputConfigured_ = true;
+            const bool routed = isCurrentOutputVbCableLocked();
+            routeChanged = (outputIsVbCable_.exchange(routed, std::memory_order_acq_rel) != routed);
+        }
+        audio_.setOutputDevice(devId);
+        if (routeChanged) {
+            notifyStateChanged();
+        }
+    }
 
     void setLoopbackDevice(const std::wstring& devId) {
         {
@@ -1120,6 +1155,9 @@ public:
     void setMonitorDevice(const std::wstring& devId) { audio_.setMonitorDevice(devId); }
 
     void setLocalMonitor(bool enabled) {
+        if (enabled) {
+            clearEchoBlockedState();
+        }
         ensureControlWorkerStarted();
         controlWorker_.enqueueCoalesced(kCoalesceLocalMonitor,
                                         [this, enabled]() { applyLocalMonitorOnWorker(enabled); });
@@ -1215,7 +1253,13 @@ public:
         legacyGateThreshold_.store(std::isfinite(threshold) ? std::clamp(threshold, 0.005f, 0.080f) : 0.015f,
                                    std::memory_order_relaxed);
     }
-    void setEchoInterlock(bool en) { echoInterlock_.store(en); }
+    void setEchoInterlock(bool en) {
+        echoInterlock_.store(en, std::memory_order_release);
+        if (!en) {
+            clearEchoBlockedState();
+            notifyStateChanged();
+        }
+    }
     void setBufferPreset(BufferPreset preset) { audio_.setBufferPreset(preset); }
 
     bool isWifiPaired() const { return wifiPskReady_.load(std::memory_order_acquire); }
@@ -1336,6 +1380,7 @@ public:
 
     LiveMeters getLiveMeters() const noexcept {
         LiveMeters m;
+        m.echoBlocked = isEchoBlockedNow(GetTickCount64());
         m.micLevel = micLevel_.load(std::memory_order_relaxed);
         m.micPeakDbfs = micPeakDbfs_.load(std::memory_order_relaxed);
         m.micClipCount = micClipCount_.load(std::memory_order_relaxed);
@@ -1351,6 +1396,7 @@ public:
     EngineStatus getStatus() {
         EngineStatus st;
         st.vbcableFound = vbCableFound_.load();
+        st.outputIsVbCable = outputIsVbCable_.load(std::memory_order_acquire);
         {
             std::lock_guard<std::mutex> lk(statusMtx_);
             st.vbCableHealth = vbCableHealth_;
@@ -1362,8 +1408,10 @@ public:
         st.outputPaused = audio_.isOutputPaused();
         st.localMonitorActive = localMonitorEnabled_.load(std::memory_order_acquire);
         st.localMonitorSuppressed = audio_.isMonitorSuppressed();
+        st.localMonitorPlaying = st.localMonitorActive && !st.localMonitorSuppressed && audio_.isMonitorPlaying();
         st.battery = battery_.load();
         st.muted = muted_.load();
+        st.echoBlocked = isEchoBlockedNow(GetTickCount64());
         st.micLevel = micLevel_.load();
         st.spkLevel = spkLevel_.load();
         st.bufferMs = audio_.getBufferMs();
@@ -1398,6 +1446,9 @@ public:
         in.usbConnected = (ownedTransport == ActiveTransport::Usb);
         in.wifiConnected = isWifiTransport(ownedTransport);
         in.wifiDuplexActive = (ownedTransport == ActiveTransport::WifiDuplex);
+        in.localMonitorActive = st.localMonitorActive;
+        in.localMonitorSuppressed = st.localMonitorSuppressed;
+        in.localMonitorPlaying = st.localMonitorPlaying;
         in.btConnected = (ownedTransport == ActiveTransport::Bluetooth);
         in.hasPairedBtDevice = btPairedDevicesFound_.load(std::memory_order_acquire);
         in.wifiPaired = st.wifiPaired;
@@ -1443,8 +1494,9 @@ public:
             }
         }
 
-        populatePlainStatusCopy(in, st);
         diag_.getActiveError(st.errorCode, st.errorSummary);
+        in.errorCode = st.errorCode;
+        populatePlainStatusCopy(in, st);
         return st;
     }
 
@@ -1845,10 +1897,26 @@ private:
         beginTelemetrySession(transport, startBattery, sessionGen);
     }
 
+    void clearEchoBlockedState() noexcept {
+        echoBlocked_.store(false, std::memory_order_release);
+        lastEchoBlockedMs_.store(0, std::memory_order_release);
+        lastPassedMicMs_.store(0, std::memory_order_release);
+    }
+
+    bool isEchoBlockedNow(uint64_t nowMs) const noexcept {
+        const bool duplexConnected = (transportOwnership_.activeTransport() == ActiveTransport::WifiDuplex);
+        return resolveEchoBlockedWithHold(
+            duplexConnected, paused_.load(std::memory_order_acquire), echoInterlock_.load(std::memory_order_acquire),
+            localMonitorEnabled_.load(std::memory_order_acquire), echoBlocked_.load(std::memory_order_acquire),
+            lastDownlinkActiveMs_.load(std::memory_order_relaxed), lastEchoBlockedMs_.load(std::memory_order_acquire),
+            lastPassedMicMs_.load(std::memory_order_acquire), nowMs);
+    }
+
     // Caller must hold audioStateTransitionMtx_ after transportOwnership_.release(...) returns true.
     void finalizeReleasedSessionLocked(ActiveTransport transport, bool expected, uint64_t sessionGen) {
         finishTelemetrySession(transport, expected, sessionGen);
         lastDisconnectExpected_.store(expected, std::memory_order_release);
+        clearEchoBlockedState();
         micLevel_.store(0.0f);
         micPeakDbfs_.store(kMicMeterFloorDbfs, std::memory_order_relaxed);
         audio_.setTelemetrySuppressed(true);
@@ -3659,10 +3727,12 @@ private:
             wifiDownlinkQueue_.clear();
             spkLevel_.store(0.0f, std::memory_order_relaxed);
             lastDownlinkActiveMs_.store(0, std::memory_order_relaxed);
+            clearEchoBlockedState();
         }
     }
 
     void disconnectWifi(bool expected = false) {
+        clearEchoBlockedState();
         bool duplexWasActive;
         bool wasWifiConnected;
         bool releasedOwnership;
@@ -3899,6 +3969,12 @@ private:
                     [this, s, &dst](uint8_t type, uint8_t flags, const uint8_t* payload, size_t payloadLen) {
                         sendWifiDownlinkPacket(s, dst, type, flags, payload, payloadLen);
                     });
+                if (frame.kind == WifiDownlinkFrameKind::Audio &&
+                    lastDownlinkActiveMs_.load(std::memory_order_relaxed) == frame.timestampMs &&
+                    shouldBlockEchoInterlock(true, false, echoInterlock_.load(std::memory_order_relaxed), true)) {
+                    echoBlocked_.store(true, std::memory_order_release);
+                    lastEchoBlockedMs_.store(frame.timestampMs, std::memory_order_release);
+                }
             }
             if (!running_.load(std::memory_order_acquire)) break;
             if (!poppedAny) {
@@ -4171,17 +4247,25 @@ private:
                     return;
                 }
 
-                bool recentDownlink = (now - lastDownlinkActiveMs_.load(std::memory_order_relaxed)) < 420;
-                bool echoBlocked =
-                    (type == TYPE_MIC_AUDIO && dec.payloadLen > 0) &&
-                    shouldBlockEchoInterlock(wantDuplex, localMon, echoInterlock_.load(std::memory_order_relaxed),
-                                             recentDownlink);
-                if (echoBlocked) {
+                const uint64_t lastDlMs = lastDownlinkActiveMs_.load(std::memory_order_relaxed);
+                const WifiUplinkEchoGateResult echoGate =
+                    evaluateWifiUplinkEchoGate(type, dec.payloadLen, isMuted, wantDuplex, localMon,
+                                               echoInterlock_.load(std::memory_order_relaxed), lastDlMs, now);
+                if (echoGate.echoInterlockActive) {
+                    echoBlocked_.store(true, std::memory_order_release);
+                    lastEchoBlockedMs_.store(now, std::memory_order_release);
+                } else {
+                    echoBlocked_.store(false, std::memory_order_release);
+                }
+                if (echoGate.dropMicPacket) {
                     audio_.setTelemetrySuppressed(true);
                     micLevel_.store(0.0f, std::memory_order_relaxed);
                     micPeakDbfs_.store(kMicMeterFloorDbfs, std::memory_order_relaxed);
                 } else {
                     handleWatchMicPacket(type, dec.payload, dec.payloadLen, srKhz, 16000u, true, isMuted, !wantDuplex);
+                    if (echoGate.passedNonMutedMicAudio) {
+                        lastPassedMicMs_.store(now, std::memory_order_release);
+                    }
                 }
             };
 
@@ -4790,7 +4874,19 @@ private:
     std::atomic<bool> wifiDuplexActive_{false};
     std::atomic<bool> btConnected_{false};
     std::atomic<bool> btPairedDevicesFound_{false};
+    bool isCurrentOutputVbCableLocked() const {
+        if (currentOutputDeviceId_.empty()) {
+            return false;
+        }
+        return std::any_of(vbCableOutputIds_.begin(), vbCableOutputIds_.end(),
+                           [&](const std::wstring& id) { return id == currentOutputDeviceId_; });
+    }
+
     std::atomic<bool> vbCableFound_{false};
+    std::atomic<bool> outputIsVbCable_{true};
+    std::vector<std::wstring> vbCableOutputIds_;
+    std::wstring currentOutputDeviceId_;
+    bool outputConfigured_ = false;
     std::atomic<bool> usbExpectedDisconnect_{false};
     std::atomic<bool> btExpectedDisconnect_{false};
     std::atomic<bool> lastDisconnectExpected_{false};
@@ -4806,6 +4902,9 @@ private:
     std::atomic<float> rnnoiseStrength_{1.0f};
     std::atomic<float> legacyGateThreshold_{0.015f};
     std::atomic<bool> echoInterlock_{true};
+    std::atomic<bool> echoBlocked_{false};
+    std::atomic<uint64_t> lastEchoBlockedMs_{0};
+    std::atomic<uint64_t> lastPassedMicMs_{0};
     std::atomic<bool> localMonitorEnabled_{false};
 
     std::mutex monitorOpMtx_;

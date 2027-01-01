@@ -23,6 +23,7 @@ import java.util.concurrent.atomic.AtomicInteger;
  * 6. End-to-end loopback AudioBridgeService test with 1000 Hz tone AudioRecord
  */
 public class WifiCryptoTest {
+
     public static void main(String[] args) throws Exception {
         TestSupport.resetPassed();
         testHkdfRfc5869Vector1();
@@ -81,44 +82,45 @@ public class WifiCryptoTest {
     }
 
     private static void testPbkdf2EdgeCasesAndFallbackParity() throws Exception {
-        // 1. Multi-block output (keyLen > 32) parity between public API, SecretKeyFactory, and Mac fallback
+        // 1. Multi-block output (keyLen > 32) parity between pbkdf2HmacSha256Chars, SecretKeyFactory, and Mac fallback
+        char[] asciiPassChars = "password".toCharArray();
         byte[] asciiPass = "password".getBytes(StandardCharsets.US_ASCII);
         byte[] salt = "salt".getBytes(StandardCharsets.US_ASCII);
         for (int keyLen : new int[]{16, 32, 48, 64, 75}) {
-            byte[] viaPublic = WifiCrypto.pbkdf2HmacSha256(asciiPass, salt, 2048, keyLen);
-            byte[] viaSkf = WifiCrypto.pbkdf2WithSecretKeyFactory("password".toCharArray(), salt, 2048, keyLen);
+            byte[] viaChars = WifiCrypto.pbkdf2HmacSha256Chars(asciiPassChars, salt, 2048, keyLen);
+            byte[] viaSkf = WifiCrypto.pbkdf2WithSecretKeyFactory(asciiPassChars, salt, 2048, keyLen);
             byte[] viaMac = WifiCrypto.pbkdf2HmacSha256Mac(asciiPass, salt, 2048, keyLen);
-            TestSupport.assertTrue("PBKDF2 output length " + keyLen, viaPublic.length == keyLen);
-            TestSupport.assertBytesEquals("PBKDF2 public vs SecretKeyFactory parity (len=" + keyLen + ")",
-                    viaSkf, viaPublic);
+            TestSupport.assertTrue("PBKDF2 output length " + keyLen, viaChars.length == keyLen);
+            TestSupport.assertBytesEquals("PBKDF2 chars vs SecretKeyFactory parity (len=" + keyLen + ")",
+                    viaSkf, viaChars);
             TestSupport.assertBytesEquals("PBKDF2 SecretKeyFactory vs Mac fallback parity (len=" + keyLen + ")",
                     viaMac, viaSkf);
         }
 
-        // 2. Valid multibyte UTF-8 password parity between SecretKeyFactory and Mac fallback
+        // 2. Valid multibyte UTF-8 password parity between pbkdf2HmacSha256Chars, SecretKeyFactory, and Mac fallback
         String utf8Str = "pass-\u00e9-\u4e2d\u6587-\ud83d\ude80";
+        char[] utf8Chars = utf8Str.toCharArray();
         byte[] utf8Bytes = utf8Str.getBytes(StandardCharsets.UTF_8);
-        byte[] utf8Public = WifiCrypto.pbkdf2HmacSha256(utf8Bytes, salt, 1000, 48);
-        byte[] utf8Skf = WifiCrypto.pbkdf2WithSecretKeyFactory(utf8Str.toCharArray(), salt, 1000, 48);
+        byte[] utf8ViaChars = WifiCrypto.pbkdf2HmacSha256Chars(utf8Chars, salt, 1000, 48);
+        byte[] utf8Skf = WifiCrypto.pbkdf2WithSecretKeyFactory(utf8Chars, salt, 1000, 48);
         byte[] utf8Mac = WifiCrypto.pbkdf2HmacSha256Mac(utf8Bytes, salt, 1000, 48);
-        TestSupport.assertBytesEquals("PBKDF2 UTF-8 public vs SecretKeyFactory parity", utf8Skf, utf8Public);
+        TestSupport.assertBytesEquals("PBKDF2 UTF-8 chars vs SecretKeyFactory parity", utf8Skf, utf8ViaChars);
         TestSupport.assertBytesEquals("PBKDF2 UTF-8 SecretKeyFactory vs Mac fallback parity", utf8Mac, utf8Skf);
 
-        // 3. Non-UTF-8 raw byte password must route to Mac fallback without UTF-8 replacement corruption
+        // 3. Non-UTF-8 raw byte passwords in Mac fallback remain distinct without UTF-8 replacement corruption
         byte[] nonUtf8A = new byte[]{(byte) 0xFF, (byte) 0xFE, (byte) 0x80, 0x01};
         byte[] nonUtf8B = new byte[]{(byte) 0xFF, (byte) 0xFD, (byte) 0x80, 0x01};
-        byte[] rawPublicA = WifiCrypto.pbkdf2HmacSha256(nonUtf8A, salt, 100, 40);
         byte[] rawMacA = WifiCrypto.pbkdf2HmacSha256Mac(nonUtf8A, salt, 100, 40);
-        byte[] rawPublicB = WifiCrypto.pbkdf2HmacSha256(nonUtf8B, salt, 100, 40);
-        TestSupport.assertBytesEquals("non-UTF-8 raw password matches Mac fallback", rawMacA, rawPublicA);
+        byte[] rawMacB = WifiCrypto.pbkdf2HmacSha256Mac(nonUtf8B, salt, 100, 40);
+        TestSupport.assertTrue("non-UTF-8 Mac fallback output length 40", rawMacA.length == 40);
         TestSupport.assertTrue("distinct non-UTF-8 raw passwords do not collide via replacement char",
-                !Arrays.equals(rawPublicA, rawPublicB));
+                !Arrays.equals(rawMacA, rawMacB));
 
         // 4. Empty salt must route cleanly to Mac fallback (PBEKeySpec rejects empty salt)
         byte[] emptySalt = new byte[0];
-        byte[] emptySaltPublic = WifiCrypto.pbkdf2HmacSha256(asciiPass, emptySalt, 100, 40);
+        byte[] emptySaltChars = WifiCrypto.pbkdf2HmacSha256Chars(asciiPassChars, emptySalt, 100, 40);
         byte[] emptySaltMac = WifiCrypto.pbkdf2HmacSha256Mac(asciiPass, emptySalt, 100, 40);
-        TestSupport.assertBytesEquals("empty salt matches Mac fallback", emptySaltMac, emptySaltPublic);
+        TestSupport.assertBytesEquals("empty salt matches Mac fallback", emptySaltMac, emptySaltChars);
 
         // 5. Golden vector parity between derivePskFromPairingCode and Mac fallback
         byte[] pairSalt = "NomiWatchMic-WiFi-PairCode-v1".getBytes(StandardCharsets.US_ASCII);
@@ -127,24 +129,42 @@ public class WifiCryptoTest {
                 "AB12CD34".getBytes(StandardCharsets.US_ASCII), pairSalt, 100_000, Protocol.WIFI_CRYPTO_KEY_LEN);
         TestSupport.assertBytesEquals("derivePskFromPairingCode matches Mac fallback", goldenViaMac, goldenViaDerive);
 
-        // 6. Invalid parameter rejection
-        assertPbkdf2Rejects("null password", null, salt, 100, 32);
-        assertPbkdf2Rejects("null salt", asciiPass, null, 100, 32);
-        assertPbkdf2Rejects("zero iterations", asciiPass, salt, 0, 32);
-        assertPbkdf2Rejects("negative iterations", asciiPass, salt, -1, 32);
-        assertPbkdf2Rejects("zero keyLen", asciiPass, salt, 100, 0);
-        assertPbkdf2Rejects("negative keyLen", asciiPass, salt, 100, -16);
-        assertPbkdf2Rejects("oversized keyLen", asciiPass, salt, 100, 255 * 32 + 1);
+        // 6. Invalid parameter rejection on both pbkdf2HmacSha256Chars and pbkdf2HmacSha256Mac
+        assertPbkdf2CharsRejects("null password", null, salt, 100, 32);
+        assertPbkdf2CharsRejects("null salt", asciiPassChars, null, 100, 32);
+        assertPbkdf2CharsRejects("zero iterations", asciiPassChars, salt, 0, 32);
+        assertPbkdf2CharsRejects("negative iterations", asciiPassChars, salt, -1, 32);
+        assertPbkdf2CharsRejects("zero keyLen", asciiPassChars, salt, 100, 0);
+        assertPbkdf2CharsRejects("negative keyLen", asciiPassChars, salt, 100, -16);
+        assertPbkdf2CharsRejects("oversized keyLen", asciiPassChars, salt, 100, 255 * 32 + 1);
+
+        assertPbkdf2MacRejects("null password", null, salt, 100, 32);
+        assertPbkdf2MacRejects("null salt", asciiPass, null, 100, 32);
+        assertPbkdf2MacRejects("zero iterations", asciiPass, salt, 0, 32);
+        assertPbkdf2MacRejects("negative iterations", asciiPass, salt, -1, 32);
+        assertPbkdf2MacRejects("zero keyLen", asciiPass, salt, 100, 0);
+        assertPbkdf2MacRejects("negative keyLen", asciiPass, salt, 100, -16);
+        assertPbkdf2MacRejects("oversized keyLen", asciiPass, salt, 100, 255 * 32 + 1);
     }
 
-    private static void assertPbkdf2Rejects(String label, byte[] password, byte[] salt, int iterations, int keyLen) {
+    private static void assertPbkdf2CharsRejects(String label, char[] password, byte[] salt, int iterations, int keyLen) {
         boolean threw = false;
         try {
-            WifiCrypto.pbkdf2HmacSha256(password, salt, iterations, keyLen);
+            WifiCrypto.pbkdf2HmacSha256Chars(password, salt, iterations, keyLen);
         } catch (IllegalArgumentException e) {
             threw = true;
         }
-        TestSupport.assertTrue("pbkdf2HmacSha256 rejects " + label, threw);
+        TestSupport.assertTrue("pbkdf2HmacSha256Chars rejects " + label, threw);
+    }
+
+    private static void assertPbkdf2MacRejects(String label, byte[] password, byte[] salt, int iterations, int keyLen) {
+        boolean threw = false;
+        try {
+            WifiCrypto.pbkdf2HmacSha256Mac(password, salt, iterations, keyLen);
+        } catch (IllegalArgumentException e) {
+            threw = true;
+        }
+        TestSupport.assertTrue("pbkdf2HmacSha256Mac rejects " + label, threw);
     }
 
     private static void testHandshakeAuthentication() {
@@ -154,38 +174,44 @@ public class WifiCryptoTest {
         byte[] pcNonce = hex("a0b1c2d3e4f5061728394a5b6c7d8e9f");
 
         String watchHello = WifiCrypto.buildWatchHello(psk, 88, watchNonce);
-        byte[] parsedWatchNonce = WifiCrypto.parseAndVerifyWatchHello(watchHello, psk);
+        byte[] parsedWatchNonce = ServiceTestSupport.parseAndVerifyWatchHelloForTest(watchHello, psk);
         TestSupport.assertBytesEquals("watch hello verified", watchNonce, parsedWatchNonce);
         TestSupport.assertTrue("watch hello rejected with wrong PSK",
-                WifiCrypto.parseAndVerifyWatchHello(watchHello, wrongPsk) == null);
+                ServiceTestSupport.parseAndVerifyWatchHelloForTest(watchHello, wrongPsk) == null);
         TestSupport.assertTrue("legacy cleartext watch hello rejected",
-                WifiCrypto.parseAndVerifyWatchHello("NOMI_WATCH_HELLO:88:16", psk) == null);
+                ServiceTestSupport.parseAndVerifyWatchHelloForTest("NOMI_WATCH_HELLO:88:16", psk) == null);
 
         // Unsolicited PC hello (no pairAuth yet)
-        String pcBroadcast = WifiCrypto.buildPcHello(psk, 19679, 19680, pcNonce, null);
-        WifiCrypto.PcHelloResult resBroadcast = WifiCrypto.parseAndVerifyPcHello(pcBroadcast, psk, watchNonce);
-        TestSupport.assertTrue("unsolicited PC hello verified", resBroadcast != null);
-        TestSupport.assertTrue("unsolicited PC hello hasPairAuth=false", !resBroadcast.hasPairAuth);
-        TestSupport.assertTrue("unsolicited PC hello port", resBroadcast.uplinkPort == 19679);
+        String pcBroadcast = ServiceTestSupport.buildPcHelloForTest(psk, 19679, 19680, pcNonce, null);
+        WifiCrypto.PcHelloVerification verBroadcast = WifiCrypto.verifyPcHello(pcBroadcast, psk, watchNonce);
+        TestSupport.assertTrue("unsolicited PC hello verified",
+                verBroadcast.status == WifiCrypto.PcHelloStatus.OK && verBroadcast.result != null);
+        TestSupport.assertTrue("unsolicited PC hello hasPairAuth=false", !verBroadcast.result.hasPairAuth);
+        TestSupport.assertTrue("unsolicited PC hello port", verBroadcast.result.uplinkPort == 19679);
 
         // Full paired PC hello
-        String pcReply = WifiCrypto.buildPcHello(psk, 24500, 19680, pcNonce, watchNonce);
-        WifiCrypto.PcHelloResult resReply = WifiCrypto.parseAndVerifyPcHello(pcReply, psk, watchNonce);
-        TestSupport.assertTrue("paired PC hello verified", resReply != null);
-        TestSupport.assertTrue("paired PC hello hasPairAuth=true", resReply.hasPairAuth);
-        TestSupport.assertTrue("paired PC hello port", resReply.uplinkPort == 24500);
-        TestSupport.assertBytesEquals("paired PC nonce", pcNonce, resReply.pcNonce);
+        String pcReply = ServiceTestSupport.buildPcHelloForTest(psk, 24500, 19680, pcNonce, watchNonce);
+        WifiCrypto.PcHelloVerification verReply = WifiCrypto.verifyPcHello(pcReply, psk, watchNonce);
+        TestSupport.assertTrue("paired PC hello verified",
+                verReply.status == WifiCrypto.PcHelloStatus.OK && verReply.result != null);
+        TestSupport.assertTrue("paired PC hello hasPairAuth=true", verReply.result.hasPairAuth);
+        TestSupport.assertTrue("paired PC hello port", verReply.result.uplinkPort == 24500);
+        TestSupport.assertBytesEquals("paired PC nonce", pcNonce, verReply.result.pcNonce);
 
-        // Legacy cleartext PC hello must be rejected
+        // Legacy cleartext PC hello must be rejected as MALFORMED
+        WifiCrypto.PcHelloVerification verLegacy =
+                WifiCrypto.verifyPcHello("NOMI_PC_HERE:19679:19680", psk, watchNonce);
         TestSupport.assertTrue("legacy cleartext PC hello rejected",
-                WifiCrypto.parseAndVerifyPcHello("NOMI_PC_HERE:19679:19680", psk, watchNonce) == null);
-        // Wrong PSK must be rejected
+                verLegacy.status == WifiCrypto.PcHelloStatus.MALFORMED && verLegacy.result == null);
+        // Wrong PSK must be rejected as HMAC_MISMATCH
+        WifiCrypto.PcHelloVerification verWrongPsk = WifiCrypto.verifyPcHello(pcReply, wrongPsk, watchNonce);
         TestSupport.assertTrue("paired PC hello rejected with wrong PSK",
-                WifiCrypto.parseAndVerifyPcHello(pcReply, wrongPsk, watchNonce) == null);
-        // Wrong expected watchNonce must be rejected
+                verWrongPsk.status == WifiCrypto.PcHelloStatus.HMAC_MISMATCH && verWrongPsk.result == null);
+        // Wrong expected watchNonce must be rejected as MALFORMED
         byte[] otherWatchNonce = hex("00000000000000000000000000000001");
+        WifiCrypto.PcHelloVerification verWrongNonce = WifiCrypto.verifyPcHello(pcReply, psk, otherWatchNonce);
         TestSupport.assertTrue("paired PC hello rejected with wrong watchNonce",
-                WifiCrypto.parseAndVerifyPcHello(pcReply, psk, otherWatchNonce) == null);
+                verWrongNonce.status == WifiCrypto.PcHelloStatus.MALFORMED && verWrongNonce.result == null);
     }
 
     private static void testPacketEncryptionTamperAndReplay() {
@@ -280,7 +306,7 @@ public class WifiCryptoTest {
     }
 
     private static void testCounterExhaustionGuard() {
-        byte[] psk = WifiCrypto.generatePsk();
+        byte[] psk = WifiCrypto.randomBytes(Protocol.WIFI_CRYPTO_KEY_LEN);
         byte[] wn = WifiCrypto.generateHandshakeNonce();
         byte[] pn = WifiCrypto.generateHandshakeNonce();
         WifiCrypto.Session s = new WifiCrypto.Session(psk, wn, pn);
@@ -336,12 +362,12 @@ public class WifiCryptoTest {
     }
 
     private static void testVerifyPcHelloClassificationAndDiscoveryMismatchRecovery() throws Exception {
-        byte[] pskA = WifiCrypto.generatePsk();
-        byte[] pskB = WifiCrypto.generatePsk();
+        byte[] pskA = WifiCrypto.randomBytes(Protocol.WIFI_CRYPTO_KEY_LEN);
+        byte[] pskB = WifiCrypto.randomBytes(Protocol.WIFI_CRYPTO_KEY_LEN);
         byte[] pcNonce = WifiCrypto.generateHandshakeNonce();
         byte[] watchNonce = WifiCrypto.generateHandshakeNonce();
 
-        String pcHelloA = WifiCrypto.buildPcHello(pskA, 19679, 19680, pcNonce, null);
+        String pcHelloA = ServiceTestSupport.buildPcHelloForTest(pskA, 19679, 19680, pcNonce, null);
         WifiCrypto.PcHelloVerification okVer = WifiCrypto.verifyPcHello(pcHelloA, pskA, watchNonce);
         TestSupport.assertTrue("matching PSK returns OK", okVer.status == WifiCrypto.PcHelloStatus.OK && okVer.result != null);
 
@@ -415,7 +441,7 @@ public class WifiCryptoTest {
             pcDiscSock.send(new DatagramPacket(malformed, malformed.length, loopback, watchDiscPort));
 
             // One mismatched packet must NOT trigger mismatch hint
-            byte[] wrongHello = WifiCrypto.buildPcHello(pskB, 19679, watchDownPort, pcNonce, null)
+            byte[] wrongHello = ServiceTestSupport.buildPcHelloForTest(pskB, 19679, watchDownPort, pcNonce, null)
                     .getBytes(StandardCharsets.UTF_8);
             pcDiscSock.send(new DatagramPacket(wrongHello, wrongHello.length, loopback, watchDiscPort));
             Thread.sleep(100);
@@ -439,7 +465,7 @@ public class WifiCryptoTest {
             pcDiscSock.send(new DatagramPacket(wrongHello, wrongHello.length, loopback, watchDiscPort));
             TestSupport.waitUntil(service::isWifiKeyMismatchHintActive, 2000, "mismatch hint should re-activate");
 
-            String legitUnsolicited = WifiCrypto.buildPcHello(pskA, 19679, watchDownPort, pcNonce, null);
+            String legitUnsolicited = ServiceTestSupport.buildPcHelloForTest(pskA, 19679, watchDownPort, pcNonce, null);
             byte[] legitBytes = legitUnsolicited.getBytes(StandardCharsets.UTF_8);
             pcDiscSock.send(new DatagramPacket(legitBytes, legitBytes.length, loopback, watchDiscPort));
 
@@ -447,7 +473,7 @@ public class WifiCryptoTest {
             DatagramPacket discRx = new DatagramPacket(discRxBuf, discRxBuf.length);
             pcDiscSock.receive(discRx);
             String watchHello = new String(discRx.getData(), 0, discRx.getLength(), StandardCharsets.UTF_8);
-            byte[] watchNonceReply = WifiCrypto.parseAndVerifyWatchHello(watchHello, pskA);
+            byte[] watchNonceReply = ServiceTestSupport.parseAndVerifyWatchHelloForTest(watchHello, pskA);
             TestSupport.assertTrue("watch still responds to legitimate PC after mismatched broadcasts", watchNonceReply != null);
             TestSupport.assertTrue("valid authenticated PC hello clears mismatch hint", !service.isWifiKeyMismatchHintActive());
         } finally {
@@ -459,7 +485,7 @@ public class WifiCryptoTest {
     }
 
     private static void testLoopbackAudioBridgeEncryptionAndControlAuth() throws Exception {
-        final byte[] psk = WifiCrypto.generatePsk();
+        final byte[] psk = WifiCrypto.randomBytes(Protocol.WIFI_CRYPTO_KEY_LEN);
         final DatagramSocket pcUplinkRx = new DatagramSocket(0, InetAddress.getByName("127.0.0.1"));
         pcUplinkRx.setSoTimeout(300);
         final int pcUplinkPort = pcUplinkRx.getLocalPort();
@@ -500,7 +526,7 @@ public class WifiCryptoTest {
 
             // Step B: Complete authenticated v2 handshake
             byte[] pcNonce = WifiCrypto.generateHandshakeNonce();
-            String unsolicitedPcHello = WifiCrypto.buildPcHello(psk, pcUplinkPort, watchDownPort, pcNonce, null);
+            String unsolicitedPcHello = ServiceTestSupport.buildPcHelloForTest(psk, pcUplinkPort, watchDownPort, pcNonce, null);
             byte[] pcHelloBytes = unsolicitedPcHello.getBytes(StandardCharsets.UTF_8);
             pcDiscSock.send(new DatagramPacket(pcHelloBytes, pcHelloBytes.length, loopback, watchDiscPort));
 
@@ -509,11 +535,11 @@ public class WifiCryptoTest {
             DatagramPacket discRx = new DatagramPacket(discRxBuf, discRxBuf.length);
             pcDiscSock.receive(discRx);
             String watchHello = new String(discRx.getData(), 0, discRx.getLength(), StandardCharsets.UTF_8);
-            byte[] watchNonce = WifiCrypto.parseAndVerifyWatchHello(watchHello, psk);
+            byte[] watchNonce = ServiceTestSupport.parseAndVerifyWatchHelloForTest(watchHello, psk);
             TestSupport.assertTrue("watch replied with authenticated NOMI_WATCH_HELLO", watchNonce != null);
 
             // PC sends paired reply with pairAuth
-            String pairedPcReply = WifiCrypto.buildPcHello(psk, pcUplinkPort, watchDownPort, pcNonce, watchNonce);
+            String pairedPcReply = ServiceTestSupport.buildPcHelloForTest(psk, pcUplinkPort, watchDownPort, pcNonce, watchNonce);
             byte[] pairedReplyBytes = pairedPcReply.getBytes(StandardCharsets.UTF_8);
             pcDiscSock.send(new DatagramPacket(pairedReplyBytes, pairedReplyBytes.length, loopback, watchDiscPort));
 
@@ -781,7 +807,7 @@ public class WifiCryptoTest {
             int pcUplinkPort,
             int watchDownPort) throws Exception {
         byte[] pcNonce = WifiCrypto.generateHandshakeNonce();
-        String unsolicitedPcHello = WifiCrypto.buildPcHello(psk, pcUplinkPort, watchDownPort, pcNonce, null);
+        String unsolicitedPcHello = ServiceTestSupport.buildPcHelloForTest(psk, pcUplinkPort, watchDownPort, pcNonce, null);
         byte[] pcHelloBytes = unsolicitedPcHello.getBytes(StandardCharsets.UTF_8);
         pcDiscSock.send(new DatagramPacket(pcHelloBytes, pcHelloBytes.length, loopback, watchDiscPort));
 
@@ -789,10 +815,10 @@ public class WifiCryptoTest {
         DatagramPacket discRx = new DatagramPacket(discRxBuf, discRxBuf.length);
         pcDiscSock.receive(discRx);
         String watchHello = new String(discRx.getData(), 0, discRx.getLength(), StandardCharsets.UTF_8);
-        byte[] watchNonce = WifiCrypto.parseAndVerifyWatchHello(watchHello, psk);
+        byte[] watchNonce = ServiceTestSupport.parseAndVerifyWatchHelloForTest(watchHello, psk);
         TestSupport.assertTrue("watch replied with authenticated NOMI_WATCH_HELLO", watchNonce != null);
 
-        String pairedPcReply = WifiCrypto.buildPcHello(psk, pcUplinkPort, watchDownPort, pcNonce, watchNonce);
+        String pairedPcReply = ServiceTestSupport.buildPcHelloForTest(psk, pcUplinkPort, watchDownPort, pcNonce, watchNonce);
         byte[] pairedReplyBytes = pairedPcReply.getBytes(StandardCharsets.UTF_8);
         pcDiscSock.send(new DatagramPacket(pairedReplyBytes, pairedReplyBytes.length, loopback, watchDiscPort));
         return new WifiCrypto.Session(psk, watchNonce, pcNonce);

@@ -34,6 +34,7 @@ public class PowerAndUsbGuardTest {
     public static void main(String[] args) throws Exception {
         testUsbAutoSwitchOnlyWhenIdle();
         testWifiPairingPromptPolicy();
+        testMicPermissionDenialAndWifiRepairPolicy();
         testResumeFaceAnimationPolicy();
         testKeepScreenOnOnCreatePolicy();
         testKeepScreenOnReconciliationPolicy();
@@ -107,6 +108,23 @@ public class PowerAndUsbGuardTest {
         TestSupport.assertTrue("Mode.NONE must never defer start while wifiPskReady is false",
                 !WatchPolicy.shouldDeferWifiModeStart(Mode.NONE, false));
         System.out.println("PASS testWifiPairingPromptPolicy");
+    }
+
+    private static void testMicPermissionDenialAndWifiRepairPolicy() {
+        TestSupport.assertEquals("First-time mic denial (rationale=true) offers direct retry prompt",
+                WatchPolicy.MicPermissionDenialAction.RETRY_PROMPT,
+                WatchPolicy.resolveMicPermissionDenialAction(true));
+        TestSupport.assertEquals("Permanent mic denial (rationale=false) opens app settings",
+                WatchPolicy.MicPermissionDenialAction.OPEN_SETTINGS,
+                WatchPolicy.resolveMicPermissionDenialAction(false));
+
+        TestSupport.assertEquals("Wi-Fi duplex mismatch re-pairs back into Mode.WIFI",
+                Mode.WIFI, WatchPolicy.resolveWifiRepairTargetMode(Mode.WIFI));
+        TestSupport.assertEquals("Wi-Fi mic-only mismatch re-pairs back into Mode.WIFI_MIC",
+                Mode.WIFI_MIC, WatchPolicy.resolveWifiRepairTargetMode(Mode.WIFI_MIC));
+        TestSupport.assertEquals("Fallback Wi-Fi mismatch target defaults to Mode.WIFI",
+                Mode.WIFI, WatchPolicy.resolveWifiRepairTargetMode(Mode.NONE));
+        System.out.println("PASS testMicPermissionDenialAndWifiRepairPolicy");
     }
 
     private static void testResumeFaceAnimationPolicy() {
@@ -664,7 +682,7 @@ public class PowerAndUsbGuardTest {
             InetAddress loopback = InetAddress.getLoopbackAddress();
 
             // Connect peer with an active encrypted Wi-Fi session so uplink targets pcPeerSocket
-            byte[] psk = WifiCrypto.generatePsk();
+            byte[] psk = WifiCrypto.randomBytes(Protocol.WIFI_CRYPTO_KEY_LEN);
             byte[] wn = WifiCrypto.generateHandshakeNonce();
             byte[] pn = WifiCrypto.generateHandshakeNonce();
             WifiCrypto.Session watchSession = new WifiCrypto.Session(psk, wn, pn);

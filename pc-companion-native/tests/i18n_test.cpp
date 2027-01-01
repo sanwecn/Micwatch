@@ -339,6 +339,80 @@ void testDualLanguageFormatters() {
         assert(zhBtSt.diagnosticDetail == L"bt-list-empty");
     }
 
+    // Virtual mic route mismatch warning & dismissible default-mic hint strings in EN and ZH
+    for (nomi::StrId id :
+         {nomi::StrId::BannerVbNotRouted, nomi::StrId::BannerVbNotRoutedDesc, nomi::StrId::BannerVbUseCableBtn,
+          nomi::StrId::BannerDismissDefaultMicBtn, nomi::StrId::FooterOutputNotVbCable}) {
+        const std::wstring enStr = nomi::tr(id, nomi::ResolvedLanguage::English);
+        const std::wstring zhStr = nomi::tr(id, nomi::ResolvedLanguage::Chinese);
+        assert(!enStr.empty() && !containsCjk(enStr));
+        assert(!zhStr.empty() && containsCjk(zhStr));
+    }
+    {
+        nomi::EngineStatus misroutedSt;
+        misroutedSt.vbcableFound = true;
+        misroutedSt.outputIsVbCable = false;
+        misroutedSt.vbCableHealth.probed = true;
+        misroutedSt.vbCableHealth.status = nomi::VbCableHealthStatus::Healthy;
+        const auto enWarn = nomi::resolveStatusFooter(misroutedSt, L"", false, nomi::ResolvedLanguage::English);
+        const auto zhWarn = nomi::resolveStatusFooter(misroutedSt, L"", false, nomi::ResolvedLanguage::Chinese);
+        assert(enWarn.tone == nomi::StatusFooterTone::Warning);
+        assert(zhWarn.tone == nomi::StatusFooterTone::Warning);
+        assert(!containsCjk(enWarn.text) && enWarn.text.find(L"CABLE Input") != std::wstring::npos);
+        assert(containsCjk(zhWarn.text) && zhWarn.text.find(L"CABLE Input") != std::wstring::npos);
+        assert(enWarn.text != nomi::tr(nomi::StrId::FooterVirtualMicReady, nomi::ResolvedLanguage::English));
+        assert(zhWarn.text != nomi::tr(nomi::StrId::FooterVirtualMicReady, nomi::ResolvedLanguage::Chinese));
+    }
+
+    // Auto mode scope, Wi-Fi Duplex local monitor pause, and monitor open failure copy (EN vs ZH)
+    assert(std::wstring(nomi::tr(nomi::StrId::ModeAuto, nomi::ResolvedLanguage::English)) == L"Auto (USB/Wi-Fi)");
+    assert(std::wstring(nomi::tr(nomi::StrId::ModeAuto, nomi::ResolvedLanguage::Chinese)) == L"自动 (USB/Wi-Fi)");
+    for (nomi::StrId id :
+         {nomi::StrId::DetailAutoListening, nomi::StrId::StatusWifiDuplexMonitorPaused,
+          nomi::StrId::StatusWifiDuplexWatchSpeakerPaused, nomi::StrId::FooterMonitorPausesWatchSpeaker,
+          nomi::StrId::FooterWatchSpeakerPaused, nomi::StrId::ErrWasapiMonitorOpenFail}) {
+        const std::wstring enStr = nomi::tr(id, nomi::ResolvedLanguage::English);
+        const std::wstring zhStr = nomi::tr(id, nomi::ResolvedLanguage::Chinese);
+        assert(!enStr.empty() && !containsCjk(enStr));
+        assert(!zhStr.empty() && containsCjk(zhStr));
+    }
+    assert(
+        std::wstring(nomi::tr(nomi::StrId::DetailAutoListening, nomi::ResolvedLanguage::English)).find(L"Bluetooth") !=
+        std::wstring::npos);
+    assert(
+        std::wstring(nomi::tr(nomi::StrId::DetailAutoListening, nomi::ResolvedLanguage::Chinese)).find(L"蓝牙纯麦") !=
+        std::wstring::npos);
+    {
+        nomi::StatusCopyInput monIn;
+        monIn.wifiConnected = true;
+        monIn.wifiDuplexActive = true;
+        monIn.localMonitorActive = true;
+        monIn.localMonitorPlaying = true;
+        nomi::EngineStatus enMonSt;
+        nomi::populatePlainStatusCopy(monIn, enMonSt, nomi::ResolvedLanguage::English);
+        assert(!containsCjk(enMonSt.detail));
+        assert(enMonSt.detail == nomi::tr(nomi::StrId::StatusWifiDuplexMonitorPaused, nomi::ResolvedLanguage::English));
+
+        nomi::EngineStatus zhMonSt;
+        nomi::populatePlainStatusCopy(monIn, zhMonSt, nomi::ResolvedLanguage::Chinese);
+        assert(containsCjk(zhMonSt.detail));
+        assert(zhMonSt.detail == nomi::tr(nomi::StrId::StatusWifiDuplexMonitorPaused, nomi::ResolvedLanguage::Chinese));
+
+        monIn.localMonitorPlaying = false;
+        monIn.localMonitorSuppressed = true;
+        nomi::EngineStatus enSupSt;
+        nomi::populatePlainStatusCopy(monIn, enSupSt, nomi::ResolvedLanguage::English);
+        assert(!containsCjk(enSupSt.detail));
+        assert(enSupSt.detail ==
+               nomi::tr(nomi::StrId::StatusWifiDuplexWatchSpeakerPaused, nomi::ResolvedLanguage::English));
+
+        nomi::EngineStatus zhSupSt;
+        nomi::populatePlainStatusCopy(monIn, zhSupSt, nomi::ResolvedLanguage::Chinese);
+        assert(containsCjk(zhSupSt.detail));
+        assert(zhSupSt.detail ==
+               nomi::tr(nomi::StrId::StatusWifiDuplexWatchSpeakerPaused, nomi::ResolvedLanguage::Chinese));
+    }
+
     std::printf("[PASS] dual-language English and Chinese formatters\n");
 }
 

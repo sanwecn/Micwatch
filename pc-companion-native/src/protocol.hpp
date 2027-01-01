@@ -75,6 +75,7 @@ constexpr uint8_t SENSOR_LIVE_CAP_KNOWN = 0x04;
 constexpr uint8_t SENSOR_LIVE_HW_HAS_LIGHT = 0x08;
 constexpr uint8_t SENSOR_LIVE_HW_HAS_PRESSURE = 0x10;
 constexpr uint8_t SENSOR_LIVE_PAUSED_ON_WATCH = 0x20;
+constexpr double SENSOR_LIVE_BARO_BASE_HPA = 800.0;
 
 constexpr uint8_t TELEMETRY_VERSION = 0x01;
 constexpr size_t TELEMETRY_PAYLOAD_LEN = 24;
@@ -364,6 +365,7 @@ struct LiveMeters {
     float spkLevel = 0.0f;
     bool connected = false;
     bool muted = false;
+    bool echoBlocked = false;
     float bufferMs = 0.0f;
     int battery = -1;
 };
@@ -403,6 +405,7 @@ struct EngineStatus {
     std::wstring errorSummary;
     int battery = -1;
     bool muted = false;
+    bool echoBlocked = false;
     float micLevel = 0.0f;
     float spkLevel = 0.0f;
     float bufferMs = 0.0f;
@@ -411,6 +414,7 @@ struct EngineStatus {
     uint32_t underruns = 0;
     uint32_t dropouts = 0;
     bool vbcableFound = false;
+    bool outputIsVbCable = true;
     VbCableHealth vbCableHealth;
     bool adbReachable = false;
     bool adbMissing = false;
@@ -423,6 +427,7 @@ struct EngineStatus {
     bool outputPaused = false;
     bool localMonitorActive = false;
     bool localMonitorSuppressed = false;
+    bool localMonitorPlaying = false;
     bool lastDisconnectExpected = false;
 };
 
@@ -624,7 +629,9 @@ struct SensorLivePacket {
     bool hwHasLight() const { return (flags & SENSOR_LIVE_HW_HAS_LIGHT) != 0u; }
     bool hwHasPressure() const { return (flags & SENSOR_LIVE_HW_HAS_PRESSURE) != 0u; }
     bool pausedOnWatch() const { return (flags & SENSOR_LIVE_PAUSED_ON_WATCH) != 0u; }
-    double baroBaseHpa() const { return 800.0 + static_cast<double>(baroBaseCentiHpaOffset) / 100.0; }
+    double baroBaseHpa() const {
+        return SENSOR_LIVE_BARO_BASE_HPA + static_cast<double>(baroBaseCentiHpaOffset) / 100.0;
+    }
 };
 
 inline bool parseSensorLivePayload(const uint8_t* data, size_t len, SensorLivePacket& out) {

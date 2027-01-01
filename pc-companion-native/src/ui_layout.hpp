@@ -48,6 +48,8 @@ struct LayoutWidthHints {
     int rbBtW = 0;
     int btnSetupSoundSettingsW = 0;
     int btnSetupVbRepairW = 0;
+    int btnSetupUseVbCableW = 0;
+    int btnSetupDismissDefaultMicW = 0;
     int btnSetupBtSettingsW = 0;
     int chkEchoW = 0;
     int chkAutostartW = 0;
@@ -69,6 +71,8 @@ struct WindowLayout {
     bool showBannerVbCable = false;
     bool showBannerVbRepair = false;
     bool showBannerSoundSettings = false;
+    bool showBannerUseVbCable = false;
+    bool showBannerDismissDefaultMic = false;
     bool showBannerAdb = false;
     bool showBannerWatchApp = false;
     bool showBannerBtPairing = false;
@@ -112,6 +116,8 @@ struct WindowLayout {
     UiRect btnSetupVbCable;
     UiRect btnSetupVbRepair;
     UiRect btnSetupSoundSettings;
+    UiRect btnSetupUseVbCable;
+    UiRect btnSetupDismissDefaultMic;
     UiRect btnSetupAdb;
     UiRect btnSetupWifi;
     UiRect btnSetupInstallApk;
@@ -293,6 +299,8 @@ computeWindowLayout(ModePref mode, bool duplexActive, const SetupBannerState& ba
     lo.showBannerVbCable = banner.visible && !banner.collapsed && banner.needVbCable;
     lo.showBannerVbRepair = banner.visible && !banner.collapsed && banner.needVbRepair;
     lo.showBannerSoundSettings = banner.visible && !banner.collapsed && banner.needSoundSettings;
+    lo.showBannerUseVbCable = banner.visible && !banner.collapsed && banner.needVbRouteFix;
+    lo.showBannerDismissDefaultMic = banner.visible && !banner.collapsed && banner.needDefaultMicHint;
     lo.showBannerAdb = banner.visible && !banner.collapsed && banner.needAdb;
     lo.showBannerWatchApp = banner.visible && !banner.collapsed && banner.needWatchApp;
     lo.showBannerBtPairing = banner.visible && !banner.collapsed && banner.needBtPairing;
@@ -354,6 +362,11 @@ computeWindowLayout(ModePref mode, bool duplexActive, const SetupBannerState& ba
         if (lo.showBannerVbCable) {
             lo.btnSetupVbCable = {354, rowY + 10, 110, 26};
             rowY += kSetupBannerRowHeight;
+        } else if (lo.showBannerUseVbCable) {
+            constexpr int kBannerBtnRight = 464;
+            const int useVbW = std::clamp(std::max(110, widthHints.btnSetupUseVbCableW), 110, 168);
+            lo.btnSetupUseVbCable = {kBannerBtnRight - useVbW, rowY + 10, useVbW, 26};
+            rowY += kSetupBannerRowHeight;
         } else if (lo.showBannerVbRepair || lo.showBannerSoundSettings) {
             constexpr int kBannerBtnRight = 464;
             constexpr int kBannerBtnGap = 6;
@@ -362,6 +375,12 @@ computeWindowLayout(ModePref mode, bool duplexActive, const SetupBannerState& ba
                 const int repairW = std::clamp(std::max(74, widthHints.btnSetupVbRepairW), 74, 120);
                 lo.btnSetupSoundSettings = {kBannerBtnRight - soundW, rowY + 10, soundW, 26};
                 lo.btnSetupVbRepair = {lo.btnSetupSoundSettings.x - kBannerBtnGap - repairW, rowY + 10, repairW, 26};
+            } else if (lo.showBannerSoundSettings && lo.showBannerDismissDefaultMic) {
+                const int soundW = std::clamp(std::max(88, widthHints.btnSetupSoundSettingsW), 88, 148);
+                const int dismissW = std::clamp(std::max(74, widthHints.btnSetupDismissDefaultMicW), 74, 120);
+                lo.btnSetupSoundSettings = {kBannerBtnRight - soundW, rowY + 10, soundW, 26};
+                lo.btnSetupDismissDefaultMic = {lo.btnSetupSoundSettings.x - kBannerBtnGap - dismissW, rowY + 10,
+                                                dismissW, 26};
             } else if (lo.showBannerVbRepair) {
                 const int repairW = std::clamp(std::max(110, widthHints.btnSetupVbRepairW), 110, 160);
                 lo.btnSetupVbRepair = {kBannerBtnRight - repairW, rowY + 10, repairW, 26};
@@ -631,8 +650,8 @@ inline bool shouldDefaultBannerCollapsed(ModePref mode, bool duplexActive, const
     }
     const SetupBannerState expanded = computeSetupBannerState(
         mode, !banner.needVbCable && banner.vbCableHealth != VbCableHealthStatus::InputDisabled, banner.needAdb,
-        /*collapsed=*/false, banner.vbCableHealth, banner.needWatchApp, banner.needDefaultMicHint,
-        banner.needBtPairing);
+        /*collapsed=*/false, banner.vbCableHealth, banner.needWatchApp, banner.needDefaultMicHint, banner.needBtPairing,
+        banner.needVbRouteFix, /*dismissDefaultMicHint=*/false);
     const WindowLayout expandedLayout =
         computeWindowLayout(mode, duplexActive, expanded, localMonitorEnabled, wifiPaired, showWifiMismatch,
                             sensorPanel, showTelemetry, widthHints, noiseSuppression);
@@ -851,11 +870,40 @@ inline void applyPendingWifiPairingOverlay(EngineStatus& st, ModePref mode,
     }
 }
 
+enum class LocalMonitorUiState : uint8_t {
+    Off = 0,
+    Suppressed = 1,
+    OpenFailed = 2,
+    Playing = 3,
+    PausedWatchSpeakerOnly = 4,
+};
+
+inline LocalMonitorUiState classifyLocalMonitorUiState(bool active, bool suppressed, bool playing,
+                                                       const std::wstring& errorCode) {
+    if (!active) {
+        return LocalMonitorUiState::Off;
+    }
+    if (errorCode == L"WASAPI_MONITOR_OPEN_FAIL") {
+        return LocalMonitorUiState::OpenFailed;
+    }
+    if (suppressed) {
+        return LocalMonitorUiState::Suppressed;
+    }
+    if (playing) {
+        return LocalMonitorUiState::Playing;
+    }
+    return LocalMonitorUiState::PausedWatchSpeakerOnly;
+}
+
 struct StatusCopyInput {
     bool paused = false;
     bool usbConnected = false;
     bool wifiConnected = false;
     bool wifiDuplexActive = false;
+    bool localMonitorActive = false;
+    bool localMonitorSuppressed = false;
+    bool localMonitorPlaying = false;
+    std::wstring errorCode;
     bool btConnected = false;
     bool wifiPaired = false;
     ModePref mode = ModePref::Auto;
@@ -906,7 +954,19 @@ inline void populatePlainStatusCopy(const StatusCopyInput& in, EngineStatus& st,
         st.activeTransport = in.wifiDuplexActive ? ActiveTransport::WifiDuplex : ActiveTransport::WifiMic;
         st.duplexActive = in.wifiDuplexActive;
         st.transport = tr(in.wifiDuplexActive ? StrId::StatusWifiDuplex : StrId::StatusWifiMicOnly, lang);
-        st.detail = tr(in.wifiDuplexActive ? StrId::StatusWifiDuplexConnected : StrId::StatusWifiMicConnected, lang);
+        if (in.wifiDuplexActive) {
+            const LocalMonitorUiState monState = classifyLocalMonitorUiState(
+                in.localMonitorActive, in.localMonitorSuppressed, in.localMonitorPlaying, in.errorCode);
+            if (monState == LocalMonitorUiState::Playing) {
+                st.detail = tr(StrId::StatusWifiDuplexMonitorPaused, lang);
+            } else if (monState != LocalMonitorUiState::Off) {
+                st.detail = tr(StrId::StatusWifiDuplexWatchSpeakerPaused, lang);
+            } else {
+                st.detail = tr(StrId::StatusWifiDuplexConnected, lang);
+            }
+        } else {
+            st.detail = tr(StrId::StatusWifiMicConnected, lang);
+        }
         st.diagnosticDetail = in.wifiPeerIp;
         if (in.wifiUplinkPort != 0 && in.wifiUplinkPort != UDP_UPLINK_PORT) {
             if (!st.diagnosticDetail.empty()) {
@@ -1123,6 +1183,9 @@ inline std::wstring formatPlainDiagnosticError(const std::wstring& errorCode,
     if (errorCode == L"WASAPI_LOOPBACK_ERR") {
         return tr(StrId::ErrWasapiLoopbackErr, lang);
     }
+    if (errorCode == L"WASAPI_MONITOR_OPEN_FAIL") {
+        return tr(StrId::ErrWasapiMonitorOpenFail, lang);
+    }
     if (errorCode == L"UDP_BIND_FAIL") {
         return tr(StrId::ErrUdpBindFail, lang);
     }
@@ -1167,8 +1230,16 @@ inline StatusFooterDisplay resolveStatusFooter(const EngineStatus& st, const std
         }
         return {StatusFooterTone::Warning, st.wifiError};
     }
-    if (st.localMonitorActive && st.localMonitorSuppressed) {
+    const LocalMonitorUiState monState = classifyLocalMonitorUiState(st.localMonitorActive, st.localMonitorSuppressed,
+                                                                     st.localMonitorPlaying, st.errorCode);
+    if (monState == LocalMonitorUiState::Suppressed) {
         return {StatusFooterTone::Warning, tr(StrId::FooterMonitorSuppressed, lang)};
+    }
+    if (st.connected && st.duplexActive && monState == LocalMonitorUiState::Playing) {
+        return {StatusFooterTone::Warning, tr(StrId::FooterMonitorPausesWatchSpeaker, lang)};
+    }
+    if (st.connected && st.duplexActive && monState == LocalMonitorUiState::PausedWatchSpeakerOnly) {
+        return {StatusFooterTone::Warning, tr(StrId::FooterWatchSpeakerPaused, lang)};
     }
     if (st.outputPaused) {
         return {StatusFooterTone::Warning, tr(StrId::FooterOutputPaused, lang)};
@@ -1191,6 +1262,9 @@ inline StatusFooterDisplay resolveStatusFooter(const EngineStatus& st, const std
     case VbCableHealthStatus::OutputMutedOrLowVolume:
         return {StatusFooterTone::Warning, tr(StrId::FooterVbOutputMutedOrLow, lang)};
     case VbCableHealthStatus::Healthy:
+        if (!st.outputIsVbCable) {
+            return {StatusFooterTone::Warning, tr(StrId::FooterOutputNotVbCable, lang)};
+        }
         if (st.vbCableHealth.needsDefaultCaptureHint()) {
             return {StatusFooterTone::Subtle, tr(StrId::FooterVbNotDefaultMic, lang)};
         }

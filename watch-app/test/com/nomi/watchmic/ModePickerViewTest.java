@@ -31,6 +31,7 @@ public class ModePickerViewTest {
         testSensorsPausedToggleChipAndLanguageRefresh();
         testDrawableReuseTextGuardAndScrollCoalescing();
         testRecoveryOverlayFocusNoOpAndDrawableReuse();
+        testRecoveryOverlayMicRetryManualGuideAndWifiMismatch();
         System.out.println("ModePickerViewTest: all " + TestSupport.passedCount() + " assertions passed.");
     }
 
@@ -57,10 +58,21 @@ public class ModePickerViewTest {
         TestSupport.assertTrue("skinChipView minHeight is compact touch-friendly (36-40dp => 72-80px at 2.0x)",
                 chip.getMinHeight() >= 72 && chip.getMinHeight() <= 80);
         TestSupport.assertTrue("skinChipView minWidth >= 40dp (80px at 2.0x)", chip.getMinWidth() >= 80);
+        TestSupport.assertEquals("skinChipView enables END ellipsize", TextUtils.TruncateAt.END, chip.getEllipsize());
+        LinearLayout headerRow = (LinearLayout) getContentContainer(view).getChildAt(0);
+        TextView titleView = (TextView) headerRow.getChildAt(0);
+        TestSupport.assertEquals("titleView enables END ellipsize", TextUtils.TruncateAt.END, titleView.getEllipsize());
         TestSupport.assertTrue("skinChipView uses dp-scaled horizontal padding (>= 20px at 2.0x)",
                 chip.getPaddingLeft() >= 20 && chip.getPaddingRight() >= 20);
         TestSupport.assertEquals("default NOMI chip label uses swap arrow + Skin.NOMI.label",
                 "⇄ " + Skin.NOMI.label, chip.getText().toString());
+
+        // Verify all 4 primary mode cards have >= 40dp (80px at 2.0x) minimum height
+        LinearLayout container = getContentContainer(view);
+        for (int i = 1; i <= 4; i++) {
+            TestSupport.assertTrue("mode card " + i + " minimumHeight >= 40dp (80px at 2.0x)",
+                    container.getChildAt(i).getMinimumHeight() >= 80);
+        }
 
         view.setSkin(Skin.BLOUB_CLOUD);
         TestSupport.assertEquals("Bloub Cloud chip label uses swap arrow + Skin.BLOUB_CLOUD.label",
@@ -645,5 +657,105 @@ public class ModePickerViewTest {
         TestSupport.assertEquals("backBtn click invokes listener", 1, backCalls[0]);
         TestSupport.assertEquals("clicking already-focused backBtn does not replace background",
                 backBgBeforeClick, backBtn.setBackgroundCount);
+    }
+
+    private static void testRecoveryOverlayMicRetryManualGuideAndWifiMismatch() {
+        WatchStrings.setActiveLangForTest(WatchStrings.Lang.ZH);
+        Context ctx = new Context();
+        RecoveryOverlayView overlay = new RecoveryOverlayView(ctx);
+        ScrollView scroll = (ScrollView) overlay.getChildAt(0);
+        LinearLayout content = (LinearLayout) scroll.getChildAt(0);
+        // Children: 0=badge, 1=title, 2=message, 3=spacer, 4=primaryBtn, 5=backBtn
+        TextView titleView = (TextView) content.getChildAt(1);
+        TextView messageView = (TextView) content.getChildAt(2);
+        TextView primaryBtn = (TextView) content.getChildAt(4);
+
+        final List<BridgeError> primaryActions = new ArrayList<>();
+        final int[] wifiRepairCalls = new int[]{0};
+        final int[] backCalls = new int[]{0};
+        overlay.setListener(new RecoveryOverlayView.Listener() {
+            @Override
+            public void onPrimaryAction(BridgeError error) {
+                primaryActions.add(error);
+            }
+
+            @Override
+            public void onBackToModes() {
+                backCalls[0]++;
+            }
+
+            @Override
+            public void onWifiRepairRequested() {
+                wifiRepairCalls[0]++;
+            }
+        });
+
+        // 1. First-time mic denial offers direct retry + Back to Modes
+        overlay.showMicPermissionDenied(false);
+        TestSupport.assertEquals("first-time mic denial sets MIC_PERMISSION_DENIED",
+                BridgeError.MIC_PERMISSION_DENIED, overlay.getCurrentError());
+        TestSupport.assertTrue("first-time mic denial enables retry prompt", overlay.isMicPermissionRetryPrompt());
+        TestSupport.assertEquals("first-time mic denial primary button is retry",
+                WatchStrings.micPermissionRetryAction(WatchStrings.Lang.ZH), primaryBtn.getText().toString());
+        overlay.triggerFocusedAction();
+        TestSupport.assertEquals("triggerFocusedAction dispatches MIC_PERMISSION_DENIED",
+                1, primaryActions.size());
+        TestSupport.assertEquals("dispatched error is MIC_PERMISSION_DENIED",
+                BridgeError.MIC_PERMISSION_DENIED, primaryActions.get(0));
+
+        // Moving focus to Back to Modes lets user exit safely
+        overlay.moveFocus(1);
+        overlay.triggerFocusedAction();
+        TestSupport.assertEquals("Back to Modes invokes onBackToModes", 1, backCalls[0]);
+
+        // 2. Permanent mic denial offers Open Settings + manual guide fallback on ActivityNotFoundException
+        overlay.showMicPermissionDenied(true);
+        TestSupport.assertTrue("permanent mic denial disables retry prompt", !overlay.isMicPermissionRetryPrompt());
+        TestSupport.assertEquals("permanent mic denial primary button is Open Settings",
+                BridgeError.MIC_PERMISSION_DENIED.getPrimaryActionLabel(WatchStrings.Lang.ZH),
+                primaryBtn.getText().toString());
+        overlay.showManualGuide(RecoveryOverlayView.ManualGuide.APP_SETTINGS);
+        TestSupport.assertEquals("manual app settings guide shown",
+                WatchStrings.manualAppSettingsGuide(WatchStrings.Lang.ZH), messageView.getText().toString());
+
+        // Switching language refreshes manual guide
+        WatchStrings.setActiveLangForTest(WatchStrings.Lang.EN);
+        overlay.refreshLanguage();
+        TestSupport.assertEquals("manual app settings guide updates on language refresh",
+                WatchStrings.manualAppSettingsGuide(WatchStrings.Lang.EN), messageView.getText().toString());
+
+        // 3. Watch-local Wi-Fi key mismatch shows verifiable short ID and invokes onWifiRepairRequested
+        WatchStrings.setActiveLangForTest(WatchStrings.Lang.ZH);
+        overlay.showWifiKeyMismatch("A1B2C3D499887766");
+        TestSupport.assertTrue("wifiKeyMismatch flag active", overlay.isWifiKeyMismatchShown());
+        TestSupport.assertEquals("wifiKeyMismatch keeps currentError null (watch-local)",
+                null, overlay.getCurrentError());
+        TestSupport.assertEquals("wifiKeyIdShort truncated to 8 chars", "A1B2C3D4", overlay.getWifiKeyIdShort());
+        TestSupport.assertEquals("wifiKeyMismatch title in ZH",
+                WatchStrings.wifiKeyMismatchTitle(WatchStrings.Lang.ZH), titleView.getText().toString());
+        TestSupport.assertTrue("wifiKeyMismatch message includes short ID",
+                messageView.getText().toString().contains("A1B2C3D4"));
+        TestSupport.assertEquals("wifiKeyMismatch primary action is Re-pair",
+                WatchStrings.wifiKeyMismatchAction(WatchStrings.Lang.ZH), primaryBtn.getText().toString());
+
+        overlay.triggerFocusedAction();
+        TestSupport.assertEquals("triggerFocusedAction invokes onWifiRepairRequested", 1, wifiRepairCalls[0]);
+
+        // Switching language preserves short ID on Wi-Fi key mismatch overlay
+        WatchStrings.setActiveLangForTest(WatchStrings.Lang.EN);
+        overlay.refreshLanguage();
+        TestSupport.assertEquals("wifiKeyMismatch title in EN",
+                WatchStrings.wifiKeyMismatchTitle(WatchStrings.Lang.EN), titleView.getText().toString());
+        TestSupport.assertTrue("wifiKeyMismatch EN message retains short ID",
+                messageView.getText().toString().contains("A1B2C3D4"));
+        TestSupport.assertEquals("wifiKeyMismatch EN primary action",
+                WatchStrings.wifiKeyMismatchAction(WatchStrings.Lang.EN), primaryBtn.getText().toString());
+
+        // Showing a regular BridgeError clears wifiKeyMismatch state
+        overlay.showError(BridgeError.BLUETOOTH_UNAVAILABLE, false);
+        TestSupport.assertTrue("showError clears wifiKeyMismatch flag", !overlay.isWifiKeyMismatchShown());
+        TestSupport.assertEquals("BLUETOOTH_UNAVAILABLE hides primary button", View.GONE, primaryBtn.getVisibility());
+
+        WatchStrings.setActiveLangForTest(WatchStrings.Lang.ZH);
     }
 }

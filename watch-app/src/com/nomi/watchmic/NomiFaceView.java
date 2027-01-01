@@ -48,6 +48,12 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
     private static final int FG_B = 255;
     private static final int COLOR_FG = 0xFF000000 | (FG_R << 16) | (FG_G << 8) | FG_B;
 
+    // Distinct warm-amber tone for Wi-Fi duplex echo-interlock visual feedback (never confused with mic pickup or mute)
+    private static final int ECHO_R = 240;
+    private static final int ECHO_G = 184;
+    private static final int ECHO_B = 88;
+    private static final int COLOR_ECHO = 0xFF000000 | (ECHO_R << 16) | (ECHO_G << 8) | ECHO_B;
+
     static final float MAX_OVERLAY_FONT_SCALE = 1.35f;
     static final float ROUND_BOTTOM_INSET_FACTOR = 0.15f;
     private static final float HINT_TEXT_SP = 10f;
@@ -59,6 +65,10 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
     private static final float SQUARE_BOTTOM_MARGIN_DP = 16f;
     private static final float SQUARE_HUD_BAR_INSET_DP = 8f;
     private static final float ROUND_HUD_ARC_INSET_DP = 10f;
+    private static final float MIN_OVERLAY_TEXT_DP = 8f;
+    private static final float TEXT_EDGE_MARGIN_DP = 6f;
+    static final float MAX_WAITING_DRIFT_OFFSET_PX = 3.0f;
+    private static final String ELLIPSIS = "\u2026";
 
     static final long DOUBLE_TAP_WINDOW_MS = 340L;
     private static final long LONG_PRESS_DURATION_MS = 720L;
@@ -112,7 +122,15 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
     private final Paint textPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint bannerFillPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint bannerStrokePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint echoHaloPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint echoHaloGlowPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint echoPillFillPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint echoPillStrokePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint echoTextPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint.FontMetrics tempFontMetrics = new Paint.FontMetrics();
+    private final FittedText cachedBannerText = new FittedText();
+    private final FittedText cachedWaitingText = new FittedText();
+    private final FittedText cachedIpText = new FittedText();
 
     private final Path tempPath = new Path();
     private final Path wavePath = new Path();
@@ -137,6 +155,7 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
     private volatile boolean connected = false;
     private volatile boolean muted = false;
     private volatile boolean wifiDuplexActive = false;
+    private volatile boolean echoSuppressed = false;
     private volatile float targetLevel = 0f;
     private volatile String localIp = "";
 
@@ -165,6 +184,7 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
     private long lastAudioSignalMs = 0L;
 
     private float muteBlend = 0f;
+    private float echoBlend = 0f;
     private float sleepBlend = 0f;
     private float connectBlend = 0f;
 
@@ -224,6 +244,8 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
     private volatile float squareBottomMarginPx;
     private volatile float squareHudBarInsetPx;
     private volatile float roundHudArcInsetPx;
+    private volatile float minOverlayTextSizePx;
+    private volatile float textEdgeMarginPx;
 
     public NomiFaceView(Context context) {
         super(context);
@@ -277,6 +299,27 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
         bannerStrokePaint.setStyle(Paint.Style.STROKE);
         bannerStrokePaint.setColor(COLOR_FG);
         bannerStrokePaint.setStrokeWidth(2.2f);
+
+        echoHaloPaint.setStyle(Paint.Style.STROKE);
+        echoHaloPaint.setColor(COLOR_ECHO);
+        echoHaloPaint.setStrokeCap(Paint.Cap.ROUND);
+        echoHaloPaint.setStrokeJoin(Paint.Join.ROUND);
+
+        echoHaloGlowPaint.setStyle(Paint.Style.STROKE);
+        echoHaloGlowPaint.setColor(COLOR_ECHO);
+        echoHaloGlowPaint.setStrokeCap(Paint.Cap.ROUND);
+        echoHaloGlowPaint.setStrokeJoin(Paint.Join.ROUND);
+
+        echoPillFillPaint.setStyle(Paint.Style.FILL);
+        echoPillFillPaint.setColor(Color.rgb(34, 26, 14));
+
+        echoPillStrokePaint.setStyle(Paint.Style.STROKE);
+        echoPillStrokePaint.setColor(COLOR_ECHO);
+        echoPillStrokePaint.setStrokeWidth(2.0f);
+
+        echoTextPaint.setColor(COLOR_ECHO);
+        echoTextPaint.setTextAlign(Paint.Align.CENTER);
+        echoTextPaint.setTextSize(hintTextSizePx);
     }
 
     private void refreshOverlayMetrics() {
@@ -294,6 +337,8 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
         squareBottomMarginPx = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, SQUARE_BOTTOM_MARGIN_DP, dm);
         squareHudBarInsetPx = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, SQUARE_HUD_BAR_INSET_DP, dm);
         roundHudArcInsetPx = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, ROUND_HUD_ARC_INSET_DP, dm);
+        minOverlayTextSizePx = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, MIN_OVERLAY_TEXT_DP, dm);
+        textEdgeMarginPx = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, TEXT_EDGE_MARGIN_DP, dm);
     }
 
     static float computeDragCancelSlopPx(int scaledTouchSlopPx, float density) {
@@ -354,6 +399,153 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
         return Math.max(0f, Math.min(w, h) * 0.5f - inset);
     }
 
+    /** Pre-allocated single-line text fit cache to avoid per-frame allocations in RenderThread. */
+    static final class FittedText {
+        String sourceText;
+        float requestedSizePx;
+        float minSizePx;
+        float maxWidthPx;
+        String fittedText = "";
+        float fittedSizePx;
+        float fittedWidthPx;
+        boolean valid;
+    }
+
+    /**
+     * Computes symmetric available horizontal width around {@code w * 0.5f + centerOffsetX}
+     * within the circular chord (on round displays) or display width (on square displays)
+     * across vertical span {@code [yTop, yBottom]}, preserving {@code edgeMarginPx} on both sides.
+     */
+    static float computeSafeLineWidthPx(
+            int w,
+            int h,
+            boolean isRound,
+            float yTop,
+            float yBottom,
+            float centerOffsetX,
+            float edgeMarginPx) {
+        if (w <= 0 || h <= 0) return 0f;
+        float margin = Math.max(0f, edgeMarginPx);
+        float absOffset = Math.abs(centerOffsetX);
+        float halfSpan;
+        if (isRound) {
+            float r = Math.min(w, h) * 0.5f;
+            float cy = h * 0.5f;
+            float dy = Math.max(Math.abs(yTop - cy), Math.abs(yBottom - cy));
+            if (dy >= r) return 0f;
+            halfSpan = (float) Math.sqrt(r * r - dy * dy);
+        } else {
+            halfSpan = w * 0.5f;
+        }
+        float availHalf = halfSpan - margin - absOffset;
+        return Math.max(0f, availHalf * 2f);
+    }
+
+    /**
+     * Fits single-line text into {@code maxWidthPx} by first scaling font size down to
+     * {@code minSizePx}, then truncating with a trailing ellipsis when still too wide.
+     * Reuses {@code out} as a zero-allocation cache when inputs are unchanged.
+     */
+    static FittedText fitSingleLineText(
+            Paint paint,
+            String text,
+            float requestedSizePx,
+            float minSizePx,
+            float maxWidthPx,
+            FittedText out) {
+        FittedText result = (out != null) ? out : new FittedText();
+        String safeText = (text != null) ? text : "";
+        float safeReq = Math.max(1f, requestedSizePx);
+        float safeMin = Math.min(safeReq, Math.max(1f, minSizePx));
+        float safeMaxW = Math.max(0f, maxWidthPx);
+
+        if (result.valid
+                && (safeText == result.sourceText || safeText.equals(result.sourceText))
+                && Math.abs(result.requestedSizePx - safeReq) < 0.05f
+                && Math.abs(result.minSizePx - safeMin) < 0.05f
+                && Math.abs(result.maxWidthPx - safeMaxW) < 0.5f) {
+            return result;
+        }
+
+        result.sourceText = safeText;
+        result.requestedSizePx = safeReq;
+        result.minSizePx = safeMin;
+        result.maxWidthPx = safeMaxW;
+        result.valid = true;
+
+        if (safeText.isEmpty() || safeMaxW <= 0f || paint == null) {
+            result.fittedText = "";
+            result.fittedSizePx = safeReq;
+            result.fittedWidthPx = 0f;
+            return result;
+        }
+
+        paint.setTextSize(safeReq);
+        float fullW = paint.measureText(safeText);
+        if (fullW <= safeMaxW) {
+            result.fittedText = safeText;
+            result.fittedSizePx = safeReq;
+            result.fittedWidthPx = fullW;
+            return result;
+        }
+
+        float scaledSize = (fullW > 0f) ? Math.max(safeMin, safeReq * (safeMaxW / fullW)) : safeMin;
+        paint.setTextSize(scaledSize);
+        float scaledW = paint.measureText(safeText);
+        if (scaledW <= safeMaxW) {
+            result.fittedText = safeText;
+            result.fittedSizePx = scaledSize;
+            result.fittedWidthPx = scaledW;
+            return result;
+        }
+
+        paint.setTextSize(safeMin);
+        float ellipsisW = paint.measureText(ELLIPSIS);
+        if (ellipsisW >= safeMaxW) {
+            result.fittedText = ELLIPSIS;
+            result.fittedSizePx = safeMin;
+            result.fittedWidthPx = ellipsisW;
+            return result;
+        }
+
+        int lo = 0;
+        int hi = safeText.length() - 1;
+        int best = 0;
+        float targetPrefixW = safeMaxW - ellipsisW;
+        while (lo <= hi) {
+            int mid = (lo + hi) >>> 1;
+            float wPrefix = paint.measureText(safeText, 0, mid);
+            if (wPrefix <= targetPrefixW) {
+                best = mid;
+                lo = mid + 1;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        if (best > 0 && Character.isHighSurrogate(safeText.charAt(best - 1))) {
+            best--;
+        }
+        while (best > 0 && Character.isWhitespace(safeText.charAt(best - 1))) {
+            best--;
+        }
+
+        String truncated = (best > 0) ? (safeText.substring(0, best) + ELLIPSIS) : ELLIPSIS;
+        float truncW = paint.measureText(truncated);
+        while (truncW > safeMaxW && best > 0) {
+            best--;
+            if (best > 0 && Character.isHighSurrogate(safeText.charAt(best - 1))) {
+                best--;
+            }
+            truncated = (best > 0) ? (safeText.substring(0, best) + ELLIPSIS) : ELLIPSIS;
+            truncW = paint.measureText(truncated);
+        }
+
+        result.fittedText = truncated;
+        result.fittedSizePx = safeMin;
+        result.fittedWidthPx = truncW;
+        return result;
+    }
+
     static String getGestureHintText(Mode mode, boolean wifiDuplexActive) {
         if (mode == Mode.WIFI && wifiDuplexActive) {
             return WatchStrings.gestureHintVolume();
@@ -367,6 +559,14 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
 
     static String getMuteBannerText(boolean muted) {
         return WatchStrings.muteBanner(muted);
+    }
+
+    static String getEchoSuppressedLabel() {
+        return WatchStrings.echoSuppressedLabel();
+    }
+
+    static boolean isEffectiveEchoSuppressed(boolean connected, boolean muted, boolean echoSuppressed) {
+        return connected && !muted && echoSuppressed;
     }
 
     static boolean shouldTriggerSingleTapHint(
@@ -480,6 +680,18 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
         if (this.muted != muted) {
             this.muted = muted;
             if (muted) activeExpr = EXPR_NONE;
+            wakeUp();
+        }
+    }
+
+    public boolean isEchoSuppressed() {
+        return echoSuppressed;
+    }
+
+    public void setEchoSuppressed(boolean suppressed) {
+        if (this.echoSuppressed != suppressed) {
+            this.echoSuppressed = suppressed;
+            if (suppressed) activeExpr = EXPR_NONE;
             wakeUp();
         }
     }
@@ -636,7 +848,30 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
             long nowMs,
             long hudExpireTime,
             long gestureHintExpireTime) {
+        return computeTargetFrameIntervalMs(
+                skin, audioBlend, waveBlend, connectBlend, exprBlend, muteBlend, 0f, sleepBlend,
+                blinking, isGazeMoving, pointerDown, singleTapPending,
+                nowMs, hudExpireTime, gestureHintExpireTime);
+    }
+
+    static long computeTargetFrameIntervalMs(
+            Skin skin,
+            float audioBlend,
+            float waveBlend,
+            float connectBlend,
+            float exprBlend,
+            float muteBlend,
+            float echoBlend,
+            float sleepBlend,
+            boolean blinking,
+            boolean isGazeMoving,
+            boolean pointerDown,
+            boolean singleTapPending,
+            long nowMs,
+            long hudExpireTime,
+            long gestureHintExpireTime) {
         boolean isTransitioning = (muteBlend > 0.01f && muteBlend < 0.99f)
+                || (echoBlend > 0.01f && echoBlend < 0.99f)
                 || (sleepBlend > 0.01f && sleepBlend < 0.99f)
                 || (connectBlend > 0.01f && connectBlend < 0.99f)
                 || (waveBlend > 0.01f && waveBlend < 0.99f)
@@ -723,7 +958,7 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
             long nowLoop = SystemClock.uptimeMillis();
             long targetMs = computeTargetFrameIntervalMs(
                     skin,
-                    audioBlend, waveBlend, connectBlend, exprBlend, muteBlend, sleepBlend,
+                    audioBlend, waveBlend, connectBlend, exprBlend, muteBlend, echoBlend, sleepBlend,
                     blinking, isGazeMoving, pointerDown, singleTapPending,
                     nowLoop, hudExpireTime, gestureHintExpireTime);
             long spent = SystemClock.uptimeMillis() - frameStart;
@@ -832,6 +1067,9 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
             wakeUp();
         }
 
+        // Priority: Disconnected > Manual Mute > Echo-Guard Auto-Mute > Normal Pickup
+        boolean effectiveEcho = isEffectiveEchoSuppressed(connected, muted, echoSuppressed);
+
         // Pre-AGC SNR-gated acoustic energy -> restrained halo fade & gentle eye life
         float lvlIn = (connected && !muted) ? targetLevel : 0f;
         float lvlRate = lvlIn > smoothLevel ? 14f : 5.5f;
@@ -841,12 +1079,16 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
             lastAudioSignalMs = now;
             lastActivityMs = now;
         }
-        boolean isAudioActive = connected && !muted && lastAudioSignalMs > 0L
+        if (effectiveEcho) {
+            lastActivityMs = now;
+        }
+        boolean isAudioActive = connected && !muted && !effectiveEcho && lastAudioSignalMs > 0L
                 && (now - lastAudioSignalMs) <= AUDIO_HOLD_MS;
-        boolean isWaving = connected && !muted && !isAudioActive && now < waveHelloEndMs;
+        boolean isWaving = connected && !muted && !effectiveEcho && !isAudioActive && now < waveHelloEndMs;
 
         audioBlend = approach(audioBlend, isAudioActive ? 1f : 0f, dt, isAudioActive ? 5.8f : 3.2f);
         muteBlend = approach(muteBlend, muted ? 1f : 0f, dt, 7.0f);
+        echoBlend = approach(echoBlend, effectiveEcho ? 1f : 0f, dt, effectiveEcho ? 9.5f : 6.0f);
         connectBlend = approach(connectBlend, connected ? 1f : 0f, dt, 4.5f);
         waveBlend = approach(waveBlend, isWaving ? 1f : 0f, dt, isWaving ? 8.0f : 5.0f);
 
@@ -862,14 +1104,14 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
         // Advance gentle halo ripple phase
         haloPhase += dt * (1.8f + smoothLevel * 2.4f);
 
-        boolean shouldSleep = connected && !muted && !isAudioActive && !isWaving
+        boolean shouldSleep = connected && !muted && !effectiveEcho && !isAudioActive && !isWaving
                 && (now - lastActivityMs > IDLE_SLEEP_DELAY_MS)
                 && (now > hudExpireTime) && (now >= gestureHintExpireTime) && !pointerDown;
         sleepBlend = approach(sleepBlend, shouldSleep ? 1f : 0f, dt, shouldSleep ? 1.1f : 6.5f);
 
         // Idle micro-expression scheduler (only in calm connected idle)
         boolean deskAlertActive = now < deskAlertUntilMs && hudExpireTime == deskAlertUntilMs;
-        boolean canExpress = deskAlertActive || (connected && !muted && !isAudioActive && !isWaving
+        boolean canExpress = deskAlertActive || (connected && !muted && !effectiveEcho && !isAudioActive && !isWaving
                 && !shouldSleep && now > hudExpireTime);
         if (!canExpress) {
             activeExpr = EXPR_NONE;
@@ -1211,14 +1453,24 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
             } else if (!hudLabel.isEmpty() && !longPressActive) {
                 hudOverlayActive = true;
                 float bannerTextSize = Math.min(hintTextSizePx, h * 0.075f);
-                textPaint.setTextSize(bannerTextSize);
-                float textW = textPaint.measureText(hudLabel);
                 float pillH = Math.max(32f, bannerTextSize * 2.1f);
-                float pillW = Math.min(w * 0.76f, Math.max(pillH * 2.5f, textW + pillH));
                 float safeBottomY = computeBottomTextBaselineY(
                         w, h, roundScreen, chinInsetPx, squareBottomMarginPx, bannerTextSize);
                 float pillCx = w * 0.5f;
                 float pillCy = Math.max(h * 0.72f, safeBottomY - pillH * 0.32f);
+                float chordAvailW = computeSafeLineWidthPx(
+                        w, h, roundScreen, pillCy - pillH * 0.5f, pillCy + pillH * 0.5f, 0f, textEdgeMarginPx);
+                float maxPillW = Math.min(w * 0.76f, chordAvailW);
+                float pillHorizPad = pillH * 0.45f;
+                float maxInnerTextW = Math.max(0f, maxPillW - pillHorizPad * 2f);
+                FittedText fittedBanner = fitSingleLineText(
+                        textPaint,
+                        hudLabel,
+                        bannerTextSize,
+                        Math.min(bannerTextSize, minOverlayTextSizePx),
+                        maxInnerTextW,
+                        cachedBannerText);
+                float pillW = Math.min(maxPillW, Math.max(pillH * 2.5f, fittedBanner.fittedWidthPx + pillHorizPad * 2f));
                 tempRect.set(pillCx - pillW * 0.5f, pillCy - pillH * 0.5f,
                         pillCx + pillW * 0.5f, pillCy + pillH * 0.5f);
 
@@ -1229,10 +1481,11 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
                 canvas.drawRoundRect(tempRect, pillH * 0.5f, pillH * 0.5f, bannerStrokePaint);
 
                 // Zero-allocation FontMetrics query using pre-allocated scratch object
+                textPaint.setTextSize(fittedBanner.fittedSizePx);
                 textPaint.getFontMetrics(tempFontMetrics);
                 float textBaseline = pillCy - (tempFontMetrics.ascent + tempFontMetrics.descent) * 0.5f;
                 textPaint.setAlpha(hudAlpha);
-                canvas.drawText(hudLabel, pillCx, textBaseline, textPaint);
+                canvas.drawText(fittedBanner.fittedText, pillCx, textBaseline, textPaint);
             }
         }
 
@@ -1253,6 +1506,37 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
                         w, h, roundScreen, chinInsetPx, squareBottomMarginPx, gSize);
                 textPaint.setAlpha(Math.round(hintVis * 175f));
                 canvas.drawText(hintText, w * 0.5f, gY, textPaint);
+            } else if (echoBlend > 0.05f && connectBlend > 0.05f && muteBlend < 0.5f) {
+                float echoVis = echoBlend * connectBlend * (1f - muteBlend);
+                String echoText = getEchoSuppressedLabel();
+                float badgeTextSize = Math.min(gestureHintTextSizePx, h * 0.068f);
+                echoTextPaint.setTextSize(badgeTextSize);
+                float maxTextWidth = roundScreen ? (w * 0.64f) : (w * 0.78f);
+                float textW = echoTextPaint.measureText(echoText);
+                if (textW > maxTextWidth && textW > 0f) {
+                    badgeTextSize *= (maxTextWidth / textW);
+                    echoTextPaint.setTextSize(badgeTextSize);
+                    textW = echoTextPaint.measureText(echoText);
+                }
+                float pillH = Math.max(26f, badgeTextSize * 1.95f);
+                float pillW = Math.min(w * 0.76f, Math.max(pillH * 2.2f, textW + pillH * 0.9f));
+                float safeBottomY = computeBottomTextBaselineY(
+                        w, h, roundScreen, chinInsetPx, squareBottomMarginPx, badgeTextSize);
+                float pillCx = w * 0.5f;
+                float pillCy = Math.max(h * 0.73f, safeBottomY - pillH * 0.30f);
+                tempRect.set(pillCx - pillW * 0.5f, pillCy - pillH * 0.5f,
+                        pillCx + pillW * 0.5f, pillCy + pillH * 0.5f);
+
+                echoPillFillPaint.setAlpha(Math.round(echoVis * 215f));
+                canvas.drawRoundRect(tempRect, pillH * 0.5f, pillH * 0.5f, echoPillFillPaint);
+
+                echoPillStrokePaint.setAlpha(Math.round(echoVis * 195f));
+                canvas.drawRoundRect(tempRect, pillH * 0.5f, pillH * 0.5f, echoPillStrokePaint);
+
+                echoTextPaint.getFontMetrics(tempFontMetrics);
+                float textBaseline = pillCy - (tempFontMetrics.ascent + tempFontMetrics.descent) * 0.5f;
+                echoTextPaint.setAlpha(Math.round(echoVis * 235f));
+                canvas.drawText(echoText, pillCx, textBaseline, echoTextPaint);
             } else if (connectBlend < 0.98f) {
                 if (Float.isNaN(breatheWave)) {
                     breatheWave = (float) Math.sin(tSec * 1.75);
@@ -1264,25 +1548,45 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
                 String ip = localIp;
                 boolean showWifiIp = (currentMode == Mode.WIFI || currentMode == Mode.WIFI_MIC)
                         && ip != null && !ip.isEmpty();
+                float driftReserve = Math.max(MAX_WAITING_DRIFT_OFFSET_PX, Math.abs(driftX * 0.3f));
                 if (showWifiIp) {
                     float ipSize = Math.min(ipTextSizePx, h * 0.066f);
                     float line1Size = Math.min(hintTextSizePx, h * 0.070f);
                     float bottomY = computeBottomTextBaselineY(
                             w, h, roundScreen, chinInsetPx, squareBottomMarginPx, ipSize);
                     float topY = bottomY - ipSize * 1.28f;
+                    float availTopW = computeSafeLineWidthPx(
+                            w, h, roundScreen, topY - line1Size * 0.85f, topY + line1Size * 0.25f,
+                            driftReserve, textEdgeMarginPx);
+                    FittedText fittedWait = fitSingleLineText(
+                            textPaint, waitingText, line1Size,
+                            Math.min(line1Size, minOverlayTextSizePx), availTopW, cachedWaitingText);
                     textPaint.setAlpha(Math.round(baseAlpha * hintAlpha));
-                    textPaint.setTextSize(line1Size);
-                    canvas.drawText(waitingText, hintX, topY, textPaint);
+                    textPaint.setTextSize(fittedWait.fittedSizePx);
+                    canvas.drawText(fittedWait.fittedText, hintX, topY, textPaint);
+
+                    float availIpW = computeSafeLineWidthPx(
+                            w, h, roundScreen, bottomY - ipSize * 0.85f, bottomY + ipSize * 0.25f,
+                            driftReserve, textEdgeMarginPx);
+                    FittedText fittedIp = fitSingleLineText(
+                            textPaint, ip, ipSize,
+                            Math.min(ipSize, minOverlayTextSizePx), availIpW, cachedIpText);
                     textPaint.setAlpha(Math.round(baseAlpha * hintAlpha * 0.92f));
-                    textPaint.setTextSize(ipSize);
-                    canvas.drawText(ip, hintX, bottomY, textPaint);
+                    textPaint.setTextSize(fittedIp.fittedSizePx);
+                    canvas.drawText(fittedIp.fittedText, hintX, bottomY, textPaint);
                 } else {
                     float hintSize = Math.min(hintTextSizePx, h * 0.08f);
                     float hintY = computeBottomTextBaselineY(
                             w, h, roundScreen, chinInsetPx, squareBottomMarginPx, hintSize);
+                    float availWaitW = computeSafeLineWidthPx(
+                            w, h, roundScreen, hintY - hintSize * 0.85f, hintY + hintSize * 0.25f,
+                            driftReserve, textEdgeMarginPx);
+                    FittedText fittedWait = fitSingleLineText(
+                            textPaint, waitingText, hintSize,
+                            Math.min(hintSize, minOverlayTextSizePx), availWaitW, cachedWaitingText);
                     textPaint.setAlpha(Math.round(baseAlpha * hintAlpha));
-                    textPaint.setTextSize(hintSize);
-                    canvas.drawText(waitingText, hintX, hintY, textPaint);
+                    textPaint.setTextSize(fittedWait.fittedSizePx);
+                    canvas.drawText(fittedWait.fittedText, hintX, hintY, textPaint);
                 }
             }
         }
@@ -1469,8 +1773,8 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
         }
 
         // B. Ultra-fine restrained original NOMI wave halo: invisible when quiet, softly fades in when sound > noise floor
-        if (audioBlend > 0.01f && connectBlend > 0.05f) {
-            float vis = audioBlend * connectBlend;
+        if (audioBlend > 0.01f && echoBlend < 0.99f && connectBlend > 0.05f) {
+            float vis = audioBlend * (1f - echoBlend) * connectBlend;
             float waveAmp = (1.8f + smoothLevel * 4.2f) * audioBlend; // Restrained +/-2..6px ripple
             float expand = breathe * 1.4f + smoothLevel * 2.5f;
 
@@ -1485,6 +1789,23 @@ public class NomiFaceView extends SurfaceView implements SurfaceHolder.Callback 
             haloPaint.setStrokeWidth(2.5f);
             haloPaint.setAlpha(Math.round(baseAlpha * (0.48f + 0.30f * smoothLevel) * vis));
             canvas.drawPath(wavePath, haloPaint);
+        }
+
+        // C. Distinct warm-amber echo-guard halo during Wi-Fi duplex speaker playback (never disguised as mic pickup)
+        if (echoBlend > 0.01f && connectBlend > 0.05f && muteBlend < 0.95f) {
+            float vis = echoBlend * connectBlend * (1f - muteBlend);
+            float waveAmp = (0.9f + smoothLevel * 2.0f) * echoBlend;
+            float expand = breathe * 0.8f + smoothLevel * 1.2f;
+
+            buildAnimatedSquirclePath(wavePath, cx, cy, halfW + expand, halfH + expand, waveAmp, haloPhase * 0.65f);
+
+            echoHaloGlowPaint.setStrokeWidth(6.0f);
+            echoHaloGlowPaint.setAlpha(Math.round(baseAlpha * 0.14f * vis));
+            canvas.drawPath(wavePath, echoHaloGlowPaint);
+
+            echoHaloPaint.setStrokeWidth(2.2f);
+            echoHaloPaint.setAlpha(Math.round(baseAlpha * (0.42f + 0.22f * smoothLevel) * vis));
+            canvas.drawPath(wavePath, echoHaloPaint);
         }
     }
 

@@ -357,6 +357,14 @@ public final class WatchStrings {
         return muted ? "Muted" : "Unmuted";
     }
 
+    public static String echoSuppressedLabel() {
+        return echoSuppressedLabel(activeLang);
+    }
+
+    public static String echoSuppressedLabel(Lang lang) {
+        return isZh(lang) ? "防回声静音" : "Echo Guard";
+    }
+
     public static String longPressExit() {
         return longPressExit(activeLang);
     }
@@ -399,6 +407,14 @@ public final class WatchStrings {
 
     public static String keyMismatchBanner(Lang lang) {
         return isZh(lang) ? "密钥可能不匹配 · 请重新配对" : "Key mismatch · Re-pair";
+    }
+
+    public static String wifiDuplexDowngradedBanner() {
+        return wifiDuplexDowngradedBanner(activeLang);
+    }
+
+    public static String wifiDuplexDowngradedBanner(Lang lang) {
+        return isZh(lang) ? "外放已降级 · PC端切双工" : "Speaker off · PC mic-only";
     }
 
     // ==================== WifiPairingView ====================
@@ -535,6 +551,76 @@ public final class WatchStrings {
         return isZh(lang) ? "返回模式" : "Back to Modes";
     }
 
+    public static String micPermissionRetryMessage() {
+        return micPermissionRetryMessage(activeLang);
+    }
+
+    public static String micPermissionRetryMessage(Lang lang) {
+        return isZh(lang)
+                ? "需要麦克风权限才能传输语音，点击下方按钮重新授权"
+                : "Mic permission is required to stream audio. Tap below to grant.";
+    }
+
+    public static String micPermissionRetryAction() {
+        return micPermissionRetryAction(activeLang);
+    }
+
+    public static String micPermissionRetryAction(Lang lang) {
+        return isZh(lang) ? "重新授权" : "Grant Permission";
+    }
+
+    public static String manualAppSettingsGuide() {
+        return manualAppSettingsGuide(activeLang);
+    }
+
+    public static String manualAppSettingsGuide(Lang lang) {
+        return isZh(lang)
+                ? "无法自动打开设置，请手动前往手表「设置 → 应用 → NOMI 麦克风 → 权限」开启"
+                : "Could not open settings. Open Watch Settings > Apps > NOMI Mic > Permissions.";
+    }
+
+    public static String manualBluetoothSettingsGuide() {
+        return manualBluetoothSettingsGuide(activeLang);
+    }
+
+    public static String manualBluetoothSettingsGuide(Lang lang) {
+        return isZh(lang)
+                ? "无法自动开启蓝牙，请下拉快捷面板或前往「设置 → 连接 → 蓝牙」手动开启"
+                : "Could not open Bluetooth prompt. Turn on Bluetooth in Quick Settings or Watch Settings.";
+    }
+
+    public static String wifiKeyMismatchTitle() {
+        return wifiKeyMismatchTitle(activeLang);
+    }
+
+    public static String wifiKeyMismatchTitle(Lang lang) {
+        return isZh(lang) ? "Wi-Fi 配对校验未通过" : "Wi-Fi Pairing Check Failed";
+    }
+
+    public static String wifiKeyMismatchMessage(String keyIdShort) {
+        return wifiKeyMismatchMessage(keyIdShort, activeLang);
+    }
+
+    public static String wifiKeyMismatchMessage(String keyIdShort, Lang lang) {
+        String shortId = shortKeyId(keyIdShort);
+        if (!shortId.isEmpty()) {
+            return isZh(lang)
+                    ? ("配对校验未通过（当前标识 " + shortId + "），可核对电脑端标识或重新配对")
+                    : ("Pairing check failed (ID " + shortId + "). Compare with PC or re-pair.");
+        }
+        return isZh(lang)
+                ? "配对校验未通过，可核对电脑端配对标识或重新配对"
+                : "Pairing check failed. Compare with PC ID or re-pair.";
+    }
+
+    public static String wifiKeyMismatchAction() {
+        return wifiKeyMismatchAction(activeLang);
+    }
+
+    public static String wifiKeyMismatchAction(Lang lang) {
+        return isZh(lang) ? "重新配对" : "Re-pair";
+    }
+
     public static String errorTitle(BridgeError error) {
         return errorTitle(error, activeLang);
     }
@@ -608,5 +694,48 @@ public final class WatchStrings {
             default:
                 return null;
         }
+    }
+
+    // ==================== Desk & Door Alerts ====================
+
+    public static String alertNotifChannelName() {
+        return alertNotifChannelName(activeLang);
+    }
+
+    public static String alertNotifChannelName(Lang lang) {
+        return isZh(lang) ? "NOMI 提醒告警" : "NOMI Alerts";
+    }
+
+    public static String deskAlertNotifTitle(int kind) {
+        return deskAlertNotifTitle(kind, activeLang);
+    }
+
+    public static String deskAlertNotifTitle(int kind, Lang lang) {
+        if (kind == Protocol.DESK_ALERT_DOOR) {
+            return doorAlertTitle(lang);
+        }
+        if (kind == Protocol.DESK_ALERT_SUCCESS) {
+            return isZh(lang) ? "任务完成" : "Task Complete";
+        }
+        if (kind == Protocol.DESK_ALERT_ERROR) {
+            return isZh(lang) ? "异常提醒" : "Error Alert";
+        }
+        return isZh(lang) ? "桌面提醒" : "Desk Alert";
+    }
+
+    public static String doorAlertTitle() {
+        return doorAlertTitle(activeLang);
+    }
+
+    public static String doorAlertTitle(Lang lang) {
+        return isZh(lang) ? "推门提醒" : "Door alert";
+    }
+
+    public static String doorAlertStopButton() {
+        return doorAlertStopButton(activeLang);
+    }
+
+    public static String doorAlertStopButton(Lang lang) {
+        return isZh(lang) ? "停止提醒" : "Stop alert";
     }
 }

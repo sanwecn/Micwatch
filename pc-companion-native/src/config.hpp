@@ -96,6 +96,7 @@ struct AppConfig {
     float legacyGateThreshold = kLegacyGateThresholdDefault;
     bool echoInterlock = true;
     bool trayNoticeShown = false;
+    bool dismissDefaultMicHint = false;
     bool flashOnDisconnect = true;
     std::wstring muteHotkey = kDefaultMuteHotkey;
     bool presenceWake = true;
@@ -481,20 +482,17 @@ namespace detail {
 struct HotkeyNamedKey {
     uint32_t vk;
     const wchar_t* name;
-    bool extended;
 };
 
 inline constexpr HotkeyNamedKey kHotkeyNamedKeys[] = {
-    {0x20u, L"Space", false},  {0x13u, L"Pause", false},  {0x2Du, L"Insert", true},  {0x2Eu, L"Delete", true},
-    {0x24u, L"Home", true},    {0x23u, L"End", true},     {0x21u, L"PageUp", true},  {0x22u, L"PageDown", true},
-    {0x25u, L"Left", true},    {0x26u, L"Up", true},      {0x27u, L"Right", true},   {0x28u, L"Down", true},
-    {0x60u, L"Num0", false},   {0x61u, L"Num1", false},   {0x62u, L"Num2", false},   {0x63u, L"Num3", false},
-    {0x64u, L"Num4", false},   {0x65u, L"Num5", false},   {0x66u, L"Num6", false},   {0x67u, L"Num7", false},
-    {0x68u, L"Num8", false},   {0x69u, L"Num9", false},   {0x6Au, L"NumMul", false}, {0x6Bu, L"NumAdd", false},
-    {0x6Du, L"NumSub", false}, {0x6Eu, L"NumDec", false}, {0x6Fu, L"NumDiv", true},  {0x91u, L"ScrollLock", false},
-    {0xBAu, L";", false},      {0xBBu, L"=", false},      {0xBCu, L",", false},      {0xBDu, L"-", false},
-    {0xBEu, L".", false},      {0xBFu, L"/", false},      {0xC0u, L"`", false},      {0xDBu, L"[", false},
-    {0xDCu, L"\\", false},     {0xDDu, L"]", false},      {0xDEu, L"'", false},
+    {0x20u, L"Space"},  {0x13u, L"Pause"},  {0x2Du, L"Insert"},     {0x2Eu, L"Delete"}, {0x24u, L"Home"},
+    {0x23u, L"End"},    {0x21u, L"PageUp"}, {0x22u, L"PageDown"},   {0x25u, L"Left"},   {0x26u, L"Up"},
+    {0x27u, L"Right"},  {0x28u, L"Down"},   {0x60u, L"Num0"},       {0x61u, L"Num1"},   {0x62u, L"Num2"},
+    {0x63u, L"Num3"},   {0x64u, L"Num4"},   {0x65u, L"Num5"},       {0x66u, L"Num6"},   {0x67u, L"Num7"},
+    {0x68u, L"Num8"},   {0x69u, L"Num9"},   {0x6Au, L"NumMul"},     {0x6Bu, L"NumAdd"}, {0x6Du, L"NumSub"},
+    {0x6Eu, L"NumDec"}, {0x6Fu, L"NumDiv"}, {0x91u, L"ScrollLock"}, {0xBAu, L";"},      {0xBBu, L"="},
+    {0xBCu, L","},      {0xBDu, L"-"},      {0xBEu, L"."},          {0xBFu, L"/"},      {0xC0u, L"`"},
+    {0xDBu, L"["},      {0xDCu, L"\\"},     {0xDDu, L"]"},          {0xDEu, L"'"},
 };
 
 inline bool parseHotkeyModifierToken(const std::wstring& token, uint32_t& outFlag) {
@@ -576,12 +574,6 @@ inline bool parseHotkeyKeyToken(const std::wstring& token, uint32_t& outVk) {
 
 inline bool isHotkeyFunctionKey(uint32_t vk) {
     return vk >= 0x70u && vk <= 0x7Bu;
-}
-
-inline bool isHotkeyExtendedKey(uint32_t vk) {
-    const auto it = std::find_if(std::begin(detail::kHotkeyNamedKeys), std::end(detail::kHotkeyNamedKeys),
-                                 [vk](const detail::HotkeyNamedKey& entry) { return entry.vk == vk; });
-    return it != std::end(detail::kHotkeyNamedKeys) && it->extended;
 }
 
 inline std::wstring formatHotkeyKeyName(uint32_t vk) {
@@ -749,6 +741,7 @@ inline HotkeyCaptureAction classifyHotkeyCaptureKey(uint32_t vk, uint32_t modifi
 
 struct HotkeyRegistrationState {
     bool registered = false;
+    bool suspended = false;
     HotkeyBinding binding{};
 };
 
@@ -762,6 +755,43 @@ enum class HotkeyApplyStatus : int {
     RegisterFailedLost = 6
 };
 
+enum class HotkeyResumeStatus : int { NotSuspended = 0, Resumed = 1, FailedLost = 2 };
+
+inline bool shouldDispatchMuteHotkey(const HotkeyRegistrationState& state, bool hotkeyInputFocused) {
+    return state.registered && !state.suspended && !hotkeyInputFocused;
+}
+
+template <typename UnregisterFn>
+inline bool suspendHotkeyRegistration(HotkeyRegistrationState& state, UnregisterFn&& unregisterFn) {
+    if (!state.registered || state.suspended) {
+        return false;
+    }
+    unregisterFn();
+    state.suspended = true;
+    return true;
+}
+
+template <typename RegisterFn>
+inline HotkeyResumeStatus resumeHotkeyRegistration(HotkeyRegistrationState& state, RegisterFn&& registerFn) {
+    if (!state.registered || !state.suspended) {
+        return HotkeyResumeStatus::NotSuspended;
+    }
+    if (state.binding.isDisabled()) {
+        state.registered = false;
+        state.suspended = false;
+        state.binding = HotkeyBinding{};
+        return HotkeyResumeStatus::NotSuspended;
+    }
+    if (registerFn(state.binding)) {
+        state.suspended = false;
+        return HotkeyResumeStatus::Resumed;
+    }
+    state.registered = false;
+    state.suspended = false;
+    state.binding = HotkeyBinding{};
+    return HotkeyResumeStatus::FailedLost;
+}
+
 template <typename RegisterFn, typename UnregisterFn>
 inline HotkeyApplyStatus applyHotkeyBindingTransaction(HotkeyRegistrationState& state, const HotkeyBinding& requested,
                                                        RegisterFn&& registerFn, UnregisterFn&& unregisterFn) {
@@ -772,8 +802,11 @@ inline HotkeyApplyStatus applyHotkeyBindingTransaction(HotkeyRegistrationState& 
 
     if (requested.isDisabled()) {
         if (state.registered) {
-            unregisterFn();
+            if (!state.suspended) {
+                unregisterFn();
+            }
             state.registered = false;
+            state.suspended = false;
             state.binding = HotkeyBinding{};
         }
         return HotkeyApplyStatus::Disabled;
@@ -785,13 +818,17 @@ inline HotkeyApplyStatus applyHotkeyBindingTransaction(HotkeyRegistrationState& 
 
     const HotkeyRegistrationState prev = state;
     if (state.registered) {
-        unregisterFn();
+        if (!state.suspended) {
+            unregisterFn();
+        }
         state.registered = false;
+        state.suspended = false;
         state.binding = HotkeyBinding{};
     }
 
     if (registerFn(requested)) {
         state.registered = true;
+        state.suspended = false;
         state.binding = requested;
         return HotkeyApplyStatus::Registered;
     }
@@ -800,10 +837,12 @@ inline HotkeyApplyStatus applyHotkeyBindingTransaction(HotkeyRegistrationState& 
     if (prev.registered && !prev.binding.isDisabled()) {
         if (registerFn(prev.binding)) {
             state.registered = true;
+            state.suspended = false;
             state.binding = prev.binding;
             return HotkeyApplyStatus::RegisterFailedRestored;
         }
         state.registered = false;
+        state.suspended = false;
         state.binding = HotkeyBinding{};
         return HotkeyApplyStatus::RegisterFailedLost;
     }
@@ -908,6 +947,7 @@ inline std::wstring serializeAppConfigIni(const AppConfig& cfg) {
     appendLine(L"noise_gate", (cfg.noiseSuppression == NoiseSuppressionMode::LegacyGate) ? L"1" : L"0");
     appendLine(L"echo_interlock", cfg.echoInterlock ? L"1" : L"0");
     appendLine(L"tray_notice_shown", cfg.trayNoticeShown ? L"1" : L"0");
+    appendLine(L"dismiss_default_mic_hint", cfg.dismissDefaultMicHint ? L"1" : L"0");
     appendLine(L"flash_on_disconnect", cfg.flashOnDisconnect ? L"1" : L"0");
     appendLine(L"mute_hotkey", cfg.muteHotkey);
     appendLine(L"presence_wake", cfg.presenceWake ? L"1" : L"0");
@@ -1016,6 +1056,8 @@ inline AppConfig parseAppConfigIni(const std::wstring& content) {
             cfg.echoInterlock = parseBoolOrDefault(val, true);
         } else if (detail::equalsInsensitive(key, L"tray_notice_shown")) {
             cfg.trayNoticeShown = parseBoolOrDefault(val, false);
+        } else if (detail::equalsInsensitive(key, L"dismiss_default_mic_hint")) {
+            cfg.dismissDefaultMicHint = parseBoolOrDefault(val, false);
         } else if (detail::equalsInsensitive(key, L"flash_on_disconnect")) {
             cfg.flashOnDisconnect = parseBoolOrDefault(val, true);
         } else if (detail::equalsInsensitive(key, L"mute_hotkey")) {
