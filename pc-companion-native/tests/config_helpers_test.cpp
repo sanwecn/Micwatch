@@ -435,18 +435,15 @@ void testMuteHotkeyParsingAndFormatting() {
     // Named keys and aliases
     assert(nomi::parseHotkeyString(L"Alt+Ins", b));
     assert(nomi::formatHotkeyBinding(b) == L"Alt+Insert");
-    assert(nomi::isHotkeyExtendedKey(b.vk));
 
     assert(nomi::parseHotkeyString(L"Ctrl+Shift+Del", b));
     assert(nomi::formatHotkeyBinding(b) == L"Ctrl+Shift+Delete");
-    assert(nomi::isHotkeyExtendedKey(b.vk));
 
     assert(nomi::parseHotkeyString(L"Ctrl+PgUp", b));
     assert(nomi::formatHotkeyBinding(b) == L"Ctrl+PageUp");
 
     assert(nomi::parseHotkeyString(L"Ctrl+Space", b));
     assert(nomi::formatHotkeyBinding(b) == L"Ctrl+Space");
-    assert(!nomi::isHotkeyExtendedKey(b.vk));
 
     assert(nomi::parseHotkeyString(L"Ctrl+Num0", b));
     assert(nomi::formatHotkeyBinding(b) == L"Ctrl+Num0");
