@@ -302,13 +302,11 @@ void testOnLoopbackFrameNonBlockingMicrobenchmark() {
         auto t0 = std::chrono::steady_clock::now();
         if (wifiConnected.load(std::memory_order_acquire) && wifiDuplexActive.load(std::memory_order_acquire) &&
             !localMonitorEnabled.load(std::memory_order_acquire)) {
-            nomi::WifiDownlinkFrame frame{};
-            frame.kind = nomi::WifiDownlinkFrameKind::Audio;
-            std::memcpy(frame.pcm, pcm, nomi::WifiDownlinkFrame::kPcmBytes);
-            frame.rms = 0.12f;
-            frame.timestampMs = 5000ULL + static_cast<uint64_t>(i) * 20ULL;
-            queue.push(frame);
-            wakeFlag.store(true, std::memory_order_release);
+            const uint64_t ts = 5000ULL + static_cast<uint64_t>(i) * 20ULL;
+            const bool enqueued = nomi::enqueueWifiDownlinkAudioIfAboveThreshold(
+                queue, pcm, nomi::WifiDownlinkFrame::kPcmSamples, 0.12f, [ts]() { return ts; },
+                [&]() { wakeFlag.store(true, std::memory_order_release); });
+            assert(enqueued);
         }
         auto t1 = std::chrono::steady_clock::now();
         double us = std::chrono::duration<double, std::micro>(t1 - t0).count();
@@ -451,10 +449,12 @@ void testProducerPreFilteringAndTimeoutMaintenance() {
     }
     assert(heartbeatPackets == 6);
 
-    const size_t beforeCopiedBytes = static_cast<size_t>(kLowVolFrames) * sizeof(nomi::WifiDownlinkFrame) * 3u;
+    // Model estimate of per-frame copies avoided: producer memcpy (kPcmBytes) + queue push/pop (2 * sizeof(frame))
+    const size_t modeledBeforeCopiedBytes = static_cast<size_t>(kLowVolFrames) *
+                                            (nomi::WifiDownlinkFrame::kPcmBytes + 2u * sizeof(nomi::WifiDownlinkFrame));
     std::printf("[PASS] Producer RMS pre-filtering & timeout maintenance "
-                "(10s low-vol 50Hz: before=%u wakes / %zu B copied -> after=%u wakes / 0 B copied)\n",
-                kLowVolFrames, beforeCopiedBytes, afterPushes);
+                "(10s low-vol 50Hz model estimate: before=%u wakes / ~%zu B copied -> after=%u wakes / 0 B copied)\n",
+                kLowVolFrames, modeledBeforeCopiedBytes, afterPushes);
 }
 
 } // namespace

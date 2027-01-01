@@ -95,6 +95,20 @@ inline uint32_t computeWifiDownlinkWaitMs(bool downlinkActive, uint64_t nowMs, u
     return clampWaitMs(waitMs);
 }
 
+inline constexpr uint32_t kLoopbackEventNoControlWaitMs = 60u;
+
+/**
+ * Computes the wait timeout (in ms) for event-driven WASAPI loopback capture:
+ * - When the control wake event (loopbackWakeEvent_) is present in the wait set,
+ *   returns kInfiniteWaitMs so stop/reopen signals wake immediately with 0 Hz idle polling.
+ * - When the control wake event is unavailable, returns a bounded timeout
+ *   (kLoopbackEventNoControlWaitMs = 60 ms) so stop and device-switch transitions
+ *   cannot block forever during silence when captureEvt is not signaled.
+ */
+inline uint32_t computeLoopbackEventWaitMs(bool hasControlWakeEvent) {
+    return hasControlWakeEvent ? kInfiniteWaitMs : kLoopbackEventNoControlWaitMs;
+}
+
 inline constexpr uint32_t kLoopbackFallbackMinPollMs = 5u;
 inline constexpr uint32_t kLoopbackFallbackMaxPollMs = 40u;
 inline constexpr uint32_t kLoopbackFallbackGracePolls = 10u;

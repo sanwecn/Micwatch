@@ -1263,17 +1263,19 @@ private:
                     }
                     if (pktLen == 0) {
                         if (useEventDriven) {
+                            const uint32_t waitMs = computeLoopbackEventWaitMs(loopbackWakeEvent_ != nullptr);
+                            const DWORD timeout = (waitMs == kInfiniteWaitMs) ? INFINITE : static_cast<DWORD>(waitMs);
                             if (loopbackWakeEvent_) {
                                 HANDLE handles[2] = {loopbackWakeEvent_, captureEvt};
-                                DWORD waitRes = WaitForMultipleObjects(2, handles, FALSE, INFINITE);
+                                DWORD waitRes = WaitForMultipleObjects(2, handles, FALSE, timeout);
                                 if (waitRes == WAIT_OBJECT_0) {
                                     if (!loopbackRunning_.load() || loopbackReopen_.load()) break;
-                                } else if (waitRes != WAIT_OBJECT_0 + 1) {
+                                } else if (waitRes != WAIT_OBJECT_0 + 1 && waitRes != WAIT_TIMEOUT) {
                                     break;
                                 }
                             } else {
-                                DWORD waitRes = WaitForSingleObject(captureEvt, INFINITE);
-                                if (waitRes != WAIT_OBJECT_0) break;
+                                DWORD waitRes = WaitForSingleObject(captureEvt, timeout);
+                                if (waitRes != WAIT_OBJECT_0 && waitRes != WAIT_TIMEOUT) break;
                             }
                         } else {
                             if (emptyPollStreak < 1000u) {
