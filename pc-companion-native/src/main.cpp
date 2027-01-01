@@ -4710,19 +4710,19 @@ void createUiControls(HWND hwnd, AppState& app) {
                                   WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON, FontKind::Small);
 
     // Watch Lab tab controls (shown dynamically when Watch Lab tab is active)
-    app.chkLabDoorSentinel = mkButton(ID_CHK_LAB_DOOR_SENTINEL, nomi::tr(nomi::StrId::LabDoorSentinelToggle),
+    app.chkLabDoorSentinel = mkButton(ID_CHK_LAB_DOOR_SENTINEL, nomi::tr(nomi::StrId::LabDoorEnable),
                                       WS_CHILD | WS_TABSTOP | BS_AUTOCHECKBOX);
-    app.lblLabDoorAction = mkLabel(nomi::tr(nomi::StrId::LabDoorActionLabel));
+    app.lblLabDoorAction = mkLabel(nomi::tr(nomi::StrId::LabDoorActionLbl));
     app.cbLabDoorAction = mkCombo(ID_COMBO_LAB_DOOR_ACTION);
     SendMessageW(app.cbLabDoorAction, CB_ADDSTRING, 0,
                  reinterpret_cast<LPARAM>(nomi::tr(nomi::StrId::LabDoorActionNotify)));
     SendMessageW(app.cbLabDoorAction, CB_ADDSTRING, 0,
                  reinterpret_cast<LPARAM>(nomi::tr(nomi::StrId::LabDoorActionMedia)));
     SendMessageW(app.cbLabDoorAction, CB_ADDSTRING, 0,
-                 reinterpret_cast<LPARAM>(nomi::tr(nomi::StrId::LabDoorActionBossKey)));
+                 reinterpret_cast<LPARAM>(nomi::tr(nomi::StrId::LabDoorActionBoss)));
     SendMessageW(app.cbLabDoorAction, CB_SETCURSEL, static_cast<WPARAM>(app.config.doorSentinelAction), 0);
 
-    app.lblLabDoorSens = mkLabel(nomi::tr(nomi::StrId::LabDoorSensLabel));
+    app.lblLabDoorSens = mkLabel(nomi::tr(nomi::StrId::LabDoorSensLbl));
     app.btnLabDoorSensLow = mkButton(ID_BTN_LAB_DOOR_SENS_LOW, nomi::tr(nomi::StrId::LabDoorSensLow),
                                      WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON, FontKind::Small);
     app.btnLabDoorSensMed = mkButton(ID_BTN_LAB_DOOR_SENS_MED, nomi::tr(nomi::StrId::LabDoorSensMed),
@@ -4738,8 +4738,8 @@ void createUiControls(HWND hwnd, AppState& app) {
     app.lblLabDoorHint = mkLabel(L"", FontKind::Small);
 
     app.chkLabRoomEq =
-        mkButton(ID_CHK_LAB_ROOM_EQ, nomi::tr(nomi::StrId::LabRoomEqToggle), WS_CHILD | WS_TABSTOP | BS_AUTOCHECKBOX);
-    app.btnLabTestAlert = mkButton(ID_BTN_LAB_TEST_ALERT, nomi::tr(nomi::StrId::LabTestDeskAlertBtn),
+        mkButton(ID_CHK_LAB_ROOM_EQ, nomi::tr(nomi::StrId::LabRoomEqEnable), WS_CHILD | WS_TABSTOP | BS_AUTOCHECKBOX);
+    app.btnLabTestAlert = mkButton(ID_BTN_LAB_TEST_ALERT, nomi::tr(nomi::StrId::LabTestAlertBtn),
                                    WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON, FontKind::Small);
 
     // Persistent bottom feedback bar close button
@@ -5113,8 +5113,8 @@ void applyLanguageChange(AppState& app, nomi::AppLanguage newLang) {
     // Tabs & Watch Lab controls
     setText(app.btnTabGeneral, nomi::StrId::TabGeneral);
     setText(app.btnTabWatchLab, nomi::StrId::TabWatchLab);
-    setText(app.chkLabDoorSentinel, nomi::StrId::LabDoorSentinelToggle);
-    setText(app.lblLabDoorAction, nomi::StrId::LabDoorActionLabel);
+    setText(app.chkLabDoorSentinel, nomi::StrId::LabDoorEnable);
+    setText(app.lblLabDoorAction, nomi::StrId::LabDoorActionLbl);
     if (app.cbLabDoorAction) {
         int curAction = static_cast<int>(SendMessageW(app.cbLabDoorAction, CB_GETCURSEL, 0, 0));
         SendMessageW(app.cbLabDoorAction, CB_RESETCONTENT, 0, 0);
@@ -5123,19 +5123,19 @@ void applyLanguageChange(AppState& app, nomi::AppLanguage newLang) {
         SendMessageW(app.cbLabDoorAction, CB_ADDSTRING, 0,
                      reinterpret_cast<LPARAM>(nomi::tr(nomi::StrId::LabDoorActionMedia)));
         SendMessageW(app.cbLabDoorAction, CB_ADDSTRING, 0,
-                     reinterpret_cast<LPARAM>(nomi::tr(nomi::StrId::LabDoorActionBossKey)));
+                     reinterpret_cast<LPARAM>(nomi::tr(nomi::StrId::LabDoorActionBoss)));
         if (curAction < 0 || curAction > 2) curAction = static_cast<int>(app.config.doorSentinelAction);
         SendMessageW(app.cbLabDoorAction, CB_SETCURSEL, curAction, 0);
     }
-    setText(app.lblLabDoorSens, nomi::StrId::LabDoorSensLabel);
+    setText(app.lblLabDoorSens, nomi::StrId::LabDoorSensLbl);
     setText(app.btnLabDoorSensLow, nomi::StrId::LabDoorSensLow);
     setText(app.btnLabDoorSensMed, nomi::StrId::LabDoorSensMed);
     setText(app.btnLabDoorSensHigh, nomi::StrId::LabDoorSensHigh);
     setText(app.btnLabDoorUpload, nomi::StrId::LabDoorUploadBtn);
     setText(app.btnLabDoorReset, nomi::StrId::LabDoorResetBtn);
     setText(app.btnLabDoorDryRun, nomi::StrId::LabDoorDryRunBtn);
-    setText(app.chkLabRoomEq, nomi::StrId::LabRoomEqToggle);
-    setText(app.btnLabTestAlert, nomi::StrId::LabTestDeskAlertBtn);
+    setText(app.chkLabRoomEq, nomi::StrId::LabRoomEqEnable);
+    setText(app.btnLabTestAlert, nomi::StrId::LabTestAlertBtn);
     app.lastLabDoorHintText.clear();
     app.lastWatchLabAvail.reset();
 
@@ -5328,8 +5328,8 @@ void drawBottomFooter(HDC hdc, const RECT& rc, AppState& app) {
 
     // Subtle divider line separating scrollable viewport from fixed bottom area
     const int divH = std::max(1, scaleDpi(1, dpi));
-    RECT rDiv{scaleDpi(14, dpi), footerTopPx, std::max(scaleDpi(14, dpi), rc.right - scaleDpi(14, dpi)),
-              footerTopPx + divH};
+    const LONG divPad = static_cast<LONG>(scaleDpi(14, dpi));
+    RECT rDiv{divPad, footerTopPx, std::max<LONG>(divPad, rc.right - divPad), footerTopPx + divH};
     SetDCBrushColor(hdc, static_cast<COLORREF>(theme.border));
     FillRect(hdc, &rDiv, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
 
