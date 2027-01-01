@@ -60,7 +60,7 @@ public class AdaptiveTimeoutRegressionTest {
 
             int gen = ((AtomicInteger) TestSupport.getField(service, "sessionGen")).get();
             InetAddress loopback = InetAddress.getLoopbackAddress();
-            byte[] psk = WifiCrypto.generatePsk();
+            byte[] psk = WifiCrypto.randomBytes(Protocol.WIFI_CRYPTO_KEY_LEN);
             byte[] wn = WifiCrypto.generateHandshakeNonce();
             byte[] pn = WifiCrypto.generateHandshakeNonce();
             WifiCrypto.Session watchSession = new WifiCrypto.Session(psk, wn, pn);
@@ -118,7 +118,7 @@ public class AdaptiveTimeoutRegressionTest {
 
             int gen = ((AtomicInteger) TestSupport.getField(service, "sessionGen")).get();
             InetAddress loopback = InetAddress.getLoopbackAddress();
-            byte[] psk = WifiCrypto.generatePsk();
+            byte[] psk = WifiCrypto.randomBytes(Protocol.WIFI_CRYPTO_KEY_LEN);
             byte[] wn = WifiCrypto.generateHandshakeNonce();
             byte[] pn = WifiCrypto.generateHandshakeNonce();
             WifiCrypto.Session watchSession = new WifiCrypto.Session(psk, wn, pn);
@@ -234,7 +234,7 @@ public class AdaptiveTimeoutRegressionTest {
             int broadcastsBeforeConnect = service.broadcastTimestamps.size();
 
             int gen = ((AtomicInteger) TestSupport.getField(service, "sessionGen")).get();
-            byte[] psk = WifiCrypto.generatePsk();
+            byte[] psk = WifiCrypto.randomBytes(Protocol.WIFI_CRYPTO_KEY_LEN);
             byte[] wn = WifiCrypto.generateHandshakeNonce();
             byte[] pn = WifiCrypto.generateHandshakeNonce();
             WifiCrypto.Session watchSession = new WifiCrypto.Session(psk, wn, pn);

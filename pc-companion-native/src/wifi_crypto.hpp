@@ -794,21 +794,6 @@ inline bool derivePskFromPairingCode(const std::string& rawCode, std::array<uint
     return ok;
 }
 
-inline std::string buildWifiWatchHello(const std::array<uint8_t, WIFI_CRYPTO_KEY_LEN>& psk, int batteryPct,
-                                       const std::array<uint8_t, WIFI_CRYPTO_HS_NONCE_LEN>& watchNonce) {
-    uint8_t mac[32]{};
-    crypto_detail::hmacSha256Parts(
-        psk.data(), psk.size(),
-        {{reinterpret_cast<const uint8_t*>(WIFI_HS_LABEL_W2P), sizeof(WIFI_HS_LABEL_W2P) - 1},
-         {watchNonce.data(), watchNonce.size()}},
-        mac);
-    std::string msg = std::string(DISCOVER_WATCH_PREFIX) + std::to_string(batteryPct) +
-                      ":16:v2:" + crypto_detail::toHex(watchNonce.data(), watchNonce.size()) + ":" +
-                      crypto_detail::toHex(mac, WIFI_CRYPTO_HS_AUTH_LEN);
-    crypto_detail::secureZero(mac, sizeof(mac));
-    return msg;
-}
-
 inline std::string buildWifiPcHello(const std::array<uint8_t, WIFI_CRYPTO_KEY_LEN>& psk, uint16_t uplinkPort,
                                     uint16_t downlinkPort, const std::array<uint8_t, WIFI_CRYPTO_HS_NONCE_LEN>& pcNonce,
                                     const std::array<uint8_t, WIFI_CRYPTO_HS_NONCE_LEN>* watchNonce = nullptr) {
@@ -891,11 +876,6 @@ inline WifiHelloVerifyStatus verifyWifiWatchHello(const std::string& msg,
         return WifiHelloVerifyStatus::Ok;
     }
     return WifiHelloVerifyStatus::HmacMismatch;
-}
-
-inline bool parseAndVerifyWifiWatchHello(const std::string& msg, const std::array<uint8_t, WIFI_CRYPTO_KEY_LEN>& psk,
-                                         std::array<uint8_t, WIFI_CRYPTO_HS_NONCE_LEN>& outWatchNonce) {
-    return verifyWifiWatchHello(msg, psk, outWatchNonce) == WifiHelloVerifyStatus::Ok;
 }
 
 /**
