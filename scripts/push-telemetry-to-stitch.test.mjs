@@ -7,14 +7,23 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
 import {
+  DEFAULT_ANNOTATIONS,
+  DEFAULT_DATA_SOURCE,
+  DEFAULT_DESCRIPTION,
+  DEFAULT_SCHEMA,
+  buildFallbackPayload,
   locateStitchJs,
+  parseDiagnosticsErrorCounts,
   resolveWorkspaceId,
   runStitch,
   validateIdentifier,
 } from './push-telemetry-to-stitch.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = path.resolve(__dirname, '..');
 const SCRIPT_PATH = path.join(__dirname, 'push-telemetry-to-stitch.mjs');
+const NATIVE_TELEMETRY_HPP = path.join(REPO_ROOT, 'pc-companion-native', 'src', 'telemetry.hpp');
+const NATIVE_DIAGNOSTICS_HPP = path.join(REPO_ROOT, 'pc-companion-native', 'src', 'diagnostics.hpp');
 
 function makeTempDir(prefix) {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -348,4 +357,167 @@ process.stdout.write(JSON.stringify({ id: 'ctx-created-123' }) + '\\n');
   const savedState = JSON.parse(fs.readFileSync(statePath, 'utf8'));
   assert.equal(savedState.workspaceId, workspaceId);
   assert.equal(savedState.contextId, 'ctx-created-123');
+});
+
+function extractCppConstString(source, constantName) {
+  const re = new RegExp(`constexpr\\s+const\\s+char\\*\\s+${constantName}\\s*=\\s*"([^"]+)";`);
+  const match = re.exec(source);
+  assert.ok(match, `Expected C++ constant ${constantName} in telemetry.hpp`);
+  return match[1];
+}
+
+function extractNativeTelemetryContract(telemetryHppText, diagnosticsHppText) {
+  const dataSource = extractCppConstString(telemetryHppText, 'kTelemetryDataSource');
+  const schema = extractCppConstString(telemetryHppText, 'kTelemetrySchemaName');
+  const description = extractCppConstString(telemetryHppText, 'kTelemetryDescription');
+
+  const annotationsMatch = /out\s*\+=\s*"\\"annotations\\":(\{[^;]+\}),";/.exec(telemetryHppText);
+  assert.ok(annotationsMatch, 'Expected annotations JSON serialization in telemetry.hpp');
+  const annotations = JSON.parse(annotationsMatch[1].replace(/\\"/g, '"'));
+
+  const repeatMatch =
+    /if\s*\(\s*ev\.repeatCount\s*>\s*1\s*\)\s*\{\s*row\s*\+=\s*L"([^"]+)"\s*\+\s*std::to_wstring\(ev\.repeatCount\)\s*\+\s*L"([^"]+)";\s*\}/.exec(
+      diagnosticsHppText,
+    );
+  assert.ok(repeatMatch, 'Expected (x<N>) repeatCount suffix formatting in diagnostics.hpp');
+
+  assert.match(
+    diagnosticsHppText,
+    /L"\["\s*\+\s*ev\.timestamp\s*\+\s*L"\] \["\s*\+\s*diagSeverityToString\(ev\.severity\)\s*\+\s*L"\] \["\s*\+\s*ev\.subsystem\s*\+\s*L"\] "\s*\+\s*ev\.code/,
+    'Expected diagnostic row header format in diagnostics.hpp',
+  );
+  assert.match(
+    telemetryHppText,
+    /counts\[key\]\s*\+=\s*std::max<uint32_t>\(1u,\s*ev\.repeatCount\);/,
+    'Expected aggregateDiagErrorCodes to weight by repeatCount in telemetry.hpp',
+  );
+
+  return {
+    dataSource,
+    schema,
+    description,
+    annotations,
+    repeatPrefix: repeatMatch[1],
+    repeatSuffix: repeatMatch[2],
+  };
+}
+
+function assertTelemetryContractParity(nativeContract, scriptContract) {
+  assert.equal(scriptContract.dataSource, nativeContract.dataSource, 'dataSource mismatch');
+  assert.equal(scriptContract.schema, nativeContract.schema, 'schema mismatch');
+  assert.equal(scriptContract.description, nativeContract.description, 'description mismatch');
+  assert.deepEqual(scriptContract.annotations, nativeContract.annotations, 'annotations mismatch');
+
+  const syntheticLine = `[2026-01-01 00:00:00] [ERROR] [NET] TIMEOUT: lost${nativeContract.repeatPrefix}7${nativeContract.repeatSuffix}`;
+  assert.deepEqual(
+    scriptContract.parseDiagnosticsErrorCounts(syntheticLine),
+    { 'NET:TIMEOUT': 7 },
+    'diagnostic repeat-count format mismatch',
+  );
+}
+
+test('parseDiagnosticsErrorCounts handles plain, folded (x<N>), mixed, INFO, and invalid/forged suffixes', () => {
+  // Single folded WARN line
+  assert.deepEqual(
+    parseDiagnosticsErrorCounts('[2026-01-01 00:00:00] [WARN] [NET] RETRY: timeout (x4)'),
+    { 'NET:RETRY': 4 },
+  );
+
+  // Single folded ERROR line with (x5) and without message body
+  assert.deepEqual(
+    parseDiagnosticsErrorCounts('[2026-01-01 00:00:00] [ERROR] [AUDIO] UNDERRUN (x5)'),
+    { 'AUDIO:UNDERRUN': 5 },
+  );
+
+  // Mixed plain, folded, INFO, forged in-body (x99), and invalid trailing suffixes
+  const log = [
+    '--- Recent Diagnostic Events (9 / 128) ---',
+    '[2026-01-01 00:00:00] [INFO] [NET] CONNECTED: ok (x5)',
+    '[2026-01-01 00:00:01] [WARN] [NET] RETRY: timeout',
+    '[2026-01-01 00:00:02] [WARN] [NET] RETRY: timeout (x4)',
+    '[2026-01-01 00:00:03] [WARN] [NET] RETRY: saw (x99) in payload',
+    '[2026-01-01 00:00:04] [ERROR] [AUDIO] DROP: glitch (x0)',
+    '[2026-01-01 00:00:05] [ERROR] [AUDIO] DROP: glitch (xabc)',
+    '[2026-01-01 00:00:06] [ERROR] [AUDIO] DROP: glitch (x-3)',
+    '[2026-01-01 00:00:07] [ERROR] [AUDIO] DROP: glitch (x05)',
+    '[2026-01-01 00:00:08] [ERROR] [AUDIO] DROP: glitch (x3)',
+    '[2026-01-01 00:00:09] [ERROR] [BLE] DISCONNECT',
+  ].join('\n');
+
+  assert.deepEqual(parseDiagnosticsErrorCounts(log), {
+    'NET:RETRY': 6, // 1 + 4 + 1 (forged in-body ignored)
+    'AUDIO:DROP': 7, // 1 (x0) + 1 (xabc) + 1 (x-3) + 1 (x05) + 3 (x3)
+    'BLE:DISCONNECT': 1,
+  });
+});
+
+test('buildFallbackPayload aggregates folded diagnostic counts from micwatch_diagnostics.txt', (t) => {
+  const tmpDir = makeTempDir('micwatch-diag-');
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+
+  const emptyPayload = buildFallbackPayload(tmpDir);
+  assert.equal(emptyPayload.data.source, 'bootstrap-empty');
+  assert.deepEqual(emptyPayload.data.errorCodeCounts, {});
+  assert.equal(emptyPayload.dataSource, DEFAULT_DATA_SOURCE);
+  assert.equal(emptyPayload.schema, DEFAULT_SCHEMA);
+  assert.equal(emptyPayload.description, DEFAULT_DESCRIPTION);
+  assert.deepEqual(emptyPayload.annotations, DEFAULT_ANNOTATIONS);
+
+  fs.writeFileSync(
+    path.join(tmpDir, 'micwatch_diagnostics.txt'),
+    [
+      '[2026-01-01 00:00:00] [WARN] [NET] RETRY: timeout (x4)',
+      '[2026-01-01 00:00:05] [WARN] [NET] RETRY: timeout (x2)',
+      '[2026-01-01 00:00:10] [INFO] [NET] RETRY: recovered (x10)',
+      '[2026-01-01 00:00:15] [ERROR] [USB] IO_ERR: reset',
+    ].join('\n') + '\n',
+    'utf8',
+  );
+
+  const fallbackPayload = buildFallbackPayload(tmpDir);
+  assert.equal(fallbackPayload.data.source, 'diagnostics-fallback');
+  assert.deepEqual(fallbackPayload.data.errorCodeCounts, {
+    'NET:RETRY': 6,
+    'USB:IO_ERR': 1,
+  });
+});
+
+test('script telemetry metadata and diagnostic format match native C++ headers', () => {
+  const telemetryHppText = fs.readFileSync(NATIVE_TELEMETRY_HPP, 'utf8');
+  const diagnosticsHppText = fs.readFileSync(NATIVE_DIAGNOSTICS_HPP, 'utf8');
+
+  const nativeContract = extractNativeTelemetryContract(telemetryHppText, diagnosticsHppText);
+  const scriptContract = {
+    dataSource: DEFAULT_DATA_SOURCE,
+    schema: DEFAULT_SCHEMA,
+    description: DEFAULT_DESCRIPTION,
+    annotations: DEFAULT_ANNOTATIONS,
+    parseDiagnosticsErrorCounts,
+  };
+
+  assertTelemetryContractParity(nativeContract, scriptContract);
+
+  // Verify that modifying any single metadata constant or repeat format is caught
+  const mutations = [
+    { ...nativeContract, dataSource: 'micwatch-telemetry-drifted' },
+    { ...nativeContract, schema: 'micwatch.telemetry.snapshot.v2' },
+    { ...nativeContract, description: 'Drifted description' },
+    { ...nativeContract, annotations: { ...nativeContract.annotations, stream: 'drifted-stream' } },
+    { ...nativeContract, annotations: { ...nativeContract.annotations, extra: 'unexpected' } },
+    { ...nativeContract, repeatPrefix: ' [x', repeatSuffix: ']' },
+  ];
+  for (const drifted of mutations) {
+    assert.throws(
+      () => assertTelemetryContractParity(drifted, scriptContract),
+      assert.AssertionError,
+    );
+  }
+});
+
+test('CLI --help documents config.ini and stitch_state.json state boundaries', () => {
+  const res = spawnSync(process.execPath, [SCRIPT_PATH, '--help'], { encoding: 'utf8' });
+  assert.equal(res.status, 0, res.stderr);
+  assert.match(res.stdout, /config\.ini/);
+  assert.match(res.stdout, /telemetry_context_id/);
+  assert.match(res.stdout, /stitch_state\.json/);
 });

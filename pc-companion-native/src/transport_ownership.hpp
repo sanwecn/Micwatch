@@ -103,12 +103,6 @@ public:
         return state_.load(std::memory_order_acquire) == packTransportOwnership(token);
     }
 
-    bool isOwnedByWifiGen(uint64_t sessionGen) const noexcept {
-        if (sessionGen == 0ULL) return false;
-        const TransportOwnershipToken cur = current();
-        return isWifiTransport(cur.transport) && cur.sessionGen == sessionGen;
-    }
-
     /**
      * Atomically verifies running_, !paused_, and mode_ allowance before advancing
      * transportSessionGen_ and claiming activeTransport_.
@@ -183,25 +177,6 @@ public:
         uint64_t expected = packTransportOwnership(token);
         const uint64_t desired = packTransportOwnership(ActiveTransport::None, token.sessionGen);
         return state_.compare_exchange_strong(expected, desired, std::memory_order_acq_rel, std::memory_order_acquire);
-    }
-
-    /**
-     * Releases Wi-Fi ownership (either WifiDuplex or WifiMic) only if the current atomic
-     * state is still a Wi-Fi transport with the matching sessionGen.
-     */
-    bool releaseWifiSession(uint64_t sessionGen) noexcept {
-        if (sessionGen == 0ULL) return false;
-        uint64_t cur = state_.load(std::memory_order_acquire);
-        for (;;) {
-            const TransportOwnershipToken curToken = unpackTransportOwnership(cur);
-            if (!isWifiTransport(curToken.transport) || curToken.sessionGen != sessionGen) {
-                return false;
-            }
-            const uint64_t desired = packTransportOwnership(ActiveTransport::None, curToken.sessionGen);
-            if (state_.compare_exchange_weak(cur, desired, std::memory_order_acq_rel, std::memory_order_acquire)) {
-                return true;
-            }
-        }
     }
 
     /**
