@@ -499,6 +499,31 @@ public final class WatchStrings {
         return isZh(lang) ? "配对已取消，请重试" : "Pairing canceled, retry";
     }
 
+    public static String pairingError(WifiPairingError error) {
+        return pairingError(error, activeLang);
+    }
+
+    public static String pairingError(WifiPairingError error, Lang lang) {
+        if (error == null) {
+            return pairingErrSixDigits(lang);
+        }
+        switch (error) {
+            case SERVICE_NOT_READY:
+                return pairingErrServiceNotReady(lang);
+            case INVALID_CODE:
+                return pairingErrInvalidCode(lang);
+            case KEY_MISMATCH:
+                return pairingErrKeyMismatch(lang);
+            case TIMEOUT:
+                return pairingErrTimeout(lang);
+            case CANCELED:
+                return pairingErrCanceled(lang);
+            case SIX_DIGITS:
+            default:
+                return pairingErrSixDigits(lang);
+        }
+    }
+
     public static String pairingBtnUsb() {
         return pairingBtnUsb(activeLang);
     }

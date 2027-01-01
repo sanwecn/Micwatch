@@ -37,7 +37,7 @@ abstract class WatchOverlayView extends LinearLayout {
     private final float baseBottomDp;
     private final float density;
     protected final int focusStrokeSelectedPx;
-    private final int focusStrokeNormalPx;
+    protected final int focusStrokeNormalPx;
     private boolean isScreenRound;
     private int bottomChinInsetPx = 0;
     private View pendingScrollTarget;

@@ -18,7 +18,7 @@ final class WifiPairingCoordinator {
         AudioBridgeService getBridgeService();
         void onShowBusy();
         void onShowVerifying();
-        void onShowError(String errorMessage, boolean vibrate);
+        void onShowError(WifiPairingError error, boolean vibrate);
         void onPairingConfirmed(Mode confirmedMode);
     }
 
@@ -71,12 +71,12 @@ final class WifiPairingCoordinator {
             return 0L;
         }
         if (codeDigits == null || codeDigits.length < CODE_LENGTH) {
-            host.onShowError(WatchStrings.pairingErrSixDigits(), false);
+            host.onShowError(WifiPairingError.SIX_DIGITS, false);
             return 0L;
         }
         final AudioBridgeService svc = host.getBridgeService();
         if (svc == null) {
-            host.onShowError(WatchStrings.pairingErrServiceNotReady(), false);
+            host.onShowError(WifiPairingError.SERVICE_NOT_READY, false);
             return 0L;
         }
         final char[] codeCopy = Arrays.copyOf(codeDigits, codeDigits.length);
@@ -111,7 +111,7 @@ final class WifiPairingCoordinator {
             Arrays.fill(codeCopy, '\0');
             verifier.onDeriveFailed(attemptId);
             if (host.isUiAlive()) {
-                host.onShowError(WatchStrings.pairingErrCanceled(), false);
+                host.onShowError(WifiPairingError.CANCELED, false);
             }
             return 0L;
         }
@@ -130,13 +130,13 @@ final class WifiPairingCoordinator {
             if (derivedPsk == null || !host.isPairingViewVisible()) {
                 verifier.onDeriveFailed(attemptId);
                 if (host.isPairingViewVisible()) {
-                    host.onShowError(WatchStrings.pairingErrInvalidCode(), false);
+                    host.onShowError(WifiPairingError.INVALID_CODE, false);
                 }
                 return;
             }
             if (!svc.setPendingWifiPsk(attemptId, derivedPsk)) {
                 verifier.onDeriveFailed(attemptId);
-                host.onShowError(WatchStrings.pairingErrCanceled(), false);
+                host.onShowError(WifiPairingError.CANCELED, false);
                 return;
             }
             if (!verifier.onDeriveSucceeded(attemptId)) {
@@ -169,7 +169,7 @@ final class WifiPairingCoordinator {
         boolean committed = (svc != null) && svc.commitPendingWifiPsk(attemptId);
         if (!committed) {
             if (verifier.onCommitFailed(attemptId)) {
-                handleVerificationFailure(attemptId, WatchStrings.pairingErrCanceled());
+                handleVerificationFailure(attemptId, WifiPairingError.CANCELED);
             }
             return false;
         }
@@ -188,7 +188,7 @@ final class WifiPairingCoordinator {
         if (!verifier.onKeyMismatch(attemptId)) {
             return false;
         }
-        handleVerificationFailure(attemptId, WatchStrings.pairingErrKeyMismatch());
+        handleVerificationFailure(attemptId, WifiPairingError.KEY_MISMATCH);
         return true;
     }
 
@@ -214,17 +214,17 @@ final class WifiPairingCoordinator {
             }
             return;
         }
-        handleVerificationFailure(attemptId, WatchStrings.pairingErrTimeout());
+        handleVerificationFailure(attemptId, WifiPairingError.TIMEOUT);
     }
 
-    private void handleVerificationFailure(long attemptId, String errorMessage) {
+    private void handleVerificationFailure(long attemptId, WifiPairingError error) {
         AudioBridgeService svc = host.getBridgeService();
         if (svc != null) {
             svc.stopBridge();
             svc.clearPendingWifiPsk(attemptId);
         }
         if (host.isPairingViewVisible()) {
-            host.onShowError(errorMessage, true);
+            host.onShowError(error, true);
         }
     }
 }

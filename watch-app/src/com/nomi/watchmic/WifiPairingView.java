@@ -1,6 +1,9 @@
 package com.nomi.watchmic;
 
 import android.content.Context;
+import android.graphics.Canvas;
+import android.graphics.Paint;
+import android.graphics.RectF;
 import android.graphics.Typeface;
 import android.text.TextUtils;
 import android.util.TypedValue;
@@ -34,6 +37,12 @@ public final class WifiPairingView extends WatchOverlayView {
     static final int FOCUS_BTN_BACK = 13;
     static final int FOCUS_COUNT = 14;
 
+    static final int KEY_DISABLED_BG = 0xFF0A0C0F;
+    static final int KEY_DISABLED_STROKE = 0xFF1F262E;
+    static final int KEY_DISABLED_FG = 0xFF4C5663;
+    static final int BUSY_ACCENT = 0xFF38BDF8;
+    static final int BUSY_TRACK = 0xFF1F262E;
+
     private static final String[] KEY_LABELS = new String[]{
             "1", "2", "3",
             "4", "5", "6",
@@ -44,6 +53,7 @@ public final class WifiPairingView extends WatchOverlayView {
     private final TextView titleView;
     private final TextView codeDisplayView;
     private final TextView hintView;
+    private final BusyProgressBarView busyProgressBar;
     private final TextView[] focusTargets = new TextView[FOCUS_COUNT];
     private final View[] focusRows = new View[FOCUS_COUNT];
 
@@ -59,6 +69,7 @@ public final class WifiPairingView extends WatchOverlayView {
     private boolean busy = false;
     private BusyPhase busyPhase = BusyPhase.NONE;
     private boolean showingError = false;
+    private WifiPairingError activeError = null;
     private Listener listener;
 
     public WifiPairingView(Context context) {
@@ -98,8 +109,14 @@ public final class WifiPairingView extends WatchOverlayView {
         hintView.setSingleLine(true);
         hintView.setEllipsize(TextUtils.TruncateAt.END);
         LayoutParams hintLp = new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT);
-        hintLp.bottomMargin = dp(4f);
+        hintLp.bottomMargin = dp(3f);
         contentContainer.addView(hintView, hintLp);
+
+        busyProgressBar = new BusyProgressBarView(context);
+        busyProgressBar.setVisibility(GONE);
+        LayoutParams progressLp = new LayoutParams(LayoutParams.MATCH_PARENT, Math.max(2, dp(3f)));
+        progressLp.bottomMargin = dp(3f);
+        contentContainer.addView(busyProgressBar, progressLp);
 
         // Compact 3x4 numeric keypad grid
         int keyGap = dp(3f);
@@ -180,6 +197,9 @@ public final class WifiPairingView extends WatchOverlayView {
         btn.setOnClickListener(new OnClickListener() {
             @Override
             public void onClick(View v) {
+                if (busy && isKeypadIndex(index)) {
+                    return;
+                }
                 if (index != focusedIndex) {
                     int prev = focusedIndex;
                     focusedIndex = index;
@@ -200,14 +220,12 @@ public final class WifiPairingView extends WatchOverlayView {
         clearDigits();
         busy = false;
         busyPhase = BusyPhase.NONE;
+        activeError = null;
         showingError = false;
-        int prev = focusedIndex;
         focusedIndex = FOCUS_KEY_1;
+        updateBusyChrome();
         setHint(WatchStrings.pairingHintDefault(), false);
-        if (prev != focusedIndex) {
-            updateFocusStyle(prev);
-            updateFocusStyle(focusedIndex);
-        }
+        updateFocusStyles();
         scrollFocusedItemIntoView();
     }
 
@@ -225,7 +243,11 @@ public final class WifiPairingView extends WatchOverlayView {
             setHint(busyPhase == BusyPhase.VERIFYING
                     ? WatchStrings.pairingHintVerifying()
                     : WatchStrings.pairingHintDeriving(), false);
-        } else if (!showingError) {
+        } else if (showingError) {
+            if (activeError != null) {
+                setHint(activeError.getMessage(), true);
+            }
+        } else {
             setHint(WatchStrings.pairingHintDefault(), false);
         }
     }
@@ -236,30 +258,72 @@ public final class WifiPairingView extends WatchOverlayView {
         updateCodeDisplay();
     }
 
+    @Override
+    public void setVisibility(int visibility) {
+        if (visibility != VISIBLE && codeDisplayView != null) {
+            stopBusyIndicator();
+            clearDigits();
+        }
+        super.setVisibility(visibility);
+    }
+
+    @Override
+    protected void onDetachedFromWindow() {
+        stopBusyIndicator();
+        clearDigits();
+        super.onDetachedFromWindow();
+    }
+
     public void setBusy(boolean busy) {
         this.busy = busy;
         if (busy) {
             this.busyPhase = BusyPhase.DERIVING;
+            this.activeError = null;
             setHint(WatchStrings.pairingHintDeriving(), false);
+            moveFocusOutOfKeypadIfNeeded();
         } else {
             this.busyPhase = BusyPhase.NONE;
         }
+        updateBusyChrome();
+        updateFocusStyles();
     }
 
     public void setVerifying() {
         this.busy = true;
         this.busyPhase = BusyPhase.VERIFYING;
+        this.activeError = null;
         setHint(WatchStrings.pairingHintVerifying(), false);
+        moveFocusOutOfKeypadIfNeeded();
+        updateBusyChrome();
+        updateFocusStyles();
     }
 
     public boolean isBusy() {
         return busy;
     }
 
+    public void showValidationError(WifiPairingError error) {
+        WifiPairingError resolved = (error != null) ? error : WifiPairingError.SIX_DIGITS;
+        busy = false;
+        busyPhase = BusyPhase.NONE;
+        activeError = resolved;
+        updateBusyChrome();
+        setHint(resolved.getMessage(), true);
+        restoreFocusForError(resolved);
+        updateFocusStyles();
+    }
+
     public void showValidationError(String message) {
         busy = false;
         busyPhase = BusyPhase.NONE;
+        activeError = null;
+        updateBusyChrome();
         setHint(message != null ? message : WatchStrings.pairingErrSixDigits(), true);
+        if (!isKeypadIndex(focusedIndex)) {
+            focusedIndex = FOCUS_KEY_DELETE;
+            scrollFocusedItemIntoView();
+        }
+        updateFocusStyles();
     }
 
     public int getDigitCount() {
@@ -286,11 +350,43 @@ public final class WifiPairingView extends WatchOverlayView {
         return focusTargets;
     }
 
+    TextView getCodeDisplayViewForTest() {
+        return codeDisplayView;
+    }
+
+    TextView getHintViewForTest() {
+        return hintView;
+    }
+
+    boolean isBusyIndicatorVisibleForTest() {
+        return busyProgressBar != null && busyProgressBar.getVisibility() == VISIBLE;
+    }
+
+    WifiPairingError getActiveErrorForTest() {
+        return activeError;
+    }
+
+    boolean isDigitBufferZeroedForTest() {
+        for (int i = 0; i < digits.length; i++) {
+            if (digits[i] != '\0') {
+                return false;
+            }
+        }
+        return true;
+    }
+
     public void moveFocus(int delta) {
         if (delta == 0) return;
-        int next = focusedIndex + (delta > 0 ? 1 : -1);
-        if (next < 0) next = 0;
-        if (next >= FOCUS_COUNT) next = FOCUS_COUNT - 1;
+        int minIndex = busy ? FOCUS_BTN_USB : 0;
+        int maxIndex = FOCUS_COUNT - 1;
+        int next;
+        if (busy && focusedIndex < minIndex) {
+            next = (delta > 0) ? FOCUS_BTN_BACK : FOCUS_BTN_USB;
+        } else {
+            next = focusedIndex + (delta > 0 ? 1 : -1);
+            if (next < minIndex) next = minIndex;
+            if (next > maxIndex) next = maxIndex;
+        }
         if (next != focusedIndex) {
             int prev = focusedIndex;
             focusedIndex = next;
@@ -336,6 +432,7 @@ public final class WifiPairingView extends WatchOverlayView {
             return;
         }
         digits[digitCount++] = d;
+        activeError = null;
         if (showingError) {
             setHint(WatchStrings.pairingHintDefault(), false);
         }
@@ -347,6 +444,7 @@ public final class WifiPairingView extends WatchOverlayView {
             return;
         }
         digits[--digitCount] = '\0';
+        activeError = null;
         if (showingError) {
             setHint(WatchStrings.pairingHintDefault(), false);
         }
@@ -355,11 +453,14 @@ public final class WifiPairingView extends WatchOverlayView {
 
     private void submitCode() {
         if (digitCount < CODE_LENGTH) {
-            showValidationError(WatchStrings.pairingErrSixDigits());
+            showValidationError(WifiPairingError.SIX_DIGITS);
             return;
         }
+        activeError = null;
+        if (showingError) {
+            setHint(WatchStrings.pairingHintDefault(), false);
+        }
         char[] copy = Arrays.copyOf(digits, digitCount);
-        clearDigits();
         if (listener != null) {
             try {
                 listener.onPairingCodeSubmitted(copy);
@@ -374,7 +475,13 @@ public final class WifiPairingView extends WatchOverlayView {
     private void setHint(String text, boolean isError) {
         showingError = isError;
         hintView.setText(text);
-        hintView.setTextColor(isError ? WARN_AMBER : FG_SUB);
+        if (isError) {
+            hintView.setTextColor(WARN_AMBER);
+        } else if (busy) {
+            hintView.setTextColor(BUSY_ACCENT);
+        } else {
+            hintView.setTextColor(FG_SUB);
+        }
     }
 
     private void updateCodeDisplay() {
@@ -390,14 +497,77 @@ public final class WifiPairingView extends WatchOverlayView {
         codeDisplayView.setText(sb.toString());
     }
 
+    private static boolean isKeypadIndex(int index) {
+        return index >= FOCUS_KEY_1 && index <= FOCUS_KEY_CONFIRM;
+    }
+
+    private void moveFocusOutOfKeypadIfNeeded() {
+        if (isKeypadIndex(focusedIndex)) {
+            focusedIndex = FOCUS_BTN_BACK;
+            scrollFocusedItemIntoView();
+        }
+    }
+
+    private void restoreFocusForError(WifiPairingError error) {
+        int target = focusedIndex;
+        switch (error) {
+            case KEY_MISMATCH:
+            case INVALID_CODE:
+                target = FOCUS_KEY_DELETE;
+                break;
+            case TIMEOUT:
+            case SERVICE_NOT_READY:
+            case CANCELED:
+                target = FOCUS_KEY_CONFIRM;
+                break;
+            case SIX_DIGITS:
+            default:
+                if (!isKeypadIndex(focusedIndex)) {
+                    target = FOCUS_KEY_1;
+                }
+                break;
+        }
+        if (target != focusedIndex) {
+            focusedIndex = target;
+            scrollFocusedItemIntoView();
+        }
+    }
+
+    private void updateBusyChrome() {
+        if (busy) {
+            busyProgressBar.setPhase(busyPhase);
+            busyProgressBar.setVisibility(VISIBLE);
+            applyRoundedBackground(codeDisplayView, 8f, CARD_BG, focusStrokeNormalPx, BUSY_ACCENT);
+        } else {
+            stopBusyIndicator();
+            applyFocusBackground(codeDisplayView, 8f, false);
+        }
+    }
+
+    private void stopBusyIndicator() {
+        if (busyProgressBar != null) {
+            busyProgressBar.stopAnimation();
+            busyProgressBar.setVisibility(GONE);
+        }
+    }
+
     private void updateFocusStyle(int index) {
         if (index < 0 || index >= FOCUS_COUNT) return;
         TextView target = focusTargets[index];
         if (target == null) return;
         boolean selected = (index == focusedIndex);
+        if (busy && isKeypadIndex(index)) {
+            target.setEnabled(false);
+            applyRoundedBackground(target, 8f, KEY_DISABLED_BG, focusStrokeNormalPx, KEY_DISABLED_STROKE);
+            target.setTextColor(KEY_DISABLED_FG);
+            return;
+        }
+        target.setEnabled(true);
         applyFocusBackground(target, 8f, selected);
         if (index == FOCUS_BTN_USB || index == FOCUS_BTN_BACK) {
             target.setTextColor(selected ? FG_PRIMARY : FG_SUB);
+        } else {
+            target.setTextColor(FG_PRIMARY);
         }
     }
 
@@ -410,5 +580,81 @@ public final class WifiPairingView extends WatchOverlayView {
     private void scrollFocusedItemIntoView() {
         if (focusedIndex < 0 || focusedIndex >= FOCUS_COUNT) return;
         scrollTargetIntoView(focusRows[focusedIndex]);
+    }
+
+    private static final class BusyProgressBarView extends View {
+        private static final long FRAME_DELAY_MS = 80L;
+
+        private final Paint trackPaint;
+        private final Paint barPaint;
+        private final RectF trackRect = new RectF();
+        private final RectF barRect = new RectF();
+        private BusyPhase phase = BusyPhase.NONE;
+        private float sweepOffset = 0f;
+        private boolean animating = false;
+        private final Runnable tickRunnable = new Runnable() {
+            @Override
+            public void run() {
+                if (!animating) return;
+                sweepOffset += 0.08f;
+                if (sweepOffset > 1f) {
+                    sweepOffset -= 1f;
+                }
+                invalidate();
+                postDelayed(this, FRAME_DELAY_MS);
+            }
+        };
+
+        BusyProgressBarView(Context context) {
+            super(context);
+            trackPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+            trackPaint.setStyle(Paint.Style.FILL);
+            trackPaint.setColor(BUSY_TRACK);
+
+            barPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+            barPaint.setStyle(Paint.Style.FILL);
+            barPaint.setColor(BUSY_ACCENT);
+        }
+
+        void setPhase(BusyPhase nextPhase) {
+            this.phase = (nextPhase != null) ? nextPhase : BusyPhase.NONE;
+            if (this.phase == BusyPhase.NONE) {
+                stopAnimation();
+            } else if (!animating) {
+                animating = true;
+                sweepOffset = 0f;
+                removeCallbacks(tickRunnable);
+                postDelayed(tickRunnable, FRAME_DELAY_MS);
+            }
+            invalidate();
+        }
+
+        void stopAnimation() {
+            animating = false;
+            removeCallbacks(tickRunnable);
+        }
+
+        @Override
+        protected void onDetachedFromWindow() {
+            stopAnimation();
+            super.onDetachedFromWindow();
+        }
+
+        @Override
+        protected void onDraw(Canvas canvas) {
+            int w = getWidth();
+            int h = getHeight();
+            if (w <= 0 || h <= 0) return;
+            float r = h * 0.5f;
+            trackRect.set(0f, 0f, w, h);
+            canvas.drawRoundRect(trackRect, r, r, trackPaint);
+
+            float segFraction = (phase == BusyPhase.VERIFYING) ? 0.52f : 0.34f;
+            float segWidth = w * segFraction;
+            float travel = Math.max(0f, w - segWidth);
+            float left = travel * sweepOffset;
+            barRect.set(left, 0f, left + segWidth, h);
+            canvas.drawRoundRect(barRect, r, r, barPaint);
+        }
     }
 }

@@ -20,6 +20,7 @@ public class View {
     private Drawable background;
     private boolean clickable;
     private boolean focusable;
+    private boolean enabled = true;
     private int minimumHeight;
     private int visibility = VISIBLE;
     private int width, height, top, bottom;
@@ -56,6 +57,9 @@ public class View {
 
     public void setFocusable(boolean focusable) { this.focusable = focusable; }
     public boolean isFocusable() { return focusable; }
+
+    public void setEnabled(boolean enabled) { this.enabled = enabled; }
+    public boolean isEnabled() { return enabled; }
 
     public void setMinimumHeight(int minHeight) { this.minimumHeight = minHeight; }
     public int getMinimumHeight() { return minimumHeight; }

@@ -9,6 +9,7 @@ src/com/nomi/watchmic/Mode.java
 src/com/nomi/watchmic/Skin.java
 src/com/nomi/watchmic/Protocol.java
 src/com/nomi/watchmic/BridgeError.java
+src/com/nomi/watchmic/WifiPairingError.java
 src/com/nomi/watchmic/WatchPolicy.java
 src/com/nomi/watchmic/MicGainDebouncer.java
 src/com/nomi/watchmic/WifiPairingVerifier.java
@@ -50,6 +51,7 @@ src/com/nomi/watchmic/Mode.java
 src/com/nomi/watchmic/Skin.java
 src/com/nomi/watchmic/Protocol.java
 src/com/nomi/watchmic/BridgeError.java
+src/com/nomi/watchmic/WifiPairingError.java
 src/com/nomi/watchmic/BloubCloudRenderer.java
 src/com/nomi/watchmic/WatchOverlayView.java
 src/com/nomi/watchmic/ModePickerView.java

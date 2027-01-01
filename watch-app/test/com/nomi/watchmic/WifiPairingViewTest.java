@@ -3,6 +3,7 @@ package com.nomi.watchmic;
 import android.content.Context;
 import android.graphics.drawable.GradientDrawable;
 import android.text.TextUtils;
+import android.view.View;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
@@ -25,6 +26,9 @@ public class WifiPairingViewTest {
         testEnglishPairingLabelsAndRefresh();
         testDrawableReuseZeroAllocationsAndBoundaryScrolls();
         testVerifyingStateBilingualAndBusyCancelUsbActions();
+        testSafeBufferZeroingBoundaries();
+        testBusyKeypadLockFocusIsolationAndZeroAllocations();
+        testErrorRecoverySmartFocusAndBilingualRefresh();
         System.out.println("WifiPairingViewTest: all " + TestSupport.passedCount() + " assertions passed.");
     }
 
@@ -107,13 +111,13 @@ public class WifiPairingViewTest {
         TestSupport.assertEquals("6 digits entered", 6, view.getDigitCount());
         TestSupport.assertEquals("full displayed code", "4 8 2  9 1 5", view.getDisplayedCodeText().toString());
 
-        // Confirm submits "482915", zeroes internal digits and zeroes passed char[] after callback
+        // Confirm submits "482915", retains entered digits during verification, and zeroes passed char[] after callback
         focusIndex(view, WifiPairingView.FOCUS_KEY_CONFIRM);
         view.activateFocusedItem();
         TestSupport.assertEquals("submitting 6 digits invokes callback once", 1, submitted.size());
         TestSupport.assertEquals("submitted code matches", "482915", submitted.get(0));
-        TestSupport.assertEquals("digit buffer cleared after submit", 0, view.getDigitCount());
-        TestSupport.assertEquals("display reset after submit", "_ _ _  _ _ _", view.getDisplayedCodeText().toString());
+        TestSupport.assertEquals("digit count retained after submit", 6, view.getDigitCount());
+        TestSupport.assertEquals("display retained after submit", "4 8 2  9 1 5", view.getDisplayedCodeText().toString());
         TestSupport.assertTrue("captured char[] buffer is zeroed after callback", capturedRef[0] != null);
         for (char c : capturedRef[0]) {
             TestSupport.assertEquals("zeroed char", '\0', c);
@@ -311,6 +315,10 @@ public class WifiPairingViewTest {
 
             view.setVerifying();
             TestSupport.assertTrue("view is busy during verification", view.isBusy());
+            TestSupport.assertTrue("busy progress indicator visible during verification",
+                    view.isBusyIndicatorVisibleForTest());
+            TestSupport.assertEquals("focus moves off keypad to BACK when verifying",
+                    WifiPairingView.FOCUS_BTN_BACK, view.getFocusedIndex());
             TestSupport.assertEquals("ZH verifying hint", "正在验证配对...", view.getHintText().toString());
             TestSupport.assertTrue("not showing error while verifying", !view.isShowingError());
 
@@ -320,34 +328,318 @@ public class WifiPairingViewTest {
             TestSupport.assertEquals("EN verifying hint after refresh", "Verifying pairing...",
                     view.getHintText().toString());
 
-            // Digit keys remain blocked while busy
-            focusIndex(view, WifiPairingView.FOCUS_KEY_1);
-            view.activateFocusedItem();
+            // Digit keys remain blocked and cannot steal focus while busy
+            TextView[] targets = view.getFocusTargetsForTest();
+            targets[WifiPairingView.FOCUS_KEY_1].performClick();
+            TestSupport.assertEquals("clicking disabled key does not move focus while verifying",
+                    WifiPairingView.FOCUS_BTN_BACK, view.getFocusedIndex());
             TestSupport.assertEquals("digit entry blocked while verifying", 0, view.getDigitCount());
             TestSupport.assertEquals("submit blocked while verifying", 0, submitCalls[0]);
 
+            // Crown navigation stays isolated to USB and Back while busy
+            view.moveFocus(-1);
+            TestSupport.assertEquals("crown moves from BACK to USB while verifying",
+                    WifiPairingView.FOCUS_BTN_USB, view.getFocusedIndex());
+            view.moveFocus(-1);
+            TestSupport.assertEquals("crown clamps at USB while verifying",
+                    WifiPairingView.FOCUS_BTN_USB, view.getFocusedIndex());
+
             // USB and Back remain actionable while busy so user can interrupt verification
-            focusIndex(view, WifiPairingView.FOCUS_BTN_USB);
             view.activateFocusedItem();
             TestSupport.assertEquals("USB button actionable while verifying", 1, usbCalls[0]);
 
-            focusIndex(view, WifiPairingView.FOCUS_BTN_BACK);
+            view.moveFocus(1);
+            TestSupport.assertEquals("crown moves from USB to BACK while verifying",
+                    WifiPairingView.FOCUS_BTN_BACK, view.getFocusedIndex());
             view.activateFocusedItem();
             TestSupport.assertEquals("Back button actionable while verifying", 1, cancelCalls[0]);
 
             // Mismatch / timeout error clears busy and allows immediate re-entry
-            view.showValidationError(WatchStrings.pairingErrKeyMismatch());
+            view.showValidationError(WifiPairingError.KEY_MISMATCH);
             TestSupport.assertTrue("busy cleared on mismatch error", !view.isBusy());
+            TestSupport.assertTrue("busy indicator hidden on mismatch error", !view.isBusyIndicatorVisibleForTest());
             TestSupport.assertTrue("showingError true on mismatch", view.isShowingError());
             TestSupport.assertEquals("EN mismatch hint", "Code mismatch, retry", view.getHintText().toString());
+            TestSupport.assertEquals("mismatch focuses DELETE key",
+                    WifiPairingView.FOCUS_KEY_DELETE, view.getFocusedIndex());
 
-            view.showValidationError(WatchStrings.pairingErrTimeout());
+            view.showValidationError(WifiPairingError.TIMEOUT);
             TestSupport.assertEquals("EN timeout hint", "Timed out, check PC", view.getHintText().toString());
+            TestSupport.assertEquals("timeout focuses CONFIRM key",
+                    WifiPairingView.FOCUS_KEY_CONFIRM, view.getFocusedIndex());
 
             focusIndex(view, WifiPairingView.FOCUS_KEY_1);
             view.activateFocusedItem();
             TestSupport.assertEquals("digit entry re-enabled immediately after failure", 1, view.getDigitCount());
             TestSupport.assertTrue("error clears when user starts re-entering code", !view.isShowingError());
+        } finally {
+            WatchStrings.setLanguagePref(WatchStrings.LangPref.AUTO);
+        }
+    }
+
+    private static void enterDigits(WifiPairingView view, String code) {
+        for (int i = 0; i < code.length(); i++) {
+            char c = code.charAt(i);
+            int idx = (c == '0') ? WifiPairingView.FOCUS_KEY_0 : (c - '1');
+            focusIndex(view, idx);
+            view.activateFocusedItem();
+        }
+    }
+
+    private static void testSafeBufferZeroingBoundaries() {
+        Context ctx = new Context();
+        WifiPairingView view = new WifiPairingView(ctx);
+
+        // 1. Pairing success / hide boundary: clearDigits()
+        enterDigits(view, "123456");
+        TestSupport.assertEquals("6 digits entered before clearDigits", 6, view.getDigitCount());
+        TestSupport.assertTrue("buffer non-zero before clearDigits", !view.isDigitBufferZeroedForTest());
+        view.clearDigits();
+        TestSupport.assertEquals("clearDigits resets digitCount", 0, view.getDigitCount());
+        TestSupport.assertEquals("clearDigits resets display", "_ _ _  _ _ _", view.getDisplayedCodeText().toString());
+        TestSupport.assertTrue("clearDigits zeroes internal buffer", view.isDigitBufferZeroedForTest());
+
+        // 2. USB fallback click boundary
+        enterDigits(view, "654321");
+        focusIndex(view, WifiPairingView.FOCUS_BTN_USB);
+        view.activateFocusedItem();
+        TestSupport.assertEquals("USB button clears digitCount", 0, view.getDigitCount());
+        TestSupport.assertTrue("USB button zeroes internal buffer", view.isDigitBufferZeroedForTest());
+
+        // 3. Back / Cancel click boundary
+        enterDigits(view, "246810");
+        focusIndex(view, WifiPairingView.FOCUS_BTN_BACK);
+        view.activateFocusedItem();
+        TestSupport.assertEquals("Back button clears digitCount", 0, view.getDigitCount());
+        TestSupport.assertTrue("Back button zeroes internal buffer", view.isDigitBufferZeroedForTest());
+
+        // 4. reset() boundary
+        enterDigits(view, "135790");
+        view.reset();
+        TestSupport.assertEquals("reset clears digitCount", 0, view.getDigitCount());
+        TestSupport.assertTrue("reset zeroes internal buffer", view.isDigitBufferZeroedForTest());
+
+        // 5. View hidden (setVisibility GONE) boundary
+        enterDigits(view, "987654");
+        view.setVisibility(View.GONE);
+        TestSupport.assertEquals("setVisibility(GONE) clears digitCount", 0, view.getDigitCount());
+        TestSupport.assertTrue("setVisibility(GONE) zeroes internal buffer", view.isDigitBufferZeroedForTest());
+        view.setVisibility(View.VISIBLE);
+
+        // 6. View detached from window boundary
+        enterDigits(view, "112233");
+        view.onDetachedFromWindow();
+        TestSupport.assertEquals("onDetachedFromWindow clears digitCount", 0, view.getDigitCount());
+        TestSupport.assertTrue("onDetachedFromWindow zeroes internal buffer", view.isDigitBufferZeroedForTest());
+    }
+
+    private static void testBusyKeypadLockFocusIsolationAndZeroAllocations() {
+        WatchStrings.setActiveLangForTest(WatchStrings.Lang.ZH);
+        Context ctx = new Context();
+        WifiPairingView view = new WifiPairingView(ctx);
+        TextView[] targets = view.getFocusTargetsForTest();
+        TextView codeDisplay = view.getCodeDisplayViewForTest();
+        final int[] submitCalls = new int[]{0};
+        view.setListener(new WifiPairingView.Listener() {
+            @Override
+            public void onPairingCodeSubmitted(char[] codeDigits) {
+                submitCalls[0]++;
+                view.setBusy(true);
+            }
+
+            @Override public void onSwitchToUsb() {}
+            @Override public void onCancel() {}
+        });
+
+        GradientDrawable[] initialDrawables = new GradientDrawable[targets.length];
+        int[] initialBgCounts = new int[targets.length];
+        for (int i = 0; i < targets.length; i++) {
+            initialDrawables[i] = (GradientDrawable) targets[i].getBackground();
+            initialBgCounts[i] = targets[i].setBackgroundCount;
+        }
+        GradientDrawable codeBg = (GradientDrawable) codeDisplay.getBackground();
+        int initialCodeBgCount = codeDisplay.setBackgroundCount;
+
+        enterDigits(view, "123456");
+        focusIndex(view, WifiPairingView.FOCUS_KEY_CONFIRM);
+
+        int dmCountBefore = ctx.getResources().getDisplayMetricsCount;
+
+        // Submit -> listener calls setBusy(true)
+        view.activateFocusedItem();
+        TestSupport.assertEquals("submit invoked once", 1, submitCalls[0]);
+        TestSupport.assertTrue("busy active after submit", view.isBusy());
+        TestSupport.assertTrue("busy indicator visible in DERIVING", view.isBusyIndicatorVisibleForTest());
+        TestSupport.assertEquals("6 digits retained in DERIVING", 6, view.getDigitCount());
+        TestSupport.assertEquals("displayed code retained in DERIVING", "1 2 3  4 5 6",
+                view.getDisplayedCodeText().toString());
+        TestSupport.assertEquals("focus auto-moved to BACK when entering busy",
+                WifiPairingView.FOCUS_BTN_BACK, view.getFocusedIndex());
+        TestSupport.assertEquals("hintView uses BUSY_ACCENT while busy",
+                WifiPairingView.BUSY_ACCENT, view.getHintViewForTest().getTextColor());
+        TestSupport.assertEquals("codeDisplay stroke uses BUSY_ACCENT while busy",
+                WifiPairingView.BUSY_ACCENT, codeBg.strokeColor);
+
+        // Keypad 0..11 visually locked & disabled; USB/Back remain enabled
+        for (int i = 0; i <= WifiPairingView.FOCUS_KEY_CONFIRM; i++) {
+            TestSupport.assertTrue("keypad target " + i + " disabled while busy", !targets[i].isEnabled());
+            TestSupport.assertEquals("keypad target " + i + " dimmed text color",
+                    WifiPairingView.KEY_DISABLED_FG, targets[i].getTextColor());
+            TestSupport.assertEquals("keypad target " + i + " dimmed fill color",
+                    WifiPairingView.KEY_DISABLED_BG, initialDrawables[i].fillColor);
+            TestSupport.assertEquals("keypad target " + i + " dimmed stroke color",
+                    WifiPairingView.KEY_DISABLED_STROKE, initialDrawables[i].strokeColor);
+        }
+        TestSupport.assertTrue("USB button enabled while busy", targets[WifiPairingView.FOCUS_BTN_USB].isEnabled());
+        TestSupport.assertTrue("Back button enabled while busy", targets[WifiPairingView.FOCUS_BTN_BACK].isEnabled());
+
+        // Clicking every disabled keypad key must not move focus or mutate digits/submit
+        for (int i = 0; i <= WifiPairingView.FOCUS_KEY_CONFIRM; i++) {
+            targets[i].performClick();
+            TestSupport.assertEquals("click on disabled key " + i + " keeps focus on BACK",
+                    WifiPairingView.FOCUS_BTN_BACK, view.getFocusedIndex());
+        }
+        TestSupport.assertEquals("digits unchanged after disabled clicks", "1 2 3  4 5 6",
+                view.getDisplayedCodeText().toString());
+        TestSupport.assertEquals("no extra submit calls from disabled confirm click", 1, submitCalls[0]);
+
+        // Crown ticks stay strictly between USB and BACK
+        view.moveFocus(-1);
+        TestSupport.assertEquals("busy crown tick -1 moves to USB", WifiPairingView.FOCUS_BTN_USB, view.getFocusedIndex());
+        view.moveFocus(-1);
+        TestSupport.assertEquals("busy crown tick -1 clamps at USB", WifiPairingView.FOCUS_BTN_USB, view.getFocusedIndex());
+        view.moveFocus(1);
+        TestSupport.assertEquals("busy crown tick +1 moves to BACK", WifiPairingView.FOCUS_BTN_BACK, view.getFocusedIndex());
+        view.moveFocus(1);
+        TestSupport.assertEquals("busy crown tick +1 clamps at BACK", WifiPairingView.FOCUS_BTN_BACK, view.getFocusedIndex());
+
+        // Transition to VERIFYING preserves lock & retained code
+        view.setVerifying();
+        TestSupport.assertTrue("still busy in VERIFYING", view.isBusy());
+        TestSupport.assertTrue("busy indicator visible in VERIFYING", view.isBusyIndicatorVisibleForTest());
+        TestSupport.assertEquals("focus stays on BACK in VERIFYING", WifiPairingView.FOCUS_BTN_BACK, view.getFocusedIndex());
+        TestSupport.assertEquals("displayed code retained in VERIFYING", "1 2 3  4 5 6",
+                view.getDisplayedCodeText().toString());
+
+        // Exit busy via error restores keypad enabled visual style
+        view.showValidationError(WifiPairingError.KEY_MISMATCH);
+        TestSupport.assertTrue("busy indicator hidden after error", !view.isBusyIndicatorVisibleForTest());
+        TestSupport.assertEquals("codeDisplay stroke restored to CARD_STROKE",
+                WatchOverlayView.CARD_STROKE, codeBg.strokeColor);
+        for (int i = 0; i <= WifiPairingView.FOCUS_KEY_CONFIRM; i++) {
+            TestSupport.assertTrue("keypad target " + i + " re-enabled after error", targets[i].isEnabled());
+            TestSupport.assertEquals("keypad target " + i + " primary text color restored",
+                    WatchOverlayView.FG_PRIMARY, targets[i].getTextColor());
+            TestSupport.assertEquals("keypad target " + i + " normal fill color restored",
+                    WatchOverlayView.CARD_BG, initialDrawables[i].fillColor);
+        }
+
+        // Verify zero GradientDrawable allocations and zero DisplayMetrics lookups across busy transitions
+        for (int i = 0; i < targets.length; i++) {
+            TestSupport.assertTrue("target " + i + " reused GradientDrawable across busy lifecycle",
+                    targets[i].getBackground() == initialDrawables[i]);
+            TestSupport.assertEquals("target " + i + " zero setBackground calls across busy lifecycle",
+                    initialBgCounts[i], targets[i].setBackgroundCount);
+        }
+        TestSupport.assertTrue("codeDisplay reused GradientDrawable across busy lifecycle",
+                codeDisplay.getBackground() == codeBg);
+        TestSupport.assertEquals("codeDisplay zero setBackground calls across busy lifecycle",
+                initialCodeBgCount, codeDisplay.setBackgroundCount);
+        TestSupport.assertEquals("zero DisplayMetrics lookups across busy lifecycle",
+                dmCountBefore, ctx.getResources().getDisplayMetricsCount);
+    }
+
+    private static void testErrorRecoverySmartFocusAndBilingualRefresh() {
+        WatchStrings.setActiveLangForTest(WatchStrings.Lang.ZH);
+        try {
+            Context ctx = new Context();
+            WifiPairingView view = new WifiPairingView(ctx);
+            final List<String> submitted = new ArrayList<>();
+            view.setListener(new WifiPairingView.Listener() {
+                @Override
+                public void onPairingCodeSubmitted(char[] codeDigits) {
+                    submitted.add(new String(codeDigits));
+                    view.setBusy(true);
+                }
+
+                @Override public void onSwitchToUsb() {}
+                @Override public void onCancel() {}
+            });
+
+            // Scenario 1: single-digit typo -> KEY_MISMATCH -> focus DELETE -> bilingual refresh -> backspace & resubmit
+            enterDigits(view, "123456");
+            focusIndex(view, WifiPairingView.FOCUS_KEY_CONFIRM);
+            view.activateFocusedItem();
+            view.setVerifying();
+
+            view.showValidationError(WifiPairingError.KEY_MISMATCH);
+            TestSupport.assertTrue("exited busy after KEY_MISMATCH", !view.isBusy());
+            TestSupport.assertTrue("showingError true after KEY_MISMATCH", view.isShowingError());
+            TestSupport.assertEquals("activeError is KEY_MISMATCH",
+                    WifiPairingError.KEY_MISMATCH, view.getActiveErrorForTest());
+            TestSupport.assertEquals("6 digits retained after KEY_MISMATCH", 6, view.getDigitCount());
+            TestSupport.assertEquals("displayed code retained after KEY_MISMATCH", "1 2 3  4 5 6",
+                    view.getDisplayedCodeText().toString());
+            TestSupport.assertEquals("focus restored to DELETE on KEY_MISMATCH",
+                    WifiPairingView.FOCUS_KEY_DELETE, view.getFocusedIndex());
+            TestSupport.assertEquals("ZH KEY_MISMATCH message", "配对码不匹配，请重输",
+                    view.getHintText().toString());
+
+            // Bilingual refresh while error is showing
+            WatchStrings.setActiveLangForTest(WatchStrings.Lang.EN);
+            view.refreshLanguage();
+            TestSupport.assertTrue("still showingError after EN refresh", view.isShowingError());
+            TestSupport.assertEquals("EN KEY_MISMATCH message after refresh", "Code mismatch, retry",
+                    view.getHintText().toString());
+
+            WatchStrings.setActiveLangForTest(WatchStrings.Lang.ZH);
+            view.refreshLanguage();
+            TestSupport.assertEquals("ZH KEY_MISMATCH message after refresh back", "配对码不匹配，请重输",
+                    view.getHintText().toString());
+
+            // One-press delete on focused DELETE key, fix last digit to 9, resubmit
+            view.activateFocusedItem();
+            TestSupport.assertEquals("5 digits left after backspace", 5, view.getDigitCount());
+            TestSupport.assertEquals("display updated after backspace", "1 2 3  4 5 _",
+                    view.getDisplayedCodeText().toString());
+            TestSupport.assertTrue("error cleared on backspace", !view.isShowingError());
+            TestSupport.assertTrue("activeError cleared on backspace", view.getActiveErrorForTest() == null);
+
+            focusIndex(view, 8); // '9'
+            view.activateFocusedItem();
+            focusIndex(view, WifiPairingView.FOCUS_KEY_CONFIRM);
+            view.activateFocusedItem();
+            TestSupport.assertEquals("resubmitted corrected code", "123459", submitted.get(1));
+
+            // Scenario 2: TIMEOUT -> focus CONFIRM -> bilingual refresh -> one-press retry
+            view.setVerifying();
+            view.showValidationError(WifiPairingError.TIMEOUT);
+            TestSupport.assertTrue("exited busy after TIMEOUT", !view.isBusy());
+            TestSupport.assertEquals("activeError is TIMEOUT", WifiPairingError.TIMEOUT, view.getActiveErrorForTest());
+            TestSupport.assertEquals("6 digits retained after TIMEOUT", 6, view.getDigitCount());
+            TestSupport.assertEquals("focus restored to CONFIRM on TIMEOUT",
+                    WifiPairingView.FOCUS_KEY_CONFIRM, view.getFocusedIndex());
+            TestSupport.assertEquals("ZH TIMEOUT message", "连接超时，请检查电脑端",
+                    view.getHintText().toString());
+
+            WatchStrings.setActiveLangForTest(WatchStrings.Lang.EN);
+            view.refreshLanguage();
+            TestSupport.assertEquals("EN TIMEOUT message after refresh", "Timed out, check PC",
+                    view.getHintText().toString());
+
+            // Immediate retry via focused CONFIRM key without retyping
+            view.activateFocusedItem();
+            TestSupport.assertEquals("one-press retry submits retained code", 3, submitted.size());
+            TestSupport.assertEquals("retried code matches retained digits", "123459", submitted.get(2));
+
+            // Verify INVALID_CODE -> DELETE and SERVICE_NOT_READY -> CONFIRM focus mapping
+            view.showValidationError(WifiPairingError.INVALID_CODE);
+            TestSupport.assertEquals("INVALID_CODE focuses DELETE",
+                    WifiPairingView.FOCUS_KEY_DELETE, view.getFocusedIndex());
+
+            view.showValidationError(WifiPairingError.SERVICE_NOT_READY);
+            TestSupport.assertEquals("SERVICE_NOT_READY focuses CONFIRM",
+                    WifiPairingView.FOCUS_KEY_CONFIRM, view.getFocusedIndex());
         } finally {
             WatchStrings.setLanguagePref(WatchStrings.LangPref.AUTO);
         }
