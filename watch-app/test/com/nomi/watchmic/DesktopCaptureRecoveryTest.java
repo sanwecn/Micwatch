@@ -42,6 +42,9 @@ public class DesktopCaptureRecoveryTest {
         testReopenDesktopRecorderBranchesByStreamSocketVsWifi();
         testBluetoothTransientReadErrorRecoversOnSameSocket();
         testWifiDuplexDefersRoutingDuringVoipAndRecoversOnSameSession();
+        testCallOwnsRouteCooldownLimitsGetModeIpcAndClearCooldownResumesImmediately();
+        testSteadyStateFocusFastPathSkipsClockAndMuteRedundantReleases();
+        testWifiDuplexThrottlesRoutingRetryDuringVoipAndRecoversImmediatelyAfterWait();
         System.out.println("DesktopCaptureRecoveryTest: ALL TESTS PASSED");
     }
 
@@ -79,6 +82,7 @@ public class DesktopCaptureRecoveryTest {
             guard.updateFocus(true);
             TestSupport.assertTrue("Must not retry focus while callOwnsRoute() for mode=" + callMode,
                     am.focusCalls == 1 && !guard.isFocusRequested());
+            clockMs.addAndGet(AudioBridgeService.DesktopCapture.FOCUS_RETRY_COOLDOWN_MS);
         }
 
         // Call ends -> retry succeeds and arms 300ms digital-zero check
@@ -135,6 +139,7 @@ public class DesktopCaptureRecoveryTest {
                 am.focusCalls == 1 && !guard.isFocusRequested());
 
         // Call ends, focus request now succeeds -> arms 300ms silence check
+        clockMs.addAndGet(AudioBridgeService.DesktopCapture.FOCUS_RETRY_COOLDOWN_MS);
         am.mode = AudioManager.MODE_NORMAL;
         am.focusResult = AudioManager.AUDIOFOCUS_REQUEST_GRANTED;
         guard.updateFocus(true);
@@ -597,5 +602,249 @@ public class DesktopCaptureRecoveryTest {
         }
         TestSupport.assertTrue("Focus must be released on Wi-Fi Duplex teardown", am.activeRequest == null);
         System.out.println("PASS testWifiDuplexDefersRoutingDuringVoipAndRecoversOnSameSession");
+    }
+
+    private static void testCallOwnsRouteCooldownLimitsGetModeIpcAndClearCooldownResumesImmediately() {
+        AudioManager am = new AudioManager();
+        AtomicLong clockMs = new AtomicLong(10_000L);
+        AudioBridgeService.DesktopCapture guard =
+                new AudioBridgeService.DesktopCapture(am, clockMs::get);
+
+        am.mode = AudioManager.MODE_IN_CALL;
+        // Simulate 100 frames at 10ms intervals (1000ms window: [10_000, 10_990])
+        for (int i = 0; i < 100; i++) {
+            guard.updateFocus(true);
+            clockMs.addAndGet(10L);
+        }
+        TestSupport.assertTrue("MODE_IN_CALL 100-frame 1000ms window must query getMode() only once",
+                am.getModeCalls.get() == 1 && am.focusCalls == 0 && !guard.isFocusRequested());
+
+        // At t=11_000ms cooldown has elapsed -> next frame queries getMode() once more
+        guard.updateFocus(true);
+        TestSupport.assertTrue("Cooldown expiry must re-check getMode() once",
+                am.getModeCalls.get() == 2 && am.focusCalls == 0 && !guard.isFocusRequested());
+
+        // Still inside the second cooldown window -> call ends, clearRetryCooldown() allows immediate retry
+        am.mode = AudioManager.MODE_NORMAL;
+        guard.updateFocus(true);
+        TestSupport.assertTrue("Without clearRetryCooldown, retry stays suppressed inside cooldown",
+                am.getModeCalls.get() == 2 && am.focusCalls == 0 && !guard.isFocusRequested());
+
+        guard.clearRetryCooldown();
+        guard.updateFocus(true);
+        TestSupport.assertTrue("clearRetryCooldown must allow immediate focus request after call wait",
+                am.getModeCalls.get() == 3 && am.focusCalls == 1 && guard.isFocusRequested()
+                        && am.activeRequest != null);
+        System.out.println("PASS testCallOwnsRouteCooldownLimitsGetModeIpcAndClearCooldownResumesImmediately");
+    }
+
+    private static void testSteadyStateFocusFastPathSkipsClockAndMuteRedundantReleases() {
+        AtomicInteger abandonCalls = new AtomicInteger(0);
+        AudioManager am = new AudioManager() {
+            @Override
+            public int abandonAudioFocusRequest(AudioFocusRequest request) {
+                abandonCalls.incrementAndGet();
+                return super.abandonAudioFocusRequest(request);
+            }
+        };
+        AtomicLong clockMs = new AtomicLong(20_000L);
+        AtomicInteger clockReads = new AtomicInteger(0);
+        AudioBridgeService.DesktopCapture guard = new AudioBridgeService.DesktopCapture(am, () -> {
+            clockReads.incrementAndGet();
+            return clockMs.get();
+        });
+
+        // Initial steady-state muted frames: zero clock reads, zero abandon calls, zero getMode calls
+        for (int i = 0; i < 100; i++) {
+            guard.updateFocus(false);
+        }
+        TestSupport.assertTrue("Initial steady-state mute must skip clock and focus release",
+                clockReads.get() == 0 && abandonCalls.get() == 0 && am.getModeCalls.get() == 0);
+
+        // Acquire focus once
+        guard.updateFocus(true);
+        TestSupport.assertTrue("Initial capture must acquire focus",
+                guard.isFocusRequested() && am.focusCalls == 1 && am.activeRequest != null);
+
+        // Steady-state unmuted 100 frames: zero clock reads, zero getMode calls, zero extra focus calls
+        clockReads.set(0);
+        am.getModeCalls.set(0);
+        for (int i = 0; i < 100; i++) {
+            guard.updateFocus(true);
+        }
+        TestSupport.assertTrue("Steady-state updateFocus(true) 100 frames must perform 0 clock reads and 0 getMode IPC",
+                clockReads.get() == 0 && am.getModeCalls.get() == 0 && am.focusCalls == 1);
+
+        // AUDIOFOCUS_LOSS must immediately break the lock-free fast path
+        am.activeRequest.listener.onAudioFocusChange(AudioManager.AUDIOFOCUS_LOSS);
+        TestSupport.assertTrue("AUDIOFOCUS_LOSS must clear requested flag immediately",
+                !guard.isFocusRequested());
+        clockReads.set(0);
+        guard.updateFocus(true);
+        TestSupport.assertTrue("After AUDIOFOCUS_LOSS, updateFocus(true) must exit fast path and check cooldown",
+                clockReads.get() == 1 && am.focusCalls == 1 && !guard.isFocusRequested());
+
+        // Re-acquire after cooldown, then mute 100 times -> only 1 abandon call
+        clockMs.addAndGet(AudioBridgeService.DesktopCapture.FOCUS_RETRY_COOLDOWN_MS);
+        guard.updateFocus(true);
+        TestSupport.assertTrue("Re-acquire after cooldown must succeed",
+                guard.isFocusRequested() && am.focusCalls == 2);
+        abandonCalls.set(0);
+        clockReads.set(0);
+        for (int i = 0; i < 100; i++) {
+            guard.updateFocus(false);
+        }
+        TestSupport.assertTrue("Steady-state updateFocus(false) 100 frames must abandon focus once and skip clock",
+                abandonCalls.get() == 1 && clockReads.get() == 0 && !guard.isFocusRequested()
+                        && am.activeRequest == null);
+
+        // Enter call-route cooldown, then mute and unmute after call ends -> no stale cooldown
+        am.mode = AudioManager.MODE_IN_CALL;
+        guard.updateFocus(true);
+        TestSupport.assertTrue("Call-route check must defer focus and enter cooldown",
+                am.focusCalls == 2 && !guard.isFocusRequested());
+        guard.updateFocus(false);
+        am.mode = AudioManager.MODE_NORMAL;
+        guard.updateFocus(true);
+        TestSupport.assertTrue("Unmuting after mute during call-route cooldown must request focus immediately",
+                am.focusCalls == 3 && guard.isFocusRequested() && am.activeRequest != null);
+        System.out.println("PASS testSteadyStateFocusFastPathSkipsClockAndMuteRedundantReleases");
+    }
+
+    private static void testWifiDuplexThrottlesRoutingRetryDuringVoipAndRecoversImmediatelyAfterWait()
+            throws Exception {
+        CountDownLatch wifiReady = new CountDownLatch(1);
+        CountDownLatch thirtyFramesDone = new CountDownLatch(1);
+        CountDownLatch allowReadError = new CountDownLatch(1);
+        CountDownLatch waitingInVoip = new CountDownLatch(1);
+        CountDownLatch replacementEntered = new CountDownLatch(1);
+        AtomicInteger wifiRecorderOpens = new AtomicInteger(0);
+        AtomicInteger firstRecorderReads = new AtomicInteger(0);
+        AtomicLong clockMs = new AtomicLong(50_000L);
+        AtomicReference<AudioRecord> firstRecRef = new AtomicReference<>();
+
+        AudioManager am = new AudioManager() {
+            @Override
+            public int getMode() {
+                int current = super.getMode();
+                AudioRecord first = firstRecRef.get();
+                if (current == MODE_IN_COMMUNICATION && first != null && first.released.get()) {
+                    waitingInVoip.countDown();
+                }
+                return current;
+            }
+        };
+        am.mode = AudioManager.MODE_IN_COMMUNICATION;
+
+        AudioRecord firstRec = new AudioRecord(MediaRecorder.AudioSource.MIC, AudioRecord.STATE_INITIALIZED) {
+            @Override
+            public int read(short[] pcm, int offset, int count) {
+                int n = firstRecorderReads.incrementAndGet();
+                if (n <= 30) {
+                    // 30 healthy 20ms frames = 600ms total (< 1000ms cooldown window)
+                    clockMs.addAndGet(20L);
+                    if (n == 30) {
+                        thirtyFramesDone.countDown();
+                    }
+                    return count;
+                }
+                try {
+                    allowReadError.await(3, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    return 0;
+                }
+                return AudioRecord.ERROR_DEAD_OBJECT;
+            }
+        };
+        firstRecRef.set(firstRec);
+
+        AudioRecord replacement = new AudioRecord(MediaRecorder.AudioSource.MIC, AudioRecord.STATE_INITIALIZED) {
+            @Override
+            public int read(short[] pcm, int offset, int count) {
+                replacementEntered.countDown();
+                try {
+                    Thread.sleep(20);
+                } catch (InterruptedException e) {
+                    return 0;
+                }
+                return count;
+            }
+        };
+
+        AudioBridgeService svc = new AudioBridgeService() {
+            @Override
+            long clockElapsedMs() {
+                return clockMs.get();
+            }
+
+            @Override
+            DatagramSocket createUdpBoundSocket(int port, boolean broadcast, int timeoutMs, int gen) throws IOException {
+                DatagramSocket s = new DatagramSocket(0);
+                s.setSoTimeout(timeoutMs);
+                if (port == Protocol.UDP_DISCOVERY_PORT) {
+                    wifiReady.countDown();
+                }
+                return s;
+            }
+
+            @Override
+            AudioRecord createWifiAudioRecord(int sampleRate, int frameBytes, int gen) {
+                return wifiRecorderOpens.getAndIncrement() == 0 ? firstRec : replacement;
+            }
+        };
+        TestSupport.setField(svc, "audioManager", am);
+        ServiceTestSupport.wireWakeLock(svc);
+        ServiceTestSupport.wireWifiLock(svc);
+        svc.wifiIdleTimeoutMs = 60_000L;
+        svc.wifiIdlePollMs = 15L;
+        svc.wifiDiscoverySocketTimeoutMs = 20;
+        svc.wifiPeerTimeoutMs = 60_000L;
+
+        byte[] psk = WifiCrypto.randomBytes(Protocol.WIFI_CRYPTO_KEY_LEN);
+        byte[] wn = WifiCrypto.generateHandshakeNonce();
+        byte[] pn = WifiCrypto.generateHandshakeNonce();
+        WifiCrypto.Session watchSession = new WifiCrypto.Session(psk, wn, pn);
+
+        try (DatagramSocket pcUplinkReceiver = new DatagramSocket(0, InetAddress.getLoopbackAddress())) {
+            svc.startMode(Mode.WIFI);
+            TestSupport.assertTrue("Mode.WIFI must initialize sockets before peer injection",
+                    wifiReady.await(3, TimeUnit.SECONDS));
+            int gen = ((AtomicInteger) TestSupport.getField(svc, "sessionGen")).get();
+
+            TestSupport.setField(svc, "wifiCryptoSession", watchSession);
+            svc.onWifiPeerSeen(InetAddress.getLoopbackAddress(), pcUplinkReceiver.getLocalPort(), gen);
+
+            TestSupport.assertTrue("Must process 30 healthy frames during VoIP",
+                    thirtyFramesDone.await(3, TimeUnit.SECONDS));
+            // Within 600ms (< 1000ms cooldown), only 1 getMode() from setupDuplexAudioRouting + 1 from updateFocus
+            TestSupport.assertTrue(
+                    "Wi-Fi Duplex during VoIP must throttle routing+focus getMode() to <= 2 calls in 600ms, got="
+                            + am.getModeCalls.get(),
+                    am.getModeCalls.get() == 2);
+            TestSupport.assertTrue("Must not call setMode or requestAudioFocus during VoIP",
+                    am.setModeCalls.get() == 0 && am.focusCalls == 0);
+
+            // Frame 31 returns ERROR_DEAD_OBJECT -> enters callOwnsRoute() wait loop
+            allowReadError.countDown();
+            TestSupport.assertTrue("Wi-Fi Duplex must enter callOwnsRoute wait after read error",
+                    waitingInVoip.await(3, TimeUnit.SECONDS));
+
+            // End VoIP call WITHOUT advancing clockMs past the 1000ms cooldown (still at 50_600ms < 51_000ms)
+            am.mode = AudioManager.MODE_NORMAL;
+            TestSupport.assertTrue("Replacement recorder must open after VoIP ends",
+                    replacementEntered.await(3, TimeUnit.SECONDS));
+            TestSupport.waitUntil(() -> am.setModeCalls.get() == 1 && am.focusCalls >= 1 && am.activeRequest != null,
+                    2000,
+                    "Exiting callOwnsRoute wait must clear both duplex routing and focus cooldowns immediately");
+            TestSupport.assertTrue("Duplex routing and focus recovered immediately without waiting for cooldown",
+                    am.setModeCalls.get() == 1 && am.mode == AudioManager.MODE_NORMAL && am.focusCalls == 1
+                            && am.activeRequest != null);
+        } finally {
+            svc.onDestroy();
+            ((ExecutorService) TestSupport.getField(svc, "controlExecutor"))
+                    .awaitTermination(5, TimeUnit.SECONDS);
+        }
+        TestSupport.assertTrue("Focus must be released on teardown", am.activeRequest == null);
+        System.out.println("PASS testWifiDuplexThrottlesRoutingRetryDuringVoipAndRecoversImmediatelyAfterWait");
     }
 }

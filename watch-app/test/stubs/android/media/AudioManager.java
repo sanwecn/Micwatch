@@ -40,6 +40,7 @@ public class AudioManager {
     public volatile boolean speakerphoneOn = false;
     public volatile int streamMaxVolume = 15;
     public volatile int streamVolume = 7;
+    public final AtomicInteger getModeCalls = new AtomicInteger(0);
     public final AtomicInteger setModeCalls = new AtomicInteger(0);
     public final AtomicInteger setSpeakerphoneCalls = new AtomicInteger(0);
     public final AtomicInteger getStreamMaxVolumeCalls = new AtomicInteger(0);
@@ -51,6 +52,7 @@ public class AudioManager {
     public final List<Integer> appliedVolumes = Collections.synchronizedList(new ArrayList<>());
 
     public int getMode() {
+        getModeCalls.incrementAndGet();
         return mode;
     }
 
