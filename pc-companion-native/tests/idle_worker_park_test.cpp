@@ -27,6 +27,19 @@
 
 namespace {
 
+template <typename Pred>
+void waitUntilWithTimeout(Pred&& pred, uint64_t timeoutMs, const char* what, uint32_t pollMs = 1u) {
+    const uint64_t deadline = nomi::transportSteadyNowMs() + timeoutMs;
+    while (!pred()) {
+        if (nomi::transportSteadyNowMs() >= deadline) {
+            std::fprintf(stderr, "[FAIL] Timeout after %llu ms waiting for: %s\n",
+                         static_cast<unsigned long long>(timeoutMs), what);
+            assert(false && "waitUntilWithTimeout expired");
+        }
+        nomi::test::sleepMs(pollMs);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 1. Pure policy tests (idle_wait_policy.hpp)
 // ---------------------------------------------------------------------------
@@ -1070,16 +1083,25 @@ void testMonitorLoopIdleParkingAndConcurrentPushRace() {
             monitorPlaying.store(true, std::memory_order_release);
             resampler.reset();
 
-            uint64_t idleSinceMs = 0ULL;
+            nomi::RenderIdleTracker idleTracker;
             bool parkedDueToIdle = false;
-            bool releasedSilentTail = false;
 
             while (monitorRunning.load(std::memory_order_acquire) && !monitorReopen.load(std::memory_order_acquire)) {
                 uint64_t grace = graceMsAtomic.load(std::memory_order_relaxed);
                 uint64_t nowBefore = nomi::transportSteadyNowMs();
-                auto pre = nomi::evaluateRenderIdleAction(true, true, monitorRing.available() > 0, resampler.isPrimed(),
-                                                          nowBefore, idleSinceMs, grace, 10u);
-                if (pre.shouldPark && releasedSilentTail) {
+                auto preSnap = monitorRing.readSnapshot();
+                auto pre = idleTracker.evaluateBeforeWait(preSnap.available, preSnap.writePos(), resampler.isPrimed(),
+                                                          nowBefore, grace, 10u);
+                if (pre.shouldDiscardStale) {
+                    monitorRing.commitRead(pre.discardUpToPos);
+                    auto remSnap = monitorRing.readSnapshot();
+                    if (remSnap.available > 0) {
+                        idleTracker.resetAfterFreshAudio(nowBefore, remSnap.available, remSnap.writePos());
+                    } else {
+                        parkedDueToIdle = true;
+                        break;
+                    }
+                } else if (pre.shouldPark) {
                     parkedDueToIdle = true;
                     break;
                 }
@@ -1093,23 +1115,26 @@ void testMonitorLoopIdleParkingAndConcurrentPushRace() {
                 resampler.pull(monitorRing, monoBuf, 480u, 48000u, 48000u, 14.0f, false, false, &pullSilent);
                 if (pullSilent) {
                     silentReleaseCount.fetch_add(1, std::memory_order_release);
-                    releasedSilentTail = true;
                 } else {
-                    releasedSilentTail = false;
                     activePullCount.fetch_add(1, std::memory_order_release);
                 }
 
                 uint64_t nowMs = nomi::transportSteadyNowMs();
-                if (monitorRing.available() == 0 && !resampler.isPrimed() && pullSilent) {
-                    if (idleSinceMs == 0ULL) {
-                        idleSinceMs = nowMs;
-                    } else if (nomi::evaluateRenderIdleAction(true, true, false, false, nowMs, idleSinceMs, grace, 10u)
-                                   .shouldPark) {
+                auto postSnap = monitorRing.readSnapshot();
+                auto post = idleTracker.onPullCompleted(postSnap.available, postSnap.writePos(), resampler.isPrimed(),
+                                                        pullSilent, nowMs, grace, 10u);
+                if (post.shouldDiscardStale) {
+                    monitorRing.commitRead(post.discardUpToPos);
+                    auto remSnap = monitorRing.readSnapshot();
+                    if (remSnap.available > 0) {
+                        idleTracker.resetAfterFreshAudio(nowMs, remSnap.available, remSnap.writePos());
+                    } else {
                         parkedDueToIdle = true;
                         break;
                     }
-                } else {
-                    idleSinceMs = 0ULL;
+                } else if (post.shouldPark) {
+                    parkedDueToIdle = true;
+                    break;
                 }
             }
 
@@ -1130,7 +1155,8 @@ void testMonitorLoopIdleParkingAndConcurrentPushRace() {
     });
 
     // 1. Startup with non-suppressed monitor endpoint: parks immediately at 0 Hz with no stream open or MMCSS
-    while (parkWaitCount.load(std::memory_order_acquire) < 1) nomi::test::sleepMs(1);
+    waitUntilWithTimeout([&]() { return parkWaitCount.load(std::memory_order_acquire) >= 1; }, 1000ULL,
+                         "monitor initial park");
     nomi::test::sleepMs(150);
     assert(parkWaitCount.load() == 1);
     assert(streamOpenCount.load() == 0);
@@ -1142,24 +1168,27 @@ void testMonitorLoopIdleParkingAndConcurrentPushRace() {
     // 2. First watch audio push wakes monitor worker promptly, opens stream, sets monitorPlaying, acquires MMCSS
     uint64_t tPush = nomi::transportSteadyNowMs();
     pushMonitorAudio(960, 0.5f);
-    while (streamOpenCount.load(std::memory_order_acquire) < 1) nomi::test::sleepMs(1);
+    waitUntilWithTimeout([&]() { return streamOpenCount.load(std::memory_order_acquire) >= 1; }, 1000ULL,
+                         "monitor wake and stream open");
     assert(nomi::transportSteadyNowMs() - tPush < 100);
     assert(monitorPlaying.load());
     assert(mmcssActive.load());
     assert(mmcssAcquireCount.load() == 1);
 
     // 3. Brief DTX silence gap (< kTestGraceMs) keeps monitor stream open without flapping
-    while (monitorRing.available() > 0) nomi::test::sleepMs(1);
+    waitUntilWithTimeout([&]() { return monitorRing.available() == 0; }, 1000ULL, "monitor drain before DTX gap");
     nomi::test::sleepMs(25);
     pushMonitorAudio(960, 0.4f);
-    while (monitorRing.available() > 0) nomi::test::sleepMs(1);
+    waitUntilWithTimeout([&]() { return monitorRing.available() == 0; }, 1000ULL, "monitor drain after DTX gap");
     assert(streamOpenCount.load() == 1);
     assert(streamCloseCount.load() == 0);
     assert(monitorPlaying.load());
 
     // 4. Sustained silence past grace period submits silent buffer, releases endpoint & MMCSS, 0 wakeups afterward
-    while (streamCloseCount.load(std::memory_order_acquire) < 1) nomi::test::sleepMs(5);
-    while (parkWaitCount.load(std::memory_order_acquire) < 2) nomi::test::sleepMs(1);
+    waitUntilWithTimeout([&]() { return streamCloseCount.load(std::memory_order_acquire) >= 1; }, 2000ULL,
+                         "monitor close after sustained silence", 5u);
+    waitUntilWithTimeout([&]() { return parkWaitCount.load(std::memory_order_acquire) >= 2; }, 1000ULL,
+                         "monitor re-park after sustained silence");
     int parksAfterIdle = parkWaitCount.load(std::memory_order_acquire);
     nomi::test::sleepMs(120);
     assert(parkWaitCount.load() == parksAfterIdle);
@@ -1175,7 +1204,8 @@ void testMonitorLoopIdleParkingAndConcurrentPushRace() {
         defaultRenderId = kSpeaker; // matches outputDeviceId -> suppressed
     }
     signalMonitorWake();
-    while (suppressedWaitCount.load(std::memory_order_acquire) < 1) nomi::test::sleepMs(1);
+    waitUntilWithTimeout([&]() { return suppressedWaitCount.load(std::memory_order_acquire) >= 1; }, 1000ULL,
+                         "monitor enter suppression wait");
     assert(monitorSuppressed.load());
     assert(!monitorPlaying.load());
     assert(!mmcssActive.load());
@@ -1188,7 +1218,8 @@ void testMonitorLoopIdleParkingAndConcurrentPushRace() {
         defaultRenderId = kHeadphones;
     }
     signalMonitorWake();
-    while (parkWaitCount.load(std::memory_order_acquire) <= parksBeforeUnsuppress) nomi::test::sleepMs(1);
+    waitUntilWithTimeout([&]() { return parkWaitCount.load(std::memory_order_acquire) > parksBeforeUnsuppress; },
+                         1000ULL, "monitor re-park after unsuppression");
     assert(!monitorSuppressed.load());
     assert(!monitorPlaying.load());
     assert(streamOpenCount.load() == opensBeforeSwitch);
@@ -1197,11 +1228,8 @@ void testMonitorLoopIdleParkingAndConcurrentPushRace() {
     graceMsAtomic.store(1ULL, std::memory_order_relaxed);
     for (int iter = 0; iter < 60; ++iter) {
         pushMonitorAudio(960, 0.3f);
-        uint64_t deadline = nomi::transportSteadyNowMs() + 1000ULL;
-        while (monitorRing.available() > 0) {
-            assert(nomi::transportSteadyNowMs() < deadline);
-            nomi::test::sleepMs(1);
-        }
+        waitUntilWithTimeout([&]() { return monitorRing.available() == 0; }, 1000ULL,
+                             "monitor push-vs-park race drain");
         // Sleep 0..16 ms to collide with parking teardown across iterations
         if (iter % 3 != 0) {
             nomi::test::sleepMs(static_cast<uint32_t>((iter % 5) * 4));
@@ -1225,6 +1253,433 @@ void testMonitorLoopIdleParkingAndConcurrentPushRace() {
         "race\n");
 }
 
+// ---------------------------------------------------------------------------
+// 9. Sub-threshold short audio (Balanced wireless 16 kHz 320-sample packet ->
+//    48 kHz 480-sample pull): stale residue expiry, in-grace continuation,
+//    and concurrent post-timeout recovery without stale-audio leakage
+// ---------------------------------------------------------------------------
+void testSubThresholdShortAudioIdleParkingAndRecovery() {
+    constexpr uint32_t kSrcRate = 16000u;
+    constexpr uint32_t kDstRate = 48000u;
+    constexpr size_t kPacketSamples = 320u;
+    constexpr size_t kPullSamples = 480u;
+    const float kTargetMs = nomi::effectiveTargetBufferMs(nomi::BufferPreset::Balanced, true, kPacketSamples, kSrcRate);
+    assert(std::fabs(kTargetMs - 45.0f) < 0.01f);
+
+    // Part A: Deterministic simulation matching Balanced wireless 16 kHz -> 48 kHz
+    // A1. Single 320-sample packet followed by prolonged silence must discard stale residue & park at graceMs
+    {
+        nomi::AudioRingBuffer rb;
+        nomi::DriftResampler rs;
+        nomi::RenderIdleTracker tracker;
+        std::vector<float> pkt(kPacketSamples, -0.75f);
+        std::vector<float> out(kPullSamples, 0.0f);
+
+        rb.push(pkt.data(), pkt.size(), 8192u);
+        assert(rb.available() == kPacketSamples);
+
+        bool parked = false;
+        uint64_t parkTickMs = 0ULL;
+        for (uint64_t tick = 0; tick < 500; ++tick) {
+            const uint64_t nowMs = 1000ULL + tick * 10ULL;
+            const auto preSnap = rb.readSnapshot();
+            const auto pre = tracker.evaluateBeforeWait(preSnap.available, preSnap.writePos(), rs.isPrimed(), nowMs);
+            if (pre.shouldDiscardStale) {
+                rb.commitRead(pre.discardUpToPos);
+                const auto remSnap = rb.readSnapshot();
+                if (remSnap.available > 0) {
+                    tracker.resetAfterFreshAudio(nowMs, remSnap.available, remSnap.writePos());
+                } else {
+                    parked = true;
+                    parkTickMs = nowMs;
+                    break;
+                }
+            } else if (pre.shouldPark) {
+                parked = true;
+                parkTickMs = nowMs;
+                break;
+            }
+
+            bool pullSilent = false;
+            rs.pull(rb, out.data(), out.size(), kSrcRate, kDstRate, kTargetMs, false, false, &pullSilent);
+            assert(!rs.isPrimed());
+            assert(pullSilent);
+
+            const auto postSnap = rb.readSnapshot();
+            const auto post =
+                tracker.onPullCompleted(postSnap.available, postSnap.writePos(), rs.isPrimed(), pullSilent, nowMs);
+            if (post.shouldDiscardStale) {
+                rb.commitRead(post.discardUpToPos);
+                const auto remSnap = rb.readSnapshot();
+                if (remSnap.available > 0) {
+                    tracker.resetAfterFreshAudio(nowMs, remSnap.available, remSnap.writePos());
+                } else {
+                    parked = true;
+                    parkTickMs = nowMs;
+                    break;
+                }
+            } else if (post.shouldPark) {
+                parked = true;
+                parkTickMs = nowMs;
+                break;
+            }
+
+            // Before grace period elapses, single packet stays buffered for potential continuation
+            if (nowMs < 1000ULL + nomi::kRenderIdleParkMs) {
+                assert(rb.available() == kPacketSamples);
+                assert(tracker.idleSinceMs == 1000ULL);
+            }
+        }
+        assert(parked);
+        assert(parkTickMs == 1000ULL + nomi::kRenderIdleParkMs);
+        assert(rb.available() == 0);
+        assert(!rs.isPrimed());
+    }
+
+    // A2. Continuation packets arriving within grace period must NOT discard packet 1 and must prime cleanly
+    {
+        nomi::AudioRingBuffer rb;
+        nomi::DriftResampler rs;
+        nomi::RenderIdleTracker tracker;
+        std::vector<float> pkt1(kPacketSamples, 0.25f);
+        std::vector<float> pkt2Small(160u, 0.5f);
+        std::vector<float> pkt3Small(160u, 0.5f);
+        std::vector<float> out(kPullSamples, 0.0f);
+
+        rb.push(pkt1.data(), pkt1.size(), 8192u);
+        for (uint64_t tick = 0; tick < 50; ++tick) {
+            const uint64_t nowMs = 1000ULL + tick * 10ULL;
+            bool pullSilent = false;
+            rs.pull(rb, out.data(), out.size(), kSrcRate, kDstRate, kTargetMs, false, false, &pullSilent);
+            assert(pullSilent && !rs.isPrimed());
+            const auto postSnap = rb.readSnapshot();
+            const auto post =
+                tracker.onPullCompleted(postSnap.available, postSnap.writePos(), rs.isPrimed(), pullSilent, nowMs);
+            assert(!post.shouldDiscardStale && !post.shouldPark);
+        }
+        assert(rb.available() == 320u);
+
+        // Arrive partial continuation at t = 1500 ms (500 ms < 1500 ms grace): still below prime threshold (480 < 612),
+        // must reset grace timer so samples remain protected for another full grace window.
+        rb.push(pkt2Small.data(), pkt2Small.size(), 8192u);
+        for (uint64_t tick = 0; tick < 110; ++tick) {
+            const uint64_t nowMs = 1500ULL + tick * 10ULL; // reaches 2590 ms (> 1000 + 1500 ms)
+            bool pullSilent = false;
+            rs.pull(rb, out.data(), out.size(), kSrcRate, kDstRate, kTargetMs, false, false, &pullSilent);
+            assert(pullSilent && !rs.isPrimed());
+            const auto postSnap = rb.readSnapshot();
+            const auto post =
+                tracker.onPullCompleted(postSnap.available, postSnap.writePos(), rs.isPrimed(), pullSilent, nowMs);
+            assert(!post.shouldDiscardStale && !post.shouldPark);
+        }
+        assert(rb.available() == 480u);
+
+        // 3rd packet pushes total to 640 >= 612 -> primes and plays packet 1 (0.25f) without dropping it
+        rb.push(pkt3Small.data(), pkt3Small.size(), 8192u);
+        bool pullSilent = true;
+        rs.pull(rb, out.data(), out.size(), kSrcRate, kDstRate, kTargetMs, false, false, &pullSilent);
+        assert(!pullSilent);
+        assert(rs.isPrimed());
+        assert(std::fabs(out[0] - 0.25f) < 0.02f);
+        const auto postSnap = rb.readSnapshot();
+        const auto post =
+            tracker.onPullCompleted(postSnap.available, postSnap.writePos(), rs.isPrimed(), pullSilent, 2600ULL);
+        assert(!post.shouldDiscardStale && !post.shouldPark);
+        assert(tracker.idleSinceMs == 0ULL);
+    }
+
+    // A3. Concurrent fresh frames arriving right at timeout boundary: stale prefix discarded, fresh frames preserved
+    {
+        nomi::AudioRingBuffer rb;
+        nomi::DriftResampler rs;
+        nomi::RenderIdleTracker tracker;
+        std::vector<float> stalePkt(kPacketSamples, -0.75f);
+        std::vector<float> freshBurst(kPacketSamples * 2u, 0.5f);
+        std::vector<float> out(kPullSamples, 0.0f);
+
+        rb.push(stalePkt.data(), stalePkt.size(), 8192u);
+        bool pullSilent = false;
+        rs.pull(rb, out.data(), out.size(), kSrcRate, kDstRate, kTargetMs, false, false, &pullSilent);
+        assert(pullSilent && !rs.isPrimed());
+        const auto initSnap = rb.readSnapshot();
+        const auto initPost =
+            tracker.onPullCompleted(initSnap.available, initSnap.writePos(), rs.isPrimed(), pullSilent, 1000ULL);
+        assert(!initPost.shouldDiscardStale && !initPost.shouldPark);
+
+        // Pull at timeout t = 2500 ms before fresh burst is visible to resampler, then fresh burst arrives before
+        // post-pull idle evaluation (exact concurrent boundary race).
+        rs.pull(rb, out.data(), out.size(), kSrcRate, kDstRate, kTargetMs, false, false, &pullSilent);
+        assert(pullSilent && !rs.isPrimed());
+        rb.push(freshBurst.data(), freshBurst.size(), 8192u);
+        assert(rb.available() == kPacketSamples * 3u);
+
+        const auto postSnap = rb.readSnapshot();
+        const auto post =
+            tracker.onPullCompleted(postSnap.available, postSnap.writePos(), rs.isPrimed(), pullSilent, 2500ULL);
+        assert(post.shouldDiscardStale);
+        assert(post.discardUpToPos == kPacketSamples);
+        assert(!post.shouldPark);
+
+        // Bounded discard removes ONLY the 320 stale samples and preserves all 640 fresh samples
+        rb.commitRead(post.discardUpToPos);
+        const auto remSnap = rb.readSnapshot();
+        assert(remSnap.available == kPacketSamples * 2u);
+        tracker.resetAfterFreshAudio(2500ULL, remSnap.available, remSnap.writePos());
+
+        // Next pull primes immediately on fresh burst and must emit ONLY positive fresh audio (zero stale leakage)
+        pullSilent = true;
+        rs.pull(rb, out.data(), out.size(), kSrcRate, kDstRate, kTargetMs, false, false, &pullSilent);
+        assert(!pullSilent);
+        assert(rs.isPrimed());
+        for (float v : out) {
+            assert(v > 0.45f);
+        }
+    }
+
+    // Part B: Multi-threaded monitor loop with Balanced wireless 16 kHz -> 48 kHz 480-sample pulls
+    {
+        constexpr uint64_t kTestGraceMs = 80ULL;
+        nomi::AudioRingBuffer monitorRing;
+        nomi::DriftResampler resampler;
+
+        std::atomic<bool> monitorRunning{true};
+        std::atomic<bool> monitorActive{false};
+        std::atomic<bool> monitorPlaying{false};
+        std::atomic<bool> mmcssActive{false};
+        std::atomic<int> mmcssAcquireCount{0};
+        std::atomic<int> mmcssRevertCount{0};
+        std::atomic<int> streamOpenCount{0};
+        std::atomic<int> streamCloseCount{0};
+        std::atomic<int> parkWaitCount{0};
+        std::atomic<uint64_t> activePullCount{0};
+        std::atomic<uint64_t> negativeActiveSampleCount{0};
+        std::atomic<uint64_t> positiveActiveSampleCount{0};
+        std::atomic<uint64_t> graceMsAtomic{kTestGraceMs};
+
+        std::mutex wakeMtx;
+        std::condition_variable wakeCv;
+        bool wakeSignaled = false;
+
+        auto signalMonitorWake = [&]() {
+            {
+                std::lock_guard<std::mutex> lk(wakeMtx);
+                wakeSignaled = true;
+            }
+            wakeCv.notify_all();
+        };
+
+        auto waitMonitorWake = [&](uint32_t waitMs) {
+            std::unique_lock<std::mutex> lk(wakeMtx);
+            if (waitMs == nomi::kInfiniteWaitMs) {
+                wakeCv.wait(lk, [&]() { return wakeSignaled; });
+            } else {
+                wakeCv.wait_for(lk, std::chrono::milliseconds(waitMs), [&]() { return wakeSignaled; });
+            }
+            wakeSignaled = false;
+        };
+
+        auto pushMonitorPacket = [&](size_t count, float sampleVal) {
+            std::vector<float> buf(count, sampleVal);
+            monitorRing.push(buf.data(), buf.size(), 8192u);
+            if (monitorRing.available() > 0) {
+                std::atomic_thread_fence(std::memory_order_seq_cst);
+                if (!monitorActive.exchange(true, std::memory_order_acq_rel)) {
+                    signalMonitorWake();
+                }
+            }
+        };
+
+        std::thread monitorWorker([&]() {
+            float monoBuf[kPullSamples];
+            while (monitorRunning.load(std::memory_order_acquire)) {
+                if (!monitorActive.load(std::memory_order_acquire)) {
+                    if (monitorRing.available() > 0) {
+                        monitorActive.store(true, std::memory_order_release);
+                    } else {
+                        monitorPlaying.store(false, std::memory_order_release);
+                        if (!monitorRunning.load(std::memory_order_acquire)) break;
+                        auto d = nomi::evaluateRenderIdleAction(true, false, false, false, 0ULL, 0ULL);
+                        assert(d.waitMs == nomi::kInfiniteWaitMs);
+                        parkWaitCount.fetch_add(1, std::memory_order_release);
+                        waitMonitorWake(d.waitMs);
+                        continue;
+                    }
+                }
+
+                streamOpenCount.fetch_add(1, std::memory_order_release);
+                mmcssActive.store(true, std::memory_order_release);
+                mmcssAcquireCount.fetch_add(1, std::memory_order_release);
+                monitorPlaying.store(true, std::memory_order_release);
+                resampler.reset();
+
+                nomi::RenderIdleTracker idleTracker;
+                bool parkedDueToIdle = false;
+
+                while (monitorRunning.load(std::memory_order_acquire)) {
+                    uint64_t grace = graceMsAtomic.load(std::memory_order_relaxed);
+                    uint64_t nowBefore = nomi::transportSteadyNowMs();
+                    auto preSnap = monitorRing.readSnapshot();
+                    auto pre = idleTracker.evaluateBeforeWait(preSnap.available, preSnap.writePos(),
+                                                              resampler.isPrimed(), nowBefore, grace, 10u);
+                    if (pre.shouldDiscardStale) {
+                        monitorRing.commitRead(pre.discardUpToPos);
+                        auto remSnap = monitorRing.readSnapshot();
+                        if (remSnap.available > 0) {
+                            idleTracker.resetAfterFreshAudio(nowBefore, remSnap.available, remSnap.writePos());
+                        } else {
+                            parkedDueToIdle = true;
+                            break;
+                        }
+                    } else if (pre.shouldPark) {
+                        parkedDueToIdle = true;
+                        break;
+                    }
+
+                    waitMonitorWake(pre.waitMs == nomi::kInfiniteWaitMs ? 10u : pre.waitMs);
+                    if (!monitorRunning.load(std::memory_order_acquire)) break;
+
+                    bool pullSilent = false;
+                    resampler.pull(monitorRing, monoBuf, kPullSamples, kSrcRate, kDstRate, kTargetMs, false, false,
+                                   &pullSilent);
+                    if (!pullSilent) {
+                        activePullCount.fetch_add(1, std::memory_order_release);
+                        for (float v : monoBuf) {
+                            if (v < -0.1f) {
+                                negativeActiveSampleCount.fetch_add(1, std::memory_order_relaxed);
+                            } else if (v > 0.1f) {
+                                positiveActiveSampleCount.fetch_add(1, std::memory_order_relaxed);
+                            }
+                        }
+                    }
+
+                    uint64_t nowMs = nomi::transportSteadyNowMs();
+                    auto postSnap = monitorRing.readSnapshot();
+                    auto post = idleTracker.onPullCompleted(postSnap.available, postSnap.writePos(),
+                                                            resampler.isPrimed(), pullSilent, nowMs, grace, 10u);
+                    if (post.shouldDiscardStale) {
+                        monitorRing.commitRead(post.discardUpToPos);
+                        auto remSnap = monitorRing.readSnapshot();
+                        if (remSnap.available > 0) {
+                            idleTracker.resetAfterFreshAudio(nowMs, remSnap.available, remSnap.writePos());
+                        } else {
+                            parkedDueToIdle = true;
+                            break;
+                        }
+                    } else if (post.shouldPark) {
+                        parkedDueToIdle = true;
+                        break;
+                    }
+                }
+
+                streamCloseCount.fetch_add(1, std::memory_order_release);
+                monitorPlaying.store(false, std::memory_order_release);
+                mmcssActive.store(false, std::memory_order_release);
+                mmcssRevertCount.fetch_add(1, std::memory_order_release);
+
+                if (parkedDueToIdle) {
+                    monitorActive.store(false, std::memory_order_release);
+                    std::atomic_thread_fence(std::memory_order_seq_cst);
+                    if (monitorRing.available() > 0) {
+                        monitorActive.store(true, std::memory_order_release);
+                    }
+                }
+            }
+        });
+
+        waitUntilWithTimeout([&]() { return parkWaitCount.load(std::memory_order_acquire) >= 1; }, 1000ULL,
+                             "sub-threshold worker initial park");
+
+        // B1. Single 320-sample packet + prolonged silence -> discards stale 320 samples, releases endpoint & MMCSS,
+        // parks
+        pushMonitorPacket(kPacketSamples, -0.75f);
+        waitUntilWithTimeout([&]() { return streamOpenCount.load(std::memory_order_acquire) >= 1; }, 1000ULL,
+                             "B1 stream open on single 320-sample packet");
+        waitUntilWithTimeout([&]() { return streamCloseCount.load(std::memory_order_acquire) >= 1; }, 2000ULL,
+                             "B1 stream close after single-packet grace timeout", 5u);
+        waitUntilWithTimeout([&]() { return parkWaitCount.load(std::memory_order_acquire) >= 2; }, 1000ULL,
+                             "B1 re-park after single-packet timeout");
+        int parksAfterSingle = parkWaitCount.load(std::memory_order_acquire);
+        nomi::test::sleepMs(100);
+        assert(parkWaitCount.load(std::memory_order_acquire) == parksAfterSingle);
+        assert(monitorRing.available() == 0);
+        assert(!monitorPlaying.load());
+        assert(!mmcssActive.load());
+        assert(activePullCount.load() == 0);
+        assert(negativeActiveSampleCount.load() == 0);
+
+        // B2. Continuation packet within grace period -> primes and plays without closing/reopening stream
+        int opensBeforeCont = streamOpenCount.load(std::memory_order_acquire);
+        int closesBeforeCont = streamCloseCount.load(std::memory_order_acquire);
+        pushMonitorPacket(kPacketSamples, 0.25f);
+        waitUntilWithTimeout([&]() { return streamOpenCount.load(std::memory_order_acquire) > opensBeforeCont; },
+                             1000ULL, "B2 stream open on first packet");
+        nomi::test::sleepMs(35); // < 80 ms grace
+        assert(streamCloseCount.load(std::memory_order_acquire) == closesBeforeCont);
+        pushMonitorPacket(kPacketSamples, 0.5f); // total 640 >= 612
+        waitUntilWithTimeout([&]() { return activePullCount.load(std::memory_order_acquire) >= 1; }, 1000ULL,
+                             "B2 active pull after in-grace continuation");
+        waitUntilWithTimeout([&]() { return monitorRing.available() == 0; }, 1000ULL,
+                             "B2 ring drain after continuation");
+        assert(streamOpenCount.load(std::memory_order_acquire) == opensBeforeCont + 1);
+        assert(streamCloseCount.load(std::memory_order_acquire) == closesBeforeCont);
+        assert(positiveActiveSampleCount.load() > 0);
+
+        // Wait for normal post-playback park
+        waitUntilWithTimeout([&]() { return streamCloseCount.load(std::memory_order_acquire) > closesBeforeCont; },
+                             2000ULL, "B2 post-playback park close", 5u);
+        int parksBeforeRecovery = parkWaitCount.load(std::memory_order_acquire);
+        waitUntilWithTimeout(
+            [&]() {
+                return parkWaitCount.load(std::memory_order_acquire) >= parksBeforeRecovery && !mmcssActive.load();
+            },
+            1000ULL, "B2 post-playback MMCSS revert");
+
+        // B3. Post-timeout recovery: after single stale packet expires & parks, fresh audio plays with zero stale leak
+        negativeActiveSampleCount.store(0, std::memory_order_relaxed);
+        positiveActiveSampleCount.store(0, std::memory_order_relaxed);
+        int closesBeforeStale = streamCloseCount.load(std::memory_order_acquire);
+        pushMonitorPacket(kPacketSamples, -0.75f);
+        waitUntilWithTimeout([&]() { return streamCloseCount.load(std::memory_order_acquire) > closesBeforeStale; },
+                             2000ULL, "B3 stale single packet expire and close", 5u);
+        assert(monitorRing.available() == 0);
+        uint64_t pullsBeforeFresh = activePullCount.load(std::memory_order_acquire);
+        pushMonitorPacket(kPacketSamples * 2u, 0.5f);
+        waitUntilWithTimeout([&]() { return activePullCount.load(std::memory_order_acquire) > pullsBeforeFresh; },
+                             1000ULL, "B3 fresh burst active pull after stale expiry");
+        waitUntilWithTimeout([&]() { return monitorRing.available() == 0; }, 1000ULL, "B3 fresh burst drain");
+        assert(positiveActiveSampleCount.load() > 0);
+        assert(negativeActiveSampleCount.load() == 0);
+
+        // B4. Concurrent timeout-vs-push recovery race (25 rounds colliding with 25 ms grace expiry & park teardown)
+        graceMsAtomic.store(25ULL, std::memory_order_relaxed);
+        for (int iter = 0; iter < 25; ++iter) {
+            pushMonitorPacket(kPacketSamples, -0.75f);
+            // Collide around the 25 ms grace timeout and park teardown window (16..34 ms)
+            nomi::test::sleepMs(static_cast<uint32_t>(16 + (iter % 10) * 2));
+            uint64_t pullsBefore = activePullCount.load(std::memory_order_acquire);
+            pushMonitorPacket(kPacketSamples * 2u, 0.5f);
+            waitUntilWithTimeout([&]() { return activePullCount.load(std::memory_order_acquire) > pullsBefore; },
+                                 1000ULL, "B4 concurrent timeout recovery active pull");
+            waitUntilWithTimeout([&]() { return monitorRing.available() == 0; }, 1000ULL,
+                                 "B4 concurrent timeout recovery ring drain");
+        }
+
+        // Clean shutdown
+        uint64_t tStop = nomi::transportSteadyNowMs();
+        monitorRunning.store(false, std::memory_order_release);
+        monitorActive.store(false, std::memory_order_release);
+        signalMonitorWake();
+        monitorWorker.join();
+        assert(nomi::transportSteadyNowMs() - tStop < 100);
+        assert(!monitorPlaying.load());
+        assert(!mmcssActive.load());
+        assert(mmcssAcquireCount.load() == mmcssRevertCount.load());
+    }
+
+    std::printf(
+        "[PASS] Sub-threshold short-audio idle parking, in-grace continuation, and concurrent post-timeout recovery\n");
+}
+
 } // namespace
 
 int main() {
@@ -1238,6 +1693,7 @@ int main() {
     testRenderIdlePolicyAndSilentPullShortCircuit();
     testRenderLoopParkingAndConcurrentPushRace();
     testMonitorLoopIdleParkingAndConcurrentPushRace();
+    testSubThresholdShortAudioIdleParkingAndRecovery();
 
     std::printf("ALL IDLE WORKER PARK TESTS PASSED\n");
     return 0;

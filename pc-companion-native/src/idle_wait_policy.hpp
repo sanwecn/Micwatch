@@ -199,4 +199,165 @@ inline RenderIdleDecision evaluateRenderIdleAction(bool hasOutputDevice, bool re
     return d;
 }
 
+struct RenderIdleStepResult {
+    bool shouldPark = false;
+    bool shouldDiscardStale = false;
+    uint64_t discardUpToPos = 0ULL;
+    uint32_t waitMs = kInfiniteWaitMs;
+};
+
+/**
+ * Tracks idle grace timing for an active WASAPI render/monitor loop, including
+ * unprimed sub-threshold ring buffer residue (e.g. a single 20 ms 16 kHz packet
+ * that never reaches DriftResampler's priming threshold).
+ *
+ * When the resampler remains unprimed and silent without any writePos progress
+ * for graceMs, the tracker marks the expired prefix up to stalledWritePos for
+ * bounded discard (via AudioRingBuffer::commitRead(discardUpToPos)) so newly
+ * arriving frames past stalledWritePos are preserved while expired residue
+ * cannot pin the endpoint/MMCSS open or leak into later speech.
+ */
+struct RenderIdleTracker {
+    uint64_t idleSinceMs = 0ULL;
+    uint64_t stalledWritePos = 0ULL;
+    bool trackingStalledResidual = false;
+    bool releasedSilentTail = false;
+
+    void reset() {
+        idleSinceMs = 0ULL;
+        stalledWritePos = 0ULL;
+        trackingStalledResidual = false;
+        releasedSilentTail = false;
+    }
+
+    void resetAfterFreshAudio(uint64_t nowMs, size_t ringAvailable, uint64_t ringWritePos) {
+        if (ringAvailable > 0) {
+            idleSinceMs = nowMs;
+            stalledWritePos = ringWritePos;
+            trackingStalledResidual = true;
+        } else {
+            idleSinceMs = 0ULL;
+            stalledWritePos = 0ULL;
+            trackingStalledResidual = false;
+        }
+    }
+
+    RenderIdleStepResult evaluateBeforeWait(size_t ringAvailable, uint64_t ringWritePos, bool resamplerPrimed,
+                                            uint64_t nowMs, uint64_t graceMs = kRenderIdleParkMs,
+                                            uint32_t activePollWaitMs = 60u) {
+        RenderIdleStepResult res;
+        if (resamplerPrimed) {
+            reset();
+            res.waitMs = activePollWaitMs;
+            return res;
+        }
+
+        if (trackingStalledResidual) {
+            if (ringAvailable == 0) {
+                trackingStalledResidual = false;
+                stalledWritePos = 0ULL;
+            } else {
+                const auto staleDecision =
+                    evaluateRenderIdleAction(true, true, false, false, nowMs, idleSinceMs, graceMs, activePollWaitMs);
+                if (staleDecision.shouldPark && releasedSilentTail) {
+                    res.shouldDiscardStale = true;
+                    res.discardUpToPos = stalledWritePos;
+                    res.shouldPark = (ringWritePos == stalledWritePos);
+                    res.waitMs = res.shouldPark ? kInfiniteWaitMs : activePollWaitMs;
+                    return res;
+                }
+                if (ringWritePos != stalledWritePos) {
+                    stalledWritePos = ringWritePos;
+                    idleSinceMs = nowMs;
+                    res.waitMs = activePollWaitMs;
+                    return res;
+                }
+                res.waitMs = staleDecision.waitMs;
+                return res;
+            }
+        }
+
+        const auto d = evaluateRenderIdleAction(true, true, ringAvailable > 0, false, nowMs, idleSinceMs, graceMs,
+                                                activePollWaitMs);
+        res.shouldPark = d.shouldPark && releasedSilentTail;
+        res.waitMs = res.shouldPark ? kInfiniteWaitMs : activePollWaitMs;
+        return res;
+    }
+
+    void onZeroAvailableFrames(size_t ringAvailable, uint64_t ringWritePos, bool resamplerPrimed, uint64_t nowMs) {
+        if (resamplerPrimed) {
+            reset();
+            return;
+        }
+        if (ringAvailable == 0) {
+            trackingStalledResidual = false;
+            stalledWritePos = 0ULL;
+            if (idleSinceMs == 0ULL) idleSinceMs = nowMs;
+            return;
+        }
+        if (trackingStalledResidual && ringWritePos == stalledWritePos) {
+            if (idleSinceMs == 0ULL) idleSinceMs = nowMs;
+            return;
+        }
+        reset();
+    }
+
+    RenderIdleStepResult onPullCompleted(size_t ringAvailable, uint64_t ringWritePos, bool resamplerPrimed,
+                                         bool pullSilent, uint64_t nowMs, uint64_t graceMs = kRenderIdleParkMs,
+                                         uint32_t activePollWaitMs = 60u) {
+        RenderIdleStepResult res;
+        res.waitMs = activePollWaitMs;
+
+        if (!pullSilent) {
+            reset();
+            return res;
+        }
+        releasedSilentTail = true;
+
+        if (resamplerPrimed) {
+            idleSinceMs = 0ULL;
+            stalledWritePos = 0ULL;
+            trackingStalledResidual = false;
+            return res;
+        }
+
+        if (ringAvailable == 0) {
+            trackingStalledResidual = false;
+            stalledWritePos = 0ULL;
+            if (idleSinceMs == 0ULL) {
+                idleSinceMs = nowMs;
+            } else if (evaluateRenderIdleAction(true, true, false, false, nowMs, idleSinceMs, graceMs, activePollWaitMs)
+                           .shouldPark) {
+                res.shouldPark = true;
+                res.waitMs = kInfiniteWaitMs;
+            }
+            return res;
+        }
+
+        if (!trackingStalledResidual) {
+            trackingStalledResidual = true;
+            stalledWritePos = ringWritePos;
+            idleSinceMs = nowMs;
+            return res;
+        }
+
+        const bool timedOut =
+            evaluateRenderIdleAction(true, true, false, false, nowMs, idleSinceMs, graceMs, activePollWaitMs)
+                .shouldPark;
+        if (timedOut) {
+            res.shouldDiscardStale = true;
+            res.discardUpToPos = stalledWritePos;
+            res.shouldPark = (ringWritePos == stalledWritePos);
+            res.waitMs = res.shouldPark ? kInfiniteWaitMs : activePollWaitMs;
+            return res;
+        }
+
+        if (ringWritePos != stalledWritePos) {
+            stalledWritePos = ringWritePos;
+            idleSinceMs = nowMs;
+        }
+        return res;
+    }
+};
+
 } // namespace nomi

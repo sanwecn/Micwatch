@@ -1010,15 +1010,24 @@ private:
 
                 HRESULT loopErr = S_OK;
                 const wchar_t* loopStep = nullptr;
-                uint64_t idleSinceMs = 0ULL;
+                RenderIdleTracker idleTracker;
                 bool parkedDueToIdle = false;
-                bool releasedSilentTail = false;
 
                 while (running_.load() && !renderReopen_.load()) {
                     const uint64_t nowBeforeWaitMs = static_cast<uint64_t>(GetTickCount64());
-                    const auto preWaitDecision = evaluateRenderIdleAction(
-                        true, true, ring_.available() > 0, resampler_.isPrimed(), nowBeforeWaitMs, idleSinceMs);
-                    if (preWaitDecision.shouldPark && releasedSilentTail) {
+                    const auto preSnap = ring_.readSnapshot();
+                    const auto preWaitDecision = idleTracker.evaluateBeforeWait(preSnap.available, preSnap.writePos(),
+                                                                                resampler_.isPrimed(), nowBeforeWaitMs);
+                    if (preWaitDecision.shouldDiscardStale) {
+                        ring_.commitRead(preWaitDecision.discardUpToPos);
+                        const auto remSnap = ring_.readSnapshot();
+                        if (remSnap.available > 0) {
+                            idleTracker.resetAfterFreshAudio(nowBeforeWaitMs, remSnap.available, remSnap.writePos());
+                        } else {
+                            parkedDueToIdle = true;
+                            break;
+                        }
+                    } else if (preWaitDecision.shouldPark) {
                         parkedDueToIdle = true;
                         break;
                     }
@@ -1043,12 +1052,9 @@ private:
                     UINT32 avail = (bufFrames > padding) ? (bufFrames - padding) : 0;
                     if (avail == 0) {
                         const uint64_t nowMs = static_cast<uint64_t>(GetTickCount64());
-                        if (ring_.available() == 0 && !resampler_.isPrimed()) {
-                            if (idleSinceMs == 0ULL) idleSinceMs = nowMs;
-                        } else {
-                            idleSinceMs = 0ULL;
-                            releasedSilentTail = false;
-                        }
+                        const auto zeroSnap = ring_.readSnapshot();
+                        idleTracker.onZeroAvailableFrames(zeroSnap.available, zeroSnap.writePos(),
+                                                          resampler_.isPrimed(), nowMs);
                         continue;
                     }
                     if (avail > 4096) avail = 4096;
@@ -1074,9 +1080,7 @@ private:
                     HRESULT hrRel = S_OK;
                     if (pullSilent) {
                         hrRel = rc->ReleaseBuffer(avail, AUDCLNT_BUFFERFLAGS_SILENT);
-                        releasedSilentTail = true;
                     } else {
-                        releasedSilentTail = false;
                         writeMonoFramesToRenderBuffer(monoBuf, avail, pData, dstCh, useFloat);
                         hrRel = rc->ReleaseBuffer(avail, 0);
                     }
@@ -1087,15 +1091,21 @@ private:
                     }
 
                     const uint64_t nowMs = static_cast<uint64_t>(GetTickCount64());
-                    if (ring_.available() == 0 && !resampler_.isPrimed() && pullSilent) {
-                        if (idleSinceMs == 0ULL) {
-                            idleSinceMs = nowMs;
-                        } else if (evaluateRenderIdleAction(true, true, false, false, nowMs, idleSinceMs).shouldPark) {
+                    const auto postSnap = ring_.readSnapshot();
+                    const auto postPullDecision = idleTracker.onPullCompleted(postSnap.available, postSnap.writePos(),
+                                                                              resampler_.isPrimed(), pullSilent, nowMs);
+                    if (postPullDecision.shouldDiscardStale) {
+                        ring_.commitRead(postPullDecision.discardUpToPos);
+                        const auto remSnap = ring_.readSnapshot();
+                        if (remSnap.available > 0) {
+                            idleTracker.resetAfterFreshAudio(nowMs, remSnap.available, remSnap.writePos());
+                        } else {
                             parkedDueToIdle = true;
                             break;
                         }
-                    } else {
-                        idleSinceMs = 0ULL;
+                    } else if (postPullDecision.shouldPark) {
+                        parkedDueToIdle = true;
+                        break;
                     }
                 }
                 ep.audioClient->Stop();
@@ -1538,16 +1548,25 @@ private:
                 bool useFloat = isFloatFormat(ep.mixFormat);
                 resampler.reset();
 
-                uint64_t idleSinceMs = 0ULL;
+                RenderIdleTracker idleTracker;
                 bool parkedDueToIdle = false;
-                bool releasedSilentTail = false;
 
                 while (monitorRunning_.load(std::memory_order_acquire) &&
                        !monitorReopen_.load(std::memory_order_acquire)) {
                     const uint64_t nowBeforeWaitMs = static_cast<uint64_t>(GetTickCount64());
-                    const auto preWaitDecision = evaluateRenderIdleAction(
-                        true, true, monitorRing_.available() > 0, resampler.isPrimed(), nowBeforeWaitMs, idleSinceMs);
-                    if (preWaitDecision.shouldPark && releasedSilentTail) {
+                    const auto preSnap = monitorRing_.readSnapshot();
+                    const auto preWaitDecision = idleTracker.evaluateBeforeWait(preSnap.available, preSnap.writePos(),
+                                                                                resampler.isPrimed(), nowBeforeWaitMs);
+                    if (preWaitDecision.shouldDiscardStale) {
+                        monitorRing_.commitRead(preWaitDecision.discardUpToPos);
+                        const auto remSnap = monitorRing_.readSnapshot();
+                        if (remSnap.available > 0) {
+                            idleTracker.resetAfterFreshAudio(nowBeforeWaitMs, remSnap.available, remSnap.writePos());
+                        } else {
+                            parkedDueToIdle = true;
+                            break;
+                        }
+                    } else if (preWaitDecision.shouldPark) {
                         parkedDueToIdle = true;
                         break;
                     }
@@ -1579,12 +1598,9 @@ private:
                     UINT32 avail = (bufFrames > padding) ? (bufFrames - padding) : 0;
                     if (avail == 0) {
                         const uint64_t nowMs = static_cast<uint64_t>(GetTickCount64());
-                        if (monitorRing_.available() == 0 && !resampler.isPrimed()) {
-                            if (idleSinceMs == 0ULL) idleSinceMs = nowMs;
-                        } else {
-                            idleSinceMs = 0ULL;
-                            releasedSilentTail = false;
-                        }
+                        const auto zeroSnap = monitorRing_.readSnapshot();
+                        idleTracker.onZeroAvailableFrames(zeroSnap.available, zeroSnap.writePos(), resampler.isPrimed(),
+                                                          nowMs);
                         continue;
                     }
                     if (avail > 4096) avail = 4096;
@@ -1603,9 +1619,7 @@ private:
                     HRESULT hrRel = S_OK;
                     if (pullSilent) {
                         hrRel = rc->ReleaseBuffer(avail, AUDCLNT_BUFFERFLAGS_SILENT);
-                        releasedSilentTail = true;
                     } else {
-                        releasedSilentTail = false;
                         const float monGain = monitorGain.load(std::memory_order_relaxed);
                         writeMonoFramesToRenderBuffer(monoBuf, avail, pData, dstCh, useFloat, monGain);
                         hrRel = rc->ReleaseBuffer(avail, 0);
@@ -1613,15 +1627,21 @@ private:
                     if (FAILED(hrRel)) break;
 
                     const uint64_t nowMs = static_cast<uint64_t>(GetTickCount64());
-                    if (monitorRing_.available() == 0 && !resampler.isPrimed() && pullSilent) {
-                        if (idleSinceMs == 0ULL) {
-                            idleSinceMs = nowMs;
-                        } else if (evaluateRenderIdleAction(true, true, false, false, nowMs, idleSinceMs).shouldPark) {
+                    const auto postSnap = monitorRing_.readSnapshot();
+                    const auto postPullDecision = idleTracker.onPullCompleted(postSnap.available, postSnap.writePos(),
+                                                                              resampler.isPrimed(), pullSilent, nowMs);
+                    if (postPullDecision.shouldDiscardStale) {
+                        monitorRing_.commitRead(postPullDecision.discardUpToPos);
+                        const auto remSnap = monitorRing_.readSnapshot();
+                        if (remSnap.available > 0) {
+                            idleTracker.resetAfterFreshAudio(nowMs, remSnap.available, remSnap.writePos());
+                        } else {
                             parkedDueToIdle = true;
                             break;
                         }
-                    } else {
-                        idleSinceMs = 0ULL;
+                    } else if (postPullDecision.shouldPark) {
+                        parkedDueToIdle = true;
+                        break;
                     }
                 }
                 ep.audioClient->Stop();

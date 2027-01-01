@@ -27,6 +27,7 @@ public:
     struct ReadSnapshot {
         uint64_t readPos = 0;
         size_t available = 0;
+        uint64_t writePos() const noexcept { return readPos + available; }
     };
 
     void clear() {
