@@ -116,6 +116,8 @@ public class ModePickerView extends WatchOverlayView {
         titleView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
         titleView.setTypeface(Typeface.DEFAULT_BOLD);
         titleView.setGravity(Gravity.CENTER_VERTICAL | Gravity.START);
+        titleView.setSingleLine(true);
+        titleView.setEllipsize(TextUtils.TruncateAt.END);
         LayoutParams titleLp = new LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f);
         headerRow.addView(titleView, titleLp);
 
@@ -128,6 +130,7 @@ public class ModePickerView extends WatchOverlayView {
         skinChipView.setTypeface(Typeface.DEFAULT_BOLD);
         skinChipView.setGravity(Gravity.CENTER);
         skinChipView.setSingleLine(true);
+        skinChipView.setEllipsize(TextUtils.TruncateAt.END);
         skinChipView.setMinHeight(chipMinHeightPx);
         skinChipView.setMinWidth(chipMinWidthPx);
         skinChipView.setPadding(chipPadH, chipPadV, chipPadH, chipPadV);
@@ -247,8 +250,8 @@ public class ModePickerView extends WatchOverlayView {
         LinearLayout box = new LinearLayout(context);
         box.setOrientation(VERTICAL);
         box.setGravity(Gravity.CENTER_VERTICAL);
-        box.setPadding(dp(9f), dp(3f), dp(9f), dp(3f));
-        box.setMinimumHeight(dp(32f));
+        box.setPadding(dp(9f), dp(4f), dp(9f), dp(4f));
+        box.setMinimumHeight(dp(40f));
         box.setClickable(true);
 
         LinearLayout titleRow = new LinearLayout(context);

@@ -57,10 +57,21 @@ public class ModePickerViewTest {
         TestSupport.assertTrue("skinChipView minHeight is compact touch-friendly (36-40dp => 72-80px at 2.0x)",
                 chip.getMinHeight() >= 72 && chip.getMinHeight() <= 80);
         TestSupport.assertTrue("skinChipView minWidth >= 40dp (80px at 2.0x)", chip.getMinWidth() >= 80);
+        TestSupport.assertEquals("skinChipView enables END ellipsize", TextUtils.TruncateAt.END, chip.getEllipsize());
+        LinearLayout headerRow = (LinearLayout) getContentContainer(view).getChildAt(0);
+        TextView titleView = (TextView) headerRow.getChildAt(0);
+        TestSupport.assertEquals("titleView enables END ellipsize", TextUtils.TruncateAt.END, titleView.getEllipsize());
         TestSupport.assertTrue("skinChipView uses dp-scaled horizontal padding (>= 20px at 2.0x)",
                 chip.getPaddingLeft() >= 20 && chip.getPaddingRight() >= 20);
         TestSupport.assertEquals("default NOMI chip label uses swap arrow + Skin.NOMI.label",
                 "⇄ " + Skin.NOMI.label, chip.getText().toString());
+
+        // Verify all 4 primary mode cards have >= 40dp (80px at 2.0x) minimum height
+        LinearLayout container = getContentContainer(view);
+        for (int i = 1; i <= 4; i++) {
+            TestSupport.assertTrue("mode card " + i + " minimumHeight >= 40dp (80px at 2.0x)",
+                    container.getChildAt(i).getMinimumHeight() >= 80);
+        }
 
         view.setSkin(Skin.BLOUB_CLOUD);
         TestSupport.assertEquals("Bloub Cloud chip label uses swap arrow + Skin.BLOUB_CLOUD.label",

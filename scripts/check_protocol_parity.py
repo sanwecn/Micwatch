@@ -3,12 +3,17 @@
 
 Checks enforced (Python 3 standard library only):
   1. Shared wire protocol constants between pc-companion-native/src/protocol.hpp
-     and watch-app/src/com/nomi/watchmic/Protocol.java (plus explicit single-side allowlists).
-  2. Wi-Fi handshake labels, HKDF info strings, PBKDF2 salt & iterations, and
-     isValidWifiPacketType directional allowlists between wifi_crypto.hpp and WifiCrypto.java.
+     and watch-app/src/com/nomi/watchmic/Protocol.java (plus explicit single-side allowlists),
+     including the 800.0 hPa SENSOR_LIVE_BARO_BASE_HPA offset.
+  2. Wi-Fi handshake labels, version, HKDF info strings, PBKDF2 salt/iterations/min length,
+     anti-replay window size, zero scattered handshake version literals in wifi_crypto.hpp,
+     and isValidWifiPacketType directional allowlists between wifi_crypto.hpp and WifiCrypto.java.
   3. Telemetry enum explicit wireCode mappings (Mode.java & BridgeError.java vs
      pc-companion-native/src/telemetry.hpp) and zero Enum.ordinal() usage in
      watch-app/src/com/nomi/watchmic/AudioBridgeService.java.
+  4. RIR room calibration sweep parameters between room_eq.hpp and AudioBridgeService.java.
+  5. Barometer door sentinel sensitivity thresholds between door_sentinel.hpp and
+     BarometerDoorDetector.java.
 """
 
 from __future__ import annotations
@@ -35,6 +40,7 @@ JAVA_ONLY_PROTOCOL_CONSTANTS: frozenset[str] = frozenset(
 
 # Canonical name -> (C++ constant name in wifi_crypto.hpp, Java constant name in WifiCrypto.java)
 WIFI_CRYPTO_PARAM_MAP: tuple[tuple[str, str, str], ...] = (
+    ("HANDSHAKE_VERSION", "WIFI_HANDSHAKE_VERSION", "HANDSHAKE_VERSION"),
     ("HS_LABEL_W2P", "WIFI_HS_LABEL_W2P", "HS_LABEL_W2P"),
     ("HS_LABEL_P2W", "WIFI_HS_LABEL_P2W", "HS_LABEL_P2W"),
     ("HS_LABEL_PAIR", "WIFI_HS_LABEL_PAIR", "HS_LABEL_PAIR"),
@@ -44,7 +50,40 @@ WIFI_CRYPTO_PARAM_MAP: tuple[tuple[str, str, str], ...] = (
     ("INFO_P2W_IV", "WIFI_INFO_P2W_IV", "INFO_P2W_IV"),
     ("PAIR_CODE_SALT", "WIFI_PAIR_CODE_SALT", "PAIR_CODE_SALT"),
     ("PAIR_CODE_ITERATIONS", "WIFI_PAIR_CODE_ITERATIONS", "PAIR_CODE_ITERATIONS"),
+    ("PAIR_CODE_MIN_LEN", "WIFI_PAIR_CODE_MIN_LEN", "PAIR_CODE_MIN_LEN"),
+    ("REPLAY_WINDOW_SIZE", "WIFI_REPLAY_WINDOW_SIZE", "REPLAY_WINDOW_SIZE"),
 )
+
+# Canonical name -> (C++ RoomSweepCalibrator constant in room_eq.hpp, Java constant in AudioBridgeService.java)
+RIR_SWEEP_PARAM_MAP: tuple[tuple[str, str, str], ...] = (
+    ("RIR_SWEEP_MARKER_HZ", "kMarkerHz", "RIR_SWEEP_MARKER_HZ"),
+    ("RIR_SWEEP_MARKER_SEC", "kMarkerSec", "RIR_SWEEP_MARKER_SEC"),
+    ("RIR_SWEEP_GAP_SEC", "kGapSec", "RIR_SWEEP_GAP_SEC"),
+    ("RIR_SWEEP_DURATION_SEC", "kSweepSec", "RIR_SWEEP_DURATION_SEC"),
+    ("RIR_SWEEP_START_HZ", "kSweepStartHz", "RIR_SWEEP_START_HZ"),
+    ("RIR_SWEEP_END_HZ", "kSweepEndHz", "RIR_SWEEP_END_HZ"),
+)
+
+# Canonical name -> (C++ constant in door_sentinel.hpp, Java constant in BarometerDoorDetector.java)
+DOOR_SENTINEL_THRESHOLD_MAP: tuple[tuple[str, str, str], ...] = (
+    (
+        "LOW_SENSITIVITY_PA",
+        "DOOR_SENSITIVITY_LOW_THRESHOLD_PA",
+        "THRESHOLD_LOW_SENSITIVITY_PA",
+    ),
+    (
+        "MEDIUM_SENSITIVITY_PA",
+        "DOOR_SENSITIVITY_MEDIUM_THRESHOLD_PA",
+        "THRESHOLD_MEDIUM_SENSITIVITY_PA",
+    ),
+    (
+        "HIGH_SENSITIVITY_PA",
+        "DOOR_SENSITIVITY_HIGH_THRESHOLD_PA",
+        "THRESHOLD_HIGH_SENSITIVITY_PA",
+    ),
+)
+
+BARO_BASE_HPA_CONSTANT = "SENSOR_LIVE_BARO_BASE_HPA"
 
 UPPER_SNAKE_RE = re.compile(r"^[A-Z][A-Z0-9_]+$")
 
@@ -65,8 +104,18 @@ _JAVA_PRIVATE_CONST_RE = re.compile(
     r"\bprivate\s+static\s+final\s+[A-Za-z0-9_<>\[\].]+\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*([^;]+);"
 )
 
+_JAVA_STATIC_FINAL_CONST_RE = re.compile(
+    r"\b(?:(?:public|private|protected)\s+)?static\s+final\s+[A-Za-z0-9_<>\[\].]+\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*([^;]+);"
+)
+
 _JAVA_GET_BYTES_RE = re.compile(
     r'^("(?:\\.|[^"\\])*")\s*\.getBytes\s*\(\s*StandardCharsets\.US_ASCII\s*\)$'
+)
+
+_FLOAT_LITERAL_RE = re.compile(
+    r"^[+-]?(?:\d[\d_]*\.\d[\d_]*|\d[\d_]*\.|\.\d[\d_]*)(?:[eE][+-]?\d[\d_]*)?[fFdD]?$"
+    r"|^[+-]?\d[\d_]*[eE][+-]?\d[\d_]*[fFdD]?$"
+    r"|^[+-]?\d[\d_]*[fFdD]$"
 )
 
 _INT_LITERAL_TOKEN_RE = re.compile(r"\b(0[xX][0-9a-fA-F_]+|\d[\d_]*)(?:[uUlL]{1,3})?\b")
@@ -82,7 +131,7 @@ class RawExpr:
         return self.expr
 
 
-ConstantValue = int | str | RawExpr
+ConstantValue = int | float | str | RawExpr
 
 
 @dataclass(frozen=True)
@@ -112,6 +161,8 @@ class ParitySummary:
     wifi_packet_direction_rules: int
     mode_enum_entries: int
     bridge_error_enum_entries: int
+    rir_sweep_params: int
+    door_sentinel_thresholds: int
 
 
 def _read_text(path: Path) -> str:
@@ -393,6 +444,14 @@ def _normalize_constant_value(
         if isinstance(parsed, str):
             return parsed
 
+    # Floating-point literal (supports C++ 'f'/'F' and Java 'f'/'F'/'d'/'D' suffixes and '_' separators)
+    if _FLOAT_LITERAL_RE.fullmatch(expr):
+        cleaned_float = expr.replace("_", "").rstrip("fFdD")
+        try:
+            return float(cleaned_float)
+        except ValueError:
+            pass
+
     # Integer literal or arithmetic expression referencing previously resolved constants
     sanitized = _INT_LITERAL_TOKEN_RE.sub(
         lambda m: m.group(1).replace("_", ""),
@@ -409,6 +468,8 @@ def _format_value(value: ConstantValue) -> str:
     if isinstance(value, int):
         if value >= 16:
             return f"{value} (0x{value:X})"
+        return str(value)
+    if isinstance(value, float):
         return str(value)
     if isinstance(value, str):
         return repr(value)
@@ -457,7 +518,9 @@ def parse_java_protocol_constants(path: Path) -> dict[str, ConstantValue]:
     return constants
 
 
-def parse_cpp_wifi_crypto_params(path: Path) -> tuple[dict[str, ConstantValue], int]:
+def parse_cpp_wifi_crypto_params(
+    path: Path,
+) -> tuple[dict[str, ConstantValue], int, int]:
     cleaned = _strip_comments(_read_text(path))
     ns_match = re.search(r"\bnamespace\s+nomi\s*\{", cleaned)
     if not ns_match:
@@ -475,7 +538,15 @@ def parse_cpp_wifi_crypto_params(path: Path) -> tuple[dict[str, ConstantValue], 
         constants[name] = _normalize_constant_value(raw_expr, constants)
 
     w2p_literal_count = len(re.findall(r'"NOMI_HS_W2P_V1"', cleaned))
-    return constants, w2p_literal_count
+    hs_ver = constants.get("WIFI_HANDSHAKE_VERSION")
+    if isinstance(hs_ver, str) and hs_ver:
+        escaped_ver = re.escape(hs_ver)
+        hs_ver_literal_count = len(
+            re.findall(rf'(?:"{escaped_ver}"|:{escaped_ver}:)', cleaned)
+        )
+    else:
+        hs_ver_literal_count = len(re.findall(r'(?:"v2"|:v2:)', cleaned))
+    return constants, w2p_literal_count, hs_ver_literal_count
 
 
 def parse_java_wifi_crypto_params(path: Path) -> dict[str, ConstantValue]:
@@ -657,6 +728,88 @@ def find_ordinal_calls(path: Path) -> list[int]:
     return lines
 
 
+def parse_cpp_rir_sweep_params(path: Path) -> dict[str, ConstantValue]:
+    cleaned = _strip_comments(_read_text(path))
+    cls_match = re.search(r"\bclass\s+RoomSweepCalibrator\b[^{]*\{", cleaned)
+    if not cls_match:
+        raise ValueError(
+            f"{path}: could not find 'class RoomSweepCalibrator {{' block."
+        )
+    body = _extract_brace_block(cleaned, cls_match.end() - 1)
+    top_level = _extract_top_level_of_block(body)
+
+    constants: dict[str, ConstantValue] = {}
+    for match in _CPP_CONSTEXPR_RE.finditer(top_level):
+        name, raw_expr = match.group(1), match.group(2)
+        if name in constants:
+            raise ValueError(
+                f"{path}: duplicate RoomSweepCalibrator constexpr '{name}'."
+            )
+        constants[name] = _normalize_constant_value(raw_expr, constants)
+    return constants
+
+
+def parse_java_rir_sweep_params(path: Path) -> dict[str, ConstantValue]:
+    cleaned = _strip_comments(_read_text(path))
+    cls_match = re.search(r"\bclass\s+AudioBridgeService\b[^{]*\{", cleaned)
+    if not cls_match:
+        raise ValueError(f"{path}: could not find 'class AudioBridgeService {{' block.")
+    body = _extract_brace_block(cleaned, cls_match.end() - 1)
+    top_level = _extract_top_level_of_block(body)
+
+    constants: dict[str, ConstantValue] = {}
+    for match in _JAVA_STATIC_FINAL_CONST_RE.finditer(top_level):
+        name, raw_expr = match.group(1), match.group(2)
+        if not UPPER_SNAKE_RE.fullmatch(name):
+            continue
+        if name in constants:
+            raise ValueError(f"{path}: duplicate AudioBridgeService constant '{name}'.")
+        constants[name] = _normalize_constant_value(raw_expr, constants)
+    return constants
+
+
+def parse_cpp_door_sentinel_thresholds(path: Path) -> dict[str, ConstantValue]:
+    cleaned = _strip_comments(_read_text(path))
+    ns_match = re.search(r"\bnamespace\s+nomi\s*\{", cleaned)
+    if not ns_match:
+        raise ValueError(f"{path}: could not find 'namespace nomi {{' block.")
+    body = _extract_brace_block(cleaned, ns_match.end() - 1)
+    top_level = _extract_top_level_of_block(body)
+
+    constants: dict[str, ConstantValue] = {}
+    for match in _CPP_CONSTEXPR_RE.finditer(top_level):
+        name, raw_expr = match.group(1), match.group(2)
+        if not UPPER_SNAKE_RE.fullmatch(name):
+            continue
+        if name in constants:
+            raise ValueError(f"{path}: duplicate door sentinel constexpr '{name}'.")
+        constants[name] = _normalize_constant_value(raw_expr, constants)
+    return constants
+
+
+def parse_java_barometer_door_thresholds(path: Path) -> dict[str, ConstantValue]:
+    cleaned = _strip_comments(_read_text(path))
+    cls_match = re.search(r"\bclass\s+BarometerDoorDetector\b[^{]*\{", cleaned)
+    if not cls_match:
+        raise ValueError(
+            f"{path}: could not find 'class BarometerDoorDetector {{' block."
+        )
+    body = _extract_brace_block(cleaned, cls_match.end() - 1)
+    top_level = _extract_top_level_of_block(body)
+
+    constants: dict[str, ConstantValue] = {}
+    for match in _JAVA_PUBLIC_CONST_RE.finditer(top_level):
+        name, raw_expr = match.group(1), match.group(2)
+        if not UPPER_SNAKE_RE.fullmatch(name):
+            continue
+        if name in constants:
+            raise ValueError(
+                f"{path}: duplicate BarometerDoorDetector constant '{name}'."
+            )
+        constants[name] = _normalize_constant_value(raw_expr, constants)
+    return constants
+
+
 def check_protocol_parity(
     cpp_protocol: Path,
     java_protocol: Path,
@@ -666,6 +819,9 @@ def check_protocol_parity(
     java_bridge_error: Path,
     cpp_telemetry: Path,
     java_audio_bridge_service: Path,
+    cpp_room_eq: Path,
+    cpp_door_sentinel: Path,
+    java_barometer_door_detector: Path,
 ) -> tuple[ParitySummary, list[str]]:
     errors: list[str] = []
 
@@ -716,14 +872,36 @@ def check_protocol_parity(
                 f"  {java_protocol}: {_format_value(java_val)}"
             )
 
-    # 2. Wi-Fi crypto parameters (9 handshake / KDF / PBKDF2 constants)
-    cpp_crypto, w2p_literal_count = parse_cpp_wifi_crypto_params(cpp_wifi_crypto)
+    if BARO_BASE_HPA_CONSTANT not in cpp_consts:
+        errors.append(
+            f"Missing barometer base offset constant '{BARO_BASE_HPA_CONSTANT}' in {cpp_protocol}."
+        )
+    if BARO_BASE_HPA_CONSTANT not in java_consts:
+        errors.append(
+            f"Missing barometer base offset constant '{BARO_BASE_HPA_CONSTANT}' in {java_protocol}."
+        )
+
+    # 2. Wi-Fi crypto parameters (12 handshake / KDF / PBKDF2 / replay constants)
+    cpp_crypto, w2p_literal_count, hs_ver_literal_count = parse_cpp_wifi_crypto_params(
+        cpp_wifi_crypto
+    )
     java_crypto = parse_java_wifi_crypto_params(java_wifi_crypto)
 
     if w2p_literal_count != 1:
         errors.append(
             f'{cpp_wifi_crypto}: expected string literal "NOMI_HS_W2P_V1" to be defined exactly once, '
             f"found {w2p_literal_count} occurrences."
+        )
+
+    if hs_ver_literal_count != 1:
+        hs_ver_label = (
+            cpp_crypto["WIFI_HANDSHAKE_VERSION"]
+            if isinstance(cpp_crypto.get("WIFI_HANDSHAKE_VERSION"), str)
+            else "v2"
+        )
+        errors.append(
+            f'{cpp_wifi_crypto}: expected handshake version literal "{hs_ver_label}" to be defined '
+            f"exactly once (via WIFI_HANDSHAKE_VERSION), found {hs_ver_literal_count} occurrences."
         )
 
     for canonical, cpp_name, java_name in WIFI_CRYPTO_PARAM_MAP:
@@ -817,6 +995,48 @@ def check_protocol_parity(
             "use explicit .wireCode fields instead."
         )
 
+    # 6. RIR room calibration sweep parameters (room_eq.hpp vs AudioBridgeService.java)
+    cpp_rir = parse_cpp_rir_sweep_params(cpp_room_eq)
+    java_rir = parse_java_rir_sweep_params(java_audio_bridge_service)
+    for canonical, cpp_name, java_name in RIR_SWEEP_PARAM_MAP:
+        has_cpp = cpp_name in cpp_rir
+        has_java = java_name in java_rir
+        if not has_cpp:
+            errors.append(
+                f"Missing RIR sweep constant '{cpp_name}' ({canonical}) in {cpp_room_eq}."
+            )
+        if not has_java:
+            errors.append(
+                f"Missing RIR sweep constant '{java_name}' ({canonical}) in {java_audio_bridge_service}."
+            )
+        if has_cpp and has_java and cpp_rir[cpp_name] != java_rir[java_name]:
+            errors.append(
+                f"RIR sweep parameter '{canonical}' drift:\n"
+                f"  {cpp_room_eq} ({cpp_name}): {_format_value(cpp_rir[cpp_name])}\n"
+                f"  {java_audio_bridge_service} ({java_name}): {_format_value(java_rir[java_name])}"
+            )
+
+    # 7. Barometer door sentinel sensitivity thresholds (door_sentinel.hpp vs BarometerDoorDetector.java)
+    cpp_door = parse_cpp_door_sentinel_thresholds(cpp_door_sentinel)
+    java_door = parse_java_barometer_door_thresholds(java_barometer_door_detector)
+    for canonical, cpp_name, java_name in DOOR_SENTINEL_THRESHOLD_MAP:
+        has_cpp = cpp_name in cpp_door
+        has_java = java_name in java_door
+        if not has_cpp:
+            errors.append(
+                f"Missing door sentinel threshold '{cpp_name}' ({canonical}) in {cpp_door_sentinel}."
+            )
+        if not has_java:
+            errors.append(
+                f"Missing door sentinel threshold '{java_name}' ({canonical}) in {java_barometer_door_detector}."
+            )
+        if has_cpp and has_java and cpp_door[cpp_name] != java_door[java_name]:
+            errors.append(
+                f"Door sentinel threshold '{canonical}' drift:\n"
+                f"  {cpp_door_sentinel} ({cpp_name}): {_format_value(cpp_door[cpp_name])}\n"
+                f"  {java_barometer_door_detector} ({java_name}): {_format_value(java_door[java_name])}"
+            )
+
     summary = ParitySummary(
         shared_protocol_constants=len(shared_keys),
         cpp_only_protocol_constants=len(cpp_only_actual),
@@ -826,6 +1046,8 @@ def check_protocol_parity(
         wifi_packet_direction_rules=3,
         mode_enum_entries=len(mode_map),
         bridge_error_enum_entries=len(bridge_error_map),
+        rir_sweep_params=len(RIR_SWEEP_PARAM_MAP),
+        door_sentinel_thresholds=len(DOOR_SENTINEL_THRESHOLD_MAP),
     )
     return summary, errors
 
@@ -858,6 +1080,15 @@ def main(argv: list[str] | None = None) -> int:
         type=Path,
         default=watch_pkg / "AudioBridgeService.java",
     )
+    parser.add_argument("--cpp-room-eq", type=Path, default=pc_src / "room_eq.hpp")
+    parser.add_argument(
+        "--cpp-door-sentinel", type=Path, default=pc_src / "door_sentinel.hpp"
+    )
+    parser.add_argument(
+        "--java-barometer-door-detector",
+        type=Path,
+        default=watch_pkg / "BarometerDoorDetector.java",
+    )
     args = parser.parse_args(argv)
 
     try:
@@ -870,6 +1101,9 @@ def main(argv: list[str] | None = None) -> int:
             java_bridge_error=args.java_bridge_error,
             cpp_telemetry=args.cpp_telemetry,
             java_audio_bridge_service=args.java_audio_bridge_service,
+            cpp_room_eq=args.cpp_room_eq,
+            cpp_door_sentinel=args.cpp_door_sentinel,
+            java_barometer_door_detector=args.java_barometer_door_detector,
         )
     except ValueError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
@@ -888,6 +1122,8 @@ def main(argv: list[str] | None = None) -> int:
         f"{summary.wifi_crypto_params} Wi-Fi crypto params, "
         f"{summary.wifi_packet_types} packet types across {summary.wifi_packet_direction_rules} direction rules, "
         f"{summary.mode_enum_entries} Mode + {summary.bridge_error_enum_entries} BridgeError telemetry wireCodes, "
+        f"{summary.rir_sweep_params} RIR sweep params, "
+        f"{summary.door_sentinel_thresholds} door sentinel thresholds, "
         "0 Enum.ordinal() calls."
     )
     return 0
