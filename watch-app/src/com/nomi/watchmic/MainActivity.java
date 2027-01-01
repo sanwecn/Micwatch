@@ -59,6 +59,7 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
     private boolean serviceBound = false;
     private Skin activeSkin = Skin.NOMI;
     private Mode activeMode = Mode.NONE;
+    private boolean started;
     private boolean resumed;
     private boolean restoredModeOnly;
     private Mode pendingModeAfterPermission = Mode.NONE;
@@ -174,7 +175,7 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
         public void onServiceConnected(ComponentName name, IBinder binder) {
             bridgeService = ((AudioBridgeService.LocalBinder) binder).getService();
             serviceBound = true;
-            bridgeService.setCallback(MainActivity.this);
+            bridgeService.setCallback(MainActivity.this, started);
 
             SharedPreferences prefs = getSharedPreferences(WatchStrings.PREFS_NAME, MODE_PRIVATE);
             float savedGain = WatchPolicy.parseSavedMicGain(
@@ -625,6 +626,15 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
     }
 
     @Override
+    protected void onStart() {
+        super.onStart();
+        started = true;
+        if (bridgeService != null) {
+            bridgeService.setMainUiVisible(true);
+        }
+    }
+
+    @Override
     protected void onResume() {
         super.onResume();
         resumed = true;
@@ -680,7 +690,11 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
 
     @Override
     protected void onStop() {
+        started = false;
         resumed = false;
+        if (bridgeService != null) {
+            bridgeService.setMainUiVisible(false);
+        }
         micGainDebouncer.flush();
         if (nomiFaceView != null) {
             nomiFaceView.stopAnimation();
@@ -690,6 +704,7 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
 
     @Override
     protected void onDestroy() {
+        started = false;
         micGainDebouncer.flush();
         micGainDebouncer.cancel();
         uiHandler.removeCallbacks(delayedUsbCheck);
@@ -700,6 +715,7 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
         Mode serviceMode = (bridgeService != null) ? bridgeService.getCurrentMode() : Mode.NONE;
         if (serviceBound) {
             if (bridgeService != null) {
+                bridgeService.setMainUiVisible(false);
                 bridgeService.setCallback(null);
             }
             unbindService(serviceConn);
@@ -1415,7 +1431,19 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
     @Override
     public void onDeskAlert(int kind, String label) {
         runOnUiThread(() -> {
-            if (isFinishing() || isDestroyed()) return;
+            AudioBridgeService svc = bridgeService;
+            if (isFinishing() || isDestroyed()) {
+                if (svc != null) {
+                    svc.postBackgroundDeskAlert(kind, label);
+                }
+                return;
+            }
+            if (!started && !AudioBridgeService.isStrongAlertUiVisible()) {
+                if (svc != null) {
+                    svc.postBackgroundDeskAlert(kind, label);
+                }
+                return;
+            }
             if (vibrator != null && hasVibrator) {
                 vibrator.vibrate(AudioBridgeService.alertVibration());
             }

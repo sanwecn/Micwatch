@@ -238,7 +238,7 @@ public class AudioBridgeNotificationTest {
             TestSupport.assertTrue("unrecognized kind rejected", Protocol.parseDeskAlertPayload(
                     new byte[]{1, 6, 0}, 0, 3) == null);
 
-            // 3. While bound,
+            // 3. While bound and MainActivity is visible,
             //    forward to onDeskAlert once without posting duplicate background notification/vibration
             service.notificationManager.clear();
             service.vibrator.clear();
@@ -258,7 +258,9 @@ public class AudioBridgeNotificationTest {
                 public void onMuteChanged(boolean muted) {
                     cbMuteCount.incrementAndGet();
                 }
-            });
+            }, true);
+            TestSupport.assertTrue("Foreground visibility should be true when MainActivity is visible",
+                    service.isForegroundUiVisible());
             byte[] okPayload = encodeDeskAlert(Protocol.DESK_ALERT_SUCCESS, "Tests passed");
             service.handleDeskAlertPayload(okPayload, 0, okPayload.length);
             TestSupport.assertEquals("Foreground callback should be invoked once", 1, cbAlertCount.get());
@@ -271,8 +273,12 @@ public class AudioBridgeNotificationTest {
             TestSupport.assertEquals("Foreground alert must not interrupt active mic mode",
                     Mode.USB, service.getCurrentMode());
 
-            // 4. The activity stays bound while the full-screen alert is covering it.
-            //    Replacements must use the same callback regardless of the legacy kind.
+            // 4. MainActivity is stopped while StrongAlertActivity is covering it (bound + alert visible).
+            //    Replacements must keep using the foreground callback regardless of the legacy kind.
+            AudioBridgeService.onStrongAlertStarted();
+            service.setMainUiVisible(false);
+            TestSupport.assertTrue("Foreground visibility should stay true while StrongAlertActivity is visible",
+                    service.isForegroundUiVisible());
             service.notificationManager.clear();
             service.vibrator.clear();
             cbAlertCount.set(0);
@@ -364,6 +370,82 @@ public class AudioBridgeNotificationTest {
             TestSupport.assertEquals("Legacy replacement alert must not duplicate service vibration",
                     0, service.vibrator.getVibrateCount());
 
+            // Overlapping StrongAlertActivity transitions keep visibility true until the last instance stops.
+            AudioBridgeService.onStrongAlertStarted();
+            AudioBridgeService.onStrongAlertStopped();
+            TestSupport.assertTrue("Overlapping StrongAlertActivity should remain visible after one stop",
+                    service.isForegroundUiVisible());
+
+            // 4d. Bound in background (both MainActivity and StrongAlertActivity stopped):
+            //     must fall back to high-priority system notification + double vibration instead of onDeskAlert,
+            //     while other callbacks (onMuteChanged) and active mic capture stay unaffected.
+            AudioBridgeService.onStrongAlertStopped();
+            AudioBridgeService.onStrongAlertStopped(); // extra stop must clamp at 0
+            TestSupport.assertTrue("Foreground visibility must be false when both activities are stopped",
+                    !service.isForegroundUiVisible());
+            service.notificationManager.clear();
+            service.vibrator.clear();
+            cbAlertCount.set(0);
+            cbMuteCount.set(0);
+
+            service.handleDeskAlertPayload(strongPayload, 0, strongPayload.length);
+            TestSupport.assertEquals("Bound-in-background strong alert must not invoke onDeskAlert",
+                    0, cbAlertCount.get());
+            TestSupport.assertEquals("Bound-in-background strong alert must post system notification",
+                    1, service.notificationManager.getNotifyCount());
+            TestSupport.assertEquals("Bound-in-background alert must use ALERT_NOTIF_ID",
+                    AudioBridgeService.ALERT_NOTIF_ID, service.notificationManager.getLastId());
+            Notification bgBoundNotif = service.notificationManager.getLastNotification();
+            TestSupport.assertEquals("Bound-in-background alert must use ALERT_CHANNEL_ID",
+                    AudioBridgeService.ALERT_CHANNEL_ID, bgBoundNotif.channelId);
+            TestSupport.assertEquals("Bound-in-background strong alert title",
+                    "提醒", String.valueOf(bgBoundNotif.contentTitle));
+            TestSupport.assertEquals("Bound-in-background strong alert body",
+                    "Meeting", String.valueOf(bgBoundNotif.contentText));
+            TestSupport.assertEquals("Bound-in-background strong alert must trigger double vibration",
+                    1, service.vibrator.getVibrateCount());
+            TestSupport.assertTrue("Bound-in-background strong alert vibration must be double waveform",
+                    java.util.Arrays.equals(new long[]{0, 55, 45, 55}, service.vibrator.getLastEffect().timings));
+
+            service.handleDeskAlertPayload(bgDoorPayload, 0, bgDoorPayload.length);
+            service.handleDeskAlertPayload(okPayload, 0, okPayload.length);
+            TestSupport.assertEquals("Bound-in-background door and legacy alerts must not invoke onDeskAlert",
+                    0, cbAlertCount.get());
+            TestSupport.assertEquals("Bound-in-background door and legacy alerts must post notifications",
+                    3, service.notificationManager.getNotifyCount());
+            TestSupport.assertEquals("Bound-in-background door and legacy alerts must vibrate",
+                    3, service.vibrator.getVibrateCount());
+            TestSupport.assertEquals("Bound-in-background alerts must not interrupt active mic mode",
+                    Mode.USB, service.getCurrentMode());
+
+            // Verify other callbacks still fire while bound-in-background
+            service.toggleMute();
+            drainControlExecutor(service);
+            TestSupport.assertEquals("onMuteChanged must still fire while bound in background",
+                    1, cbMuteCount.get());
+
+            // Verify direct main-thread race fallback path (postBackgroundDeskAlert)
+            service.notificationManager.clear();
+            service.vibrator.clear();
+            service.postBackgroundDeskAlert(Protocol.DESK_ALERT_DOOR, "Race fallback");
+            TestSupport.assertEquals("Direct fallback must post system notification",
+                    1, service.notificationManager.getNotifyCount());
+            TestSupport.assertEquals("Direct fallback body must match",
+                    "Race fallback", String.valueOf(service.notificationManager.getLastNotification().contentText));
+            TestSupport.assertEquals("Direct fallback must vibrate",
+                    1, service.vibrator.getVibrateCount());
+
+            // Returning MainActivity to foreground restores foreground routing; clearing callback clears visibility.
+            service.setMainUiVisible(true);
+            TestSupport.assertTrue("setMainUiVisible(true) should restore foreground visibility",
+                    service.isForegroundUiVisible());
+            service.setCallback(null);
+            TestSupport.assertTrue("setCallback(null) must clear foreground visibility",
+                    !service.isForegroundUiVisible());
+            service.setMainUiVisible(true);
+            TestSupport.assertTrue("setMainUiVisible(true) with null callback must stay false",
+                    !service.isForegroundUiVisible());
+
             // 5. Notification failure (NotificationManager.notify throws RuntimeException):
             //    exception must be isolated, vibration must still run, and active mic capture must stay alive.
             service.setCallback(null);
@@ -397,6 +479,7 @@ public class AudioBridgeNotificationTest {
             TestSupport.assertEquals("Destroying service must not vibrate",
                     0, service.vibrator.getVibrateCount());
         } finally {
+            AudioBridgeService.resetStrongAlertVisibilityForTest();
             shutdownService(service);
         }
         System.out.println("PASS testAlertChannelAndBackgroundDeskAlertFallback");

@@ -32,6 +32,7 @@ public final class StrongAlertActivity extends Activity {
     private View animation;
     private TextView detail;
     private long startedAt;
+    private boolean alertUiVisibleReported = false;
 
     @Override
     @SuppressWarnings("deprecation") // API 26 predates manifest turnScreenOn/showWhenLocked.
@@ -125,7 +126,20 @@ public final class StrongAlertActivity extends Activity {
     }
 
     @Override
+    protected void onStart() {
+        super.onStart();
+        if (!alertUiVisibleReported) {
+            alertUiVisibleReported = true;
+            AudioBridgeService.onStrongAlertStarted();
+        }
+    }
+
+    @Override
     protected void onStop() {
+        if (alertUiVisibleReported) {
+            alertUiVisibleReported = false;
+            AudioBridgeService.onStrongAlertStopped();
+        }
         dismiss();
         super.onStop();
     }

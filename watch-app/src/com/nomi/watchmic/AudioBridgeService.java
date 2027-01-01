@@ -183,6 +183,8 @@ public class AudioBridgeService extends Service {
 
     private final IBinder binder = new LocalBinder();
     private volatile BridgeCallback callback;
+    private volatile boolean mainUiVisible = false;
+    private static final AtomicInteger strongAlertVisibleCount = new AtomicInteger(0);
 
     private volatile Mode currentMode = Mode.NONE;
     private volatile boolean muted = false;
@@ -611,7 +613,41 @@ public class AudioBridgeService extends Service {
     }
 
     public void setCallback(BridgeCallback cb) {
-        this.callback = cb;
+        setCallback(cb, cb != null);
+    }
+
+    public void setCallback(BridgeCallback cb, boolean mainUiVisible) {
+        if (cb == null) {
+            this.callback = null;
+            this.mainUiVisible = false;
+        } else {
+            this.mainUiVisible = mainUiVisible;
+            this.callback = cb;
+        }
+    }
+
+    public void setMainUiVisible(boolean visible) {
+        this.mainUiVisible = visible && this.callback != null;
+    }
+
+    public static void onStrongAlertStarted() {
+        strongAlertVisibleCount.incrementAndGet();
+    }
+
+    public static void onStrongAlertStopped() {
+        strongAlertVisibleCount.updateAndGet(c -> c > 0 ? c - 1 : 0);
+    }
+
+    static void resetStrongAlertVisibilityForTest() {
+        strongAlertVisibleCount.set(0);
+    }
+
+    public static boolean isStrongAlertUiVisible() {
+        return strongAlertVisibleCount.get() > 0;
+    }
+
+    public boolean isForegroundUiVisible() {
+        return mainUiVisible || isStrongAlertUiVisible();
     }
 
     public Mode getCurrentMode() {
@@ -4910,16 +4946,16 @@ public class AudioBridgeService extends Service {
         Protocol.DeskAlertPayload alert = Protocol.parseDeskAlertPayload(data, offset, len);
         if (alert == null) return;
         BridgeCallback cb = callback;
-        // MainActivity stays bound while the alert covers it. Route the next
-        // message to the same window even if it came from a legacy client.
-        if (cb != null) {
+        // Route to the full-screen alert window only when either MainActivity
+        // or StrongAlertActivity is visible; otherwise fall back to a system notification.
+        if (cb != null && isForegroundUiVisible()) {
             cb.onDeskAlert(alert.kind, alert.label);
             return;
         }
         postBackgroundDeskAlert(alert.kind, alert.label);
     }
 
-    private void postBackgroundDeskAlert(int kind, String label) {
+    void postBackgroundDeskAlert(int kind, String label) {
         if (destroying.get()) return;
         String title = WatchStrings.deskAlertNotifTitle(kind);
         String body = (label != null) ? label.trim() : "";
