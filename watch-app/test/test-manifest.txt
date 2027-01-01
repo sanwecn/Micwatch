@@ -12,6 +12,7 @@ src/com/nomi/watchmic/BridgeError.java
 src/com/nomi/watchmic/WatchPolicy.java
 src/com/nomi/watchmic/MicGainDebouncer.java
 src/com/nomi/watchmic/WifiPairingVerifier.java
+src/com/nomi/watchmic/WifiPairingCoordinator.java
 src/com/nomi/watchmic/WifiCrypto.java
 src/com/nomi/watchmic/WifiKeyStore.java
 src/com/nomi/watchmic/PresenceLightDetector.java

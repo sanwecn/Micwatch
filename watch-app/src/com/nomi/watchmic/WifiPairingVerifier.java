@@ -28,6 +28,16 @@ final class WifiPairingVerifier {
         void onVerificationTimedOut(long attemptId);
     }
 
+    static final class CancelResult {
+        final long canceledAttemptId;
+        final boolean wasVerifying;
+
+        CancelResult(long canceledAttemptId, boolean wasVerifying) {
+            this.canceledAttemptId = canceledAttemptId;
+            this.wasVerifying = wasVerifying;
+        }
+    }
+
     private final Scheduler scheduler;
     private final TimeoutListener timeoutListener;
     private final long timeoutMs;
@@ -59,8 +69,16 @@ final class WifiPairingVerifier {
         return state == State.VERIFYING;
     }
 
+    long getCurrentAttemptId() {
+        return state != State.IDLE ? currentAttemptId : 0L;
+    }
+
     boolean isCurrentAttempt(long attemptId) {
         return attemptId > 0L && attemptId == currentAttemptId && state != State.IDLE;
+    }
+
+    boolean isVerifyingAttempt(long attemptId) {
+        return attemptId > 0L && attemptId == currentAttemptId && state == State.VERIFYING;
     }
 
     Mode getTargetMode() {
@@ -99,11 +117,12 @@ final class WifiPairingVerifier {
         clearTimeoutLocked();
         state = State.IDLE;
         targetMode = Mode.NONE;
+        currentAttemptId++;
         return true;
     }
 
-    Mode onHandshakeConfirmed() {
-        if (state != State.VERIFYING) {
+    Mode onHandshakeConfirmed(long attemptId) {
+        if (!isVerifyingAttempt(attemptId)) {
             return Mode.NONE;
         }
         clearTimeoutLocked();
@@ -114,8 +133,19 @@ final class WifiPairingVerifier {
         return confirmed;
     }
 
-    boolean onKeyMismatch() {
-        if (state != State.VERIFYING) {
+    boolean onCommitFailed(long attemptId) {
+        if (!isVerifyingAttempt(attemptId)) {
+            return false;
+        }
+        clearTimeoutLocked();
+        state = State.IDLE;
+        targetMode = Mode.NONE;
+        currentAttemptId++;
+        return true;
+    }
+
+    boolean onKeyMismatch(long attemptId) {
+        if (!isVerifyingAttempt(attemptId)) {
             return false;
         }
         clearTimeoutLocked();
@@ -128,15 +158,25 @@ final class WifiPairingVerifier {
     /**
      * Cancels any active derivation or handshake verification attempt and invalidates its attemptId.
      *
-     * @return true if the verifier was in VERIFYING state (so caller should stop the tentative Wi-Fi bridge)
+     * @return the canceled attemptId (0 if idle) and whether the verifier was in VERIFYING state
      */
-    boolean cancel() {
+    CancelResult cancelWithResult() {
+        long canceledId = (state != State.IDLE) ? currentAttemptId : 0L;
         boolean wasVerifying = (state == State.VERIFYING);
         clearTimeoutLocked();
         state = State.IDLE;
         targetMode = Mode.NONE;
         currentAttemptId++;
-        return wasVerifying;
+        return new CancelResult(canceledId, wasVerifying);
+    }
+
+    /**
+     * Cancels any active derivation or handshake verification attempt and invalidates its attemptId.
+     *
+     * @return true if the verifier was in VERIFYING state (so caller should stop the tentative Wi-Fi bridge)
+     */
+    boolean cancel() {
+        return cancelWithResult().wasVerifying;
     }
 
     private void handleTimeout(long expectedAttemptId) {

@@ -3102,13 +3102,6 @@ private:
         return fp;
     }
 
-    void applyWifiPskWithPersistence(const std::array<uint8_t, WIFI_CRYPTO_KEY_LEN>& psk, bool notifyState) {
-        (void)persistAndApplyWifiPsk(psk, /*clearKeySyncPending=*/true);
-        if (notifyState) {
-            notifyStateChanged();
-        }
-    }
-
     bool runSetWifiPairingCodeOnWorker(SensitiveString& secretCode) {
         SensitiveKey derived;
         const bool derivedOk = derivePskFromPairingCode(secretCode.value, derived.bytes);
@@ -3158,7 +3151,7 @@ private:
             const bool persisted = persistConfirmedWifiKeyIfGenerationMatches(
                 wifiKeyPersistMtx_, wifiCryptoMtx_, wifiPskReady_, wifiPskPendingConfirmation_, wifiPskGeneration_,
                 expectedGen, keyCopy->bytes,
-                [this](const std::array<uint8_t, WIFI_CRYPTO_KEY_LEN>& psk) { saveWifiPskDpapi(getConfigDir(), psk); });
+                [](const std::array<uint8_t, WIFI_CRYPTO_KEY_LEN>& psk) { saveWifiPskDpapi(getConfigDir(), psk); });
             keyCopy->zeroNow();
             if (persisted) {
                 diag_.record(DiagSeverity::Info, L"WIFI", L"WIFI_PAIRING_CONFIRMED", L"Pending Wi-Fi PSK persisted");

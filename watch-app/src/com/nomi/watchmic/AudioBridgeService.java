@@ -159,8 +159,10 @@ public class AudioBridgeService extends Service {
         default void onBridgeErrorCleared() {}
         default void onSessionStopped(Mode stoppedMode) {}
         default void onWifiPairingChanged(boolean paired, String keyIdHex) {}
+        default void onWifiPairingHandshakeConfirmed(long attemptId) {}
         default void onWifiDuplexChanged(boolean duplexActive) {}
         default void onWifiKeyMismatchHint(boolean active) {}
+        default void onWifiPairingKeyMismatch(long attemptId) {}
         default void onSpeakerVolumeChanged(float volume01) {}
         default void onDeskAlert(int kind, String label) {}
         default void onRoomCalibrationChanged(boolean active, float progress01) {}
@@ -346,7 +348,9 @@ public class AudioBridgeService extends Service {
     private WifiKeyStore wifiKeyStore;
     // Immutable byte[] snapshot once published so concurrent readers never observe zeroized bytes
     private volatile byte[] wifiPsk;
-    private volatile boolean wifiPskPendingConfirmation = false;
+    private volatile byte[] pendingWifiPsk;
+    private volatile long pendingWifiPairingAttemptId = 0L;
+    private long latestWifiPairingAttemptId = 0L;
     private final AtomicBoolean wifiPskReady = new AtomicBoolean(true);
     private volatile CountDownLatch wifiPskLoadLatch;
     private final AtomicLong wifiPskMutationEpoch = new AtomicLong(0L);
@@ -620,8 +624,16 @@ public class AudioBridgeService extends Service {
         return localWifiIp;
     }
 
+    private byte[] getActiveWifiPsk() {
+        byte[] pending = pendingWifiPsk;
+        if (pending != null && pending.length == Protocol.WIFI_CRYPTO_KEY_LEN && pendingWifiPairingAttemptId > 0L) {
+            return pending;
+        }
+        return wifiPsk;
+    }
+
     public boolean hasWifiPsk() {
-        byte[] psk = wifiPsk;
+        byte[] psk = getActiveWifiPsk();
         return psk != null && psk.length == Protocol.WIFI_CRYPTO_KEY_LEN;
     }
 
@@ -630,15 +642,24 @@ public class AudioBridgeService extends Service {
     }
 
     public boolean hasPendingWifiPsk() {
-        return hasWifiPsk() && wifiPskPendingConfirmation;
+        byte[] pending = pendingWifiPsk;
+        return pending != null && pending.length == Protocol.WIFI_CRYPTO_KEY_LEN && pendingWifiPairingAttemptId > 0L;
+    }
+
+    public long getPendingWifiPairingAttemptId() {
+        return hasPendingWifiPsk() ? pendingWifiPairingAttemptId : 0L;
     }
 
     public boolean isWifiPaired() {
-        return hasWifiPsk() && !wifiPskPendingConfirmation;
+        byte[] psk = wifiPsk;
+        return psk != null && psk.length == Protocol.WIFI_CRYPTO_KEY_LEN;
     }
 
     public String getWifiKeyIdHex() {
-        return isWifiPaired() ? WifiCrypto.keyFingerprint(wifiPsk) : "";
+        byte[] psk = wifiPsk;
+        return (psk != null && psk.length == Protocol.WIFI_CRYPTO_KEY_LEN)
+                ? WifiCrypto.keyFingerprint(psk)
+                : "";
     }
 
     WifiKeyStore createWifiKeyStore() {
@@ -702,7 +723,6 @@ public class AudioBridgeService extends Service {
                 if (wifiPskMutationEpoch.get() == loadEpoch) {
                     if (savedPsk != null && savedPsk.length == Protocol.WIFI_CRYPTO_KEY_LEN) {
                         wifiPsk = savedPsk;
-                        wifiPskPendingConfirmation = false;
                         pairedNow = true;
                         keyIdNow = WifiCrypto.keyFingerprint(savedPsk);
                     } else {
@@ -710,7 +730,6 @@ public class AudioBridgeService extends Service {
                             Arrays.fill(savedPsk, (byte) 0);
                         }
                         wifiPsk = null;
-                        wifiPskPendingConfirmation = false;
                         pairedNow = false;
                         keyIdNow = "";
                     }
@@ -771,7 +790,8 @@ public class AudioBridgeService extends Service {
         synchronized (wifiCryptoLock) {
             mutationEpoch = wifiPskMutationEpoch.incrementAndGet();
             wifiPsk = copy;
-            wifiPskPendingConfirmation = false;
+            pendingWifiPsk = null;
+            pendingWifiPairingAttemptId = 0L;
             wifiPskReady.set(true);
             latchToOpen = wifiPskLoadLatch;
         }
@@ -821,14 +841,18 @@ public class AudioBridgeService extends Service {
     }
 
     /**
-     * Loads a derived Wi-Fi PSK into memory transiently without writing to WifiKeyStore
-     * or marking isWifiPaired() true until handshake confirmation via commitPendingWifiPsk().
+     * Loads a derived Wi-Fi PSK into memory transiently for the specified pairing attemptId
+     * without writing to WifiKeyStore or overwriting any previously confirmed pairing key
+     * until handshake confirmation succeeds via commitPendingWifiPsk(attemptId).
      */
-    public boolean setPendingWifiPairingCode(String pairingCode) {
+    public boolean setPendingWifiPairingCode(long attemptId, String pairingCode) {
+        if (attemptId <= 0L) {
+            return false;
+        }
         try {
             byte[] derived = WifiCrypto.derivePskFromPairingCode(pairingCode);
             try {
-                return setPendingWifiPsk(derived);
+                return setPendingWifiPsk(attemptId, derived);
             } finally {
                 Arrays.fill(derived, (byte) 0);
             }
@@ -837,16 +861,20 @@ public class AudioBridgeService extends Service {
         }
     }
 
-    boolean setPendingWifiPsk(byte[] psk) {
-        if (psk == null || psk.length != Protocol.WIFI_CRYPTO_KEY_LEN) {
+    public boolean setPendingWifiPsk(long attemptId, byte[] psk) {
+        if (attemptId <= 0L || psk == null || psk.length != Protocol.WIFI_CRYPTO_KEY_LEN) {
             return false;
         }
         final byte[] copy = Arrays.copyOf(psk, Protocol.WIFI_CRYPTO_KEY_LEN);
         final CountDownLatch latchToOpen;
         synchronized (wifiCryptoLock) {
-            wifiPskMutationEpoch.incrementAndGet();
-            wifiPsk = copy;
-            wifiPskPendingConfirmation = true;
+            if (attemptId <= latestWifiPairingAttemptId) {
+                Arrays.fill(copy, (byte) 0);
+                return false;
+            }
+            latestWifiPairingAttemptId = attemptId;
+            pendingWifiPsk = copy;
+            pendingWifiPairingAttemptId = attemptId;
             wifiPskReady.set(true);
             latchToOpen = wifiPskLoadLatch;
         }
@@ -867,18 +895,26 @@ public class AudioBridgeService extends Service {
     }
 
     /**
-     * Commits the active transient Wi-Fi PSK after encrypted handshake confirmation:
-     * marks the device paired, persists to WifiKeyStore off-thread, and notifies callbacks.
+     * Commits the active transient Wi-Fi PSK for the specified attemptId after encrypted
+     * handshake confirmation: promotes it to the confirmed key, persists to WifiKeyStore
+     * off-thread, and notifies callbacks. Returns false if attemptId does not match.
      */
-    public boolean commitPendingWifiPsk() {
+    public boolean commitPendingWifiPsk(long attemptId) {
+        if (attemptId <= 0L) {
+            return false;
+        }
         final byte[] pskToSave;
         final long mutationEpoch;
         final String fp;
         synchronized (wifiCryptoLock) {
-            if (!wifiPskPendingConfirmation || wifiPsk == null || wifiPsk.length != Protocol.WIFI_CRYPTO_KEY_LEN) {
+            if (pendingWifiPairingAttemptId != attemptId
+                    || pendingWifiPsk == null
+                    || pendingWifiPsk.length != Protocol.WIFI_CRYPTO_KEY_LEN) {
                 return false;
             }
-            wifiPskPendingConfirmation = false;
+            wifiPsk = pendingWifiPsk;
+            pendingWifiPsk = null;
+            pendingWifiPairingAttemptId = 0L;
             mutationEpoch = wifiPskMutationEpoch.incrementAndGet();
             pskToSave = Arrays.copyOf(wifiPsk, Protocol.WIFI_CRYPTO_KEY_LEN);
             fp = WifiCrypto.keyFingerprint(wifiPsk);
@@ -905,24 +941,27 @@ public class AudioBridgeService extends Service {
             Arrays.fill(pskToSave, (byte) 0);
         }
         notifyWifiPairingChanged(true, fp);
-        Log.i(TAG, "Pending Wi-Fi PSK confirmed and persisted (fp=" + fp + ")");
+        Log.i(TAG, "Pending Wi-Fi PSK confirmed and persisted (attempt=" + attemptId + ", fp=" + fp + ")");
         return true;
     }
 
     /**
-     * Clears any unconfirmed transient Wi-Fi PSK from memory without touching WifiKeyStore
-     * or disturbing an already-confirmed paired key.
+     * Clears the transient Wi-Fi PSK belonging to attemptId without touching WifiKeyStore,
+     * any newer pairing attempt, or any previously confirmed paired key.
      */
-    public void clearPendingWifiPsk() {
-        final byte[] oldPending;
+    public void clearPendingWifiPsk(long attemptId) {
+        if (attemptId <= 0L) {
+            return;
+        }
         synchronized (wifiCryptoLock) {
-            if (!wifiPskPendingConfirmation) {
+            if (attemptId > latestWifiPairingAttemptId) {
+                latestWifiPairingAttemptId = attemptId;
+            }
+            if (pendingWifiPairingAttemptId != attemptId) {
                 return;
             }
-            wifiPskMutationEpoch.incrementAndGet();
-            oldPending = wifiPsk;
-            wifiPsk = null;
-            wifiPskPendingConfirmation = false;
+            pendingWifiPsk = null;
+            pendingWifiPairingAttemptId = 0L;
             resetWifiCryptoSession(true);
         }
         resetWifiHmacMismatch();
@@ -935,9 +974,6 @@ public class AudioBridgeService extends Service {
         if (hadPeer) {
             wakeWifiDiscoverySocket();
         }
-        if (oldPending != null) {
-            Arrays.fill(oldPending, (byte) 0);
-        }
     }
 
     public void clearWifiPsk() {
@@ -946,7 +982,8 @@ public class AudioBridgeService extends Service {
         synchronized (wifiCryptoLock) {
             clearEpoch = wifiPskMutationEpoch.incrementAndGet();
             wifiPsk = null;
-            wifiPskPendingConfirmation = false;
+            pendingWifiPsk = null;
+            pendingWifiPairingAttemptId = 0L;
             // Revoke the live session immediately, even when storage is busy.
             resetWifiCryptoSession(true);
             wifiPskReady.set(true);
@@ -3266,8 +3303,21 @@ public class AudioBridgeService extends Service {
                         // Peer-IP locked while connected: reject discovery packets from other hosts
                         continue;
                     }
-                    byte[] psk = wifiPsk;
-                    byte[] watchNonce = wifiWatchNonce;
+                    final byte[] psk;
+                    final long pskAttemptId;
+                    final byte[] watchNonce;
+                    synchronized (wifiCryptoLock) {
+                        if (pendingWifiPsk != null
+                                && pendingWifiPsk.length == Protocol.WIFI_CRYPTO_KEY_LEN
+                                && pendingWifiPairingAttemptId > 0L) {
+                            psk = pendingWifiPsk;
+                            pskAttemptId = pendingWifiPairingAttemptId;
+                        } else {
+                            psk = wifiPsk;
+                            pskAttemptId = 0L;
+                        }
+                        watchNonce = wifiWatchNonce;
+                    }
                     if (psk == null || watchNonce == null) {
                         continue;
                     }
@@ -3279,6 +3329,9 @@ public class AudioBridgeService extends Service {
                                 Log.w(TAG, "Repeated Wi-Fi discovery HMAC mismatch from " + sourceIp
                                         + " (non-blocking diagnostic hint)");
                                 notifyWifiKeyMismatchHint(true);
+                                if (pskAttemptId > 0L) {
+                                    notifyWifiPairingKeyMismatch(pskAttemptId);
+                                }
                             }
                         }
                         continue;
@@ -3301,8 +3354,22 @@ public class AudioBridgeService extends Service {
                         } catch (Exception ignored) {}
                         continue;
                     }
+                    long confirmedPairingAttemptId = 0L;
                     synchronized (wifiCryptoLock) {
-                        if (psk != wifiPsk || watchNonce != wifiWatchNonce) continue;
+                        byte[] activePsk;
+                        long activeAttemptId;
+                        if (pendingWifiPsk != null
+                                && pendingWifiPsk.length == Protocol.WIFI_CRYPTO_KEY_LEN
+                                && pendingWifiPairingAttemptId > 0L) {
+                            activePsk = pendingWifiPsk;
+                            activeAttemptId = pendingWifiPairingAttemptId;
+                        } else {
+                            activePsk = wifiPsk;
+                            activeAttemptId = 0L;
+                        }
+                        if (psk != activePsk || pskAttemptId != activeAttemptId || watchNonce != wifiWatchNonce) {
+                            continue;
+                        }
                         boolean sameSession = wifiCryptoSession != null
                                 && !wifiCryptoSession.isClosed()
                                 && wifiActivePcNonce != null
@@ -3317,8 +3384,14 @@ public class AudioBridgeService extends Service {
                                 prev.close();
                             }
                         }
+                        if (pskAttemptId > 0L) {
+                            confirmedPairingAttemptId = pskAttemptId;
+                        }
                     }
                     onWifiPeerSeen(rx.getAddress(), hs.uplinkPort, gen);
+                    if (confirmedPairingAttemptId > 0L && isSessionActive(gen)) {
+                        notifyWifiPairingHandshakeConfirmed(confirmedPairingAttemptId);
+                    }
                 }
             } catch (SocketTimeoutException ignored) {
             } catch (IOException e) {
@@ -3330,7 +3403,7 @@ public class AudioBridgeService extends Service {
     void sendDiscoveryBroadcast() {
         DatagramSocket sock = udpDiscoverySocket;
         if (sock == null) return;
-        byte[] psk = wifiPsk;
+        byte[] psk = getActiveWifiPsk();
         byte[] watchNonce = wifiWatchNonce;
         if (psk == null || psk.length != Protocol.WIFI_CRYPTO_KEY_LEN
                 || watchNonce == null || watchNonce.length != Protocol.WIFI_CRYPTO_HS_NONCE_LEN) {
@@ -4260,11 +4333,25 @@ public class AudioBridgeService extends Service {
         }
     }
 
+    private void notifyWifiPairingHandshakeConfirmed(long attemptId) {
+        BridgeCallback cb = callback;
+        if (cb != null) {
+            cb.onWifiPairingHandshakeConfirmed(attemptId);
+        }
+    }
+
     private void notifyWifiKeyMismatchHint(boolean active) {
         this.wifiKeyMismatchHintActive = active;
         BridgeCallback cb = callback;
         if (cb != null) {
             cb.onWifiKeyMismatchHint(active);
+        }
+    }
+
+    private void notifyWifiPairingKeyMismatch(long attemptId) {
+        BridgeCallback cb = callback;
+        if (cb != null) {
+            cb.onWifiPairingKeyMismatch(attemptId);
         }
     }
 
