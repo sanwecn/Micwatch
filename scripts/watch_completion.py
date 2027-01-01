@@ -172,7 +172,7 @@ def format_message(
     env: Mapping[str, str] | None = None,
     config_path: Path | None = None,
 ) -> str:
-    """Build the watch alert text without ever reading conversation content."""
+    """Build the watch alert text without forwarding conversation content."""
     custom = sanitize_message(message)
     if custom:
         return custom
@@ -270,11 +270,128 @@ def detect_companion_path(executable: str | None, script_path: Path) -> Path:
     return candidates[0]
 
 
-def _quote_cmd_arg(value: str, always_quote: bool = False) -> str:
-    escaped = value.replace('"', '\\"')
-    if always_quote or any(ch.isspace() for ch in value) or '"' in value:
-        return f'"{escaped}"'
-    return escaped
+def _validate_cmdline_arg(
+    value: str,
+    label: str,
+    *,
+    allow_quotes: bool = True,
+    allow_leading_hyphen: bool = True,
+) -> None:
+    if not value:
+        raise ValueError(f"{label} must not be empty.")
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value):
+        raise ValueError(f"{label} contains unsupported control characters.")
+    if not allow_quotes and '"' in value:
+        raise ValueError(
+            f"{label} cannot contain double quotes in a Windows command line."
+        )
+    if not allow_leading_hyphen and value.startswith("-"):
+        raise ValueError(f"{label} cannot start with '-' as a positional argument.")
+
+
+def _quote_windows_argv0(value: str) -> str:
+    """Quote argv[0] for Windows CommandLineToArgvW (backslashes are not escapes)."""
+    _validate_cmdline_arg(value, "Python executable path", allow_quotes=False)
+    if any(ch in value for ch in (" ", "\t")):
+        return f'"{value}"'
+    return value
+
+
+def _quote_windows_arg(value: str, always_quote: bool = False) -> str:
+    """Quote an argument for Windows CommandLineToArgvW / MSVCRT parsing."""
+    need_quote = (
+        always_quote or not value or any(ch in value for ch in (" ", "\t", '"'))
+    )
+    if not need_quote:
+        return value
+    out = ['"']
+    backslashes = 0
+    for ch in value:
+        if ch == "\\":
+            backslashes += 1
+        elif ch == '"':
+            out.append("\\" * (backslashes * 2 + 1))
+            out.append('"')
+            backslashes = 0
+        else:
+            if backslashes:
+                out.append("\\" * backslashes)
+                backslashes = 0
+            out.append(ch)
+    if backslashes:
+        out.append("\\" * (backslashes * 2))
+    out.append('"')
+    return "".join(out)
+
+
+def parse_windows_cmdline(cmdline: str) -> list[str]:
+    """Parse a Windows command line following Win32 CommandLineToArgvW rules."""
+    length = len(cmdline)
+    i = 0
+    while i < length and cmdline[i] in (" ", "\t"):
+        i += 1
+    if i >= length:
+        return []
+
+    # argv[0]: quotes delimit the executable name; backslashes are literal.
+    argv: list[str] = []
+    if cmdline[i] == '"':
+        i += 1
+        start = i
+        while i < length and cmdline[i] != '"':
+            i += 1
+        argv.append(cmdline[start:i])
+        if i < length and cmdline[i] == '"':
+            i += 1
+    else:
+        start = i
+        while i < length and cmdline[i] not in (" ", "\t"):
+            i += 1
+        argv.append(cmdline[start:i])
+
+    # argv[1..N]: MSVCRT / CommandLineToArgvW backslash-quote escaping rules.
+    while i < length:
+        while i < length and cmdline[i] in (" ", "\t"):
+            i += 1
+        if i >= length:
+            break
+        arg: list[str] = []
+        in_quotes = False
+        while i < length:
+            ch = cmdline[i]
+            if not in_quotes and ch in (" ", "\t"):
+                break
+            if ch == "\\":
+                backslashes = 0
+                while i < length and cmdline[i] == "\\":
+                    backslashes += 1
+                    i += 1
+                if i < length and cmdline[i] == '"':
+                    arg.append("\\" * (backslashes // 2))
+                    if backslashes % 2 == 1:
+                        arg.append('"')
+                        i += 1
+                    else:
+                        if in_quotes and i + 1 < length and cmdline[i + 1] == '"':
+                            arg.append('"')
+                            i += 2
+                        else:
+                            in_quotes = not in_quotes
+                            i += 1
+                else:
+                    arg.append("\\" * backslashes)
+            elif ch == '"':
+                if in_quotes and i + 1 < length and cmdline[i + 1] == '"':
+                    arg.append('"')
+                    i += 2
+                else:
+                    in_quotes = not in_quotes
+                    i += 1
+            else:
+                arg.append(ch)
+                i += 1
+        argv.append("".join(arg))
+    return argv
 
 
 def build_hook_config(
@@ -286,24 +403,73 @@ def build_hook_config(
     message: str | None = None,
 ) -> dict:
     """Build a ready-to-paste Stop hook JSON snippet for Codex or Antigravity."""
+    if app not in SUPPORTED_APPS:
+        supported = ", ".join(SUPPORTED_APPS)
+        raise ValueError(f"Unsupported app {app!r}. Expected one of: {supported}")
+
     py_path = sys.executable if python_exe is None else python_exe
-    hook_script = (
-        Path(__file__).resolve() if script_path is None else script_path.resolve()
+    if script_path is None:
+        hook_script = str(Path(__file__).resolve())
+    elif WINDOWS_DRIVE_RE.match(str(script_path)):
+        hook_script = str(script_path)
+    else:
+        hook_script = str(script_path.resolve())
+    companion_str = str(companion)
+
+    _validate_cmdline_arg(py_path, "Python executable path", allow_quotes=False)
+    _validate_cmdline_arg(hook_script, "Hook script path", allow_leading_hyphen=False)
+    _validate_cmdline_arg(
+        companion_str, "Companion executable path", allow_leading_hyphen=False
     )
+
+    expected_argv = [py_path, "-I", "-B", hook_script, app, companion_str]
     parts = [
-        _quote_cmd_arg(py_path),
+        _quote_windows_argv0(py_path),
         "-I",
         "-B",
-        _quote_cmd_arg(str(hook_script), always_quote=True),
+        _quote_windows_arg(hook_script, always_quote=True),
         app,
-        _quote_cmd_arg(str(companion), always_quote=True),
+        _quote_windows_arg(companion_str, always_quote=True),
     ]
     parsed_lang = parse_language(lang)
     if parsed_lang in ("zh", "en"):
+        expected_argv.extend(["--lang", parsed_lang])
         parts.extend(["--lang", parsed_lang])
+
     cleaned_message = sanitize_message(message)
     if cleaned_message:
-        parts.extend(["--message", _quote_cmd_arg(cleaned_message, always_quote=True)])
+        _validate_cmdline_arg(cleaned_message, "Custom --message")
+        msg_arg = f"--message={cleaned_message}"
+        expected_argv.append(msg_arg)
+        parts.append(_quote_windows_arg(msg_arg, always_quote=True))
+
+    command = " ".join(parts)
+
+    # Round-trip verify with Windows CommandLineToArgvW rules and build_parser().
+    parsed_argv = parse_windows_cmdline(command)
+    if parsed_argv != expected_argv:
+        raise ValueError(
+            "Generated hook command failed Windows argv round-trip verification."
+        )
+    hook_args = parsed_argv[4:]
+    if _is_utility_invocation(hook_args):
+        raise ValueError("Generated hook command triggered utility mode unexpectedly.")
+    try:
+        with contextlib.redirect_stderr(io.StringIO()):
+            parsed = build_parser().parse_args(hook_args)
+    except SystemExit as exc:
+        raise ValueError(
+            "Generated hook command failed CLI parser round-trip verification."
+        ) from exc
+    expected_lang = parsed_lang if parsed_lang in ("zh", "en") else "auto"
+    expected_msg = cleaned_message if cleaned_message else None
+    if (
+        parsed.app != app
+        or parsed.executable != companion_str
+        or parsed.lang != expected_lang
+        or parsed.message != expected_msg
+    ):
+        raise ValueError("Generated hook command did not preserve hook arguments.")
 
     return {
         "hooks": {
@@ -312,7 +478,7 @@ def build_hook_config(
                     "hooks": [
                         {
                             "type": "command",
-                            "command": " ".join(parts),
+                            "command": command,
                             "timeout": 5,
                         }
                     ]
@@ -333,7 +499,7 @@ def run_check(
     stdout=None,
     stderr=None,
 ) -> int:
-    """Validate hook configuration and optionally send a live test alert."""
+    """Validate hook configuration and optionally write a test alert to the companion pipe."""
     out = sys.stdout if stdout is None else stdout
     err = sys.stderr if stderr is None else stderr
 
@@ -385,12 +551,15 @@ def run_check(
         suffix = f" ({detail})" if detail else ""
         print(
             f"Test alert failed with exit code {sent.returncode}. "
-            f"Ensure NomiWatchMic.exe is running and the watch is connected.{suffix}",
+            f"Ensure NomiWatchMic.exe is running and accepting alert pipe requests.{suffix}",
             file=err,
         )
         return sent.returncode if sent.returncode > 0 else 1
 
-    print("test_alert: sent", file=out)
+    print(
+        "test_alert: written_to_companion_pipe (companion pipe accepted; watch online/receipt not verified)",
+        file=out,
+    )
     return 0
 
 
@@ -428,7 +597,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--send-test",
         action="store_true",
-        help="Send a live test alert via NomiWatchMic.exe --alert (implies --check).",
+        help="Write a test alert to the running NomiWatchMic.exe pipe (implies --check; exit 0 only confirms pipe write, not watch delivery).",
     )
     parser.add_argument(
         "--print-config",
@@ -469,13 +638,17 @@ def main(
                 )
                 return 1
             companion = detect_companion_path(args.executable, resolved_script)
-            snippet = build_hook_config(
-                args.app,
-                companion,
-                script_path=resolved_script,
-                lang=args.lang,
-                message=args.message,
-            )
+            try:
+                snippet = build_hook_config(
+                    args.app,
+                    companion,
+                    script_path=resolved_script,
+                    lang=args.lang,
+                    message=args.message,
+                )
+            except ValueError as exc:
+                print(f"Cannot build hook config: {exc}", file=err)
+                return 1
             print(json.dumps(snippet, indent=2, ensure_ascii=False), file=out)
             return 0
 

@@ -301,7 +301,7 @@ class CompletionTest(unittest.TestCase):
             [str(self.exe), "--alert", "strong", "Codex 任务完成"],
         )
 
-        # --send-test succeeds when companion exits 0
+        # --send-test succeeds when companion exits 0 (pipe write only)
         run.reset_mock()
         run.return_value.returncode = 0
         run.return_value.stderr = ""
@@ -321,41 +321,219 @@ class CompletionTest(unittest.TestCase):
         )
         self.assertEqual(rc, 0)
         self.assertEqual(stderr.getvalue(), "")
-        self.assertIn("test_alert: sent", stdout.getvalue())
+        self.assertIn("test_alert: written_to_companion_pipe", stdout.getvalue())
+        self.assertIn("watch online/receipt not verified", stdout.getvalue())
         self.assertEqual(
             run.call_args.args[0], [str(self.exe), "--alert", "strong", "Ready now"]
         )
 
-    def test_print_config_generates_valid_json_for_codex_and_antigravity(self):
-        script = self.state / "hooks" / "watch_completion.py"
-        script.parent.mkdir(parents=True)
-        script.write_text("", encoding="utf-8")
-        self.exe.write_bytes(b"MZ")
+    def _win32_command_line_to_argv(self, command: str) -> list[str]:
+        """Parse a command string with real Win32 CommandLineToArgvW when on Windows."""
+        import ctypes
+
+        shell32 = ctypes.windll.shell32
+        kernel32 = ctypes.windll.kernel32
+        shell32.CommandLineToArgvW.argtypes = [
+            ctypes.c_wchar_p,
+            ctypes.POINTER(ctypes.c_int),
+        ]
+        shell32.CommandLineToArgvW.restype = ctypes.POINTER(ctypes.c_wchar_p)
+        kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+        kernel32.LocalFree.restype = ctypes.c_void_p
+
+        argc = ctypes.c_int(0)
+        argv_ptr = shell32.CommandLineToArgvW(command, ctypes.byref(argc))
+        self.assertTrue(argv_ptr, "CommandLineToArgvW returned NULL")
+        try:
+            return [argv_ptr[i] for i in range(argc.value)]
+        finally:
+            kernel32.LocalFree(argv_ptr)
+
+    def _echo_command_args(self, command: str) -> list[str]:
+        """Round-trip a generated command via host parsing and a side-effect-free echo."""
+        parsed_argv = watch_completion.parse_windows_cmdline(command)
+        if sys.platform == "win32":
+            win32_argv = self._win32_command_line_to_argv(command)
+            self.assertEqual(parsed_argv, win32_argv)
+            proc = subprocess.run(
+                command,
+                shell=False,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+        else:
+            proc = subprocess.run(
+                parsed_argv,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        echoed = json.loads(proc.stdout)
+        self.assertEqual(echoed, parsed_argv[4:])
+        return echoed
+
+    def test_print_config_roundtrip_echo_for_special_messages(self):
+        echo_script = self.state / "hooks dir" / "echo_args.py"
+        echo_script.parent.mkdir(parents=True)
+        echo_script.write_text(
+            "import json, sys\nprint(json.dumps(sys.argv[1:]))\n",
+            encoding="utf-8",
+        )
+        exe_with_space = self.state / "app dir" / "NomiWatchMic.exe"
+        exe_with_space.parent.mkdir(parents=True)
+        exe_with_space.write_bytes(b"MZ")
+
+        cases = [
+            ("All\tdone", "All done"),
+            ("Build ready now", "Build ready now"),
+            ('Say "done"', 'Say "done"'),
+            (r"Output C:\build\\", r"Output C:\build\\"),
+            (r"Output C:\build" + "\\", r"Output C:\build" + "\\"),
+            (r'Path "C:\build\" ok', r'Path "C:\build\" ok'),
+            ("--ready", "--ready"),
+            ("-r", "-r"),
+            ("--check", "--check"),
+            ("--help", "--help"),
+            ("-", "-"),
+            (r'--ready "Output C:\build\"', r'--ready "Output C:\build\"'),
+        ]
 
         for app in ("Codex", "Antigravity"):
-            stdout = io.StringIO()
-            stderr = io.StringIO()
-            rc = watch_completion.main(
-                [app, "--print-config", "--lang", "en", "--message", "All\tdone"],
-                stdout=stdout,
-                stderr=stderr,
-                script_path=script,
+            for raw_msg, expected_msg in cases:
+                with self.subTest(app=app, message=raw_msg):
+                    stdout = io.StringIO()
+                    stderr = io.StringIO()
+                    rc = watch_completion.main(
+                        [
+                            app,
+                            str(exe_with_space),
+                            "--print-config",
+                            "--lang",
+                            "en",
+                            f"--message={raw_msg}",
+                        ],
+                        stdout=stdout,
+                        stderr=stderr,
+                        script_path=echo_script,
+                    )
+                    self.assertEqual(rc, 0, stderr.getvalue())
+                    self.assertEqual(stderr.getvalue(), "")
+                    parsed = json.loads(stdout.getvalue())
+                    stop_hooks = parsed["hooks"]["Stop"][0]["hooks"]
+                    self.assertEqual(len(stop_hooks), 1)
+                    hook = stop_hooks[0]
+                    self.assertEqual(hook["type"], "command")
+                    self.assertEqual(hook["timeout"], 5)
+
+                    # Side-effect-free subprocess echo using real subprocess.run
+                    echoed_args = self._echo_command_args(hook["command"])
+
+                    cli_args = watch_completion.build_parser().parse_args(echoed_args)
+                    self.assertEqual(cli_args.app, app)
+                    self.assertEqual(cli_args.executable, str(exe_with_space.resolve()))
+                    self.assertEqual(cli_args.lang, "en")
+                    self.assertEqual(cli_args.message, expected_msg)
+
+                    # Verify normal hook mode dispatches the exact recovered message
+                    event = (
+                        {
+                            "hook_event_name": "Stop",
+                            "session_id": "s1",
+                            "turn_id": f"turn-{expected_msg}",
+                        }
+                        if app == "Codex"
+                        else {
+                            "hookEventName": "Stop",
+                            "conversationId": f"conv-{expected_msg}",
+                            "rootConversationId": f"conv-{expected_msg}",
+                            "terminationReason": "NO_TOOL_CALL",
+                            "fullyIdle": True,
+                        }
+                    )
+                    hook_out = io.StringIO()
+                    hook_err = io.StringIO()
+                    with patch("watch_completion.subprocess.run") as mock_run:
+                        mock_run.return_value.returncode = 0
+                        hook_rc = watch_completion.main(
+                            echoed_args,
+                            stdin=io.BytesIO(json.dumps(event).encode("utf-8")),
+                            stdout=hook_out,
+                            stderr=hook_err,
+                            script_path=echo_script,
+                        )
+                        self.assertEqual(hook_rc, 0)
+                        self.assertEqual(hook_out.getvalue().strip(), "{}")
+                        self.assertEqual(hook_err.getvalue(), "")
+                        mock_run.assert_called_once()
+                        self.assertEqual(
+                            mock_run.call_args.args[0],
+                            [
+                                str(exe_with_space.resolve()),
+                                "--alert",
+                                "strong",
+                                expected_msg,
+                            ],
+                        )
+
+    def test_print_config_windows_paths_and_rejects_unrepresentable_values(self):
+        # Windows paths with spaces round-trip cleanly under CommandLineToArgvW rules
+        snippet = watch_completion.build_hook_config(
+            "Codex",
+            Path(r"C:\Program Files\Micwatch\NomiWatchMic.exe"),
+            python_exe=r"C:\Program Files\Python312\python.exe",
+            script_path=Path(r"C:\My Hooks\watch_completion.py"),
+            lang="zh",
+            message=r'Output C:\build\\ "--ready"',
+        )
+        cmd = snippet["hooks"]["Stop"][0]["hooks"][0]["command"]
+        argv = watch_completion.parse_windows_cmdline(cmd)
+        self.assertEqual(argv[0], r"C:\Program Files\Python312\python.exe")
+        self.assertEqual(argv[3], r"C:\My Hooks\watch_completion.py")
+        parsed = watch_completion.build_parser().parse_args(argv[4:])
+        self.assertEqual(
+            parsed.executable, r"C:\Program Files\Micwatch\NomiWatchMic.exe"
+        )
+        self.assertEqual(parsed.message, r'Output C:\build\\ "--ready"')
+
+        # Unrepresentable control characters in --message are rejected cleanly
+        for bad_msg in ("bad\x00msg", "esc\x1bseq", "bell\x07"):
+            with self.subTest(bad_msg=bad_msg):
+                stdout = io.StringIO()
+                stderr = io.StringIO()
+                rc = watch_completion.main(
+                    ["Codex", str(self.exe), "--print-config", f"--message={bad_msg}"],
+                    stdout=stdout,
+                    stderr=stderr,
+                )
+                self.assertNotEqual(rc, 0)
+                self.assertEqual(stdout.getvalue(), "")
+                self.assertIn("control characters", stderr.getvalue())
+
+        # Unrepresentable python_exe / script_path / companion values raise ValueError
+        with self.assertRaises(ValueError):
+            watch_completion.build_hook_config(
+                "Codex",
+                self.exe,
+                python_exe='C:\\bad"quote\\python.exe',
             )
-            self.assertEqual(rc, 0)
-            self.assertEqual(stderr.getvalue(), "")
-            parsed = json.loads(stdout.getvalue())
-            stop_hooks = parsed["hooks"]["Stop"][0]["hooks"]
-            self.assertEqual(len(stop_hooks), 1)
-            hook = stop_hooks[0]
-            self.assertEqual(hook["type"], "command")
-            self.assertEqual(hook["timeout"], 5)
-            cmd = hook["command"]
-            self.assertIn(sys.executable, cmd)
-            self.assertIn(str(script.resolve()), cmd)
-            self.assertIn(str(self.exe.resolve()), cmd)
-            self.assertIn(f" {app} ", cmd)
-            self.assertIn("--lang en", cmd)
-            self.assertIn('--message "All done"', cmd)
+        with self.assertRaises(ValueError):
+            watch_completion.build_hook_config(
+                "Codex",
+                Path("-leading-hyphen.exe"),
+            )
+        with self.assertRaises(ValueError):
+            watch_completion.build_hook_config(
+                "Codex",
+                Path("bad\npath.exe"),
+            )
+        with self.assertRaises(ValueError):
+            watch_completion.build_hook_config(
+                "Codex",
+                self.exe,
+                script_path=Path("C:\\bad\x00\\watch_completion.py"),
+            )
 
     def test_cli_subprocess_smoke(self):
         script_file = SCRIPTS_DIR / "watch_completion.py"

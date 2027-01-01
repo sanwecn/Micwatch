@@ -99,16 +99,16 @@ python C:\Micwatch\hooks\watch_completion.py Antigravity C:\Micwatch\NomiWatchMi
 }
 ```
 
-配置完成后，建议先运行自检校验路径、语言与文案，并在电脑端已运行且手表已连接时加 `--send-test` 验证管道投递（异常时会向 stderr 打印具体原因并返回非零退出码）：
+配置完成后，建议先运行自检校验路径、语言与文案，并在电脑端已运行时加 `--send-test` 验证写入电脑端管道（返回 0 仅说明写入电脑端管道成功，不能用来判断手表在线或已收到；异常时会向 stderr 打印具体原因并返回非零退出码）：
 
 ```powershell
 python C:\Micwatch\hooks\watch_completion.py Codex C:\Micwatch\NomiWatchMic.exe --check
 python C:\Micwatch\hooks\watch_completion.py Codex C:\Micwatch\NomiWatchMic.exe --check --send-test
 ```
 
-**双语文案与自定义提示**：默认按 `--lang <auto|zh|en>` → 环境变量 `MICWATCH_HOOK_LANG` → 电脑端 `%APPDATA%\NomiWatchMic\config.ini` 的 `language` 设置 → 系统语言自动选择中文（`Codex 任务完成` / `Antigravity 任务完成`）或英文（`Codex task complete` / `Antigravity task complete`）；也可在命令行追加 `--lang en` / `--lang zh` 或 `--message "Build done"` 覆盖默认文案（配合 `--print-config` 会一并写入生成命令）。
+**双语文案与自定义提示**：默认按 `--lang <auto|zh|en>` → 环境变量 `MICWATCH_HOOK_LANG` → 电脑端 `%APPDATA%\NomiWatchMic\config.ini` 的 `language` 设置 → 系统语言自动选择中文（`Codex 任务完成` / `Antigravity 任务完成`）或英文（`Codex task complete` / `Antigravity task complete`）；也可在命令行追加 `--lang en` / `--lang zh` 或 `--message "Build done"` 覆盖默认文案（若自定义消息以 `-` 开头请写作 `--message=--ready`；配合 `--print-config` 会一并写入生成命令）。
 
-在 Codex 的 `/hooks`（或 Antigravity 钩子管理）中核对并信任这条命令即可生效。脚本绝不读取或转发对话正文，只在脚本目录保存最近一次成功发送的标识摘要用于防重；正常钩子模式下发生异常会静默返回 `{}`，不会阻塞宿主会话。要停用提醒，在对应钩子管理界面禁用这一项即可。
+在 Codex 的 `/hooks`（或 Antigravity 钩子管理）中核对并信任这条命令即可生效。脚本会读取并解析 stdin 传入的完整钩子事件以判断是否完成，但不会转发对话正文，只在脚本目录保存最近一次成功写入管道的标识摘要用于防重；正常钩子模式下发生异常会静默返回 `{}`，不会阻塞宿主会话。要停用提醒，在对应钩子管理界面禁用这一项即可。
 
 ### 气压计推门哨兵
 
