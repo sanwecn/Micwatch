@@ -228,20 +228,30 @@ public class AudioBridgeNotificationTest {
             TestSupport.assertEquals("Info alert should vibrate", 4, service.vibrator.getVibrateCount());
             TestSupport.assertTrue("Info vibration should be one-shot", !service.vibrator.getLastEffect().isWaveform);
 
-            // 3. When callback != null, forward to callback without posting duplicate background notification
+            // 3. Foreground visible (callback != null && callbackUiVisible == true):
+            //    forward to onDeskAlert once without posting duplicate background notification/vibration
             service.notificationManager.clear();
             service.vibrator.clear();
+            AtomicInteger cbAlertCount = new AtomicInteger(0);
             AtomicInteger cbKind = new AtomicInteger(-1);
             AtomicReference<String> cbLabel = new AtomicReference<>();
+            AtomicInteger cbMuteCount = new AtomicInteger(0);
             service.setCallback(new ServiceTestSupport.BridgeCallbackAdapter() {
                 @Override
                 public void onDeskAlert(int kind, String label) {
+                    cbAlertCount.incrementAndGet();
                     cbKind.set(kind);
                     cbLabel.set(label);
                 }
-            });
+
+                @Override
+                public void onMuteChanged(boolean muted) {
+                    cbMuteCount.incrementAndGet();
+                }
+            }, true);
             byte[] okPayload = encodeDeskAlert(Protocol.DESK_ALERT_SUCCESS, "Tests passed");
             service.handleDeskAlertPayload(okPayload, 0, okPayload.length);
+            TestSupport.assertEquals("Foreground callback should be invoked once", 1, cbAlertCount.get());
             TestSupport.assertEquals("Foreground callback should receive kind", Protocol.DESK_ALERT_SUCCESS, cbKind.get());
             TestSupport.assertEquals("Foreground callback should receive label", "Tests passed", cbLabel.get());
             TestSupport.assertEquals("Foreground alert must not post duplicate background notification",
@@ -251,12 +261,79 @@ public class AudioBridgeNotificationTest {
             TestSupport.assertEquals("Foreground alert must not interrupt active mic mode",
                     Mode.USB, service.getCurrentMode());
 
-            // 4. When destroying == true, suppress background alert notification
+            // 4. Stopped but still bound (MainActivity.onStop keeps callback bound, callbackUiVisible == false):
+            //    must post background notification + vibrate once, must NOT call onDeskAlert,
+            //    and must keep other service callbacks working normally.
+            service.setCallbackUiVisible(false);
+            service.notificationManager.clear();
+            service.vibrator.clear();
+            cbAlertCount.set(0);
+            cbMuteCount.set(0);
+
+            byte[] stoppedPayload = encodeDeskAlert(Protocol.DESK_ALERT_SUCCESS, "Background build done");
+            service.handleDeskAlertPayload(stoppedPayload, 0, stoppedPayload.length);
+            TestSupport.assertEquals("Stopped-but-bound must not invoke invisible onDeskAlert",
+                    0, cbAlertCount.get());
+            TestSupport.assertEquals("Stopped-but-bound must post 1 background notification",
+                    1, service.notificationManager.getNotifyCount());
+            TestSupport.assertEquals("Stopped-but-bound notification must use ALERT_CHANNEL_ID",
+                    AudioBridgeService.ALERT_CHANNEL_ID, service.notificationManager.getLastNotification().channelId);
+            TestSupport.assertEquals("Stopped-but-bound notification body should match label",
+                    "Background build done", String.valueOf(service.notificationManager.getLastNotification().contentText));
+            TestSupport.assertEquals("Stopped-but-bound must vibrate once",
+                    1, service.vibrator.getVibrateCount());
+            TestSupport.assertEquals("Stopped-but-bound alert must not interrupt active mic mode",
+                    Mode.USB, service.getCurrentMode());
+
+            // Verify other callbacks are unaffected while stopped-but-bound
+            service.toggleMute();
+            drainControlExecutor(service);
+            TestSupport.assertEquals("Other service callbacks (onMuteChanged) must still fire while stopped-but-bound",
+                    1, cbMuteCount.get());
+
+            // Returning to foreground restores direct onDeskAlert delivery without background notification
+            service.setCallbackUiVisible(true);
+            service.notificationManager.clear();
+            service.vibrator.clear();
+            service.handleDeskAlertPayload(okPayload, 0, okPayload.length);
+            TestSupport.assertEquals("Resumed foreground callback should receive alert again", 1, cbAlertCount.get());
+            TestSupport.assertEquals("Resumed foreground alert must not post background notification",
+                    0, service.notificationManager.getNotifyCount());
+            TestSupport.assertEquals("Resumed foreground alert must not duplicate service vibration",
+                    0, service.vibrator.getVibrateCount());
+
+            // 5. Notification failure (NotificationManager.notify throws RuntimeException):
+            //    exception must be isolated, vibration must still run, and active mic capture must stay alive.
+            service.setCallbackUiVisible(false);
+            service.notificationManager.clear();
+            service.vibrator.clear();
+            service.notificationManager.notifyException = new SecurityException("POST_NOTIFICATIONS denied");
+            try {
+                service.handleDeskAlertPayload(errorPayload, 0, errorPayload.length);
+            } finally {
+                service.notificationManager.notifyException = null;
+            }
+            TestSupport.assertEquals("Failed notification should not record posted notification",
+                    0, service.notificationManager.getNotifyCount());
+            TestSupport.assertEquals("Vibration must still be attempted when notify throws RuntimeException",
+                    1, service.vibrator.getVibrateCount());
+            TestSupport.assertTrue("Failed notification fallback should still use matching error waveform",
+                    service.vibrator.getLastEffect() != null && service.vibrator.getLastEffect().isWaveform);
+            TestSupport.assertEquals("Notification failure must not interrupt active mic mode",
+                    Mode.USB, service.getCurrentMode());
+            TestSupport.assertTrue("Notification failure must not stop mic session",
+                    ((AtomicBoolean) TestSupport.getField(service, "running")).get());
+
+            // 6. When destroying == true, suppress background alert notification and vibration
             service.setCallback(null);
+            service.notificationManager.clear();
+            service.vibrator.clear();
             ((AtomicBoolean) TestSupport.getField(service, "destroying")).set(true);
             service.handleDeskAlertPayload(doorPayload, 0, doorPayload.length);
             TestSupport.assertEquals("Destroying service must not post background alert notification",
                     0, service.notificationManager.getNotifyCount());
+            TestSupport.assertEquals("Destroying service must not vibrate",
+                    0, service.vibrator.getVibrateCount());
         } finally {
             shutdownService(service);
         }

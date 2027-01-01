@@ -179,6 +179,7 @@ public class AudioBridgeService extends Service {
 
     private final IBinder binder = new LocalBinder();
     private volatile BridgeCallback callback;
+    private volatile boolean callbackUiVisible = false;
 
     private volatile Mode currentMode = Mode.NONE;
     private volatile boolean muted = false;
@@ -597,7 +598,16 @@ public class AudioBridgeService extends Service {
     }
 
     public void setCallback(BridgeCallback cb) {
+        setCallback(cb, cb != null);
+    }
+
+    public void setCallback(BridgeCallback cb, boolean uiVisible) {
+        this.callbackUiVisible = (cb != null) && uiVisible;
         this.callback = cb;
+    }
+
+    public void setCallbackUiVisible(boolean visible) {
+        this.callbackUiVisible = visible && this.callback != null;
     }
 
     public Mode getCurrentMode() {
@@ -4538,7 +4548,7 @@ public class AudioBridgeService extends Service {
         Protocol.DeskAlertPayload alert = Protocol.parseDeskAlertPayload(data, offset, len);
         if (alert == null) return;
         BridgeCallback cb = callback;
-        if (cb != null) {
+        if (cb != null && callbackUiVisible) {
             cb.onDeskAlert(alert.kind, alert.label);
             return;
         }
@@ -4552,19 +4562,23 @@ public class AudioBridgeService extends Service {
         if (body.isEmpty()) {
             body = title;
         }
-        NotificationManager nm = getSystemService(NotificationManager.class);
-        if (nm != null) {
-            Intent intent = new Intent(this, MainActivity.class);
-            PendingIntent pi = PendingIntent.getActivity(
-                    this, NOTIF_REQ_OPEN_ALERT, intent, PendingIntent.FLAG_UPDATE_CURRENT);
-            Notification notif = new Notification.Builder(this, ALERT_CHANNEL_ID)
-                    .setContentTitle(title)
-                    .setContentText(body)
-                    .setSmallIcon(R.drawable.ic_launcher)
-                    .setContentIntent(pi)
-                    .setAutoCancel(true)
-                    .build();
-            nm.notify(ALERT_NOTIF_ID, notif);
+        try {
+            NotificationManager nm = getSystemService(NotificationManager.class);
+            if (nm != null) {
+                Intent intent = new Intent(this, MainActivity.class);
+                PendingIntent pi = PendingIntent.getActivity(
+                        this, NOTIF_REQ_OPEN_ALERT, intent, PendingIntent.FLAG_UPDATE_CURRENT);
+                Notification notif = new Notification.Builder(this, ALERT_CHANNEL_ID)
+                        .setContentTitle(title)
+                        .setContentText(body)
+                        .setSmallIcon(R.drawable.ic_launcher)
+                        .setContentIntent(pi)
+                        .setAutoCancel(true)
+                        .build();
+                nm.notify(ALERT_NOTIF_ID, notif);
+            }
+        } catch (RuntimeException e) {
+            Log.w(TAG, "Background alert notification failed: " + e);
         }
         vibrateForDeskAlert(kind);
     }

@@ -11,6 +11,7 @@ public class NotificationManager {
     public final List<Integer> postedIds = new ArrayList<>();
     public final List<Notification> postedNotifications = new ArrayList<>();
     public final List<Thread> notifyThreads = new ArrayList<>();
+    public RuntimeException notifyException = null;
 
     public synchronized void createNotificationChannel(NotificationChannel channel) {
         if (channel != null) {
@@ -19,6 +20,9 @@ public class NotificationManager {
     }
 
     public synchronized void notify(int id, Notification notification) {
+        if (notifyException != null) {
+            throw notifyException;
+        }
         postedIds.add(id);
         postedNotifications.add(notification);
         notifyThreads.add(Thread.currentThread());

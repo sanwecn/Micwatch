@@ -117,7 +117,7 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
         public void onServiceConnected(ComponentName name, IBinder binder) {
             bridgeService = ((AudioBridgeService.LocalBinder) binder).getService();
             serviceBound = true;
-            bridgeService.setCallback(MainActivity.this);
+            bridgeService.setCallback(MainActivity.this, resumed);
 
             SharedPreferences prefs = getSharedPreferences(WatchStrings.PREFS_NAME, MODE_PRIVATE);
             float savedGain = WatchPolicy.parseSavedMicGain(
@@ -566,6 +566,9 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
     protected void onResume() {
         super.onResume();
         resumed = true;
+        if (bridgeService != null) {
+            bridgeService.setCallbackUiVisible(true);
+        }
         boolean usbPlugged = isUsbPlugged();
         if (modePickerView != null) {
             modePickerView.setUsbDocked(usbPlugged);
@@ -603,6 +606,9 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
     @Override
     protected void onPause() {
         resumed = false;
+        if (bridgeService != null) {
+            bridgeService.setCallbackUiVisible(false);
+        }
         micGainDebouncer.flush();
         if (nomiFaceView != null) {
             nomiFaceView.stopAnimation();
@@ -612,6 +618,10 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
 
     @Override
     protected void onStop() {
+        resumed = false;
+        if (bridgeService != null) {
+            bridgeService.setCallbackUiVisible(false);
+        }
         micGainDebouncer.flush();
         if (nomiFaceView != null) {
             nomiFaceView.stopAnimation();

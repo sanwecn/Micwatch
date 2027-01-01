@@ -10,6 +10,7 @@ import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
 import android.text.TextUtils;
+import android.util.DisplayMetrics;
 import android.view.Gravity;
 import android.view.WindowManager;
 import android.widget.LinearLayout;
@@ -17,6 +18,8 @@ import android.widget.TextView;
 
 /** Short, dismissible alert. The bridge and the face's window flags stay untouched. */
 public final class DoorAlertActivity extends Activity {
+    static final int DETAIL_MAX_LINES = 2;
+    private static final float BASE_PADDING_DP = 12f;
     private static final float GUARDED_BUTTON_ALPHA = 0.45f;
 
     private final Handler handler = new Handler(Looper.getMainLooper());
@@ -34,16 +37,18 @@ public final class DoorAlertActivity extends Activity {
             getWindow().addFlags(WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON
                     | WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED);
         }
-        float density = getResources().getDisplayMetrics().density;
-        int padH = Math.round(16 * density);
-        int padTop = Math.round(20 * density);
-        int padBottom = Math.round(18 * density);
+        DisplayMetrics dm = getResources().getDisplayMetrics();
+        float density = Math.max(0.5f, dm.density);
+        boolean isRound = getResources().getConfiguration().isScreenRound();
+        int basePad = Math.round(BASE_PADDING_DP * density);
+        int[] pad = WatchOverlayView.computeSafePadding(
+                dm.widthPixels, dm.heightPixels, isRound, 0, basePad, basePad, basePad);
 
         panel = new LinearLayout(this);
         panel.setKeepScreenOn(true);
         panel.setOrientation(LinearLayout.VERTICAL);
         panel.setGravity(Gravity.CENTER_HORIZONTAL);
-        panel.setPadding(padH, padTop, padH, padBottom);
+        panel.setPadding(pad[0], pad[1], pad[2], pad[3]);
 
         LinearLayout centerBox = new LinearLayout(this);
         centerBox.setOrientation(LinearLayout.VERTICAL);
@@ -52,10 +57,10 @@ public final class DoorAlertActivity extends Activity {
                 LinearLayout.LayoutParams.MATCH_PARENT, 0, 1.0f);
         panel.addView(centerBox, centerLp);
 
-        TextView title = addLine(centerBox, WatchStrings.doorAlertTitle(), 24);
+        TextView title = addLine(centerBox, WatchStrings.doorAlertTitle(), 24, 1);
         title.setTypeface(Typeface.DEFAULT_BOLD);
-        detail = addLine(centerBox, "", 15);
-        detail.setPadding(0, Math.round(4 * density), 0, 0);
+        detail = addLine(centerBox, "", 15, DETAIL_MAX_LINES);
+        detail.setPadding(0, Math.round(4f * density), 0, 0);
 
         stopButton = new TextView(this);
         stopButton.setText(WatchStrings.doorAlertStopButton());
@@ -88,15 +93,22 @@ public final class DoorAlertActivity extends Activity {
         showAlert(getIntent());
     }
 
-    private TextView addLine(LinearLayout parent, String text, int sp) {
+    private TextView addLine(LinearLayout parent, String text, int sp, int maxLines) {
         TextView view = new TextView(this);
         view.setText(text);
         view.setTextColor(0xff211300);
         view.setTextSize(sp);
         view.setGravity(Gravity.CENTER);
-        view.setSingleLine();
+        if (maxLines <= 1) {
+            view.setSingleLine(true);
+        } else {
+            view.setSingleLine(false);
+            view.setMaxLines(maxLines);
+        }
         view.setEllipsize(TextUtils.TruncateAt.END);
-        parent.addView(view);
+        parent.addView(view, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT));
         return view;
     }
 
