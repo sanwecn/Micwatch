@@ -2,9 +2,6 @@ package com.nomi.watchmic;
 
 import java.nio.ByteBuffer;
 import java.nio.CharBuffer;
-import java.nio.charset.CharacterCodingException;
-import java.nio.charset.CharsetDecoder;
-import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
 import java.security.GeneralSecurityException;
 import java.security.MessageDigest;
@@ -60,10 +57,6 @@ public final class WifiCrypto {
         return out;
     }
 
-    public static byte[] generatePsk() {
-        return randomBytes(Protocol.WIFI_CRYPTO_KEY_LEN);
-    }
-
     public static byte[] generateHandshakeNonce() {
         return randomBytes(Protocol.WIFI_CRYPTO_HS_NONCE_LEN);
     }
@@ -98,28 +91,7 @@ public final class WifiCrypto {
         }
     }
 
-    public static byte[] pbkdf2HmacSha256(byte[] password, byte[] salt, int iterations, int keyLen) {
-        if (password == null || salt == null || iterations <= 0 || keyLen <= 0 || keyLen > 255 * 32) {
-            throw new IllegalArgumentException("Invalid PBKDF2 parameters");
-        }
-        if (salt.length > 0) {
-            char[] passChars = decodeUtf8IfValid(password);
-            if (passChars != null) {
-                try {
-                    return pbkdf2WithSecretKeyFactory(passChars, salt, iterations, keyLen);
-                } catch (NoSuchAlgorithmException e) {
-                    // Fall back to manual HMAC-SHA256 loop if PBKDF2WithHmacSHA256 provider is absent.
-                } catch (GeneralSecurityException e) {
-                    throw new IllegalStateException("PBKDF2-HMAC-SHA256 unavailable", e);
-                } finally {
-                    Arrays.fill(passChars, '\0');
-                }
-            }
-        }
-        return pbkdf2HmacSha256Mac(password, salt, iterations, keyLen);
-    }
-
-    private static byte[] pbkdf2HmacSha256Chars(char[] password, byte[] salt, int iterations, int keyLen) {
+    static byte[] pbkdf2HmacSha256Chars(char[] password, byte[] salt, int iterations, int keyLen) {
         if (password == null || salt == null || iterations <= 0 || keyLen <= 0 || keyLen > 255 * 32) {
             throw new IllegalArgumentException("Invalid PBKDF2 parameters");
         }
@@ -191,37 +163,6 @@ public final class WifiCrypto {
         } finally {
             Arrays.fill(u, (byte) 0);
             Arrays.fill(t, (byte) 0);
-        }
-    }
-
-    private static char[] decodeUtf8IfValid(byte[] bytes) {
-        boolean asciiOnly = true;
-        for (int i = 0; i < bytes.length; i++) {
-            if ((bytes[i] & 0x80) != 0) {
-                asciiOnly = false;
-                break;
-            }
-        }
-        if (asciiOnly) {
-            char[] chars = new char[bytes.length];
-            for (int i = 0; i < bytes.length; i++) {
-                chars[i] = (char) bytes[i];
-            }
-            return chars;
-        }
-        CharsetDecoder decoder = StandardCharsets.UTF_8.newDecoder()
-                .onMalformedInput(CodingErrorAction.REPORT)
-                .onUnmappableCharacter(CodingErrorAction.REPORT);
-        try {
-            CharBuffer cb = decoder.decode(ByteBuffer.wrap(bytes));
-            char[] chars = new char[cb.remaining()];
-            cb.get(chars);
-            if (cb.hasArray()) {
-                Arrays.fill(cb.array(), '\0');
-            }
-            return chars;
-        } catch (CharacterCodingException e) {
-            return null;
         }
     }
 
@@ -335,35 +276,6 @@ public final class WifiCrypto {
                 + toHex(watchNonce) + ":" + toHex(auth);
     }
 
-    /**
-     * Builds an authenticated PC -> Watch discovery hello (used in tests and PC-side symmetry):
-     * - Unsolicited: NOMI_PC_HERE:<uplinkPort>:<downlinkPort>:v2:<pcNonceHex32>:<pcAuthHex32>
-     * - Paired reply: NOMI_PC_HERE:<uplinkPort>:<downlinkPort>:v2:<pcNonceHex32>:<pcAuthHex32>:<watchNonceHex32>:<pairAuthHex32>
-     */
-    public static String buildPcHello(
-            byte[] psk, int uplinkPort, int downlinkPort, byte[] pcNonce, byte[] watchNonce) {
-        if (psk == null || psk.length != Protocol.WIFI_CRYPTO_KEY_LEN
-                || pcNonce == null || pcNonce.length != Protocol.WIFI_CRYPTO_HS_NONCE_LEN) {
-            throw new IllegalArgumentException("Invalid PSK or pcNonce length");
-        }
-        byte[] portBytes = portBe16(uplinkPort);
-        byte[] pcAuth = trunc16(hmacSha256(psk, HS_LABEL_P2W, pcNonce, portBytes));
-        StringBuilder sb = new StringBuilder();
-        sb.append(Protocol.DISCOVER_PC_PREFIX)
-                .append(uplinkPort).append(':').append(downlinkPort)
-                .append(':').append(HANDSHAKE_VERSION)
-                .append(':').append(toHex(pcNonce))
-                .append(':').append(toHex(pcAuth));
-        if (watchNonce != null) {
-            if (watchNonce.length != Protocol.WIFI_CRYPTO_HS_NONCE_LEN) {
-                throw new IllegalArgumentException("Invalid watchNonce length");
-            }
-            byte[] pairAuth = trunc16(hmacSha256(psk, HS_LABEL_PAIR, watchNonce, pcNonce, portBytes));
-            sb.append(':').append(toHex(watchNonce)).append(':').append(toHex(pairAuth));
-        }
-        return sb.toString();
-    }
-
     public static final class PcHelloResult {
         public final int uplinkPort;
         public final byte[] pcNonce;
@@ -459,44 +371,6 @@ public final class WifiCrypto {
             return new PcHelloVerification(PcHelloStatus.HMAC_MISMATCH, null);
         }
         return new PcHelloVerification(PcHelloStatus.OK, new PcHelloResult(uplinkPort, pcNonce, true));
-    }
-
-    /**
-     * Parses and authenticates a PC discovery message against the paired PSK.
-     * Rejects unauthenticated/legacy messages, invalid ports, or HMAC mismatches.
-     */
-    public static PcHelloResult parseAndVerifyPcHello(String msg, byte[] psk, byte[] expectedWatchNonce) {
-        PcHelloVerification ver = verifyPcHello(msg, psk, expectedWatchNonce);
-        return (ver.status == PcHelloStatus.OK) ? ver.result : null;
-    }
-
-    /**
-     * Parses and authenticates a Watch discovery message against the paired PSK.
-     * Returns the 16-byte watchNonce on success, or null if invalid/unauthenticated.
-     */
-    public static byte[] parseAndVerifyWatchHello(String msg, byte[] psk) {
-        if (msg == null || psk == null || psk.length != Protocol.WIFI_CRYPTO_KEY_LEN) {
-            return null;
-        }
-        if (!msg.startsWith(Protocol.DISCOVER_WATCH_PREFIX)) {
-            return null;
-        }
-        String rest = msg.substring(Protocol.DISCOVER_WATCH_PREFIX.length()).trim();
-        String[] parts = rest.split(":");
-        // Expected: [0]=batt, [1]=srKhz, [2]=v2, [3]=watchNonce, [4]=watchAuth
-        if (parts.length != 5 || !HANDSHAKE_VERSION.equals(parts[2])) {
-            return null;
-        }
-        byte[] watchNonce = fromHex(parts[3], Protocol.WIFI_CRYPTO_HS_NONCE_LEN);
-        byte[] watchAuth = fromHex(parts[4], Protocol.WIFI_CRYPTO_HS_AUTH_LEN);
-        if (watchNonce == null || watchAuth == null) {
-            return null;
-        }
-        byte[] expectedAuth = trunc16(hmacSha256(psk, HS_LABEL_W2P, watchNonce));
-        if (!MessageDigest.isEqual(watchAuth, expectedAuth)) {
-            return null;
-        }
-        return watchNonce;
     }
 
     // Match the desktop's sensor and alert messages. TYPE_KEY_SYNC stays USB-only.
