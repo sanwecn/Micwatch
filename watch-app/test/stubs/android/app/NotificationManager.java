@@ -5,14 +5,24 @@ import java.util.List;
 
 public class NotificationManager {
     public static final int IMPORTANCE_LOW = 2;
+    public static final int IMPORTANCE_HIGH = 4;
 
+    public final List<NotificationChannel> createdChannels = new ArrayList<>();
     public final List<Integer> postedIds = new ArrayList<>();
     public final List<Notification> postedNotifications = new ArrayList<>();
     public final List<Thread> notifyThreads = new ArrayList<>();
+    public RuntimeException notifyException = null;
 
-    public void createNotificationChannel(NotificationChannel channel) {}
+    public synchronized void createNotificationChannel(NotificationChannel channel) {
+        if (channel != null) {
+            createdChannels.add(channel);
+        }
+    }
 
     public synchronized void notify(int id, Notification notification) {
+        if (notifyException != null) {
+            throw notifyException;
+        }
         postedIds.add(id);
         postedNotifications.add(notification);
         notifyThreads.add(Thread.currentThread());

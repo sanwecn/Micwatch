@@ -12,9 +12,16 @@ final class WatchPolicy {
 
     // A full bright/dim cycle takes one second, independent of skipped UI frames.
     static final long DOOR_PHASE_MS = 500L;
+    static final long DOOR_ALERT_DURATION_MS = 4000L;
+    static final long DOOR_TOUCH_GUARD_MS = 600L;
+
     static int doorAlertColor(long elapsedMs) {
-        if (elapsedMs >= 4000L) return 0;
+        if (elapsedMs >= DOOR_ALERT_DURATION_MS) return 0;
         return (elapsedMs / DOOR_PHASE_MS) % 2 == 0 ? 0xffffe681 : 0xffff792e;
+    }
+
+    static boolean isDoorAlertStopAllowed(long elapsedMs) {
+        return elapsedMs >= DOOR_TOUCH_GUARD_MS;
     }
 
     static boolean shouldAutoEnterUsb(Mode activeMode) {

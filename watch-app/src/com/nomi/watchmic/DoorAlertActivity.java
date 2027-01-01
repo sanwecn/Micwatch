@@ -3,6 +3,7 @@ package com.nomi.watchmic;
 import android.app.Activity;
 import android.content.Intent;
 import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
@@ -19,11 +20,13 @@ import android.widget.TextView;
 public final class DoorAlertActivity extends Activity {
     static final int DETAIL_MAX_LINES = 2;
     private static final float BASE_PADDING_DP = 12f;
+    private static final float GUARDED_BUTTON_ALPHA = 0.45f;
 
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final DoorAlertSound sound = new DoorAlertSound();
     private LinearLayout panel;
     private TextView detail;
+    private TextView stopButton;
     private long startedAt;
 
     @Override
@@ -44,21 +47,52 @@ public final class DoorAlertActivity extends Activity {
         panel = new LinearLayout(this);
         panel.setKeepScreenOn(true);
         panel.setOrientation(LinearLayout.VERTICAL);
-        panel.setGravity(Gravity.CENTER);
+        panel.setGravity(Gravity.CENTER_HORIZONTAL);
         panel.setPadding(pad[0], pad[1], pad[2], pad[3]);
-        panel.setOnClickListener(v -> dismiss());
-        boolean zh = WatchStrings.isZh();
-        TextView title = addLine(zh ? "推门提醒" : "Door alert", 26, 1);
+
+        LinearLayout centerBox = new LinearLayout(this);
+        centerBox.setOrientation(LinearLayout.VERTICAL);
+        centerBox.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams centerLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1.0f);
+        panel.addView(centerBox, centerLp);
+
+        TextView title = addLine(centerBox, WatchStrings.doorAlertTitle(), 24, 1);
         title.setTypeface(Typeface.DEFAULT_BOLD);
-        detail = addLine("", 15, DETAIL_MAX_LINES);
+        detail = addLine(centerBox, "", 15, DETAIL_MAX_LINES);
         detail.setPadding(0, Math.round(4f * density), 0, 0);
-        TextView hint = addLine(zh ? "轻触停止" : "Tap to stop", 12, 1);
-        hint.setPadding(0, Math.round(12f * density), 0, 0);
+
+        stopButton = new TextView(this);
+        stopButton.setText(WatchStrings.doorAlertStopButton());
+        stopButton.setTextColor(0xffffe681);
+        stopButton.setTextSize(14);
+        stopButton.setTypeface(Typeface.DEFAULT_BOLD);
+        stopButton.setGravity(Gravity.CENTER);
+        stopButton.setSingleLine();
+        stopButton.setEllipsize(TextUtils.TruncateAt.END);
+        int btnPadH = Math.round(22 * density);
+        int btnPadV = Math.round(10 * density);
+        stopButton.setPadding(btnPadH, btnPadV, btnPadH, btnPadV);
+        GradientDrawable btnBg = new GradientDrawable();
+        btnBg.setColor(0xff211300);
+        btnBg.setCornerRadius(20 * density);
+        stopButton.setBackground(btnBg);
+        stopButton.setOnClickListener(v -> {
+            long elapsed = SystemClock.elapsedRealtime() - startedAt;
+            if (!WatchPolicy.isDoorAlertStopAllowed(elapsed)) {
+                return;
+            }
+            dismiss();
+        });
+        LinearLayout.LayoutParams btnLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        btnLp.gravity = Gravity.CENTER_HORIZONTAL;
+        panel.addView(stopButton, btnLp);
         setContentView(panel);
         showAlert(getIntent());
     }
 
-    private TextView addLine(String text, int sp, int maxLines) {
+    private TextView addLine(LinearLayout parent, String text, int sp, int maxLines) {
         TextView view = new TextView(this);
         view.setText(text);
         view.setTextColor(0xff211300);
@@ -71,7 +105,7 @@ public final class DoorAlertActivity extends Activity {
             view.setMaxLines(maxLines);
         }
         view.setEllipsize(TextUtils.TruncateAt.END);
-        panel.addView(view, new LinearLayout.LayoutParams(
+        parent.addView(view, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT));
         return view;
@@ -80,15 +114,25 @@ public final class DoorAlertActivity extends Activity {
     @Override
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
+        setIntent(intent);
         showAlert(intent);
     }
 
     private void showAlert(Intent intent) {
         handler.removeCallbacksAndMessages(null);
-        detail.setText(intent.getStringExtra(Intent.EXTRA_TEXT));
+        String text = (intent != null) ? intent.getStringExtra(Intent.EXTRA_TEXT) : null;
+        detail.setText(text != null ? text : "");
+        setStopButtonGuarded(true);
         startedAt = SystemClock.elapsedRealtime();
+        handler.postDelayed(() -> setStopButtonGuarded(false), WatchPolicy.DOOR_TOUCH_GUARD_MS);
         pulse();
         sound.play(this);
+    }
+
+    private void setStopButtonGuarded(boolean guarded) {
+        if (stopButton == null) return;
+        stopButton.setEnabled(!guarded);
+        stopButton.setAlpha(guarded ? GUARDED_BUTTON_ALPHA : 1.0f);
     }
 
     private void pulse() {
