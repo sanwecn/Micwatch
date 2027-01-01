@@ -2525,8 +2525,7 @@ nomi::LayoutWidthHints measureLayoutWidthHints(const AppState& app) {
     return hints;
 }
 
-void applyAdaptiveLayout(AppState& app, bool force = false, const RECT* dpiSuggested = nullptr,
-                         bool centerInWorkArea = false) {
+void applyAdaptiveLayout(AppState& app, bool force, const RECT* dpiSuggested, bool centerInWorkArea) {
     if (!app.hwnd) return;
     const bool duplex = app.lastStatus.duplexActive;
     const bool wifiPaired = app.lastStatus.wifiPaired;
