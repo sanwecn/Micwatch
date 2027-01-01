@@ -120,6 +120,8 @@ enum ControlIds : int {
     ID_BTN_SETUP_SOUND_SETTINGS = 139,
     ID_BTN_SETUP_INSTALL_APK = 140,
     ID_BTN_SETUP_BT_SETTINGS = 152,
+    ID_BTN_SETUP_USE_VBCABLE = 153,
+    ID_BTN_SETUP_DISMISS_DEFAULT_MIC = 154,
     ID_HOTKEY_MUTE = 141,
     ID_BTN_MUTE_HOTKEY_APPLY = 142,
     ID_BTN_MUTE_HOTKEY_CLEAR = 143,
@@ -1136,8 +1138,8 @@ struct AppState {
 
     // Setup banner buttons
     HWND btnSetupToggle = nullptr, btnSetupRecheck = nullptr, btnSetupVbCable = nullptr, btnSetupVbRepair = nullptr,
-         btnSetupSoundSettings = nullptr, btnSetupAdb = nullptr, btnSetupWifi = nullptr, btnSetupInstallApk = nullptr,
-         btnSetupBtSettings = nullptr;
+         btnSetupSoundSettings = nullptr, btnSetupUseVbCable = nullptr, btnSetupDismissDefaultMic = nullptr,
+         btnSetupAdb = nullptr, btnSetupWifi = nullptr, btnSetupInstallApk = nullptr, btnSetupBtSettings = nullptr;
     int lastBtnSetupInstallEnabled = -1;
     std::wstring lastBtnSetupInstallText;
     bool vbCableRepairInProgress = false;
@@ -2330,6 +2332,8 @@ nomi::LayoutWidthHints measureLayoutWidthHints(const AppState& app) {
 
     hints.btnSetupSoundSettingsW = smallBtnW(nomi::StrId::BannerSoundSettingsBtn);
     hints.btnSetupVbRepairW = smallBtnW(nomi::StrId::BannerVbRepairBtn);
+    hints.btnSetupUseVbCableW = smallBtnW(nomi::StrId::BannerVbUseCableBtn);
+    hints.btnSetupDismissDefaultMicW = smallBtnW(nomi::StrId::BannerDismissDefaultMicBtn);
     hints.btnSetupBtSettingsW = smallBtnW(nomi::StrId::BannerBtSettingsBtn);
 
     hints.chkEchoW = radioOrCheckW(nomi::StrId::ChkEchoInterlock);
@@ -2369,11 +2373,14 @@ void applyAdaptiveLayout(AppState& app, bool force = false, const RECT* dpiSugge
 
     const bool watchAppMissingForBanner =
         app.lastStatus.adbReachable && app.lastStatus.hasOnlineUsbDevice && app.lastStatus.watchAppMissing;
+    const bool outputNotVbCable = app.engineStarted && app.lastStatus.vbcableFound && !app.lastStatus.outputPaused &&
+                                  !app.lastStatus.outputIsVbCable;
     const bool outputNotDefaultCapture = app.lastStatus.vbCableHealth.needsDefaultCaptureHint();
     const bool btPairingMissing = app.btDevices.empty() && !app.lastStatus.connected;
     const nomi::SetupBannerState expandedBanner = nomi::computeSetupBannerState(
         app.config.mode, app.lastStatus.vbcableFound, app.lastStatus.adbMissing, false,
-        app.lastStatus.vbCableHealth.status, watchAppMissingForBanner, outputNotDefaultCapture, btPairingMissing);
+        app.lastStatus.vbCableHealth.status, watchAppMissingForBanner, outputNotDefaultCapture, btPairingMissing,
+        outputNotVbCable, app.config.dismissDefaultMicHint);
     if (!expandedBanner.visible) {
         app.bannerCollapseUserOverride = false;
         app.bannerCollapsed = false;
@@ -2384,7 +2391,8 @@ void applyAdaptiveLayout(AppState& app, bool force = false, const RECT* dpiSugge
     }
     const nomi::SetupBannerState nextBanner = nomi::computeSetupBannerState(
         app.config.mode, app.lastStatus.vbcableFound, app.lastStatus.adbMissing, app.bannerCollapsed,
-        app.lastStatus.vbCableHealth.status, watchAppMissingForBanner, outputNotDefaultCapture, btPairingMissing);
+        app.lastStatus.vbCableHealth.status, watchAppMissingForBanner, outputNotDefaultCapture, btPairingMissing,
+        outputNotVbCable, app.config.dismissDefaultMicHint);
 
     bool usbPresentChanged = nextBanner.needAdb && (app.lastStatus.usbHardwarePresent != app.lastBannerUsbPresent);
     bool watchAppBannerTextChanged =
@@ -2456,6 +2464,12 @@ void applyAdaptiveLayout(AppState& app, bool force = false, const RECT* dpiSugge
         }
         if (!layout.showBannerSoundSettings) {
             hidingFocused = hidingFocused || isWindowOrChildFocused(app.btnSetupSoundSettings, focused);
+        }
+        if (!layout.showBannerUseVbCable) {
+            hidingFocused = hidingFocused || isWindowOrChildFocused(app.btnSetupUseVbCable, focused);
+        }
+        if (!layout.showBannerDismissDefaultMic) {
+            hidingFocused = hidingFocused || isWindowOrChildFocused(app.btnSetupDismissDefaultMic, focused);
         }
         if (!layout.showBannerAdb) {
             hidingFocused = hidingFocused || isWindowOrChildFocused(app.btnSetupAdb, focused) ||
@@ -2556,6 +2570,8 @@ void applyAdaptiveLayout(AppState& app, bool force = false, const RECT* dpiSugge
     place(app.btnSetupVbCable, layout.btnSetupVbCable, layout.showBannerVbCable);
     place(app.btnSetupVbRepair, layout.btnSetupVbRepair, layout.showBannerVbRepair);
     place(app.btnSetupSoundSettings, layout.btnSetupSoundSettings, layout.showBannerSoundSettings);
+    place(app.btnSetupUseVbCable, layout.btnSetupUseVbCable, layout.showBannerUseVbCable);
+    place(app.btnSetupDismissDefaultMic, layout.btnSetupDismissDefaultMic, layout.showBannerDismissDefaultMic);
     place(app.btnSetupAdb, layout.btnSetupAdb, layout.showBannerAdb);
     place(app.btnSetupWifi, layout.btnSetupWifi, layout.showBannerAdb);
     place(app.btnSetupInstallApk, layout.btnSetupInstallApk, layout.showBannerWatchApp);
@@ -4183,6 +4199,10 @@ void drawSetupBanner(HDC hdc, const RECT& rc, AppState& app) {
         int maxTextXLogical = 346;
         if (app.currentLayout.showBannerVbRepair && app.currentLayout.btnSetupVbRepair.w > 0) {
             maxTextXLogical = app.currentLayout.btnSetupVbRepair.x - 6;
+        } else if (app.currentLayout.showBannerDismissDefaultMic && app.currentLayout.btnSetupDismissDefaultMic.w > 0) {
+            maxTextXLogical = app.currentLayout.btnSetupDismissDefaultMic.x - 6;
+        } else if (app.currentLayout.showBannerUseVbCable && app.currentLayout.btnSetupUseVbCable.w > 0) {
+            maxTextXLogical = app.currentLayout.btnSetupUseVbCable.x - 6;
         } else if (app.currentLayout.showBannerSoundSettings && app.currentLayout.btnSetupSoundSettings.w > 0) {
             maxTextXLogical = app.currentLayout.btnSetupSoundSettings.x - 6;
         } else if (app.currentLayout.showBannerVbCable && app.currentLayout.btnSetupVbCable.w > 0) {
@@ -4219,7 +4239,11 @@ void drawSetupBanner(HDC hdc, const RECT& rc, AppState& app) {
             subText = nomi::tr(nomi::StrId::BannerVbOutputMutedDesc);
             break;
         case nomi::VbCableHealthStatus::Healthy:
-            if (app.bannerState.needDefaultMicHint) {
+            if (app.bannerState.needVbRouteFix) {
+                highlight = nomi::tr(nomi::StrId::BannerVbNotRouted);
+                subText = nomi::tr(nomi::StrId::BannerVbNotRoutedDesc);
+                highlightColor = theme.warn;
+            } else if (app.bannerState.needDefaultMicHint) {
                 highlight = nomi::tr(nomi::StrId::BannerVbNotDefaultMic);
                 subText = nomi::tr(nomi::StrId::BannerVbNotDefaultMicDesc);
                 highlightColor = theme.accent;
@@ -4360,6 +4384,11 @@ void createUiControls(HWND hwnd, AppState& app) {
                                     WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON, FontKind::Small);
     app.btnSetupSoundSettings = mkButton(ID_BTN_SETUP_SOUND_SETTINGS, nomi::tr(nomi::StrId::BannerSoundSettingsBtn),
                                          WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON, FontKind::Small);
+    app.btnSetupUseVbCable = mkButton(ID_BTN_SETUP_USE_VBCABLE, nomi::tr(nomi::StrId::BannerVbUseCableBtn),
+                                      WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON, FontKind::Small);
+    app.btnSetupDismissDefaultMic =
+        mkButton(ID_BTN_SETUP_DISMISS_DEFAULT_MIC, nomi::tr(nomi::StrId::BannerDismissDefaultMicBtn),
+                 WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON, FontKind::Small);
     app.btnSetupAdb = mkButton(ID_BTN_SETUP_ADB, nomi::tr(nomi::StrId::BannerAdbBtn),
                                WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON, FontKind::Small);
     app.btnSetupWifi = mkButton(ID_BTN_SETUP_WIFI, nomi::tr(nomi::StrId::BannerWifiBtn),
@@ -4576,6 +4605,8 @@ void applyLanguageChange(AppState& app, nomi::AppLanguage newLang) {
     setText(app.btnSetupRecheck, nomi::StrId::BannerRecheck);
     setText(app.btnSetupVbCable, nomi::StrId::BannerVbCableBtn);
     setText(app.btnSetupSoundSettings, nomi::StrId::BannerSoundSettingsBtn);
+    setText(app.btnSetupUseVbCable, nomi::StrId::BannerVbUseCableBtn);
+    setText(app.btnSetupDismissDefaultMic, nomi::StrId::BannerDismissDefaultMicBtn);
     setText(app.btnSetupBtSettings, nomi::StrId::BannerBtSettingsBtn);
     setText(app.btnSetupAdb, nomi::StrId::BannerAdbBtn);
     setText(app.btnSetupWifi, nomi::StrId::BannerWifiBtn);
@@ -5549,6 +5580,8 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 case ID_BTN_SETUP_VBCABLE:
                 case ID_BTN_SETUP_VB_REPAIR:
                 case ID_BTN_SETUP_SOUND_SETTINGS:
+                case ID_BTN_SETUP_USE_VBCABLE:
+                case ID_BTN_SETUP_DISMISS_DEFAULT_MIC:
                 case ID_BTN_SETUP_BT_SETTINGS:
                 case ID_BTN_SETUP_ADB:
                 case ID_BTN_SETUP_WIFI:
@@ -6110,6 +6143,34 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             if (reinterpret_cast<INT_PTR>(res) <= 32) {
                 ShellExecuteW(hwnd, L"open", L"mmsys.cpl", nullptr, nullptr, SW_SHOWNORMAL);
             }
+            break;
+        }
+
+        case ID_BTN_SETUP_USE_VBCABLE: {
+            const int vbIdx = nomi::findVbCableOutputIndex(app->outputs);
+            if (vbIdx >= 0) {
+                const int comboIdx = nomi::deviceIndexToOutputComboIndex(vbIdx, app->outputHasPlaceholder);
+                if (comboIdx >= 0 && app->cbOut) {
+                    SendMessageW(app->cbOut, CB_SETCURSEL, comboIdx, 0);
+                }
+                app->activeOutputId = app->outputs[vbIdx].id;
+                app->config.outputDeviceId = app->outputs[vbIdx].id;
+                app->engine.setOutputDevice(app->outputs[vbIdx].id);
+                saveConfig(*app);
+                syncUiFromStatus(*app, true);
+            } else {
+                populateDeviceCombos(*app, false);
+                syncUiFromStatus(*app, true);
+            }
+            break;
+        }
+
+        case ID_BTN_SETUP_DISMISS_DEFAULT_MIC: {
+            if (!app->config.dismissDefaultMicHint) {
+                app->config.dismissDefaultMicHint = true;
+                saveConfig(*app);
+            }
+            applyAdaptiveLayout(*app, true);
             break;
         }
 

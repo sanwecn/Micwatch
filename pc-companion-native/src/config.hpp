@@ -96,6 +96,7 @@ struct AppConfig {
     float legacyGateThreshold = kLegacyGateThresholdDefault;
     bool echoInterlock = true;
     bool trayNoticeShown = false;
+    bool dismissDefaultMicHint = false;
     bool flashOnDisconnect = true;
     std::wstring muteHotkey = kDefaultMuteHotkey;
     bool presenceWake = true;
@@ -908,6 +909,7 @@ inline std::wstring serializeAppConfigIni(const AppConfig& cfg) {
     appendLine(L"noise_gate", (cfg.noiseSuppression == NoiseSuppressionMode::LegacyGate) ? L"1" : L"0");
     appendLine(L"echo_interlock", cfg.echoInterlock ? L"1" : L"0");
     appendLine(L"tray_notice_shown", cfg.trayNoticeShown ? L"1" : L"0");
+    appendLine(L"dismiss_default_mic_hint", cfg.dismissDefaultMicHint ? L"1" : L"0");
     appendLine(L"flash_on_disconnect", cfg.flashOnDisconnect ? L"1" : L"0");
     appendLine(L"mute_hotkey", cfg.muteHotkey);
     appendLine(L"presence_wake", cfg.presenceWake ? L"1" : L"0");
@@ -1016,6 +1018,8 @@ inline AppConfig parseAppConfigIni(const std::wstring& content) {
             cfg.echoInterlock = parseBoolOrDefault(val, true);
         } else if (detail::equalsInsensitive(key, L"tray_notice_shown")) {
             cfg.trayNoticeShown = parseBoolOrDefault(val, false);
+        } else if (detail::equalsInsensitive(key, L"dismiss_default_mic_hint")) {
+            cfg.dismissDefaultMicHint = parseBoolOrDefault(val, false);
         } else if (detail::equalsInsensitive(key, L"flash_on_disconnect")) {
             cfg.flashOnDisconnect = parseBoolOrDefault(val, true);
         } else if (detail::equalsInsensitive(key, L"mute_hotkey")) {

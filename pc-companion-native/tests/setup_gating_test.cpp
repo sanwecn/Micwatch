@@ -576,7 +576,137 @@ void testHeaderStatusDefaultCaptureTransitions() {
     next.vbCableHealth.outputIsDefaultComm = false;
     assert(nomi::hasHeaderStatusChanged(prev, next));
 
+    // Output route switching away from / back to CABLE Input triggers header repaint
+    prev = next;
+    next.outputIsVbCable = false;
+    assert(nomi::hasHeaderStatusChanged(prev, next));
+    prev = next;
+    next.outputIsVbCable = true;
+    assert(nomi::hasHeaderStatusChanged(prev, next));
+
     std::printf("[PASS] header status default capture transitions\n");
+}
+
+void testOutputRouteTruthAndDismissibleDefaultMicHint() {
+    // 1. isOutputDeviceVbCable helper
+    const std::vector<nomi::AudioDeviceInfo> outputs = {
+        {L"dev-speakers", L"Speakers (Realtek(R) Audio)", true},
+        {L"dev-vbcable", L"CABLE Input (VB-Audio Virtual Cable)", false},
+        {L"dev-headset", L"USB Headset", false},
+    };
+    assert(nomi::isOutputDeviceVbCable(outputs, L"dev-vbcable"));
+    assert(!nomi::isOutputDeviceVbCable(outputs, L"dev-speakers"));
+    assert(!nomi::isOutputDeviceVbCable(outputs, L"dev-headset"));
+    assert(!nomi::isOutputDeviceVbCable(outputs, L""));
+    assert(!nomi::isOutputDeviceVbCable(outputs, L"dev-unknown"));
+
+    // 2. resolveStatusFooter returns Warning (never FooterVirtualMicReady) when output is not CABLE Input
+    for (nomi::ResolvedLanguage lang : {nomi::ResolvedLanguage::Chinese, nomi::ResolvedLanguage::English}) {
+        nomi::EngineStatus st;
+        st.vbcableFound = true;
+        st.outputPaused = false;
+        st.outputIsVbCable = false;
+        st.vbCableHealth.probed = true;
+        st.vbCableHealth.status = nomi::VbCableHealthStatus::Healthy;
+        st.vbCableHealth.outputIsDefaultConsole = true;
+
+        auto fNotRouted = nomi::resolveStatusFooter(st, L"", false, lang);
+        assert(fNotRouted.tone == nomi::StatusFooterTone::Warning);
+        assert(fNotRouted.text == nomi::tr(nomi::StrId::FooterOutputNotVbCable, lang));
+        assert(fNotRouted.text != nomi::tr(nomi::StrId::FooterVirtualMicReady, lang));
+
+        // Even when CABLE Output is not default mic, route mismatch warning takes precedence
+        st.vbCableHealth.outputIsDefaultConsole = false;
+        auto fNotRoutedAndNotDefault = nomi::resolveStatusFooter(st, L"", false, lang);
+        assert(fNotRoutedAndNotDefault.tone == nomi::StatusFooterTone::Warning);
+        assert(fNotRoutedAndNotDefault.text == nomi::tr(nomi::StrId::FooterOutputNotVbCable, lang));
+
+        // Once routed back to CABLE Input, footer recovers immediately
+        st.outputIsVbCable = true;
+        st.vbCableHealth.outputIsDefaultConsole = true;
+        auto fRecovered = nomi::resolveStatusFooter(st, L"", false, lang);
+        assert(fRecovered.tone == nomi::StatusFooterTone::Subtle);
+        assert(fRecovered.text == nomi::tr(nomi::StrId::FooterVirtualMicReady, lang));
+
+        // outputPaused still takes precedence over outputIsVbCable=false
+        st.outputIsVbCable = false;
+        st.outputPaused = true;
+        auto fPaused = nomi::resolveStatusFooter(st, L"", false, lang);
+        assert(fPaused.tone == nomi::StatusFooterTone::Warning);
+        assert(fPaused.text == nomi::tr(nomi::StrId::FooterOutputPaused, lang));
+    }
+
+    // 3. computeSetupBannerState: dismissDefaultMicHint hides only the default-mic hint, never real faults or route mismatch
+    {
+        // Healthy + routed to CABLE Input + not default capture + dismissed -> banner completely hidden (0px)
+        auto bDismissed = nomi::computeSetupBannerState(
+            nomi::ModePref::Wifi, /*vbCableFound=*/true, /*adbMissing=*/false, /*collapsed=*/false,
+            nomi::VbCableHealthStatus::Healthy, /*watchAppMissing=*/false, /*outputNotDefaultCapture=*/true,
+            /*btPairingMissing=*/false, /*outputNotVbCable=*/false, /*dismissDefaultMicHint=*/true);
+        assert(!bDismissed.visible);
+        assert(!bDismissed.needDefaultMicHint);
+        assert(!bDismissed.needSoundSettings);
+        assert(!bDismissed.needVbRouteFix);
+        assert(!bDismissed.hasVbCableRow());
+        assert(bDismissed.missingCount == 0);
+        assert(bDismissed.bannerHeight == 0);
+        assert(bDismissed.layoutOffsetY == 0);
+
+        // Same state, but output switched to physical speaker (outputNotVbCable=true) -> banner MUST reappear with route fix
+        auto bRouteFix = nomi::computeSetupBannerState(
+            nomi::ModePref::Wifi, /*vbCableFound=*/true, /*adbMissing=*/false, /*collapsed=*/false,
+            nomi::VbCableHealthStatus::Healthy, /*watchAppMissing=*/false, /*outputNotDefaultCapture=*/true,
+            /*btPairingMissing=*/false, /*outputNotVbCable=*/true, /*dismissDefaultMicHint=*/true);
+        assert(bRouteFix.visible);
+        assert(bRouteFix.needVbRouteFix);
+        assert(!bRouteFix.needDefaultMicHint);
+        assert(!bRouteFix.needSoundSettings);
+        assert(bRouteFix.hasVbCableRow());
+        assert(bRouteFix.missingCount == 1);
+        assert(bRouteFix.layoutOffsetY == nomi::kSetupBannerHeaderHeight + nomi::kSetupBannerRowHeight +
+                                              nomi::kSetupBannerBottomPad + nomi::kSetupBannerGapBelow);
+
+        // Unhealthy VB-Cable states MUST NOT be suppressed even when dismissDefaultMicHint=true
+        const nomi::VbCableHealthStatus faults[] = {
+            nomi::VbCableHealthStatus::MissingDriver,          nomi::VbCableHealthStatus::InputDisabled,
+            nomi::VbCableHealthStatus::InputMutedOrLowVolume,  nomi::VbCableHealthStatus::OutputDisabledOrMissing,
+            nomi::VbCableHealthStatus::OutputMutedOrLowVolume,
+        };
+        for (auto fault : faults) {
+            const bool found = (fault != nomi::VbCableHealthStatus::MissingDriver &&
+                                fault != nomi::VbCableHealthStatus::InputDisabled);
+            auto bFault = nomi::computeSetupBannerState(
+                nomi::ModePref::Wifi, found, /*adbMissing=*/false, /*collapsed=*/false, fault,
+                /*watchAppMissing=*/false, /*outputNotDefaultCapture=*/true, /*btPairingMissing=*/false,
+                /*outputNotVbCable=*/false, /*dismissDefaultMicHint=*/true);
+            assert(bFault.visible);
+            assert(bFault.hasVbCableRow());
+            assert(bFault.missingCount == 1);
+            assert(!bFault.needDefaultMicHint);
+        }
+    }
+
+    // 4. AppConfig INI persistence and backward compatibility for dismiss_default_mic_hint
+    {
+        nomi::AppConfig defCfg;
+        assert(!defCfg.dismissDefaultMicHint);
+        const std::wstring defIni = nomi::serializeAppConfigIni(defCfg);
+        assert(defIni.find(L"dismiss_default_mic_hint=0\r\n") != std::wstring::npos);
+        assert(!nomi::parseAppConfigIni(defIni).dismissDefaultMicHint);
+
+        // Legacy config.ini without the key falls back cleanly to false
+        const nomi::AppConfig legacyCfg = nomi::parseAppConfigIni(L"[Settings]\r\nmode=wifi\r\n");
+        assert(!legacyCfg.dismissDefaultMicHint);
+
+        // Persisted true round-trips cleanly
+        nomi::AppConfig dismissedCfg;
+        dismissedCfg.dismissDefaultMicHint = true;
+        const std::wstring dismissedIni = nomi::serializeAppConfigIni(dismissedCfg);
+        assert(dismissedIni.find(L"dismiss_default_mic_hint=1\r\n") != std::wstring::npos);
+        assert(nomi::parseAppConfigIni(dismissedIni).dismissDefaultMicHint);
+    }
+
+    std::printf("[PASS] output route truth, one-click route fix, and dismissible default mic hint\n");
 }
 
 } // namespace
@@ -590,6 +720,7 @@ int main() {
     testVbCableHealthClassification();
     testSetupBannerAndFooterHealthStates();
     testHeaderStatusDefaultCaptureTransitions();
+    testOutputRouteTruthAndDismissibleDefaultMicHint();
     std::printf("ALL SETUP GATING TESTS PASSED\n");
     return 0;
 }

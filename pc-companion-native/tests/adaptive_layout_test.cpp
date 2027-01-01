@@ -111,6 +111,12 @@ void verifyLayoutGeometry(nomi::ModePref mode, bool duplexActive,
     if (lo.showBannerSoundSettings) {
         visible.push_back({"btnSetupSoundSettings", lo.btnSetupSoundSettings});
     }
+    if (lo.showBannerUseVbCable) {
+        visible.push_back({"btnSetupUseVbCable", lo.btnSetupUseVbCable});
+    }
+    if (lo.showBannerDismissDefaultMic) {
+        visible.push_back({"btnSetupDismissDefaultMic", lo.btnSetupDismissDefaultMic});
+    }
     if (lo.showBannerAdb) {
         visible.push_back({"btnSetupAdb", lo.btnSetupAdb});
         visible.push_back({"btnSetupWifi", lo.btnSetupWifi});
@@ -1068,6 +1074,8 @@ void testDynamicTextMeasurementWidthHints() {
     enHints.rbBtW = 94;
     enHints.btnSetupSoundSettingsW = 114;
     enHints.btnSetupVbRepairW = 84;
+    enHints.btnSetupUseVbCableW = 126;
+    enHints.btnSetupDismissDefaultMicW = 102;
     enHints.btnSetupBtSettingsW = 132;
     enHints.chkEchoW = 172;
     enHints.chkAutostartW = 128;
@@ -1105,6 +1113,46 @@ void testDynamicTextMeasurementWidthHints() {
     assert(loBtBanner.btnSetupBtSettings.w >= enHints.btnSetupBtSettingsW);
     assert(loBtBanner.btnSetupBtSettings.x + loBtBanner.btnSetupBtSettings.w <= 464);
     verifyLayoutGeometry(ModePref::Bluetooth, false, btBanner, false, true, false, false, enHints);
+
+    // 2c. Setup banner route-fix and dismissible default-mic hint rows stay within bounds and never overlap
+    const SetupBannerState routeFixBanner =
+        computeSetupBannerState(ModePref::Wifi, true, false, false, VbCableHealthStatus::Healthy, false, true, false,
+                                /*outputNotVbCable=*/true, /*dismissDefaultMicHint=*/true);
+    const WindowLayout loRouteFix = computeWindowLayout(ModePref::Wifi, false, routeFixBanner, false, true, false,
+                                                        SensorPanelConfig{}, false, enHints);
+    assert(loRouteFix.showBannerUseVbCable);
+    assert(!loRouteFix.showBannerSoundSettings && !loRouteFix.showBannerDismissDefaultMic);
+    assert(loRouteFix.btnSetupUseVbCable.w >= enHints.btnSetupUseVbCableW);
+    assert(loRouteFix.btnSetupUseVbCable.x + loRouteFix.btnSetupUseVbCable.w <= 464);
+    assert(shouldDefaultBannerCollapsed(ModePref::Wifi, false, routeFixBanner, loRouteFix.clientHeight - 1, false, true,
+                                        false, SensorPanelConfig{}, false, enHints));
+    assert(!shouldDefaultBannerCollapsed(ModePref::Wifi, false, routeFixBanner, loRouteFix.clientHeight, false, true,
+                                         false, SensorPanelConfig{}, false, enHints));
+    verifyLayoutGeometry(ModePref::Wifi, false, routeFixBanner, false, true, false, false, enHints);
+
+    const SetupBannerState defaultMicBanner =
+        computeSetupBannerState(ModePref::Wifi, true, false, false, VbCableHealthStatus::Healthy, false, true, false,
+                                /*outputNotVbCable=*/false, /*dismissDefaultMicHint=*/false);
+    const WindowLayout loDefaultMic = computeWindowLayout(ModePref::Wifi, false, defaultMicBanner, false, true, false,
+                                                          SensorPanelConfig{}, false, enHints);
+    assert(loDefaultMic.showBannerSoundSettings && loDefaultMic.showBannerDismissDefaultMic);
+    assert(loDefaultMic.btnSetupSoundSettings.w >= enHints.btnSetupSoundSettingsW);
+    assert(loDefaultMic.btnSetupDismissDefaultMic.w >= enHints.btnSetupDismissDefaultMicW);
+    assert(loDefaultMic.btnSetupDismissDefaultMic.x + loDefaultMic.btnSetupDismissDefaultMic.w <
+           loDefaultMic.btnSetupSoundSettings.x);
+    assert(loDefaultMic.btnSetupSoundSettings.x + loDefaultMic.btnSetupSoundSettings.w <= 464);
+    verifyLayoutGeometry(ModePref::Wifi, false, defaultMicBanner, false, true, false, false, enHints);
+
+    // Dismissing default-mic hint collapses the setup banner completely (layoutOffsetY: 96 -> 0)
+    const SetupBannerState dismissedBanner =
+        computeSetupBannerState(ModePref::Wifi, true, false, false, VbCableHealthStatus::Healthy, false, true, false,
+                                /*outputNotVbCable=*/false, /*dismissDefaultMicHint=*/true);
+    const WindowLayout loDismissed = computeWindowLayout(ModePref::Wifi, false, dismissedBanner, false, true, false,
+                                                         SensorPanelConfig{}, false, enHints);
+    assert(defaultMicBanner.layoutOffsetY == 96);
+    assert(dismissedBanner.layoutOffsetY == 0);
+    assert(!loDismissed.showBanner);
+    assert(loDefaultMic.clientHeight - loDismissed.clientHeight == defaultMicBanner.bannerHeight + 6);
 
     // 3. Zero overlaps across all modes, duplex states, and banners with widened English hints
     for (ModePref m : {ModePref::Auto, ModePref::Usb, ModePref::Wifi, ModePref::WifiMic, ModePref::Bluetooth}) {
