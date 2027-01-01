@@ -8,6 +8,7 @@ import android.view.View;
 public class TextView extends View {
     private CharSequence text = "";
     private int textColor;
+    private float textSizeSp = 14f;
     private int minHeight;
     private int minWidth;
     private boolean singleLine;
@@ -25,7 +26,8 @@ public class TextView extends View {
     public CharSequence getText() { return text; }
     public void setTextColor(int color) { this.textColor = color; }
     public int getTextColor() { return textColor; }
-    public void setTextSize(int unit, float size) {}
+    public void setTextSize(int unit, float size) { this.textSizeSp = size; }
+    public float getTextSize() { return textSizeSp; }
     public void setTypeface(Typeface tf) {}
     public void setGravity(int gravity) {}
     public void setLineSpacing(float add, float mult) {}

@@ -8,6 +8,7 @@ import android.graphics.drawable.Drawable;
 
 public class View {
     public static final int VISIBLE = 0;
+    public static final int INVISIBLE = 4;
     public static final int GONE = 8;
 
     public interface OnClickListener {
@@ -24,6 +25,7 @@ public class View {
     private int minimumHeight;
     private int visibility = VISIBLE;
     private int width, height, top, bottom;
+    private ViewGroup.LayoutParams layoutParams;
     private OnClickListener clickListener;
     public int setBackgroundCount = 0;
     public int postCount = 0;
@@ -71,6 +73,16 @@ public class View {
     public int getHeight() { return height; }
     public int getTop() { return top; }
     public int getBottom() { return bottom; }
+
+    public void setLayoutParams(ViewGroup.LayoutParams params) { this.layoutParams = params; }
+    public ViewGroup.LayoutParams getLayoutParams() { return layoutParams; }
+
+    public void layout(int l, int t, int r, int b) {
+        this.top = t;
+        this.bottom = b;
+        this.width = r - l;
+        this.height = b - t;
+    }
 
     public boolean post(Runnable action) {
         this.postCount++;

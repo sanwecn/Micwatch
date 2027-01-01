@@ -4,6 +4,8 @@ import android.content.Context;
 import android.graphics.drawable.GradientDrawable;
 import android.text.TextUtils;
 import android.view.View;
+import android.view.ViewGroup;
+import android.view.WindowInsets;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
@@ -29,6 +31,7 @@ public class WifiPairingViewTest {
         testSafeBufferZeroingBoundaries();
         testBusyKeypadLockFocusIsolationAndZeroAllocations();
         testErrorRecoverySmartFocusAndBilingualRefresh();
+        testSmallRoundScreenVisibleBounds();
         System.out.println("WifiPairingViewTest: all " + TestSupport.passedCount() + " assertions passed.");
     }
 
@@ -186,10 +189,10 @@ public class WifiPairingViewTest {
     private static void testTouchTargetHeights() {
         Context ctx = new Context();
         WifiPairingView view = new WifiPairingView(ctx);
-        ScrollView scroll = (ScrollView) view.getChildAt(0);
-        LinearLayout container = (LinearLayout) scroll.getChildAt(0);
-        TextView titleView = (TextView) container.getChildAt(0);
-        TextView hintView = (TextView) container.getChildAt(2);
+        LinearLayout header = view.getHeaderContainerForTest();
+        TestSupport.assertTrue("pinned header container exists", header != null);
+        TextView titleView = (TextView) header.getChildAt(0);
+        TextView hintView = (TextView) header.getChildAt(2);
         TestSupport.assertEquals("titleView enables END ellipsize", TextUtils.TruncateAt.END, titleView.getEllipsize());
         TestSupport.assertEquals("hintView enables END ellipsize", TextUtils.TruncateAt.END, hintView.getEllipsize());
 
@@ -207,7 +210,7 @@ public class WifiPairingViewTest {
     private static void testDrawableReuseZeroAllocationsAndBoundaryScrolls() {
         Context ctx = new Context();
         WifiPairingView view = new WifiPairingView(ctx);
-        ScrollView scroll = (ScrollView) view.getChildAt(0);
+        ScrollView scroll = view.getScrollViewForTest();
         TextView[] targets = view.getFocusTargetsForTest();
 
         GradientDrawable[] initialDrawables = new GradientDrawable[targets.length];
@@ -640,6 +643,277 @@ public class WifiPairingViewTest {
             view.showValidationError(WifiPairingError.SERVICE_NOT_READY);
             TestSupport.assertEquals("SERVICE_NOT_READY focuses CONFIRM",
                     WifiPairingView.FOCUS_KEY_CONFIRM, view.getFocusedIndex());
+        } finally {
+            WatchStrings.setLanguagePref(WatchStrings.LangPref.AUTO);
+        }
+    }
+
+    private static int measureViewHeightPx(View child, float density, float fontScale) {
+        if (child.getVisibility() == View.GONE) {
+            return 0;
+        }
+        ViewGroup.LayoutParams lp = child.getLayoutParams();
+        if (lp != null && lp.height > 0) {
+            return lp.height;
+        }
+        if (child instanceof TextView) {
+            TextView tv = (TextView) child;
+            int textLinePx = (int) Math.ceil(tv.getTextSize() * density * fontScale * 1.32f);
+            int contentH = textLinePx + tv.getPaddingTop() + tv.getPaddingBottom();
+            return Math.max(contentH, Math.max(tv.getMinHeight(), tv.getMinimumHeight()));
+        }
+        if (child instanceof LinearLayout) {
+            // Horizontal button rows inside contentContainer
+            LinearLayout row = (LinearLayout) child;
+            int maxH = 0;
+            for (int i = 0; i < row.getChildCount(); i++) {
+                int h = measureViewHeightPx(row.getChildAt(i), density, fontScale);
+                if (h > maxH) {
+                    maxH = h;
+                }
+            }
+            return maxH + row.getPaddingTop() + row.getPaddingBottom();
+        }
+        return child.getMinimumHeight();
+    }
+
+    private static int layoutVerticalLinear(LinearLayout container, int widthPx, float density, float fontScale) {
+        int y = container.getPaddingTop();
+        int innerL = container.getPaddingLeft();
+        int innerR = Math.max(innerL, widthPx - container.getPaddingRight());
+        for (int i = 0; i < container.getChildCount(); i++) {
+            View child = container.getChildAt(i);
+            if (child.getVisibility() == View.GONE) {
+                child.layout(innerL, y, innerR, y);
+                continue;
+            }
+            int topMargin = 0;
+            int bottomMargin = 0;
+            ViewGroup.LayoutParams lp = child.getLayoutParams();
+            if (lp instanceof ViewGroup.MarginLayoutParams) {
+                ViewGroup.MarginLayoutParams mlp = (ViewGroup.MarginLayoutParams) lp;
+                topMargin = mlp.topMargin;
+                bottomMargin = mlp.bottomMargin;
+            }
+            y += topMargin;
+            int h = measureViewHeightPx(child, density, fontScale);
+            child.layout(innerL, y, innerR, y + h);
+            y += h + bottomMargin;
+        }
+        return y + container.getPaddingBottom();
+    }
+
+    private static void layoutPairingView(WifiPairingView view, int widthPx, int heightPx, float density, float fontScale) {
+        view.layout(0, 0, widthPx, heightPx);
+        LinearLayout header = view.getHeaderContainerForTest();
+        ScrollView scroll = view.getScrollViewForTest();
+        LinearLayout content = (LinearLayout) scroll.getChildAt(0);
+
+        int headerH = layoutVerticalLinear(header, widthPx, density, fontScale);
+        header.layout(0, 0, widthPx, headerH);
+
+        int scrollTop = headerH;
+        int scrollBottom = Math.max(scrollTop, heightPx);
+        scroll.layout(0, scrollTop, widthPx, scrollBottom);
+
+        int contentH = layoutVerticalLinear(content, widthPx - scroll.getPaddingLeft() - scroll.getPaddingRight(),
+                density, fontScale);
+        content.layout(0, 0, Math.max(0, widthPx - scroll.getPaddingLeft() - scroll.getPaddingRight()), contentH);
+
+        // Re-clamp existing scrollY after layout height changes, matching Android ScrollView.onLayout
+        scroll.smoothScrollTo(0, scroll.getScrollY());
+    }
+
+    private static void assertHeaderChildInSafeViewport(
+            String label, LinearLayout header, View child, int safeTop, int safeBottom) {
+        TestSupport.assertEquals(label + " is VISIBLE", View.VISIBLE, child.getVisibility());
+        int screenTop = header.getTop() + child.getTop();
+        int screenBottom = header.getTop() + child.getBottom();
+        TestSupport.assertTrue(label + " has non-zero height (" + screenTop + ".." + screenBottom + ")",
+                screenBottom > screenTop);
+        TestSupport.assertTrue(label + " screenTop (" + screenTop + ") >= safeTop (" + safeTop + ")",
+                screenTop >= safeTop);
+        TestSupport.assertTrue(label + " screenBottom (" + screenBottom + ") <= safeBottom (" + safeBottom + ")",
+                screenBottom <= safeBottom);
+    }
+
+    private static void assertScrollRowInSafeViewport(
+            String label, LinearLayout header, ScrollView scroll, View row, int safeBottom) {
+        int viewportTop = scroll.getTop() + scroll.getPaddingTop();
+        int viewportBottom = scroll.getBottom() - scroll.getPaddingBottom();
+        TestSupport.assertTrue(label + " scroll viewport does not overlap pinned header ("
+                + viewportTop + " >= " + header.getBottom() + ")", viewportTop >= header.getBottom());
+        TestSupport.assertTrue(label + " scroll viewport bottom (" + viewportBottom + ") <= safeBottom ("
+                + safeBottom + ")", viewportBottom <= safeBottom);
+
+        int screenTop = viewportTop + row.getTop() - scroll.getScrollY();
+        int screenBottom = viewportTop + row.getBottom() - scroll.getScrollY();
+        TestSupport.assertTrue(label + " has non-zero height (" + screenTop + ".." + screenBottom + ")",
+                screenBottom > screenTop);
+        TestSupport.assertTrue(label + " screenTop (" + screenTop + ") >= viewportTop (" + viewportTop + ")",
+                screenTop >= viewportTop);
+        TestSupport.assertTrue(label + " screenBottom (" + screenBottom + ") <= viewportBottom (" + viewportBottom + ")",
+                screenBottom <= viewportBottom);
+    }
+
+    private static void testSmallRoundScreenVisibleBounds() {
+        WatchStrings.setActiveLangForTest(WatchStrings.Lang.ZH);
+        try {
+            // 192 dp x 192 dp round Wear OS display (384x384 px @ density=2.0f)
+            // Safe round inset = ceil(384 * 0.1465) = 57 px (28.5 dp), safe height = 270 px (135 dp)
+            final int screenW = 384;
+            final int screenH = 384;
+            final float density = 2.0f;
+            final float fontScale = 1.0f;
+            final int safeTop = 57;
+            final int safeBottom = screenH - 57; // 327
+
+            Context ctx = new Context();
+            ctx.getResources().getDisplayMetrics().density = density;
+            ctx.getResources().getDisplayMetrics().scaledDensity = density;
+            ctx.getResources().getDisplayMetrics().widthPixels = screenW;
+            ctx.getResources().getDisplayMetrics().heightPixels = screenH;
+            ctx.getResources().getConfiguration().screenRound = true;
+
+            WifiPairingView view = new WifiPairingView(ctx);
+            LinearLayout header = view.getHeaderContainerForTest();
+            ScrollView scroll = view.getScrollViewForTest();
+            LinearLayout content = (LinearLayout) scroll.getChildAt(0);
+            TextView codeView = view.getCodeDisplayViewForTest();
+            TextView hintView = view.getHintViewForTest();
+            View progressBar = view.getBusyProgressBarForTest();
+            View[] focusRows = view.getFocusRowsForTest();
+            TextView[] targets = view.getFocusTargetsForTest();
+
+            final int[] usbCalls = new int[]{0};
+            final int[] cancelCalls = new int[]{0};
+            view.setListener(new WifiPairingView.Listener() {
+                @Override
+                public void onPairingCodeSubmitted(char[] codeDigits) {
+                    view.setBusy(true);
+                }
+
+                @Override
+                public void onSwitchToUsb() {
+                    usbCalls[0]++;
+                }
+
+                @Override
+                public void onCancel() {
+                    cancelCalls[0]++;
+                }
+            });
+
+            // Verify safe padding split between pinned header and scrollView
+            TestSupport.assertEquals("round 192dp header top padding", safeTop, header.getPaddingTop());
+            TestSupport.assertEquals("round 192dp header bottom padding", 0, header.getPaddingBottom());
+            TestSupport.assertEquals("round 192dp scroll top padding", 0, scroll.getPaddingTop());
+            TestSupport.assertEquals("round 192dp scroll bottom padding", safeTop, scroll.getPaddingBottom());
+
+            layoutPairingView(view, screenW, screenH, density, fontScale);
+            TestSupport.assertTrue("keypad+actions content (" + content.getHeight()
+                    + "px) exceeds 192dp safe viewport (" + (safeBottom - safeTop) + "px)",
+                    content.getHeight() > (safeBottom - safeTop));
+
+            // 1. Touch submission: enter 6 digits via touch, tap CONFIRM -> DERIVING -> VERIFYING
+            int[] touchDigits = new int[]{0, 1, 2, 3, 4, 5}; // "123456"
+            for (int idx : touchDigits) {
+                targets[idx].performClick();
+            }
+            targets[WifiPairingView.FOCUS_KEY_CONFIRM].performClick();
+            layoutPairingView(view, screenW, screenH, density, fontScale);
+            // Re-run scroll after busyProgressBar layout update (as happens after Android layout pass)
+            view.setVerifying();
+            layoutPairingView(view, screenW, screenH, density, fontScale);
+
+            TestSupport.assertEquals("touch submit retained code", "1 2 3  4 5 6", view.getDisplayedCodeText().toString());
+            TestSupport.assertEquals("touch submit moved focus to BACK", WifiPairingView.FOCUS_BTN_BACK, view.getFocusedIndex());
+            assertHeaderChildInSafeViewport("touch busy codeDisplay", header, codeView, safeTop, safeBottom);
+            assertHeaderChildInSafeViewport("touch busy hintView", header, hintView, safeTop, safeBottom);
+            assertHeaderChildInSafeViewport("touch busy progressBar", header, progressBar, safeTop, safeBottom);
+            assertScrollRowInSafeViewport("touch busy actionRow (USB/Back)", header, scroll,
+                    focusRows[WifiPairingView.FOCUS_BTN_BACK], safeBottom);
+
+            // 2. Crown navigation while busy: toggle BACK <-> USB and confirm status + actions stay visible
+            view.moveFocus(-1);
+            TestSupport.assertEquals("busy crown focuses USB", WifiPairingView.FOCUS_BTN_USB, view.getFocusedIndex());
+            assertHeaderChildInSafeViewport("busy crown USB codeDisplay", header, codeView, safeTop, safeBottom);
+            assertHeaderChildInSafeViewport("busy crown USB hintView", header, hintView, safeTop, safeBottom);
+            assertHeaderChildInSafeViewport("busy crown USB progressBar", header, progressBar, safeTop, safeBottom);
+            assertScrollRowInSafeViewport("busy crown USB actionRow", header, scroll,
+                    focusRows[WifiPairingView.FOCUS_BTN_USB], safeBottom);
+
+            // 3. Error recovery: KEY_MISMATCH focuses row 3 DELETE while keeping retained code & error hint visible
+            view.showValidationError(WifiPairingError.KEY_MISMATCH);
+            layoutPairingView(view, screenW, screenH, density, fontScale);
+            TestSupport.assertEquals("KEY_MISMATCH focuses DELETE", WifiPairingView.FOCUS_KEY_DELETE, view.getFocusedIndex());
+            assertHeaderChildInSafeViewport("KEY_MISMATCH codeDisplay", header, codeView, safeTop, safeBottom);
+            assertHeaderChildInSafeViewport("KEY_MISMATCH error hintView", header, hintView, safeTop, safeBottom);
+            assertScrollRowInSafeViewport("KEY_MISMATCH row 3 DELETE", header, scroll,
+                    focusRows[WifiPairingView.FOCUS_KEY_DELETE], safeBottom);
+
+            // 4. Error recovery: TIMEOUT focuses row 3 CONFIRM while keeping retained code & error hint visible
+            view.showValidationError(WifiPairingError.TIMEOUT);
+            layoutPairingView(view, screenW, screenH, density, fontScale);
+            TestSupport.assertEquals("TIMEOUT focuses CONFIRM", WifiPairingView.FOCUS_KEY_CONFIRM, view.getFocusedIndex());
+            assertHeaderChildInSafeViewport("TIMEOUT codeDisplay", header, codeView, safeTop, safeBottom);
+            assertHeaderChildInSafeViewport("TIMEOUT error hintView", header, hintView, safeTop, safeBottom);
+            assertScrollRowInSafeViewport("TIMEOUT row 3 CONFIRM", header, scroll,
+                    focusRows[WifiPairingView.FOCUS_KEY_CONFIRM], safeBottom);
+
+            // 5. Crown submission from focused CONFIRM key -> DERIVING keeps progress + code + actions visible
+            view.activateFocusedItem();
+            layoutPairingView(view, screenW, screenH, density, fontScale);
+            TestSupport.assertTrue("crown submit enters busy", view.isBusy());
+            assertHeaderChildInSafeViewport("crown busy codeDisplay", header, codeView, safeTop, safeBottom);
+            assertHeaderChildInSafeViewport("crown busy hintView", header, hintView, safeTop, safeBottom);
+            assertHeaderChildInSafeViewport("crown busy progressBar", header, progressBar, safeTop, safeBottom);
+            assertScrollRowInSafeViewport("crown busy actionRow", header, scroll,
+                    focusRows[WifiPairingView.FOCUS_BTN_BACK], safeBottom);
+
+            // Cancel and USB remain actionable while busy
+            targets[WifiPairingView.FOCUS_BTN_USB].performClick();
+            TestSupport.assertEquals("USB actionable on 192dp round screen while busy", 1, usbCalls[0]);
+            targets[WifiPairingView.FOCUS_BTN_BACK].performClick();
+            TestSupport.assertEquals("Back actionable on 192dp round screen while busy", 1, cancelCalls[0]);
+
+            // 6. Short code validation (< 6 digits) keeps error hint and row 3 visible together
+            view.reset();
+            layoutPairingView(view, screenW, screenH, density, fontScale);
+            targets[0].performClick();
+            targets[WifiPairingView.FOCUS_KEY_CONFIRM].performClick();
+            layoutPairingView(view, screenW, screenH, density, fontScale);
+            TestSupport.assertTrue("SIX_DIGITS shows error", view.isShowingError());
+            assertHeaderChildInSafeViewport("SIX_DIGITS codeDisplay", header, codeView, safeTop, safeBottom);
+            assertHeaderChildInSafeViewport("SIX_DIGITS error hintView", header, hintView, safeTop, safeBottom);
+            assertScrollRowInSafeViewport("SIX_DIGITS row 3 CONFIRM", header, scroll,
+                    focusRows[WifiPairingView.FOCUS_KEY_CONFIRM], safeBottom);
+
+            // 7. Worst-case 192 dp round screen + 30 px flat-tire chin (120 dp safe height)
+            WindowInsets chinInsets = new WindowInsets();
+            chinInsets.round = true;
+            chinInsets.bottomInset = 30;
+            view.onApplyWindowInsets(chinInsets);
+            final int chinSafeBottom = screenH - (safeTop + 30); // 297
+            TestSupport.assertEquals("round+chin scroll bottom padding", safeTop + 30, scroll.getPaddingBottom());
+
+            view.reset();
+            enterDigits(view, "654321");
+            focusIndex(view, WifiPairingView.FOCUS_KEY_CONFIRM);
+            view.activateFocusedItem();
+            layoutPairingView(view, screenW, screenH, density, fontScale);
+            assertHeaderChildInSafeViewport("round+chin busy codeDisplay", header, codeView, safeTop, chinSafeBottom);
+            assertHeaderChildInSafeViewport("round+chin busy hintView", header, hintView, safeTop, chinSafeBottom);
+            assertHeaderChildInSafeViewport("round+chin busy progressBar", header, progressBar, safeTop, chinSafeBottom);
+            assertScrollRowInSafeViewport("round+chin busy actionRow", header, scroll,
+                    focusRows[WifiPairingView.FOCUS_BTN_BACK], chinSafeBottom);
+
+            view.showValidationError(WifiPairingError.KEY_MISMATCH);
+            layoutPairingView(view, screenW, screenH, density, fontScale);
+            assertHeaderChildInSafeViewport("round+chin error codeDisplay", header, codeView, safeTop, chinSafeBottom);
+            assertHeaderChildInSafeViewport("round+chin error hintView", header, hintView, safeTop, chinSafeBottom);
+            assertScrollRowInSafeViewport("round+chin error row 3 DELETE", header, scroll,
+                    focusRows[WifiPairingView.FOCUS_KEY_DELETE], chinSafeBottom);
         } finally {
             WatchStrings.setLanguagePref(WatchStrings.LangPref.AUTO);
         }

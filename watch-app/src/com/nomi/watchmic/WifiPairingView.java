@@ -10,6 +10,7 @@ import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
 import android.widget.LinearLayout;
+import android.widget.ScrollView;
 import android.widget.TextView;
 
 import java.util.Arrays;
@@ -73,21 +74,21 @@ public final class WifiPairingView extends WatchOverlayView {
     private Listener listener;
 
     public WifiPairingView(Context context) {
-        super(context, 8f, 6f, 6f);
+        super(context, 8f, 6f, 6f, true);
         setClickable(true);
         setFocusable(true);
 
         titleView = new TextView(context);
         titleView.setText(WatchStrings.pairingTitle());
         titleView.setTextColor(FG_PRIMARY);
-        titleView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        titleView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
         titleView.setTypeface(Typeface.DEFAULT_BOLD);
         titleView.setGravity(Gravity.CENTER);
         titleView.setSingleLine(true);
         titleView.setEllipsize(TextUtils.TruncateAt.END);
         LayoutParams titleLp = new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT);
-        titleLp.bottomMargin = dp(3f);
-        contentContainer.addView(titleView, titleLp);
+        titleLp.bottomMargin = dp(2f);
+        headerContainer.addView(titleView, titleLp);
 
         codeDisplayView = new TextView(context);
         codeDisplayView.setTextColor(FG_PRIMARY);
@@ -95,11 +96,11 @@ public final class WifiPairingView extends WatchOverlayView {
         codeDisplayView.setTypeface(Typeface.DEFAULT_BOLD);
         codeDisplayView.setGravity(Gravity.CENTER);
         codeDisplayView.setSingleLine(true);
-        codeDisplayView.setPadding(dp(8f), dp(4f), dp(8f), dp(4f));
+        codeDisplayView.setPadding(dp(8f), dp(3f), dp(8f), dp(3f));
         applyFocusBackground(codeDisplayView, 8f, false);
         LayoutParams codeLp = new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT);
-        codeLp.bottomMargin = dp(2.5f);
-        contentContainer.addView(codeDisplayView, codeLp);
+        codeLp.bottomMargin = dp(2f);
+        headerContainer.addView(codeDisplayView, codeLp);
 
         hintView = new TextView(context);
         hintView.setText(WatchStrings.pairingHintDefault());
@@ -109,14 +110,14 @@ public final class WifiPairingView extends WatchOverlayView {
         hintView.setSingleLine(true);
         hintView.setEllipsize(TextUtils.TruncateAt.END);
         LayoutParams hintLp = new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT);
-        hintLp.bottomMargin = dp(3f);
-        contentContainer.addView(hintView, hintLp);
+        hintLp.bottomMargin = dp(2f);
+        headerContainer.addView(hintView, hintLp);
 
         busyProgressBar = new BusyProgressBarView(context);
-        busyProgressBar.setVisibility(GONE);
+        busyProgressBar.setVisibility(INVISIBLE);
         LayoutParams progressLp = new LayoutParams(LayoutParams.MATCH_PARENT, Math.max(2, dp(3f)));
-        progressLp.bottomMargin = dp(3f);
-        contentContainer.addView(busyProgressBar, progressLp);
+        progressLp.bottomMargin = dp(2f);
+        headerContainer.addView(busyProgressBar, progressLp);
 
         // Compact 3x4 numeric keypad grid
         int keyGap = dp(3f);
@@ -280,11 +281,12 @@ public final class WifiPairingView extends WatchOverlayView {
             this.busyPhase = BusyPhase.DERIVING;
             this.activeError = null;
             setHint(WatchStrings.pairingHintDeriving(), false);
+            updateBusyChrome();
             moveFocusOutOfKeypadIfNeeded();
         } else {
             this.busyPhase = BusyPhase.NONE;
+            updateBusyChrome();
         }
-        updateBusyChrome();
         updateFocusStyles();
     }
 
@@ -293,8 +295,8 @@ public final class WifiPairingView extends WatchOverlayView {
         this.busyPhase = BusyPhase.VERIFYING;
         this.activeError = null;
         setHint(WatchStrings.pairingHintVerifying(), false);
-        moveFocusOutOfKeypadIfNeeded();
         updateBusyChrome();
+        moveFocusOutOfKeypadIfNeeded();
         updateFocusStyles();
     }
 
@@ -344,6 +346,22 @@ public final class WifiPairingView extends WatchOverlayView {
 
     public boolean isShowingError() {
         return showingError;
+    }
+
+    LinearLayout getHeaderContainerForTest() {
+        return headerContainer;
+    }
+
+    ScrollView getScrollViewForTest() {
+        return scrollView;
+    }
+
+    View getBusyProgressBarForTest() {
+        return busyProgressBar;
+    }
+
+    View[] getFocusRowsForTest() {
+        return focusRows;
     }
 
     TextView[] getFocusTargetsForTest() {
@@ -527,10 +545,8 @@ public final class WifiPairingView extends WatchOverlayView {
                 }
                 break;
         }
-        if (target != focusedIndex) {
-            focusedIndex = target;
-            scrollFocusedItemIntoView();
-        }
+        focusedIndex = target;
+        scrollFocusedItemIntoView();
     }
 
     private void updateBusyChrome() {
@@ -547,7 +563,7 @@ public final class WifiPairingView extends WatchOverlayView {
     private void stopBusyIndicator() {
         if (busyProgressBar != null) {
             busyProgressBar.stopAnimation();
-            busyProgressBar.setVisibility(GONE);
+            busyProgressBar.setVisibility(INVISIBLE);
         }
     }
 

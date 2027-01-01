@@ -29,6 +29,7 @@ abstract class WatchOverlayView extends LinearLayout {
     // Wear OS inscribed-square safe inset factor: (1 - sqrt(2)/2) / 2 ~= 0.14645
     static final float ROUND_INSET_FACTOR = 0.1465f;
 
+    protected final LinearLayout headerContainer;
     protected final ScrollView scrollView;
     protected final LinearLayout contentContainer;
 
@@ -58,6 +59,15 @@ abstract class WatchOverlayView extends LinearLayout {
     };
 
     WatchOverlayView(Context context, float baseHorizDp, float baseTopDp, float baseBottomDp) {
+        this(context, baseHorizDp, baseTopDp, baseBottomDp, false);
+    }
+
+    WatchOverlayView(
+            Context context,
+            float baseHorizDp,
+            float baseTopDp,
+            float baseBottomDp,
+            boolean withPinnedHeader) {
         super(context);
         this.baseHorizDp = baseHorizDp;
         this.baseTopDp = baseTopDp;
@@ -74,6 +84,16 @@ abstract class WatchOverlayView extends LinearLayout {
 
         isScreenRound = context.getResources().getConfiguration().isScreenRound();
 
+        if (withPinnedHeader) {
+            headerContainer = new LinearLayout(context);
+            headerContainer.setOrientation(VERTICAL);
+            headerContainer.setGravity(Gravity.CENTER_HORIZONTAL);
+            addView(headerContainer, new LayoutParams(
+                    LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT));
+        } else {
+            headerContainer = null;
+        }
+
         scrollView = new ScrollView(context);
         scrollView.setClipToPadding(false);
         scrollView.setFillViewport(true);
@@ -85,7 +105,11 @@ abstract class WatchOverlayView extends LinearLayout {
 
         scrollView.addView(contentContainer, new ScrollView.LayoutParams(
                 LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT));
-        addView(scrollView, new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
+        if (withPinnedHeader) {
+            addView(scrollView, new LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f));
+        } else {
+            addView(scrollView, new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
+        }
 
         updateSafePadding(dm.widthPixels, dm.heightPixels);
     }
@@ -134,7 +158,12 @@ abstract class WatchOverlayView extends LinearLayout {
                 dp(baseHorizDp),
                 dp(baseTopDp),
                 dp(baseBottomDp));
-        scrollView.setPadding(pad[0], pad[1], pad[2], pad[3]);
+        if (headerContainer != null) {
+            headerContainer.setPadding(pad[0], pad[1], pad[2], 0);
+            scrollView.setPadding(pad[0], 0, pad[2], pad[3]);
+        } else {
+            scrollView.setPadding(pad[0], pad[1], pad[2], pad[3]);
+        }
     }
 
     @Override
