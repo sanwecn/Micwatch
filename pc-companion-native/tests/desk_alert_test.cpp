@@ -115,28 +115,37 @@ int main() {
     }
 
 #ifdef _WIN32
-    // 5. Windows live named pipe isolation, exclusivity, and multi-request delivery
+    // 5. Windows live named pipe isolation, single-instance occupation, first-instance flag, and multi-request delivery
     {
         const std::wstring currentSid = queryCurrentUserSidString();
         assert(isValidDeskAlertUserSid(currentSid));
-        const std::wstring pipeName = buildCurrentUserDeskAlertPipeName();
-        assert(pipeName == formatDeskAlertPipeNameForSid(currentSid));
+        const std::wstring prodPipeName = buildCurrentUserDeskAlertPipeName();
+        assert(prodPipeName == formatDeskAlertPipeNameForSid(currentSid));
+
+        // Use independent per-run pipe names so tests never collide with a live companion instance
+        const auto uniqueTick = static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
+        const std::wstring uniqueSuffix =
+            L"_test_" + std::to_wstring(GetCurrentProcessId()) + L"_" + std::to_wstring(uniqueTick);
+        const std::wstring serverPipeName = prodPipeName + uniqueSuffix + L"_srv";
+        const std::wstring firstInstPipeName = prodPipeName + uniqueSuffix + L"_first";
 
         std::mutex mtx;
         std::condition_variable cv;
         std::vector<DeskAlertRequest> received;
 
         DeskAlertPipeServer server;
-        server.start([&](const DeskAlertRequest& req) {
-            std::lock_guard<std::mutex> lock(mtx);
-            received.push_back(req);
-            cv.notify_all();
-        });
+        server.start(
+            [&](const DeskAlertRequest& req) {
+                std::lock_guard<std::mutex> lock(mtx);
+                received.push_back(req);
+                cv.notify_all();
+            },
+            serverPipeName);
 
         // Wait until the server has created the pipe instance
         bool ready = false;
         for (int attempt = 0; attempt < 40; ++attempt) {
-            if (WaitNamedPipeW(pipeName.c_str(), 50)) {
+            if (WaitNamedPipeW(serverPipeName.c_str(), 50)) {
                 ready = true;
                 break;
             }
@@ -144,16 +153,31 @@ int main() {
         }
         assert(ready);
 
-        // Second instance creation with FILE_FLAG_FIRST_PIPE_INSTANCE must fail with ERROR_ACCESS_DENIED
+        // 5a. Single-instance pipe (nMaxInstances = 1): second creation fails with ERROR_PIPE_BUSY (231)
         const DWORD openMode = PIPE_ACCESS_INBOUND | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE;
         const DWORD pipeMode = PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS;
-        HANDLE dupPipe = CreateNamedPipeW(pipeName.c_str(), openMode, pipeMode, 1, 0, 512, 0, nullptr);
+        HANDLE dupPipe = CreateNamedPipeW(serverPipeName.c_str(), openMode, pipeMode, 1, 0, 512, 0, nullptr);
+        const DWORD dupErr = GetLastError();
         assert(dupPipe == INVALID_HANDLE_VALUE);
-        assert(GetLastError() == ERROR_ACCESS_DENIED);
+        assert(dupErr == ERROR_PIPE_BUSY);
+
+        // A second DeskAlertPipeServer targeting the occupied single-instance pipe must exit without retrying
+        DeskAlertPipeServer dupServer;
+        dupServer.start([](const DeskAlertRequest&) {}, serverPipeName);
+        bool dupExited = false;
+        for (int attempt = 0; attempt < 100; ++attempt) {
+            if (!dupServer.isRunning()) {
+                dupExited = true;
+                break;
+            }
+            Sleep(10);
+        }
+        assert(dupExited);
+        dupServer.stop();
 
         // Deliver two sequential alerts to verify handle reuse across ConnectNamedPipe/DisconnectNamedPipe
-        assert(sendDeskAlertViaPipe({DESK_ALERT_SUCCESS, "First Alert"}));
-        assert(sendDeskAlertViaPipe({DESK_ALERT_ERROR, "Second Alert"}));
+        assert(sendDeskAlertViaPipe({DESK_ALERT_SUCCESS, "First Alert"}, 1500u, serverPipeName));
+        assert(sendDeskAlertViaPipe({DESK_ALERT_ERROR, "Second Alert"}, 1500u, serverPipeName));
 
         {
             std::unique_lock<std::mutex> lock(mtx);
@@ -166,6 +190,17 @@ int main() {
         }
 
         server.stop();
+
+        // 5b. FILE_FLAG_FIRST_PIPE_INSTANCE protection (nMaxInstances = 2): second creation fails with
+        // ERROR_ACCESS_DENIED (5)
+        HANDLE firstPipe = CreateNamedPipeW(firstInstPipeName.c_str(), openMode, pipeMode, 2, 0, 512, 0, nullptr);
+        assert(firstPipe != INVALID_HANDLE_VALUE);
+
+        HANDLE secondPipe = CreateNamedPipeW(firstInstPipeName.c_str(), openMode, pipeMode, 2, 0, 512, 0, nullptr);
+        const DWORD secondErr = GetLastError();
+        assert(secondPipe == INVALID_HANDLE_VALUE);
+        assert(secondErr == ERROR_ACCESS_DENIED);
+        CloseHandle(firstPipe);
     }
 #endif
 

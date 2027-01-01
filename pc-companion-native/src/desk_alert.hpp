@@ -298,11 +298,12 @@ inline std::wstring buildCurrentUserDeskAlertPipeName() {
     return formatDeskAlertPipeNameForSid(sid);
 }
 
-inline bool sendDeskAlertViaPipe(const DeskAlertRequest& req, uint32_t timeoutMs = 1500u) {
+inline bool sendDeskAlertViaPipe(const DeskAlertRequest& req, uint32_t timeoutMs = 1500u,
+                                 const std::wstring& pipeNameOverride = L"") {
     std::string line = formatDeskAlertPipeLine(req);
     if (line.empty()) return false;
 
-    std::wstring pipeName = buildCurrentUserDeskAlertPipeName();
+    std::wstring pipeName = pipeNameOverride.empty() ? buildCurrentUserDeskAlertPipeName() : pipeNameOverride;
     if (pipeName.empty()) {
         return false;
     }
@@ -337,11 +338,16 @@ public:
     DeskAlertPipeServer(const DeskAlertPipeServer&) = delete;
     DeskAlertPipeServer& operator=(const DeskAlertPipeServer&) = delete;
 
-    void start(Callback cb) {
+    bool isRunning() const { return running_.load(std::memory_order_acquire); }
+
+    void start(Callback cb, std::wstring pipeNameOverride = L"") {
         stop();
         callback_ = std::move(cb);
+        pipeNameOverride_ = std::move(pipeNameOverride);
         stopEvent_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
         if (!stopEvent_) {
+            pipeNameOverride_.clear();
+            callback_ = nullptr;
             return;
         }
         running_.store(true, std::memory_order_release);
@@ -360,13 +366,20 @@ public:
             CloseHandle(stopEvent_);
             stopEvent_ = nullptr;
         }
+        pipeNameOverride_.clear();
         callback_ = nullptr;
     }
 
 private:
     void serveLoop() {
+        struct RunningGuard {
+            std::atomic<bool>& flag;
+            ~RunningGuard() { flag.store(false, std::memory_order_release); }
+        } runningGuard{running_};
+
         const std::wstring userSid = queryCurrentUserSidString();
-        const std::wstring pipeName = formatDeskAlertPipeNameForSid(userSid);
+        const std::wstring pipeName =
+            pipeNameOverride_.empty() ? formatDeskAlertPipeNameForSid(userSid) : pipeNameOverride_;
         const std::wstring sddl = formatDeskAlertPipeSddlForSid(userSid);
         if (pipeName.empty() || sddl.empty()) {
             logDeskAlertDiag(L"Refusing to start pipe server without valid current user SID");
@@ -400,7 +413,7 @@ private:
             }
             const DWORD err = GetLastError();
             logDeskAlertDiag(L"CreateNamedPipeW failed", err);
-            if (err == ERROR_ACCESS_DENIED) {
+            if (err == ERROR_ACCESS_DENIED || err == ERROR_PIPE_BUSY) {
                 break;
             }
             if (WaitForSingleObject(stopEvent_, 500) == WAIT_OBJECT_0) {
@@ -490,6 +503,7 @@ private:
     std::atomic<bool> running_{false};
     HANDLE stopEvent_ = nullptr;
     std::thread worker_;
+    std::wstring pipeNameOverride_;
     Callback callback_;
 };
 
