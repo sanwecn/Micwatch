@@ -1,13 +1,48 @@
 #pragma once
 
+#include "i18n.hpp"
+#include "transport_helpers.hpp"
+
 #include <algorithm>
 #include <cstdint>
 #include <cwctype>
 #include <string>
+#include <unordered_map>
+#include <vector>
 
 namespace nomi {
 
 inline constexpr wchar_t kDoorMusicFilter[] = L"*.mp3;*.m4a;*.aac;*.wav;*.ogg;*.flac";
+inline constexpr char kDoorMusicDevicePath[] = "/sdcard/Android/data/com.nomi.watchmic/files/door-alert.audio";
+inline constexpr char kDoorMusicProbeAdbShellCmd[] =
+    "shell:if [ -f /sdcard/Android/data/com.nomi.watchmic/files/door-alert.audio ]; then echo CUSTOM; else echo "
+    "DEFAULT; fi";
+
+enum class DoorMusicPresence {
+    Unknown = 0,
+    Default,
+    Custom,
+};
+
+enum class DoorMusicOp {
+    Idle = 0,
+    Uploading,
+    Restoring,
+};
+
+struct DoorMusicDeviceRecord {
+    DoorMusicPresence presence = DoorMusicPresence::Unknown;
+    std::wstring customFileName;
+};
+
+struct WatchLabTrayGate {
+    std::string usbTargetSerial;
+    bool hasUsbTarget = false;
+    bool hasMultipleUsbWatches = false;
+    bool canUploadOrReset = false;
+    bool canDryRun = false;
+    bool canTestAlert = false;
+};
 
 inline bool validDoorMusicFile(const std::wstring& path, uint64_t bytes) {
     if (!bytes || bytes > 20u * 1024u * 1024u || path.find(L'"') != std::wstring::npos) return false;
@@ -31,6 +66,105 @@ template <typename RunAdb> bool updateDoorMusic(const std::wstring& path, uint64
         return true;
     run(L"shell rm -f " + part);
     return false;
+}
+
+inline DoorMusicPresence parseDoorMusicProbeOutput(const std::string& output) {
+    if (output.find("CUSTOM") != std::string::npos) return DoorMusicPresence::Custom;
+    if (output.find("DEFAULT") != std::string::npos) return DoorMusicPresence::Default;
+    return DoorMusicPresence::Unknown;
+}
+
+inline std::wstring extractDoorMusicDisplayName(const std::wstring& path, size_t maxChars = 32) {
+    if (path.empty()) return {};
+    const size_t sep = path.find_last_of(L"\\/");
+    std::wstring name = (sep == std::wstring::npos) ? path : path.substr(sep + 1);
+    if (maxChars >= 2 && name.size() > maxChars) {
+        name.resize(maxChars - 1);
+        name.push_back(L'\u2026');
+    }
+    return name;
+}
+
+class DoorMusicStateStore {
+public:
+    void recordUploadSuccess(const std::string& serial, const std::wstring& filePath) {
+        if (serial.empty()) return;
+        DoorMusicDeviceRecord& rec = records_[serial];
+        rec.presence = DoorMusicPresence::Custom;
+        rec.customFileName = extractDoorMusicDisplayName(filePath);
+    }
+
+    void recordResetSuccess(const std::string& serial) {
+        if (serial.empty()) return;
+        DoorMusicDeviceRecord& rec = records_[serial];
+        rec.presence = DoorMusicPresence::Default;
+        rec.customFileName.clear();
+    }
+
+    void recordProbeResult(const std::string& serial, DoorMusicPresence probed) {
+        if (serial.empty() || probed == DoorMusicPresence::Unknown) return;
+        DoorMusicDeviceRecord& rec = records_[serial];
+        if (probed == DoorMusicPresence::Default) {
+            rec.presence = DoorMusicPresence::Default;
+            rec.customFileName.clear();
+        } else {
+            rec.presence = DoorMusicPresence::Custom;
+        }
+    }
+
+    DoorMusicDeviceRecord lookup(const std::string& serial) const {
+        if (serial.empty()) return {};
+        const auto it = records_.find(serial);
+        return (it != records_.end()) ? it->second : DoorMusicDeviceRecord{};
+    }
+
+private:
+    std::unordered_map<std::string, DoorMusicDeviceRecord> records_;
+};
+
+inline WatchLabTrayGate computeWatchLabTrayGate(const std::vector<UsbDeviceInfo>& usbDevices,
+                                                const std::string& savedUsbSerial, bool connected, bool doorMusicBusy) {
+    WatchLabTrayGate gate;
+    gate.usbTargetSerial = resolveApkInstallTarget(usbDevices, savedUsbSerial);
+    gate.hasUsbTarget = !gate.usbTargetSerial.empty();
+    const auto watchCount =
+        std::count_if(usbDevices.begin(), usbDevices.end(), [](const UsbDeviceInfo& d) { return d.isWatch; });
+    gate.hasMultipleUsbWatches = (watchCount > 1);
+    gate.canUploadOrReset = gate.hasUsbTarget && !doorMusicBusy;
+    gate.canDryRun = connected;
+    gate.canTestAlert = connected;
+    return gate;
+}
+
+inline std::wstring formatDoorMusicStatusMenuLabel(const WatchLabTrayGate& gate, DoorMusicOp op,
+                                                   const DoorMusicDeviceRecord& record,
+                                                   ResolvedLanguage lang = getActiveLanguage()) {
+    if (op == DoorMusicOp::Uploading) {
+        return tr(StrId::DoorMusicStatusUploading, lang);
+    }
+    if (op == DoorMusicOp::Restoring) {
+        return tr(StrId::DoorMusicStatusRestoring, lang);
+    }
+    if (!gate.hasUsbTarget) {
+        return tr(gate.hasMultipleUsbWatches ? StrId::DoorMusicStatusSelectUsbWatch : StrId::DoorMusicStatusUsbRequired,
+                  lang);
+    }
+    if (record.presence == DoorMusicPresence::Default) {
+        return tr(StrId::DoorMusicStatusDefault, lang);
+    }
+    if (record.presence == DoorMusicPresence::Custom) {
+        if (record.customFileName.empty()) {
+            return tr(StrId::DoorMusicStatusCustom, lang);
+        }
+        std::wstring fmt = tr(StrId::DoorMusicStatusCustomNamedFmt, lang);
+        const size_t pos = fmt.find(L"%ls");
+        if (pos != std::wstring::npos) {
+            fmt.replace(pos, 3, record.customFileName);
+            return fmt;
+        }
+        return fmt;
+    }
+    return tr(StrId::DoorMusicStatusUnknown, lang);
 }
 
 } // namespace nomi

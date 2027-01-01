@@ -187,6 +187,9 @@ public class WatchStringsTest {
                 WatchStrings.calibratingEqTitle(en),
                 WatchStrings.calibratingEqSublabel(en),
                 WatchStrings.calibratingEqStop(en),
+                WatchStrings.strongAlertDiagMediaMuted(en),
+                WatchStrings.strongAlertDiagDecodeFallback(en),
+                WatchStrings.strongAlertDiagDecodeFallbackBeep(en),
         };
         for (String s : enSamples) {
             TestSupport.assertTrue("EN sample non-empty and zero CJK: " + s, s != null && !s.isEmpty() && !containsCjk(s));
@@ -204,5 +207,11 @@ public class WatchStringsTest {
         TestSupport.assertTrue("ZH calibratingEqTitle non-empty", !WatchStrings.calibratingEqTitle(zh).isEmpty());
         TestSupport.assertTrue("ZH calibratingEqSublabel non-empty", !WatchStrings.calibratingEqSublabel(zh).isEmpty());
         TestSupport.assertTrue("ZH calibratingEqStop non-empty", !WatchStrings.calibratingEqStop(zh).isEmpty());
+        TestSupport.assertTrue("ZH strongAlertDiagMediaMuted non-empty",
+                !WatchStrings.strongAlertDiagMediaMuted(zh).isEmpty());
+        TestSupport.assertTrue("ZH strongAlertDiagDecodeFallback non-empty",
+                !WatchStrings.strongAlertDiagDecodeFallback(zh).isEmpty());
+        TestSupport.assertTrue("ZH strongAlertDiagDecodeFallbackBeep non-empty",
+                !WatchStrings.strongAlertDiagDecodeFallbackBeep(zh).isEmpty());
     }
 }

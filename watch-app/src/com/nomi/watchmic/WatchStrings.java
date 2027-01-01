@@ -738,4 +738,39 @@ public final class WatchStrings {
     public static String strongAlertStopButton(Lang lang) {
         return isZh(lang) ? "停止提醒" : "Stop alert";
     }
+
+    public static String strongAlertDiagMediaMuted() {
+        return strongAlertDiagMediaMuted(activeLang);
+    }
+
+    public static String strongAlertDiagMediaMuted(Lang lang) {
+        return isZh(lang) ? "媒体音量为 0" : "Media volume is 0";
+    }
+
+    public static String strongAlertDiagDecodeFallback() {
+        return strongAlertDiagDecodeFallback(activeLang);
+    }
+
+    public static String strongAlertDiagDecodeFallback(Lang lang) {
+        return isZh(lang) ? "自定义音频无法解码，已回退默认音" : "Custom audio decode failed; using default";
+    }
+
+    public static String strongAlertDiagDecodeFallbackBeep() {
+        return strongAlertDiagDecodeFallbackBeep(activeLang);
+    }
+
+    public static String strongAlertDiagDecodeFallbackBeep(Lang lang) {
+        return isZh(lang) ? "自定义音频无法解码，已回退蜂鸣音" : "Custom audio decode failed; using beep";
+    }
+
+    public static String formatStrongAlertDetail(String baseCaption, String diagnosticHint) {
+        String caption = (baseCaption != null) ? baseCaption : "";
+        if (diagnosticHint == null || diagnosticHint.isEmpty()) {
+            return caption;
+        }
+        if (caption.isEmpty()) {
+            return diagnosticHint;
+        }
+        return caption + "\n" + diagnosticHint;
+    }
 }

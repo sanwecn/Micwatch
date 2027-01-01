@@ -31,6 +31,8 @@ public final class StrongAlertActivity extends Activity {
     private StrongAlertRenderer.Effect effect;
     private View animation;
     private TextView detail;
+    private String alertTitle = "";
+    private String baseCaption = "";
     private long startedAt;
 
     @Override
@@ -105,6 +107,8 @@ public final class StrongAlertActivity extends Activity {
         String title = WatchStrings.deskAlertNotifTitle(kind);
         String text = intent.getStringExtra(Intent.EXTRA_TEXT);
         String caption = TextUtils.isEmpty(text) ? title : text;
+        alertTitle = title;
+        baseCaption = caption;
         detail.setText(caption);
         // Keep the action discoverable to screen readers without a visible button.
         panel.setContentDescription((title.equals(caption) ? title : title + " " + caption)
@@ -115,7 +119,20 @@ public final class StrongAlertActivity extends Activity {
         animation.invalidate();
         handler.postDelayed(() -> panel.setEnabled(true), WatchPolicy.STRONG_ALERT_TOUCH_GUARD_MS);
         handler.postDelayed(this::dismiss, WatchPolicy.STRONG_ALERT_DURATION_MS);
-        sound.play(this);
+        sound.play(this, this::onPlaybackStatus);
+    }
+
+    private void onPlaybackStatus(StrongAlertSound.PlaybackStatus status) {
+        if (isFinishing() || detail == null) {
+            return;
+        }
+        String hint = StrongAlertSound.diagnosticHint(status, WatchStrings.getActiveLang());
+        if (hint.isEmpty()) {
+            return;
+        }
+        detail.setText(WatchStrings.formatStrongAlertDetail(baseCaption, hint));
+        String baseDesc = alertTitle.equals(baseCaption) ? alertTitle : alertTitle + " " + baseCaption;
+        panel.setContentDescription(baseDesc + " " + hint + " " + WatchStrings.strongAlertStopButton());
     }
 
     private void dismiss() {

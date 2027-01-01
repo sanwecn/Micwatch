@@ -1,11 +1,14 @@
 package com.nomi.watchmic;
 
 import android.content.Context;
+import android.media.AudioManager;
 import android.media.MediaPlayer;
 import android.media.ToneGenerator;
 import java.io.File;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.List;
 
 import static com.nomi.watchmic.TestSupport.assertEquals;
 import static com.nomi.watchmic.TestSupport.assertTrue;
@@ -67,6 +70,87 @@ public final class DoorAlertTest {
             sound.stop();
             pending.error.onError(pending, 1, 0);
             assertTrue("Dismiss cancels fallback", pending.released && MediaPlayer.latest == pending);
+
+            // Pure status classification helpers
+            assertEquals("Muted custom -> MEDIA_MUTED", StrongAlertSound.PlaybackStatus.MEDIA_MUTED,
+                    StrongAlertSound.classifyInitialStatus(true, 0));
+            assertEquals("Muted default -> MEDIA_MUTED", StrongAlertSound.PlaybackStatus.MEDIA_MUTED,
+                    StrongAlertSound.classifyInitialStatus(false, 0));
+            assertEquals("Audible custom -> CUSTOM_PLAYING", StrongAlertSound.PlaybackStatus.CUSTOM_PLAYING,
+                    StrongAlertSound.classifyInitialStatus(true, 7));
+            assertEquals("Audible default -> DEFAULT_PLAYING", StrongAlertSound.PlaybackStatus.DEFAULT_PLAYING,
+                    StrongAlertSound.classifyInitialStatus(false, 7));
+            assertEquals("Custom fallback system", StrongAlertSound.PlaybackStatus.CUSTOM_DECODE_FALLBACK_SYSTEM,
+                    StrongAlertSound.classifyFallbackStatus(true, true));
+            assertEquals("Custom fallback beep", StrongAlertSound.PlaybackStatus.CUSTOM_DECODE_FALLBACK_BEEP,
+                    StrongAlertSound.classifyFallbackStatus(true, false));
+            assertEquals("Default fallback -> NONE", StrongAlertSound.PlaybackStatus.NONE,
+                    StrongAlertSound.classifyFallbackStatus(false, false));
+
+            // Diagnostic hint strings (ZH & EN)
+            assertEquals("ZH muted hint", "媒体音量为 0",
+                    StrongAlertSound.diagnosticHint(StrongAlertSound.PlaybackStatus.MEDIA_MUTED, WatchStrings.Lang.ZH));
+            assertEquals("EN muted hint", "Media volume is 0",
+                    StrongAlertSound.diagnosticHint(StrongAlertSound.PlaybackStatus.MEDIA_MUTED, WatchStrings.Lang.EN));
+            assertEquals("ZH decode fallback hint", "自定义音频无法解码，已回退默认音",
+                    StrongAlertSound.diagnosticHint(StrongAlertSound.PlaybackStatus.CUSTOM_DECODE_FALLBACK_SYSTEM,
+                            WatchStrings.Lang.ZH));
+            assertEquals("EN decode fallback hint", "Custom audio decode failed; using default",
+                    StrongAlertSound.diagnosticHint(StrongAlertSound.PlaybackStatus.CUSTOM_DECODE_FALLBACK_SYSTEM,
+                            WatchStrings.Lang.EN));
+            assertEquals("Normal playback has empty hint", "",
+                    StrongAlertSound.diagnosticHint(StrongAlertSound.PlaybackStatus.CUSTOM_PLAYING,
+                            WatchStrings.Lang.ZH));
+            assertEquals("Detail formatting appends hint on second line", "测试提醒\n媒体音量为 0",
+                    WatchStrings.formatStrongAlertDetail("测试提醒", "媒体音量为 0"));
+            assertEquals("Detail formatting keeps base caption when hint empty", "测试提醒",
+                    WatchStrings.formatStrongAlertDetail("测试提醒", ""));
+
+            // Live listener callbacks with AudioManager stub
+            AudioManager audioManager = new AudioManager();
+            Context audioContext = new Context() {
+                @Override public File getExternalFilesDir(String type) { return dir.toFile(); }
+                @Override public Object getSystemService(String name) {
+                    return Context.AUDIO_SERVICE.equals(name) ? audioManager : null;
+                }
+            };
+            List<StrongAlertSound.PlaybackStatus> events = new ArrayList<>();
+
+            // Case 1: media volume is 0 -> immediate MEDIA_MUTED callback
+            audioManager.streamVolume = 0;
+            sound.play(audioContext, events::add);
+            assertEquals("Muted callback count", 1, events.size());
+            assertEquals("Muted callback status", StrongAlertSound.PlaybackStatus.MEDIA_MUTED, events.get(0));
+            MediaPlayer.latest.prepared.onPrepared(MediaPlayer.latest);
+            assertEquals("Prepared does not overwrite muted status", 1, events.size());
+
+            // Case 2: audible volume + custom audio succeeds -> CUSTOM_PLAYING
+            events.clear();
+            audioManager.streamVolume = 8;
+            sound.play(audioContext, events::add);
+            assertEquals("No pre-prepare callback when audible", 0, events.size());
+            MediaPlayer.latest.prepared.onPrepared(MediaPlayer.latest);
+            assertEquals("Custom playing callback", StrongAlertSound.PlaybackStatus.CUSTOM_PLAYING, events.get(0));
+
+            // Case 3: custom audio decode error -> system fallback -> beep fallback
+            events.clear();
+            sound.play(audioContext, events::add);
+            MediaPlayer badCustom = MediaPlayer.latest;
+            badCustom.error.onError(badCustom, 1, 0);
+            assertEquals("Decode fallback system callback",
+                    StrongAlertSound.PlaybackStatus.CUSTOM_DECODE_FALLBACK_SYSTEM, events.get(0));
+            MediaPlayer badSystem = MediaPlayer.latest;
+            badSystem.error.onError(badSystem, 1, 0);
+            assertEquals("Decode fallback beep callback",
+                    StrongAlertSound.PlaybackStatus.CUSTOM_DECODE_FALLBACK_BEEP, events.get(1));
+
+            // Case 4: stop() suppresses late error callbacks
+            events.clear();
+            sound.play(audioContext, events::add);
+            MediaPlayer stopped = MediaPlayer.latest;
+            sound.stop();
+            stopped.error.onError(stopped, 1, 0);
+            assertEquals("Stopped alert emits no late status", 0, events.size());
         } finally {
             sound.stop();
             Files.deleteIfExists(part);
