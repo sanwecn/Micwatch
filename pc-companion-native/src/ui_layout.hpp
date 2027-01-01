@@ -859,9 +859,15 @@ inline bool shouldAllowSingleClickWifiPairingCancel(const EngineStatus& st) {
     return isWifiPairingPendingForUi(st);
 }
 
-inline bool shouldAutoActivateWifiPairingCode(bool showWifiUnpairedControls, bool wifiPaired, bool keyOpBusy,
-                                              bool autoProvisionSuppressed, bool hasManualEditText) {
-    return showWifiUnpairedControls && !wifiPaired && !keyOpBusy && !autoProvisionSuppressed && !hasManualEditText;
+inline bool shouldAutoActivateWifiPairingForMode(ModePref mode) {
+    return mode == ModePref::Wifi || mode == ModePref::WifiMic;
+}
+
+inline bool shouldAutoActivateWifiPairingCode(ModePref mode, bool showWifiUnpairedControls, bool uiVisible,
+                                              bool wifiPaired, bool keyOpBusy, bool autoProvisionSuppressed,
+                                              bool hasManualEditText) {
+    return shouldAutoActivateWifiPairingForMode(mode) && showWifiUnpairedControls && uiVisible && !wifiPaired &&
+           !keyOpBusy && !autoProvisionSuppressed && !hasManualEditText;
 }
 
 inline bool shouldClearPendingWifiPairingCode(const EngineStatus& st) {

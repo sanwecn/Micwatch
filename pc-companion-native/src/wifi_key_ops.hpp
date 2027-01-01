@@ -401,4 +401,39 @@ cancelPendingWifiKeyIfUnconfirmed(std::mutex& persistMtx, std::mutex& cryptoMtx,
     return true;
 }
 
+/**
+ * Applies a transient pending Wi-Fi pairing PSK ONLY if the precondition matches:
+ * - expectedGeneration == 0 (first activation): requires !pskReady (still unpaired),
+ *   preventing races with concurrent USB first-time random key provisioning.
+ * - expectedGeneration > 0 (refresh): requires pskReady && pendingConfirmation &&
+ *   !persistFailed && generation == expectedGeneration &&
+ *   confirmingGeneration != expectedGeneration.
+ *
+ * Enforces lock order wifiKeyPersistMtx_ -> wifiCryptoMtx_.
+ */
+template <typename ApplyLockedFn>
+inline bool
+applyPendingWifiKeyIfEligible(std::mutex& persistMtx, std::mutex& cryptoMtx, const std::atomic<bool>& pskReady,
+                              const std::atomic<bool>& pendingConfirmation, const std::atomic<bool>& persistFailed,
+                              const std::atomic<uint64_t>& generation,
+                              const std::atomic<uint64_t>& confirmingGeneration, uint64_t expectedGeneration,
+                              ApplyLockedFn&& applyLockedFn) {
+    std::lock_guard<std::mutex> persistLk(persistMtx);
+    std::lock_guard<std::mutex> cryptoLk(cryptoMtx);
+    if (expectedGeneration == 0) {
+        if (pskReady.load(std::memory_order_acquire)) {
+            return false;
+        }
+    } else {
+        if (!pskReady.load(std::memory_order_acquire) || !pendingConfirmation.load(std::memory_order_acquire) ||
+            persistFailed.load(std::memory_order_acquire) ||
+            generation.load(std::memory_order_acquire) != expectedGeneration ||
+            confirmingGeneration.load(std::memory_order_acquire) == expectedGeneration) {
+            return false;
+        }
+    }
+    applyLockedFn();
+    return true;
+}
+
 } // namespace nomi

@@ -1270,16 +1270,21 @@ public:
     bool isWifiPaired() const { return wifiPskReady_.load(std::memory_order_acquire); }
 
     /**
-     * Derives a 256-bit Wi-Fi PSK from a validated 6-digit pairing code and persists it
-     * asynchronously on controlWorker_. Returns a monotonic request ID (> 0) on acceptance,
-     * or 0 if another Wi-Fi key operation is already in-flight or the worker cannot accept work.
+     * Derives a 256-bit Wi-Fi PSK from a validated 6-digit pairing code and activates it
+     * transiently on controlWorker_. When expectedGen == 0 (first activation), requires
+     * the engine to still be unpaired; when expectedGen > 0 (refresh), requires that the
+     * exact pending generation is still active, unconfirmed, not saving, and not save-failed.
+     * Returns a monotonic request ID (> 0) on acceptance, or 0 if another Wi-Fi key operation
+     * is already in-flight or the worker cannot accept work.
      */
-    uint64_t setWifiPairingCode(const std::string& pairingCode) {
+    uint64_t setWifiPairingCode(const std::string& pairingCode, uint64_t expectedGen = 0) {
         auto secretCode = std::make_shared<SensitiveString>(pairingCode);
         return dispatchWifiKeyOpOnWorker(
             controlWorker_, wifiKeyOps_, WifiKeyOpKind::SetPairingCode, [this]() { ensureControlWorkerStarted(); },
             [this]() { notifyStateChanged(); },
-            [this, secretCode](bool& /*outUsbSynced*/) { return runSetWifiPairingCodeOnWorker(*secretCode); });
+            [this, secretCode, expectedGen](bool& /*outUsbSynced*/) {
+                return runSetWifiPairingCodeOnWorker(*secretCode, expectedGen);
+            });
     }
 
     /**
@@ -3215,7 +3220,7 @@ private:
         return fp;
     }
 
-    bool runSetWifiPairingCodeOnWorker(SensitiveString& secretCode) {
+    bool runSetWifiPairingCodeOnWorker(SensitiveString& secretCode, uint64_t expectedGen) {
         SensitiveKey derived;
         const bool derivedOk = derivePskFromPairingCode(secretCode.value, derived.bytes);
         secretCode.zeroNow();
@@ -3225,21 +3230,25 @@ private:
         std::wstring fp = wifiPskFingerprintWide(derived.bytes);
         std::array<uint8_t, WIFI_CRYPTO_HS_NONCE_LEN> nextPcNonce{};
         crypto_detail::fillRandomBytes(nextPcNonce.data(), nextPcNonce.size());
-        {
-            std::lock_guard<std::mutex> cryptoLk(wifiCryptoMtx_);
-            wifiPsk_ = derived.bytes;
-            wifiPskReady_.store(true, std::memory_order_release);
-            wifiPskPendingConfirmation_.store(true, std::memory_order_release);
-            wifiPskConfirmingGen_.store(0, std::memory_order_release);
-            wifiPskPersistFailed_.store(false, std::memory_order_release);
-            wifiPskGeneration_.fetch_add(1, std::memory_order_acq_rel);
-            wifiPskFingerprint_ = fp;
-            resetWifiCryptoSessionLocked();
-            wifiKeySyncPending_.store(false, std::memory_order_release);
-            wifiPcNonce_ = nextPcNonce;
-        }
+        const bool applied = applyPendingWifiKeyIfEligible(
+            wifiKeyPersistMtx_, wifiCryptoMtx_, wifiPskReady_, wifiPskPendingConfirmation_, wifiPskPersistFailed_,
+            wifiPskGeneration_, wifiPskConfirmingGen_, expectedGen, [&]() {
+                wifiPsk_ = derived.bytes;
+                wifiPskReady_.store(true, std::memory_order_release);
+                wifiPskPendingConfirmation_.store(true, std::memory_order_release);
+                wifiPskConfirmingGen_.store(0, std::memory_order_release);
+                wifiPskPersistFailed_.store(false, std::memory_order_release);
+                wifiPskGeneration_.fetch_add(1, std::memory_order_acq_rel);
+                wifiPskFingerprint_ = fp;
+                resetWifiCryptoSessionLocked();
+                wifiKeySyncPending_.store(false, std::memory_order_release);
+                wifiPcNonce_ = nextPcNonce;
+            });
         crypto_detail::secureZero(nextPcNonce.data(), nextPcNonce.size());
         derived.zeroNow();
+        if (!applied) {
+            return false;
+        }
         disconnectWifi(true);
         wifiProbeSeq_.fetch_add(1, std::memory_order_acq_rel);
         notifyWifiDiscWake();

@@ -10,6 +10,8 @@
 // - SensitiveString / SensitiveKey zeroing on success, failure, and ControlWorker::stop()
 // - Clean wait for in-flight persistence on ControlWorker::stop() without truncation
 
+#include "../src/config.hpp"
+#include "../src/ui_layout.hpp"
 #include "../src/wifi_key_ops.hpp"
 
 #include <algorithm>
@@ -973,6 +975,320 @@ void testQueuedConfirmFollowedBySingleClickCancelPreservesSavedKey() {
                 "cancels in one click\n");
 }
 
+void testQueuedConfirmFollowedByRefreshPreservesConfirmedConnection() {
+    nomi::ControlWorker worker;
+    worker.start();
+    nomi::WifiKeyOpTracker tracker;
+
+    std::mutex persistMtx;
+    std::mutex cryptoMtx;
+    std::atomic<bool> pskReady{true};
+    std::atomic<bool> pendingConfirmation{true};
+    std::atomic<bool> persistFailed{false};
+    std::atomic<uint64_t> generation{5};
+    std::atomic<uint64_t> confirmingGen{0};
+    auto currentPsk = makeKey(0x55);
+
+    bool hasSavedKey = false;
+    uint64_t savedGen = 0;
+    std::array<uint8_t, nomi::WIFI_CRYPTO_KEY_LEN> savedKey{};
+    std::atomic<int> disconnectCount{0};
+    std::atomic<int> stateNotifyCount{0};
+
+    auto waitForOpDone = [&](uint64_t reqId) {
+        while (tracker.getStatus().completedRequestId < reqId) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        return tracker.getStatus();
+    };
+
+    auto runRefreshOp = [&](uint64_t expectedGen, const std::array<uint8_t, nomi::WIFI_CRYPTO_KEY_LEN>& nextPsk) {
+        const bool applied =
+            nomi::applyPendingWifiKeyIfEligible(persistMtx, cryptoMtx, pskReady, pendingConfirmation, persistFailed,
+                                                generation, confirmingGen, expectedGen, [&]() {
+                                                    currentPsk = nextPsk;
+                                                    pskReady.store(true, std::memory_order_release);
+                                                    pendingConfirmation.store(true, std::memory_order_release);
+                                                    confirmingGen.store(0, std::memory_order_release);
+                                                    persistFailed.store(false, std::memory_order_release);
+                                                    generation.fetch_add(1, std::memory_order_acq_rel);
+                                                });
+        if (!applied) {
+            return false;
+        }
+        disconnectCount.fetch_add(1, std::memory_order_acq_rel);
+        return true;
+    };
+
+    // Case 1: Save(5) queued first on ControlWorker, Refresh(expectedGen=5) queued behind it while UI still sees
+    // pending=true, gen=5. Refresh MUST be rejected, preserving saved=5, active=5, pending=0, disconnected=0, and
+    // notifying UI; subsequent stale single-click cancel(5) also preserves saved=5 and ready=1.
+    {
+        std::mutex gateMtx;
+        std::condition_variable gateCv;
+        bool workerBlocked = false;
+        bool releaseWorker = false;
+        assert(worker.enqueue([&]() {
+            std::unique_lock<std::mutex> lk(gateMtx);
+            workerBlocked = true;
+            gateCv.notify_all();
+            gateCv.wait(lk, [&]() { return releaseWorker; });
+        }));
+        {
+            std::unique_lock<std::mutex> lk(gateMtx);
+            gateCv.wait(lk, [&]() { return workerBlocked; });
+        }
+
+        auto keyCopy = std::make_shared<nomi::SensitiveKey>();
+        assert(nomi::preparePendingWifiKeyConfirmSnapshot(cryptoMtx, pskReady, pendingConfirmation, generation,
+                                                          confirmingGen, currentPsk, 5, nullptr, keyCopy->bytes));
+        assert(confirmingGen.load() == 5);
+        assert(worker.enqueue([&, keyCopy]() {
+            bool writeFailed = false;
+            const bool persisted = nomi::persistConfirmedWifiKeyIfGenerationMatches(
+                persistMtx, cryptoMtx, pskReady, pendingConfirmation, generation, 5, keyCopy->bytes,
+                [&](const std::array<uint8_t, nomi::WIFI_CRYPTO_KEY_LEN>& k) {
+                    hasSavedKey = true;
+                    savedGen = 5;
+                    savedKey = k;
+                    return true;
+                },
+                &writeFailed);
+            keyCopy->zeroNow();
+            {
+                std::lock_guard<std::mutex> lk(cryptoMtx);
+                if (confirmingGen.load(std::memory_order_acquire) == 5) {
+                    confirmingGen.store(0, std::memory_order_release);
+                }
+            }
+            assert(persisted && !writeFailed);
+            stateNotifyCount.fetch_add(1, std::memory_order_acq_rel);
+        }));
+
+        const int notifyBeforeRefresh = stateNotifyCount.load(std::memory_order_acquire);
+        const uint64_t refreshReq = nomi::dispatchWifiKeyOpOnWorker(
+            worker, tracker, nomi::WifiKeyOpKind::SetPairingCode, []() {},
+            [&]() { stateNotifyCount.fetch_add(1, std::memory_order_acq_rel); },
+            [&](bool& /*outUsbSynced*/) { return runRefreshOp(5, makeKey(0x66)); });
+        assert(refreshReq != 0);
+
+        {
+            std::lock_guard<std::mutex> lk(gateMtx);
+            releaseWorker = true;
+        }
+        gateCv.notify_all();
+
+        const auto st = waitForOpDone(refreshReq);
+        assert(st.completedKind == nomi::WifiKeyOpKind::SetPairingCode);
+        assert(!st.completedSuccess);
+        assert(hasSavedKey);
+        assert(savedGen == 5);
+        assert(savedKey == makeKey(0x55));
+        assert(currentPsk == makeKey(0x55));
+        assert(pskReady.load());
+        assert(!pendingConfirmation.load());
+        assert(generation.load() == 5);
+        assert(disconnectCount.load() == 0);
+        assert(stateNotifyCount.load(std::memory_order_acquire) > notifyBeforeRefresh);
+
+        // Stale single-click cancel(5) must also leave confirmed pairing intact
+        const bool cancelled = nomi::cancelPendingWifiKeyIfUnconfirmed(
+            persistMtx, cryptoMtx, pskReady, pendingConfirmation, persistFailed, generation, confirmingGen, 5,
+            [&]() { pskReady.store(false, std::memory_order_release); });
+        assert(!cancelled);
+        assert(pskReady.load());
+        assert(savedGen == 5);
+        assert(disconnectCount.load() == 0);
+    }
+
+    // Case 2: Confirming in-flight (confirmingGen == 5, pendingConfirmation == true) -> Refresh(5) rejected
+    {
+        pendingConfirmation.store(true, std::memory_order_release);
+        persistFailed.store(false, std::memory_order_release);
+        confirmingGen.store(5, std::memory_order_release);
+        assert(!runRefreshOp(5, makeKey(0x67)));
+        assert(generation.load() == 5);
+        assert(currentPsk == makeKey(0x55));
+        assert(disconnectCount.load() == 0);
+        confirmingGen.store(0, std::memory_order_release);
+    }
+
+    // Case 3: Save failed (pendingConfirmation == true, persistFailed == true) -> Refresh(5) rejected
+    {
+        persistFailed.store(true, std::memory_order_release);
+        assert(!runRefreshOp(5, makeKey(0x68)));
+        assert(generation.load() == 5);
+        assert(currentPsk == makeKey(0x55));
+        assert(persistFailed.load());
+        assert(disconnectCount.load() == 0);
+        persistFailed.store(false, std::memory_order_release);
+    }
+
+    // Case 4: Generation moved to 6 -> stale Refresh(5) rejected; matching Refresh(6) succeeds
+    {
+        currentPsk = makeKey(0x66);
+        generation.store(6, std::memory_order_release);
+        pendingConfirmation.store(true, std::memory_order_release);
+        assert(!runRefreshOp(5, makeKey(0x69)));
+        assert(generation.load() == 6);
+        assert(currentPsk == makeKey(0x66));
+        assert(disconnectCount.load() == 0);
+
+        assert(runRefreshOp(6, makeKey(0x77)));
+        assert(generation.load() == 7);
+        assert(currentPsk == makeKey(0x77));
+        assert(pendingConfirmation.load());
+        assert(disconnectCount.load() == 1);
+    }
+
+    // Case 5: First-time activation (expectedGen == 0) racing with USB first-sync -> rejected once USB paired
+    {
+        pskReady.store(false, std::memory_order_release);
+        pendingConfirmation.store(false, std::memory_order_release);
+        persistFailed.store(false, std::memory_order_release);
+        confirmingGen.store(0, std::memory_order_release);
+        generation.store(0, std::memory_order_release);
+        const int discBefore = disconnectCount.load();
+
+        const auto randomUsbKey = makeKey(0xA1);
+        std::array<uint8_t, nomi::WIFI_CRYPTO_KEY_LEN> outPsk{};
+        bool newlyGenerated = false;
+        std::wstring fp;
+        assert(nomi::ensureOrGetWifiKeySplitLocked(
+            persistMtx, cryptoMtx, pskReady, currentPsk, outPsk, newlyGenerated, fp,
+            [&](std::array<uint8_t, nomi::WIFI_CRYPTO_KEY_LEN>& candidate) {
+                candidate = randomUsbKey;
+                return true;
+            },
+            [](const std::array<uint8_t, nomi::WIFI_CRYPTO_KEY_LEN>&) { return std::wstring(L"USBFP001"); },
+            [](const std::array<uint8_t, nomi::WIFI_CRYPTO_KEY_LEN>&) {},
+            [&](const std::array<uint8_t, nomi::WIFI_CRYPTO_KEY_LEN>& candidate, const std::wstring&) {
+                currentPsk = candidate;
+                pskReady.store(true, std::memory_order_release);
+                pendingConfirmation.store(false, std::memory_order_release);
+                generation.fetch_add(1, std::memory_order_acq_rel);
+            }));
+        assert(newlyGenerated);
+        assert(outPsk == randomUsbKey);
+        assert(generation.load() == 1);
+
+        // Delayed first-activation (expectedGen == 0) MUST NOT overwrite the USB-provisioned key
+        assert(!runRefreshOp(0, makeKey(0xB2)));
+        assert(currentPsk == randomUsbKey);
+        assert(pskReady.load());
+        assert(!pendingConfirmation.load());
+        assert(generation.load() == 1);
+        assert(disconnectCount.load() == discBefore);
+    }
+
+    worker.stop();
+    std::printf("[PASS] Queued confirm followed by refresh preserves confirmed connection and guards first activation "
+                "against USB sync\n");
+}
+
+void testAutoAndMinimizedStartupFirstUsbUsesRandom256BitKey() {
+    // 1. Default config is Auto; initial layout (both minimized and visible) shows Wi-Fi controls
+    //    but MUST NOT auto-activate a 6-digit pairing code, so first USB plug-in generates a random 256-bit key.
+    nomi::AppConfig defaultCfg;
+    assert(defaultCfg.mode == nomi::ModePref::Auto);
+    assert(nomi::shouldShowWifiControls(defaultCfg.mode));
+    assert(!nomi::shouldAutoActivateWifiPairingForMode(defaultCfg.mode));
+
+    const nomi::WindowLayout loAuto = nomi::computeWindowLayout(
+        defaultCfg.mode, false, nomi::SetupBannerState{}, false, /*wifiPaired=*/false, false, nomi::SensorPanelConfig{},
+        false, nomi::LayoutWidthHints{}, nomi::NoiseSuppressionMode::Off, false);
+    assert(loAuto.showWifiUnpairedControls);
+
+    std::mutex persistMtx;
+    std::mutex cryptoMtx;
+    std::atomic<bool> pskReady{false};
+    std::atomic<bool> pendingConfirmation{false};
+    std::atomic<bool> persistFailed{false};
+    std::atomic<uint64_t> generation{0};
+    std::atomic<uint64_t> confirmingGen{0};
+    std::array<uint8_t, nomi::WIFI_CRYPTO_KEY_LEN> currentPsk{};
+
+    // Minimized startup (uiVisible = false) and visible startup (uiVisible = true) in default Auto mode:
+    for (bool uiVisible : {false, true}) {
+        if (nomi::shouldAutoActivateWifiPairingCode(defaultCfg.mode, loAuto.showWifiUnpairedControls, uiVisible,
+                                                    pskReady.load(), false, false, false)) {
+            assert(false && "Default Auto startup must never auto-activate 6-digit pairing code");
+        }
+    }
+    assert(!pskReady.load());
+
+    // First USB plug-in after default Auto / minimized startup MUST take the random 256-bit key generation path
+    const auto randomUsbKey = makeKey(0xD4);
+    std::array<uint8_t, nomi::WIFI_CRYPTO_KEY_LEN> usbSyncedPsk{};
+    bool newlyGenerated = false;
+    std::wstring fp;
+    uint64_t outGen = 0;
+    bool outWasPending = false;
+    int randomGenCalls = 0;
+    int persistCalls = 0;
+    assert(nomi::ensureOrGetWifiKeySplitLocked(
+        persistMtx, cryptoMtx, pskReady, currentPsk, usbSyncedPsk, newlyGenerated, fp,
+        [&](std::array<uint8_t, nomi::WIFI_CRYPTO_KEY_LEN>& candidate) {
+            ++randomGenCalls;
+            candidate = randomUsbKey;
+            return true;
+        },
+        [](const std::array<uint8_t, nomi::WIFI_CRYPTO_KEY_LEN>&) { return std::wstring(L"RAND256F"); },
+        [&](const std::array<uint8_t, nomi::WIFI_CRYPTO_KEY_LEN>&) { ++persistCalls; },
+        [&](const std::array<uint8_t, nomi::WIFI_CRYPTO_KEY_LEN>& candidate, const std::wstring&) {
+            currentPsk = candidate;
+            pskReady.store(true, std::memory_order_release);
+            pendingConfirmation.store(false, std::memory_order_release);
+            generation.fetch_add(1, std::memory_order_acq_rel);
+        },
+        &generation, &pendingConfirmation, &outGen, &outWasPending));
+    assert(randomGenCalls == 1);
+    assert(persistCalls == 1);
+    assert(newlyGenerated);
+    assert(!outWasPending);
+    assert(outGen == 1);
+    assert(usbSyncedPsk == randomUsbKey);
+    assert(currentPsk == randomUsbKey);
+
+    // 2. Minimized startup in explicit Wifi mode also waits until UI is visible before auto-activating,
+    //    while explicit user-initiated pairing in Auto mode still syncs that pending key when USB is plugged in.
+    assert(!nomi::shouldAutoActivateWifiPairingCode(nomi::ModePref::Wifi, true, /*uiVisible=*/false, false, false,
+                                                    false, false));
+    assert(nomi::shouldAutoActivateWifiPairingCode(nomi::ModePref::Wifi, true, /*uiVisible=*/true, false, false, false,
+                                                   false));
+
+    pskReady.store(false, std::memory_order_release);
+    pendingConfirmation.store(false, std::memory_order_release);
+    generation.store(0, std::memory_order_release);
+    const auto userCodeKey = makeKey(0xE5);
+    assert(nomi::applyPendingWifiKeyIfEligible(persistMtx, cryptoMtx, pskReady, pendingConfirmation, persistFailed,
+                                               generation, confirmingGen, 0, [&]() {
+                                                   currentPsk = userCodeKey;
+                                                   pskReady.store(true, std::memory_order_release);
+                                                   pendingConfirmation.store(true, std::memory_order_release);
+                                                   generation.fetch_add(1, std::memory_order_acq_rel);
+                                               }));
+
+    randomGenCalls = 0;
+    assert(nomi::ensureOrGetWifiKeySplitLocked(
+        persistMtx, cryptoMtx, pskReady, currentPsk, usbSyncedPsk, newlyGenerated, fp,
+        [&](std::array<uint8_t, nomi::WIFI_CRYPTO_KEY_LEN>&) {
+            ++randomGenCalls;
+            return true;
+        },
+        [](const std::array<uint8_t, nomi::WIFI_CRYPTO_KEY_LEN>&) { return std::wstring(L"UNUSED"); },
+        [](const std::array<uint8_t, nomi::WIFI_CRYPTO_KEY_LEN>&) {},
+        [](const std::array<uint8_t, nomi::WIFI_CRYPTO_KEY_LEN>&, const std::wstring&) {}, &generation,
+        &pendingConfirmation, &outGen, &outWasPending));
+    assert(randomGenCalls == 0);
+    assert(!newlyGenerated);
+    assert(outWasPending);
+    assert(outGen == 1);
+    assert(usbSyncedPsk == userCodeKey);
+
+    std::printf("[PASS] Default Auto and minimized startup preserve random 256-bit first USB key generation\n");
+}
+
 } // namespace
 
 int main() {
@@ -985,6 +1301,8 @@ int main() {
     testUsbKeySyncDeferredConfirmAndRefreshRace();
     testWifiConfirmRefreshBetweenClaimAndEnqueueRejectsNewGen();
     testQueuedConfirmFollowedBySingleClickCancelPreservesSavedKey();
+    testQueuedConfirmFollowedByRefreshPreservesConfirmedConnection();
+    testAutoAndMinimizedStartupFirstUsbUsesRandom256BitKey();
     std::printf("ALL WIFI KEY OPS TESTS PASSED\n");
     return 0;
 }

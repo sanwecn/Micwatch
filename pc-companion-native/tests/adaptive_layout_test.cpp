@@ -1298,13 +1298,22 @@ void testPendingWifiPairingLayoutAutoActivationAndI18n() {
     assert(!rectsOverlap(loPending.lblWifiPairStatus, loPending.btnWifiPairRefresh));
     assert(!rectsOverlap(loPending.btnWifiPairRefresh, loPending.btnWifiUnpair));
 
-    // 2. Auto-activation gating triggers only on clean unpaired entry
-    assert(shouldAutoActivateWifiPairingCode(true, false, false, false, false));
-    assert(!shouldAutoActivateWifiPairingCode(false, false, false, false, false));
-    assert(!shouldAutoActivateWifiPairingCode(true, true, false, false, false));
-    assert(!shouldAutoActivateWifiPairingCode(true, false, true, false, false));
-    assert(!shouldAutoActivateWifiPairingCode(true, false, false, true, false));
-    assert(!shouldAutoActivateWifiPairingCode(true, false, false, false, true));
+    // 2. Auto-activation gating triggers only on visible explicit Wi-Fi mode unpaired entry (never Auto or minimized)
+    assert(shouldAutoActivateWifiPairingForMode(ModePref::Wifi));
+    assert(shouldAutoActivateWifiPairingForMode(ModePref::WifiMic));
+    assert(!shouldAutoActivateWifiPairingForMode(ModePref::Auto));
+    assert(!shouldAutoActivateWifiPairingForMode(ModePref::Usb));
+    assert(!shouldAutoActivateWifiPairingForMode(ModePref::Bluetooth));
+    assert(shouldAutoActivateWifiPairingCode(ModePref::Wifi, true, true, false, false, false, false));
+    assert(shouldAutoActivateWifiPairingCode(ModePref::WifiMic, true, true, false, false, false, false));
+    assert(!shouldAutoActivateWifiPairingCode(ModePref::Auto, true, true, false, false, false, false));
+    assert(!shouldAutoActivateWifiPairingCode(ModePref::Auto, true, false, false, false, false, false));
+    assert(!shouldAutoActivateWifiPairingCode(ModePref::Wifi, true, false, false, false, false, false));
+    assert(!shouldAutoActivateWifiPairingCode(ModePref::Wifi, false, true, false, false, false, false));
+    assert(!shouldAutoActivateWifiPairingCode(ModePref::Wifi, true, true, true, false, false, false));
+    assert(!shouldAutoActivateWifiPairingCode(ModePref::Wifi, true, true, false, true, false, false));
+    assert(!shouldAutoActivateWifiPairingCode(ModePref::Wifi, true, true, false, false, true, false));
+    assert(!shouldAutoActivateWifiPairingCode(ModePref::Wifi, true, true, false, false, false, true));
 
     // 3. Bilingual cancel button and manual-edit hint strings
     assert(std::wstring(tr(StrId::BtnWifiPairCancel, ResolvedLanguage::Chinese)) == L"取消配对");
