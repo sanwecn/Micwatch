@@ -23,6 +23,7 @@ struct SetupBannerState {
     bool needVbRepair = false;
     bool needSoundSettings = false;
     bool needDefaultMicHint = false;
+    bool needVbRouteFix = false;
     VbCableHealthStatus vbCableHealth = VbCableHealthStatus::Healthy;
     bool needAdb = false;
     bool needWatchApp = false;
@@ -33,7 +34,7 @@ struct SetupBannerState {
     int bannerHeight = 0;
     int layoutOffsetY = 0;
 
-    bool hasVbCableRow() const { return needVbCable || needVbRepair || needSoundSettings; }
+    bool hasVbCableRow() const { return needVbCable || needVbRepair || needSoundSettings || needVbRouteFix; }
 
     bool operator==(const SetupBannerState& other) const = default;
 };
@@ -50,7 +51,8 @@ inline SetupBannerState computeSetupBannerState(ModePref mode, bool vbCableFound
                                                 bool collapsed = false,
                                                 VbCableHealthStatus vbHealth = VbCableHealthStatus::Healthy,
                                                 bool watchAppMissing = false, bool outputNotDefaultCapture = false,
-                                                bool btPairingMissing = false) {
+                                                bool btPairingMissing = false, bool outputNotVbCable = false,
+                                                bool dismissDefaultMicHint = false) {
     SetupBannerState st;
     if (vbHealth == VbCableHealthStatus::InputDisabled) {
         st.needSoundSettings = true;
@@ -70,7 +72,9 @@ inline SetupBannerState computeSetupBannerState(ModePref mode, bool vbCableFound
             st.needSoundSettings = true;
             break;
         case VbCableHealthStatus::Healthy:
-            if (outputNotDefaultCapture) {
+            if (outputNotVbCable) {
+                st.needVbRouteFix = true;
+            } else if (outputNotDefaultCapture && !dismissDefaultMicHint) {
                 st.needDefaultMicHint = true;
                 st.needSoundSettings = true;
             }
@@ -120,6 +124,13 @@ inline int findVbCableOutputIndex(const std::vector<AudioDeviceInfo>& outputs) {
         }
     }
     return -1;
+}
+
+inline bool isOutputDeviceVbCable(const std::vector<AudioDeviceInfo>& outputs, const std::wstring& outputDeviceId) {
+    if (outputDeviceId.empty()) return false;
+    const auto it = std::find_if(outputs.begin(), outputs.end(),
+                                 [&](const AudioDeviceInfo& dev) { return dev.id == outputDeviceId; });
+    return it != outputs.end() && containsInsensitive(it->name, L"cable input");
 }
 
 /**

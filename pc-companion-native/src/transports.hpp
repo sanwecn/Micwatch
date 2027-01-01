@@ -879,17 +879,29 @@ public:
         audio_.enumerateDevices(outputs, loopbacks, vbCableFound, &health);
         btDevices = listPairedBluetoothDevices();
         const bool btPairedFound = !btDevices.empty();
+        std::vector<std::wstring> vbCableOutputIds;
+        for (const auto& out : outputs) {
+            if (containsInsensitive(out.name, L"cable input")) {
+                vbCableOutputIds.push_back(out.id);
+            }
+        }
         bool healthChanged = false;
+        bool outputRouteChanged = false;
         {
             std::lock_guard<std::mutex> lk(statusMtx_);
             if (vbCableHealth_ != health) {
                 vbCableHealth_ = health;
                 healthChanged = true;
             }
+            vbCableOutputIds_ = std::move(vbCableOutputIds);
+            if (outputConfigured_) {
+                const bool routed = isCurrentOutputVbCableLocked();
+                outputRouteChanged = (outputIsVbCable_.exchange(routed, std::memory_order_acq_rel) != routed);
+            }
         }
         bool foundChanged = (vbCableFound_.exchange(vbCableFound) != vbCableFound);
         bool btChanged = (btPairedDevicesFound_.exchange(btPairedFound, std::memory_order_acq_rel) != btPairedFound);
-        if (foundChanged || healthChanged || btChanged) {
+        if (foundChanged || healthChanged || outputRouteChanged || btChanged) {
             notifyStateChanged();
         }
     }
@@ -938,6 +950,12 @@ public:
         {
             std::lock_guard<std::mutex> lbLk(wifiLoopbackMtx_);
             wifiLoopbackRunning_ = false;
+        }
+        {
+            std::lock_guard<std::mutex> lk(statusMtx_);
+            currentOutputDeviceId_ = outputDeviceId;
+            outputConfigured_ = true;
+            outputIsVbCable_.store(isCurrentOutputVbCableLocked(), std::memory_order_release);
         }
         audio_.start(outputDeviceId);
         // Zero overhead in USB/BT: WASAPI Loopback is only started while Wi-Fi necklace mode is connected!
@@ -1103,7 +1121,20 @@ public:
         notifyAdbWatchdog(true);
     }
 
-    void setOutputDevice(const std::wstring& devId) { audio_.setOutputDevice(devId); }
+    void setOutputDevice(const std::wstring& devId) {
+        bool routeChanged = false;
+        {
+            std::lock_guard<std::mutex> lk(statusMtx_);
+            currentOutputDeviceId_ = devId;
+            outputConfigured_ = true;
+            const bool routed = isCurrentOutputVbCableLocked();
+            routeChanged = (outputIsVbCable_.exchange(routed, std::memory_order_acq_rel) != routed);
+        }
+        audio_.setOutputDevice(devId);
+        if (routeChanged) {
+            notifyStateChanged();
+        }
+    }
 
     void setLoopbackDevice(const std::wstring& devId) {
         {
@@ -1347,6 +1378,7 @@ public:
     EngineStatus getStatus() {
         EngineStatus st;
         st.vbcableFound = vbCableFound_.load();
+        st.outputIsVbCable = outputIsVbCable_.load(std::memory_order_acquire);
         {
             std::lock_guard<std::mutex> lk(statusMtx_);
             st.vbCableHealth = vbCableHealth_;
@@ -4737,7 +4769,19 @@ private:
     std::atomic<bool> wifiDuplexActive_{false};
     std::atomic<bool> btConnected_{false};
     std::atomic<bool> btPairedDevicesFound_{false};
+    bool isCurrentOutputVbCableLocked() const {
+        if (currentOutputDeviceId_.empty()) {
+            return false;
+        }
+        return std::any_of(vbCableOutputIds_.begin(), vbCableOutputIds_.end(),
+                           [&](const std::wstring& id) { return id == currentOutputDeviceId_; });
+    }
+
     std::atomic<bool> vbCableFound_{false};
+    std::atomic<bool> outputIsVbCable_{true};
+    std::vector<std::wstring> vbCableOutputIds_;
+    std::wstring currentOutputDeviceId_;
+    bool outputConfigured_ = false;
     std::atomic<bool> usbExpectedDisconnect_{false};
     std::atomic<bool> btExpectedDisconnect_{false};
     std::atomic<bool> lastDisconnectExpected_{false};

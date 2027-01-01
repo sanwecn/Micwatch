@@ -411,6 +411,7 @@ struct EngineStatus {
     uint32_t underruns = 0;
     uint32_t dropouts = 0;
     bool vbcableFound = false;
+    bool outputIsVbCable = true;
     VbCableHealth vbCableHealth;
     bool adbReachable = false;
     bool adbMissing = false;
