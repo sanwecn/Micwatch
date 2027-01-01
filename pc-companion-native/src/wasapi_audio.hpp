@@ -1247,7 +1247,7 @@ private:
                 bool useFloat = isFloatFormat(ep.mixFormat);
                 downsampler.reset();
                 size_t pcmAccum = 0;
-                ULONGLONG lastEmitTick = GetTickCount64();
+                uint32_t emptyPollStreak = 0;
 
                 HRESULT loopErr = S_OK;
                 const wchar_t* loopStep = nullptr;
@@ -1262,58 +1262,62 @@ private:
                         break;
                     }
                     if (pktLen == 0) {
-                        ULONGLONG now = GetTickCount64();
-                        if (now - lastEmitTick >= 140 && cb) {
-                            lastEmitTick = now;
-                            cb(nullptr, 0, 0.0f);
-                        }
-
                         if (useEventDriven) {
+                            const uint32_t waitMs = computeLoopbackEventWaitMs(loopbackWakeEvent_ != nullptr);
+                            const DWORD timeout = (waitMs == kInfiniteWaitMs) ? INFINITE : static_cast<DWORD>(waitMs);
                             if (loopbackWakeEvent_) {
                                 HANDLE handles[2] = {loopbackWakeEvent_, captureEvt};
-                                DWORD waitRes = WaitForMultipleObjects(2, handles, FALSE, 60);
+                                DWORD waitRes = WaitForMultipleObjects(2, handles, FALSE, timeout);
                                 if (waitRes == WAIT_OBJECT_0) {
                                     if (!loopbackRunning_.load() || loopbackReopen_.load()) break;
                                 } else if (waitRes != WAIT_OBJECT_0 + 1 && waitRes != WAIT_TIMEOUT) {
                                     break;
                                 }
                             } else {
-                                DWORD waitRes = WaitForSingleObject(captureEvt, 60);
+                                DWORD waitRes = WaitForSingleObject(captureEvt, timeout);
                                 if (waitRes != WAIT_OBJECT_0 && waitRes != WAIT_TIMEOUT) break;
                             }
-                        } else if (pollTimer) {
-                            LARGE_INTEGER dueTime{};
-                            dueTime.QuadPart = -50000LL; // 5ms relative wait
-                            if (SetWaitableTimer(pollTimer, &dueTime, 0, nullptr, nullptr, FALSE)) {
-                                if (loopbackWakeEvent_) {
-                                    HANDLE handles[2] = {loopbackWakeEvent_, pollTimer};
-                                    DWORD waitRes = WaitForMultipleObjects(2, handles, FALSE, 60);
-                                    if (waitRes == WAIT_OBJECT_0) {
-                                        CancelWaitableTimer(pollTimer);
-                                        if (!loopbackRunning_.load() || loopbackReopen_.load()) break;
-                                    } else if (waitRes != WAIT_OBJECT_0 + 1 && waitRes != WAIT_TIMEOUT) {
-                                        CancelWaitableTimer(pollTimer);
-                                        break;
+                        } else {
+                            if (emptyPollStreak < 1000u) {
+                                ++emptyPollStreak;
+                            }
+                            const uint32_t pollMs = computeLoopbackFallbackPollMs(emptyPollStreak);
+                            if (pollTimer) {
+                                LARGE_INTEGER dueTime{};
+                                dueTime.QuadPart = -static_cast<LONGLONG>(pollMs) * 10000LL;
+                                const DWORD waitTimeoutMs = static_cast<DWORD>(pollMs + 20u);
+                                if (SetWaitableTimer(pollTimer, &dueTime, 0, nullptr, nullptr, FALSE)) {
+                                    if (loopbackWakeEvent_) {
+                                        HANDLE handles[2] = {loopbackWakeEvent_, pollTimer};
+                                        DWORD waitRes = WaitForMultipleObjects(2, handles, FALSE, waitTimeoutMs);
+                                        if (waitRes == WAIT_OBJECT_0) {
+                                            CancelWaitableTimer(pollTimer);
+                                            if (!loopbackRunning_.load() || loopbackReopen_.load()) break;
+                                        } else if (waitRes != WAIT_OBJECT_0 + 1 && waitRes != WAIT_TIMEOUT) {
+                                            CancelWaitableTimer(pollTimer);
+                                            break;
+                                        }
+                                    } else {
+                                        DWORD waitRes = WaitForSingleObject(pollTimer, waitTimeoutMs);
+                                        if (waitRes != WAIT_OBJECT_0 && waitRes != WAIT_TIMEOUT) {
+                                            CancelWaitableTimer(pollTimer);
+                                            break;
+                                        }
                                     }
+                                } else if (loopbackWakeEvent_) {
+                                    WaitForSingleObject(loopbackWakeEvent_, pollMs);
                                 } else {
-                                    DWORD waitRes = WaitForSingleObject(pollTimer, 60);
-                                    if (waitRes != WAIT_OBJECT_0 && waitRes != WAIT_TIMEOUT) {
-                                        CancelWaitableTimer(pollTimer);
-                                        break;
-                                    }
+                                    Sleep(pollMs);
                                 }
                             } else if (loopbackWakeEvent_) {
-                                WaitForSingleObject(loopbackWakeEvent_, 5);
+                                WaitForSingleObject(loopbackWakeEvent_, pollMs);
                             } else {
-                                Sleep(5);
+                                Sleep(pollMs);
                             }
-                        } else if (loopbackWakeEvent_) {
-                            WaitForSingleObject(loopbackWakeEvent_, 5);
-                        } else {
-                            Sleep(5);
                         }
                         continue;
                     }
+                    emptyPollStreak = 0;
 
                     BYTE* pData = nullptr;
                     UINT32 numFrames = 0;
@@ -1327,11 +1331,6 @@ private:
 
                     if ((flags & AUDCLNT_BUFFERFLAGS_SILENT) || !pData) {
                         cc->ReleaseBuffer(numFrames);
-                        ULONGLONG now = GetTickCount64();
-                        if (now - lastEmitTick >= 140 && cb) {
-                            lastEmitTick = now;
-                            cb(nullptr, 0, 0.0f);
-                        }
                         continue;
                     }
 
@@ -1368,21 +1367,24 @@ private:
                     cc->ReleaseBuffer(numFrames);
 
                     // Emit exact 20ms (320-sample) 16kHz frames after releasing the WASAPI capture buffer
-                    while (pcmAccum >= 320) {
-                        float sumSq = 0.0f;
-                        for (size_t k = 0; k < 320; ++k) {
-                            float v = static_cast<float>(pcm16kBuf[k]) / 32768.0f;
-                            sumSq += v * v;
-                        }
+                    size_t readOff = 0;
+                    while (pcmAccum - readOff >= 320) {
+                        const int16_t* framePtr = pcm16kBuf + readOff;
                         if (cb) {
+                            float sumSq = 0.0f;
+                            for (size_t k = 0; k < 320; ++k) {
+                                float v = static_cast<float>(framePtr[k]) / 32768.0f;
+                                sumSq += v * v;
+                            }
                             float rms = std::sqrt(sumSq / 320.0f);
-                            cb(pcm16kBuf, 320, rms);
+                            cb(framePtr, 320, rms);
                         }
-                        lastEmitTick = GetTickCount64();
-
-                        pcmAccum -= 320;
+                        readOff += 320;
+                    }
+                    if (readOff > 0) {
+                        pcmAccum -= readOff;
                         if (pcmAccum > 0) {
-                            std::memmove(pcm16kBuf, pcm16kBuf + 320, pcmAccum * sizeof(int16_t));
+                            std::memmove(pcm16kBuf, pcm16kBuf + readOff, pcmAccum * sizeof(int16_t));
                         }
                     }
                 }

@@ -101,6 +101,244 @@ void testIdleWaitPolicy() {
     std::printf("[PASS] idle_wait_policy.hpp mode gating, deadlines, and USB recovery timers\n");
 }
 
+void testWifiDownlinkWaitPolicyAndFallbackBackoff() {
+    // 1. Inactive downlink always returns kInfiniteWaitMs (0 Hz park)
+    assert(nomi::computeWifiDownlinkWaitMs(false, 1000, 1000, 1000, 0.5f) == nomi::kInfiniteWaitMs);
+    assert(nomi::computeWifiDownlinkWaitMs(false, 5000, 0, 0, 0.0f) == nomi::kInfiniteWaitMs);
+
+    // 2. Active right after audio: 220 ms meter decay (+1 ms for strict '>') is sooner than 350 ms heartbeat
+    assert(nomi::computeWifiDownlinkWaitMs(true, 1000, 1000, 1000, 0.42f) == 221u);
+    assert(nomi::computeWifiDownlinkWaitMs(true, 1100, 1000, 1000, 0.42f) == 121u);
+    assert(nomi::computeWifiDownlinkWaitMs(true, 1220, 1000, 1000, 0.42f) == 1u);
+    assert(nomi::computeWifiDownlinkWaitMs(true, 1221, 1000, 1000, 0.42f) == 0u);
+
+    // 3. After meter has decayed to 0.0f: exact remaining wait until 350 ms heartbeat
+    assert(nomi::computeWifiDownlinkWaitMs(true, 1221, 1000, 1000, 0.0f) == 129u);
+    assert(nomi::computeWifiDownlinkWaitMs(true, 1349, 1000, 1000, 0.0f) == 1u);
+    assert(nomi::computeWifiDownlinkWaitMs(true, 1350, 1000, 1000, 0.0f) == 0u);
+    assert(nomi::computeWifiDownlinkWaitMs(true, 1350, 1000, 1350, 0.0f) == 350u);
+
+    // 4. When heartbeat is due sooner than meter decay, returns heartbeat remaining time
+    assert(nomi::computeWifiDownlinkWaitMs(true, 1300, 1250, 1000, 0.5f) == 50u);
+
+    // 5. Clock inversion / concurrent newer timestamp never underflows
+    assert(nomi::computeWifiDownlinkWaitMs(true, 900, 1000, 1000, 0.5f) == 221u);
+    assert(nomi::computeWifiDownlinkWaitMs(true, 900, 1000, 1000, 0.0f) == 350u);
+
+    // 6. Fresh connection with lastSentMs == 0 triggers immediate heartbeat when nowMs >= 350
+    assert(nomi::computeWifiDownlinkWaitMs(true, 5000, 0, 0, 0.0f) == 0u);
+
+    // 7. Event-driven loopback wait timeout policy: INFINITE only with control wake event
+    assert(nomi::computeLoopbackEventWaitMs(true) == nomi::kInfiniteWaitMs);
+    assert(nomi::computeLoopbackEventWaitMs(false) == nomi::kLoopbackEventNoControlWaitMs);
+    assert(nomi::kLoopbackEventNoControlWaitMs > 0u && nomi::kLoopbackEventNoControlWaitMs <= 100u);
+
+    // 8. Non-event-driven loopback fallback backoff progression and immediate reset
+    for (uint32_t s = 0; s <= nomi::kLoopbackFallbackGracePolls; ++s) {
+        assert(nomi::computeLoopbackFallbackPollMs(s) == nomi::kLoopbackFallbackMinPollMs);
+    }
+    assert(nomi::computeLoopbackFallbackPollMs(nomi::kLoopbackFallbackGracePolls + 1u) == 10u);
+    assert(nomi::computeLoopbackFallbackPollMs(nomi::kLoopbackFallbackGracePolls + 6u) == 10u);
+    assert(nomi::computeLoopbackFallbackPollMs(nomi::kLoopbackFallbackGracePolls + 7u) == 20u);
+    assert(nomi::computeLoopbackFallbackPollMs(nomi::kLoopbackFallbackGracePolls + 12u) == 20u);
+    assert(nomi::computeLoopbackFallbackPollMs(nomi::kLoopbackFallbackGracePolls + 13u) ==
+           nomi::kLoopbackFallbackMaxPollMs);
+    assert(nomi::computeLoopbackFallbackPollMs(1000u) == nomi::kLoopbackFallbackMaxPollMs);
+    assert(nomi::kLoopbackFallbackMaxPollMs < 50u); // strictly below 50 ms kLoopbackBufDur
+    // Reset to streak 0 when pktLen > 0 immediately returns 5 ms
+    assert(nomi::computeLoopbackFallbackPollMs(0u) == 5u);
+
+    // 9. Simulated-clock model estimates over a 10-second silence window (not Windows real-machine measurements).
+    // Old event-driven loopbackLoop checked (now - lastEmitTick >= 140) only when its 60 ms wait timed out,
+    // so with no other wakeups the downlink check fired every 180 ms (3 * 60 ms), not 140 ms.
+    constexpr uint64_t kWindowMs = 10000ULL;
+    uint32_t oldEventLoopbackWakes = 0;
+    uint32_t oldEventDownlinkWakes = 0;
+    uint64_t oldEventLastEmitMs = 0;
+    for (uint64_t t = 60ULL; t <= kWindowMs; t += 60ULL) {
+        ++oldEventLoopbackWakes;
+        if (t - oldEventLastEmitMs >= 140ULL) {
+            oldEventLastEmitMs = t;
+            ++oldEventDownlinkWakes;
+        }
+    }
+    assert(oldEventLoopbackWakes == 166u);
+    assert(oldEventDownlinkWakes == 55u); // every 180 ms
+    const double eventDrivenBeforeModelHz =
+        static_cast<double>(oldEventLoopbackWakes + oldEventDownlinkWakes) / 10.0; // 22.10 Hz
+
+    uint64_t dlTimeMs = 1000ULL;
+    uint64_t dlLastSentMs = 1000ULL;
+    uint32_t dlWakeups = 0;
+    while (dlTimeMs < 1000ULL + kWindowMs) {
+        const uint32_t w = nomi::computeWifiDownlinkWaitMs(true, dlTimeMs, 0ULL, dlLastSentMs, 0.0f);
+        if (w == 0) {
+            dlLastSentMs = dlTimeMs;
+            ++dlWakeups;
+        } else {
+            dlTimeMs += w;
+        }
+    }
+    const double eventDrivenAfterModelHz = static_cast<double>(dlWakeups) / 10.0; // 2.80 Hz
+    assert(eventDrivenAfterModelHz < 3.0);
+    assert(eventDrivenAfterModelHz < eventDrivenBeforeModelHz * 0.15);
+
+    uint32_t oldFallbackLoopbackWakes = 0;
+    uint32_t oldFallbackDownlinkWakes = 0;
+    uint64_t oldFallbackLastEmitMs = 0;
+    for (uint64_t t = 5ULL; t <= kWindowMs; t += 5ULL) {
+        ++oldFallbackLoopbackWakes;
+        if (t - oldFallbackLastEmitMs >= 140ULL) {
+            oldFallbackLastEmitMs = t;
+            ++oldFallbackDownlinkWakes;
+        }
+    }
+    const double fallbackBeforeModelHz =
+        static_cast<double>(oldFallbackLoopbackWakes + oldFallbackDownlinkWakes) / 10.0; // 207.10 Hz
+
+    uint64_t fbTimeMs = 0;
+    uint32_t fbStreak = 0;
+    uint32_t fbWakeups = 0;
+    while (fbTimeMs < kWindowMs) {
+        ++fbStreak;
+        fbTimeMs += nomi::computeLoopbackFallbackPollMs(fbStreak);
+        ++fbWakeups;
+    }
+    const double fallbackAfterModelHz = (static_cast<double>(fbWakeups) / 10.0) + eventDrivenAfterModelHz;
+    assert(fallbackAfterModelHz < 30.0);
+
+    std::printf("[PASS] Wi-Fi downlink wait policy & loopback fallback backoff "
+                "(10s simulated-clock model: event-driven %.2f Hz -> %.2f Hz; fallback %.2f Hz -> %.2f Hz)\n",
+                eventDrivenBeforeModelHz, eventDrivenAfterModelHz, fallbackBeforeModelHz, fallbackAfterModelHz);
+}
+
+void testLoopbackEventWaitBoundedStopAndReopenWithoutControlEvent() {
+    // 1. Control wake event unavailable (nullptr) + capture event never signaled (silence):
+    //    device switch (reopen) and stop/join MUST complete within bounded time (~60 ms).
+    {
+        std::atomic<bool> loopbackRunning{true};
+        std::atomic<bool> loopbackReopen{false};
+        std::atomic<int> openCount{0};
+        std::atomic<int> activeDeviceToken{0};
+        std::atomic<int> requestedDeviceToken{1};
+        std::atomic<int> waitEnteredCount{0};
+
+        std::mutex captureMtx;
+        std::condition_variable captureCv; // never signaled during silence
+
+        std::thread loopbackWorker([&]() {
+            constexpr bool kHasControlWakeEvent = false;
+            while (loopbackRunning.load(std::memory_order_acquire)) {
+                loopbackReopen.store(false, std::memory_order_release);
+                const int dev = requestedDeviceToken.load(std::memory_order_acquire);
+                activeDeviceToken.store(dev, std::memory_order_release);
+                openCount.fetch_add(1, std::memory_order_release);
+
+                while (loopbackRunning.load(std::memory_order_acquire) &&
+                       !loopbackReopen.load(std::memory_order_acquire)) {
+                    const uint32_t waitMs = nomi::computeLoopbackEventWaitMs(kHasControlWakeEvent);
+                    assert(waitMs != nomi::kInfiniteWaitMs);
+                    waitEnteredCount.fetch_add(1, std::memory_order_release);
+                    std::unique_lock<std::mutex> lk(captureMtx);
+                    captureCv.wait_for(lk, std::chrono::milliseconds(waitMs), []() { return false; });
+                }
+            }
+        });
+
+        // Wait until the loop has opened device 1 and entered the bounded silence wait.
+        while (waitEnteredCount.load(std::memory_order_acquire) < 1) nomi::test::sleepMs(1);
+        assert(openCount.load(std::memory_order_acquire) == 1);
+        assert(activeDeviceToken.load(std::memory_order_acquire) == 1);
+
+        // Device switch without a control wake event must reopen device 2 in bounded time.
+        const uint64_t tSwitch = nomi::transportSteadyNowMs();
+        requestedDeviceToken.store(2, std::memory_order_release);
+        loopbackReopen.store(true, std::memory_order_release);
+        while (openCount.load(std::memory_order_acquire) < 2) {
+            assert(nomi::transportSteadyNowMs() - tSwitch < 500ULL);
+            nomi::test::sleepMs(2);
+        }
+        assert(activeDeviceToken.load(std::memory_order_acquire) == 2);
+
+        // Wait until device 2 has also entered the silence wait.
+        const int waitsBeforeStop = waitEnteredCount.load(std::memory_order_acquire);
+        while (waitEnteredCount.load(std::memory_order_acquire) <= waitsBeforeStop) {
+            assert(nomi::transportSteadyNowMs() - tSwitch < 1000ULL);
+            nomi::test::sleepMs(2);
+        }
+
+        // Stop without a control wake event must finish join() in bounded time.
+        const uint64_t tStop = nomi::transportSteadyNowMs();
+        loopbackRunning.store(false, std::memory_order_release);
+        loopbackWorker.join();
+        assert(nomi::transportSteadyNowMs() - tStop < 500ULL);
+    }
+
+    // 2. Control wake event available: INFINITE wait produces 0 idle wakeups during silence,
+    //    and both device switch (reopen) and stop wake immediately via the control event.
+    {
+        std::atomic<bool> loopbackRunning{true};
+        std::atomic<bool> loopbackReopen{false};
+        std::atomic<int> openCount{0};
+        std::atomic<int> activeDeviceToken{0};
+        std::atomic<int> requestedDeviceToken{1};
+        std::atomic<int> waitEnteredCount{0};
+
+        std::mutex wakeMtx;
+        std::condition_variable wakeCv;
+        bool wakeSignaled = false;
+        auto signalControlWake = [&]() {
+            {
+                std::lock_guard<std::mutex> lk(wakeMtx);
+                wakeSignaled = true;
+            }
+            wakeCv.notify_all();
+        };
+
+        std::thread loopbackWorker([&]() {
+            constexpr bool kHasControlWakeEvent = true;
+            while (loopbackRunning.load(std::memory_order_acquire)) {
+                loopbackReopen.store(false, std::memory_order_release);
+                const int dev = requestedDeviceToken.load(std::memory_order_acquire);
+                activeDeviceToken.store(dev, std::memory_order_release);
+                openCount.fetch_add(1, std::memory_order_release);
+
+                while (loopbackRunning.load(std::memory_order_acquire) &&
+                       !loopbackReopen.load(std::memory_order_acquire)) {
+                    const uint32_t waitMs = nomi::computeLoopbackEventWaitMs(kHasControlWakeEvent);
+                    assert(waitMs == nomi::kInfiniteWaitMs);
+                    waitEnteredCount.fetch_add(1, std::memory_order_release);
+                    std::unique_lock<std::mutex> lk(wakeMtx);
+                    wakeCv.wait(lk, [&]() { return wakeSignaled; });
+                    wakeSignaled = false;
+                }
+            }
+        });
+
+        while (waitEnteredCount.load(std::memory_order_acquire) < 1) nomi::test::sleepMs(1);
+        nomi::test::sleepMs(150);
+        // With control wake event, 0 wakeups during 150 ms of silence
+        assert(waitEnteredCount.load(std::memory_order_acquire) == 1);
+
+        const uint64_t tSwitch = nomi::transportSteadyNowMs();
+        requestedDeviceToken.store(2, std::memory_order_release);
+        loopbackReopen.store(true, std::memory_order_release);
+        signalControlWake();
+        while (openCount.load(std::memory_order_acquire) < 2) nomi::test::sleepMs(1);
+        assert(nomi::transportSteadyNowMs() - tSwitch < 100ULL);
+        assert(activeDeviceToken.load(std::memory_order_acquire) == 2);
+
+        const uint64_t tStop = nomi::transportSteadyNowMs();
+        loopbackRunning.store(false, std::memory_order_release);
+        signalControlWake();
+        loopbackWorker.join();
+        assert(nomi::transportSteadyNowMs() - tStop < 100ULL);
+    }
+
+    std::printf("[PASS] Loopback event-driven wait: bounded stop/reopen without control event, "
+                "INFINITE wait with control event\n");
+}
+
 // ---------------------------------------------------------------------------
 // 2. BT & USB worker parking + cancellable backoff tests
 // ---------------------------------------------------------------------------
@@ -953,6 +1191,8 @@ int main() {
     nomi::test::ScopedWinsock wsaGuard;
 
     testIdleWaitPolicy();
+    testWifiDownlinkWaitPolicyAndFallbackBackoff();
+    testLoopbackEventWaitBoundedStopAndReopenWithoutControlEvent();
     testBtAndUsbWorkerParking();
     testEventDrivenAdbWatchdog();
     testWifiEventDrivenUdpWait();
