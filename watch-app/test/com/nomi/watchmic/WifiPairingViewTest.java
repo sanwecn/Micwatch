@@ -22,6 +22,7 @@ public class WifiPairingViewTest {
         testTouchTargetHeights();
         testEnglishPairingLabelsAndRefresh();
         testDrawableReuseZeroAllocationsAndBoundaryScrolls();
+        testVerifyingStateBilingualAndBusyCancelUsbActions();
         System.out.println("WifiPairingViewTest: all " + TestSupport.passedCount() + " assertions passed.");
     }
 
@@ -270,5 +271,74 @@ public class WifiPairingViewTest {
         TestSupport.assertTrue("already-focused target click handled", targets[curIdx].performClick());
         TestSupport.assertEquals("clicking already-focused target does not call setBackground",
                 bgBeforeClick, targets[curIdx].setBackgroundCount);
+    }
+
+    private static void testVerifyingStateBilingualAndBusyCancelUsbActions() {
+        WatchStrings.setActiveLangForTest(WatchStrings.Lang.ZH);
+        try {
+            Context ctx = new Context();
+            WifiPairingView view = new WifiPairingView(ctx);
+            final int[] usbCalls = new int[]{0};
+            final int[] cancelCalls = new int[]{0};
+            final int[] submitCalls = new int[]{0};
+            view.setListener(new WifiPairingView.Listener() {
+                @Override
+                public void onPairingCodeSubmitted(char[] codeDigits) {
+                    submitCalls[0]++;
+                }
+
+                @Override
+                public void onSwitchToUsb() {
+                    usbCalls[0]++;
+                }
+
+                @Override
+                public void onCancel() {
+                    cancelCalls[0]++;
+                }
+            });
+
+            view.setVerifying();
+            TestSupport.assertTrue("view is busy during verification", view.isBusy());
+            TestSupport.assertEquals("ZH verifying hint", "正在验证配对...", view.getHintText().toString());
+            TestSupport.assertTrue("not showing error while verifying", !view.isShowingError());
+
+            // Language refresh while verifying updates to EN verifying hint
+            WatchStrings.setActiveLangForTest(WatchStrings.Lang.EN);
+            view.refreshLanguage();
+            TestSupport.assertEquals("EN verifying hint after refresh", "Verifying pairing...",
+                    view.getHintText().toString());
+
+            // Digit keys remain blocked while busy
+            focusIndex(view, WifiPairingView.FOCUS_KEY_1);
+            view.activateFocusedItem();
+            TestSupport.assertEquals("digit entry blocked while verifying", 0, view.getDigitCount());
+            TestSupport.assertEquals("submit blocked while verifying", 0, submitCalls[0]);
+
+            // USB and Back remain actionable while busy so user can interrupt verification
+            focusIndex(view, WifiPairingView.FOCUS_BTN_USB);
+            view.activateFocusedItem();
+            TestSupport.assertEquals("USB button actionable while verifying", 1, usbCalls[0]);
+
+            focusIndex(view, WifiPairingView.FOCUS_BTN_BACK);
+            view.activateFocusedItem();
+            TestSupport.assertEquals("Back button actionable while verifying", 1, cancelCalls[0]);
+
+            // Mismatch / timeout error clears busy and allows immediate re-entry
+            view.showValidationError(WatchStrings.pairingErrKeyMismatch());
+            TestSupport.assertTrue("busy cleared on mismatch error", !view.isBusy());
+            TestSupport.assertTrue("showingError true on mismatch", view.isShowingError());
+            TestSupport.assertEquals("EN mismatch hint", "Code mismatch, retry", view.getHintText().toString());
+
+            view.showValidationError(WatchStrings.pairingErrTimeout());
+            TestSupport.assertEquals("EN timeout hint", "Timed out, check PC", view.getHintText().toString());
+
+            focusIndex(view, WifiPairingView.FOCUS_KEY_1);
+            view.activateFocusedItem();
+            TestSupport.assertEquals("digit entry re-enabled immediately after failure", 1, view.getDigitCount());
+            TestSupport.assertTrue("error clears when user starts re-entering code", !view.isShowingError());
+        } finally {
+            WatchStrings.setLanguagePref(WatchStrings.LangPref.AUTO);
+        }
     }
 }

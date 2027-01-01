@@ -96,7 +96,19 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
         t.setDaemon(true);
         return t;
     });
-    private boolean pairingInFlight = false;
+    private final WifiPairingVerifier pairingVerifier = new WifiPairingVerifier(
+            new WifiPairingVerifier.Scheduler() {
+                @Override
+                public void cancel(Runnable task) {
+                    uiHandler.removeCallbacks(task);
+                }
+
+                @Override
+                public void postDelayed(Runnable task, long delayMs) {
+                    uiHandler.postDelayed(task, delayMs);
+                }
+            },
+            attemptId -> handlePairingVerificationFailure(WatchStrings.pairingErrTimeout()));
     private boolean lastUsbDataConnected = false;
 
     private final Runnable delayedUsbCheck = () -> {
@@ -370,6 +382,7 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
             @Override
             public void onSwitchToUsb() {
                 vibrateOneShot(22, 150);
+                cancelPendingWifiPairing(true);
                 pendingWifiModeAfterPairing = Mode.NONE;
                 pendingWifiModeAfterPskReady = Mode.NONE;
                 hideWifiPairingUi();
@@ -379,6 +392,7 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
             @Override
             public void onCancel() {
                 vibrateOneShot(22, 140);
+                cancelPendingWifiPairing(true);
                 pendingWifiModeAfterPairing = Mode.NONE;
                 pendingWifiModeAfterPskReady = Mode.NONE;
                 showModePickerUi();
@@ -624,8 +638,8 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
         micGainDebouncer.flush();
         micGainDebouncer.cancel();
         uiHandler.removeCallbacks(delayedUsbCheck);
+        cancelPendingWifiPairing(true);
         pairingExecutor.shutdownNow();
-        pairingInFlight = false;
         try { unregisterReceiver(powerReceiver); } catch (Exception ignored) {}
         Mode serviceMode = (bridgeService != null) ? bridgeService.getCurrentMode() : Mode.NONE;
         if (serviceBound) {
@@ -757,6 +771,9 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
             return;
         }
         pendingWifiModeAfterPairing = Mode.NONE;
+        if (pairingVerifier.isActive()) {
+            cancelPendingWifiPairing(true);
+        }
         suppressAutoUsb = false;
         restoredModeOnly = false;
         boolean startingFresh = (activeMode == Mode.NONE);
@@ -873,8 +890,68 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
         }
     }
 
+    private void cancelPendingWifiPairing(boolean stopTentativeBridge) {
+        boolean wasVerifying = pairingVerifier.cancel();
+        AudioBridgeService svc = bridgeService;
+        if (svc != null) {
+            if (stopTentativeBridge && wasVerifying) {
+                svc.stopBridge();
+            }
+            svc.clearPendingWifiPsk();
+        }
+    }
+
+    private void handlePairingVerificationFailure(String errorMessage) {
+        if (isFinishing() || isDestroyed()) {
+            return;
+        }
+        AudioBridgeService svc = bridgeService;
+        if (svc != null) {
+            svc.stopBridge();
+            svc.clearPendingWifiPsk();
+        }
+        vibratePattern(new long[]{0, 26, 45, 26}, new int[]{0, 180, 0, 180});
+        if (wifiPairingView != null && isWifiPairingVisible()) {
+            wifiPairingView.showValidationError(errorMessage);
+        }
+    }
+
+    private void completeVerifiedWifiPairing(Mode confirmedMode) {
+        Mode enterTarget = (confirmedMode != null && confirmedMode != Mode.NONE) ? confirmedMode : Mode.WIFI;
+        pendingWifiModeAfterPairing = Mode.NONE;
+        pendingWifiModeAfterPskReady = Mode.NONE;
+        suppressAutoUsb = false;
+        restoredModeOnly = false;
+        activeMode = enterTarget;
+
+        getSharedPreferences(WatchStrings.PREFS_NAME, MODE_PRIVATE)
+                .edit()
+                .putString(PREF_LAST_MODE, enterTarget.name())
+                .apply();
+        if (modePickerView != null) {
+            modePickerView.setFocusedMode(enterTarget);
+        }
+
+        vibrateOneShot(24, 180);
+
+        boolean muted = bridgeService != null && bridgeService.isMuted();
+        String localIp = bridgeService != null ? bridgeService.getLocalWifiIp() : "";
+        boolean duplexActive = bridgeService != null
+                ? bridgeService.isWifiDuplexActive()
+                : (enterTarget == Mode.WIFI);
+        showActiveFaceUi(enterTarget, true, muted, localIp, duplexActive);
+        if (!gestureHintShown && nomiFaceView != null) {
+            gestureHintShown = true;
+            getSharedPreferences(WatchStrings.PREFS_NAME, MODE_PRIVATE)
+                    .edit()
+                    .putBoolean(PREF_GESTURE_HINT_SHOWN, true)
+                    .apply();
+            nomiFaceView.scheduleOnboardingGestureHint(NomiFaceView.ONBOARDING_HINT_DURATION_MS);
+        }
+    }
+
     private void handleWifiPairingCodeSubmitted(char[] codeDigits) {
-        if (pairingInFlight) {
+        if (pairingVerifier.isActive()) {
             return;
         }
         if (codeDigits == null || codeDigits.length < WifiPairingView.CODE_LENGTH) {
@@ -892,7 +969,11 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
         }
         final char[] codeCopy = Arrays.copyOf(codeDigits, codeDigits.length);
         final Mode targetMode = (pendingWifiModeAfterPairing != Mode.NONE) ? pendingWifiModeAfterPairing : Mode.WIFI;
-        pairingInFlight = true;
+        final long attemptId = pairingVerifier.beginDeriving(targetMode);
+        if (attemptId == 0L) {
+            Arrays.fill(codeCopy, '\0');
+            return;
+        }
         if (wifiPairingView != null) {
             wifiPairingView.setBusy(true);
         }
@@ -901,31 +982,37 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
             pairingExecutor.execute(() -> {
                 boolean ok = false;
                 try {
-                    ok = svc.setWifiPairingCode(new String(codeCopy));
+                    ok = svc.setPendingWifiPairingCode(new String(codeCopy));
                 } finally {
                     Arrays.fill(codeCopy, '\0');
                 }
-                final boolean pairedOk = ok;
+                final boolean derivedOk = ok;
                 runOnUiThread(() -> {
-                    pairingInFlight = false;
-                    if (isFinishing() || isDestroyed()) return;
-                    if (pairedOk) {
-                        if (isWifiPairingVisible()) {
-                            Mode enterTarget = (pendingWifiModeAfterPairing != Mode.NONE)
-                                    ? pendingWifiModeAfterPairing
-                                    : targetMode;
-                            pendingWifiModeAfterPairing = Mode.NONE;
-                            hideWifiPairingUi();
-                            enterMode(enterTarget);
+                    if (isFinishing() || isDestroyed() || !pairingVerifier.isCurrentAttempt(attemptId)) {
+                        if (derivedOk) {
+                            svc.clearPendingWifiPsk();
                         }
-                    } else if (wifiPairingView != null) {
-                        wifiPairingView.showValidationError(WatchStrings.pairingErrInvalidCode());
+                        return;
+                    }
+                    if (derivedOk && isWifiPairingVisible() && pairingVerifier.onDeriveSucceeded(attemptId)) {
+                        if (wifiPairingView != null) {
+                            wifiPairingView.setVerifying();
+                        }
+                        svc.startMode(targetMode);
+                    } else {
+                        pairingVerifier.onDeriveFailed(attemptId);
+                        if (derivedOk) {
+                            svc.clearPendingWifiPsk();
+                        }
+                        if (wifiPairingView != null) {
+                            wifiPairingView.showValidationError(WatchStrings.pairingErrInvalidCode());
+                        }
                     }
                 });
             });
         } catch (RejectedExecutionException e) {
             Arrays.fill(codeCopy, '\0');
-            pairingInFlight = false;
+            pairingVerifier.onDeriveFailed(attemptId);
             if (wifiPairingView != null && !isFinishing() && !isDestroyed()) {
                 wifiPairingView.showValidationError(WatchStrings.pairingErrCanceled());
             }
@@ -1078,6 +1165,7 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
                 return true;
             }
             if (isWifiPairingVisible()) {
+                cancelPendingWifiPairing(true);
                 pendingWifiModeAfterPairing = Mode.NONE;
                 pendingWifiModeAfterPskReady = Mode.NONE;
                 showModePickerUi();
@@ -1096,6 +1184,22 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
     @Override
     public void onConnectionChanged(boolean connected) {
         runOnUiThread(() -> {
+            if (connected && pairingVerifier.isVerifying()) {
+                Mode confirmedMode = pairingVerifier.onHandshakeConfirmed();
+                if (isFinishing() || isDestroyed()) {
+                    if (bridgeService != null) {
+                        bridgeService.clearPendingWifiPsk();
+                    }
+                    return;
+                }
+                if (confirmedMode != Mode.NONE) {
+                    if (bridgeService != null) {
+                        bridgeService.commitPendingWifiPsk();
+                    }
+                    completeVerifiedWifiPairing(confirmedMode);
+                    return;
+                }
+            }
             if (!connected) {
                 hideCalibrationOverlay();
             }
@@ -1144,6 +1248,9 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
     public void onBridgeError(BridgeError error, boolean recoverable) {
         runOnUiThread(() -> {
             if (isFinishing() || isDestroyed()) return;
+            if (pairingVerifier.isActive()) {
+                cancelPendingWifiPairing(false);
+            }
             vibratePattern(new long[]{0, 26, 45, 26}, new int[]{0, 180, 0, 180});
             showRecoveryOverlay(error, recoverable);
         });
@@ -1232,6 +1339,12 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
     public void onWifiKeyMismatchHint(boolean active) {
         runOnUiThread(() -> {
             if (isFinishing() || isDestroyed()) return;
+            if (active && pairingVerifier.isVerifying()) {
+                if (pairingVerifier.onKeyMismatch()) {
+                    handlePairingVerificationFailure(WatchStrings.pairingErrKeyMismatch());
+                }
+                return;
+            }
             if (active && (activeMode == Mode.WIFI || activeMode == Mode.WIFI_MIC) && nomiFaceView != null) {
                 nomiFaceView.showStatusBanner(WatchStrings.keyMismatchBanner());
             }

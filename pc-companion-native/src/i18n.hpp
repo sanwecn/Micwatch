@@ -267,6 +267,7 @@ enum class StrId : size_t {
     CueWifiPairCode,
     BtnWifiPairRefresh,
     BtnWifiPairConfirm,
+    BtnWifiPairCancel,
     WifiMismatchBannerText,
 
     // Audio section
@@ -311,6 +312,7 @@ enum class StrId : size_t {
     HintInvalidPort,
     HintPairCodeGenFailed,
     HintEnter6Digits,
+    HintPairCodeEditingNotActive,
     HintPairDeriveFailed,
     HintWifiAppliedPrefix,
     HintWifiAppliedPortPrefix,
@@ -646,6 +648,7 @@ inline constexpr StrEntry kStrTable[static_cast<size_t>(StrId::Count)] = {
     {L"6-digit code", L"6位数字配对码"},
     {L"Refresh", L"刷新"},
     {L"Pair", L"配对"},
+    {L"Cancel", L"取消配对"},
     {L"Watch key mismatch; re-pair or plug USB to sync", L"检测到手表密钥不匹配，请重新配对或插 USB 同步"},
 
     // Audio section
@@ -692,6 +695,8 @@ inline constexpr StrEntry kStrTable[static_cast<size_t>(StrId::Count)] = {
     {L"Hint: Failed to generate pairing code. Retry or enter 6 digits manually.",
      L"提示: 随机配对码生成失败，请重试或手动输入 6 位数字"},
     {L"Hint: Enter a 6-digit numeric pairing code (0-9).", L"提示: 请输入 6 位数字配对码（0-9）"},
+    {L"Hint: Editing custom code (not active yet). Enter 6 digits and press Enter or Pair.",
+     L"提示: 正在编辑自定义配对码（尚未激活），输入 6 位后按回车或点击「配对」"},
     {L"Hint: Failed to derive Wi-Fi pairing key. Please retry.", L"提示: Wi-Fi 配对码派生失败，请重试"},
     {L"Applied Wi-Fi settings (", L"已应用 Wi-Fi 配置 ("},
     {L"Applied Wi-Fi settings (Port ", L"已应用 Wi-Fi 配置 (端口 "},

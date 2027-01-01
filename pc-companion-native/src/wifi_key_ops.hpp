@@ -232,4 +232,42 @@ inline uint64_t dispatchWifiKeyOpOnWorker(ControlWorker& worker, WifiKeyOpTracke
     return reqId;
 }
 
+/**
+ * Race-free split-mutex helper to persist a pending-confirmation Wi-Fi PSK once the
+ * watch completes its first authenticated handshake (or USB key sync).
+ *
+ * Enforces lock order wifiKeyPersistMtx_ -> wifiCryptoMtx_:
+ * 1. Re-checks generation & readiness under wifiCryptoMtx_ before disk I/O so an
+ *    unpair/rotation/refresh that happened after handshake never gets clobbered on disk.
+ * 2. Runs persistFn strictly outside wifiCryptoMtx_.
+ * 3. Re-checks generation under wifiCryptoMtx_ and clears pendingConfirmation only if
+ *    the same generation is still active.
+ */
+template <typename PersistFn>
+inline bool persistConfirmedWifiKeyIfGenerationMatches(
+    std::mutex& persistMtx, std::mutex& cryptoMtx, const std::atomic<bool>& pskReady,
+    std::atomic<bool>& pendingConfirmation, const std::atomic<uint64_t>& generation, uint64_t expectedGeneration,
+    const std::array<uint8_t, WIFI_CRYPTO_KEY_LEN>& keyToPersist, PersistFn&& persistFn) {
+    std::lock_guard<std::mutex> persistLk(persistMtx);
+    {
+        std::lock_guard<std::mutex> cryptoLk(cryptoMtx);
+        if (!pskReady.load(std::memory_order_acquire) ||
+            generation.load(std::memory_order_acquire) != expectedGeneration) {
+            return false;
+        }
+    }
+
+    persistFn(keyToPersist);
+
+    {
+        std::lock_guard<std::mutex> cryptoLk(cryptoMtx);
+        if (pskReady.load(std::memory_order_acquire) &&
+            generation.load(std::memory_order_acquire) == expectedGeneration) {
+            pendingConfirmation.store(false, std::memory_order_release);
+            return true;
+        }
+    }
+    return false;
+}
+
 } // namespace nomi

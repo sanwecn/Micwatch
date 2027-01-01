@@ -346,6 +346,7 @@ public class AudioBridgeService extends Service {
     private WifiKeyStore wifiKeyStore;
     // Immutable byte[] snapshot once published so concurrent readers never observe zeroized bytes
     private volatile byte[] wifiPsk;
+    private volatile boolean wifiPskPendingConfirmation = false;
     private final AtomicBoolean wifiPskReady = new AtomicBoolean(true);
     private volatile CountDownLatch wifiPskLoadLatch;
     private final AtomicLong wifiPskMutationEpoch = new AtomicLong(0L);
@@ -628,12 +629,16 @@ public class AudioBridgeService extends Service {
         return wifiPskReady.get();
     }
 
+    public boolean hasPendingWifiPsk() {
+        return hasWifiPsk() && wifiPskPendingConfirmation;
+    }
+
     public boolean isWifiPaired() {
-        return hasWifiPsk();
+        return hasWifiPsk() && !wifiPskPendingConfirmation;
     }
 
     public String getWifiKeyIdHex() {
-        return WifiCrypto.keyFingerprint(wifiPsk);
+        return isWifiPaired() ? WifiCrypto.keyFingerprint(wifiPsk) : "";
     }
 
     WifiKeyStore createWifiKeyStore() {
@@ -697,6 +702,7 @@ public class AudioBridgeService extends Service {
                 if (wifiPskMutationEpoch.get() == loadEpoch) {
                     if (savedPsk != null && savedPsk.length == Protocol.WIFI_CRYPTO_KEY_LEN) {
                         wifiPsk = savedPsk;
+                        wifiPskPendingConfirmation = false;
                         pairedNow = true;
                         keyIdNow = WifiCrypto.keyFingerprint(savedPsk);
                     } else {
@@ -704,6 +710,7 @@ public class AudioBridgeService extends Service {
                             Arrays.fill(savedPsk, (byte) 0);
                         }
                         wifiPsk = null;
+                        wifiPskPendingConfirmation = false;
                         pairedNow = false;
                         keyIdNow = "";
                     }
@@ -764,6 +771,7 @@ public class AudioBridgeService extends Service {
         synchronized (wifiCryptoLock) {
             mutationEpoch = wifiPskMutationEpoch.incrementAndGet();
             wifiPsk = copy;
+            wifiPskPendingConfirmation = false;
             wifiPskReady.set(true);
             latchToOpen = wifiPskLoadLatch;
         }
@@ -812,12 +820,133 @@ public class AudioBridgeService extends Service {
         }
     }
 
+    /**
+     * Loads a derived Wi-Fi PSK into memory transiently without writing to WifiKeyStore
+     * or marking isWifiPaired() true until handshake confirmation via commitPendingWifiPsk().
+     */
+    public boolean setPendingWifiPairingCode(String pairingCode) {
+        try {
+            byte[] derived = WifiCrypto.derivePskFromPairingCode(pairingCode);
+            try {
+                return setPendingWifiPsk(derived);
+            } finally {
+                Arrays.fill(derived, (byte) 0);
+            }
+        } catch (IllegalArgumentException e) {
+            return false;
+        }
+    }
+
+    boolean setPendingWifiPsk(byte[] psk) {
+        if (psk == null || psk.length != Protocol.WIFI_CRYPTO_KEY_LEN) {
+            return false;
+        }
+        final byte[] copy = Arrays.copyOf(psk, Protocol.WIFI_CRYPTO_KEY_LEN);
+        final CountDownLatch latchToOpen;
+        synchronized (wifiCryptoLock) {
+            wifiPskMutationEpoch.incrementAndGet();
+            wifiPsk = copy;
+            wifiPskPendingConfirmation = true;
+            wifiPskReady.set(true);
+            latchToOpen = wifiPskLoadLatch;
+        }
+        if (latchToOpen != null) {
+            latchToOpen.countDown();
+        }
+        resetWifiCryptoSession(true);
+        resetWifiHmacMismatch();
+        boolean hadPeer;
+        synchronized (wifiPeerMonitor) {
+            hadPeer = (wifiPeerSnapshot != null);
+            wifiPeerSnapshot = null;
+        }
+        if (hadPeer) {
+            wakeWifiDiscoverySocket();
+        }
+        return true;
+    }
+
+    /**
+     * Commits the active transient Wi-Fi PSK after encrypted handshake confirmation:
+     * marks the device paired, persists to WifiKeyStore off-thread, and notifies callbacks.
+     */
+    public boolean commitPendingWifiPsk() {
+        final byte[] pskToSave;
+        final long mutationEpoch;
+        final String fp;
+        synchronized (wifiCryptoLock) {
+            if (!wifiPskPendingConfirmation || wifiPsk == null || wifiPsk.length != Protocol.WIFI_CRYPTO_KEY_LEN) {
+                return false;
+            }
+            wifiPskPendingConfirmation = false;
+            mutationEpoch = wifiPskMutationEpoch.incrementAndGet();
+            pskToSave = Arrays.copyOf(wifiPsk, Protocol.WIFI_CRYPTO_KEY_LEN);
+            fp = WifiCrypto.keyFingerprint(wifiPsk);
+        }
+        if (!destroying.get() && !storageExecutor.isShutdown()) {
+            try {
+                storageExecutor.execute(() -> {
+                    try {
+                        if (wifiPskMutationEpoch.get() != mutationEpoch) {
+                            return;
+                        }
+                        WifiKeyStore store = getOrCreateWifiKeyStore();
+                        if (!store.savePsk(pskToSave)) {
+                            Log.w(TAG, "Confirmed Wi-Fi PSK active in memory but failed to persist to storage");
+                        }
+                    } finally {
+                        Arrays.fill(pskToSave, (byte) 0);
+                    }
+                });
+            } catch (RejectedExecutionException e) {
+                Arrays.fill(pskToSave, (byte) 0);
+            }
+        } else {
+            Arrays.fill(pskToSave, (byte) 0);
+        }
+        notifyWifiPairingChanged(true, fp);
+        Log.i(TAG, "Pending Wi-Fi PSK confirmed and persisted (fp=" + fp + ")");
+        return true;
+    }
+
+    /**
+     * Clears any unconfirmed transient Wi-Fi PSK from memory without touching WifiKeyStore
+     * or disturbing an already-confirmed paired key.
+     */
+    public void clearPendingWifiPsk() {
+        final byte[] oldPending;
+        synchronized (wifiCryptoLock) {
+            if (!wifiPskPendingConfirmation) {
+                return;
+            }
+            wifiPskMutationEpoch.incrementAndGet();
+            oldPending = wifiPsk;
+            wifiPsk = null;
+            wifiPskPendingConfirmation = false;
+            resetWifiCryptoSession(true);
+        }
+        resetWifiHmacMismatch();
+        boolean hadPeer;
+        synchronized (wifiPeerMonitor) {
+            hadPeer = (wifiPeerSnapshot != null);
+            wifiPeerSnapshot = null;
+            lastWifiPeerSeenMs = 0L;
+        }
+        if (hadPeer) {
+            wakeWifiDiscoverySocket();
+        }
+        if (oldPending != null) {
+            Arrays.fill(oldPending, (byte) 0);
+        }
+    }
+
     public void clearWifiPsk() {
         final long clearEpoch;
         final CountDownLatch latchToOpen;
         synchronized (wifiCryptoLock) {
             clearEpoch = wifiPskMutationEpoch.incrementAndGet();
             wifiPsk = null;
+            wifiPskPendingConfirmation = false;
             // Revoke the live session immediately, even when storage is busy.
             resetWifiCryptoSession(true);
             wifiPskReady.set(true);

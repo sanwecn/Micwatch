@@ -76,6 +76,7 @@ struct WindowLayout {
     bool showBt = false;
     bool showWifi = false;
     bool showWifiPairedControls = false;
+    bool showWifiPendingPairControls = false;
     bool showWifiUnpairedControls = false;
     bool showWifiMismatch = false;
     bool showSpeaker = false;
@@ -282,7 +283,8 @@ computeWindowLayout(ModePref mode, bool duplexActive, const SetupBannerState& ba
                     bool localMonitorEnabled = false, bool wifiPaired = true, bool showWifiMismatch = false,
                     const SensorPanelConfig& sensorPanel = SensorPanelConfig{}, bool showTelemetry = false,
                     const LayoutWidthHints& widthHints = LayoutWidthHints{},
-                    NoiseSuppressionMode noiseSuppression = NoiseSuppressionMode::Off) {
+                    NoiseSuppressionMode noiseSuppression = NoiseSuppressionMode::Off,
+                    bool wifiPairingPending = false) {
     WindowLayout lo;
     lo.showTelemetry = showTelemetry;
     lo.showNoiseLevel = shouldShowNoiseLevelSlider(noiseSuppression);
@@ -297,7 +299,8 @@ computeWindowLayout(ModePref mode, bool duplexActive, const SetupBannerState& ba
     lo.showUsb = shouldShowUsbRow(mode);
     lo.showBt = shouldShowBluetoothRow(mode);
     lo.showWifi = shouldShowWifiControls(mode);
-    lo.showWifiPairedControls = lo.showWifi && wifiPaired;
+    lo.showWifiPendingPairControls = lo.showWifi && wifiPaired && wifiPairingPending;
+    lo.showWifiPairedControls = lo.showWifi && wifiPaired && !wifiPairingPending;
     lo.showWifiUnpairedControls = lo.showWifi && !wifiPaired;
     lo.showWifiMismatch = lo.showWifiPairedControls && showWifiMismatch;
     lo.showSpeaker = shouldShowSpeakerControls(mode, duplexActive);
@@ -451,6 +454,11 @@ computeWindowLayout(ModePref mode, bool duplexActive, const SetupBannerState& ba
             lo.lblWifiPair = {18, y + 4, 72, 20};
             lo.lblWifiPairStatus = {94, y + 4, 162, 20};
             lo.btnWifiRotateKey = {260, y, 100, 24};
+            lo.btnWifiUnpair = {366, y, 100, 24};
+        } else if (lo.showWifiPendingPairControls) {
+            lo.lblWifiPair = {18, y + 4, 72, 20};
+            lo.lblWifiPairStatus = {94, y + 4, 162, 20};
+            lo.btnWifiPairRefresh = {260, y, 100, 24};
             lo.btnWifiUnpair = {366, y, 100, 24};
         } else {
             lo.lblWifiPair = {18, y + 4, 96, 20};
@@ -816,6 +824,11 @@ inline std::wstring formatWifiPairStatusLabel(bool wifiPaired, const std::wstrin
     }
     return shortId.empty() ? std::wstring(tr(StrId::WifiPairPairedEncrypted, lang))
                            : (std::wstring(tr(StrId::WifiPairPairedIdPrefix, lang)) + shortId + L")");
+}
+
+inline bool shouldAutoActivateWifiPairingCode(bool showWifiUnpairedControls, bool wifiPaired, bool keyOpBusy,
+                                              bool autoProvisionSuppressed, bool hasManualEditText) {
+    return showWifiUnpairedControls && !wifiPaired && !keyOpBusy && !autoProvisionSuppressed && !hasManualEditText;
 }
 
 inline bool shouldClearPendingWifiPairingCode(const EngineStatus& st) {

@@ -26,6 +26,8 @@ public class WifiPairingTest {
         testSinglePassSnapshotPrecedenceAndBroadcastDeduplication();
         testWifiStartupAndFirstDiscoveryTickSingleSnapshotAndPacketReuse();
         testSnapshotCacheTtlExpiryAndSendFailureInvalidation();
+        testPendingWifiPskTransientLifecycleAndRollback();
+        testWifiPairingVerifierStateMachine();
         System.out.println("WifiPairingTest: all " + TestSupport.passedCount() + " assertions passed.");
     }
 
@@ -248,6 +250,179 @@ public class WifiPairingTest {
             sock.close();
             service.onDestroy();
         }
+    }
+
+    private static void testPendingWifiPskTransientLifecycleAndRollback() throws Exception {
+        final AtomicInteger saveCalls = new AtomicInteger(0);
+        final AtomicInteger clearCalls = new AtomicInteger(0);
+        final AtomicReference<byte[]> lastSavedPsk = new AtomicReference<>(null);
+        final AtomicInteger pairingCallbackCount = new AtomicInteger(0);
+        final AtomicBoolean lastCallbackPaired = new AtomicBoolean(false);
+        final AtomicReference<String> lastCallbackKeyId = new AtomicReference<>("");
+
+        AudioBridgeService service = new AudioBridgeService() {
+            @Override
+            WifiKeyStore createWifiKeyStore() {
+                return new WifiKeyStore(this) {
+                    @Override
+                    public byte[] loadPsk() {
+                        return null;
+                    }
+
+                    @Override
+                    public boolean savePsk(byte[] psk) {
+                        saveCalls.incrementAndGet();
+                        lastSavedPsk.set(psk == null ? null : Arrays.copyOf(psk, psk.length));
+                        return true;
+                    }
+
+                    @Override
+                    public void clearPsk() {
+                        clearCalls.incrementAndGet();
+                        lastSavedPsk.set(null);
+                    }
+                };
+            }
+        };
+        ServiceTestSupport.wireServiceHandles(service);
+        service.setCallback(new ServiceTestSupport.BridgeCallbackAdapter() {
+            @Override
+            public void onWifiPairingChanged(boolean paired, String keyIdHex) {
+                pairingCallbackCount.incrementAndGet();
+                lastCallbackPaired.set(paired);
+                lastCallbackKeyId.set(keyIdHex);
+            }
+        });
+
+        try {
+            // 1. Invalid pairing code rejected cleanly
+            TestSupport.assertTrue("invalid pairing code rejected", !service.setPendingWifiPairingCode("12345"));
+            TestSupport.assertTrue("still unpaired after invalid code", !service.isWifiPaired());
+            TestSupport.assertTrue("no pending PSK after invalid code", !service.hasPendingWifiPsk());
+
+            // 2. Valid 6-digit code loads transiently without persisting or marking isWifiPaired() true
+            TestSupport.assertTrue("pending pairing code accepted", service.setPendingWifiPairingCode("482915"));
+            TestSupport.assertTrue("hasWifiPsk true for handshake", service.hasWifiPsk());
+            TestSupport.assertTrue("hasPendingWifiPsk true before commit", service.hasPendingWifiPsk());
+            TestSupport.assertTrue("isWifiPaired stays false before handshake confirmation", !service.isWifiPaired());
+            TestSupport.assertEquals("getWifiKeyIdHex empty while unconfirmed", "", service.getWifiKeyIdHex());
+            TestSupport.assertEquals("WifiKeyStore.savePsk NOT called before confirmation", 0, saveCalls.get());
+            TestSupport.assertEquals("onWifiPairingChanged NOT fired before confirmation", 0, pairingCallbackCount.get());
+
+            // 3. Rollback on mismatch/timeout/cancel clears memory without touching WifiKeyStore
+            service.clearPendingWifiPsk();
+            TestSupport.assertTrue("hasWifiPsk false after rollback", !service.hasWifiPsk());
+            TestSupport.assertTrue("hasPendingWifiPsk false after rollback", !service.hasPendingWifiPsk());
+            TestSupport.assertTrue("isWifiPaired false after rollback", !service.isWifiPaired());
+            TestSupport.assertEquals("savePsk still 0 after rollback", 0, saveCalls.get());
+            TestSupport.assertEquals("clearPsk not invoked on transient rollback", 0, clearCalls.get());
+
+            // 4. Commit after handshake confirmation persists to WifiKeyStore and marks paired
+            byte[] expectedPsk = WifiCrypto.derivePskFromPairingCode("482915");
+            String expectedFp = WifiCrypto.keyFingerprint(expectedPsk);
+            TestSupport.assertTrue("re-load pending code accepted", service.setPendingWifiPairingCode("482915"));
+            TestSupport.assertTrue("commitPendingWifiPsk succeeds", service.commitPendingWifiPsk());
+            TestSupport.assertTrue("storage tasks complete", service.awaitStorageIdleForTest(2000L));
+            TestSupport.assertTrue("isWifiPaired true after commit", service.isWifiPaired());
+            TestSupport.assertTrue("hasPendingWifiPsk false after commit", !service.hasPendingWifiPsk());
+            TestSupport.assertEquals("getWifiKeyIdHex matches fingerprint", expectedFp, service.getWifiKeyIdHex());
+            TestSupport.assertEquals("WifiKeyStore.savePsk called once after commit", 1, saveCalls.get());
+            TestSupport.assertTrue("persisted PSK matches derived key", Arrays.equals(expectedPsk, lastSavedPsk.get()));
+            TestSupport.assertEquals("onWifiPairingChanged fired once after commit", 1, pairingCallbackCount.get());
+            TestSupport.assertTrue("callback paired=true", lastCallbackPaired.get());
+            TestSupport.assertEquals("callback keyId matches", expectedFp, lastCallbackKeyId.get());
+
+            // 5. clearPendingWifiPsk after commit is a no-op and preserves confirmed key
+            service.clearPendingWifiPsk();
+            TestSupport.assertTrue("clearPendingWifiPsk does not disturb committed key", service.isWifiPaired());
+            TestSupport.assertEquals("confirmed fingerprint preserved", expectedFp, service.getWifiKeyIdHex());
+            Arrays.fill(expectedPsk, (byte) 0);
+        } finally {
+            service.onDestroy();
+        }
+    }
+
+    private static void testWifiPairingVerifierStateMachine() {
+        final AtomicReference<Runnable> scheduledTask = new AtomicReference<>(null);
+        final AtomicLong scheduledDelay = new AtomicLong(-1L);
+        final AtomicInteger cancelCount = new AtomicInteger(0);
+        final AtomicInteger timeoutCount = new AtomicInteger(0);
+        final AtomicLong lastTimedOutAttempt = new AtomicLong(0L);
+
+        WifiPairingVerifier.Scheduler fakeScheduler = new WifiPairingVerifier.Scheduler() {
+            @Override
+            public void cancel(Runnable task) {
+                cancelCount.incrementAndGet();
+                if (scheduledTask.get() == task) {
+                    scheduledTask.set(null);
+                }
+            }
+
+            @Override
+            public void postDelayed(Runnable task, long delayMs) {
+                scheduledTask.set(task);
+                scheduledDelay.set(delayMs);
+            }
+        };
+
+        WifiPairingVerifier verifier = new WifiPairingVerifier(
+                fakeScheduler,
+                attemptId -> {
+                    timeoutCount.incrementAndGet();
+                    lastTimedOutAttempt.set(attemptId);
+                });
+
+        // 1. Happy path: IDLE -> DERIVING -> VERIFYING -> confirmed
+        TestSupport.assertEquals("starts IDLE", WifiPairingVerifier.State.IDLE, verifier.getState());
+        long id1 = verifier.beginDeriving(Mode.WIFI_MIC);
+        TestSupport.assertTrue("attemptId > 0", id1 > 0L);
+        TestSupport.assertEquals("state is DERIVING", WifiPairingVerifier.State.DERIVING, verifier.getState());
+        TestSupport.assertEquals("duplicate beginDeriving rejected", 0L, verifier.beginDeriving(Mode.WIFI));
+        TestSupport.assertTrue("onDeriveSucceeded transitions to VERIFYING", verifier.onDeriveSucceeded(id1));
+        TestSupport.assertEquals("state is VERIFYING", WifiPairingVerifier.State.VERIFYING, verifier.getState());
+        TestSupport.assertEquals("timeout armed with default 10s",
+                WifiPairingVerifier.DEFAULT_TIMEOUT_MS, scheduledDelay.get());
+        TestSupport.assertTrue("timeout runnable scheduled", scheduledTask.get() != null);
+
+        Mode confirmed = verifier.onHandshakeConfirmed();
+        TestSupport.assertEquals("confirmed mode matches requested WIFI_MIC", Mode.WIFI_MIC, confirmed);
+        TestSupport.assertEquals("back to IDLE after confirmation", WifiPairingVerifier.State.IDLE, verifier.getState());
+        TestSupport.assertTrue("timeout cleared after confirmation", scheduledTask.get() == null);
+        TestSupport.assertEquals("stale attemptId rejected", false, verifier.isCurrentAttempt(id1));
+
+        // 2. Key mismatch rollback
+        long id2 = verifier.beginDeriving(Mode.WIFI);
+        TestSupport.assertTrue("derive ok for id2", verifier.onDeriveSucceeded(id2));
+        Runnable task2 = scheduledTask.get();
+        TestSupport.assertTrue("mismatch transitions VERIFYING -> IDLE", verifier.onKeyMismatch());
+        TestSupport.assertEquals("IDLE after mismatch", WifiPairingVerifier.State.IDLE, verifier.getState());
+        TestSupport.assertTrue("timeout canceled on mismatch", scheduledTask.get() == null);
+        // Running stale timeout task must be a no-op
+        task2.run();
+        TestSupport.assertEquals("stale timeout did not fire", 0, timeoutCount.get());
+
+        // 3. Timeout rollback
+        long id3 = verifier.beginDeriving(Mode.WIFI);
+        TestSupport.assertTrue("derive ok for id3", verifier.onDeriveSucceeded(id3));
+        Runnable task3 = scheduledTask.get();
+        TestSupport.assertTrue("task3 scheduled", task3 != null);
+        task3.run();
+        TestSupport.assertEquals("timeout listener invoked once", 1, timeoutCount.get());
+        TestSupport.assertEquals("timeout attemptId matches id3", id3, lastTimedOutAttempt.get());
+        TestSupport.assertEquals("IDLE after timeout", WifiPairingVerifier.State.IDLE, verifier.getState());
+
+        // 4. Cancel during DERIVING vs VERIFYING
+        long id4 = verifier.beginDeriving(Mode.WIFI);
+        TestSupport.assertTrue("cancel during DERIVING returns false (no bridge started)", !verifier.cancel());
+        TestSupport.assertTrue("id4 invalidated by cancel", !verifier.isCurrentAttempt(id4));
+        TestSupport.assertTrue("late onDeriveSucceeded rejected after cancel", !verifier.onDeriveSucceeded(id4));
+
+        long id5 = verifier.beginDeriving(Mode.WIFI);
+        TestSupport.assertTrue("derive ok for id5", verifier.onDeriveSucceeded(id5));
+        int cancelsBefore = cancelCount.get();
+        TestSupport.assertTrue("cancel during VERIFYING returns true (stop tentative bridge)", verifier.cancel());
+        TestSupport.assertTrue("timeout canceled during VERIFYING cancel", cancelCount.get() > cancelsBefore);
+        TestSupport.assertEquals("IDLE after VERIFYING cancel", WifiPairingVerifier.State.IDLE, verifier.getState());
     }
 
     private static final class RecordingDatagramSocket extends DatagramSocket {

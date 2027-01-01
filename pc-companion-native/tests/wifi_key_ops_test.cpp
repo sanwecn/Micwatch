@@ -479,6 +479,51 @@ void testSensitiveBufferZeroingAndCleanShutdownWait() {
     std::printf("[PASS] Sensitive buffer zeroing on success/cancel and clean in-flight wait on stop()\n");
 }
 
+void testPersistConfirmedWifiKeyGenerationGuard() {
+    std::mutex persistMtx;
+    std::mutex cryptoMtx;
+    std::atomic<bool> pskReady{true};
+    std::atomic<bool> pendingConfirmation{true};
+    std::atomic<uint64_t> generation{5};
+
+    const auto keyV5 = makeKey(0x55);
+    int persistCalls = 0;
+    std::array<uint8_t, nomi::WIFI_CRYPTO_KEY_LEN> persistedKey{};
+
+    // 1. Matching generation persists key and clears pendingConfirmation
+    bool ok = nomi::persistConfirmedWifiKeyIfGenerationMatches(
+        persistMtx, cryptoMtx, pskReady, pendingConfirmation, generation, 5, keyV5,
+        [&](const std::array<uint8_t, nomi::WIFI_CRYPTO_KEY_LEN>& k) {
+            ++persistCalls;
+            persistedKey = k;
+        });
+    assert(ok);
+    assert(persistCalls == 1);
+    assert(persistedKey == keyV5);
+    assert(!pendingConfirmation.load());
+
+    // 2. Stale generation (e.g., refreshed/unpaired before confirmation task ran) must NOT write to disk
+    pendingConfirmation.store(true);
+    generation.store(6);
+    const auto keyV6 = makeKey(0x66);
+    bool staleOk = nomi::persistConfirmedWifiKeyIfGenerationMatches(
+        persistMtx, cryptoMtx, pskReady, pendingConfirmation, generation, 5, keyV6,
+        [&](const std::array<uint8_t, nomi::WIFI_CRYPTO_KEY_LEN>&) { ++persistCalls; });
+    assert(!staleOk);
+    assert(persistCalls == 1);
+    assert(pendingConfirmation.load());
+
+    // 3. Unpaired state (pskReady == false) must NOT write to disk
+    pskReady.store(false);
+    bool unpairedOk = nomi::persistConfirmedWifiKeyIfGenerationMatches(
+        persistMtx, cryptoMtx, pskReady, pendingConfirmation, generation, 6, keyV6,
+        [&](const std::array<uint8_t, nomi::WIFI_CRYPTO_KEY_LEN>&) { ++persistCalls; });
+    assert(!unpairedOk);
+    assert(persistCalls == 1);
+
+    std::printf("[PASS] Pending Wi-Fi PSK confirmation generation guard skips stale/unpaired writes\n");
+}
+
 } // namespace
 
 int main() {
@@ -487,6 +532,7 @@ int main() {
     testSplitMutexNonBlockingAudioReadersDuringSlowDpapiWrite();
     testEnsureOrGetWifiPskRaceFreeDoubleCheck();
     testSensitiveBufferZeroingAndCleanShutdownWait();
+    testPersistConfirmedWifiKeyGenerationGuard();
     std::printf("ALL WIFI KEY OPS TESTS PASSED\n");
     return 0;
 }

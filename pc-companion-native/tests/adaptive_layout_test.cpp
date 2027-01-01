@@ -1181,6 +1181,45 @@ void testNoiseLevelSliderConditionalLayout() {
     std::printf("[PASS] Conditional noise level slider layout and banner collapse\n");
 }
 
+void testPendingWifiPairingLayoutAutoActivationAndI18n() {
+    using namespace nomi;
+
+    // 1. Pending pairing state shows status + Refresh + Cancel/Unpair without overlap, hides Rotate/Edit/Confirm
+    const WindowLayout loPending =
+        computeWindowLayout(ModePref::Wifi, false, SetupBannerState{}, false, /*wifiPaired=*/true, false,
+                            SensorPanelConfig{}, false, LayoutWidthHints{}, NoiseSuppressionMode::Off,
+                            /*wifiPairingPending=*/true);
+    assert(loPending.showWifi);
+    assert(loPending.showWifiPendingPairControls);
+    assert(!loPending.showWifiPairedControls);
+    assert(!loPending.showWifiUnpairedControls);
+    assert(loPending.lblWifiPairStatus.w > 0);
+    assert(loPending.btnWifiPairRefresh.w > 0);
+    assert(loPending.btnWifiUnpair.w > 0);
+    assert(loPending.btnWifiRotateKey.w == 0);
+    assert(loPending.edWifiPairCode.w == 0);
+    assert(loPending.btnWifiPairConfirm.w == 0);
+    assert(!rectsOverlap(loPending.lblWifiPair, loPending.lblWifiPairStatus));
+    assert(!rectsOverlap(loPending.lblWifiPairStatus, loPending.btnWifiPairRefresh));
+    assert(!rectsOverlap(loPending.btnWifiPairRefresh, loPending.btnWifiUnpair));
+
+    // 2. Auto-activation gating triggers only on clean unpaired entry
+    assert(shouldAutoActivateWifiPairingCode(true, false, false, false, false));
+    assert(!shouldAutoActivateWifiPairingCode(false, false, false, false, false));
+    assert(!shouldAutoActivateWifiPairingCode(true, true, false, false, false));
+    assert(!shouldAutoActivateWifiPairingCode(true, false, true, false, false));
+    assert(!shouldAutoActivateWifiPairingCode(true, false, false, true, false));
+    assert(!shouldAutoActivateWifiPairingCode(true, false, false, false, true));
+
+    // 3. Bilingual cancel button and manual-edit hint strings
+    assert(std::wstring(tr(StrId::BtnWifiPairCancel, ResolvedLanguage::Chinese)) == L"取消配对");
+    assert(std::wstring(tr(StrId::BtnWifiPairCancel, ResolvedLanguage::English)) == L"Cancel");
+    assert(containsSubstring(tr(StrId::HintPairCodeEditingNotActive, ResolvedLanguage::Chinese), L"尚未激活"));
+    assert(containsSubstring(tr(StrId::HintPairCodeEditingNotActive, ResolvedLanguage::English), L"not active yet"));
+
+    std::printf("[PASS] Pending Wi-Fi pairing layout, auto-activation gating, and bilingual hints\n");
+}
+
 } // namespace
 
 int main() {
@@ -1198,6 +1237,7 @@ int main() {
     testPausedStatusCopyAndFiveButtonBar();
     testDynamicTextMeasurementWidthHints();
     testNoiseLevelSliderConditionalLayout();
+    testPendingWifiPairingLayoutAutoActivationAndI18n();
     std::printf("ALL ADAPTIVE LAYOUT TESTS PASSED\n");
     return 0;
 }

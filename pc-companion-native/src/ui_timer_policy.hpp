@@ -313,6 +313,7 @@ inline bool hasHeaderStatusChanged(const EngineStatus& prev, const EngineStatus&
     if (prev.detail != next.detail) return true;
     if (prev.wifiError != next.wifiError) return true;
     if (prev.wifiPaired != next.wifiPaired) return true;
+    if (prev.wifiPairingPending != next.wifiPairingPending) return true;
     if (prev.errorCode != next.errorCode) return true;
     if (prev.errorSummary != next.errorSummary) return true;
     return false;

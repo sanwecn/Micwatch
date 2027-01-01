@@ -630,7 +630,9 @@ public:
             std::lock_guard<std::mutex> lk(wifiCryptoMtx_);
             bool pskLoaded = loadWifiPskDpapi(getConfigDir(), wifiPsk_);
             wifiPskReady_.store(pskLoaded, std::memory_order_release);
+            wifiPskPendingConfirmation_.store(false, std::memory_order_release);
             if (pskLoaded) {
+                wifiPskGeneration_.fetch_add(1, std::memory_order_acq_rel);
                 wifiPskFingerprint_ = wifiPskFingerprintWide(wifiPsk_);
             }
             crypto_detail::fillRandomBytes(wifiPcNonce_.data(), wifiPcNonce_.size());
@@ -651,6 +653,8 @@ public:
             pendingWifiHandshakes_.clear();
             crypto_detail::secureZero(wifiPsk_.data(), wifiPsk_.size());
             wifiPskReady_.store(false, std::memory_order_release);
+            wifiPskPendingConfirmation_.store(false, std::memory_order_release);
+            wifiPskGeneration_.fetch_add(1, std::memory_order_acq_rel);
             wifiPskFingerprint_.clear();
         }
         if (wifiDiscWakeEvent_) {
@@ -1381,6 +1385,7 @@ public:
             const bool mismatchActive = paired && wifiMismatchTracker_.isActive(nowMs);
             wifiKeyMismatch_.store(mismatchActive, std::memory_order_release);
             st.wifiPaired = paired;
+            st.wifiPairingPending = paired && wifiPskPendingConfirmation_.load(std::memory_order_acquire);
             st.wifiKeyIdHex = paired ? wifiPskFingerprint_ : L"";
             st.wifiKeySyncPending = paired && wifiKeySyncPending_.load(std::memory_order_acquire);
             st.wifiKeyMismatch = mismatchActive;
@@ -3081,6 +3086,8 @@ private:
             [&]() {
                 wifiPsk_ = psk;
                 wifiPskReady_.store(true, std::memory_order_release);
+                wifiPskPendingConfirmation_.store(false, std::memory_order_release);
+                wifiPskGeneration_.fetch_add(1, std::memory_order_acq_rel);
                 wifiPskFingerprint_ = fp;
                 resetWifiCryptoSessionLocked();
                 if (clearKeySyncPending) {
@@ -3109,9 +3116,55 @@ private:
         if (!derivedOk) {
             return false;
         }
-        applyWifiPskWithPersistence(derived.bytes, /*notifyState=*/false);
+        std::wstring fp = wifiPskFingerprintWide(derived.bytes);
+        std::array<uint8_t, WIFI_CRYPTO_HS_NONCE_LEN> nextPcNonce{};
+        crypto_detail::fillRandomBytes(nextPcNonce.data(), nextPcNonce.size());
+        {
+            std::lock_guard<std::mutex> cryptoLk(wifiCryptoMtx_);
+            wifiPsk_ = derived.bytes;
+            wifiPskReady_.store(true, std::memory_order_release);
+            wifiPskPendingConfirmation_.store(true, std::memory_order_release);
+            wifiPskGeneration_.fetch_add(1, std::memory_order_acq_rel);
+            wifiPskFingerprint_ = fp;
+            resetWifiCryptoSessionLocked();
+            wifiKeySyncPending_.store(false, std::memory_order_release);
+            wifiPcNonce_ = nextPcNonce;
+        }
+        crypto_detail::secureZero(nextPcNonce.data(), nextPcNonce.size());
         derived.zeroNow();
+        disconnectWifi(true);
+        wifiProbeSeq_.fetch_add(1, std::memory_order_acq_rel);
+        notifyWifiDiscWake();
         return true;
+    }
+
+    void confirmPendingWifiPskPersistence() {
+        if (!wifiPskPendingConfirmation_.load(std::memory_order_acquire)) {
+            return;
+        }
+        auto keyCopy = std::make_shared<SensitiveKey>();
+        uint64_t expectedGen = 0;
+        {
+            std::lock_guard<std::mutex> cryptoLk(wifiCryptoMtx_);
+            if (!wifiPskReady_.load(std::memory_order_acquire) ||
+                !wifiPskPendingConfirmation_.load(std::memory_order_acquire)) {
+                return;
+            }
+            keyCopy->bytes = wifiPsk_;
+            expectedGen = wifiPskGeneration_.load(std::memory_order_acquire);
+        }
+        ensureControlWorkerStarted();
+        controlWorker_.enqueue([this, keyCopy, expectedGen]() {
+            const bool persisted = persistConfirmedWifiKeyIfGenerationMatches(
+                wifiKeyPersistMtx_, wifiCryptoMtx_, wifiPskReady_, wifiPskPendingConfirmation_, wifiPskGeneration_,
+                expectedGen, keyCopy->bytes,
+                [this](const std::array<uint8_t, WIFI_CRYPTO_KEY_LEN>& psk) { saveWifiPskDpapi(getConfigDir(), psk); });
+            keyCopy->zeroNow();
+            if (persisted) {
+                diag_.record(DiagSeverity::Info, L"WIFI", L"WIFI_PAIRING_CONFIRMED", L"Pending Wi-Fi PSK persisted");
+                notifyStateChanged();
+            }
+        });
     }
 
     bool runRotateWifiKeyOnWorker(bool& outUsbSynced) {
@@ -3148,6 +3201,8 @@ private:
                 wifiKeySyncPending_.store(false, std::memory_order_release);
                 crypto_detail::secureZero(wifiPsk_.data(), wifiPsk_.size());
                 wifiPskReady_.store(false, std::memory_order_release);
+                wifiPskPendingConfirmation_.store(false, std::memory_order_release);
+                wifiPskGeneration_.fetch_add(1, std::memory_order_acq_rel);
                 wifiPskFingerprint_.clear();
             });
         {
@@ -3181,6 +3236,8 @@ private:
             [&](const std::array<uint8_t, WIFI_CRYPTO_KEY_LEN>& candidate, const std::wstring& candidateFp) {
                 wifiPsk_ = candidate;
                 wifiPskReady_.store(true, std::memory_order_release);
+                wifiPskPendingConfirmation_.store(false, std::memory_order_release);
+                wifiPskGeneration_.fetch_add(1, std::memory_order_acq_rel);
                 wifiPskFingerprint_ = candidateFp;
                 wifiPcNonce_ = nextPcNonce;
             });
@@ -3193,6 +3250,8 @@ private:
             wifiProbeSeq_.fetch_add(1, std::memory_order_acq_rel);
             notifyWifiDiscWake();
             notifyStateChanged();
+        } else if (wifiPskPendingConfirmation_.load(std::memory_order_acquire)) {
+            confirmPendingWifiPskPersistence();
         }
         return true;
     }
@@ -4064,6 +4123,7 @@ private:
                 bool stateChanged = false;
                 if (newlyClaimed) {
                     stateChanged = true;
+                    confirmPendingWifiPskPersistence();
                     diag_.clearActiveErrorForSubsystem(L"WIFI");
                     char ipBuf[INET_ADDRSTRLEN]{};
                     formatIpv4Addr(peerAddr, ipBuf, sizeof(ipBuf));
@@ -4767,6 +4827,8 @@ private:
     mutable std::mutex wifiCryptoMtx_;
     std::array<uint8_t, WIFI_CRYPTO_KEY_LEN> wifiPsk_{};
     std::atomic<bool> wifiPskReady_{false};
+    std::atomic<bool> wifiPskPendingConfirmation_{false};
+    std::atomic<uint64_t> wifiPskGeneration_{0};
     std::atomic<bool> wifiKeySyncPending_{false};
     std::atomic<bool> wifiKeyMismatch_{false};
     WifiKeyMismatchTracker wifiMismatchTracker_;

@@ -427,6 +427,14 @@ public final class WatchStrings {
         return isZh(lang) ? "正在派生加密密钥..." : "Deriving encryption key...";
     }
 
+    public static String pairingHintVerifying() {
+        return pairingHintVerifying(activeLang);
+    }
+
+    public static String pairingHintVerifying(Lang lang) {
+        return isZh(lang) ? "正在验证配对..." : "Verifying pairing...";
+    }
+
     public static String pairingErrSixDigits() {
         return pairingErrSixDigits(activeLang);
     }
@@ -449,6 +457,22 @@ public final class WatchStrings {
 
     public static String pairingErrInvalidCode(Lang lang) {
         return isZh(lang) ? "配对码无效，请重试" : "Invalid code, retry";
+    }
+
+    public static String pairingErrKeyMismatch() {
+        return pairingErrKeyMismatch(activeLang);
+    }
+
+    public static String pairingErrKeyMismatch(Lang lang) {
+        return isZh(lang) ? "配对码不匹配，请重输" : "Code mismatch, retry";
+    }
+
+    public static String pairingErrTimeout() {
+        return pairingErrTimeout(activeLang);
+    }
+
+    public static String pairingErrTimeout(Lang lang) {
+        return isZh(lang) ? "连接超时，请检查电脑端" : "Timed out, check PC";
     }
 
     public static String pairingErrCanceled() {

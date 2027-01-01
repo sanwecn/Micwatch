@@ -394,6 +394,7 @@ struct EngineStatus {
     std::wstring wifiError;
     uint16_t wifiUplinkPort = UDP_UPLINK_PORT;
     bool wifiPaired = false;
+    bool wifiPairingPending = false;
     std::wstring wifiKeyIdHex;
     bool wifiKeySyncPending = false;
     bool wifiKeyMismatch = false;
