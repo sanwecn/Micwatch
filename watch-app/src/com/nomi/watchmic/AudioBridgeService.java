@@ -4920,7 +4920,7 @@ public class AudioBridgeService extends Service {
         Protocol.DeskAlertPayload alert = Protocol.parseDeskAlertPayload(data, offset, len);
         if (alert == null) return;
         BridgeCallback cb = callback;
-        if (cb != null && (callbackUiVisible || alert.kind == Protocol.DESK_ALERT_DOOR)) {
+        if (cb != null && (callbackUiVisible || Protocol.isStrongAlert(alert.kind))) {
             cb.onDeskAlert(alert.kind, alert.label);
             return;
         }
@@ -4965,7 +4965,7 @@ public class AudioBridgeService extends Service {
             } else if (kind == Protocol.DESK_ALERT_ERROR) {
                 vibrator.vibrate(VibrationEffect.createWaveform(
                         new long[]{0, 42, 48, 42, 48, 60}, new int[]{0, 240, 0, 240, 0, 255}, -1));
-            } else if (kind == Protocol.DESK_ALERT_DOOR) {
+            } else if (Protocol.isStrongAlert(kind)) {
                 vibrator.vibrate(VibrationEffect.createWaveform(
                         new long[]{0, 55, 45, 55}, new int[]{0, 255, 0, 255}, -1));
             } else {

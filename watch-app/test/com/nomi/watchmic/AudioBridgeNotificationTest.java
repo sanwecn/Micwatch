@@ -228,6 +228,15 @@ public class AudioBridgeNotificationTest {
             TestSupport.assertEquals("Info alert should vibrate", 4, service.vibrator.getVibrateCount());
             TestSupport.assertTrue("Info vibration should be one-shot", !service.vibrator.getLastEffect().isWaveform);
 
+            byte[] strongPayload = encodeDeskAlert(Protocol.DESK_ALERT_STRONG, "Meeting");
+            service.handleDeskAlertPayload(strongPayload, 0, strongPayload.length);
+            Notification strongNotif = service.notificationManager.getLastNotification();
+            TestSupport.assertEquals("generic strong alert title", "强提醒", String.valueOf(strongNotif.contentTitle));
+            TestSupport.assertEquals("generic strong alert detail", "Meeting", String.valueOf(strongNotif.contentText));
+            TestSupport.assertTrue("strong alert uses waveform", service.vibrator.getLastEffect().isWaveform);
+            TestSupport.assertTrue("unrecognized kind rejected", Protocol.parseDeskAlertPayload(
+                    new byte[]{1, 6, 0}, 0, 3) == null);
+
             // 3. Foreground visible (callback != null && callbackUiVisible == true):
             //    forward to onDeskAlert once without posting duplicate background notification/vibration
             service.notificationManager.clear();
@@ -292,7 +301,7 @@ public class AudioBridgeNotificationTest {
                     1, cbMuteCount.get());
 
             // 4b. Stopped-but-bound DESK_ALERT_DOOR keeps the dedicated bound callback path
-            //     (so MainActivity launches DoorAlertActivity with screen-on, flash, and custom sound)
+            //     (so MainActivity launches StrongAlertActivity with screen-on, flash, and custom sound)
             //     without posting duplicate background notification or service vibration.
             service.notificationManager.clear();
             service.vibrator.clear();
@@ -315,7 +324,7 @@ public class AudioBridgeNotificationTest {
             TestSupport.assertEquals("Stopped-but-bound door alert must not interrupt active mic mode",
                     Mode.USB, service.getCurrentMode());
 
-            // 4c. Consecutive door alerts: first alert launches DoorAlertActivity (pausing MainActivity ->
+            // 4c. Consecutive door alerts: first alert launches StrongAlertActivity (pausing MainActivity ->
             //     callbackUiVisible == false), second alert must still reach onDeskAlert to refresh via onNewIntent
             //     with zero duplicate background notifications or service vibrations.
             service.setCallbackUiVisible(true);
@@ -330,7 +339,7 @@ public class AudioBridgeNotificationTest {
             TestSupport.assertEquals("First door alert must invoke onDeskAlert once", 1, cbAlertCount.get());
             TestSupport.assertEquals("First door alert label must match", "DOOR #1 -6.5Pa", cbLabel.get());
 
-            // Simulate DoorAlertActivity coming to front and MainActivity.onPause() setting callbackUiVisible=false
+            // Simulate StrongAlertActivity coming to front and MainActivity.onPause() setting callbackUiVisible=false
             service.setCallbackUiVisible(false);
             byte[] secondDoorPayload = encodeDeskAlert(Protocol.DESK_ALERT_DOOR, "DOOR #2 -8.2Pa");
             service.handleDeskAlertPayload(secondDoorPayload, 0, secondDoorPayload.length);
@@ -344,6 +353,13 @@ public class AudioBridgeNotificationTest {
                     0, service.notificationManager.getNotifyCount());
             TestSupport.assertEquals("Consecutive door alerts must not duplicate service vibrations",
                     0, service.vibrator.getVibrateCount());
+
+            service.handleDeskAlertPayload(strongPayload, 0, strongPayload.length);
+            TestSupport.assertEquals("strong alert can replace door alert while paused", 3, cbAlertCount.get());
+            TestSupport.assertEquals("generic strong kind preserved", Protocol.DESK_ALERT_STRONG, cbKind.get());
+            TestSupport.assertEquals("replacement detail", "Meeting", cbLabel.get());
+            TestSupport.assertEquals("no duplicate notification", 0, service.notificationManager.getNotifyCount());
+            TestSupport.assertEquals("mic stays active", Mode.USB, service.getCurrentMode());
 
             // Returning to foreground restores direct onDeskAlert delivery for normal alerts without background notification
             service.setCallbackUiVisible(true);

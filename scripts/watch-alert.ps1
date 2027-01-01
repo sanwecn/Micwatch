@@ -6,10 +6,11 @@
     .\scripts\watch-alert.ps1 success "Build OK"
     .\scripts\watch-alert.ps1 error "Unit tests failed"
     .\scripts\watch-alert.ps1 info "AI Agent Done"
+    .\scripts\watch-alert.ps1 strong "Meeting starts in 5 minutes"
 #>
 param(
     [Parameter(Position = 0)]
-    [ValidateSet("success", "error", "info", "door")]
+    [ValidateSet("success", "error", "info", "door", "strong")]
     [string]$Kind = "info",
 
     [Parameter(Position = 1)]

@@ -1,6 +1,5 @@
 package com.nomi.watchmic;
 
-import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Matrix;
@@ -129,32 +128,20 @@ final class BloubCloudRenderer {
     static final float MUTE_EYE_BEND = 0f;
     static final float SLEEP_EYE_BEND = -0.095f;
 
-    // Synchronized lazily cached normalized cloud path (radius = 1.0f) so static geometry helpers run on JVM
-    private static final Object UNIT_CLOUD_PATH_LOCK = new Object();
-    private static volatile Path unitCloudPath;
-
-    private static Path getUnitCloudPath() {
-        Path local = unitCloudPath;
-        if (local == null) {
-            synchronized (UNIT_CLOUD_PATH_LOCK) {
-                local = unitCloudPath;
-                if (local == null) {
-                    Path p = new Path();
-                    final float inv = 0.01f;
-                    p.moveTo(CLOUD_START_X * inv, CLOUD_START_Y * inv);
-                    for (int i = 0; i < CLOUD_CUBICS.length; i += 6) {
-                        p.cubicTo(
-                                CLOUD_CUBICS[i] * inv, CLOUD_CUBICS[i + 1] * inv,
-                                CLOUD_CUBICS[i + 2] * inv, CLOUD_CUBICS[i + 3] * inv,
-                                CLOUD_CUBICS[i + 4] * inv, CLOUD_CUBICS[i + 5] * inv);
-                    }
-                    p.close();
-                    unitCloudPath = p;
-                    local = p;
-                }
-            }
+    // Cache a contour in display pixels. Filling this shape avoids resampling the whole
+    // bounding bitmap for every rotation and squash on the watch's software Canvas.
+    private static Path createBodyOutline(float radius) {
+        Path outline = new Path();
+        float scale = radius * 0.01f;
+        outline.moveTo(CLOUD_START_X * scale, CLOUD_START_Y * scale);
+        for (int i = 0; i < CLOUD_CUBICS.length; i += 6) {
+            outline.cubicTo(
+                    CLOUD_CUBICS[i] * scale, CLOUD_CUBICS[i + 1] * scale,
+                    CLOUD_CUBICS[i + 2] * scale, CLOUD_CUBICS[i + 3] * scale,
+                    CLOUD_CUBICS[i + 4] * scale, CLOUD_CUBICS[i + 5] * scale);
         }
-        return local;
+        outline.close();
+        return outline;
     }
 
     private static final float PEAK_PER_BASE_RADIUS = Math.max(
@@ -192,9 +179,10 @@ final class BloubCloudRenderer {
     }
 
     // Reusable paints & scratch geometry (0 allocations in render loop)
-    private final Paint bodySpritePaint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
-    private final Paint bodySpriteAddPaint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
-    private final Paint auraSpritePaint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
+    private final Paint bodyPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint mutedPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint auraPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final PorterDuffXfermode additive = new PorterDuffXfermode(PorterDuff.Mode.ADD);
     private final Paint eyeFillPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint eyeStrokePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint muteGlyphFillPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -206,16 +194,8 @@ final class BloubCloudRenderer {
     private final Matrix eyeMatrix = new Matrix();
     private final float[] eyeMatrixVals = new float[9];
 
-    // Pre-baked colored cloud sprites (NO ColorFilter per-pixel shader overhead on Cortex-A7!)
-    // On pure black AMOLED (#000000), paint.setAlpha(lum * 255) is mathematically identical to RGB dimming.
-    private Bitmap bodySprite;
-    private Bitmap mutedBodySprite;
-    private Bitmap auraSprite;
-    private float spriteHalfW = 0f;
-    private float spriteHalfH = 0f;
-    private float cachedRadius = -1f;
-
-    // Cached display geometry (skip computeBaseRadius & ensureCloudSprites on invariant frames)
+    // Cached display geometry
+    private Path bodyOutline;
     private int cachedW = -1;
     private int cachedH = -1;
     private boolean cachedIsRound = false;
@@ -236,7 +216,11 @@ final class BloubCloudRenderer {
     private float cachedFaceDy;
 
     BloubCloudRenderer() {
-        bodySpriteAddPaint.setXfermode(new PorterDuffXfermode(PorterDuff.Mode.ADD));
+        bodyPaint.setColor(Color.rgb(BODY_R, BODY_G, BODY_B));
+        mutedPaint.setColor(Color.rgb(MUTE_R, MUTE_G, MUTE_B));
+        auraPaint.setStyle(Paint.Style.STROKE);
+        auraPaint.setColor(Color.rgb(BODY_R, BODY_G, BODY_B));
+        auraPaint.setStrokeJoin(Paint.Join.ROUND);
 
         eyeFillPaint.setStyle(Paint.Style.FILL);
 
@@ -255,58 +239,18 @@ final class BloubCloudRenderer {
         muteGlyphCutoutPaint.setStrokeJoin(Paint.Join.ROUND);
     }
 
-    private void ensureCloudSprites(float radius) {
-        if (bodySprite != null && mutedBodySprite != null && auraSprite != null
-                && Math.abs(cachedRadius - radius) <= 0.25f) {
-            return;
-        }
-        cachedRadius = radius;
-
-        // Cloud normalized extents: X in [-1.08, +1.09], Y in [-0.95, +0.93]; tight padding minimizes blit pixels
-        float pad = 10f;
-        int halfW = (int) Math.ceil(radius * 1.10f + pad);
-        int halfH = (int) Math.ceil(radius * 0.96f + pad);
-        int bmpW = halfW * 2;
-        int bmpH = halfH * 2;
-        spriteHalfW = halfW;
-        spriteHalfH = halfH;
-
-        Path scaled = new Path();
-        Matrix m = new Matrix();
-        m.setScale(radius, radius);
-        m.postTranslate(halfW, halfH);
-        getUnitCloudPath().transform(m, scaled);
-
-        int blueColor = Color.rgb(BODY_R, BODY_G, BODY_B);
-        int muteColor = Color.rgb(MUTE_R, MUTE_G, MUTE_B);
-
-        Paint bp = new Paint(Paint.ANTI_ALIAS_FLAG);
-        bp.setStyle(Paint.Style.FILL);
-
-        if (bodySprite != null) bodySprite.recycle();
-        bodySprite = Bitmap.createBitmap(bmpW, bmpH, Bitmap.Config.ARGB_8888);
-        bp.setColor(blueColor);
-        new Canvas(bodySprite).drawPath(scaled, bp);
-
-        if (mutedBodySprite != null) mutedBodySprite.recycle();
-        mutedBodySprite = Bitmap.createBitmap(bmpW, bmpH, Bitmap.Config.ARGB_8888);
-        bp.setColor(muteColor);
-        new Canvas(mutedBodySprite).drawPath(scaled, bp);
-
-        if (auraSprite != null) auraSprite.recycle();
-        auraSprite = Bitmap.createBitmap(bmpW, bmpH, Bitmap.Config.ARGB_8888);
-        Canvas ac = new Canvas(auraSprite);
-        Paint ap = new Paint(Paint.ANTI_ALIAS_FLAG);
-        ap.setStyle(Paint.Style.STROKE);
-        ap.setStrokeJoin(Paint.Join.ROUND);
-        ap.setStrokeCap(Paint.Cap.ROUND);
-        ap.setColor(blueColor);
-        ap.setStrokeWidth(6.5f);
-        ap.setAlpha(68);
-        ac.drawPath(scaled, ap);
-        ap.setStrokeWidth(2.6f);
-        ap.setAlpha(235);
-        ac.drawPath(scaled, ap);
+    // Draw at a local origin so the alert can pose the entire face, including the eyes.
+    void drawAlertFace(Canvas canvas, long elapsedMs, float turn, int expression, float blend, float blink) {
+        final int side = 368;
+        float scale = 68f / computeBaseRadius(side, side, false);
+        canvas.save();
+        canvas.scale(scale, scale);
+        canvas.translate(-side * 0.5f, -side * (0.5f - CENTER_Y_SHIFT_FRAC));
+        render(canvas, side, side, false, elapsedMs / 1000.0,
+                0f, 0f, 1f, 0f, 0f, 0f, 0f, 1f, 0f,
+                expression, blend, turn,
+                0.4f * turn, 0.18f * blend, 0f, -0.25f * blend, blink, 0f);
+        canvas.restore();
     }
 
     void render(
@@ -342,12 +286,12 @@ final class BloubCloudRenderer {
             cachedH = h;
             cachedIsRound = isRound;
             cachedBaseR = computedR;
-            ensureCloudSprites(computedR);
+            bodyOutline = createBodyOutline(computedR);
         }
         float baseR = cachedBaseR;
 
         float cx = w * 0.5f + driftX;
-        float cy = h * 0.485f + driftY;
+        float cy = h * (0.5f - CENTER_Y_SHIFT_FRAC) + driftY;
 
         // ===== 1. Bloub body stance: squash-and-stretch, lean, grounded pivot =====
         float breathe = (float) Math.sin(tSec * 1.65);
@@ -432,8 +376,7 @@ final class BloubCloudRenderer {
             float ringExpand = 1.042f + smoothLevel * 0.055f + 0.010f * (float) Math.sin(haloPhase);
             canvas.save();
             canvas.scale(ringExpand, ringExpand);
-            auraSpritePaint.setAlpha(Math.round((95f + 115f * smoothLevel) * vis));
-            canvas.drawBitmap(auraSprite, -spriteHalfW, -spriteHalfH, auraSpritePaint);
+            drawAura(canvas, Math.round((95f + 115f * smoothLevel) * vis));
             canvas.restore();
         }
 
@@ -444,25 +387,22 @@ final class BloubCloudRenderer {
             float waitScale = 1.045f + pulse * 0.055f;
             canvas.save();
             canvas.scale(waitScale, waitScale);
-            auraSpritePaint.setAlpha(Math.round((50f + 85f * (1f - pulse)) * disAlpha));
-            canvas.drawBitmap(auraSprite, -spriteHalfW, -spriteHalfH, auraSpritePaint);
+            drawAura(canvas, Math.round((50f + 85f * (1f - pulse)) * disAlpha));
             canvas.restore();
         }
 
-        // C. Crisp pre-baked Bloub Cloud body sprite (fast NEON blit, 0 ColorFilter overhead)
-        // Additive second pass over pure black gives exact linear RGB blend with zero midpoint dip.
+        // C. Add the muted color over the blue pass during transitions to avoid a
+        // midpoint brightness dip. Both passes use the same anti-aliased contour.
         int bodyAlpha = clamp255(255f * lum);
-        if (muteBlend < 0.02f) {
-            bodySpritePaint.setAlpha(bodyAlpha);
-            canvas.drawBitmap(bodySprite, -spriteHalfW, -spriteHalfH, bodySpritePaint);
-        } else if (muteBlend > 0.98f) {
-            bodySpritePaint.setAlpha(bodyAlpha);
-            canvas.drawBitmap(mutedBodySprite, -spriteHalfW, -spriteHalfH, bodySpritePaint);
-        } else {
-            bodySpritePaint.setAlpha(clamp255(bodyAlpha * (1f - muteBlend)));
-            canvas.drawBitmap(bodySprite, -spriteHalfW, -spriteHalfH, bodySpritePaint);
-            bodySpriteAddPaint.setAlpha(clamp255(bodyAlpha * muteBlend));
-            canvas.drawBitmap(mutedBodySprite, -spriteHalfW, -spriteHalfH, bodySpriteAddPaint);
+        if (muteBlend <= 0.98f) {
+            bodyPaint.setAlpha(muteBlend < 0.02f ? bodyAlpha : clamp255(bodyAlpha * (1f - muteBlend)));
+            canvas.drawPath(bodyOutline, bodyPaint);
+        }
+        if (muteBlend >= 0.02f) {
+            boolean blending = muteBlend <= 0.98f;
+            mutedPaint.setXfermode(blending ? additive : null);
+            mutedPaint.setAlpha(blending ? clamp255(bodyAlpha * muteBlend) : bodyAlpha);
+            canvas.drawPath(bodyOutline, mutedPaint);
         }
 
         // ===== 3. Bloub 3D Tangent-Plane Gaze & Eyes =====
@@ -655,6 +595,18 @@ final class BloubCloudRenderer {
         }
 
         canvas.restore();
+    }
+
+    private void drawAura(Canvas canvas, int alpha) {
+        if (alpha <= 0) return;
+        float glow = 68f * alpha / 255f;
+        auraPaint.setAlpha(Math.round(glow));
+        auraPaint.setStrokeWidth(6.5f);
+        canvas.drawPath(bodyOutline, auraPaint);
+        // Account for the glow underneath so the two strokes fade as one layer.
+        auraPaint.setAlpha(Math.round(235f * alpha / 255f * (255f - 68f) / (255f - glow)));
+        auraPaint.setStrokeWidth(2.6f);
+        canvas.drawPath(bodyOutline, auraPaint);
     }
 
     private void drawMuteMicGlyph(

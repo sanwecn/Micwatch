@@ -25,6 +25,7 @@ public class AdaptiveFrameRateTest {
         testActiveMotionAndTransitionsReturn22Ms();
         testSteadyDisconnectedTierAndRegressionGuard();
         testCalmAwakeIdleTiers();
+        testCloudFramePacing();
         testDeepRestTierAndRegressionGuard();
         testFpsReductionPercentages();
         testCachedWaitingLabelsZeroAllocation();
@@ -32,6 +33,30 @@ public class AdaptiveFrameRateTest {
         testEchoSuppressedPriorityAndRender();
         testRenderThreadPauseAndResumeLifecycle();
         System.out.println("AdaptiveFrameRateTest: all " + TestSupport.passedCount() + " assertions passed.");
+    }
+
+    private static void testCloudFramePacing() {
+        Skin cloud = Skin.BLOUB_CLOUD;
+        TestSupport.assertEquals("fast frames sleep until the deadline", 17L,
+                NomiFaceView.computeFrameSleepMs(cloud, 22L, 5L));
+        TestSupport.assertEquals("no jump in delay at a 10ms draw", 12L,
+                NomiFaceView.computeFrameSleepMs(cloud, 22L, 10L));
+        TestSupport.assertEquals("idle animation stays within its target", 13L,
+                NomiFaceView.computeFrameSleepMs(cloud, 33L, 20L));
+        TestSupport.assertEquals("leave CPU time for audio near the deadline", 10L,
+                NomiFaceView.computeFrameSleepMs(cloud, 22L, 19L));
+        TestSupport.assertEquals("a missed deadline still yields", 15L,
+                NomiFaceView.computeFrameSleepMs(cloud, 22L, 30L));
+        TestSupport.assertEquals("extra backoff on a throttled device", 38L,
+                NomiFaceView.computeFrameSleepMs(cloud, 22L, 60L));
+        TestSupport.assertEquals("a stall cannot add more than 80ms of backoff", 80L,
+                NomiFaceView.computeFrameSleepMs(cloud, 22L, 200L));
+        TestSupport.assertEquals("disconnected guard unchanged", 60L,
+                NomiFaceView.computeFrameSleepMs(cloud, 60L, 30L));
+        TestSupport.assertEquals("deep rest remains low power", 313L,
+                NomiFaceView.computeFrameSleepMs(cloud, 333L, 20L));
+        TestSupport.assertEquals("NOMI duty cycle unchanged", 40L,
+                NomiFaceView.computeFrameSleepMs(Skin.NOMI, 22L, 20L));
     }
 
     private static void testActiveMotionAndTransitionsReturn22Ms() {

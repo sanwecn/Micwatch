@@ -1429,9 +1429,13 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
                 vibratePattern(new long[]{0, 22, 55, 38}, new int[]{0, 165, 0, 235});
             } else if (kind == Protocol.DESK_ALERT_ERROR) {
                 vibratePattern(new long[]{0, 42, 48, 42, 48, 60}, new int[]{0, 240, 0, 240, 0, 255});
-            } else if (kind == Protocol.DESK_ALERT_DOOR) {
+            } else if (Protocol.isStrongAlert(kind)) {
                 vibratePattern(new long[]{0, 55, 45, 55}, new int[]{0, 255, 0, 255});
-                startActivity(new Intent(this, DoorAlertActivity.class).putExtra(Intent.EXTRA_TEXT, label));
+                startActivity(new Intent(this, StrongAlertActivity.class)
+                        .putExtra(Intent.EXTRA_TEXT, label)
+                        .putExtra(StrongAlertActivity.EXTRA_KIND, kind)
+                        .putExtra(StrongAlertActivity.EXTRA_SKIN, activeSkin.id));
+                return; // No stale face banner after early dismissal.
             } else {
                 vibrateOneShot(26, 180);
             }

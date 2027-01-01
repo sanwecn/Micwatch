@@ -26,6 +26,15 @@ int main() {
         assert(req.kind == DESK_ALERT_DOOR);
         assert(req.utf8Label == "DOOR -6.5Pa");
 
+        assert(parseDeskAlertCliArgs({L"NomiWatchMic.exe", L"--alert", L"strong", L"Meeting"}, req));
+        assert(req.kind == DESK_ALERT_STRONG);
+        assert(formatDeskAlertPipeLine(req) == "strong|Meeting\n");
+        assert(parseDeskAlertPipeLine("strong|Meeting\n", req));
+        assert(req.kind == DESK_ALERT_STRONG && req.utf8Label == "Meeting");
+        uint8_t payload[DESK_ALERT_HEADER_LEN + DESK_ALERT_MAX_LABEL_BYTES]{};
+        assert(encodeDeskAlertPayload(req.kind, req.utf8Label, payload, sizeof(payload)) == DESK_ALERT_HEADER_LEN + 7);
+        assert(payload[1] == 0x05);
+
         // Plain line without prefix defaults to info
         assert(parseDeskAlertPipeLine("Claude finished task", req));
         assert(req.kind == DESK_ALERT_INFO);

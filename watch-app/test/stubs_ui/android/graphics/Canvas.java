@@ -7,6 +7,7 @@ public class Canvas {
     public static final class DrawOp {
         public final String kind;
         public final Bitmap bitmap;
+        public final Path path;
         public final int alpha;
         public final int color;
         public final Xfermode xfermode;
@@ -22,6 +23,7 @@ public class Canvas {
         DrawOp(String kind, Bitmap bitmap, Paint paint, Path path, String text) {
             this.kind = kind;
             this.bitmap = bitmap;
+            this.path = path;
             this.alpha = paint != null ? paint.getAlpha() : 255;
             this.color = paint != null ? paint.getColor() : 0;
             this.xfermode = paint != null ? paint.getXfermode() : null;
