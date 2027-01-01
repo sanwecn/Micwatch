@@ -43,3 +43,10 @@ repos:
         entry: '^\s*-?\s*uses:\s+(?!\./)[^@\s]+@(?![0-9a-f]{40}(\s|$))'
         language: pygrep
         files: ^\.github/(workflows|actions)/.*\.ya?ml$
+
+      - id: shellcheck
+        name: shellcheck (repository shell scripts)
+        entry: shellcheck
+        language: system
+        types: [shell]
+        files: ^.*\.sh$

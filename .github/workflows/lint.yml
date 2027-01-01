@@ -14,7 +14,7 @@ concurrency:
 
 jobs:
   lint:
-    name: Pre-commit, Ruff (Lint & Format), Actionlint, Clang-Format, and Cppcheck
+    name: Pre-commit, Ruff (Lint & Format), Actionlint, Clang-Format, Cppcheck, and ShellCheck
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
