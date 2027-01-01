@@ -1305,8 +1305,12 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
     @Override
     public void onWifiDuplexChanged(boolean duplexActive) {
         runOnUiThread(() -> {
+            if (isFinishing() || isDestroyed()) return;
             if (nomiFaceView != null) {
                 nomiFaceView.setWifiDuplexActive(duplexActive);
+                if (activeMode == Mode.WIFI && !duplexActive) {
+                    nomiFaceView.showStatusBanner(WatchStrings.wifiDuplexDowngradedBanner());
+                }
             }
         });
     }

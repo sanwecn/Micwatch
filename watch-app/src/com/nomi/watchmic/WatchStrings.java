@@ -401,6 +401,14 @@ public final class WatchStrings {
         return isZh(lang) ? "密钥可能不匹配 · 请重新配对" : "Key mismatch · Re-pair";
     }
 
+    public static String wifiDuplexDowngradedBanner() {
+        return wifiDuplexDowngradedBanner(activeLang);
+    }
+
+    public static String wifiDuplexDowngradedBanner(Lang lang) {
+        return isZh(lang) ? "外放已降级 · PC端切双工" : "Speaker off · PC mic-only";
+    }
+
     // ==================== WifiPairingView ====================
 
     public static String pairingTitle() {

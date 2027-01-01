@@ -161,6 +161,7 @@ public class WatchStringsTest {
                 WatchStrings.crownGainHud(24, en),
                 WatchStrings.keySyncedBanner("12345678", en),
                 WatchStrings.keyMismatchBanner(en),
+                WatchStrings.wifiDuplexDowngradedBanner(en),
                 WatchStrings.pairingTitle(en),
                 WatchStrings.pairingHintDefault(en),
                 WatchStrings.pairingHintDeriving(en),
@@ -186,6 +187,8 @@ public class WatchStringsTest {
         for (String s : enSamples) {
             TestSupport.assertTrue("EN sample non-empty and zero CJK: " + s, s != null && !s.isEmpty() && !containsCjk(s));
         }
+        TestSupport.assertTrue("ZH wifiDuplexDowngradedBanner non-empty",
+                !WatchStrings.wifiDuplexDowngradedBanner(zh).isEmpty());
         TestSupport.assertTrue("ZH wifiKeyMismatchMessage includes short ID",
                 WatchStrings.wifiKeyMismatchMessage("A1B2C3D499887766", zh).contains("A1B2C3D4"));
         TestSupport.assertTrue("EN wifiKeyMismatchMessage includes short ID",

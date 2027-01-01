@@ -497,6 +497,8 @@ public:
 
     bool isMonitorSuppressed() const { return monitorSuppressed_.load(std::memory_order_acquire); }
 
+    bool isMonitorPlaying() const { return monitorPlaying_.load(std::memory_order_acquire); }
+
     bool isLoopbackReady() const { return loopbackReady_.load(std::memory_order_acquire); }
 
     void startLoopback(const std::wstring& loopbackDeviceId, LoopbackCallback cb) {
@@ -1425,13 +1427,15 @@ private:
         HANDLE renderEvt = CreateEventW(nullptr, FALSE, FALSE, nullptr);
 
         IMMDeviceEnumerator* monitorEnum = nullptr;
-        if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, __uuidof(IMMDeviceEnumerator),
-                                    reinterpret_cast<void**>(&monitorEnum)))) {
+        HRESULT hrEnum = CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
+                                          __uuidof(IMMDeviceEnumerator), reinterpret_cast<void**>(&monitorEnum));
+        if (FAILED(hrEnum)) {
             monitorEnum = nullptr;
         }
 
         DriftResampler resampler;
         float monoBuf[4096];
+        bool hadMonitorError = false;
 
         while (monitorRunning_.load(std::memory_order_acquire)) {
             monitorReopen_.store(false, std::memory_order_relaxed);
@@ -1448,7 +1452,7 @@ private:
 
             bool suppressed = false;
             bool ok = false;
-            HRESULT hr = E_FAIL;
+            HRESULT hr = FAILED(hrEnum) ? hrEnum : E_FAIL;
             const wchar_t* failStep = L"CoCreateInstance";
             if (monitorEnum) {
                 std::wstring defaultRenderId;
@@ -1460,6 +1464,7 @@ private:
 
                 suppressed = shouldSuppressMonitorEndpoint(outId, monId, defaultRenderId);
                 if (suppressed) {
+                    monitorPlaying_.store(false, std::memory_order_release);
                     monitorSuppressed_.store(true, std::memory_order_release);
                     monitorRing_.clear();
                     resetMonitorResampler_.store(true, std::memory_order_release);
@@ -1473,10 +1478,11 @@ private:
                     }
                 }
             }
-            (void)hr;
-            (void)failStep;
 
             if (suppressed) {
+                monitorPlaying_.store(false, std::memory_order_release);
+                hadMonitorError = false;
+                clearDiagError(L"WASAPI_MONITOR");
                 releaseEndpoint(ep, rc);
                 if (!monitorRunning_.load(std::memory_order_acquire)) break;
                 if (monitorWakeEvent_) {
@@ -1489,6 +1495,13 @@ private:
             }
 
             if (ok) {
+                monitorPlaying_.store(true, std::memory_order_release);
+                if (hadMonitorError) {
+                    recordDiag(DiagSeverity::Info, L"WASAPI_MONITOR", L"WASAPI_MONITOR_RECOVERED",
+                               L"Monitor playback stream recovered");
+                    hadMonitorError = false;
+                }
+                clearDiagError(L"WASAPI_MONITOR");
                 UINT32 bufFrames = 0;
                 ep.audioClient->GetBufferSize(&bufFrames);
                 uint32_t dstRate = ep.mixFormat->nSamplesPerSec;
@@ -1539,7 +1552,17 @@ private:
                     if (FAILED(rc->ReleaseBuffer(avail, 0))) break;
                 }
                 ep.audioClient->Stop();
+                monitorPlaying_.store(false, std::memory_order_release);
             } else {
+                monitorPlaying_.store(false, std::memory_order_release);
+                if (monitorRunning_.load(std::memory_order_acquire) &&
+                    !monitorReopen_.load(std::memory_order_acquire)) {
+                    hadMonitorError = true;
+                    HRESULT hrFail = FAILED(hr) ? hr : E_FAIL;
+                    recordDiag(DiagSeverity::Error, L"WASAPI_MONITOR", L"WASAPI_MONITOR_OPEN_FAIL",
+                               std::wstring(failStep) + L" hr=" + formatHresultHex(static_cast<uint32_t>(hrFail)),
+                               DiagRingBuffer::kDefaultRetryCooldownMs);
+                }
                 if (monitorWakeEvent_) {
                     WaitForSingleObject(monitorWakeEvent_, 500);
                 } else {
@@ -1561,10 +1584,12 @@ private:
 
     void stopMonitorLocked() {
         monitorRunning_.store(false, std::memory_order_release);
+        monitorPlaying_.store(false, std::memory_order_release);
         monitorSuppressed_.store(false, std::memory_order_release);
         if (monitorWakeEvent_) SetEvent(monitorWakeEvent_);
         if (monitorThread_.joinable()) monitorThread_.join();
         monitorRing_.clear();
+        clearDiagError(L"WASAPI_MONITOR");
     }
 
     void stopLoopbackLocked() {
@@ -1627,6 +1652,7 @@ private:
     std::atomic<bool> monitorReopen_{false};
     std::atomic<bool> resetMonitorResampler_{false};
     std::atomic<bool> monitorSuppressed_{false};
+    std::atomic<bool> monitorPlaying_{false};
     std::atomic<bool> loopbackRunning_{false};
     std::atomic<bool> loopbackReady_{false};
     std::atomic<bool> loopbackReopen_{false};

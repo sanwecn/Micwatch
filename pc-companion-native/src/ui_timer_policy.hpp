@@ -310,6 +310,7 @@ inline bool hasHeaderStatusChanged(const EngineStatus& prev, const EngineStatus&
     if (prev.outputPaused != next.outputPaused) return true;
     if (prev.localMonitorActive != next.localMonitorActive) return true;
     if (prev.localMonitorSuppressed != next.localMonitorSuppressed) return true;
+    if (prev.localMonitorPlaying != next.localMonitorPlaying) return true;
     if (prev.transport != next.transport) return true;
     if (prev.detail != next.detail) return true;
     if (prev.wifiError != next.wifiError) return true;

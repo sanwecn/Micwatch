@@ -424,6 +424,7 @@ struct EngineStatus {
     bool outputPaused = false;
     bool localMonitorActive = false;
     bool localMonitorSuppressed = false;
+    bool localMonitorPlaying = false;
     bool lastDisconnectExpected = false;
 };
 

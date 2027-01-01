@@ -857,11 +857,40 @@ inline void applyPendingWifiPairingOverlay(EngineStatus& st, ModePref mode,
     }
 }
 
+enum class LocalMonitorUiState : uint8_t {
+    Off = 0,
+    Suppressed = 1,
+    OpenFailed = 2,
+    Playing = 3,
+    PausedWatchSpeakerOnly = 4,
+};
+
+inline LocalMonitorUiState classifyLocalMonitorUiState(bool active, bool suppressed, bool playing,
+                                                       const std::wstring& errorCode) {
+    if (!active) {
+        return LocalMonitorUiState::Off;
+    }
+    if (errorCode == L"WASAPI_MONITOR_OPEN_FAIL") {
+        return LocalMonitorUiState::OpenFailed;
+    }
+    if (suppressed) {
+        return LocalMonitorUiState::Suppressed;
+    }
+    if (playing) {
+        return LocalMonitorUiState::Playing;
+    }
+    return LocalMonitorUiState::PausedWatchSpeakerOnly;
+}
+
 struct StatusCopyInput {
     bool paused = false;
     bool usbConnected = false;
     bool wifiConnected = false;
     bool wifiDuplexActive = false;
+    bool localMonitorActive = false;
+    bool localMonitorSuppressed = false;
+    bool localMonitorPlaying = false;
+    std::wstring errorCode;
     bool btConnected = false;
     bool wifiPaired = false;
     ModePref mode = ModePref::Auto;
@@ -912,7 +941,19 @@ inline void populatePlainStatusCopy(const StatusCopyInput& in, EngineStatus& st,
         st.activeTransport = in.wifiDuplexActive ? ActiveTransport::WifiDuplex : ActiveTransport::WifiMic;
         st.duplexActive = in.wifiDuplexActive;
         st.transport = tr(in.wifiDuplexActive ? StrId::StatusWifiDuplex : StrId::StatusWifiMicOnly, lang);
-        st.detail = tr(in.wifiDuplexActive ? StrId::StatusWifiDuplexConnected : StrId::StatusWifiMicConnected, lang);
+        if (in.wifiDuplexActive) {
+            const LocalMonitorUiState monState = classifyLocalMonitorUiState(
+                in.localMonitorActive, in.localMonitorSuppressed, in.localMonitorPlaying, in.errorCode);
+            if (monState == LocalMonitorUiState::Playing) {
+                st.detail = tr(StrId::StatusWifiDuplexMonitorPaused, lang);
+            } else if (monState != LocalMonitorUiState::Off) {
+                st.detail = tr(StrId::StatusWifiDuplexWatchSpeakerPaused, lang);
+            } else {
+                st.detail = tr(StrId::StatusWifiDuplexConnected, lang);
+            }
+        } else {
+            st.detail = tr(StrId::StatusWifiMicConnected, lang);
+        }
         st.diagnosticDetail = in.wifiPeerIp;
         if (in.wifiUplinkPort != 0 && in.wifiUplinkPort != UDP_UPLINK_PORT) {
             if (!st.diagnosticDetail.empty()) {
@@ -1129,6 +1170,9 @@ inline std::wstring formatPlainDiagnosticError(const std::wstring& errorCode,
     if (errorCode == L"WASAPI_LOOPBACK_ERR") {
         return tr(StrId::ErrWasapiLoopbackErr, lang);
     }
+    if (errorCode == L"WASAPI_MONITOR_OPEN_FAIL") {
+        return tr(StrId::ErrWasapiMonitorOpenFail, lang);
+    }
     if (errorCode == L"UDP_BIND_FAIL") {
         return tr(StrId::ErrUdpBindFail, lang);
     }
@@ -1173,8 +1217,16 @@ inline StatusFooterDisplay resolveStatusFooter(const EngineStatus& st, const std
         }
         return {StatusFooterTone::Warning, st.wifiError};
     }
-    if (st.localMonitorActive && st.localMonitorSuppressed) {
+    const LocalMonitorUiState monState = classifyLocalMonitorUiState(st.localMonitorActive, st.localMonitorSuppressed,
+                                                                     st.localMonitorPlaying, st.errorCode);
+    if (monState == LocalMonitorUiState::Suppressed) {
         return {StatusFooterTone::Warning, tr(StrId::FooterMonitorSuppressed, lang)};
+    }
+    if (st.connected && st.duplexActive && monState == LocalMonitorUiState::Playing) {
+        return {StatusFooterTone::Warning, tr(StrId::FooterMonitorPausesWatchSpeaker, lang)};
+    }
+    if (st.connected && st.duplexActive && monState == LocalMonitorUiState::PausedWatchSpeakerOnly) {
+        return {StatusFooterTone::Warning, tr(StrId::FooterWatchSpeakerPaused, lang)};
     }
     if (st.outputPaused) {
         return {StatusFooterTone::Warning, tr(StrId::FooterOutputPaused, lang)};
