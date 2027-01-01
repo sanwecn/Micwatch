@@ -591,6 +591,7 @@ void testPlainStatusCopyAndStructuredFields() {
         in.wifiPaired = true;
         nomi::EngineStatus st;
         st.wifiPaired = true;
+        st.wifiPairingPending = true;
         nomi::populatePlainStatusCopy(in, st);
         assert(!nomi::shouldClearPendingWifiPairingCode(st));
         nomi::applyPendingWifiPairingOverlay(st, in.mode, L"482 915");
@@ -1311,7 +1312,100 @@ void testPendingWifiPairingLayoutAutoActivationAndI18n() {
     assert(containsSubstring(tr(StrId::HintPairCodeEditingNotActive, ResolvedLanguage::Chinese), L"尚未激活"));
     assert(containsSubstring(tr(StrId::HintPairCodeEditingNotActive, ResolvedLanguage::English), L"not active yet"));
 
-    std::printf("[PASS] Pending Wi-Fi pairing layout, auto-activation gating, and bilingual hints\n");
+    // 4. Auto-mode USB sync -> unplug (no Wi-Fi connection): display code clears and 1st Unpair click cannot delete
+    {
+        std::wstring pendingDisplay = L"482 915";
+        WifiKeyConfirmState confirm;
+
+        // Step A: Pending pairing code generated in Auto mode
+        EngineStatus stPending;
+        stPending.wifiPaired = true;
+        stPending.wifiPairingPending = true;
+        stPending.connected = false;
+        stPending.activeTransport = ActiveTransport::None;
+        assert(!shouldClearPendingWifiPairingCode(stPending));
+        assert(isWifiPairingPendingForUi(stPending));
+        assert(shouldAllowSingleClickWifiPairingCancel(stPending));
+
+        // Step B: USB connects and syncs key -> engine clears wifiPairingPending
+        EngineStatus stUsbSynced;
+        stUsbSynced.wifiPaired = true;
+        stUsbSynced.wifiPairingPending = false;
+        stUsbSynced.connected = true;
+        stUsbSynced.activeTransport = ActiveTransport::Usb;
+        assert(shouldClearPendingWifiPairingCode(stUsbSynced));
+        if (shouldClearPendingWifiPairingCode(stUsbSynced)) {
+            pendingDisplay.clear();
+        }
+        assert(pendingDisplay.empty());
+        assert(!isWifiPairingPendingForUi(stUsbSynced));
+        assert(!shouldAllowSingleClickWifiPairingCancel(stUsbSynced));
+
+        // Step C: USB unplugged (disconnected, never connected over Wi-Fi)
+        EngineStatus stDisconnected;
+        stDisconnected.wifiPaired = true;
+        stDisconnected.wifiPairingPending = false;
+        stDisconnected.connected = false;
+        stDisconnected.activeTransport = ActiveTransport::None;
+        assert(shouldClearPendingWifiPairingCode(stDisconnected));
+        assert(!isWifiPairingPendingForUi(stDisconnected));
+        assert(!shouldAllowSingleClickWifiPairingCancel(stDisconnected));
+
+        // Simulate UI Unpair click handler: first click must arm confirmation, NOT invoke unpairWifi()
+        bool unpairInvoked = false;
+        auto simulateUnpairClick = [&](const EngineStatus& st, uint64_t nowMs) {
+            const bool isPendingPair = shouldAllowSingleClickWifiPairingCancel(st);
+            if (!isPendingPair && !confirm.onActionClicked(WifiKeyConfirmAction::Unpair, nowMs)) {
+                return;
+            }
+            unpairInvoked = true;
+        };
+        simulateUnpairClick(stDisconnected, 1000);
+        assert(!unpairInvoked);
+        assert(confirm.isArmed(WifiKeyConfirmAction::Unpair, 1000));
+        // Second click within timeout confirms unpair
+        simulateUnpairClick(stDisconnected, 2000);
+        assert(unpairInvoked);
+    }
+
+    // 5. PC DPAPI save failure distinguishes active session from saved state and surfaces retryable feedback
+    {
+        EngineStatus stSaveFail;
+        stSaveFail.wifiPaired = true;
+        stSaveFail.wifiPairingPending = true;
+        stSaveFail.wifiKeyPersistFailed = true;
+        stSaveFail.wifiKeyIdHex = L"ABCDEF123456";
+        stSaveFail.connected = true;
+        stSaveFail.activeTransport = ActiveTransport::WifiDuplex;
+
+        assert(shouldClearPendingWifiPairingCode(stSaveFail));
+        assert(!isWifiPairingPendingForUi(stSaveFail));
+        assert(!shouldAllowSingleClickWifiPairingCancel(stSaveFail));
+
+        assert(formatWifiPairStatusLabel(true, L"ABCDEF123456", L"", false, ResolvedLanguage::Chinese, true) ==
+               L"已配对 (ABCDEF12) · 未保存");
+        assert(formatWifiPairStatusLabel(true, L"ABCDEF123456", L"", false, ResolvedLanguage::English, true) ==
+               L"Paired (ABCDEF12) · Not Saved");
+        assert(formatWifiPairStatusLabel(true, L"", L"", false, ResolvedLanguage::Chinese, true) == L"已配对 · 未保存");
+        assert(formatWifiPairStatusLabel(true, L"", L"", false, ResolvedLanguage::English, true) ==
+               L"Paired · Not Saved");
+
+        const auto footerZh = resolveStatusFooter(stSaveFail, L"", false, ResolvedLanguage::Chinese);
+        assert(footerZh.tone == StatusFooterTone::Error);
+        assert(containsSubstring(footerZh.text, L"重试保存"));
+        const auto footerEn = resolveStatusFooter(stSaveFail, L"", false, ResolvedLanguage::English);
+        assert(footerEn.tone == StatusFooterTone::Error);
+        assert(containsSubstring(footerEn.text, L"Retry Save"));
+
+        assert(std::wstring(tr(StrId::BtnWifiRetrySave, ResolvedLanguage::Chinese)) == L"重试保存");
+        assert(std::wstring(tr(StrId::BtnWifiRetrySave, ResolvedLanguage::English)) == L"Retry Save");
+        assert(containsSubstring(formatPlainDiagnosticError(L"WIFI_PSK_SAVE_FAIL", ResolvedLanguage::Chinese),
+                                 L"重试保存"));
+        assert(containsSubstring(formatPlainDiagnosticError(L"WIFI_PSK_SAVE_FAIL", ResolvedLanguage::English),
+                                 L"Retry Save"));
+    }
+
+    std::printf("[PASS] Pending Wi-Fi pairing layout, auto-activation gating, USB-sync confirm, and save-failure UI\n");
 }
 
 void testLocalMonitorTopFooterConsistencyAndRecovery() {

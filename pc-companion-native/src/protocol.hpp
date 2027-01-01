@@ -370,7 +370,7 @@ struct LiveMeters {
     int battery = -1;
 };
 
-enum class WifiKeyOpKind : uint8_t { None = 0, SetPairingCode = 1, RotateKey = 2, Unpair = 3 };
+enum class WifiKeyOpKind : uint8_t { None = 0, SetPairingCode = 1, RotateKey = 2, Unpair = 3, PersistKey = 4 };
 
 struct WifiKeyOpStatus {
     bool inFlight = false;
@@ -397,6 +397,7 @@ struct EngineStatus {
     uint16_t wifiUplinkPort = UDP_UPLINK_PORT;
     bool wifiPaired = false;
     bool wifiPairingPending = false;
+    bool wifiKeyPersistFailed = false;
     std::wstring wifiKeyIdHex;
     bool wifiKeySyncPending = false;
     bool wifiKeyMismatch = false;

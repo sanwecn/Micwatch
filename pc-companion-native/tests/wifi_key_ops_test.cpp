@@ -490,38 +490,232 @@ void testPersistConfirmedWifiKeyGenerationGuard() {
     int persistCalls = 0;
     std::array<uint8_t, nomi::WIFI_CRYPTO_KEY_LEN> persistedKey{};
 
-    // 1. Matching generation persists key and clears pendingConfirmation
-    bool ok = nomi::persistConfirmedWifiKeyIfGenerationMatches(
+    // 1. Write failure must propagate false, keep pendingConfirmation=true, and report writeFailed=true
+    bool writeFailed = false;
+    bool failOk = nomi::persistConfirmedWifiKeyIfGenerationMatches(
+        persistMtx, cryptoMtx, pskReady, pendingConfirmation, generation, 5, keyV5,
+        [&](const std::array<uint8_t, nomi::WIFI_CRYPTO_KEY_LEN>&) {
+            ++persistCalls;
+            return false;
+        },
+        &writeFailed);
+    assert(!failOk);
+    assert(writeFailed);
+    assert(persistCalls == 1);
+    assert(pendingConfirmation.load());
+
+    // 2. Retry on the same generation succeeds, clears pendingConfirmation, and resets writeFailed
+    bool retryOk = nomi::persistConfirmedWifiKeyIfGenerationMatches(
         persistMtx, cryptoMtx, pskReady, pendingConfirmation, generation, 5, keyV5,
         [&](const std::array<uint8_t, nomi::WIFI_CRYPTO_KEY_LEN>& k) {
             ++persistCalls;
             persistedKey = k;
-        });
-    assert(ok);
-    assert(persistCalls == 1);
+            return true;
+        },
+        &writeFailed);
+    assert(retryOk);
+    assert(!writeFailed);
+    assert(persistCalls == 2);
     assert(persistedKey == keyV5);
     assert(!pendingConfirmation.load());
 
-    // 2. Stale generation (e.g., refreshed/unpaired before confirmation task ran) must NOT write to disk
+    // 3. Stale generation (e.g., refreshed/unpaired before confirmation task ran) must NOT write to disk
     pendingConfirmation.store(true);
     generation.store(6);
     const auto keyV6 = makeKey(0x66);
     bool staleOk = nomi::persistConfirmedWifiKeyIfGenerationMatches(
         persistMtx, cryptoMtx, pskReady, pendingConfirmation, generation, 5, keyV6,
-        [&](const std::array<uint8_t, nomi::WIFI_CRYPTO_KEY_LEN>&) { ++persistCalls; });
+        [&](const std::array<uint8_t, nomi::WIFI_CRYPTO_KEY_LEN>&) {
+            ++persistCalls;
+            return true;
+        },
+        &writeFailed);
     assert(!staleOk);
-    assert(persistCalls == 1);
+    assert(!writeFailed);
+    assert(persistCalls == 2);
     assert(pendingConfirmation.load());
 
-    // 3. Unpaired state (pskReady == false) must NOT write to disk
+    // 4. Unpaired state (pskReady == false) must NOT write to disk
     pskReady.store(false);
     bool unpairedOk = nomi::persistConfirmedWifiKeyIfGenerationMatches(
         persistMtx, cryptoMtx, pskReady, pendingConfirmation, generation, 6, keyV6,
-        [&](const std::array<uint8_t, nomi::WIFI_CRYPTO_KEY_LEN>&) { ++persistCalls; });
+        [&](const std::array<uint8_t, nomi::WIFI_CRYPTO_KEY_LEN>&) {
+            ++persistCalls;
+            return true;
+        },
+        &writeFailed);
     assert(!unpairedOk);
-    assert(persistCalls == 1);
+    assert(!writeFailed);
+    assert(persistCalls == 2);
 
-    std::printf("[PASS] Pending Wi-Fi PSK confirmation generation guard skips stale/unpaired writes\n");
+    std::printf("[PASS] Pending Wi-Fi PSK confirmation propagates write failure, supports retry, and guards "
+                "stale/unpaired writes\n");
+}
+
+void testUsbKeySyncDeferredConfirmAndRefreshRace() {
+    std::mutex persistMtx;
+    std::mutex cryptoMtx;
+    std::atomic<bool> pskReady{true};
+    std::atomic<bool> pendingConfirmation{true};
+    std::atomic<uint64_t> generation{5};
+    auto currentPsk = makeKey(0x51);
+
+    auto snapshotKey = [&](std::array<uint8_t, nomi::WIFI_CRYPTO_KEY_LEN>& outPsk, uint64_t& outGen,
+                           bool& outWasPending) {
+        bool newlyGenerated = false;
+        std::wstring fp;
+        return nomi::ensureOrGetWifiKeySplitLocked(
+            persistMtx, cryptoMtx, pskReady, currentPsk, outPsk, newlyGenerated, fp,
+            [](std::array<uint8_t, nomi::WIFI_CRYPTO_KEY_LEN>&) { return false; },
+            [](const std::array<uint8_t, nomi::WIFI_CRYPTO_KEY_LEN>&) { return std::wstring(L"00000000"); },
+            [](const std::array<uint8_t, nomi::WIFI_CRYPTO_KEY_LEN>&) {},
+            [](const std::array<uint8_t, nomi::WIFI_CRYPTO_KEY_LEN>&, const std::wstring&) {}, &generation,
+            &pendingConfirmation, &outGen, &outWasPending);
+    };
+
+    // 1. Send failure: must NOT clear sync flags or schedule/run persistence
+    {
+        int onSyncSuccessCalls = 0;
+        int confirmScheduledCalls = 0;
+        int persistCalls = 0;
+        bool ok = nomi::syncUsbWifiKeyWithDeferredConfirm(
+            cryptoMtx, generation, pskReady, pendingConfirmation, snapshotKey,
+            [](const std::array<uint8_t, nomi::WIFI_CRYPTO_KEY_LEN>&) { return false; },
+            [&]() { ++onSyncSuccessCalls; },
+            [&](uint64_t syncedGen, const std::array<uint8_t, nomi::WIFI_CRYPTO_KEY_LEN>& syncedPsk) {
+                ++confirmScheduledCalls;
+                nomi::persistConfirmedWifiKeyIfGenerationMatches(
+                    persistMtx, cryptoMtx, pskReady, pendingConfirmation, generation, syncedGen, syncedPsk,
+                    [&](const std::array<uint8_t, nomi::WIFI_CRYPTO_KEY_LEN>&) {
+                        ++persistCalls;
+                        return true;
+                    });
+            });
+        assert(!ok);
+        assert(onSyncSuccessCalls == 0);
+        assert(confirmScheduledCalls == 0);
+        assert(persistCalls == 0);
+        assert(pendingConfirmation.load());
+    }
+
+    // 2. Refresh while TYPE_KEY_SYNC is in flight: new generation must NOT be falsely confirmed/persisted
+    {
+        const auto keyV6 = makeKey(0x62);
+        int onSyncSuccessCalls = 0;
+        int confirmScheduledCalls = 0;
+        int persistCalls = 0;
+        std::array<uint8_t, nomi::WIFI_CRYPTO_KEY_LEN> sentOnWire{};
+        bool ok = nomi::syncUsbWifiKeyWithDeferredConfirm(
+            cryptoMtx, generation, pskReady, pendingConfirmation, snapshotKey,
+            [&](const std::array<uint8_t, nomi::WIFI_CRYPTO_KEY_LEN>& psk) {
+                sentOnWire = psk;
+                // User refreshes pairing code while USB send is in progress
+                std::lock_guard<std::mutex> lk(cryptoMtx);
+                currentPsk = keyV6;
+                pendingConfirmation.store(true, std::memory_order_release);
+                generation.fetch_add(1, std::memory_order_acq_rel);
+                return true;
+            },
+            [&]() { ++onSyncSuccessCalls; },
+            [&](uint64_t syncedGen, const std::array<uint8_t, nomi::WIFI_CRYPTO_KEY_LEN>& syncedPsk) {
+                ++confirmScheduledCalls;
+                nomi::persistConfirmedWifiKeyIfGenerationMatches(
+                    persistMtx, cryptoMtx, pskReady, pendingConfirmation, generation, syncedGen, syncedPsk,
+                    [&](const std::array<uint8_t, nomi::WIFI_CRYPTO_KEY_LEN>&) {
+                        ++persistCalls;
+                        return true;
+                    });
+            });
+        assert(ok);
+        assert(sentOnWire == makeKey(0x51));
+        assert(onSyncSuccessCalls == 0);
+        assert(confirmScheduledCalls == 0);
+        assert(persistCalls == 0);
+        assert(generation.load() == 6);
+        assert(pendingConfirmation.load());
+    }
+
+    // 3. Refresh after send succeeds but before queued persistence runs: generation guard skips stale write
+    {
+        const auto keyV7 = makeKey(0x73);
+        int onSyncSuccessCalls = 0;
+        int confirmScheduledCalls = 0;
+        int persistCalls = 0;
+        uint64_t capturedGen = 0;
+        std::array<uint8_t, nomi::WIFI_CRYPTO_KEY_LEN> capturedPsk{};
+        bool ok = nomi::syncUsbWifiKeyWithDeferredConfirm(
+            cryptoMtx, generation, pskReady, pendingConfirmation, snapshotKey,
+            [](const std::array<uint8_t, nomi::WIFI_CRYPTO_KEY_LEN>&) { return true; }, [&]() { ++onSyncSuccessCalls; },
+            [&](uint64_t syncedGen, const std::array<uint8_t, nomi::WIFI_CRYPTO_KEY_LEN>& syncedPsk) {
+                ++confirmScheduledCalls;
+                capturedGen = syncedGen;
+                capturedPsk = syncedPsk;
+            });
+        assert(ok);
+        assert(onSyncSuccessCalls == 1);
+        assert(confirmScheduledCalls == 1);
+        assert(capturedGen == 6);
+        assert(capturedPsk == makeKey(0x62));
+
+        // User refreshes to generation 7 before worker runs the queued persistence task
+        {
+            std::lock_guard<std::mutex> lk(cryptoMtx);
+            currentPsk = keyV7;
+            pendingConfirmation.store(true, std::memory_order_release);
+            generation.fetch_add(1, std::memory_order_acq_rel);
+        }
+        bool writeFailed = false;
+        bool persisted = nomi::persistConfirmedWifiKeyIfGenerationMatches(
+            persistMtx, cryptoMtx, pskReady, pendingConfirmation, generation, capturedGen, capturedPsk,
+            [&](const std::array<uint8_t, nomi::WIFI_CRYPTO_KEY_LEN>&) {
+                ++persistCalls;
+                return true;
+            },
+            &writeFailed);
+        assert(!persisted);
+        assert(!writeFailed);
+        assert(persistCalls == 0);
+        assert(generation.load() == 7);
+        assert(pendingConfirmation.load());
+    }
+
+    // 4. Normal USB sync: sends current generation 7, clears sync flags, and persists exact transmitted key
+    {
+        int onSyncSuccessCalls = 0;
+        int confirmScheduledCalls = 0;
+        int persistCalls = 0;
+        std::array<uint8_t, nomi::WIFI_CRYPTO_KEY_LEN> persistedKey{};
+        bool ok = nomi::syncUsbWifiKeyWithDeferredConfirm(
+            cryptoMtx, generation, pskReady, pendingConfirmation, snapshotKey,
+            [&](const std::array<uint8_t, nomi::WIFI_CRYPTO_KEY_LEN>& psk) {
+                assert(psk == makeKey(0x73));
+                return true;
+            },
+            [&]() { ++onSyncSuccessCalls; },
+            [&](uint64_t syncedGen, const std::array<uint8_t, nomi::WIFI_CRYPTO_KEY_LEN>& syncedPsk) {
+                ++confirmScheduledCalls;
+                assert(syncedGen == 7);
+                bool writeFailed = false;
+                bool persisted = nomi::persistConfirmedWifiKeyIfGenerationMatches(
+                    persistMtx, cryptoMtx, pskReady, pendingConfirmation, generation, syncedGen, syncedPsk,
+                    [&](const std::array<uint8_t, nomi::WIFI_CRYPTO_KEY_LEN>& k) {
+                        ++persistCalls;
+                        persistedKey = k;
+                        return true;
+                    },
+                    &writeFailed);
+                assert(persisted);
+                assert(!writeFailed);
+            });
+        assert(ok);
+        assert(onSyncSuccessCalls == 1);
+        assert(confirmScheduledCalls == 1);
+        assert(persistCalls == 1);
+        assert(persistedKey == makeKey(0x73));
+        assert(!pendingConfirmation.load());
+    }
+
+    std::printf("[PASS] USB key sync defers confirmation until send succeeds and guards against refresh races\n");
 }
 
 } // namespace
@@ -533,6 +727,7 @@ int main() {
     testEnsureOrGetWifiPskRaceFreeDoubleCheck();
     testSensitiveBufferZeroingAndCleanShutdownWait();
     testPersistConfirmedWifiKeyGenerationGuard();
+    testUsbKeySyncDeferredConfirmAndRefreshRace();
     std::printf("ALL WIFI KEY OPS TESTS PASSED\n");
     return 0;
 }

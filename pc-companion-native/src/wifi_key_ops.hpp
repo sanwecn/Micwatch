@@ -146,20 +146,37 @@ inline void persistAndSwapWifiKey(std::mutex& persistMtx, std::mutex& cryptoMtx,
  * 3. Always zeros candidatePsk via SensitiveKey RAII on every exit path.
  */
 template <typename GenerateFn, typename FingerprintFn, typename PersistFn, typename CommitLockedFn>
-inline bool
-ensureOrGetWifiKeySplitLocked(std::mutex& persistMtx, std::mutex& cryptoMtx, const std::atomic<bool>& pskReady,
-                              const std::array<uint8_t, WIFI_CRYPTO_KEY_LEN>& currentPsk,
-                              std::array<uint8_t, WIFI_CRYPTO_KEY_LEN>& outPsk, bool& outNewlyGenerated,
-                              std::wstring& outCommittedFingerprint, GenerateFn&& generateFn,
-                              FingerprintFn&& fingerprintFn, PersistFn&& persistFn, CommitLockedFn&& commitLockedFn) {
+inline bool ensureOrGetWifiKeySplitLocked(
+    std::mutex& persistMtx, std::mutex& cryptoMtx, const std::atomic<bool>& pskReady,
+    const std::array<uint8_t, WIFI_CRYPTO_KEY_LEN>& currentPsk, std::array<uint8_t, WIFI_CRYPTO_KEY_LEN>& outPsk,
+    bool& outNewlyGenerated, std::wstring& outCommittedFingerprint, GenerateFn&& generateFn,
+    FingerprintFn&& fingerprintFn, PersistFn&& persistFn, CommitLockedFn&& commitLockedFn,
+    const std::atomic<uint64_t>* generation = nullptr, const std::atomic<bool>* pendingConfirmation = nullptr,
+    uint64_t* outGeneration = nullptr, bool* outWasPending = nullptr) {
     outNewlyGenerated = false;
     outCommittedFingerprint.clear();
+    if (outGeneration) {
+        *outGeneration = 0;
+    }
+    if (outWasPending) {
+        *outWasPending = false;
+    }
+
+    auto captureSnapshotMetaLocked = [&]() {
+        if (outGeneration && generation) {
+            *outGeneration = generation->load(std::memory_order_acquire);
+        }
+        if (outWasPending && pendingConfirmation) {
+            *outWasPending = pendingConfirmation->load(std::memory_order_acquire);
+        }
+    };
 
     // Fast path: already paired -> never touch persistMtx or disk
     {
         std::lock_guard<std::mutex> cryptoLk(cryptoMtx);
         if (pskReady.load(std::memory_order_acquire)) {
             outPsk = currentPsk;
+            captureSnapshotMetaLocked();
             return true;
         }
     }
@@ -179,6 +196,7 @@ ensureOrGetWifiKeySplitLocked(std::mutex& persistMtx, std::mutex& cryptoMtx, con
             std::lock_guard<std::mutex> cryptoLk(cryptoMtx);
             if (pskReady.load(std::memory_order_acquire)) {
                 outPsk = currentPsk;
+                captureSnapshotMetaLocked();
                 return true;
             }
         }
@@ -195,6 +213,7 @@ ensureOrGetWifiKeySplitLocked(std::mutex& persistMtx, std::mutex& cryptoMtx, con
                 outCommittedFingerprint = candidateFp;
             }
             outPsk = currentPsk;
+            captureSnapshotMetaLocked();
         }
     }
     return true;
@@ -239,15 +258,22 @@ inline uint64_t dispatchWifiKeyOpOnWorker(ControlWorker& worker, WifiKeyOpTracke
  * Enforces lock order wifiKeyPersistMtx_ -> wifiCryptoMtx_:
  * 1. Re-checks generation & readiness under wifiCryptoMtx_ before disk I/O so an
  *    unpair/rotation/refresh that happened after handshake never gets clobbered on disk.
- * 2. Runs persistFn strictly outside wifiCryptoMtx_.
- * 3. Re-checks generation under wifiCryptoMtx_ and clears pendingConfirmation only if
- *    the same generation is still active.
+ * 2. Runs persistFn strictly outside wifiCryptoMtx_ and checks its bool return value.
+ * 3. Only if persistFn succeeds AND the same generation is still active, clears
+ *    pendingConfirmation and returns true. If persistFn fails while the generation is
+ *    still active, keeps pendingConfirmation untouched, sets *outWriteFailed = true,
+ *    and returns false so callers can report a retryable error.
  */
 template <typename PersistFn>
-inline bool persistConfirmedWifiKeyIfGenerationMatches(
-    std::mutex& persistMtx, std::mutex& cryptoMtx, const std::atomic<bool>& pskReady,
-    std::atomic<bool>& pendingConfirmation, const std::atomic<uint64_t>& generation, uint64_t expectedGeneration,
-    const std::array<uint8_t, WIFI_CRYPTO_KEY_LEN>& keyToPersist, PersistFn&& persistFn) {
+inline bool
+persistConfirmedWifiKeyIfGenerationMatches(std::mutex& persistMtx, std::mutex& cryptoMtx,
+                                           const std::atomic<bool>& pskReady, std::atomic<bool>& pendingConfirmation,
+                                           const std::atomic<uint64_t>& generation, uint64_t expectedGeneration,
+                                           const std::array<uint8_t, WIFI_CRYPTO_KEY_LEN>& keyToPersist,
+                                           PersistFn&& persistFn, bool* outWriteFailed = nullptr) {
+    if (outWriteFailed) {
+        *outWriteFailed = false;
+    }
     std::lock_guard<std::mutex> persistLk(persistMtx);
     {
         std::lock_guard<std::mutex> cryptoLk(cryptoMtx);
@@ -257,17 +283,70 @@ inline bool persistConfirmedWifiKeyIfGenerationMatches(
         }
     }
 
-    persistFn(keyToPersist);
+    const bool writeOk = static_cast<bool>(persistFn(keyToPersist));
 
     {
         std::lock_guard<std::mutex> cryptoLk(cryptoMtx);
-        if (pskReady.load(std::memory_order_acquire) &&
-            generation.load(std::memory_order_acquire) == expectedGeneration) {
-            pendingConfirmation.store(false, std::memory_order_release);
-            return true;
+        if (!pskReady.load(std::memory_order_acquire) ||
+            generation.load(std::memory_order_acquire) != expectedGeneration) {
+            return false;
+        }
+        if (!writeOk) {
+            if (outWriteFailed) {
+                *outWriteFailed = true;
+            }
+            return false;
+        }
+        pendingConfirmation.store(false, std::memory_order_release);
+        return true;
+    }
+}
+
+/**
+ * USB key-sync helper that binds pending-key confirmation strictly to a successful
+ * TYPE_KEY_SYNC send and the exact PSK generation that was transmitted.
+ *
+ * 1. Snapshots the PSK, its generation, and pending status via snapshotKeyFn.
+ * 2. Sends TYPE_KEY_SYNC outside all locks via sendKeyFn.
+ * 3. Only if sendKeyFn returns true AND generation still matches under cryptoMtx,
+ *    runs onSyncSuccessLockedFn and (if the transmitted key was pending) schedules
+ *    generation-bound persistence via scheduleConfirmFn.
+ * 4. Always scrubs the temporary PSK copy via SensitiveKey RAII.
+ */
+template <typename SnapshotKeyFn, typename SendKeyFn, typename OnSyncSuccessLockedFn, typename ScheduleConfirmFn>
+inline bool syncUsbWifiKeyWithDeferredConfirm(std::mutex& cryptoMtx, const std::atomic<uint64_t>& generation,
+                                              const std::atomic<bool>& pskReady,
+                                              const std::atomic<bool>& pendingConfirmation,
+                                              SnapshotKeyFn&& snapshotKeyFn, SendKeyFn&& sendKeyFn,
+                                              OnSyncSuccessLockedFn&& onSyncSuccessLockedFn,
+                                              ScheduleConfirmFn&& scheduleConfirmFn) {
+    SensitiveKey pskCopy;
+    uint64_t sentGeneration = 0;
+    bool sentWasPending = false;
+    if (!snapshotKeyFn(pskCopy.bytes, sentGeneration, sentWasPending)) {
+        return false;
+    }
+
+    const bool synced = static_cast<bool>(sendKeyFn(pskCopy.bytes));
+    if (!synced) {
+        pskCopy.zeroNow();
+        return false;
+    }
+
+    bool shouldConfirm = false;
+    {
+        std::lock_guard<std::mutex> cryptoLk(cryptoMtx);
+        if (pskReady.load(std::memory_order_acquire) && generation.load(std::memory_order_acquire) == sentGeneration) {
+            onSyncSuccessLockedFn();
+            shouldConfirm = sentWasPending && pendingConfirmation.load(std::memory_order_acquire);
         }
     }
-    return false;
+
+    if (shouldConfirm) {
+        scheduleConfirmFn(sentGeneration, pskCopy.bytes);
+    }
+    pskCopy.zeroNow();
+    return true;
 }
 
 } // namespace nomi
