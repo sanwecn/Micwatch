@@ -1482,7 +1482,7 @@ public class AudioBridgeService extends Service {
         syncPresenceLightMonitorForMode(mode);
         startForeground(NOTIF_ID, buildNotification(
                 formatNotificationText(mode, connected, isMuted, hasActiveWatchSensors(),
-                        WatchStrings.getActiveLang()), isMuted));
+                        wifiDuplexActive, WatchStrings.getActiveLang()), isMuted));
         acquireWakeLockIfActive(gen);
 
         if (mode == Mode.USB) {
@@ -2668,6 +2668,7 @@ public class AudioBridgeService extends Service {
             wifiDuplexActive = true;
             scheduleSpeakerVolumeCacheRefresh();
             notifyWifiDuplexChanged(true);
+            refreshForegroundNotification();
         }
         releaseWifiLock();
     }
@@ -2773,6 +2774,7 @@ public class AudioBridgeService extends Service {
                 scheduleSpeakerVolumeCacheRefresh();
             }
             notifyWifiDuplexChanged(allowDuplex);
+            refreshForegroundNotification();
         }
         notifyLocalIp(getWifiNetworkSnapshot(true).localIpv4);
 
@@ -3906,6 +3908,7 @@ public class AudioBridgeService extends Service {
                     releaseWifiPlayer();
                 }
                 notifyWifiDuplexChanged(remoteDuplex);
+                refreshForegroundNotification();
             }
         }
     }
@@ -4533,24 +4536,38 @@ public class AudioBridgeService extends Service {
     }
 
     static String formatNotificationText(Mode mode, boolean isConnected, boolean isMuted) {
-        return formatNotificationText(mode, isConnected, isMuted, false, WatchStrings.getActiveLang());
+        return formatNotificationText(mode, isConnected, isMuted, false, true, WatchStrings.getActiveLang());
     }
 
     static String formatNotificationText(
             Mode mode, boolean isConnected, boolean isMuted, WatchStrings.Lang lang) {
-        return formatNotificationText(mode, isConnected, isMuted, false, lang);
+        return formatNotificationText(mode, isConnected, isMuted, false, true, lang);
     }
 
     static String formatNotificationText(
             Mode mode, boolean isConnected, boolean isMuted, boolean sensorsActive, WatchStrings.Lang lang) {
+        return formatNotificationText(mode, isConnected, isMuted, sensorsActive, true, lang);
+    }
+
+    static String formatNotificationText(
+            Mode mode,
+            boolean isConnected,
+            boolean isMuted,
+            boolean sensorsActive,
+            boolean wifiDuplexActive,
+            WatchStrings.Lang lang) {
         if (mode == null || mode == Mode.NONE) {
             return Mode.NONE.getLabel(lang);
         }
+        boolean wifiDowngraded = (mode == Mode.WIFI && !wifiDuplexActive);
         String base;
         if (isConnected) {
+            String modeTitle = wifiDowngraded
+                    ? (mode.getLabel(lang) + WatchStrings.notifWifiMicOnlyParen(lang))
+                    : mode.getLabel(lang);
             base = isMuted
-                    ? (mode.getLabel(lang) + WatchStrings.notifMutedSuffix(lang))
-                    : (mode.getLabel(lang) + WatchStrings.notifLiveSuffix(lang));
+                    ? (modeTitle + WatchStrings.notifMutedSuffix(lang))
+                    : (modeTitle + WatchStrings.notifLiveSuffix(lang));
         } else {
             String waiting = mode.getWaitingLabel(lang);
             base = isMuted ? (waiting + WatchStrings.notifMutedParen(lang)) : waiting;
@@ -4578,11 +4595,12 @@ public class AudioBridgeService extends Service {
         }
         boolean isConnected = connected;
         boolean isMuted = muted;
+        boolean isWifiDuplex = wifiDuplexActive;
         NotificationManager nm = getSystemService(NotificationManager.class);
         if (nm != null) {
             nm.notify(NOTIF_ID, buildNotification(
                     formatNotificationText(mode, isConnected, isMuted, hasActiveWatchSensors(),
-                            WatchStrings.getActiveLang()), isMuted));
+                            isWifiDuplex, WatchStrings.getActiveLang()), isMuted));
         }
     }
 

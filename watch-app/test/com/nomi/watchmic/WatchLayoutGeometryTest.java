@@ -27,6 +27,7 @@ public class WatchLayoutGeometryTest {
         testNomiOverlayFittedTextCacheParityAndSteadyStateCounts();
         testNomiFittedTextCacheInvalidationAndEdgeCases();
         testNomiRenderFrameOverlayBaselineAndSizeParity();
+        testWifiDuplexDowngradedBadgeGeometryAndPriority();
         testNomiRoundHudArcRadius();
         testRecoveryOverlayActionButtons();
         testBloubAuraRadiusBoundedAcrossDisplays();
@@ -614,6 +615,94 @@ public class WatchLayoutGeometryTest {
             TestSupport.assertTrue("renderFrame round 280x280 banner baseline inside screen",
                     canvas.lastTextY > 0f && canvas.lastTextY < 280f);
             TestSupport.assertTrue("renderFrame round 280x280 banner size valid", canvas.lastTextSize > 0f);
+        } finally {
+            WatchStrings.setLanguagePref(WatchStrings.LangPref.AUTO);
+        }
+    }
+
+    private static void testWifiDuplexDowngradedBadgeGeometryAndPriority() {
+        Paint paint = new Paint();
+        Paint.FontMetrics fm = new Paint.FontMetrics();
+        NomiFaceView.FittedText cache = new NomiFaceView.FittedText();
+        float density = 2.0f;
+        float squareMarginPx = 16f * density;
+        float edgeMarginPx = 6f * density;
+        float gestureSp135 = NomiFaceView.computeClampedSpPx(
+                9f, density, density * 1.35f, NomiFaceView.MAX_OVERLAY_FONT_SCALE);
+
+        // 1. Single-line non-overflow across square & minimum round displays (with and without chin) in ZH and EN
+        int[][] displays = new int[][]{
+                {368, 448, 0, 0},
+                {280, 280, 1, 0},
+                {280, 280, 1, 24},
+                {384, 384, 1, 0},
+                {384, 384, 1, 30},
+                {450, 450, 1, 0}
+        };
+        for (int[] disp : displays) {
+            int w = disp[0];
+            int h = disp[1];
+            boolean round = disp[2] == 1;
+            int chin = disp[3];
+            float badgeSize = Math.min(gestureSp135, h * 0.068f);
+            float maxPillW = NomiFaceView.computeBottomPillMaxWidthPx(
+                    w, h, round, chin, squareMarginPx, edgeMarginPx, badgeSize);
+            float maxTextW = NomiFaceView.computeBottomPillMaxTextWidthPx(
+                    w, h, round, chin, squareMarginPx, edgeMarginPx, badgeSize);
+            TestSupport.assertTrue("downgrade badge maxPillW positive on " + w + "x" + h, maxPillW > 0f);
+            TestSupport.assertTrue("downgrade badge maxTextW positive on " + w + "x" + h, maxTextW > 0f);
+
+            for (WatchStrings.Lang lang : new WatchStrings.Lang[]{WatchStrings.Lang.ZH, WatchStrings.Lang.EN}) {
+                String label = WatchStrings.wifiDuplexDowngradedBadgeLabel(lang);
+                NomiFaceView.FittedText fitted = NomiFaceView.fitScaledSingleLineText(
+                        paint, label, badgeSize, maxTextW, fm, 1, cache);
+                TestSupport.assertEquals("downgrade badge preserves full text without ellipsis", label, fitted.fittedText);
+                TestSupport.assertTrue("downgrade badge text fits maxTextW (" + fitted.fittedWidthPx + " <= " + maxTextW + ")",
+                        fitted.fittedWidthPx <= maxTextW + 0.01f);
+                float pillH = Math.max(26f, fitted.fittedSizePx * 1.95f);
+                float pillW = Math.min(maxPillW, Math.max(Math.min(maxPillW, pillH * 2.2f), fitted.fittedWidthPx + pillH * 0.9f));
+                TestSupport.assertTrue("downgrade badge pill fits safe chord width (" + pillW + " <= " + maxPillW + ")",
+                        pillW <= maxPillW + 0.01f);
+            }
+        }
+
+        // 2. Render priority & mutual exclusion across NOMI and BLOUB_CLOUD skins
+        WatchStrings.setActiveLangForTest(WatchStrings.Lang.ZH);
+        try {
+            NomiFaceView view = new NomiFaceView(new Context());
+            RecordingCanvas canvas = new RecordingCanvas();
+            view.setMode(Mode.WIFI);
+            view.setConnected(true);
+            view.setWifiDuplexActive(false);
+            TestSupport.setField(view, "connectBlend", 1.0f);
+
+            // Persistent badge renders in NOMI and BLOUB_CLOUD skins
+            view.setSkin(Skin.NOMI);
+            canvas.resetRecording();
+            view.renderFrame(canvas, 368, 448);
+            TestSupport.assertEquals("NOMI skin renders downgrade badge", "纯麦降级", canvas.lastText);
+
+            view.setSkin(Skin.BLOUB_CLOUD);
+            canvas.resetRecording();
+            view.renderFrame(canvas, 368, 448);
+            TestSupport.assertEquals("BLOUB_CLOUD skin renders downgrade badge", "纯麦降级", canvas.lastText);
+
+            // Transient HUD overrides downgrade badge; once expired, downgrade badge reappears
+            view.showCrownHud(WatchStrings.crownGainHud(12, WatchStrings.Lang.ZH), 0.5f);
+            canvas.resetRecording();
+            view.renderFrame(canvas, 368, 448);
+            TestSupport.assertEquals("Crown HUD overrides downgrade badge", "增益 12x", canvas.lastText);
+
+            TestSupport.setField(view, "hudExpireTime", 0L);
+            canvas.resetRecording();
+            view.renderFrame(canvas, 368, 448);
+            TestSupport.assertEquals("Downgrade badge restores after HUD expires", "纯麦降级", canvas.lastText);
+
+            // Restoring duplex clears the persistent downgrade badge
+            view.setWifiDuplexActive(true);
+            canvas.resetRecording();
+            view.renderFrame(canvas, 368, 448);
+            TestSupport.assertEquals("Restoring duplex removes downgrade badge", null, canvas.lastText);
         } finally {
             WatchStrings.setLanguagePref(WatchStrings.LangPref.AUTO);
         }

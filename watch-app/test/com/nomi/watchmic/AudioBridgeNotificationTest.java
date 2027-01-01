@@ -54,6 +54,7 @@ public class AudioBridgeNotificationTest {
         testTeardownPathsNeverRepostNotification();
         testEnglishNotificationFormattingAndLanguageRefresh();
         testActiveSensorNotificationIndicatorAndWatchOptOut();
+        testWifiDuplexDowngradeAndRestoreNotificationSync();
         testAlertChannelAndBackgroundDeskAlertFallback();
         System.out.println("AudioBridgeNotificationTest: ALL TESTS PASSED");
     }
@@ -146,6 +147,105 @@ public class AudioBridgeNotificationTest {
             shutdownService(service);
         }
         System.out.println("PASS testActiveSensorNotificationIndicatorAndWatchOptOut");
+    }
+
+    private static void testWifiDuplexDowngradeAndRestoreNotificationSync() throws Exception {
+        // 1. Format matrix for Mode.WIFI downgraded vs restored (ZH & EN, live/muted/waiting/sensors)
+        TestSupport.assertEquals("ZH WIFI downgraded live",
+                "Wi-Fi 项链 (纯麦) · 采集中",
+                AudioBridgeService.formatNotificationText(Mode.WIFI, true, false, false, false, WatchStrings.Lang.ZH));
+        TestSupport.assertEquals("ZH WIFI downgraded muted",
+                "Wi-Fi 项链 (纯麦) · 已静音",
+                AudioBridgeService.formatNotificationText(Mode.WIFI, true, true, false, false, WatchStrings.Lang.ZH));
+        TestSupport.assertEquals("ZH WIFI downgraded live + sensors",
+                "Wi-Fi 项链 (纯麦) · 采集中 · 传感器",
+                AudioBridgeService.formatNotificationText(Mode.WIFI, true, false, true, false, WatchStrings.Lang.ZH));
+        TestSupport.assertEquals("ZH WIFI downgraded muted + sensors",
+                "Wi-Fi 项链 (纯麦) · 已静音 · 传感器",
+                AudioBridgeService.formatNotificationText(Mode.WIFI, true, true, true, false, WatchStrings.Lang.ZH));
+        TestSupport.assertEquals("ZH WIFI waiting ignores downgrade tag",
+                "Wi-Fi 项链 · 等待连接",
+                AudioBridgeService.formatNotificationText(Mode.WIFI, false, false, false, false, WatchStrings.Lang.ZH));
+        TestSupport.assertEquals("ZH WIFI waiting muted ignores downgrade tag",
+                "Wi-Fi 项链 · 等待连接 (已静音)",
+                AudioBridgeService.formatNotificationText(Mode.WIFI, false, true, false, false, WatchStrings.Lang.ZH));
+        TestSupport.assertEquals("ZH WIFI restored live",
+                "Wi-Fi 项链 · 采集中",
+                AudioBridgeService.formatNotificationText(Mode.WIFI, true, false, false, true, WatchStrings.Lang.ZH));
+
+        TestSupport.assertEquals("EN WIFI downgraded live",
+                "Wi-Fi Duplex (Mic Only) · Live",
+                AudioBridgeService.formatNotificationText(Mode.WIFI, true, false, false, false, WatchStrings.Lang.EN));
+        TestSupport.assertEquals("EN WIFI downgraded muted",
+                "Wi-Fi Duplex (Mic Only) · Muted",
+                AudioBridgeService.formatNotificationText(Mode.WIFI, true, true, false, false, WatchStrings.Lang.EN));
+        TestSupport.assertEquals("EN WIFI downgraded live + sensors",
+                "Wi-Fi Duplex (Mic Only) · Live · Sensors",
+                AudioBridgeService.formatNotificationText(Mode.WIFI, true, false, true, false, WatchStrings.Lang.EN));
+        TestSupport.assertEquals("EN WIFI waiting ignores downgrade tag",
+                "Wi-Fi Duplex · Waiting",
+                AudioBridgeService.formatNotificationText(Mode.WIFI, false, false, false, false, WatchStrings.Lang.EN));
+        TestSupport.assertEquals("EN WIFI waiting muted ignores downgrade tag",
+                "Wi-Fi Duplex · Waiting (Muted)",
+                AudioBridgeService.formatNotificationText(Mode.WIFI, false, true, false, false, WatchStrings.Lang.EN));
+        TestSupport.assertEquals("EN WIFI restored live",
+                "Wi-Fi Duplex · Live",
+                AudioBridgeService.formatNotificationText(Mode.WIFI, true, false, false, true, WatchStrings.Lang.EN));
+
+        // Non-WIFI modes are unaffected by wifiDuplexActive=false
+        TestSupport.assertEquals("USB ignores wifiDuplexActive=false",
+                "USB 麦克风 · 采集中",
+                AudioBridgeService.formatNotificationText(Mode.USB, true, false, false, false, WatchStrings.Lang.ZH));
+        TestSupport.assertEquals("WIFI_MIC ignores wifiDuplexActive=false",
+                "Wi-Fi Mic · Live",
+                AudioBridgeService.formatNotificationText(Mode.WIFI_MIC, true, false, false, false, WatchStrings.Lang.EN));
+
+        // 2. handleControlFlags() toggling FLAG_DUPLEX off and back on triggers async NotificationManager.notify()
+        WatchStrings.setActiveLangForTest(WatchStrings.Lang.ZH);
+        TestAudioBridgeService service = new TestAudioBridgeService();
+        try {
+            activateSession(service, Mode.WIFI);
+            invokeNotifyConnected(service, true);
+            drainControlExecutor(service);
+            TestSupport.assertEquals("Initial connected WIFI notification is duplex",
+                    "Wi-Fi 项链 · 采集中",
+                    String.valueOf(service.notificationManager.getLastNotification().contentText));
+
+            Method handleFlags = AudioBridgeService.class.getDeclaredMethod("handleControlFlags", int.class);
+            handleFlags.setAccessible(true);
+
+            // PC clears FLAG_DUPLEX -> downgrade to mic-only
+            service.notificationManager.clear();
+            handleFlags.invoke(service, 0);
+            drainControlExecutor(service);
+            TestSupport.assertEquals("Downgrade via handleControlFlags posts 1 notification update",
+                    1, service.notificationManager.getNotifyCount());
+            TestSupport.assertEquals("Downgraded ZH notification text",
+                    "Wi-Fi 项链 (纯麦) · 采集中",
+                    String.valueOf(service.notificationManager.getLastNotification().contentText));
+
+            // Duplicate FLAG_DUPLEX=0 frame does not repost redundant notification
+            service.notificationManager.clear();
+            handleFlags.invoke(service, 0);
+            drainControlExecutor(service);
+            TestSupport.assertEquals("Duplicate FLAG_DUPLEX=0 does not repost notification",
+                    0, service.notificationManager.getNotifyCount());
+
+            // Switch language to EN and restore FLAG_DUPLEX=1
+            WatchStrings.setActiveLangForTest(WatchStrings.Lang.EN);
+            service.notificationManager.clear();
+            handleFlags.invoke(service, Protocol.FLAG_DUPLEX);
+            drainControlExecutor(service);
+            TestSupport.assertEquals("Restore via handleControlFlags posts 1 notification update",
+                    1, service.notificationManager.getNotifyCount());
+            TestSupport.assertEquals("Restored EN notification text",
+                    "Wi-Fi Duplex · Live",
+                    String.valueOf(service.notificationManager.getLastNotification().contentText));
+        } finally {
+            WatchStrings.setActiveLangForTest(WatchStrings.Lang.ZH);
+            shutdownService(service);
+        }
+        System.out.println("PASS testWifiDuplexDowngradeAndRestoreNotificationSync");
     }
 
     private static byte[] encodeDeskAlert(int kind, String label) {
@@ -878,6 +978,7 @@ public class AudioBridgeNotificationTest {
         TestSupport.setField(service, "currentMode", mode);
         TestSupport.setField(service, "muted", false);
         TestSupport.setField(service, "connected", false);
+        TestSupport.setField(service, "wifiDuplexActive", mode == Mode.WIFI);
         ((AtomicBoolean) TestSupport.getField(service, "running")).set(true);
         ((AtomicBoolean) TestSupport.getField(service, "destroying")).set(false);
         ((AtomicBoolean) TestSupport.getField(service, "waitingForBluetooth")).set(false);

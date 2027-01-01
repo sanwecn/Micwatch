@@ -148,6 +148,10 @@ public final class WatchStrings {
         return isZh(lang) ? " · 传感器" : " · Sensors";
     }
 
+    public static String notifWifiMicOnlyParen(Lang lang) {
+        return isZh(lang) ? " (纯麦)" : " (Mic Only)";
+    }
+
     public static String notifActionMute(boolean isMuted) {
         return notifActionMute(isMuted, activeLang);
     }
@@ -415,6 +419,22 @@ public final class WatchStrings {
 
     public static String wifiDuplexDowngradedBanner(Lang lang) {
         return isZh(lang) ? "外放已降级 · PC端切双工" : "Speaker off · PC mic-only";
+    }
+
+    public static String wifiDuplexRestoredBanner() {
+        return wifiDuplexRestoredBanner(activeLang);
+    }
+
+    public static String wifiDuplexRestoredBanner(Lang lang) {
+        return isZh(lang) ? "外放已恢复" : "Speaker restored";
+    }
+
+    public static String wifiDuplexDowngradedBadgeLabel() {
+        return wifiDuplexDowngradedBadgeLabel(activeLang);
+    }
+
+    public static String wifiDuplexDowngradedBadgeLabel(Lang lang) {
+        return isZh(lang) ? "纯麦降级" : "Mic Only";
     }
 
     // ==================== WifiPairingView ====================
