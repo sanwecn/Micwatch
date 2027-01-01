@@ -1415,13 +1415,15 @@ private:
         HANDLE renderEvt = CreateEventW(nullptr, FALSE, FALSE, nullptr);
 
         IMMDeviceEnumerator* monitorEnum = nullptr;
-        if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, __uuidof(IMMDeviceEnumerator),
-                                    reinterpret_cast<void**>(&monitorEnum)))) {
+        HRESULT hrEnum = CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
+                                          __uuidof(IMMDeviceEnumerator), reinterpret_cast<void**>(&monitorEnum));
+        if (FAILED(hrEnum)) {
             monitorEnum = nullptr;
         }
 
         DriftResampler resampler;
         float monoBuf[4096];
+        bool hadMonitorError = false;
 
         while (monitorRunning_.load(std::memory_order_acquire)) {
             monitorReopen_.store(false, std::memory_order_relaxed);
@@ -1438,6 +1440,8 @@ private:
 
             bool suppressed = false;
             bool ok = false;
+            HRESULT hr = FAILED(hrEnum) ? hrEnum : E_FAIL;
+            const wchar_t* failStep = L"CoCreateInstance";
             if (monitorEnum) {
                 std::wstring defaultRenderId;
                 IMMDevice* defDev = nullptr;
@@ -1456,30 +1460,48 @@ private:
                         monitorRing_.clear();
                         resetMonitorResampler_.store(true, std::memory_order_release);
                     }
-                    HRESULT hrDev = monId.empty() ? monitorEnum->GetDefaultAudioEndpoint(eRender, eConsole, &ep.device)
-                                                  : monitorEnum->GetDevice(monId.c_str(), &ep.device);
-                    if (SUCCEEDED(hrDev) && ep.device) {
-                        if (SUCCEEDED(ep.device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr,
-                                                          reinterpret_cast<void**>(&ep.audioClient))) &&
-                            ep.audioClient) {
-                            if (SUCCEEDED(ep.audioClient->GetMixFormat(&ep.mixFormat)) && ep.mixFormat && renderEvt) {
-                                ResetEvent(renderEvt);
-                                REFERENCE_TIME defPeriod = 0, minPeriod = 0;
-                                ep.audioClient->GetDevicePeriod(&defPeriod, &minPeriod);
-                                REFERENCE_TIME bufDur = (minPeriod > 0) ? minPeriod : 100000;
-                                HRESULT hrInit = ep.audioClient->Initialize(AUDCLNT_SHAREMODE_SHARED,
-                                                                            AUDCLNT_STREAMFLAGS_EVENTCALLBACK, bufDur,
-                                                                            0, ep.mixFormat, nullptr);
-                                if (FAILED(hrInit)) {
-                                    hrInit = ep.audioClient->Initialize(AUDCLNT_SHAREMODE_SHARED,
+                    failStep = monId.empty() ? L"GetDefaultAudioEndpoint" : L"GetDevice";
+                    hr = monId.empty() ? monitorEnum->GetDefaultAudioEndpoint(eRender, eConsole, &ep.device)
+                                       : monitorEnum->GetDevice(monId.c_str(), &ep.device);
+                    if (SUCCEEDED(hr) && ep.device) {
+                        failStep = L"Activate";
+                        hr = ep.device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr,
+                                                 reinterpret_cast<void**>(&ep.audioClient));
+                        if (SUCCEEDED(hr) && ep.audioClient) {
+                            failStep = L"GetMixFormat";
+                            hr = ep.audioClient->GetMixFormat(&ep.mixFormat);
+                            if (SUCCEEDED(hr) && ep.mixFormat) {
+                                if (!renderEvt) {
+                                    failStep = L"CreateEvent";
+                                    hr = E_HANDLE;
+                                } else {
+                                    ResetEvent(renderEvt);
+                                    REFERENCE_TIME defPeriod = 0, minPeriod = 0;
+                                    ep.audioClient->GetDevicePeriod(&defPeriod, &minPeriod);
+                                    REFERENCE_TIME bufDur = (minPeriod > 0) ? minPeriod : 100000;
+                                    failStep = L"Initialize";
+                                    hr = ep.audioClient->Initialize(AUDCLNT_SHAREMODE_SHARED,
+                                                                    AUDCLNT_STREAMFLAGS_EVENTCALLBACK, bufDur, 0,
+                                                                    ep.mixFormat, nullptr);
+                                    if (FAILED(hr)) {
+                                        hr = ep.audioClient->Initialize(AUDCLNT_SHAREMODE_SHARED,
                                                                         AUDCLNT_STREAMFLAGS_EVENTCALLBACK, defPeriod, 0,
                                                                         ep.mixFormat, nullptr);
-                                }
-                                if (SUCCEEDED(hrInit) && SUCCEEDED(ep.audioClient->SetEventHandle(renderEvt)) &&
-                                    SUCCEEDED(ep.audioClient->GetService(__uuidof(IAudioRenderClient),
-                                                                         reinterpret_cast<void**>(&rc))) &&
-                                    rc) {
-                                    ok = SUCCEEDED(ep.audioClient->Start());
+                                    }
+                                    if (SUCCEEDED(hr)) {
+                                        failStep = L"SetEventHandle";
+                                        hr = ep.audioClient->SetEventHandle(renderEvt);
+                                    }
+                                    if (SUCCEEDED(hr)) {
+                                        failStep = L"GetService";
+                                        hr = ep.audioClient->GetService(__uuidof(IAudioRenderClient),
+                                                                        reinterpret_cast<void**>(&rc));
+                                    }
+                                    if (SUCCEEDED(hr) && rc) {
+                                        failStep = L"Start";
+                                        hr = ep.audioClient->Start();
+                                        ok = SUCCEEDED(hr);
+                                    }
                                 }
                             }
                         }
@@ -1488,6 +1510,8 @@ private:
             }
 
             if (suppressed) {
+                hadMonitorError = false;
+                clearDiagError(L"WASAPI_MONITOR");
                 releaseEndpoint(ep, rc);
                 if (!monitorRunning_.load(std::memory_order_acquire)) break;
                 if (monitorWakeEvent_) {
@@ -1500,6 +1524,12 @@ private:
             }
 
             if (ok) {
+                if (hadMonitorError) {
+                    recordDiag(DiagSeverity::Info, L"WASAPI_MONITOR", L"WASAPI_MONITOR_RECOVERED",
+                               L"Monitor playback stream recovered");
+                    hadMonitorError = false;
+                }
+                clearDiagError(L"WASAPI_MONITOR");
                 UINT32 bufFrames = 0;
                 ep.audioClient->GetBufferSize(&bufFrames);
                 uint32_t dstRate = ep.mixFormat->nSamplesPerSec;
@@ -1567,6 +1597,14 @@ private:
                 }
                 ep.audioClient->Stop();
             } else {
+                if (monitorRunning_.load(std::memory_order_acquire) &&
+                    !monitorReopen_.load(std::memory_order_acquire)) {
+                    hadMonitorError = true;
+                    HRESULT hrFail = FAILED(hr) ? hr : E_FAIL;
+                    recordDiag(DiagSeverity::Error, L"WASAPI_MONITOR", L"WASAPI_MONITOR_OPEN_FAIL",
+                               std::wstring(failStep) + L" hr=" + formatHresultHex(static_cast<uint32_t>(hrFail)),
+                               DiagRingBuffer::kDefaultRetryCooldownMs);
+                }
                 if (monitorWakeEvent_) {
                     WaitForSingleObject(monitorWakeEvent_, 500);
                 } else {
@@ -1592,6 +1630,7 @@ private:
         if (monitorWakeEvent_) SetEvent(monitorWakeEvent_);
         if (monitorThread_.joinable()) monitorThread_.join();
         monitorRing_.clear();
+        clearDiagError(L"WASAPI_MONITOR");
     }
 
     void stopLoopbackLocked() {

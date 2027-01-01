@@ -161,6 +161,7 @@ public class WatchStringsTest {
                 WatchStrings.crownGainHud(24, en),
                 WatchStrings.keySyncedBanner("12345678", en),
                 WatchStrings.keyMismatchBanner(en),
+                WatchStrings.wifiDuplexDowngradedBanner(en),
                 WatchStrings.pairingTitle(en),
                 WatchStrings.pairingHintDefault(en),
                 WatchStrings.pairingHintDeriving(en),
@@ -178,6 +179,8 @@ public class WatchStringsTest {
         for (String s : enSamples) {
             TestSupport.assertTrue("EN sample non-empty and zero CJK: " + s, s != null && !s.isEmpty() && !containsCjk(s));
         }
+        TestSupport.assertTrue("ZH wifiDuplexDowngradedBanner non-empty",
+                !WatchStrings.wifiDuplexDowngradedBanner(zh).isEmpty());
         TestSupport.assertTrue("ZH calibratingEqTitle non-empty", !WatchStrings.calibratingEqTitle(zh).isEmpty());
         TestSupport.assertTrue("ZH calibratingEqSublabel non-empty", !WatchStrings.calibratingEqSublabel(zh).isEmpty());
         TestSupport.assertTrue("ZH calibratingEqStop non-empty", !WatchStrings.calibratingEqStop(zh).isEmpty());

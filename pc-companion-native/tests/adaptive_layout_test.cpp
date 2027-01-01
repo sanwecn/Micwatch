@@ -423,9 +423,20 @@ void testPlainStatusCopyAndStructuredFields() {
         assert(st.activeTransport == nomi::ActiveTransport::WifiDuplex);
         assert(st.duplexActive);
         assert(st.transport == L"Wi-Fi 双工");
+        assert(st.detail == L"双向音频已连接");
         assert(st.diagnosticDetail == L"192.168.1.42");
         assertNoForbiddenJargon(st.transport);
         assertNoForbiddenJargon(st.detail);
+
+        in.localMonitorActive = true;
+        nomi::EngineStatus stMon;
+        nomi::populatePlainStatusCopy(in, stMon);
+        assert(stMon.connected);
+        assert(stMon.duplexActive);
+        assert(stMon.transport == L"Wi-Fi 双工");
+        assert(containsSubstring(stMon.detail, L"已暂停手表外放"));
+        assertNoForbiddenJargon(stMon.transport);
+        assertNoForbiddenJargon(stMon.detail);
     }
 
     {
@@ -760,14 +771,19 @@ void assertNoRawFooterCodes(const std::wstring& text) {
 
 void testPlainDiagnosticErrorMappingAndFooterPrecedence() {
     const std::vector<std::wstring> allCodes = {
-        L"WASAPI_OPEN_FAIL", L"WASAPI_RENDER_ERR", L"WASAPI_LOOPBACK_OPEN_FAIL", L"WASAPI_LOOPBACK_ERR",
-        L"UDP_BIND_FAIL",    L"UDP_SOCKET_FAIL",   L"UDP_BIND_IP_INVALID",       L"UNKNOWN_DIAG_CODE",
+        L"WASAPI_OPEN_FAIL",    L"WASAPI_RENDER_ERR",        L"WASAPI_LOOPBACK_OPEN_FAIL",
+        L"WASAPI_LOOPBACK_ERR", L"WASAPI_MONITOR_OPEN_FAIL", L"UDP_BIND_FAIL",
+        L"UDP_SOCKET_FAIL",     L"UDP_BIND_IP_INVALID",      L"UNKNOWN_DIAG_CODE",
     };
     for (const auto& code : allCodes) {
         const std::wstring plain = nomi::formatPlainDiagnosticError(code);
         assert(!plain.empty());
         assertNoRawFooterCodes(plain);
     }
+    assert(nomi::formatPlainDiagnosticError(L"WASAPI_MONITOR_OPEN_FAIL") ==
+           nomi::tr(nomi::StrId::ErrWasapiMonitorOpenFail, nomi::ResolvedLanguage::Chinese));
+    assert(nomi::formatPlainDiagnosticError(L"WASAPI_MONITOR_OPEN_FAIL", nomi::ResolvedLanguage::English) ==
+           nomi::tr(nomi::StrId::ErrWasapiMonitorOpenFail, nomi::ResolvedLanguage::English));
     assert(nomi::formatPlainDiagnosticError(L"").empty());
 
     // Wi-Fi applied confirmation hint formatting
@@ -835,6 +851,24 @@ void testPlainDiagnosticErrorMappingAndFooterPrecedence() {
         assert(containsSubstring(fMon.text, L"已暂停本机监听"));
 
         st.localMonitorSuppressed = false;
+        st.connected = true;
+        st.duplexActive = true;
+        const auto fMonPause = nomi::resolveStatusFooter(st, L"", false);
+        assert(fMonPause.tone == nomi::StatusFooterTone::Warning);
+        assert(containsSubstring(fMonPause.text, L"已暂停手表外放"));
+
+        // WASAPI_MONITOR_OPEN_FAIL error takes precedence over monitor-pauses-watch-speaker warning
+        st.errorCode = L"WASAPI_MONITOR_OPEN_FAIL";
+        const auto fMonErr = nomi::resolveStatusFooter(st, L"", false);
+        assert(fMonErr.tone == nomi::StatusFooterTone::Error);
+        assert(fMonErr.text == nomi::formatPlainDiagnosticError(L"WASAPI_MONITOR_OPEN_FAIL"));
+        assertNoRawFooterCodes(fMonErr.text);
+
+        // Clearing monitor error and disabling local monitor restores normal footer states
+        st.errorCode.clear();
+        st.localMonitorActive = false;
+        st.connected = false;
+        st.duplexActive = false;
         st.outputPaused = true;
         const auto fPaused = nomi::resolveStatusFooter(st, L"", false);
         assert(fPaused.tone == nomi::StatusFooterTone::Warning);

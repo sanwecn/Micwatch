@@ -1393,6 +1393,7 @@ public:
         in.usbConnected = (ownedTransport == ActiveTransport::Usb);
         in.wifiConnected = isWifiTransport(ownedTransport);
         in.wifiDuplexActive = (ownedTransport == ActiveTransport::WifiDuplex);
+        in.localMonitorActive = st.localMonitorActive;
         in.btConnected = (ownedTransport == ActiveTransport::Bluetooth);
         in.hasPairedBtDevice = btPairedDevicesFound_.load(std::memory_order_acquire);
         in.wifiPaired = st.wifiPaired;
