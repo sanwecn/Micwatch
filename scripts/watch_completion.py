@@ -1,11 +1,185 @@
 """Windows Stop hook for Codex and Antigravity. Never forward conversation text."""
 
+import argparse
+import contextlib
+import ctypes
 import hashlib
+import io
 import json
+import locale
+import os
+import re
 import subprocess
 import sys
 import time
+from collections.abc import Mapping
 from pathlib import Path
+
+SUPPORTED_APPS = ("Codex", "Antigravity")
+ENV_HOOK_LANG = "MICWATCH_HOOK_LANG"
+CONFIG_DIR_NAME = "NomiWatchMic"
+CONFIG_FILE_NAME = "config.ini"
+MAX_CONFIG_BYTES = 1024 * 1024
+WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:[\\/]")
+
+
+def parse_language(raw: str | None) -> str | None:
+    """Parse language preference matching pc-companion-native/src/config.hpp."""
+    if not isinstance(raw, str):
+        return None
+    value = raw.strip().lower()
+    if not value:
+        return None
+    if value in ("auto", "0"):
+        return "auto"
+    if value in ("en", "en-us", "en_us", "english", "1") or value.startswith(
+        ("en-", "en_")
+    ):
+        return "en"
+    if value in ("zh", "zh-cn", "zh_cn", "chinese", "2") or value.startswith(
+        ("zh-", "zh_")
+    ):
+        return "zh"
+    return None
+
+
+def default_config_ini_path(env: Mapping[str, str] | None = None) -> Path | None:
+    """Return %APPDATA%\\NomiWatchMic\\config.ini when APPDATA is configured."""
+    source = os.environ if env is None else env
+    appdata = source.get("APPDATA", "").strip()
+    if not appdata:
+        return None
+    return Path(appdata) / CONFIG_DIR_NAME / CONFIG_FILE_NAME
+
+
+def _decode_ini_bytes(data: bytes) -> str:
+    if not data:
+        return ""
+    if data.startswith(b"\xff\xfe"):
+        return data[2:].decode("utf-16-le", errors="replace")
+    if data.startswith(b"\xef\xbb\xbf"):
+        data = data[3:]
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError:
+        return data.decode("latin-1", errors="replace")
+
+
+def read_config_language(
+    config_path: Path | None = None,
+    env: Mapping[str, str] | None = None,
+) -> str | None:
+    """Read [Settings] language from NomiWatchMic config.ini, returning None on error."""
+    path = default_config_ini_path(env) if config_path is None else config_path
+    if path is None:
+        return None
+    try:
+        if not path.is_file() or path.stat().st_size > MAX_CONFIG_BYTES:
+            return None
+        text = _decode_ini_bytes(path.read_bytes())
+    except OSError:
+        return None
+
+    text = text.removeprefix("\ufeff")
+    in_settings = False
+    found: str | None = None
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line[0] in (";", "#"):
+            continue
+        if line.startswith("[") and "]" in line:
+            section = line[1 : line.index("]")].strip().lower()
+            in_settings = section == "settings"
+            continue
+        if not in_settings or "=" not in line:
+            continue
+        key, val = line.split("=", 1)
+        if key.strip().lower() == "language":
+            found = parse_language(val)
+    return found
+
+
+def detect_system_language(env: Mapping[str, str] | None = None) -> str:
+    """Detect system UI language ('zh' or 'en'), matching pc-companion-native/src/i18n.hpp."""
+    if env is None and sys.platform == "win32":
+        try:
+            lang_id = ctypes.windll.kernel32.GetUserDefaultUILanguage()
+            return "zh" if (lang_id & 0x03FF) == 0x0004 else "en"
+        except (AttributeError, OSError):
+            pass
+
+    candidates: list[str] = []
+    if env is not None:
+        for var in ("LC_ALL", "LC_MESSAGES", "LANG"):
+            val = env.get(var, "").strip()
+            if val:
+                candidates.append(val)
+    else:
+        try:
+            loc = locale.getlocale()[0]
+        except ValueError:
+            loc = None
+        if loc:
+            candidates.append(loc)
+        for var in ("LC_ALL", "LC_MESSAGES", "LANG"):
+            val = os.environ.get(var, "").strip()
+            if val:
+                candidates.append(val)
+
+    for candidate in candidates:
+        lower = candidate.lower()
+        if lower.startswith("zh") or "chinese" in lower:
+            return "zh"
+        if lower in ("c", "posix") or lower.startswith(("c.", "posix.")):
+            continue
+        return "en"
+    return "en"
+
+
+def resolve_language(
+    lang: str | None = "auto",
+    env: Mapping[str, str] | None = None,
+    config_path: Path | None = None,
+) -> str:
+    """Resolve alert language: CLI --lang > MICWATCH_HOOK_LANG > config.ini > system locale."""
+    cli_lang = parse_language(lang)
+    if cli_lang in ("zh", "en"):
+        return cli_lang
+
+    source = os.environ if env is None else env
+    env_lang = parse_language(source.get(ENV_HOOK_LANG))
+    if env_lang in ("zh", "en"):
+        return env_lang
+
+    cfg_lang = read_config_language(config_path=config_path, env=source)
+    if cfg_lang in ("zh", "en"):
+        return cfg_lang
+
+    return detect_system_language(env=env)
+
+
+def sanitize_message(message: str | None) -> str:
+    """Collapse control whitespace (newlines, tabs) so custom alerts stay single-line."""
+    if not isinstance(message, str):
+        return ""
+    return " ".join(message.split())
+
+
+def format_message(
+    app: str,
+    lang: str | None = "auto",
+    message: str | None = None,
+    env: Mapping[str, str] | None = None,
+    config_path: Path | None = None,
+) -> str:
+    """Build the watch alert text without ever reading conversation content."""
+    custom = sanitize_message(message)
+    if custom:
+        return custom
+    resolved = resolve_language(lang=lang, env=env, config_path=config_path)
+    if resolved == "zh":
+        return f"{app} 任务完成"
+    return f"{app} task complete"
 
 
 def completion(app, event):
@@ -40,7 +214,15 @@ def completion(app, event):
     return None
 
 
-def notify(app, event, companion, state_dir):
+def notify(
+    app,
+    event,
+    companion,
+    state_dir,
+    lang="auto",
+    message=None,
+    config_path=None,
+):
     result = completion(app, event)
     if not result:
         return
@@ -54,8 +236,11 @@ def notify(app, event, companion, state_dir):
         and state.read_text("ascii") == token
     ):
         return
+    alert_text = format_message(
+        app, lang=lang, message=message, config_path=config_path
+    )
     sent = subprocess.run(
-        [str(companion), "--alert", "strong", app + " 任务完成"],
+        [str(companion), "--alert", "strong", alert_text],
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
@@ -67,12 +252,274 @@ def notify(app, event, companion, state_dir):
         state.write_text(token, encoding="ascii")
 
 
-if __name__ == "__main__":
+def detect_companion_path(executable: str | None, script_path: Path) -> Path:
+    """Resolve the companion executable path or probe common locations near the script."""
+    if executable:
+        if WINDOWS_DRIVE_RE.match(executable) or Path(executable).is_absolute():
+            return Path(executable)
+        return Path(executable).resolve()
+
+    candidates = (
+        script_path.parent / "NomiWatchMic.exe",
+        script_path.parent.parent / "NomiWatchMic.exe",
+        script_path.parent.parent / "pc-companion-native" / "dist" / "NomiWatchMic.exe",
+    )
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
+    return candidates[0]
+
+
+def _quote_cmd_arg(value: str, always_quote: bool = False) -> str:
+    escaped = value.replace('"', '\\"')
+    if always_quote or any(ch.isspace() for ch in value) or '"' in value:
+        return f'"{escaped}"'
+    return escaped
+
+
+def build_hook_config(
+    app: str,
+    companion: Path,
+    python_exe: str | None = None,
+    script_path: Path | None = None,
+    lang: str | None = "auto",
+    message: str | None = None,
+) -> dict:
+    """Build a ready-to-paste Stop hook JSON snippet for Codex or Antigravity."""
+    py_path = sys.executable if python_exe is None else python_exe
+    hook_script = (
+        Path(__file__).resolve() if script_path is None else script_path.resolve()
+    )
+    parts = [
+        _quote_cmd_arg(py_path),
+        "-I",
+        "-B",
+        _quote_cmd_arg(str(hook_script), always_quote=True),
+        app,
+        _quote_cmd_arg(str(companion), always_quote=True),
+    ]
+    parsed_lang = parse_language(lang)
+    if parsed_lang in ("zh", "en"):
+        parts.extend(["--lang", parsed_lang])
+    cleaned_message = sanitize_message(message)
+    if cleaned_message:
+        parts.extend(["--message", _quote_cmd_arg(cleaned_message, always_quote=True)])
+
+    return {
+        "hooks": {
+            "Stop": [
+                {
+                    "hooks": [
+                        {
+                            "type": "command",
+                            "command": " ".join(parts),
+                            "timeout": 5,
+                        }
+                    ]
+                }
+            ]
+        }
+    }
+
+
+def run_check(
+    app: str,
+    companion: Path | None,
+    lang: str | None = "auto",
+    message: str | None = None,
+    send_test: bool = False,
+    env: Mapping[str, str] | None = None,
+    config_path: Path | None = None,
+    stdout=None,
+    stderr=None,
+) -> int:
+    """Validate hook configuration and optionally send a live test alert."""
+    out = sys.stdout if stdout is None else stdout
+    err = sys.stderr if stderr is None else stderr
+
+    if app not in SUPPORTED_APPS:
+        supported = ", ".join(SUPPORTED_APPS)
+        print(f"Unsupported app {app!r}. Expected one of: {supported}", file=err)
+        return 1
+
+    if companion is None or not str(companion).strip():
+        print("Missing path to NomiWatchMic.exe.", file=err)
+        return 1
+
+    if not companion.is_file():
+        print(f"Companion executable not found: {companion}", file=err)
+        return 1
+
+    resolved_lang = resolve_language(lang=lang, env=env, config_path=config_path)
+    alert_text = format_message(
+        app,
+        lang=lang,
+        message=message,
+        env=env,
+        config_path=config_path,
+    )
+    print(f"app: {app}", file=out)
+    print(f"companion: {companion}", file=out)
+    print(f"language: {resolved_lang}", file=out)
+    print(f"message: {alert_text}", file=out)
+
+    if not send_test:
+        return 0
+
     try:
-        app_name, executable = sys.argv[1:]
-        payload = json.loads(sys.stdin.buffer.read())
-        notify(app_name, payload, Path(executable), Path(__file__).resolve().parent)
+        sent = subprocess.run(
+            [str(companion), "--alert", "strong", alert_text],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            timeout=5.0,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        print(f"Failed to invoke companion executable: {exc}", file=err)
+        return 1
+
+    if sent.returncode != 0:
+        detail = (sent.stderr or "").strip()
+        suffix = f" ({detail})" if detail else ""
+        print(
+            f"Test alert failed with exit code {sent.returncode}. "
+            f"Ensure NomiWatchMic.exe is running and the watch is connected.{suffix}",
+            file=err,
+        )
+        return sent.returncode if sent.returncode > 0 else 1
+
+    print("test_alert: sent", file=out)
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="watch_completion.py",
+        description="Windows Stop hook for Codex and Antigravity.",
+    )
+    parser.add_argument(
+        "app",
+        help="Host app name (Codex or Antigravity).",
+    )
+    parser.add_argument(
+        "executable",
+        nargs="?",
+        help="Path to NomiWatchMic.exe (auto-detected for --print-config if omitted).",
+    )
+    parser.add_argument(
+        "--lang",
+        type=str.lower,
+        choices=("auto", "zh", "en"),
+        default="auto",
+        help="Alert language (default: auto; falls back to MICWATCH_HOOK_LANG, config.ini, system locale).",
+    )
+    parser.add_argument(
+        "--message",
+        default=None,
+        help="Override default completion alert text (single-line sanitized).",
+    )
+    parser.add_argument(
+        "--check",
+        action="store_true",
+        help="Validate app name, NomiWatchMic.exe path, and resolved language/message.",
+    )
+    parser.add_argument(
+        "--send-test",
+        action="store_true",
+        help="Send a live test alert via NomiWatchMic.exe --alert (implies --check).",
+    )
+    parser.add_argument(
+        "--print-config",
+        action="store_true",
+        help="Print a ready-to-paste Stop hook JSON snippet for Codex or Antigravity.",
+    )
+    return parser
+
+
+def _is_utility_invocation(argv: list[str]) -> bool:
+    utility_flags = {"--check", "--send-test", "--print-config", "-h", "--help"}
+    return any(arg in utility_flags for arg in argv)
+
+
+def main(
+    argv: list[str] | None = None,
+    stdin=None,
+    stdout=None,
+    stderr=None,
+    script_path: Path | None = None,
+) -> int:
+    raw_args = list(sys.argv[1:] if argv is None else argv)
+    out = sys.stdout if stdout is None else stdout
+    err = sys.stderr if stderr is None else stderr
+    resolved_script = (
+        Path(__file__).resolve() if script_path is None else script_path.resolve()
+    )
+    parser = build_parser()
+
+    if _is_utility_invocation(raw_args):
+        args = parser.parse_args(raw_args)
+        if args.print_config:
+            if args.app not in SUPPORTED_APPS:
+                supported = ", ".join(SUPPORTED_APPS)
+                print(
+                    f"Unsupported app {args.app!r}. Expected one of: {supported}",
+                    file=err,
+                )
+                return 1
+            companion = detect_companion_path(args.executable, resolved_script)
+            snippet = build_hook_config(
+                args.app,
+                companion,
+                script_path=resolved_script,
+                lang=args.lang,
+                message=args.message,
+            )
+            print(json.dumps(snippet, indent=2, ensure_ascii=False), file=out)
+            return 0
+
+        companion = (
+            Path(args.executable)
+            if args.executable
+            else detect_companion_path(None, resolved_script)
+        )
+        return run_check(
+            args.app,
+            companion,
+            lang=args.lang,
+            message=args.message,
+            send_test=args.send_test,
+            stdout=out,
+            stderr=err,
+        )
+
+    # Normal hook mode: never block the host session on bad args, missing EXE, or offline pipe.
+    try:
+        try:
+            with contextlib.redirect_stderr(io.StringIO()):
+                args = parser.parse_args(raw_args)
+        except SystemExit:
+            print("{}", file=out)
+            return 0
+        if not args.executable:
+            print("{}", file=out)
+            return 0
+        raw_input = sys.stdin.buffer.read() if stdin is None else stdin.read()
+        payload = json.loads(raw_input)
+        notify(
+            args.app,
+            payload,
+            Path(args.executable),
+            resolved_script.parent,
+            lang=args.lang,
+            message=args.message,
+        )
     except (OSError, ValueError, TypeError, AttributeError, subprocess.SubprocessError):
-        # A missing companion, invalid payload or offline pipe must never stop the host.
         pass
-    print("{}")
+    print("{}", file=out)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
