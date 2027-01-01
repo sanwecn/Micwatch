@@ -45,7 +45,7 @@
 
 前往 **[GitHub 最新发布页](https://github.com/sanwecn/Micwatch/releases/latest)** 直接下载预编译双端安装包（含 `SHA256SUMS.txt` 校验），或按文末说明一键从源码编译：
 
-> **从 v1.7.0 升级到 v1.8.0 时，请同步更新手表 APK 和 Windows EXE。** 两端需要使用相同的 Wi-Fi 消息格式，才能在连接后同步传感器设置、接收桌面提醒和气压计推门事件。房间 EQ 校准需要 USB 连接。
+> **[v1.8.2 更新日志](docs/releases/v1.8.2.md)**　请同步更新手表 APK 和 Windows EXE，以使用统一的全屏提醒、三套云朵动效和新版 Wi-Fi 配对流程。房间 EQ 校准需要 USB 连接。
 
 > **v1.6.0 协议安全升级提示**：本版本将 USB 通道升级为带 `SO_PEERCRED` UID 鉴权的抽象本地套接字（`localabstract:nomi_watchmic_usb`），并将 Wi-Fi UDP 升级为双向认证 + HKDF-SHA256 + 逐包 AES-256-GCM 加密传输。**请同步更新手表端 APK 与 Windows 客户端**；首次使用 Wi-Fi 模式前，支持以下两种方式完成 256-bit Wi-Fi 密钥配对（双端均支持在界面查看密钥指纹、轮换密钥或取消配对）：
 > 1. **免 ADB 6 位配对码配对**：在 Windows 客户端切至 Wi-Fi 模式查看/输入 6 位配对码，并在手表端选择 Wi-Fi 模式后于配对键盘输入相同 6 位码，双端本地通过 PBKDF2-HMAC-SHA256 派生一致的 256-bit 加密密钥并立即开始局域网直连。
