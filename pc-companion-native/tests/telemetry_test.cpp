@@ -150,6 +150,20 @@ void testExtractStitchContextId() {
            "ctx-abc-123");
     assert(nomi::extractStitchContextIdFromJson("{\"name\":\"workspaces/99e359e4/contexts/ctx_999\"}") == "ctx_999");
     assert(nomi::extractStitchContextIdFromJson("{\"success\":false}") == "");
+
+    // Reject CLI option flags, whitespace, control characters, traversal, and overlong IDs
+    assert(nomi::extractStitchContextIdFromJson(R"({"id":"--inert-flag-check"})").empty());
+    assert(nomi::extractStitchContextIdFromJson(R"({"id":"-w"})").empty());
+    assert(nomi::extractStitchContextIdFromJson(R"({"name":"workspaces/ws-1/contexts/--inert-name-flag"})").empty());
+    assert(nomi::extractStitchContextIdFromJson(R"({"id":"ctx with space"})").empty());
+    assert(nomi::extractStitchContextIdFromJson(R"({"id":"../escape"})").empty());
+    assert(nomi::extractStitchContextIdFromJson(R"({"name":"workspaces/ws-1/contexts/.."})").empty());
+    assert(nomi::extractStitchContextIdFromJson(std::string("{\"id\":\"ctx\x01"
+                                                            "bad\"}"))
+               .empty());
+    assert(nomi::extractStitchContextIdFromJson("{\"id\":\"" + std::string(nomi::kMaxStitchIdentifierLen + 1u, 'a') +
+                                                "\"}")
+               .empty());
     std::printf("[PASS] extractStitchContextId\n");
 }
 
@@ -583,6 +597,29 @@ void testStitchUploadFallbackAndCancellation() {
         assert(exec.cancelled && !exec.ran && createCalls == 1);
     }
 
+    // 7. Invalid contextId (e.g. leading hyphen CLI flag) skips edit and falls back directly to create
+    {
+        int editCalls = 0;
+        int createCalls = 0;
+        auto exec = nomi::executeStitchUploadWithFallback(
+            L"--inert-flag-check", []() { return false; },
+            [&](bool isEdit, const std::wstring& ctxId, uint32_t& code, std::string& out, bool& cancelled) -> bool {
+                cancelled = false;
+                if (isEdit) {
+                    ++editCalls;
+                    return false;
+                }
+                ++createCalls;
+                assert(ctxId.empty());
+                code = 0;
+                out = "{\"data\":{\"id\":\"ctx-safe-123\"}}";
+                return true;
+            });
+        assert(exec.ran && !exec.cancelled && !exec.usedEdit && exec.exitCode == 0);
+        assert(editCalls == 0 && createCalls == 1);
+        assert(nomi::extractStitchContextIdFromJson(exec.stdoutStr) == "ctx-safe-123");
+    }
+
     std::printf("[PASS] stitchUploadFallbackAndCancellation\n");
 }
 
@@ -784,7 +821,7 @@ void testWin32CancelSubprocessAndProcessTree() {
 
 void testWin32UploaderStopCancelsInFlightUpload() {
     const std::wstring selfExe = getSelfExePathWin32();
-    const std::wstring readyName = L"Local\\NomiWatchMicTestUploaderReady_" + std::to_wstring(GetCurrentProcessId());
+    const std::wstring readyName = L"NomiWatchMicTestUploaderReady_" + std::to_wstring(GetCurrentProcessId());
     HANDLE readyEvent = CreateEventW(nullptr, TRUE, FALSE, readyName.c_str());
     assert(readyEvent != nullptr);
 
@@ -850,10 +887,18 @@ void testDevTelemetryOptInAndUploadStatus() {
     assert(nomi::shouldShowDevTelemetryUi(true, L""));
     assert(nomi::shouldShowDevTelemetryUi(true, L"   "));
 
-    // Shown when workspace ID is non-empty after trimming
+    // Shown when workspace ID is non-empty and valid after trimming
     assert(nomi::shouldShowDevTelemetryUi(false, L"ws-dev-123"));
     assert(nomi::shouldShowDevTelemetryUi(false, L"  ws-dev-123\t "));
     assert(nomi::trimTelemetryWorkspaceId(L"  ws-dev-123\t ") == L"ws-dev-123");
+
+    // Rejected when workspace ID starts with '-' or contains invalid characters
+    assert(nomi::trimTelemetryWorkspaceId(L"--inert-ws-check").empty());
+    assert(nomi::trimTelemetryWorkspaceId(L"  --inert-ws-check  ").empty());
+    assert(nomi::trimTelemetryWorkspaceId(L"../ws-dev").empty());
+    assert(nomi::trimTelemetryWorkspaceId(L"ws bad").empty());
+    assert(!nomi::shouldShowDevTelemetryUi(false, L"--inert-ws-check"));
+    assert(!nomi::shouldShowDevTelemetryUi(false, L"ws&whoami"));
 
     // CLI flag parser matches exact --dev-telemetry argument (ignoring argv[0])
     assert(!nomi::hasDevTelemetryCliFlag({}));

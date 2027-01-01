@@ -6711,8 +6711,9 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     case WM_APP_TELEMETRY_CONTEXT_ID: {
         auto* ctxId = reinterpret_cast<std::wstring*>(lParam);
         if (ctxId) {
-            if (app && !app->quitting && !ctxId->empty() && app->config.telemetryContextId != *ctxId) {
-                app->config.telemetryContextId = *ctxId;
+            const std::wstring sanitizedCtxId = nomi::sanitizeStitchIdentifier(*ctxId);
+            if (app && !app->quitting && !sanitizedCtxId.empty() && app->config.telemetryContextId != sanitizedCtxId) {
+                app->config.telemetryContextId = sanitizedCtxId;
                 saveConfig(*app);
             }
             delete ctxId;

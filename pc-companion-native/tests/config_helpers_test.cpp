@@ -959,6 +959,106 @@ void testNoiseStrengthAndGateThresholdPersistence() {
     std::printf("[PASS] noiseStrengthAndGateThresholdPersistence\n");
 }
 
+void testStitchIdentifierValidationAndIniSanitization() {
+    // Valid UUIDs and Stitch resource IDs (narrow and wide)
+    assert(nomi::isValidStitchIdentifier("99e359e4-4724-4360-bb4c-0edc1726944e"));
+    assert(nomi::isValidStitchIdentifier("ctx-telemetry-2026"));
+    assert(nomi::isValidStitchIdentifier("ws_prod.v1-alpha"));
+    assert(nomi::isValidStitchIdentifier("A1b2C3"));
+    assert(nomi::isValidStitchIdentifier(std::string(nomi::kMaxStitchIdentifierLen, 'a')));
+
+    assert(nomi::isValidStitchIdentifier(L"99e359e4-4724-4360-bb4c-0edc1726944e"));
+    assert(nomi::isValidStitchIdentifier(L"ctx_999.v2"));
+    assert(nomi::isValidStitchIdentifier(std::wstring(nomi::kMaxStitchIdentifierLen, L'Z')));
+
+    // Sanitizer trims valid identifiers and rejects invalid ones
+    assert(nomi::sanitizeStitchIdentifier("  ctx-rolling-001\t\r\n") == "ctx-rolling-001");
+    assert(nomi::sanitizeStitchIdentifier(L"  99e359e4-4724-4360-bb4c-0edc1726944e \t ") ==
+           L"99e359e4-4724-4360-bb4c-0edc1726944e");
+
+    // Reject empty, whitespace-only, leading hyphen, leading dot, path traversal, spaces, control chars,
+    // shell metacharacters, slashes, non-ASCII, and >128-char identifiers
+    const std::vector<std::string> badNarrow = {
+        "",
+        "   ",
+        "-w",
+        "--inert-ws-check",
+        "--inert-flag-check",
+        ".",
+        "..",
+        ".hidden",
+        "../escape",
+        "a..b",
+        "abc def",
+        "abc\tdef",
+        "abc\ndef",
+        std::string("abc\x01"
+                    "def"),
+        "abc&whoami",
+        "abc|calc",
+        "abc;ls",
+        "abc\"def",
+        "abc'def",
+        "abc/def",
+        "abc\\def",
+        std::string(nomi::kMaxStitchIdentifierLen + 1u, 'a'),
+    };
+    for (const auto& bad : badNarrow) {
+        assert(!nomi::isValidStitchIdentifier(bad));
+        assert(nomi::sanitizeStitchIdentifier(bad).empty());
+    }
+
+    const std::vector<std::wstring> badWide = {
+        L"",
+        L"   ",
+        L"-w",
+        L"--inert-ws-check",
+        L"--inert-flag-check",
+        L".",
+        L"..",
+        L".hidden",
+        L"../escape",
+        L"a..b",
+        L"abc def",
+        L"abc\ndef",
+        L"abc\x01def",
+        L"abc&whoami",
+        L"abc/def",
+        L"Local\\EventName",
+        L"ws-\u4e2d\u6587",
+        std::wstring(nomi::kMaxStitchIdentifierLen + 1u, L'a'),
+    };
+    for (const auto& bad : badWide) {
+        assert(!nomi::isValidStitchIdentifier(bad));
+        assert(nomi::sanitizeStitchIdentifier(bad).empty());
+    }
+
+    // parseAppConfigIni rejects leading-hyphen and malformed telemetry IDs
+    const std::wstring badIni = L"[Settings]\r\n"
+                                L"telemetry_workspace_id=--inert-ws-check\r\n"
+                                L"telemetry_context_id=--inert-flag-check\r\n";
+    const nomi::AppConfig badParsed = nomi::parseAppConfigIni(badIni);
+    assert(badParsed.telemetryWorkspaceId.empty());
+    assert(badParsed.telemetryContextId.empty());
+
+    const std::wstring traversalIni = L"[Settings]\r\n"
+                                      L"telemetry_workspace_id=../ws\r\n"
+                                      L"telemetry_context_id=ctx with spaces\r\n";
+    const nomi::AppConfig traversalParsed = nomi::parseAppConfigIni(traversalIni);
+    assert(traversalParsed.telemetryWorkspaceId.empty());
+    assert(traversalParsed.telemetryContextId.empty());
+
+    // serializeAppConfigIni strips invalid in-memory telemetry IDs instead of persisting them
+    nomi::AppConfig taintedCfg;
+    taintedCfg.telemetryWorkspaceId = L"--inert-ws-check";
+    taintedCfg.telemetryContextId = L"--inert-flag-check";
+    const std::wstring serialized = nomi::serializeAppConfigIni(taintedCfg);
+    assert(serialized.find(L"telemetry_workspace_id=\r\n") != std::wstring::npos);
+    assert(serialized.find(L"telemetry_context_id=\r\n") != std::wstring::npos);
+
+    std::printf("[PASS] stitchIdentifierValidationAndIniSanitization\n");
+}
+
 } // namespace
 
 int main() {
@@ -975,6 +1075,7 @@ int main() {
     testMuteHotkeyParsingAndFormatting();
     testNoiseSuppressionConfigAndLegacyMigration();
     testNoiseStrengthAndGateThresholdPersistence();
+    testStitchIdentifierValidationAndIniSanitization();
     testWearOsCharacteristicsAndUsbTargetResolution();
 #ifdef _WIN32
     testWin32SaveAndLoadAppConfig();
