@@ -1056,7 +1056,7 @@ struct AppState {
     NOTIFYICONDATAW nid{};
     bool trayAdded = false;
     bool uiVisible = true;
-    std::atomic<bool> quitting{false};
+    bool quitting = false;
     nomi::UiTimerPolicy uiTimer;
     nomi::HeaderDirtyTracker headerDirty;
     nomi::SensorDirtyTracker sensorDirty;
@@ -6278,13 +6278,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             wchar_t body[160]{};
             swprintf_s(body, nomi::tr(nomi::StrId::BalloonDoorDryRunBodyFmt), deltaStr.c_str());
             showTrayWarningBalloon(*app, nomi::tr(nomi::StrId::BalloonDoorDryRunTitle), body);
-            const nomi::DeskAlertStatus alertStatus =
-                app->engine.enqueueDeskAlert(nomi::DESK_ALERT_DOOR, nomi::formatDoorWatchBannerUtf8(simEv, true));
-            if (alertStatus != nomi::DeskAlertStatus::Ok) {
-                app->engine.diagnosticsPtr()->record(nomi::DiagSeverity::Warn, L"DOOR", L"DOOR_ALERT_ENQUEUE_FAILED",
-                                                     L"dry_run=1 reason=" +
-                                                         std::wstring(nomi::deskAlertStatusReasonWide(alertStatus)));
-            }
+            app->engine.sendDeskAlert(nomi::DESK_ALERT_DOOR, nomi::formatDoorWatchBannerUtf8(simEv, true));
             break;
         }
 
@@ -6343,17 +6337,9 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             invalidateSensorPanelArea(*app);
             break;
 
-        case ID_TRAY_LAB_TEST_ALERT: {
-            const nomi::DeskAlertStatus alertStatus =
-                app->engine.enqueueDeskAlert(nomi::DESK_ALERT_SUCCESS, nomi::trUtf8(nomi::StrId::WatchAlertTestOk));
-            if (alertStatus != nomi::DeskAlertStatus::Ok) {
-                app->engine.diagnosticsPtr()->record(nomi::DiagSeverity::Warn, L"ALERT", L"DESK_ALERT_ENQUEUE_FAILED",
-                                                     L"kind=" + std::to_wstring(nomi::DESK_ALERT_SUCCESS) +
-                                                         L" reason=" +
-                                                         std::wstring(nomi::deskAlertStatusReasonWide(alertStatus)));
-            }
+        case ID_TRAY_LAB_TEST_ALERT:
+            app->engine.sendDeskAlert(nomi::DESK_ALERT_SUCCESS, nomi::trUtf8(nomi::StrId::WatchAlertTestOk));
             break;
-        }
 
         case ID_TRAY_EXIT:
             app->quitting = true;
@@ -6452,13 +6438,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     wchar_t body[160]{};
                     swprintf_s(body, nomi::tr(nomi::StrId::BalloonDoorBodyFmt), deltaStr.c_str());
                     showTrayWarningBalloon(*app, nomi::tr(nomi::StrId::BalloonDoorTitle), body);
-                    const nomi::DeskAlertStatus alertStatus =
-                        app->engine.enqueueDeskAlert(nomi::DESK_ALERT_DOOR, nomi::formatDoorWatchBannerUtf8(*ev));
-                    if (alertStatus != nomi::DeskAlertStatus::Ok) {
-                        app->engine.diagnosticsPtr()->record(
-                            nomi::DiagSeverity::Warn, L"DOOR", L"DOOR_ALERT_ENQUEUE_FAILED",
-                            L"reason=" + std::wstring(nomi::deskAlertStatusReasonWide(alertStatus)));
-                    }
+                    app->engine.sendDeskAlert(nomi::DESK_ALERT_DOOR, nomi::formatDoorWatchBannerUtf8(*ev));
                 }
             }
             delete ev;
@@ -6468,26 +6448,16 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
     case WM_APP_DESK_ALERT: {
         auto* req = reinterpret_cast<nomi::DeskAlertRequest*>(lParam);
-        nomi::DeskAlertStatus status = nomi::DeskAlertStatus::Invalid;
         if (req) {
             if (app && !app->quitting) {
-                status = app->engine.enqueueDeskAlert(req->kind, req->utf8Label);
-                if (status == nomi::DeskAlertStatus::Ok) {
-                    app->engine.diagnosticsPtr()->record(nomi::DiagSeverity::Info, L"ALERT", L"DESK_ALERT_ENQUEUED",
-                                                         L"kind=" + std::to_wstring(req->kind) + L" len=" +
-                                                             std::to_wstring(req->utf8Label.size()));
-                } else {
-                    app->engine.diagnosticsPtr()->record(
-                        nomi::DiagSeverity::Warn, L"ALERT", L"DESK_ALERT_ENQUEUE_FAILED",
-                        L"kind=" + std::to_wstring(req->kind) + L" len=" + std::to_wstring(req->utf8Label.size()) +
-                            L" reason=" + std::wstring(nomi::deskAlertStatusReasonWide(status)));
-                }
-            } else {
-                status = nomi::DeskAlertStatus::ServerUnavailable;
+                app->engine.sendDeskAlert(req->kind, req->utf8Label);
+                app->engine.diagnosticsPtr()->record(nomi::DiagSeverity::Info, L"ALERT", L"DESK_ALERT",
+                                                     L"kind=" + std::to_wstring(req->kind) + L" len=" +
+                                                         std::to_wstring(req->utf8Label.size()));
             }
             delete req;
         }
-        return static_cast<LRESULT>(status);
+        return 0;
     }
 
     case WM_APP_ROOM_CALIBRATION: {
@@ -6649,27 +6619,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow) 
             LocalFree(argv);
             nomi::DeskAlertRequest alertReq{};
             if (nomi::parseDeskAlertCliArgs(cliArgs, alertReq)) {
-                const nomi::DeskAlertSendResult res = nomi::sendDeskAlertViaPipeEx(alertReq);
-                if (!res.ok()) {
-                    const std::string errLine = nomi::formatDeskAlertCliError(res);
-                    HANDLE hErr = GetStdHandle(STD_ERROR_HANDLE);
-                    bool attachedConsole = false;
-                    if (hErr == nullptr || hErr == INVALID_HANDLE_VALUE) {
-                        attachedConsole = (AttachConsole(ATTACH_PARENT_PROCESS) != FALSE);
-                        if (attachedConsole) {
-                            hErr = GetStdHandle(STD_ERROR_HANDLE);
-                        }
-                    }
-                    if (hErr != nullptr && hErr != INVALID_HANDLE_VALUE) {
-                        DWORD written = 0;
-                        WriteFile(hErr, errLine.data(), static_cast<DWORD>(errLine.size()), &written, nullptr);
-                    }
-                    if (attachedConsole) {
-                        FreeConsole();
-                    }
-                    return 1;
-                }
-                return 0;
+                return nomi::sendDeskAlertViaPipe(alertReq) ? 0 : 1;
             }
             cliDevTelemetry = nomi::hasDevTelemetryCliFlag(cliArgs);
         }
@@ -6797,22 +6747,11 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow) 
             delete copy;
         }
     });
-    app.deskAlertServer.start([&app](const nomi::DeskAlertRequest& req) -> nomi::DeskAlertStatus {
-        if (app.quitting.load(std::memory_order_acquire)) {
-            return nomi::DeskAlertStatus::ServerUnavailable;
+    app.deskAlertServer.start([hwnd = app.hwnd](const nomi::DeskAlertRequest& req) {
+        auto* copy = new nomi::DeskAlertRequest(req);
+        if (!PostMessageW(hwnd, WM_APP_DESK_ALERT, 0, reinterpret_cast<LPARAM>(copy))) {
+            delete copy;
         }
-        const nomi::DeskAlertStatus status = app.engine.sendDeskAlertDetailed(req.kind, req.utf8Label, 800u);
-        if (status == nomi::DeskAlertStatus::Ok) {
-            app.engine.diagnosticsPtr()->record(nomi::DiagSeverity::Info, L"ALERT", L"DESK_ALERT_SENT",
-                                                L"kind=" + std::to_wstring(req.kind) + L" len=" +
-                                                    std::to_wstring(req.utf8Label.size()) + L" stage=transport_sent");
-        } else {
-            app.engine.diagnosticsPtr()->record(nomi::DiagSeverity::Warn, L"ALERT", L"DESK_ALERT_FAILED",
-                                                L"kind=" + std::to_wstring(req.kind) + L" len=" +
-                                                    std::to_wstring(req.utf8Label.size()) + L" reason=" +
-                                                    std::wstring(nomi::deskAlertStatusReasonWide(status)));
-        }
-        return status;
     });
     applyConfigToEngine(app);
     populateDeviceCombos(app, true);

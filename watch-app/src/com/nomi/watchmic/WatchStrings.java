@@ -628,28 +628,4 @@ public final class WatchStrings {
     public static String doorAlertStopButton(Lang lang) {
         return isZh(lang) ? "停止提醒" : "Stop alert";
     }
-
-    public static String doorAlertAudioSystemFallback() {
-        return doorAlertAudioSystemFallback(activeLang);
-    }
-
-    public static String doorAlertAudioSystemFallback(Lang lang) {
-        return isZh(lang) ? "系统音降级" : "System sound fallback";
-    }
-
-    public static String doorAlertAudioToneFallback() {
-        return doorAlertAudioToneFallback(activeLang);
-    }
-
-    public static String doorAlertAudioToneFallback(Lang lang) {
-        return isZh(lang) ? "系统音降级 (蜂鸣)" : "System tone fallback";
-    }
-
-    public static String doorAlertAudioSilent() {
-        return doorAlertAudioSilent(activeLang);
-    }
-
-    public static String doorAlertAudioSilent(Lang lang) {
-        return isZh(lang) ? "无声模式" : "Silent mode";
-    }
 }

@@ -14,67 +14,45 @@ import java.io.IOException;
 
 /** Owned by the alert window. All player operations and callbacks run on its main looper. */
 final class DoorAlertSound {
-    enum AudioStatus {
-        CUSTOM_AUDIO,
-        SYSTEM_FALLBACK,
-        TONE_FALLBACK,
-        SILENT
-    }
-
-    interface StatusListener {
-        void onAudioStatusChanged(AudioStatus status);
-    }
-
     private MediaPlayer player;
     private ToneGenerator beep;
-    private StatusListener statusListener;
-    private int playGen = 0;
 
     void play(Context context) {
-        play(context, null);
-    }
-
-    void play(Context context, StatusListener listener) {
         stop();
-        statusListener = listener;
-        int gen = playGen;
         try {
             File dir = context.getExternalFilesDir(null);
             if (dir != null) {
                 File file = new File(dir, "door-alert.audio");
                 if (file.isFile()) {
-                    prepare(context, file, gen);
+                    prepare(context, file);
                     return;
                 }
             }
         } catch (RuntimeException e) {
             Log.w("DoorAlert", "Custom sound unavailable: " + e);
         }
-        reportStatus(gen, AudioStatus.SYSTEM_FALLBACK);
-        prepare(context, null, gen);
+        prepare(context, null);
     }
 
-    private void prepare(Context context, File file, int gen) {
-        if (gen != playGen) return;
+    private void prepare(Context context, File file) {
         try {
             player = new MediaPlayer();
             player.setAudioAttributes(new AudioAttributes.Builder()
                     .setUsage(AudioAttributes.USAGE_MEDIA)
                     .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION).build());
             player.setOnPreparedListener(p -> {
-                if (p != player || gen != playGen) return;
+                if (p != player) return;
                 try {
                     p.start();
-                    reportStatus(gen, file != null ? AudioStatus.CUSTOM_AUDIO : AudioStatus.SYSTEM_FALLBACK);
                 } catch (RuntimeException e) {
-                    fallback(context, file, gen);
+                    fallback(context, file);
                 }
             });
             player.setOnCompletionListener(p -> {
-                if (p == player && gen == playGen) releaseResources();
+                if (p == player) stop();
             });
             player.setOnErrorListener((p, what, extra) -> {
-                if (p == player && gen == playGen) fallback(context, file, gen);
+                if (p == player) fallback(context, file);
                 return true;
             });
             if (file == null) {
@@ -86,44 +64,26 @@ final class DoorAlertSound {
             }
             player.prepareAsync();
         } catch (IOException | RuntimeException e) {
-            fallback(context, file, gen);
+            fallback(context, file);
         }
     }
 
-    private void fallback(Context context, File failedFile, int gen) {
-        releaseResources();
-        if (gen != playGen) return;
+    private void fallback(Context context, File failedFile) {
+        stop();
         if (failedFile != null) {
             Log.w("DoorAlert", "Cannot play uploaded audio, using system notification");
-            reportStatus(gen, AudioStatus.SYSTEM_FALLBACK);
-            prepare(context, null, gen);
+            prepare(context, null);
             return;
         }
         try {
             beep = new ToneGenerator(AudioManager.STREAM_MUSIC, 85);
-            if (beep.startTone(ToneGenerator.TONE_PROP_BEEP2)) {
-                reportStatus(gen, AudioStatus.TONE_FALLBACK);
-            } else {
-                Log.w("DoorAlert", "ToneGenerator failed to start tone");
-                releaseResources();
-                reportStatus(gen, AudioStatus.SILENT);
-            }
+            beep.startTone(ToneGenerator.TONE_PROP_BEEP2);
         } catch (RuntimeException e) {
             Log.w("DoorAlert", "No sound available: " + e);
-            releaseResources();
-            reportStatus(gen, AudioStatus.SILENT);
         }
     }
 
-    private void reportStatus(int gen, AudioStatus status) {
-        if (gen != playGen) return;
-        StatusListener listener = statusListener;
-        if (listener != null) {
-            listener.onAudioStatusChanged(status);
-        }
-    }
-
-    private void releaseResources() {
+    void stop() {
         if (player != null) {
             player.release();
             player = null;
@@ -132,11 +92,5 @@ final class DoorAlertSound {
             beep.release();
             beep = null;
         }
-    }
-
-    void stop() {
-        playGen++;
-        statusListener = null;
-        releaseResources();
     }
 }

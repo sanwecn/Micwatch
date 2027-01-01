@@ -11,7 +11,6 @@ import android.os.Looper;
 import android.os.SystemClock;
 import android.text.TextUtils;
 import android.view.Gravity;
-import android.view.View;
 import android.view.WindowManager;
 import android.widget.LinearLayout;
 import android.widget.TextView;
@@ -24,7 +23,6 @@ public final class DoorAlertActivity extends Activity {
     private final DoorAlertSound sound = new DoorAlertSound();
     private LinearLayout panel;
     private TextView detail;
-    private TextView audioStatusView;
     private TextView stopButton;
     private long startedAt;
 
@@ -58,10 +56,6 @@ public final class DoorAlertActivity extends Activity {
         title.setTypeface(Typeface.DEFAULT_BOLD);
         detail = addLine(centerBox, "", 15);
         detail.setPadding(0, Math.round(4 * density), 0, 0);
-
-        audioStatusView = addLine(panel, "", 11);
-        audioStatusView.setVisibility(View.GONE);
-        audioStatusView.setPadding(0, 0, 0, Math.round(6 * density));
 
         stopButton = new TextView(this);
         stopButton.setText(WatchStrings.doorAlertStopButton());
@@ -117,36 +111,17 @@ public final class DoorAlertActivity extends Activity {
         handler.removeCallbacksAndMessages(null);
         String text = (intent != null) ? intent.getStringExtra(Intent.EXTRA_TEXT) : null;
         detail.setText(text != null ? text : "");
-        audioStatusView.setText("");
-        audioStatusView.setVisibility(View.GONE);
         setStopButtonGuarded(true);
         startedAt = SystemClock.elapsedRealtime();
         handler.postDelayed(() -> setStopButtonGuarded(false), WatchPolicy.DOOR_TOUCH_GUARD_MS);
         pulse();
-        sound.play(this, this::updateAudioStatus);
+        sound.play(this);
     }
 
     private void setStopButtonGuarded(boolean guarded) {
         if (stopButton == null) return;
         stopButton.setEnabled(!guarded);
         stopButton.setAlpha(guarded ? GUARDED_BUTTON_ALPHA : 1.0f);
-    }
-
-    private void updateAudioStatus(DoorAlertSound.AudioStatus status) {
-        if (audioStatusView == null || status == null) return;
-        if (status == DoorAlertSound.AudioStatus.CUSTOM_AUDIO) {
-            audioStatusView.setText("");
-            audioStatusView.setVisibility(View.GONE);
-        } else if (status == DoorAlertSound.AudioStatus.SYSTEM_FALLBACK) {
-            audioStatusView.setText(WatchStrings.doorAlertAudioSystemFallback());
-            audioStatusView.setVisibility(View.VISIBLE);
-        } else if (status == DoorAlertSound.AudioStatus.TONE_FALLBACK) {
-            audioStatusView.setText(WatchStrings.doorAlertAudioToneFallback());
-            audioStatusView.setVisibility(View.VISIBLE);
-        } else {
-            audioStatusView.setText(WatchStrings.doorAlertAudioSilent());
-            audioStatusView.setVisibility(View.VISIBLE);
-        }
     }
 
     private void pulse() {

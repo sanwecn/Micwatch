@@ -22,10 +22,6 @@ final class WatchPolicy {
         return elapsedMs >= DOOR_TOUCH_GUARD_MS;
     }
 
-    static boolean shouldDeferFaceDeskAlert(int kind) {
-        return kind == Protocol.DESK_ALERT_DOOR;
-    }
-
     static boolean shouldAutoEnterUsb(Mode activeMode) {
         return shouldAutoEnterUsb(activeMode, false, false);
     }

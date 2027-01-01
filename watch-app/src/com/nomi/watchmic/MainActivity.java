@@ -73,8 +73,6 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
     private boolean gestureHintShown = false;
     private boolean recreatingForWindowFlag = false;
     private boolean suppressAutoUsb = false;
-    private boolean pendingDoorFaceAlert = false;
-    private String pendingDoorFaceAlertLabel = null;
 
     private Vibrator vibrator;
     private boolean hasVibrator = false;
@@ -599,15 +597,6 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
             nomiFaceView.setVisibility(View.VISIBLE);
             nomiFaceView.wakeUp();
             nomiFaceView.startAnimation();
-            if (pendingDoorFaceAlert) {
-                String deferredLabel = pendingDoorFaceAlertLabel;
-                pendingDoorFaceAlert = false;
-                pendingDoorFaceAlertLabel = null;
-                nomiFaceView.triggerDeskAlert(Protocol.DESK_ALERT_DOOR, deferredLabel);
-            }
-        } else if (activeMode == Mode.NONE) {
-            pendingDoorFaceAlert = false;
-            pendingDoorFaceAlertLabel = null;
         }
     }
 
@@ -1266,31 +1255,16 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
     public void onDeskAlert(int kind, String label) {
         runOnUiThread(() -> {
             if (isFinishing() || isDestroyed()) return;
-            boolean launchedDoorActivity = false;
             if (kind == Protocol.DESK_ALERT_SUCCESS) {
                 vibratePattern(new long[]{0, 22, 55, 38}, new int[]{0, 165, 0, 235});
             } else if (kind == Protocol.DESK_ALERT_ERROR) {
                 vibratePattern(new long[]{0, 42, 48, 42, 48, 60}, new int[]{0, 240, 0, 240, 0, 255});
             } else if (kind == Protocol.DESK_ALERT_DOOR) {
                 vibratePattern(new long[]{0, 55, 45, 55}, new int[]{0, 255, 0, 255});
-                try {
-                    startActivity(new Intent(this, DoorAlertActivity.class).putExtra(Intent.EXTRA_TEXT, label));
-                    launchedDoorActivity = true;
-                } catch (RuntimeException ignored) {
-                    launchedDoorActivity = false;
-                }
+                startActivity(new Intent(this, DoorAlertActivity.class).putExtra(Intent.EXTRA_TEXT, label));
             } else {
                 vibrateOneShot(26, 180);
             }
-            if (WatchPolicy.shouldDeferFaceDeskAlert(kind) && launchedDoorActivity) {
-                if (activeMode != Mode.NONE) {
-                    pendingDoorFaceAlert = true;
-                    pendingDoorFaceAlertLabel = label;
-                }
-                return;
-            }
-            pendingDoorFaceAlert = false;
-            pendingDoorFaceAlertLabel = null;
             if (nomiFaceView != null && activeMode != Mode.NONE) {
                 nomiFaceView.triggerDeskAlert(kind, label);
             }

@@ -178,13 +178,18 @@ public class AudioBridgeNotificationTest {
             TestSupport.assertTrue("Low-priority foreground channel must be created", sawLowChannel);
             TestSupport.assertTrue("High-priority alert channel must be created", sawHighAlertChannel);
 
-            // 2. When callback == null, TYPE_DESK_ALERT posts high-priority notification and vibrates
+            // 2. Active mic capture session continues uninterrupted when background alerts arrive
+            activateSession(service, Mode.USB);
             service.setCallback(null);
             service.notificationManager.clear();
             service.vibrator.clear();
 
             byte[] doorPayload = encodeDeskAlert(Protocol.DESK_ALERT_DOOR, "DOOR -6.5Pa");
             service.handleDeskAlertPayload(doorPayload, 0, doorPayload.length);
+            TestSupport.assertEquals("Background alert must not interrupt active mic mode",
+                    Mode.USB, service.getCurrentMode());
+            TestSupport.assertTrue("Background alert must not stop mic session",
+                    ((AtomicBoolean) TestSupport.getField(service, "running")).get());
             TestSupport.assertEquals("Background door alert should post 1 notification",
                     1, service.notificationManager.getNotifyCount());
             TestSupport.assertEquals("Background alert should use ALERT_NOTIF_ID",
@@ -201,14 +206,26 @@ public class AudioBridgeNotificationTest {
             TestSupport.assertEquals("Background door alert should trigger vibration", 1, service.vibrator.getVibrateCount());
             TestSupport.assertTrue("Door vibration should be waveform", service.vibrator.getLastEffect().isWaveform);
 
-            // Info alert uses one-shot vibration and localized title
+            // Success, Error, and Info background alerts use localized titles and matching vibration patterns
+            byte[] successPayload = encodeDeskAlert(Protocol.DESK_ALERT_SUCCESS, "Build OK");
+            service.handleDeskAlertPayload(successPayload, 0, successPayload.length);
+            TestSupport.assertEquals("Success alert title should match ZH",
+                    "任务完成", String.valueOf(service.notificationManager.getLastNotification().contentTitle));
+            TestSupport.assertTrue("Success vibration should be waveform", service.vibrator.getLastEffect().isWaveform);
+
+            byte[] errorPayload = encodeDeskAlert(Protocol.DESK_ALERT_ERROR, "Test failed");
+            service.handleDeskAlertPayload(errorPayload, 0, errorPayload.length);
+            TestSupport.assertEquals("Error alert title should match ZH",
+                    "异常提醒", String.valueOf(service.notificationManager.getLastNotification().contentTitle));
+            TestSupport.assertTrue("Error vibration should be waveform", service.vibrator.getLastEffect().isWaveform);
+
             byte[] infoPayload = encodeDeskAlert(Protocol.DESK_ALERT_INFO, "Build finished");
             service.handleDeskAlertPayload(infoPayload, 0, infoPayload.length);
             TestSupport.assertEquals("Background info alert should post notification",
-                    2, service.notificationManager.getNotifyCount());
+                    4, service.notificationManager.getNotifyCount());
             TestSupport.assertEquals("Info alert title should match ZH",
                     "桌面提醒", String.valueOf(service.notificationManager.getLastNotification().contentTitle));
-            TestSupport.assertEquals("Info alert should vibrate", 2, service.vibrator.getVibrateCount());
+            TestSupport.assertEquals("Info alert should vibrate", 4, service.vibrator.getVibrateCount());
             TestSupport.assertTrue("Info vibration should be one-shot", !service.vibrator.getLastEffect().isWaveform);
 
             // 3. When callback != null, forward to callback without posting duplicate background notification
@@ -231,6 +248,8 @@ public class AudioBridgeNotificationTest {
                     0, service.notificationManager.getNotifyCount());
             TestSupport.assertEquals("Foreground alert must not duplicate service vibration",
                     0, service.vibrator.getVibrateCount());
+            TestSupport.assertEquals("Foreground alert must not interrupt active mic mode",
+                    Mode.USB, service.getCurrentMode());
 
             // 4. When destroying == true, suppress background alert notification
             service.setCallback(null);
