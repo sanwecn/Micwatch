@@ -216,11 +216,15 @@ public class AudioBridgeService extends Service {
     private final AtomicBoolean stopPending = new AtomicBoolean(false);
     private final AtomicInteger sessionGen = new AtomicInteger(0);
     private final ExecutorService controlExecutor = Executors.newSingleThreadExecutor();
-    private final ExecutorService storageExecutor = Executors.newSingleThreadExecutor(r -> {
-        Thread t = new Thread(r, "NomiStorage");
-        t.setDaemon(true);
-        return t;
-    });
+    private final ExecutorService storageExecutor = createStorageExecutor();
+
+    ExecutorService createStorageExecutor() {
+        return Executors.newSingleThreadExecutor(r -> {
+            Thread t = new Thread(r, "NomiStorage");
+            t.setDaemon(true);
+            return t;
+        });
+    }
     private static final long NO_USB_SESSION_TOKEN = 0L;
     private volatile Thread workerThread;
     private volatile Thread usbSessionThread;
@@ -357,8 +361,10 @@ public class AudioBridgeService extends Service {
     private WifiKeyStore wifiKeyStore;
     // Immutable byte[] snapshot once published so concurrent readers never observe zeroized bytes
     private volatile byte[] wifiPsk;
+    private volatile boolean wifiPskPersisted = false;
     private volatile byte[] pendingWifiPsk;
     private volatile long pendingWifiPairingAttemptId = 0L;
+    private long allocatedWifiPairingAttemptId = 0L;
     private long latestWifiPairingAttemptId = 0L;
     private final AtomicBoolean wifiPskReady = new AtomicBoolean(true);
     private volatile CountDownLatch wifiPskLoadLatch;
@@ -677,6 +683,23 @@ public class AudioBridgeService extends Service {
         return psk != null && psk.length == Protocol.WIFI_CRYPTO_KEY_LEN;
     }
 
+    public boolean isWifiPskPersisted() {
+        byte[] psk = wifiPsk;
+        return psk != null && psk.length == Protocol.WIFI_CRYPTO_KEY_LEN && wifiPskPersisted;
+    }
+
+    /**
+     * Allocates a strictly monotonic pairing attempt ID owned by this service instance so
+     * recreated Activities/WifiPairingCoordinators never collide with prior attempts.
+     */
+    public long allocateWifiPairingAttemptId() {
+        synchronized (wifiCryptoLock) {
+            long next = Math.max(allocatedWifiPairingAttemptId, latestWifiPairingAttemptId) + 1L;
+            allocatedWifiPairingAttemptId = next;
+            return next;
+        }
+    }
+
     public String getWifiKeyIdHex() {
         byte[] psk = wifiPsk;
         return (psk != null && psk.length == Protocol.WIFI_CRYPTO_KEY_LEN)
@@ -745,6 +768,7 @@ public class AudioBridgeService extends Service {
                 if (wifiPskMutationEpoch.get() == loadEpoch) {
                     if (savedPsk != null && savedPsk.length == Protocol.WIFI_CRYPTO_KEY_LEN) {
                         wifiPsk = savedPsk;
+                        wifiPskPersisted = true;
                         pairedNow = true;
                         keyIdNow = WifiCrypto.keyFingerprint(savedPsk);
                     } else {
@@ -752,6 +776,7 @@ public class AudioBridgeService extends Service {
                             Arrays.fill(savedPsk, (byte) 0);
                         }
                         wifiPsk = null;
+                        wifiPskPersisted = false;
                         pairedNow = false;
                         keyIdNow = "";
                     }
@@ -820,6 +845,7 @@ public class AudioBridgeService extends Service {
             }
             mutationEpoch = wifiPskMutationEpoch.incrementAndGet();
             wifiPsk = copy;
+            wifiPskPersisted = false;
             pendingWifiPsk = null;
             pendingWifiPairingAttemptId = 0L;
             wifiPskReady.set(true);
@@ -835,7 +861,13 @@ public class AudioBridgeService extends Service {
                         return;
                     }
                     WifiKeyStore store = getOrCreateWifiKeyStore();
-                    if (!store.savePsk(copy)) {
+                    if (store.savePsk(copy)) {
+                        synchronized (wifiCryptoLock) {
+                            if (wifiPskMutationEpoch.get() == mutationEpoch) {
+                                wifiPskPersisted = true;
+                            }
+                        }
+                    } else {
                         Log.w(TAG, "Wi-Fi PSK active in memory but failed to persist to storage");
                     }
                 });
@@ -909,9 +941,12 @@ public class AudioBridgeService extends Service {
         final byte[] copy = Arrays.copyOf(psk, Protocol.WIFI_CRYPTO_KEY_LEN);
         final CountDownLatch latchToOpen;
         synchronized (wifiCryptoLock) {
-            if (attemptId <= latestWifiPairingAttemptId) {
+            if (attemptId <= latestWifiPairingAttemptId || attemptId < allocatedWifiPairingAttemptId) {
                 Arrays.fill(copy, (byte) 0);
                 return false;
+            }
+            if (attemptId > allocatedWifiPairingAttemptId) {
+                allocatedWifiPairingAttemptId = attemptId;
             }
             latestWifiPairingAttemptId = attemptId;
             pendingWifiPsk = copy;
@@ -937,8 +972,9 @@ public class AudioBridgeService extends Service {
 
     /**
      * Commits the active transient Wi-Fi PSK for the specified attemptId after encrypted
-     * handshake confirmation: promotes it to the confirmed key, persists to WifiKeyStore
-     * off-thread, and notifies callbacks. Returns false if attemptId does not match.
+     * handshake confirmation: promotes it to the confirmed key for the current connection and
+     * queues off-thread persistence to WifiKeyStore. Only notifies pairing-persisted callbacks
+     * once storage persistence actually succeeds. Returns false if attemptId does not match.
      */
     public boolean commitPendingWifiPsk(long attemptId) {
         if (attemptId <= 0L) {
@@ -954,36 +990,59 @@ public class AudioBridgeService extends Service {
                 return false;
             }
             wifiPsk = pendingWifiPsk;
+            wifiPskPersisted = false;
             pendingWifiPsk = null;
             pendingWifiPairingAttemptId = 0L;
             mutationEpoch = wifiPskMutationEpoch.incrementAndGet();
             pskToSave = Arrays.copyOf(wifiPsk, Protocol.WIFI_CRYPTO_KEY_LEN);
             fp = WifiCrypto.keyFingerprint(wifiPsk);
         }
+        Log.i(TAG, "Pending Wi-Fi PSK handshake confirmed for current connection; queuing persistence (attempt="
+                + attemptId + ", fp=" + fp + ")");
         if (!destroying.get() && !storageExecutor.isShutdown()) {
             try {
-                storageExecutor.execute(() -> {
-                    try {
-                        if (wifiPskMutationEpoch.get() != mutationEpoch) {
-                            return;
-                        }
-                        WifiKeyStore store = getOrCreateWifiKeyStore();
-                        if (!store.savePsk(pskToSave)) {
-                            Log.w(TAG, "Confirmed Wi-Fi PSK active in memory but failed to persist to storage");
-                        }
-                    } finally {
-                        Arrays.fill(pskToSave, (byte) 0);
-                    }
-                });
+                storageExecutor.execute(() -> persistCommittedWifiPskOnStorage(attemptId, mutationEpoch, pskToSave, fp));
             } catch (RejectedExecutionException e) {
                 Arrays.fill(pskToSave, (byte) 0);
+                Log.w(TAG, "Confirmed Wi-Fi PSK active for current connection but persistence task rejected (attempt="
+                        + attemptId + ", fp=" + fp + ")");
             }
         } else {
             Arrays.fill(pskToSave, (byte) 0);
+            Log.w(TAG, "Confirmed Wi-Fi PSK active for current connection but storage unavailable for persistence (attempt="
+                    + attemptId + ", fp=" + fp + ")");
         }
-        notifyWifiPairingChanged(true, fp);
-        Log.i(TAG, "Pending Wi-Fi PSK confirmed and persisted (attempt=" + attemptId + ", fp=" + fp + ")");
         return true;
+    }
+
+    private void persistCommittedWifiPskOnStorage(long attemptId, long mutationEpoch, byte[] pskToSave, String fp) {
+        try {
+            if (wifiPskMutationEpoch.get() != mutationEpoch) {
+                return;
+            }
+            WifiKeyStore store = getOrCreateWifiKeyStore();
+            boolean saved = store.savePsk(pskToSave);
+            if (wifiPskMutationEpoch.get() != mutationEpoch) {
+                return;
+            }
+            if (!saved) {
+                Log.w(TAG, "Confirmed Wi-Fi PSK active for current connection but failed to persist to storage (attempt="
+                        + attemptId + ", fp=" + fp + ")");
+                return;
+            }
+            synchronized (wifiCryptoLock) {
+                if (wifiPskMutationEpoch.get() != mutationEpoch) {
+                    return;
+                }
+                wifiPskPersisted = true;
+            }
+            Log.i(TAG, "Confirmed Wi-Fi PSK persisted to storage (attempt=" + attemptId + ", fp=" + fp + ")");
+            if (!destroying.get()) {
+                notifyWifiPairingChanged(true, fp);
+            }
+        } finally {
+            Arrays.fill(pskToSave, (byte) 0);
+        }
     }
 
     /**
@@ -997,6 +1056,9 @@ public class AudioBridgeService extends Service {
         synchronized (wifiCryptoLock) {
             if (attemptId > latestWifiPairingAttemptId) {
                 latestWifiPairingAttemptId = attemptId;
+            }
+            if (attemptId > allocatedWifiPairingAttemptId) {
+                allocatedWifiPairingAttemptId = attemptId;
             }
             if (pendingWifiPairingAttemptId != attemptId) {
                 return;
@@ -1023,6 +1085,7 @@ public class AudioBridgeService extends Service {
         synchronized (wifiCryptoLock) {
             clearEpoch = wifiPskMutationEpoch.incrementAndGet();
             wifiPsk = null;
+            wifiPskPersisted = false;
             pendingWifiPsk = null;
             pendingWifiPairingAttemptId = 0L;
             // Revoke the live session immediately, even when storage is busy.

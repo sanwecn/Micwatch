@@ -81,7 +81,7 @@ final class WifiPairingCoordinator {
         }
         final char[] codeCopy = Arrays.copyOf(codeDigits, codeDigits.length);
         final Mode targetMode = (desiredMode != null && desiredMode != Mode.NONE) ? desiredMode : Mode.WIFI;
-        final long attemptId = verifier.beginDeriving(targetMode);
+        final long attemptId = verifier.beginDeriving(targetMode, svc.allocateWifiPairingAttemptId());
         if (attemptId == 0L) {
             Arrays.fill(codeCopy, '\0');
             return 0L;

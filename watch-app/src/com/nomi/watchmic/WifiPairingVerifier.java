@@ -86,11 +86,15 @@ final class WifiPairingVerifier {
     }
 
     long beginDeriving(Mode desiredMode) {
-        if (state != State.IDLE) {
+        return beginDeriving(desiredMode, currentAttemptId + 1L);
+    }
+
+    long beginDeriving(Mode desiredMode, long attemptId) {
+        if (state != State.IDLE || attemptId <= 0L || attemptId <= currentAttemptId) {
             return 0L;
         }
         clearTimeoutLocked();
-        currentAttemptId++;
+        currentAttemptId = attemptId;
         targetMode = (desiredMode != null && desiredMode != Mode.NONE) ? desiredMode : Mode.WIFI;
         state = State.DERIVING;
         return currentAttemptId;
@@ -117,7 +121,6 @@ final class WifiPairingVerifier {
         clearTimeoutLocked();
         state = State.IDLE;
         targetMode = Mode.NONE;
-        currentAttemptId++;
         return true;
     }
 
@@ -129,7 +132,6 @@ final class WifiPairingVerifier {
         Mode confirmed = targetMode;
         state = State.IDLE;
         targetMode = Mode.NONE;
-        currentAttemptId++;
         return confirmed;
     }
 
@@ -140,7 +142,6 @@ final class WifiPairingVerifier {
         clearTimeoutLocked();
         state = State.IDLE;
         targetMode = Mode.NONE;
-        currentAttemptId++;
         return true;
     }
 
@@ -151,7 +152,6 @@ final class WifiPairingVerifier {
         clearTimeoutLocked();
         state = State.IDLE;
         targetMode = Mode.NONE;
-        currentAttemptId++;
         return true;
     }
 
@@ -166,7 +166,6 @@ final class WifiPairingVerifier {
         clearTimeoutLocked();
         state = State.IDLE;
         targetMode = Mode.NONE;
-        currentAttemptId++;
         return new CancelResult(canceledId, wasVerifying);
     }
 
@@ -186,7 +185,6 @@ final class WifiPairingVerifier {
         pendingTimeoutTask = null;
         state = State.IDLE;
         targetMode = Mode.NONE;
-        currentAttemptId++;
         if (timeoutListener != null) {
             timeoutListener.onVerificationTimedOut(expectedAttemptId);
         }

@@ -14,11 +14,13 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.Deque;
 import java.util.List;
+import java.util.concurrent.AbstractExecutorService;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -43,6 +45,8 @@ public class WifiPairingTest {
         testServiceAndCoordinatorStaleCallbacksIgnored();
         testServiceAndCoordinatorCommitFailurePreservesOriginalPairing();
         testServiceAndCoordinatorEndToEndHandshakeSuccess();
+        testServiceSharedAttemptIdAcrossRecreatedCoordinator();
+        testCommitPendingWifiPskPersistenceLifecycleAndFailures();
         testNonDestructiveWifiRepairCancelInvalidAndRestoreMode();
         testCancelInFlightWifiRepairPreservesFingerprintPersistenceAndReconnect();
         System.out.println("WifiPairingTest: all " + TestSupport.passedCount() + " assertions passed.");
@@ -742,6 +746,253 @@ public class WifiPairingTest {
         } finally {
             service.stopBridge();
             service.onDestroy();
+        }
+    }
+
+    private static void testServiceSharedAttemptIdAcrossRecreatedCoordinator() throws Exception {
+        PairingHarness h1 = new PairingHarness(true);
+        try {
+            // 1. Coordinator 1 submits and cancels multiple attempts while AudioBridgeService stays alive.
+            long id1 = h1.coordinator.submitCode("111111".toCharArray(), Mode.WIFI);
+            TestSupport.assertTrue("coord1 attempt 1 allocated", id1 > 0L);
+            Runnable lateDeriveTask1 = h1.deriveQueue.removeFirst();
+            h1.coordinator.cancel(true);
+
+            long id2 = h1.coordinator.submitCode("222222".toCharArray(), Mode.WIFI);
+            TestSupport.assertTrue("coord1 attempt 2 > attempt 1", id2 > id1);
+            h1.drainDeriveAndUi();
+            TestSupport.assertEquals("coord1 verifying attempt 2", WifiPairingVerifier.State.VERIFYING, h1.coordinator.getState());
+            h1.coordinator.cancel(true);
+
+            long id3 = h1.coordinator.submitCode("333333".toCharArray(), Mode.WIFI_MIC);
+            TestSupport.assertTrue("coord1 attempt 3 > attempt 2", id3 > id2);
+            h1.drainDeriveAndUi();
+            TestSupport.assertEquals("coord1 verifying attempt 3", WifiPairingVerifier.State.VERIFYING, h1.coordinator.getState());
+            h1.coordinator.cancel(true);
+            TestSupport.assertTrue("no pending PSK after coord1 cancels", !h1.service.hasPendingWifiPsk());
+
+            // 2. Simulate MainActivity recreation: bind a brand-new Coordinator 2 to the SAME running service.
+            final AtomicReference<Mode> confirmedMode2 = new AtomicReference<>(Mode.NONE);
+            final List<String> errors2 = new ArrayList<>();
+            final Deque<Runnable> deriveQueue2 = new ArrayDeque<>();
+            final Deque<Runnable> uiQueue2 = new ArrayDeque<>();
+            WifiPairingCoordinator coordinator2 = new WifiPairingCoordinator(
+                    deriveQueue2::addLast,
+                    uiQueue2::addLast,
+                    new WifiPairingVerifier.Scheduler() {
+                        @Override public void cancel(Runnable task) {}
+                        @Override public void postDelayed(Runnable task, long delayMs) {}
+                    },
+                    new WifiPairingCoordinator.Host() {
+                        @Override public boolean isUiAlive() { return true; }
+                        @Override public boolean isPairingViewVisible() { return true; }
+                        @Override public AudioBridgeService getBridgeService() { return h1.service; }
+                        @Override public void onShowBusy() {}
+                        @Override public void onShowVerifying() {}
+                        @Override public void onShowError(String errorMessage, boolean vibrate) { errors2.add(errorMessage); }
+                        @Override public void onPairingConfirmed(Mode mode) { confirmedMode2.set(mode); }
+                    });
+            h1.service.setCallback(new ServiceTestSupport.BridgeCallbackAdapter() {
+                @Override
+                public void onWifiPairingHandshakeConfirmed(long attemptId) {
+                    coordinator2.onWifiPairingHandshakeConfirmed(attemptId);
+                }
+
+                @Override
+                public void onWifiPairingKeyMismatch(long attemptId) {
+                    coordinator2.onWifiPairingKeyMismatch(attemptId);
+                }
+            });
+
+            // 3. Coordinator 2's VERY FIRST submission must receive a strictly newer attemptId and succeed immediately.
+            long id4 = coordinator2.submitCode("444444".toCharArray(), Mode.WIFI_MIC);
+            TestSupport.assertTrue("coord2 first attemptId strictly exceeds coord1's latest", id4 > id3);
+            while (!deriveQueue2.isEmpty() || !uiQueue2.isEmpty()) {
+                if (!deriveQueue2.isEmpty()) deriveQueue2.removeFirst().run();
+                if (!uiQueue2.isEmpty()) uiQueue2.removeFirst().run();
+            }
+            TestSupport.assertEquals("coord2 enters VERIFYING on first try",
+                    WifiPairingVerifier.State.VERIFYING, coordinator2.getState());
+            TestSupport.assertEquals("service holds coord2's pending attemptId",
+                    id4, h1.service.getPendingWifiPairingAttemptId());
+            TestSupport.assertEquals("coord2 has no errors", 0, errors2.size());
+
+            // 4. Late derivation task and late callbacks from Coordinator 1 must be ignored.
+            lateDeriveTask1.run();
+            h1.drainUi();
+            TestSupport.assertTrue("late handshake confirmation for coord1 attempt 3 rejected by coord2",
+                    !coordinator2.onWifiPairingHandshakeConfirmed(id3));
+            TestSupport.assertTrue("late key mismatch for coord1 attempt 2 rejected by coord2",
+                    !coordinator2.onWifiPairingKeyMismatch(id2));
+            TestSupport.assertEquals("coord2 still VERIFYING after late coord1 events",
+                    WifiPairingVerifier.State.VERIFYING, coordinator2.getState());
+            TestSupport.assertEquals("service still holds coord2 attemptId after late coord1 events",
+                    id4, h1.service.getPendingWifiPairingAttemptId());
+            TestSupport.assertEquals("coord2 not falsely confirmed by late coord1 callback",
+                    Mode.NONE, confirmedMode2.get());
+
+            // 5. Handshake confirmation for Coordinator 2's first attempt commits and persists cleanly.
+            byte[] expectedPsk4 = WifiCrypto.derivePskFromPairingCode("444444");
+            String expectedFp4 = WifiCrypto.keyFingerprint(expectedPsk4);
+            TestSupport.assertTrue("coord2 first attempt commits on handshake confirmation",
+                    coordinator2.onWifiPairingHandshakeConfirmed(id4));
+            TestSupport.assertTrue("storage idle after coord2 commit", h1.service.awaitStorageIdleForTest(2000L));
+            TestSupport.assertEquals("coord2 entered confirmed WIFI_MIC mode", Mode.WIFI_MIC, confirmedMode2.get());
+            TestSupport.assertTrue("service is paired after coord2 commit", h1.service.isWifiPaired());
+            TestSupport.assertTrue("service PSK is persisted after coord2 commit", h1.service.isWifiPskPersisted());
+            TestSupport.assertEquals("service fingerprint matches coord2 key", expectedFp4, h1.service.getWifiKeyIdHex());
+            TestSupport.assertTrue("persisted key matches coord2 key", Arrays.equals(expectedPsk4, h1.lastSavedPsk.get()));
+            Arrays.fill(expectedPsk4, (byte) 0);
+        } finally {
+            h1.close();
+        }
+    }
+
+    private static void testCommitPendingWifiPskPersistenceLifecycleAndFailures() throws Exception {
+        // Subtest A: onWifiPairingChanged and isWifiPskPersisted() must wait until savePsk() actually succeeds.
+        final CountDownLatch saveEntered = new CountDownLatch(1);
+        final CountDownLatch releaseSave = new CountDownLatch(1);
+        final AtomicInteger saveCallsA = new AtomicInteger(0);
+        final AtomicInteger cbCallsA = new AtomicInteger(0);
+        final AtomicReference<String> cbKeyIdA = new AtomicReference<>("");
+        AudioBridgeService serviceA = new AudioBridgeService() {
+            @Override
+            WifiKeyStore createWifiKeyStore() {
+                return new WifiKeyStore(this) {
+                    @Override public byte[] loadPsk() { return null; }
+                    @Override
+                    public boolean savePsk(byte[] psk) {
+                        saveCallsA.incrementAndGet();
+                        saveEntered.countDown();
+                        try {
+                            releaseSave.await(5, TimeUnit.SECONDS);
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                            return false;
+                        }
+                        return true;
+                    }
+                    @Override public void clearPsk() {}
+                };
+            }
+        };
+        ServiceTestSupport.wireServiceHandles(serviceA);
+        serviceA.setCallback(new ServiceTestSupport.BridgeCallbackAdapter() {
+            @Override
+            public void onWifiPairingChanged(boolean paired, String keyIdHex) {
+                cbCallsA.incrementAndGet();
+                cbKeyIdA.set(keyIdHex);
+            }
+        });
+        try {
+            long idA = serviceA.allocateWifiPairingAttemptId();
+            TestSupport.assertTrue("pending code loaded for deferred persistence test",
+                    serviceA.setPendingWifiPairingCode(idA, "515151"));
+            TestSupport.assertTrue("commitPendingWifiPsk confirms current connection",
+                    serviceA.commitPendingWifiPsk(idA));
+            TestSupport.assertTrue("storage thread entered savePsk", saveEntered.await(3, TimeUnit.SECONDS));
+            TestSupport.assertTrue("current connection is confirmed before savePsk finishes", serviceA.isWifiPaired());
+            TestSupport.assertTrue("isWifiPskPersisted stays false before savePsk finishes", !serviceA.isWifiPskPersisted());
+            TestSupport.assertEquals("onWifiPairingChanged must NOT fire before savePsk succeeds", 0, cbCallsA.get());
+
+            releaseSave.countDown();
+            TestSupport.assertTrue("storage idle after savePsk completes", serviceA.awaitStorageIdleForTest(2000L));
+            TestSupport.assertEquals("savePsk called once", 1, saveCallsA.get());
+            TestSupport.assertTrue("isWifiPskPersisted becomes true after savePsk succeeds", serviceA.isWifiPskPersisted());
+            TestSupport.assertEquals("onWifiPairingChanged fires once after savePsk succeeds", 1, cbCallsA.get());
+            TestSupport.assertEquals("callback fingerprint matches confirmed key", serviceA.getWifiKeyIdHex(), cbKeyIdA.get());
+        } finally {
+            releaseSave.countDown();
+            serviceA.onDestroy();
+        }
+
+        // Subtest B: storageExecutor rejects persistence task -> current connection confirmed, NOT reported persisted.
+        final AtomicInteger saveCallsB = new AtomicInteger(0);
+        final AtomicInteger cbCallsB = new AtomicInteger(0);
+        AudioBridgeService serviceB = new AudioBridgeService() {
+            @Override
+            ExecutorService createStorageExecutor() {
+                return new AbstractExecutorService() {
+                    private volatile boolean shutdown = false;
+                    @Override public void shutdown() { shutdown = true; }
+                    @Override public List<Runnable> shutdownNow() { shutdown = true; return Collections.emptyList(); }
+                    @Override public boolean isShutdown() { return shutdown; }
+                    @Override public boolean isTerminated() { return shutdown; }
+                    @Override public boolean awaitTermination(long timeout, TimeUnit unit) { return true; }
+                    @Override public void execute(Runnable command) {
+                        throw new RejectedExecutionException("simulated storage rejection");
+                    }
+                };
+            }
+
+            @Override
+            WifiKeyStore createWifiKeyStore() {
+                return new WifiKeyStore(this) {
+                    @Override public byte[] loadPsk() { return null; }
+                    @Override public boolean savePsk(byte[] psk) { saveCallsB.incrementAndGet(); return true; }
+                    @Override public void clearPsk() {}
+                };
+            }
+        };
+        ServiceTestSupport.wireServiceHandles(serviceB);
+        serviceB.setCallback(new ServiceTestSupport.BridgeCallbackAdapter() {
+            @Override
+            public void onWifiPairingChanged(boolean paired, String keyIdHex) {
+                cbCallsB.incrementAndGet();
+            }
+        });
+        try {
+            long idB = serviceB.allocateWifiPairingAttemptId();
+            TestSupport.assertTrue("pending code loaded for rejection test",
+                    serviceB.setPendingWifiPairingCode(idB, "626262"));
+            TestSupport.assertTrue("commitPendingWifiPsk confirms current connection even if storage rejects",
+                    serviceB.commitPendingWifiPsk(idB));
+            TestSupport.assertTrue("current connection remains confirmed in memory on rejection", serviceB.isWifiPaired());
+            TestSupport.assertTrue("pending PSK cleared after confirm on rejection", !serviceB.hasPendingWifiPsk());
+            TestSupport.assertTrue("isWifiPskPersisted stays false when storage rejects", !serviceB.isWifiPskPersisted());
+            TestSupport.assertEquals("savePsk not called when storage rejects", 0, saveCallsB.get());
+            TestSupport.assertEquals("onWifiPairingChanged NOT fired when storage rejects", 0, cbCallsB.get());
+        } finally {
+            serviceB.onDestroy();
+        }
+
+        // Subtest C: WifiKeyStore.savePsk returns false -> current connection confirmed, NOT reported persisted.
+        final AtomicInteger saveCallsC = new AtomicInteger(0);
+        final AtomicInteger cbCallsC = new AtomicInteger(0);
+        AudioBridgeService serviceC = new AudioBridgeService() {
+            @Override
+            WifiKeyStore createWifiKeyStore() {
+                return new WifiKeyStore(this) {
+                    @Override public byte[] loadPsk() { return null; }
+                    @Override
+                    public boolean savePsk(byte[] psk) {
+                        saveCallsC.incrementAndGet();
+                        return false;
+                    }
+                    @Override public void clearPsk() {}
+                };
+            }
+        };
+        ServiceTestSupport.wireServiceHandles(serviceC);
+        serviceC.setCallback(new ServiceTestSupport.BridgeCallbackAdapter() {
+            @Override
+            public void onWifiPairingChanged(boolean paired, String keyIdHex) {
+                cbCallsC.incrementAndGet();
+            }
+        });
+        try {
+            long idC = serviceC.allocateWifiPairingAttemptId();
+            TestSupport.assertTrue("pending code loaded for save failure test",
+                    serviceC.setPendingWifiPairingCode(idC, "737373"));
+            TestSupport.assertTrue("commitPendingWifiPsk confirms current connection before storage write",
+                    serviceC.commitPendingWifiPsk(idC));
+            TestSupport.assertTrue("storage idle after failed savePsk", serviceC.awaitStorageIdleForTest(2000L));
+            TestSupport.assertEquals("savePsk attempted once", 1, saveCallsC.get());
+            TestSupport.assertTrue("current connection remains confirmed in memory on savePsk=false", serviceC.isWifiPaired());
+            TestSupport.assertTrue("isWifiPskPersisted stays false when savePsk returns false", !serviceC.isWifiPskPersisted());
+            TestSupport.assertEquals("onWifiPairingChanged NOT fired when savePsk returns false", 0, cbCallsC.get());
+        } finally {
+            serviceC.onDestroy();
         }
     }
 
