@@ -660,11 +660,17 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
         boolean muted = bridgeService != null && bridgeService.isMuted();
         String localIp = bridgeService != null ? bridgeService.getLocalWifiIp() : "";
         boolean duplexActive = bridgeService != null && bridgeService.isWifiDuplexActive();
-        showActiveFaceUi(mode, connected, muted, localIp, duplexActive);
+        boolean echoSuppressed = bridgeService != null && bridgeService.isEchoSuppressed();
+        showActiveFaceUi(mode, connected, muted, localIp, duplexActive, echoSuppressed);
     }
 
     private void showActiveFaceUi(Mode mode, boolean connected, boolean muted,
                                   String localIp, boolean duplexActive) {
+        showActiveFaceUi(mode, connected, muted, localIp, duplexActive, false);
+    }
+
+    private void showActiveFaceUi(Mode mode, boolean connected, boolean muted,
+                                  String localIp, boolean duplexActive, boolean echoSuppressed) {
         hideRecoveryOverlay();
         hideWifiPairingUi();
         if (modePickerView != null) {
@@ -677,6 +683,7 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
             nomiFaceView.setMuted(muted);
             nomiFaceView.setLocalIp(localIp);
             nomiFaceView.setWifiDuplexActive(duplexActive);
+            nomiFaceView.setEchoSuppressed(echoSuppressed);
             nomiFaceView.setVisibility(View.VISIBLE);
             nomiFaceView.startAnimation();
         }
@@ -1224,6 +1231,15 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
         runOnUiThread(() -> {
             if (nomiFaceView != null) {
                 nomiFaceView.setWifiDuplexActive(duplexActive);
+            }
+        });
+    }
+
+    @Override
+    public void onEchoSuppressedChanged(boolean suppressed) {
+        runOnUiThread(() -> {
+            if (nomiFaceView != null) {
+                nomiFaceView.setEchoSuppressed(suppressed);
             }
         });
     }

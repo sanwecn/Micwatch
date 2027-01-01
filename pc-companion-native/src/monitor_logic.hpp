@@ -225,9 +225,30 @@ inline bool shouldSendWifiFallbackKeepalive(bool wifiConnected, uint64_t nowMs, 
     return wifiConnected && isWifiDownlinkKeepaliveDue(nowMs, lastDownlinkSentMs, intervalMs);
 }
 
+constexpr uint64_t kEchoInterlockWindowMs = 420ULL;
+constexpr uint64_t kEchoBlockedHoldMs = 360ULL;
+
 inline bool shouldBlockEchoInterlock(bool wantDuplex, bool localMonitorEnabled, bool echoInterlockEnabled,
                                      bool recentDownlinkActive) {
     return wantDuplex && !localMonitorEnabled && echoInterlockEnabled && recentDownlinkActive;
+}
+
+inline bool resolveEchoBlockedWithHold(bool duplexConnected, bool paused, bool echoInterlockEnabled,
+                                       bool localMonitorEnabled, bool echoBlockedActive, uint64_t lastDownlinkActiveMs,
+                                       uint64_t lastEchoBlockedMs, uint64_t nowMs,
+                                       uint64_t interlockWindowMs = kEchoInterlockWindowMs,
+                                       uint64_t holdMs = kEchoBlockedHoldMs) noexcept {
+    if (!duplexConnected || paused || !echoInterlockEnabled || localMonitorEnabled) {
+        return false;
+    }
+    if (lastEchoBlockedMs == 0ULL) {
+        return false;
+    }
+    if (echoBlockedActive && lastDownlinkActiveMs > 0ULL && nowMs >= lastDownlinkActiveMs &&
+        (nowMs - lastDownlinkActiveMs) < interlockWindowMs) {
+        return true;
+    }
+    return nowMs >= lastEchoBlockedMs && (nowMs - lastEchoBlockedMs) < holdMs;
 }
 
 inline uint8_t buildWifiControlFlags(bool muted, bool duplexDesired) {

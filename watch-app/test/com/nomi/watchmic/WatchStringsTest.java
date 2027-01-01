@@ -156,6 +156,7 @@ public class WatchStringsTest {
                 WatchStrings.gestureHintGain(en),
                 WatchStrings.muteBanner(true, en),
                 WatchStrings.muteBanner(false, en),
+                WatchStrings.echoSuppressedLabel(en),
                 WatchStrings.longPressExit(en),
                 WatchStrings.crownVolumeHud(75, en),
                 WatchStrings.crownGainHud(24, en),

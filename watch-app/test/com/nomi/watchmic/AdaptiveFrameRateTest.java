@@ -29,6 +29,7 @@ public class AdaptiveFrameRateTest {
         testFpsReductionPercentages();
         testCachedWaitingLabelsZeroAllocation();
         testDeskAlertLifetime();
+        testEchoSuppressedPriorityAndRender();
         testRenderThreadPauseAndResumeLifecycle();
         System.out.println("AdaptiveFrameRateTest: all " + TestSupport.passedCount() + " assertions passed.");
     }
@@ -319,5 +320,59 @@ public class AdaptiveFrameRateTest {
             TestSupport.assertTrue("Alert expression must expire",
                     (Integer) TestSupport.getField(view, "activeExpr") == NomiFaceView.EXPR_NONE);
         }
+    }
+
+    private static void testEchoSuppressedPriorityAndRender() {
+        // Priority: Disconnected > Manual Mute > Echo-Guard Auto-Mute > Normal Pickup
+        TestSupport.assertTrue("disconnected overrides echoSuppressed",
+                !NomiFaceView.isEffectiveEchoSuppressed(false, false, true));
+        TestSupport.assertTrue("manual mute overrides echoSuppressed",
+                !NomiFaceView.isEffectiveEchoSuppressed(true, true, true));
+        TestSupport.assertTrue("connected + unmuted + echoSuppressed is effective",
+                NomiFaceView.isEffectiveEchoSuppressed(true, false, true));
+        TestSupport.assertTrue("echoSuppressed=false is not effective",
+                !NomiFaceView.isEffectiveEchoSuppressed(true, false, false));
+
+        // echoBlend transition runs at active 45 FPS (22ms)
+        long now = 10_000L;
+        TestSupport.assertEquals("echoBlend transition runs at 22ms", 22L,
+                NomiFaceView.computeTargetFrameIntervalMs(
+                        Skin.NOMI, 0f, 0f, 1.0f, 0f, 0f, 0.5f, 0f,
+                        false, false, false, false, now, 0L, 0L));
+
+        // NomiFaceView state transitions and zero-crash render in both NOMI and BLOUB_CLOUD skins
+        NomiFaceView view = new NomiFaceView(new Context());
+        view.setMode(Mode.WIFI);
+        view.setConnected(true);
+        view.setWifiDuplexActive(true);
+        view.setEchoSuppressed(true);
+        TestSupport.assertTrue("isEchoSuppressed reflects setter", view.isEchoSuppressed());
+        view.updateAudioLevel(0.65f);
+
+        long t = System.nanoTime() / 1_000_000L;
+        TestSupport.setField(view, "lastFrameMs", t);
+        for (int i = 1; i <= 20; i++) {
+            view.stepAnimationAt(t + i * 25L);
+        }
+        float echoBlendOn = (Float) TestSupport.getField(view, "echoBlend");
+        float audioBlendOn = (Float) TestSupport.getField(view, "audioBlend");
+        TestSupport.assertTrue("echoBlend rises when echoSuppressed is active", echoBlendOn > 0.7f);
+        TestSupport.assertTrue("normal pickup audioBlend suppressed during echo guard", audioBlendOn < 0.25f);
+
+        Canvas canvas = new Canvas();
+        view.setSkin(Skin.NOMI);
+        view.renderFrame(canvas, 368, 448);
+        view.setSkin(Skin.BLOUB_CLOUD);
+        view.renderFrame(canvas, 368, 448);
+
+        // Manual mute during echo suppression dominates and drops echoBlend toward 0
+        view.setMuted(true);
+        for (int i = 21; i <= 60; i++) {
+            view.stepAnimationAt(t + i * 25L);
+        }
+        float echoBlendMuted = (Float) TestSupport.getField(view, "echoBlend");
+        float muteBlendMuted = (Float) TestSupport.getField(view, "muteBlend");
+        TestSupport.assertTrue("muteBlend rises on manual mute", muteBlendMuted > 0.8f);
+        TestSupport.assertTrue("echoBlend clears under manual mute", echoBlendMuted < 0.1f);
     }
 }

@@ -579,6 +579,29 @@ void testWifiDuplexFallbackKeepalivesWhenLoopbackFails() {
     std::printf("[PASS] Wi-Fi duplex fallback keepalives stay active when WASAPI loopback fails or stalls\n");
 }
 
+void testEchoBlockedDebounceHoldAndImmediateClear() {
+    // 1. Active downlink within interlock window -> true
+    assert(nomi::resolveEchoBlockedWithHold(true, false, true, false, true, 1000ULL, 1000ULL, 1100ULL));
+    assert(nomi::resolveEchoBlockedWithHold(true, false, true, false, true, 1000ULL, 1000ULL, 1419ULL));
+
+    // 2. Interlock ended (echoBlockedActive=false), within 360ms debounce hold -> stays true to avoid flicker
+    assert(nomi::resolveEchoBlockedWithHold(true, false, true, false, false, 1000ULL, 1300ULL, 1500ULL));
+    assert(nomi::resolveEchoBlockedWithHold(true, false, true, false, false, 1000ULL, 1300ULL, 1659ULL));
+
+    // 3. Past 360ms hold window -> cleanly clears to false
+    assert(!nomi::resolveEchoBlockedWithHold(true, false, true, false, false, 1000ULL, 1300ULL, 1660ULL));
+    assert(!nomi::resolveEchoBlockedWithHold(true, false, true, false, true, 1000ULL, 1000ULL, 1420ULL));
+
+    // 4. Immediate clear on disconnect, pause, non-duplex, echoInterlock=false, localMonitor=true, or zero timestamp
+    assert(!nomi::resolveEchoBlockedWithHold(false, false, true, false, true, 1000ULL, 1000ULL, 1050ULL));
+    assert(!nomi::resolveEchoBlockedWithHold(true, true, true, false, true, 1000ULL, 1000ULL, 1050ULL));
+    assert(!nomi::resolveEchoBlockedWithHold(true, false, false, false, true, 1000ULL, 1000ULL, 1050ULL));
+    assert(!nomi::resolveEchoBlockedWithHold(true, false, true, true, true, 1000ULL, 1000ULL, 1050ULL));
+    assert(!nomi::resolveEchoBlockedWithHold(true, false, true, false, true, 1000ULL, 0ULL, 1050ULL));
+
+    std::printf("[PASS] echoBlocked debounce hold and immediate clear conditions\n");
+}
+
 } // namespace
 
 int main() {
@@ -588,6 +611,7 @@ int main() {
     testMicPeakDbfsAndClipDetection();
     testMonitorGainScalingWithoutAlteringPrimaryRing();
     testWifiDuplexFallbackKeepalivesWhenLoopbackFails();
+    testEchoBlockedDebounceHoldAndImmediateClear();
     std::printf("ALL LOCAL MONITOR TESTS PASSED\n");
     return 0;
 }

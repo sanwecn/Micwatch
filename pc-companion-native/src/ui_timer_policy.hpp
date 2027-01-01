@@ -113,8 +113,8 @@ private:
 constexpr int kRingBrightStep = 8;
 
 inline int computeRingBright(bool connected, bool muted, float smoothMic, float smoothSpk, float animPhase,
-                             bool highContrast = false) noexcept {
-    if (highContrast || (connected && muted)) {
+                             bool highContrast = false, bool echoBlocked = false) noexcept {
+    if (highContrast || (connected && (muted || echoBlocked))) {
         return 0;
     }
     const float breath = 0.5f + 0.5f * std::sin(animPhase * 2.2f);
@@ -267,6 +267,7 @@ struct HeaderVisualKey {
     int spkBarPx = 0;
     bool connected = false;
     bool muted = false;
+    bool echoBlocked = false;
     bool validationHintActive = false;
     bool highContrast = false;
     uint64_t statusRevision = 0;
@@ -278,16 +279,22 @@ inline HeaderVisualKey computeHeaderVisualKey(bool connected, bool muted, float 
                                               float animPhase, int trackWidthPx, bool showSpeakerMeter,
                                               bool validationHintActive, uint64_t statusRevision,
                                               float micMeterFrac = -1.0f, float micPeakFrac = 0.0f,
-                                              bool micClipActive = false, bool highContrast = false) noexcept {
+                                              bool micClipActive = false, bool highContrast = false,
+                                              bool echoBlocked = false) noexcept {
     HeaderVisualKey key;
-    key.ringBright = computeRingBright(connected, muted, smoothMic, smoothSpk, animPhase, highContrast);
+    const bool effectiveMuted = connected && muted;
+    const bool effectiveEchoBlocked = connected && !muted && echoBlocked;
+    key.ringBright =
+        computeRingBright(connected, muted, smoothMic, smoothSpk, animPhase, highContrast, effectiveEchoBlocked);
     const float effectiveMicFrac = (micMeterFrac >= 0.0f) ? micMeterFrac : smoothMic;
-    key.micBarPx = quantizeMeterWidthPx(effectiveMicFrac, trackWidthPx);
-    key.micPeakPx = (connected && !muted) ? quantizeMeterWidthPx(micPeakFrac, trackWidthPx) : 0;
-    key.micClipActive = connected && !muted && micClipActive;
+    const bool micActive = connected && !muted && !echoBlocked;
+    key.micBarPx = micActive ? quantizeMeterWidthPx(effectiveMicFrac, trackWidthPx) : 0;
+    key.micPeakPx = micActive ? quantizeMeterWidthPx(micPeakFrac, trackWidthPx) : 0;
+    key.micClipActive = micActive && micClipActive;
     key.spkBarPx = showSpeakerMeter ? quantizeMeterWidthPx(smoothSpk, trackWidthPx) : 0;
     key.connected = connected;
-    key.muted = connected && muted;
+    key.muted = effectiveMuted;
+    key.echoBlocked = effectiveEchoBlocked;
     key.validationHintActive = validationHintActive;
     key.highContrast = highContrast;
     key.statusRevision = statusRevision;
@@ -298,6 +305,7 @@ inline bool hasHeaderStatusChanged(const EngineStatus& prev, const EngineStatus&
     if (prev.connected != next.connected) return true;
     if (prev.paused != next.paused) return true;
     if (prev.muted != next.muted) return true;
+    if (prev.echoBlocked != next.echoBlocked) return true;
     if (prev.duplexActive != next.duplexActive) return true;
     if (prev.battery != next.battery) return true;
     if (prev.dropouts != next.dropouts) return true;
@@ -329,7 +337,7 @@ public:
         }
         if (next.micBarPx == last_.micBarPx && next.micPeakPx == last_.micPeakPx &&
             next.micClipActive == last_.micClipActive && next.spkBarPx == last_.spkBarPx &&
-            next.connected == last_.connected && next.muted == last_.muted &&
+            next.connected == last_.connected && next.muted == last_.muted && next.echoBlocked == last_.echoBlocked &&
             next.validationHintActive == last_.validationHintActive && next.highContrast == last_.highContrast &&
             next.statusRevision == last_.statusRevision) {
             return HeaderDirtyRegion::HaloOnly;

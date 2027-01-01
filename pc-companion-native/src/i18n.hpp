@@ -95,6 +95,7 @@ enum class StrId : size_t {
     StatusWifiUnpaired,
     StatusWaitingPairing,
     StatusMutedBadge,
+    StatusEchoBlockedBadge,
 
     // Setup logic / disconnected detail
     OutputPausedPlaceholder,
@@ -458,6 +459,7 @@ inline constexpr StrEntry kStrTable[static_cast<size_t>(StrId::Count)] = {
     {L"Wi-Fi Unpaired", L"Wi-Fi 未配对"},
     {L"Waiting to Pair", L"等待手表配对"},
     {L"  [Muted]", L"  [已静音]"},
+    {L"  [Echo Guard]", L"  [防回声静音]"},
 
     // Setup logic / disconnected detail
     {L"(VB-Cable not installed; output safely paused)", L"(未安装 VB-Cable，输出已安全暂停)"},
