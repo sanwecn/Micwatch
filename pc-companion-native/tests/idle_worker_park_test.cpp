@@ -947,6 +947,284 @@ void testRenderLoopParkingAndConcurrentPushRace() {
         "[PASS] WASAPI render idle parking, MMCSS scoping, empty-device INFINITE wait, and push-vs-park race\n");
 }
 
+// ---------------------------------------------------------------------------
+// 8. WASAPI local monitor thread idle parking, narrowed MMCSS scope,
+//    silent-buffer fast path, parked default-device suppression wake,
+//    and concurrent push-vs-park race test
+// ---------------------------------------------------------------------------
+void testMonitorLoopIdleParkingAndConcurrentPushRace() {
+    constexpr uint64_t kTestGraceMs = 80ULL;
+    const std::wstring kSpeaker = L"{0.0.0.00000000}.{speaker}";
+    const std::wstring kHeadphones = L"{0.0.0.00000000}.{headphones}";
+
+    nomi::AudioRingBuffer monitorRing;
+    nomi::DriftResampler resampler;
+
+    std::atomic<bool> monitorRunning{true};
+    std::atomic<bool> monitorActive{false};
+    std::atomic<bool> monitorReopen{false};
+    std::atomic<bool> monitorSuppressed{false};
+    std::atomic<bool> monitorPlaying{false};
+    std::atomic<bool> mmcssActive{false};
+    std::atomic<int> mmcssAcquireCount{0};
+    std::atomic<int> mmcssRevertCount{0};
+    std::atomic<int> streamOpenCount{0};
+    std::atomic<int> streamCloseCount{0};
+    std::atomic<int> parkWaitCount{0};
+    std::atomic<int> suppressedWaitCount{0};
+    std::atomic<int> silentReleaseCount{0};
+    std::atomic<uint64_t> activePullCount{0};
+
+    std::mutex cfgMtx;
+    std::wstring outputDeviceId = kSpeaker;
+    std::wstring monitorDeviceId = L""; // default render device
+    std::wstring defaultRenderId = kHeadphones;
+
+    std::mutex wakeMtx;
+    std::condition_variable wakeCv;
+    bool wakeSignaled = false;
+
+    auto signalMonitorWake = [&]() {
+        {
+            std::lock_guard<std::mutex> lk(wakeMtx);
+            wakeSignaled = true;
+        }
+        wakeCv.notify_all();
+    };
+
+    auto waitMonitorWake = [&](uint32_t waitMs) {
+        std::unique_lock<std::mutex> lk(wakeMtx);
+        if (waitMs == nomi::kInfiniteWaitMs) {
+            wakeCv.wait(lk, [&]() { return wakeSignaled; });
+        } else {
+            wakeCv.wait_for(lk, std::chrono::milliseconds(waitMs), [&]() { return wakeSignaled; });
+        }
+        wakeSignaled = false;
+    };
+
+    auto pushMonitorAudio = [&](size_t count, float sampleVal) {
+        std::vector<float> buf(count, sampleVal);
+        bool teeToMonitor =
+            monitorRunning.load(std::memory_order_acquire) && !monitorSuppressed.load(std::memory_order_acquire);
+        if (teeToMonitor) {
+            monitorRing.push(buf.data(), buf.size(), 8192u);
+            if (monitorRing.available() > 0) {
+                std::atomic_thread_fence(std::memory_order_seq_cst);
+                if (!monitorActive.exchange(true, std::memory_order_acq_rel)) {
+                    signalMonitorWake();
+                }
+            }
+        }
+    };
+
+    std::atomic<uint64_t> graceMsAtomic{kTestGraceMs};
+    std::thread monitorWorker([&]() {
+        float monoBuf[480];
+        while (monitorRunning.load(std::memory_order_acquire)) {
+            monitorReopen.store(false, std::memory_order_relaxed);
+            std::wstring outId;
+            std::wstring monId;
+            std::wstring defId;
+            {
+                std::lock_guard<std::mutex> lk(cfgMtx);
+                outId = outputDeviceId;
+                monId = monitorDeviceId;
+                defId = defaultRenderId;
+            }
+
+            bool suppressed = nomi::shouldSuppressMonitorEndpoint(outId, monId, defId);
+            if (suppressed) {
+                monitorPlaying.store(false, std::memory_order_release);
+                monitorSuppressed.store(true, std::memory_order_release);
+                monitorActive.store(false, std::memory_order_release);
+                monitorRing.clear();
+                if (!monitorRunning.load(std::memory_order_acquire)) break;
+                suppressedWaitCount.fetch_add(1, std::memory_order_release);
+                waitMonitorWake(nomi::kInfiniteWaitMs);
+                continue;
+            }
+
+            if (monitorSuppressed.exchange(false, std::memory_order_acq_rel)) {
+                monitorRing.clear();
+            }
+
+            if (!monitorActive.load(std::memory_order_acquire)) {
+                if (monitorRing.available() > 0) {
+                    monitorActive.store(true, std::memory_order_release);
+                } else {
+                    monitorPlaying.store(false, std::memory_order_release);
+                    if (!monitorRunning.load(std::memory_order_acquire)) break;
+                    if (monitorReopen.load(std::memory_order_acquire)) continue;
+                    auto d = nomi::evaluateRenderIdleAction(true, false, false, false, 0ULL, 0ULL);
+                    assert(d.waitMs == nomi::kInfiniteWaitMs);
+                    parkWaitCount.fetch_add(1, std::memory_order_release);
+                    waitMonitorWake(d.waitMs);
+                    continue;
+                }
+            }
+
+            // Open simulated WASAPI monitor endpoint & acquire MMCSS only while active
+            streamOpenCount.fetch_add(1, std::memory_order_release);
+            mmcssActive.store(true, std::memory_order_release);
+            mmcssAcquireCount.fetch_add(1, std::memory_order_release);
+            monitorPlaying.store(true, std::memory_order_release);
+            resampler.reset();
+
+            uint64_t idleSinceMs = 0ULL;
+            bool parkedDueToIdle = false;
+            bool releasedSilentTail = false;
+
+            while (monitorRunning.load(std::memory_order_acquire) && !monitorReopen.load(std::memory_order_acquire)) {
+                uint64_t grace = graceMsAtomic.load(std::memory_order_relaxed);
+                uint64_t nowBefore = nomi::transportSteadyNowMs();
+                auto pre = nomi::evaluateRenderIdleAction(true, true, monitorRing.available() > 0, resampler.isPrimed(),
+                                                          nowBefore, idleSinceMs, grace, 10u);
+                if (pre.shouldPark && releasedSilentTail) {
+                    parkedDueToIdle = true;
+                    break;
+                }
+
+                waitMonitorWake(pre.waitMs == nomi::kInfiniteWaitMs ? 10u : pre.waitMs);
+                if (!monitorRunning.load(std::memory_order_acquire) || monitorReopen.load(std::memory_order_acquire)) {
+                    break;
+                }
+
+                bool pullSilent = false;
+                resampler.pull(monitorRing, monoBuf, 480u, 48000u, 48000u, 14.0f, false, false, &pullSilent);
+                if (pullSilent) {
+                    silentReleaseCount.fetch_add(1, std::memory_order_release);
+                    releasedSilentTail = true;
+                } else {
+                    releasedSilentTail = false;
+                    activePullCount.fetch_add(1, std::memory_order_release);
+                }
+
+                uint64_t nowMs = nomi::transportSteadyNowMs();
+                if (monitorRing.available() == 0 && !resampler.isPrimed() && pullSilent) {
+                    if (idleSinceMs == 0ULL) {
+                        idleSinceMs = nowMs;
+                    } else if (nomi::evaluateRenderIdleAction(true, true, false, false, nowMs, idleSinceMs, grace, 10u)
+                                   .shouldPark) {
+                        parkedDueToIdle = true;
+                        break;
+                    }
+                } else {
+                    idleSinceMs = 0ULL;
+                }
+            }
+
+            // Stop & release simulated WASAPI endpoint, clear monitorPlaying, revert MMCSS
+            streamCloseCount.fetch_add(1, std::memory_order_release);
+            monitorPlaying.store(false, std::memory_order_release);
+            mmcssActive.store(false, std::memory_order_release);
+            mmcssRevertCount.fetch_add(1, std::memory_order_release);
+
+            if (parkedDueToIdle) {
+                monitorActive.store(false, std::memory_order_release);
+                std::atomic_thread_fence(std::memory_order_seq_cst);
+                if (monitorRing.available() > 0) {
+                    monitorActive.store(true, std::memory_order_release);
+                }
+            }
+        }
+    });
+
+    // 1. Startup with non-suppressed monitor endpoint: parks immediately at 0 Hz with no stream open or MMCSS
+    while (parkWaitCount.load(std::memory_order_acquire) < 1) nomi::test::sleepMs(1);
+    nomi::test::sleepMs(150);
+    assert(parkWaitCount.load() == 1);
+    assert(streamOpenCount.load() == 0);
+    assert(!monitorPlaying.load());
+    assert(!monitorSuppressed.load());
+    assert(!mmcssActive.load());
+    assert(mmcssAcquireCount.load() == 0);
+
+    // 2. First watch audio push wakes monitor worker promptly, opens stream, sets monitorPlaying, acquires MMCSS
+    uint64_t tPush = nomi::transportSteadyNowMs();
+    pushMonitorAudio(960, 0.5f);
+    while (streamOpenCount.load(std::memory_order_acquire) < 1) nomi::test::sleepMs(1);
+    assert(nomi::transportSteadyNowMs() - tPush < 100);
+    assert(monitorPlaying.load());
+    assert(mmcssActive.load());
+    assert(mmcssAcquireCount.load() == 1);
+
+    // 3. Brief DTX silence gap (< kTestGraceMs) keeps monitor stream open without flapping
+    while (monitorRing.available() > 0) nomi::test::sleepMs(1);
+    nomi::test::sleepMs(25);
+    pushMonitorAudio(960, 0.4f);
+    while (monitorRing.available() > 0) nomi::test::sleepMs(1);
+    assert(streamOpenCount.load() == 1);
+    assert(streamCloseCount.load() == 0);
+    assert(monitorPlaying.load());
+
+    // 4. Sustained silence past grace period submits silent buffer, releases endpoint & MMCSS, 0 wakeups afterward
+    while (streamCloseCount.load(std::memory_order_acquire) < 1) nomi::test::sleepMs(5);
+    while (parkWaitCount.load(std::memory_order_acquire) < 2) nomi::test::sleepMs(1);
+    int parksAfterIdle = parkWaitCount.load(std::memory_order_acquire);
+    nomi::test::sleepMs(120);
+    assert(parkWaitCount.load() == parksAfterIdle);
+    assert(silentReleaseCount.load() >= 1);
+    assert(!monitorPlaying.load());
+    assert(!mmcssActive.load());
+    assert(mmcssRevertCount.load() == 1);
+
+    // 5. Default render device switch while parked triggers wake -> re-evaluates suppression without opening stream
+    int opensBeforeSwitch = streamOpenCount.load();
+    {
+        std::lock_guard<std::mutex> lk(cfgMtx);
+        defaultRenderId = kSpeaker; // matches outputDeviceId -> suppressed
+    }
+    signalMonitorWake();
+    while (suppressedWaitCount.load(std::memory_order_acquire) < 1) nomi::test::sleepMs(1);
+    assert(monitorSuppressed.load());
+    assert(!monitorPlaying.load());
+    assert(!mmcssActive.load());
+    assert(streamOpenCount.load() == opensBeforeSwitch);
+
+    // Switching default render back to headphones while idle clears suppression and re-parks at 0 Hz
+    int parksBeforeUnsuppress = parkWaitCount.load(std::memory_order_acquire);
+    {
+        std::lock_guard<std::mutex> lk(cfgMtx);
+        defaultRenderId = kHeadphones;
+    }
+    signalMonitorWake();
+    while (parkWaitCount.load(std::memory_order_acquire) <= parksBeforeUnsuppress) nomi::test::sleepMs(1);
+    assert(!monitorSuppressed.load());
+    assert(!monitorPlaying.load());
+    assert(streamOpenCount.load() == opensBeforeSwitch);
+
+    // 6. Concurrent push-vs-park race stress test (tight 1 ms grace period, >= 60 rounds, zero lost wakeups)
+    graceMsAtomic.store(1ULL, std::memory_order_relaxed);
+    for (int iter = 0; iter < 60; ++iter) {
+        pushMonitorAudio(960, 0.3f);
+        uint64_t deadline = nomi::transportSteadyNowMs() + 1000ULL;
+        while (monitorRing.available() > 0) {
+            assert(nomi::transportSteadyNowMs() < deadline);
+            nomi::test::sleepMs(1);
+        }
+        // Sleep 0..16 ms to collide with parking teardown across iterations
+        if (iter % 3 != 0) {
+            nomi::test::sleepMs(static_cast<uint32_t>((iter % 5) * 4));
+        }
+    }
+    assert(activePullCount.load() >= 60);
+
+    // 7. Clean stopMonitor() exit from parked/active state & balanced MMCSS acquire/revert
+    uint64_t tStop = nomi::transportSteadyNowMs();
+    monitorRunning.store(false, std::memory_order_release);
+    monitorActive.store(false, std::memory_order_release);
+    signalMonitorWake();
+    monitorWorker.join();
+    assert(nomi::transportSteadyNowMs() - tStop < 100);
+    assert(!monitorPlaying.load());
+    assert(!mmcssActive.load());
+    assert(mmcssAcquireCount.load() == mmcssRevertCount.load());
+
+    std::printf(
+        "[PASS] WASAPI monitor idle parking, MMCSS scoping, silent fast path, suppression wake, and push-vs-park "
+        "race\n");
+}
+
 } // namespace
 
 int main() {
@@ -959,6 +1237,7 @@ int main() {
     testMonitorLoopReusedEnumeratorAndInfiniteSuppressionWait();
     testRenderIdlePolicyAndSilentPullShortCircuit();
     testRenderLoopParkingAndConcurrentPushRace();
+    testMonitorLoopIdleParkingAndConcurrentPushRace();
 
     std::printf("ALL IDLE WORKER PARK TESTS PASSED\n");
     return 0;
