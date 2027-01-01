@@ -162,6 +162,8 @@ enum class StrId : size_t {
     TrayTelemetryCliMissingBody,
     TrayTelemetryUnauthenticatedBody,
     TrayTelemetryMissingWorkspaceBody,
+    TrayTelemetryInvalidWorkspaceBody,
+    TrayTelemetryInvalidContextBody,
     TrayTelemetryUploadFailedBody,
     TrayMenuExit,
 
@@ -547,6 +549,10 @@ inline constexpr StrEntry kStrTable[static_cast<size_t>(StrId::Count)] = {
      L"Stitch CLI 尚未登录（请先运行 stitch login），快照已保存在本地"},
     {L"No telemetry_workspace_id configured in config.ini. Snapshot saved locally.",
      L"未在 config.ini 中配置 telemetry_workspace_id，快照已保存在本地"},
+    {L"Configured telemetry_workspace_id in config.ini is invalid. Fix or clear it; snapshot saved locally.",
+     L"config.ini 中配置的 telemetry_workspace_id 无效，请修正或清空后再上传，快照已保存在本地"},
+    {L"Configured telemetry_context_id in config.ini is invalid. Fix or clear it; snapshot saved locally.",
+     L"config.ini 中配置的 telemetry_context_id 无效，请修正或清空后再上传，快照已保存在本地"},
     {L"Stitch Loop upload failed. Snapshot saved locally.", L"Stitch Loop 上传失败，快照已保存在本地"},
     {L"Exit", L"退出"},
 

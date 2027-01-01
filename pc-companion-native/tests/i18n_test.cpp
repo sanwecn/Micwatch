@@ -304,7 +304,8 @@ void testDualLanguageFormatters() {
     for (nomi::StrId id :
          {nomi::StrId::TrayTelemetryUpdatedBody, nomi::StrId::TrayTelemetryCreatedBody,
           nomi::StrId::TrayTelemetryCliMissingBody, nomi::StrId::TrayTelemetryUnauthenticatedBody,
-          nomi::StrId::TrayTelemetryMissingWorkspaceBody, nomi::StrId::TrayTelemetryUploadFailedBody}) {
+          nomi::StrId::TrayTelemetryMissingWorkspaceBody, nomi::StrId::TrayTelemetryInvalidWorkspaceBody,
+          nomi::StrId::TrayTelemetryInvalidContextBody, nomi::StrId::TrayTelemetryUploadFailedBody}) {
         const std::wstring enMsg = nomi::tr(id, nomi::ResolvedLanguage::English);
         const std::wstring zhMsg = nomi::tr(id, nomi::ResolvedLanguage::Chinese);
         assert(!enMsg.empty() && !containsCjk(enMsg));
@@ -312,6 +313,10 @@ void testDualLanguageFormatters() {
     }
     assert(std::wstring(nomi::tr(nomi::StrId::TrayTelemetryMissingWorkspaceBody, nomi::ResolvedLanguage::English))
                .find(L"telemetry_workspace_id") != std::wstring::npos);
+    assert(std::wstring(nomi::tr(nomi::StrId::TrayTelemetryInvalidWorkspaceBody, nomi::ResolvedLanguage::English))
+               .find(L"telemetry_workspace_id") != std::wstring::npos);
+    assert(std::wstring(nomi::tr(nomi::StrId::TrayTelemetryInvalidContextBody, nomi::ResolvedLanguage::English))
+               .find(L"telemetry_context_id") != std::wstring::npos);
 
     // Bluetooth pairing banner and unpaired status copy in EN and ZH
     for (nomi::StrId id :

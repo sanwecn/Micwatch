@@ -70,14 +70,17 @@ constexpr uint32_t kHotkeyModMask = kHotkeyModAlt | kHotkeyModCtrl | kHotkeyModS
 constexpr wchar_t kDefaultMuteHotkey[] = L"Ctrl+Shift+M";
 constexpr size_t kMaxStitchIdentifierLen = 128u;
 
+enum class StitchIdentifierState : uint8_t {
+    Empty = 0,
+    Valid = 1,
+    Invalid = 2,
+};
+
 inline bool isValidStitchIdentifier(std::string_view id) {
     if (id.empty() || id.size() > kMaxStitchIdentifierLen) {
         return false;
     }
-    if (id[0] == '-' || id[0] == '.') {
-        return false;
-    }
-    if (id.find("..") != std::string_view::npos) {
+    if (id[0] == '-' || id == "." || id == "..") {
         return false;
     }
     return std::all_of(id.begin(), id.end(), [](char c) {
@@ -90,10 +93,7 @@ inline bool isValidStitchIdentifier(std::wstring_view id) {
     if (id.empty() || id.size() > kMaxStitchIdentifierLen) {
         return false;
     }
-    if (id[0] == L'-' || id[0] == L'.') {
-        return false;
-    }
-    if (id.find(L"..") != std::wstring_view::npos) {
+    if (id[0] == L'-' || id == L"." || id == L"..") {
         return false;
     }
     return std::all_of(id.begin(), id.end(), [](wchar_t c) {
@@ -102,7 +102,7 @@ inline bool isValidStitchIdentifier(std::wstring_view id) {
     });
 }
 
-inline std::string sanitizeStitchIdentifier(std::string_view raw) {
+inline std::string_view trimStitchIdentifier(std::string_view raw) {
     auto isAsciiSpace = [](char c) {
         return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\f' || c == '\v';
     };
@@ -114,11 +114,10 @@ inline std::string sanitizeStitchIdentifier(std::string_view raw) {
     while (end > start && isAsciiSpace(raw[end - 1])) {
         --end;
     }
-    const std::string_view trimmed = raw.substr(start, end - start);
-    return isValidStitchIdentifier(trimmed) ? std::string(trimmed) : std::string();
+    return raw.substr(start, end - start);
 }
 
-inline std::wstring sanitizeStitchIdentifier(std::wstring_view raw) {
+inline std::wstring_view trimStitchIdentifier(std::wstring_view raw) {
     size_t start = 0;
     while (start < raw.size() && std::iswspace(raw[start])) {
         ++start;
@@ -127,7 +126,32 @@ inline std::wstring sanitizeStitchIdentifier(std::wstring_view raw) {
     while (end > start && std::iswspace(raw[end - 1])) {
         --end;
     }
-    const std::wstring_view trimmed = raw.substr(start, end - start);
+    return raw.substr(start, end - start);
+}
+
+inline StitchIdentifierState classifyStitchIdentifier(std::string_view raw) {
+    const std::string_view trimmed = trimStitchIdentifier(raw);
+    if (trimmed.empty()) {
+        return StitchIdentifierState::Empty;
+    }
+    return isValidStitchIdentifier(trimmed) ? StitchIdentifierState::Valid : StitchIdentifierState::Invalid;
+}
+
+inline StitchIdentifierState classifyStitchIdentifier(std::wstring_view raw) {
+    const std::wstring_view trimmed = trimStitchIdentifier(raw);
+    if (trimmed.empty()) {
+        return StitchIdentifierState::Empty;
+    }
+    return isValidStitchIdentifier(trimmed) ? StitchIdentifierState::Valid : StitchIdentifierState::Invalid;
+}
+
+inline std::string sanitizeStitchIdentifier(std::string_view raw) {
+    const std::string_view trimmed = trimStitchIdentifier(raw);
+    return isValidStitchIdentifier(trimmed) ? std::string(trimmed) : std::string();
+}
+
+inline std::wstring sanitizeStitchIdentifier(std::wstring_view raw) {
+    const std::wstring_view trimmed = trimStitchIdentifier(raw);
     return isValidStitchIdentifier(trimmed) ? std::wstring(trimmed) : std::wstring();
 }
 
@@ -1020,8 +1044,8 @@ inline std::wstring serializeAppConfigIni(const AppConfig& cfg) {
     appendLine(L"room_eq_enabled", cfg.roomEqEnabled ? L"1" : L"0");
     appendLine(L"room_eq_gains", RoomEqBank::serializeGains(cfg.roomEqGainsDb));
     appendLine(L"telemetry_enabled", cfg.telemetryEnabled ? L"1" : L"0");
-    appendLine(L"telemetry_workspace_id", sanitizeStitchIdentifier(cfg.telemetryWorkspaceId));
-    appendLine(L"telemetry_context_id", sanitizeStitchIdentifier(cfg.telemetryContextId));
+    appendLine(L"telemetry_workspace_id", cfg.telemetryWorkspaceId);
+    appendLine(L"telemetry_context_id", cfg.telemetryContextId);
     return out;
 }
 
@@ -1140,9 +1164,9 @@ inline AppConfig parseAppConfigIni(const std::wstring& content) {
         } else if (detail::equalsInsensitive(key, L"telemetry_enabled")) {
             cfg.telemetryEnabled = parseBoolOrDefault(val, false);
         } else if (detail::equalsInsensitive(key, L"telemetry_workspace_id")) {
-            cfg.telemetryWorkspaceId = sanitizeStitchIdentifier(val);
+            cfg.telemetryWorkspaceId = val;
         } else if (detail::equalsInsensitive(key, L"telemetry_context_id")) {
-            cfg.telemetryContextId = sanitizeStitchIdentifier(val);
+            cfg.telemetryContextId = val;
         }
     }
 

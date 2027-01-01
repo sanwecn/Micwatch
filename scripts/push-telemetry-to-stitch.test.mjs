@@ -11,6 +11,7 @@ import {
   DEFAULT_DATA_SOURCE,
   DEFAULT_DESCRIPTION,
   DEFAULT_SCHEMA,
+  MAX_IDENTIFIER_LEN,
   buildFallbackPayload,
   locateStitchJs,
   parseDiagnosticsErrorCounts,
@@ -58,7 +59,9 @@ test('validateIdentifier accepts valid UUIDs and Stitch resource IDs', () => {
     '99e359e4-4724-4360-bb4c-0edc1726944e',
     'ctx-telemetry-2026',
     'ws_prod.v1-alpha',
+    'ctx..123',
     'A1b2C3',
+    'a'.repeat(MAX_IDENTIFIER_LEN),
   ];
   for (const id of validIds) {
     assert.equal(validateIdentifier(id, 'testId'), id);
@@ -69,6 +72,8 @@ test('validateIdentifier rejects shell metacharacters, spaces, empty strings, an
   const invalidIds = [
     '',
     ' ',
+    '.',
+    '..',
     'abc def',
     'abc&whoami',
     'abc|calc',
@@ -84,6 +89,7 @@ test('validateIdentifier rejects shell metacharacters, spaces, empty strings, an
     '../escape',
     '-w',
     '--inject',
+    'a'.repeat(MAX_IDENTIFIER_LEN + 1),
   ];
   for (const bad of invalidIds) {
     assert.throws(

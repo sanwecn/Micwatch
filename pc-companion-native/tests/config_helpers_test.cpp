@@ -959,24 +959,39 @@ void testNoiseStrengthAndGateThresholdPersistence() {
     std::printf("[PASS] noiseStrengthAndGateThresholdPersistence\n");
 }
 
-void testStitchIdentifierValidationAndIniSanitization() {
-    // Valid UUIDs and Stitch resource IDs (narrow and wide)
+void testStitchIdentifierValidationAndIniPreservation() {
+    // Valid UUIDs and Stitch resource IDs (narrow and wide), aligned with scripts/push-telemetry-to-stitch.mjs
     assert(nomi::isValidStitchIdentifier("99e359e4-4724-4360-bb4c-0edc1726944e"));
     assert(nomi::isValidStitchIdentifier("ctx-telemetry-2026"));
     assert(nomi::isValidStitchIdentifier("ws_prod.v1-alpha"));
+    assert(nomi::isValidStitchIdentifier("ctx..123"));
     assert(nomi::isValidStitchIdentifier("A1b2C3"));
     assert(nomi::isValidStitchIdentifier(std::string(nomi::kMaxStitchIdentifierLen, 'a')));
 
     assert(nomi::isValidStitchIdentifier(L"99e359e4-4724-4360-bb4c-0edc1726944e"));
     assert(nomi::isValidStitchIdentifier(L"ctx_999.v2"));
+    assert(nomi::isValidStitchIdentifier(L"ctx..123"));
     assert(nomi::isValidStitchIdentifier(std::wstring(nomi::kMaxStitchIdentifierLen, L'Z')));
+
+    // Classification distinguishes empty (unconfigured), valid, and configured-but-invalid
+    assert(nomi::classifyStitchIdentifier("") == nomi::StitchIdentifierState::Empty);
+    assert(nomi::classifyStitchIdentifier("   \t\r\n ") == nomi::StitchIdentifierState::Empty);
+    assert(nomi::classifyStitchIdentifier(L"") == nomi::StitchIdentifierState::Empty);
+    assert(nomi::classifyStitchIdentifier(L"   \t\r\n ") == nomi::StitchIdentifierState::Empty);
+
+    assert(nomi::classifyStitchIdentifier("  ctx-123  ") == nomi::StitchIdentifierState::Valid);
+    assert(nomi::classifyStitchIdentifier(L"  ctx..123  ") == nomi::StitchIdentifierState::Valid);
+
+    assert(nomi::classifyStitchIdentifier("--inert-flag-check") == nomi::StitchIdentifierState::Invalid);
+    assert(nomi::classifyStitchIdentifier(L"  --inert-flag-check  ") == nomi::StitchIdentifierState::Invalid);
+    assert(nomi::classifyStitchIdentifier(L"..") == nomi::StitchIdentifierState::Invalid);
 
     // Sanitizer trims valid identifiers and rejects invalid ones
     assert(nomi::sanitizeStitchIdentifier("  ctx-rolling-001\t\r\n") == "ctx-rolling-001");
     assert(nomi::sanitizeStitchIdentifier(L"  99e359e4-4724-4360-bb4c-0edc1726944e \t ") ==
            L"99e359e4-4724-4360-bb4c-0edc1726944e");
 
-    // Reject empty, whitespace-only, leading hyphen, leading dot, path traversal, spaces, control chars,
+    // Reject empty, whitespace-only, leading hyphen, bare dot segments, spaces, control chars,
     // shell metacharacters, slashes, non-ASCII, and >128-char identifiers
     const std::vector<std::string> badNarrow = {
         "",
@@ -986,9 +1001,7 @@ void testStitchIdentifierValidationAndIniSanitization() {
         "--inert-flag-check",
         ".",
         "..",
-        ".hidden",
         "../escape",
-        "a..b",
         "abc def",
         "abc\tdef",
         "abc\ndef",
@@ -1016,9 +1029,7 @@ void testStitchIdentifierValidationAndIniSanitization() {
         L"--inert-flag-check",
         L".",
         L"..",
-        L".hidden",
         L"../escape",
-        L"a..b",
         L"abc def",
         L"abc\ndef",
         L"abc\x01def",
@@ -1033,30 +1044,29 @@ void testStitchIdentifierValidationAndIniSanitization() {
         assert(nomi::sanitizeStitchIdentifier(bad).empty());
     }
 
-    // parseAppConfigIni rejects leading-hyphen and malformed telemetry IDs
+    // parseAppConfigIni preserves configured-but-invalid telemetry IDs instead of erasing them to empty,
+    // so downstream upload logic fails closed rather than silently treating them as unconfigured.
     const std::wstring badIni = L"[Settings]\r\n"
                                 L"telemetry_workspace_id=--inert-ws-check\r\n"
                                 L"telemetry_context_id=--inert-flag-check\r\n";
     const nomi::AppConfig badParsed = nomi::parseAppConfigIni(badIni);
-    assert(badParsed.telemetryWorkspaceId.empty());
-    assert(badParsed.telemetryContextId.empty());
+    assert(badParsed.telemetryWorkspaceId == L"--inert-ws-check");
+    assert(badParsed.telemetryContextId == L"--inert-flag-check");
+    assert(nomi::classifyStitchIdentifier(badParsed.telemetryWorkspaceId) == nomi::StitchIdentifierState::Invalid);
+    assert(nomi::classifyStitchIdentifier(badParsed.telemetryContextId) == nomi::StitchIdentifierState::Invalid);
 
-    const std::wstring traversalIni = L"[Settings]\r\n"
-                                      L"telemetry_workspace_id=../ws\r\n"
-                                      L"telemetry_context_id=ctx with spaces\r\n";
-    const nomi::AppConfig traversalParsed = nomi::parseAppConfigIni(traversalIni);
-    assert(traversalParsed.telemetryWorkspaceId.empty());
-    assert(traversalParsed.telemetryContextId.empty());
+    // serializeAppConfigIni preserves configured-but-invalid IDs across unrelated config saves
+    // (still stripping CR/LF via sanitizeIniValue) so saving settings does not silently turn an invalid ID
+    // into an unconfigured first-time create on the next upload.
+    const std::wstring roundTrippedIni = nomi::serializeAppConfigIni(badParsed);
+    assert(roundTrippedIni.find(L"telemetry_workspace_id=--inert-ws-check\r\n") != std::wstring::npos);
+    assert(roundTrippedIni.find(L"telemetry_context_id=--inert-flag-check\r\n") != std::wstring::npos);
+    const nomi::AppConfig roundTrippedCfg = nomi::parseAppConfigIni(roundTrippedIni);
+    assert(roundTrippedCfg.telemetryWorkspaceId == L"--inert-ws-check");
+    assert(roundTrippedCfg.telemetryContextId == L"--inert-flag-check");
+    assert(nomi::classifyStitchIdentifier(roundTrippedCfg.telemetryContextId) == nomi::StitchIdentifierState::Invalid);
 
-    // serializeAppConfigIni strips invalid in-memory telemetry IDs instead of persisting them
-    nomi::AppConfig taintedCfg;
-    taintedCfg.telemetryWorkspaceId = L"--inert-ws-check";
-    taintedCfg.telemetryContextId = L"--inert-flag-check";
-    const std::wstring serialized = nomi::serializeAppConfigIni(taintedCfg);
-    assert(serialized.find(L"telemetry_workspace_id=\r\n") != std::wstring::npos);
-    assert(serialized.find(L"telemetry_context_id=\r\n") != std::wstring::npos);
-
-    std::printf("[PASS] stitchIdentifierValidationAndIniSanitization\n");
+    std::printf("[PASS] stitchIdentifierValidationAndIniPreservation\n");
 }
 
 } // namespace
@@ -1075,7 +1085,7 @@ int main() {
     testMuteHotkeyParsingAndFormatting();
     testNoiseSuppressionConfigAndLegacyMigration();
     testNoiseStrengthAndGateThresholdPersistence();
-    testStitchIdentifierValidationAndIniSanitization();
+    testStitchIdentifierValidationAndIniPreservation();
     testWearOsCharacteristicsAndUsbTargetResolution();
 #ifdef _WIN32
     testWin32SaveAndLoadAppConfig();

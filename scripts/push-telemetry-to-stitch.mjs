@@ -44,13 +44,22 @@ const DEFAULT_ANNOTATIONS = Object.freeze({
 const DIAG_LINE_RE = /^\[[^\]]+\]\s+\[(WARN|ERROR)\]\s+\[([A-Za-z0-9_.-]+)\]\s+([A-Za-z0-9_.-]+)(.*)$/;
 const DIAG_REPEAT_SUFFIX_RE = /\s+\(x([1-9]\d*)\)$/;
 const SAFE_IDENTIFIER_RE = /^[A-Za-z0-9._-]+$/;
+const MAX_IDENTIFIER_LEN = 128;
 const STITCH_REL_PARTS = ['node_modules', '@google', 'stitch', 'dist', 'stitch.js'];
 const MAX_SHIM_BYTES = 65536;
 
 function validateIdentifier(value, label) {
-  if (typeof value !== 'string' || !value || value.startsWith('-') || !SAFE_IDENTIFIER_RE.test(value)) {
+  if (
+    typeof value !== 'string' ||
+    !value ||
+    value.length > MAX_IDENTIFIER_LEN ||
+    value.startsWith('-') ||
+    value === '.' ||
+    value === '..' ||
+    !SAFE_IDENTIFIER_RE.test(value)
+  ) {
     throw new Error(
-      `Invalid ${label}: ${JSON.stringify(value)}. Expected only letters, digits, ".", "_", or "-" (and must not start with "-").`,
+      `Invalid ${label}: ${JSON.stringify(value)}. Expected 1-${MAX_IDENTIFIER_LEN} characters from [A-Za-z0-9._-], not starting with "-" and not "." or "..".`,
     );
   }
   return value;
@@ -468,6 +477,7 @@ export {
   DEFAULT_DATA_SOURCE,
   DEFAULT_DESCRIPTION,
   DEFAULT_SCHEMA,
+  MAX_IDENTIFIER_LEN,
   SAFE_IDENTIFIER_RE,
   buildFallbackPayload,
   extractContextId,
