@@ -7199,8 +7199,13 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow) 
             }
             LocalFree(argv);
             nomi::DeskAlertRequest alertReq{};
-            if (nomi::parseDeskAlertCliArgs(cliArgs, alertReq)) {
-                return nomi::sendDeskAlertViaPipe(alertReq) ? 0 : 1;
+            uint32_t alertTimeoutMs = nomi::kDefaultDeskAlertTimeoutMs;
+            bool alertInvalidOption = false;
+            if (nomi::parseDeskAlertCliArgs(cliArgs, alertReq, &alertTimeoutMs, &alertInvalidOption)) {
+                if (alertInvalidOption) {
+                    return 1;
+                }
+                return nomi::sendDeskAlertViaPipe(alertReq, alertTimeoutMs) ? 0 : 1;
             }
             cliDevTelemetry = nomi::hasDevTelemetryCliFlag(cliArgs);
         }

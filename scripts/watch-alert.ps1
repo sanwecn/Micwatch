@@ -103,6 +103,10 @@ function ConvertTo-WindowsCommandLineArg {
     return $sb.ToString()
 }
 
+if ($TimeoutMs -lt 0) {
+    throw "-TimeoutMs must be greater than or equal to 0 (got $TimeoutMs)."
+}
+
 if ($PSBoundParameters.ContainsKey("LegacyMessage")) {
     if ($Message -notin @("success", "error", "info", "door", "strong")) {
         throw "Pass the alert message as one quoted string."
@@ -119,12 +123,21 @@ if ([string]::IsNullOrEmpty($scriptDir) -and -not [string]::IsNullOrEmpty($MyInv
 }
 $resolvedCompanion = Resolve-CompanionExecutable -ExplicitPath $CompanionPath -ScriptDir $scriptDir
 
+$connectTimeoutMs = $TimeoutMs
+$processCleanupTimeoutMs = 1000
+
 $psi = New-Object System.Diagnostics.ProcessStartInfo
 $psi.FileName = $resolvedCompanion
 $psi.UseShellExecute = $false
 $psi.CreateNoWindow = $true
 
-$arguments = @("--alert", "strong", $alertMessage)
+$arguments = @(
+    "--alert-timeout-ms",
+    $connectTimeoutMs.ToString([System.Globalization.CultureInfo]::InvariantCulture),
+    "--alert",
+    "strong",
+    $alertMessage
+)
 if ($null -ne $psi.PSObject.Properties["ArgumentList"]) {
     foreach ($arg in $arguments) {
         [void]$psi.ArgumentList.Add($arg)
@@ -133,26 +146,24 @@ if ($null -ne $psi.PSObject.Properties["ArgumentList"]) {
     $psi.Arguments = ($arguments | ForEach-Object { ConvertTo-WindowsCommandLineArg $_ }) -join " "
 }
 
-# Allow headroom beyond NomiWatchMic.exe's internal 1500 ms pipe wait while honoring larger $TimeoutMs values.
-$waitTimeoutMs = [Math]::Max($TimeoutMs, 2500)
 $process = New-Object System.Diagnostics.Process
 $process.StartInfo = $psi
 try {
     if (-not $process.Start()) {
         throw "Failed to start '$resolvedCompanion'."
     }
-    if (-not $process.WaitForExit($waitTimeoutMs)) {
+    if (-not $process.WaitForExit($connectTimeoutMs)) {
         try {
             $process.Kill()
         } catch {
             # Ignore if the process already exited before Kill() ran.
         }
         try {
-            [void]$process.WaitForExit(1000)
+            [void]$process.WaitForExit($processCleanupTimeoutMs)
         } catch {
-            # Ignore secondary wait errors during cleanup.
+            # Ignore secondary wait errors during process cleanup.
         }
-        throw "Timed out after $waitTimeoutMs ms waiting for '$resolvedCompanion' to send the watch alert. Ensure NomiWatchMic.exe is running and responsive."
+        throw "Timed out after $connectTimeoutMs ms waiting for '$resolvedCompanion' to send the watch alert. Ensure NomiWatchMic.exe is running and responsive."
     }
     $exitCode = $process.ExitCode
 } finally {
