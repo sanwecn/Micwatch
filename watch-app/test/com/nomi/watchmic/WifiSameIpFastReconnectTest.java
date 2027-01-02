@@ -1,5 +1,6 @@
 package com.nomi.watchmic;
 
+import android.media.AudioManager;
 import android.media.AudioRecord;
 
 import java.io.IOException;
@@ -11,23 +12,33 @@ import java.net.SocketTimeoutException;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * JVM unit tests verifying watch-side Wi-Fi fast reconnect on same-IP authenticated probes:
  * 1. Locked connected peer receiving a same-IP authenticated 5-part NOMI_PC_HERE with a new
  *    pcNonce receives a unicast NOMI_WATCH_HELLO, does not replace wifiCryptoSession until
- *    7-part pairAuth arrives, and then rotates wifiCryptoSession in-place without tearing down
- *    AudioRecord or disconnecting.
- * 2. Locked connected peer receiving a same-IP 5-part probe with the active session's pcNonce
+ *    7-part pairAuth arrives, rotates wifiCryptoSession in-place, and continues streaming
+ *    encrypted uplink audio on the rotated session without tearing down AudioRecord or disconnecting.
+ * 2. Controllable thread interleaving: audio thread acquires the old session snapshot at the top
+ *    of runWifiLoop, pauses while discovery rotates to the new session and closes the old session,
+ *    then resumes and continues uplink on the new session without releasing/recreating AudioRecord.
+ * 3. Recovery branch (desktop.needsReopen): in-place session rotation while callOwnsRoute() holds
+ *    the route does not tear down peer audio state (Wi-Fi lock / connection); once the call ends,
+ *    the recorder reopens and resumes encrypted uplink on the rotated session.
+ * 4. Genuine disconnect (peer timeout) still releases AudioRecord, clears session/lock, and
+ *    fires disconnect notification.
+ * 5. Locked connected peer receiving a same-IP 5-part probe with the active session's pcNonce
  *    drops it without sending NOMI_WATCH_HELLO.
- * 3. Repeated same-IP probes with distinct new pcNonces within WIFI_CONNECTED_PROBE_REPLY_COOLDOWN_MS
+ * 6. Repeated same-IP probes with distinct new pcNonces within WIFI_CONNECTED_PROBE_REPLY_COOLDOWN_MS
  *    are rate-limited until cooldown expires.
- * 4. Security guardrails: probes from a non-locked IP or with invalid PSK HMAC are rejected
+ * 7. Security guardrails: probes from a non-locked IP or with invalid PSK HMAC are rejected
  *    without reply and do not disturb the active encrypted session.
  */
 public class WifiSameIpFastReconnectTest {
@@ -44,6 +55,42 @@ public class WifiSameIpFastReconnectTest {
             this.address = address;
             this.port = port;
             this.payload = payload;
+        }
+    }
+
+    private static final class UplinkPacketRecord {
+        final InetAddress address;
+        final int port;
+        final byte[] data;
+
+        UplinkPacketRecord(InetAddress address, int port, byte[] data) {
+            this.address = address;
+            this.port = port;
+            this.data = data;
+        }
+    }
+
+    private static class FakeUplinkSocket extends DatagramSocket {
+        final BlockingQueue<UplinkPacketRecord> sent = new LinkedBlockingQueue<>();
+        final AtomicBoolean closedFlag = new AtomicBoolean(false);
+
+        FakeUplinkSocket() throws IOException {
+            super(0);
+        }
+
+        @Override
+        public void send(DatagramPacket p) throws IOException {
+            if (closedFlag.get()) {
+                throw new SocketException("Socket closed");
+            }
+            byte[] copy = Arrays.copyOfRange(p.getData(), p.getOffset(), p.getOffset() + p.getLength());
+            sent.add(new UplinkPacketRecord(p.getAddress(), p.getPort(), copy));
+        }
+
+        @Override
+        public void close() {
+            closedFlag.set(true);
+            super.close();
         }
     }
 
@@ -116,25 +163,45 @@ public class WifiSameIpFastReconnectTest {
         }
     }
 
+    private interface ReadActiveSessionHook {
+        void onSessionRead(WifiCrypto.Session session);
+    }
+
     private static final class FastReconnectHarness {
         final byte[] psk = WifiCrypto.randomBytes(Protocol.WIFI_CRYPTO_KEY_LEN);
         final InetAddress lockedPcAddr;
         final InetAddress otherHostAddr;
+        final FakeUplinkSocket uplinkSock;
         final FakeDiscoverySocket discSock;
         final DatagramSocket downSock;
         final AtomicInteger audioRecordCreates = new AtomicInteger(0);
         final AtomicInteger audioRecordReleases = new AtomicInteger(0);
         final AtomicInteger disconnectCallbacks = new AtomicInteger(0);
+        final AtomicInteger injectReadErrors = new AtomicInteger(0);
+        final AtomicReference<ReadActiveSessionHook> sessionReadHook = new AtomicReference<>(null);
+        volatile boolean afterAudioRead = false;
         final ServiceTestSupport.BaseTestableAudioBridgeService service;
 
         FastReconnectHarness() throws Exception {
             this.lockedPcAddr = InetAddress.getByName("192.168.1.10");
             this.otherHostAddr = InetAddress.getByName("192.168.1.99");
+            this.uplinkSock = new FakeUplinkSocket() {
+                @Override
+                public void send(DatagramPacket p) throws IOException {
+                    afterAudioRead = false;
+                    super.send(p);
+                }
+            };
             this.discSock = new FakeDiscoverySocket();
             this.downSock = new DatagramSocket(0, InetAddress.getByName("127.0.0.1"));
             this.downSock.setSoTimeout(50);
 
             this.service = new ServiceTestSupport.BaseTestableAudioBridgeService(10L) {
+                @Override
+                DatagramSocket createUdpUplinkSocket() {
+                    return uplinkSock;
+                }
+
                 @Override
                 DatagramSocket createUdpBoundSocket(int port, boolean broadcast, int timeoutMs, int gen)
                         throws IOException {
@@ -146,17 +213,31 @@ public class WifiSameIpFastReconnectTest {
                 }
 
                 @Override
+                WifiCrypto.Session readActiveWifiSession() {
+                    WifiCrypto.Session session = super.readActiveWifiSession();
+                    ReadActiveSessionHook hook = sessionReadHook.get();
+                    if (hook != null) {
+                        hook.onSessionRead(session);
+                    }
+                    return session;
+                }
+
+                @Override
                 AudioRecord createWifiAudioRecord(int sampleRate, int frameBytes, int gen) {
                     audioRecordCreates.incrementAndGet();
                     return new AudioRecord(0, AudioRecord.STATE_INITIALIZED) {
                         @Override
                         public int read(short[] audioData, int offsetInShorts, int sizeInShorts) {
-                            Arrays.fill(audioData, offsetInShorts, offsetInShorts + sizeInShorts, (short) 0);
+                            if (injectReadErrors.getAndUpdate(v -> v > 0 ? v - 1 : 0) > 0) {
+                                return AudioRecord.ERROR_INVALID_OPERATION;
+                            }
+                            Arrays.fill(audioData, offsetInShorts, offsetInShorts + sizeInShorts, (short) 1024);
                             try {
                                 Thread.sleep(10);
                             } catch (InterruptedException e) {
                                 return 0;
                             }
+                            afterAudioRead = true;
                             return sizeInShorts;
                         }
 
@@ -183,7 +264,7 @@ public class WifiSameIpFastReconnectTest {
             });
         }
 
-        byte[] establishInitialSession(byte[] pcNonce1) throws Exception {
+        WifiCrypto.Session establishInitialSession(byte[] pcNonce1) throws Exception {
             service.startMode(Mode.WIFI_MIC);
             TestSupport.waitUntil(
                     () -> service.getCurrentMode() == Mode.WIFI_MIC && discSock.receiveCalls.get() >= 1,
@@ -210,7 +291,59 @@ public class WifiSameIpFastReconnectTest {
                             && TestSupport.getField(service, "wifiCryptoSession") != null
                             && audioRecordCreates.get() >= 1,
                     2000, "Initial Wi-Fi session and AudioRecord should become active");
-            return watchNonce;
+            WifiCrypto.Session pcSession1 = new WifiCrypto.Session(psk, watchNonce, pcNonce1);
+            waitForDecryptedUplink(pcSession1, Protocol.TYPE_MIC_AUDIO, 2000L);
+            return pcSession1;
+        }
+
+        WifiCrypto.Session performSameIpFastReconnect(byte[] pcNonce2, WifiCrypto.Session oldWatchSession)
+                throws Exception {
+            String probe2 = ServiceTestSupport.buildPcHelloForTest(
+                    psk, PC_UPLINK_PORT, Protocol.UDP_DOWNLINK_PORT, pcNonce2, null);
+            discSock.deliver(probe2, lockedPcAddr, PC_DISCOVERY_PORT);
+
+            PacketRecord hello2 = discSock.sent.poll(2000, TimeUnit.MILLISECONDS);
+            TestSupport.assertTrue("Connected same-IP new-nonce probe must elicit unicast NOMI_WATCH_HELLO",
+                    hello2 != null);
+            TestSupport.assertEquals("Unicast reply must target locked PC IP", lockedPcAddr, hello2.address);
+            TestSupport.assertEquals("Unicast reply must target PC discovery port", PC_DISCOVERY_PORT, hello2.port);
+
+            byte[] watchNonce2 = ServiceTestSupport.parseAndVerifyWatchHelloForTest(hello2.payload, psk);
+            TestSupport.assertTrue("Unicast NOMI_WATCH_HELLO must authenticate with PSK", watchNonce2 != null);
+
+            // 5-part probe alone must NOT replace wifiCryptoSession before 7-part pairAuth arrives.
+            TestSupport.assertSame("5-part probe must not replace wifiCryptoSession prematurely",
+                    oldWatchSession, TestSupport.getField(service, "wifiCryptoSession"));
+            TestSupport.assertTrue("Old session must remain open until 7-part pairAuth completes",
+                    !oldWatchSession.isClosed());
+
+            String pairAuth2 = ServiceTestSupport.buildPcHelloForTest(
+                    psk, PC_UPLINK_PORT, Protocol.UDP_DOWNLINK_PORT, pcNonce2, watchNonce2);
+            discSock.deliver(pairAuth2, lockedPcAddr, PC_DISCOVERY_PORT);
+
+            TestSupport.waitUntil(
+                    () -> TestSupport.getField(service, "wifiCryptoSession") != oldWatchSession
+                            && oldWatchSession.isClosed(),
+                    2000, "7-part pairAuth must rotate wifiCryptoSession in-place and close old session");
+            return new WifiCrypto.Session(psk, watchNonce2, pcNonce2);
+        }
+
+        void waitForDecryptedUplink(WifiCrypto.Session pcSession, byte expectedType, long timeoutMs)
+                throws Exception {
+            WifiCrypto.DecryptedPacket decrypted = new WifiCrypto.DecryptedPacket(2048);
+            long deadlineNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs);
+            while (System.nanoTime() < deadlineNs) {
+                long remainingMs = Math.max(1L, TimeUnit.NANOSECONDS.toMillis(deadlineNs - System.nanoTime()));
+                UplinkPacketRecord pkt = uplinkSock.sent.poll(Math.min(50L, remainingMs), TimeUnit.MILLISECONDS);
+                if (pkt == null) {
+                    continue;
+                }
+                if (pcSession.decryptUplinkForTest(pkt.data, pkt.data.length, decrypted)
+                        && decrypted.type == expectedType) {
+                    return;
+                }
+            }
+            throw new AssertionError("Timed out waiting for decrypted uplink packet type=" + expectedType);
         }
 
         void deliverAndWaitProcessed(String payload, InetAddress fromAddr, int fromPort) throws Exception {
@@ -222,8 +355,10 @@ public class WifiSameIpFastReconnectTest {
         }
 
         void close() {
+            sessionReadHook.set(null);
             service.stopBridge();
             service.onDestroy();
+            uplinkSock.close();
             discSock.close();
             downSock.close();
         }
@@ -232,6 +367,9 @@ public class WifiSameIpFastReconnectTest {
     public static void main(String[] args) throws Exception {
         TestSupport.resetPassed();
         testSameIpNewNonceProbeTriggersUnicastHelloAndInPlaceSessionRotation();
+        testControllableInterleavingAtLoopStartPreservesAudioRecordAcrossRotation();
+        testRecoveryBranchPreservesSessionAcrossInPlaceRotation();
+        testGenuineDisconnectStillCleansUpAudioRecord();
         testSameIpDuplicateActiveNonceProbeIsDroppedWithoutReply();
         testConnectedProbeReplyCooldownRateLimitsUntilWindowExpires();
         testNonLockedIpAndInvalidHmacProbesAreRejectedWithoutDisturbingSession();
@@ -240,9 +378,11 @@ public class WifiSameIpFastReconnectTest {
 
     private static void testSameIpNewNonceProbeTriggersUnicastHelloAndInPlaceSessionRotation() throws Exception {
         FastReconnectHarness h = new FastReconnectHarness();
+        WifiCrypto.Session pcSession1 = null;
+        WifiCrypto.Session pcSession2 = null;
         try {
             byte[] pcNonce1 = WifiCrypto.generateHandshakeNonce();
-            h.establishInitialSession(pcNonce1);
+            pcSession1 = h.establishInitialSession(pcNonce1);
 
             WifiCrypto.Session session1 = (WifiCrypto.Session) TestSupport.getField(h.service, "wifiCryptoSession");
             long epochBefore = ((AtomicLong) TestSupport.getField(h.service, "wifiDownlinkSeqEpoch")).get();
@@ -253,32 +393,10 @@ public class WifiSameIpFastReconnectTest {
             // Simulate PC pausing 2s (< 6.5s timeout) and resuming with a fresh pcNonce2.
             h.service.fakeClockMs.set(3000L);
             byte[] pcNonce2 = WifiCrypto.generateHandshakeNonce();
-            String probe2 = ServiceTestSupport.buildPcHelloForTest(
-                    h.psk, PC_UPLINK_PORT, Protocol.UDP_DOWNLINK_PORT, pcNonce2, null);
-            h.discSock.deliver(probe2, h.lockedPcAddr, PC_DISCOVERY_PORT);
+            pcSession2 = h.performSameIpFastReconnect(pcNonce2, session1);
 
-            PacketRecord hello2 = h.discSock.sent.poll(2000, TimeUnit.MILLISECONDS);
-            TestSupport.assertTrue("Connected same-IP new-nonce probe must elicit unicast NOMI_WATCH_HELLO",
-                    hello2 != null);
-            TestSupport.assertEquals("Unicast reply must target locked PC IP", h.lockedPcAddr, hello2.address);
-            TestSupport.assertEquals("Unicast reply must target PC discovery port", PC_DISCOVERY_PORT, hello2.port);
-
-            byte[] watchNonce2 = ServiceTestSupport.parseAndVerifyWatchHelloForTest(hello2.payload, h.psk);
-            TestSupport.assertTrue("Unicast NOMI_WATCH_HELLO must authenticate with PSK", watchNonce2 != null);
-
-            // 5-part probe alone must NOT replace wifiCryptoSession before 7-part pairAuth arrives.
-            TestSupport.assertSame("5-part probe must not replace wifiCryptoSession prematurely",
-                    session1, TestSupport.getField(h.service, "wifiCryptoSession"));
-            TestSupport.assertTrue("Old session must remain open until 7-part pairAuth completes", !session1.isClosed());
-
-            // Now PC sends 7-part pairAuth to complete fast reconnect.
-            String pairAuth2 = ServiceTestSupport.buildPcHelloForTest(
-                    h.psk, PC_UPLINK_PORT, Protocol.UDP_DOWNLINK_PORT, pcNonce2, watchNonce2);
-            h.discSock.deliver(pairAuth2, h.lockedPcAddr, PC_DISCOVERY_PORT);
-
-            TestSupport.waitUntil(
-                    () -> TestSupport.getField(h.service, "wifiCryptoSession") != session1,
-                    2000, "7-part pairAuth must rotate wifiCryptoSession in-place");
+            // Wait until the audio thread actually continues encrypted uplink on the rotated session.
+            h.waitForDecryptedUplink(pcSession2, Protocol.TYPE_MIC_AUDIO, 2000L);
 
             WifiCrypto.Session session2 = (WifiCrypto.Session) TestSupport.getField(h.service, "wifiCryptoSession");
             byte[] activePcNonce = (byte[]) TestSupport.getField(h.service, "wifiActivePcNonce");
@@ -299,15 +417,160 @@ public class WifiSameIpFastReconnectTest {
             TestSupport.assertEquals("AudioRecord must not be released during in-place rotation",
                     0, h.audioRecordReleases.get());
         } finally {
+            if (pcSession1 != null) pcSession1.close();
+            if (pcSession2 != null) pcSession2.close();
+            h.close();
+        }
+    }
+
+    private static void testControllableInterleavingAtLoopStartPreservesAudioRecordAcrossRotation() throws Exception {
+        FastReconnectHarness h = new FastReconnectHarness();
+        WifiCrypto.Session pcSession1 = null;
+        WifiCrypto.Session pcSession2 = null;
+        try {
+            byte[] pcNonce1 = WifiCrypto.generateHandshakeNonce();
+            pcSession1 = h.establishInitialSession(pcNonce1);
+
+            final WifiCrypto.Session session1 =
+                    (WifiCrypto.Session) TestSupport.getField(h.service, "wifiCryptoSession");
+            int createsBefore = h.audioRecordCreates.get();
+            int disconnectsBefore = h.disconnectCallbacks.get();
+
+            // Pause the audio thread right after it acquires the old session1 snapshot at the top
+            // of runWifiLoop, rotate to session2 (closing session1), then resume the audio thread.
+            final CountDownLatch audioPausedWithOldSession = new CountDownLatch(1);
+            final CountDownLatch allowAudioResume = new CountDownLatch(1);
+            final AtomicBoolean pausedOnce = new AtomicBoolean(false);
+            h.sessionReadHook.set(session -> {
+                if (session == session1
+                        && !h.afterAudioRead
+                        && Thread.currentThread().getName().startsWith("NomiWiFi")
+                        && !Thread.currentThread().getName().startsWith("NomiWiFiDown")
+                        && pausedOnce.compareAndSet(false, true)) {
+                    audioPausedWithOldSession.countDown();
+                    try {
+                        allowAudioResume.await(5, TimeUnit.SECONDS);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
+                }
+            });
+
+            TestSupport.assertTrue("Audio thread must reach loop-start session read with old session1",
+                    audioPausedWithOldSession.await(2, TimeUnit.SECONDS));
+
+            // While audio thread is paused holding session1, perform same-IP fast reconnect so
+            // discovery publishes session2 and closes session1.
+            h.service.fakeClockMs.set(3000L);
+            byte[] pcNonce2 = WifiCrypto.generateHandshakeNonce();
+            pcSession2 = h.performSameIpFastReconnect(pcNonce2, session1);
+
+            // Release the audio thread and wait for it to actually stream encrypted audio on session2.
+            h.sessionReadHook.set(null);
+            allowAudioResume.countDown();
+            h.waitForDecryptedUplink(pcSession2, Protocol.TYPE_MIC_AUDIO, 2000L);
+
+            WifiCrypto.Session session2 = (WifiCrypto.Session) TestSupport.getField(h.service, "wifiCryptoSession");
+            TestSupport.assertTrue("Rotated session2 must be active and open",
+                    session2 != null && session2 != session1 && !session2.isClosed());
+            TestSupport.assertTrue("Watch must remain connected after interleaved rotation", h.service.isConnected());
+            TestSupport.assertEquals("No disconnect callback may fire across interleaved rotation",
+                    disconnectsBefore, h.disconnectCallbacks.get());
+            TestSupport.assertEquals("AudioRecord must be created only once across interleaved rotation",
+                    createsBefore, h.audioRecordCreates.get());
+            TestSupport.assertEquals("AudioRecord must never be released across interleaved rotation",
+                    0, h.audioRecordReleases.get());
+        } finally {
+            if (pcSession1 != null) pcSession1.close();
+            if (pcSession2 != null) pcSession2.close();
+            h.close();
+        }
+    }
+
+    private static void testRecoveryBranchPreservesSessionAcrossInPlaceRotation() throws Exception {
+        FastReconnectHarness h = new FastReconnectHarness();
+        WifiCrypto.Session pcSession1 = null;
+        WifiCrypto.Session pcSession2 = null;
+        try {
+            byte[] pcNonce1 = WifiCrypto.generateHandshakeNonce();
+            pcSession1 = h.establishInitialSession(pcNonce1);
+
+            final WifiCrypto.Session session1 =
+                    (WifiCrypto.Session) TestSupport.getField(h.service, "wifiCryptoSession");
+            int disconnectsBefore = h.disconnectCallbacks.get();
+
+            // Simulate an active call owning the audio route + a transient AudioRecord read error
+            // so runWifiLoop enters the desktop.needsReopen(...) recovery branch.
+            h.service.testAudioManager.mode = AudioManager.MODE_IN_COMMUNICATION;
+            h.injectReadErrors.set(1);
+
+            TestSupport.waitUntil(
+                    () -> h.audioRecordReleases.get() == 1,
+                    2000, "Recovery branch should release recorder while call owns audio route");
+            TestSupport.assertTrue("Wi-Fi lock must remain held during call-route recovery wait",
+                    h.service.testWifiLock.isHeld());
+
+            // Perform same-IP fast reconnect while the audio thread is waiting in the recovery branch.
+            h.service.fakeClockMs.set(3000L);
+            byte[] pcNonce2 = WifiCrypto.generateHandshakeNonce();
+            pcSession2 = h.performSameIpFastReconnect(pcNonce2, session1);
+
+            // End the call so the recovery branch reopens AudioRecord and resumes streaming.
+            h.service.testAudioManager.mode = AudioManager.MODE_NORMAL;
+            h.waitForDecryptedUplink(pcSession2, Protocol.TYPE_MIC_AUDIO, 3000L);
+
+            TestSupport.assertTrue("Watch must remain connected after rotation during recovery",
+                    h.service.isConnected());
+            TestSupport.assertEquals("No disconnect callback should fire on rotation during recovery",
+                    disconnectsBefore, h.disconnectCallbacks.get());
+            TestSupport.assertTrue("Wi-Fi lock must remain held (no resetWifiPeerAudioState teardown)",
+                    h.service.testWifiLock.isHeld());
+            TestSupport.assertEquals("AudioRecord should be created twice (initial + 1 recovery reopen)",
+                    2, h.audioRecordCreates.get());
+            TestSupport.assertEquals("AudioRecord should be released only once (for recovery reopen)",
+                    1, h.audioRecordReleases.get());
+        } finally {
+            if (pcSession1 != null) pcSession1.close();
+            if (pcSession2 != null) pcSession2.close();
+            h.close();
+        }
+    }
+
+    private static void testGenuineDisconnectStillCleansUpAudioRecord() throws Exception {
+        FastReconnectHarness h = new FastReconnectHarness();
+        WifiCrypto.Session pcSession1 = null;
+        try {
+            byte[] pcNonce1 = WifiCrypto.generateHandshakeNonce();
+            pcSession1 = h.establishInitialSession(pcNonce1);
+
+            TestSupport.assertTrue("Watch must be connected before genuine timeout", h.service.isConnected());
+            TestSupport.assertEquals("Initial AudioRecord should not be released yet",
+                    0, h.audioRecordReleases.get());
+
+            // Advance fake clock past WIFI_PEER_TIMEOUT_MS to trigger a genuine peer timeout disconnect.
+            h.service.fakeClockMs.set(1000L + AudioBridgeService.WIFI_PEER_TIMEOUT_MS + 500L);
+
+            TestSupport.waitUntil(
+                    () -> !h.service.isConnected() && h.audioRecordReleases.get() == 1,
+                    2000, "Genuine peer timeout must disconnect and release AudioRecord");
+            TestSupport.assertTrue("Disconnect callback must fire on genuine timeout",
+                    h.disconnectCallbacks.get() >= 1);
+            TestSupport.assertTrue("wifiCryptoSession must be cleared on genuine timeout",
+                    TestSupport.getField(h.service, "wifiCryptoSession") == null);
+            TestSupport.assertTrue("Wi-Fi lock must be released on genuine timeout",
+                    !h.service.testWifiLock.isHeld());
+        } finally {
+            if (pcSession1 != null) pcSession1.close();
             h.close();
         }
     }
 
     private static void testSameIpDuplicateActiveNonceProbeIsDroppedWithoutReply() throws Exception {
         FastReconnectHarness h = new FastReconnectHarness();
+        WifiCrypto.Session pcSession1 = null;
         try {
             byte[] pcNonce1 = WifiCrypto.generateHandshakeNonce();
-            h.establishInitialSession(pcNonce1);
+            pcSession1 = h.establishInitialSession(pcNonce1);
 
             WifiCrypto.Session session1 = (WifiCrypto.Session) TestSupport.getField(h.service, "wifiCryptoSession");
             int handshakesBefore = ((AtomicInteger) TestSupport.getField(h.service, "wifiHandshakeCount")).get();
@@ -324,15 +587,17 @@ public class WifiSameIpFastReconnectTest {
             TestSupport.assertEquals("Handshake count must remain unchanged",
                     handshakesBefore, ((AtomicInteger) TestSupport.getField(h.service, "wifiHandshakeCount")).get());
         } finally {
+            if (pcSession1 != null) pcSession1.close();
             h.close();
         }
     }
 
     private static void testConnectedProbeReplyCooldownRateLimitsUntilWindowExpires() throws Exception {
         FastReconnectHarness h = new FastReconnectHarness();
+        WifiCrypto.Session pcSession1 = null;
         try {
             byte[] pcNonce1 = WifiCrypto.generateHandshakeNonce();
-            h.establishInitialSession(pcNonce1);
+            pcSession1 = h.establishInitialSession(pcNonce1);
 
             final long cooldownMs = AudioBridgeService.WIFI_CONNECTED_PROBE_REPLY_COOLDOWN_MS;
             TestSupport.assertTrue("Cooldown constant must be within 250ms..500ms guardrail",
@@ -371,15 +636,17 @@ public class WifiSameIpFastReconnectTest {
             TestSupport.assertTrue("Reply after cooldown must authenticate with PSK",
                     ServiceTestSupport.parseAndVerifyWatchHelloForTest(replyD.payload, h.psk) != null);
         } finally {
+            if (pcSession1 != null) pcSession1.close();
             h.close();
         }
     }
 
     private static void testNonLockedIpAndInvalidHmacProbesAreRejectedWithoutDisturbingSession() throws Exception {
         FastReconnectHarness h = new FastReconnectHarness();
+        WifiCrypto.Session pcSession1 = null;
         try {
             byte[] pcNonce1 = WifiCrypto.generateHandshakeNonce();
-            h.establishInitialSession(pcNonce1);
+            pcSession1 = h.establishInitialSession(pcNonce1);
 
             WifiCrypto.Session session1 = (WifiCrypto.Session) TestSupport.getField(h.service, "wifiCryptoSession");
             int handshakesBefore = ((AtomicInteger) TestSupport.getField(h.service, "wifiHandshakeCount")).get();
@@ -409,6 +676,7 @@ public class WifiSameIpFastReconnectTest {
             TestSupport.assertEquals("Handshake count must remain unchanged",
                     handshakesBefore, ((AtomicInteger) TestSupport.getField(h.service, "wifiHandshakeCount")).get());
         } finally {
+            if (pcSession1 != null) pcSession1.close();
             h.close();
         }
     }

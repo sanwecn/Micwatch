@@ -2837,9 +2837,16 @@ public class AudioBridgeService extends Service {
             while (isSessionActive(gen)) {
                 maybeRenewWakeLock(gen);
                 WifiPeerSnapshot peer = wifiPeerSnapshot;
-                WifiCrypto.Session session = wifiCryptoSession;
+                WifiCrypto.Session session = readActiveWifiSession();
 
-                if (peer == null || session == null || session.isClosed()) {
+                if (peer == null || session == null) {
+                    synchronized (wifiPeerMonitor) {
+                        peer = wifiPeerSnapshot;
+                        session = readActiveWifiSession();
+                    }
+                }
+
+                if (peer == null || session == null) {
                     if (peerState.peerWasActive
                             || peerState.recorder != null
                             || peerState.duplexAudioRoutingActive
@@ -2855,9 +2862,9 @@ public class AudioBridgeService extends Service {
                         break;
                     }
                     synchronized (wifiPeerMonitor) {
-                        WifiCrypto.Session curSess = wifiCryptoSession;
+                        WifiCrypto.Session curSess = readActiveWifiSession();
                         if (isSessionActive(gen)
-                                && (wifiPeerSnapshot == null || curSess == null || curSess.isClosed())) {
+                                && (wifiPeerSnapshot == null || curSess == null)) {
                             long waitMs = computeWifiIdleWaitMs(clockElapsedMs(), peerState.disconnectedSinceMs);
                             if (waitMs <= 0L) {
                                 break;
@@ -2947,8 +2954,14 @@ public class AudioBridgeService extends Service {
                     wifiAudioReadErrors++;
                     releaseWifiRecorder(peerState.recorder);
                     peerState.recorder = null;
-                    while (isSessionActive(gen) && peer == wifiPeerSnapshot && session == wifiCryptoSession
-                            && !session.isClosed() && desktop.callOwnsRoute()) {
+                    while (isSessionActive(gen) && desktop.callOwnsRoute()) {
+                        WifiPeerSnapshot curPeer = wifiPeerSnapshot;
+                        WifiCrypto.Session curSession = readActiveWifiSession();
+                        if (curPeer == null || !curPeer.address.equals(peer.address) || curSession == null) {
+                            break;
+                        }
+                        peer = curPeer;
+                        session = curSession;
                         long tick = clockElapsedMs();
                         if (tick - lastWifiPeerSeenMs > wifiPeerTimeoutMs) break;
                         if (tick - lastDtxHbMs >= DTX_HEARTBEAT_MS) {
@@ -2965,12 +2978,16 @@ public class AudioBridgeService extends Service {
                     desktop.clearRetryCooldown();
                     peerState.nextDuplexRoutingRetryMs = Long.MIN_VALUE;
                     if (!isSessionActive(gen)) break;
-                    if (peer != wifiPeerSnapshot || session != wifiCryptoSession || session.isClosed()
+                    WifiPeerSnapshot curPeer = wifiPeerSnapshot;
+                    WifiCrypto.Session curSession = readActiveWifiSession();
+                    if (curPeer == null || !curPeer.address.equals(peer.address) || curSession == null
                             || clockElapsedMs() - lastWifiPeerSeenMs > wifiPeerTimeoutMs) {
                         desktop.updateFocus(false);
                         resetWifiPeerAudioState(peerState, allowDuplex);
                         continue;
                     }
+                    peer = curPeer;
+                    session = curSession;
                     peerState.recorder = reopenDesktopRecorder(
                             sampleRate, frameBytes, Protocol.WIRELESS_FRAME_MS, gen, null);
                     if (peerState.recorder == null) break;
@@ -2987,24 +3004,20 @@ public class AudioBridgeService extends Service {
                 }
 
                 peer = wifiPeerSnapshot;
-                session = wifiCryptoSession;
+                session = readActiveWifiSession();
                 long now = clockElapsedMs();
-                if (peer != null && (session == null || session.isClosed()
-                        || (now - lastWifiPeerSeenMs) > wifiPeerTimeoutMs)) {
-                    WifiCrypto.Session latestSession = wifiCryptoSession;
-                    if (latestSession != session && latestSession != null && !latestSession.isClosed()) {
-                        session = latestSession;
-                    }
-                }
-                if (peer != null && (session == null || session.isClosed()
+                if (peer != null && (session == null
                         || (now - lastWifiPeerSeenMs) > wifiPeerTimeoutMs)) {
                     synchronized (wifiPeerMonitor) {
-                        WifiCrypto.Session curSess = wifiCryptoSession;
-                        if (wifiPeerSnapshot == peer && (curSess == null || curSess.isClosed()
-                                || (now - lastWifiPeerSeenMs) > wifiPeerTimeoutMs)) {
+                        WifiPeerSnapshot curPeer = wifiPeerSnapshot;
+                        WifiCrypto.Session curSess = readActiveWifiSession();
+                        long seenNow = clockElapsedMs();
+                        if (curPeer == peer && (curSess == null
+                                || (seenNow - lastWifiPeerSeenMs) > wifiPeerTimeoutMs)) {
                             wifiPeerSnapshot = null;
                             peer = null;
-                        } else if (curSess != null && !curSess.isClosed()) {
+                        } else {
+                            peer = curPeer;
                             session = curSess;
                         }
                     }
@@ -3016,7 +3029,7 @@ public class AudioBridgeService extends Service {
                     }
                 }
 
-                if (peer == null || session == null || session.isClosed()) {
+                if (peer == null || session == null) {
                     // Peer timed out after 6.5s or session closed: immediately release audio hardware & Wi-Fi lock
                     desktop.updateFocus(false);
                     resetWifiPeerAudioState(peerState, allowDuplex);
@@ -3137,6 +3150,18 @@ public class AudioBridgeService extends Service {
         }
     }
 
+    WifiCrypto.Session readActiveWifiSession() {
+        WifiCrypto.Session session = wifiCryptoSession;
+        while (session != null && session.isClosed()) {
+            WifiCrypto.Session latest = wifiCryptoSession;
+            if (latest == session) {
+                return null;
+            }
+            session = latest;
+        }
+        return session;
+    }
+
     private void resetWifiSessionOnEncryptFailure(WifiCrypto.Session failedSession) {
         if (wifiCryptoSession != failedSession) {
             return;
@@ -3175,8 +3200,12 @@ public class AudioBridgeService extends Service {
                 payloadLen,
                 wirePkt);
         if (wireLen < 0) {
-            WifiCrypto.Session current = wifiCryptoSession;
-            if (current != session && current != null && !current.isClosed()) {
+            WifiCrypto.Session current = readActiveWifiSession();
+            if (current != null && current != session) {
+                WifiPeerSnapshot latestPeer = wifiPeerSnapshot;
+                if (latestPeer != null) {
+                    peer = latestPeer;
+                }
                 wireLen = current.encryptUplink(
                         packetType,
                         flags,
@@ -3718,8 +3747,8 @@ public class AudioBridgeService extends Service {
                     // Reject downlink packets when unpaired/disconnected or from a mismatched IP
                     continue;
                 }
-                WifiCrypto.Session session = wifiCryptoSession;
-                if (session == null || session.isClosed()) {
+                WifiCrypto.Session session = readActiveWifiSession();
+                if (session == null) {
                     continue;
                 }
                 if (!session.decryptDownlink(rxBuf, len, decrypted)) {
