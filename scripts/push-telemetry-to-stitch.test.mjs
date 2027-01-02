@@ -15,6 +15,7 @@ import {
   buildFallbackPayload,
   locateStitchJs,
   parseDiagnosticsErrorCounts,
+  readIniKey,
   resolveWorkspaceId,
   runStitch,
   validateIdentifier,
@@ -291,7 +292,7 @@ test('CLI rejects malicious workspaceId and savedContextId before executing stit
 
   // Also test invalid telemetry_context_id from config.ini
   fs.mkdirSync(appDir, { recursive: true });
-  fs.writeFileSync(path.join(appDir, 'config.ini'), 'telemetry_context_id=bad&id\n', 'utf8');
+  fs.writeFileSync(path.join(appDir, 'config.ini'), '[Settings]\ntelemetry_context_id=bad&id\n', 'utf8');
   const iniRes = spawnSync(
     process.execPath,
     [SCRIPT_PATH, '--dry-run', '--workspace', '99e359e4-4724-4360-bb4c-0edc1726944e'],
@@ -526,4 +527,73 @@ test('CLI --help documents config.ini and stitch_state.json state boundaries', (
   assert.match(res.stdout, /config\.ini/);
   assert.match(res.stdout, /telemetry_context_id/);
   assert.match(res.stdout, /stitch_state\.json/);
+});
+
+test('readIniKey aligns with config.hpp on BOMs, [Settings] scope, duplicate keys, comments, and latin-1 fallback', () => {
+  const tmpDir = makeTempDir('nomi-ini-interop-');
+  try {
+    const iniPath = path.join(tmpDir, 'config.ini');
+
+    // Missing file returns empty string
+    assert.equal(readIniKey(iniPath, 'telemetry_context_id'), '');
+
+    const multiSectionBody = [
+      'telemetry_context_id=pre_section_ctx',
+      '[Other]',
+      'telemetry_context_id=wrong_ctx',
+      'language=en-GB',
+      '; semicolon comment',
+      '# hash comment',
+      '  [sEtTiNgS]  ',
+      '; in-section comment',
+      '# in-section hash comment',
+      'telemetry_context_id=first_ctx',
+      'telemetry_context_id=second_ctx',
+      'language=en-US',
+      'language=zh-TW',
+      '[Trailing]',
+      'telemetry_context_id=trailing_ctx',
+      'language=en_AU',
+      '',
+    ].join('\r\n');
+
+    // UTF-16LE BOM
+    const utf16Buf = Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(multiSectionBody, 'utf16le')]);
+    fs.writeFileSync(iniPath, utf16Buf);
+    assert.equal(readIniKey(iniPath, 'telemetry_context_id'), 'second_ctx');
+    assert.equal(readIniKey(iniPath, 'language'), 'zh-TW');
+
+    // UTF-8 BOM
+    const utf8BomBuf = Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from(multiSectionBody, 'utf8')]);
+    fs.writeFileSync(iniPath, utf8BomBuf);
+    assert.equal(readIniKey(iniPath, 'telemetry_context_id'), 'second_ctx');
+    assert.equal(readIniKey(iniPath, 'TELEMETRY_CONTEXT_ID'), 'second_ctx');
+    assert.equal(readIniKey(iniPath, 'language'), 'zh-TW');
+
+    // Keys only outside [Settings] are ignored
+    fs.writeFileSync(
+      iniPath,
+      '[Other]\ntelemetry_context_id=wrong_ctx\n[Trailing]\ntelemetry_context_id=trailing_ctx\n',
+      'utf8',
+    );
+    assert.equal(readIniKey(iniPath, 'telemetry_context_id'), '');
+
+    // Invalid UTF-8 bytes fall back safely to latin-1 without throwing or returning empty
+    const invalidUtf8Buf = Buffer.concat([
+      Buffer.from('[Settings]\r\n; legacy ansi comment ', 'ascii'),
+      Buffer.from([0x80, 0xfe]),
+      Buffer.from('\r\ntelemetry_context_id=ctx-ansi-01\r\nlanguage=en_AU\r\n', 'ascii'),
+    ]);
+    fs.writeFileSync(iniPath, invalidUtf8Buf);
+    assert.equal(readIniKey(iniPath, 'telemetry_context_id'), 'ctx-ansi-01');
+    assert.equal(readIniKey(iniPath, 'language'), 'en_AU');
+
+    // Shared language tag values stored in [Settings] are read verbatim without truncation
+    for (const tag of ['zh-CN', 'zh-TW', 'zh_HK', 'en-US', 'en-GB', 'en_AU', '0', '1', '2', 'auto', 'invalid']) {
+      fs.writeFileSync(iniPath, `[Settings]\r\nlanguage=${tag}\r\n`, 'utf8');
+      assert.equal(readIniKey(iniPath, 'language'), tag);
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

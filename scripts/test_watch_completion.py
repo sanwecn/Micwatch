@@ -169,6 +169,74 @@ class CompletionTest(unittest.TestCase):
             "zh",
         )
 
+    def test_language_and_ini_interop_contract(self):
+        # Shared cross-language tag matrix (aligned with pc-companion-native/tests/config_helpers_test.cpp)
+        language_matrix = [
+            ("zh-CN", "zh"),
+            ("zh-TW", "zh"),
+            ("zh_HK", "zh"),
+            ("  ZH-hant-tw ", "zh"),
+            ("zh", "zh"),
+            ("chinese", "zh"),
+            ("2", "zh"),
+            ("en-US", "en"),
+            ("en-GB", "en"),
+            ("en_AU", "en"),
+            (" EN_gb ", "en"),
+            ("en", "en"),
+            ("english", "en"),
+            ("1", "en"),
+            ("0", "auto"),
+            ("auto", "auto"),
+            (" AUTO ", "auto"),
+            ("fr-FR", None),
+            ("jp", None),
+            ("invalid", None),
+            ("", None),
+            ("   ", None),
+        ]
+        for raw, expected in language_matrix:
+            with self.subTest(raw=raw):
+                self.assertEqual(watch_completion.parse_language(raw), expected)
+
+        cfg_file = self.state / "interop_config.ini"
+        body = (
+            "[Other]\r\n"
+            "language=en-GB\r\n"
+            "; semicolon comment\r\n"
+            "# hash comment\r\n"
+            "  [sEtTiNgS]  \r\n"
+            "; in-section comment\r\n"
+            "# in-section hash comment\r\n"
+            "language=en-US\r\n"
+            "language=zh-TW\r\n"
+            "[Trailing]\r\n"
+            "language=en_AU\r\n"
+        )
+
+        # UTF-16LE BOM
+        cfg_file.write_bytes(b"\xff\xfe" + body.encode("utf-16-le"))
+        self.assertEqual(watch_completion.read_config_language(cfg_file), "zh")
+
+        # UTF-8 BOM
+        cfg_file.write_bytes(b"\xef\xbb\xbf" + body.encode("utf-8"))
+        self.assertEqual(watch_completion.read_config_language(cfg_file), "zh")
+
+        # Duplicate key in [Settings] overwritten with English regional tag
+        en_body = (
+            "[Other]\nlanguage=zh_HK\n"
+            "[sEtTiNgS]\nlanguage=zh-CN\nlanguage=en-GB\n"
+            "[Trailing]\nlanguage=zh-TW\n"
+        )
+        cfg_file.write_bytes(en_body.encode("utf-8"))
+        self.assertEqual(watch_completion.read_config_language(cfg_file), "en")
+
+        # Non-UTF-8 bytes fall back safely via latin-1 without throwing
+        cfg_file.write_bytes(
+            b"[Settings]\r\n; non-utf8 comment \x80\xfe\r\nlanguage=en_AU\r\n"
+        )
+        self.assertEqual(watch_completion.read_config_language(cfg_file), "en")
+
     def test_format_message_bilingual_and_sanitization(self):
         self.assertEqual(
             watch_completion.format_message("Codex", lang="zh"),
