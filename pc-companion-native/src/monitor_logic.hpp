@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -8,11 +9,61 @@
 #include <string>
 
 #include "dsp.hpp"
+#include "idle_wait_policy.hpp"
 #include "protocol.hpp"
 #include "rnnoise_denoiser.hpp"
 #include "room_eq.hpp"
 
 namespace nomi {
+
+// Only the monitor consumer owns this timer. A short packet can stay below
+// the priming threshold indefinitely. Remember its absolute end, not a count:
+// more audio may arrive while WASAPI is waiting for the next render event.
+class MonitorIdleTracker {
+public:
+    bool beforePull(AudioRingBuffer& ring, bool primed, uint64_t nowMs) {
+        if (primed) {
+            tracking_ = false;
+            return false;
+        }
+        if (tracking_ && nowMs >= sinceMs_ && nowMs - sinceMs_ >= kRenderIdleParkMs) {
+            ring.commitRead(end_);
+            tracking_ = false;
+            if (ring.available() == 0) return true;
+        }
+        const auto snap = ring.readSnapshot();
+        const uint64_t end = snap.readPos + snap.available;
+        if (!tracking_ || end != end_ || nowMs < sinceMs_) {
+            tracking_ = true;
+            sinceMs_ = nowMs;
+            end_ = end;
+        }
+        return false;
+    }
+
+private:
+    bool tracking_ = false;
+    uint64_t sinceMs_ = 0;
+    uint64_t end_ = 0;
+};
+
+// Both sides exchange the flag: either the consumer sees the published
+// samples on its final check, or the producer signals the sleeping consumer.
+class MonitorWakeGate {
+public:
+    bool armIfEmpty(const AudioRingBuffer& ring) {
+        waiting_.exchange(true, std::memory_order_acq_rel);
+        if (ring.available() == 0) return true;
+        disarm();
+        return false;
+    }
+
+    bool onPush() { return waiting_.exchange(false, std::memory_order_acq_rel); }
+    void disarm() { waiting_.store(false, std::memory_order_release); }
+
+private:
+    std::atomic<bool> waiting_{false};
+};
 
 /**
  * Returns true if the local speaker monitor target resolves to the same render

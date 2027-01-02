@@ -703,6 +703,9 @@ public:
                     if (renderWakeEvent_) SetEvent(renderWakeEvent_);
                 }
             }
+            if (teeToMonitor && monitorWakeEvent_ && monitorWakeGate_.onPush()) {
+                SetEvent(monitorWakeEvent_);
+            }
         }
 
         if (calRes.completed) {
@@ -1510,6 +1513,7 @@ private:
                 uint16_t dstCh = ep.mixFormat->nChannels;
                 bool useFloat = isFloatFormat(ep.mixFormat);
                 resampler.reset();
+                MonitorIdleTracker idle;
 
                 while (monitorRunning_.load(std::memory_order_acquire) &&
                        !monitorReopen_.load(std::memory_order_acquire)) {
@@ -1531,6 +1535,24 @@ private:
 
                     if (resetMonitorResampler_.exchange(false, std::memory_order_acq_rel)) {
                         resampler.reset();
+                        idle = {};
+                    }
+
+                    // Check after the event wait: a fresh burst may have crossed the
+                    // expiry deadline and would otherwise prime the old prefix.
+                    if (idle.beforePull(monitorRing_, resampler.isPrimed(), GetTickCount64()) && monitorWakeEvent_) {
+                        if (FAILED(ep.audioClient->Stop())) break;
+                        if (monitorWakeGate_.armIfEmpty(monitorRing_)) {
+                            const DWORD wake = WaitForSingleObject(monitorWakeEvent_, INFINITE);
+                            monitorWakeGate_.disarm();
+                            if (wake != WAIT_OBJECT_0) break;
+                        }
+                        if (!monitorRunning_.load(std::memory_order_acquire) ||
+                            monitorReopen_.load(std::memory_order_acquire) || !monitorRing_.available())
+                            break;
+                        resampler.reset();
+                        if (FAILED(ep.audioClient->Start())) break;
+                        continue;
                     }
 
                     UINT32 padding = 0;
@@ -1546,12 +1568,13 @@ private:
                     float tgtMs = targetBufferMs_.load(std::memory_order_relaxed);
                     const bool fullPrime =
                         bufferPreset_.load(std::memory_order_relaxed) == BufferPreset::Balanced && tgtMs > 45.0f;
-                    resampler.pull(monitorRing_, monoBuf, avail, srcRate, dstRate, tgtMs, false, fullPrime);
-
-                    const float monGain = monitorGain.load(std::memory_order_relaxed);
-                    writeMonoFramesToRenderBuffer(monoBuf, avail, pData, dstCh, useFloat, monGain);
-
-                    if (FAILED(rc->ReleaseBuffer(avail, 0))) break;
+                    bool silent = false;
+                    resampler.pull(monitorRing_, monoBuf, avail, srcRate, dstRate, tgtMs, false, fullPrime, &silent);
+                    if (!silent) {
+                        const float monGain = monitorGain.load(std::memory_order_relaxed);
+                        writeMonoFramesToRenderBuffer(monoBuf, avail, pData, dstCh, useFloat, monGain);
+                    }
+                    if (FAILED(rc->ReleaseBuffer(avail, silent ? AUDCLNT_BUFFERFLAGS_SILENT : 0))) break;
                 }
                 ep.audioClient->Stop();
                 monitorPlaying_.store(false, std::memory_order_release);
@@ -1623,6 +1646,7 @@ private:
 
     AudioRingBuffer ring_;
     AudioRingBuffer monitorRing_;
+    MonitorWakeGate monitorWakeGate_;
     DriftResampler resampler_;
     RollingDropoutTracker dropoutTracker_;
     RnnoiseDenoiser denoiser_;

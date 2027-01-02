@@ -834,6 +834,70 @@ void testMonitorLoopReusedEnumeratorAndInfiniteSuppressionWait() {
 // ---------------------------------------------------------------------------
 // 6. WASAPI render idle-park policy & DriftResampler silent tail short-circuit
 // ---------------------------------------------------------------------------
+void testMonitorIdleRecovery() {
+    nomi::AudioRingBuffer ring;
+    nomi::DriftResampler resampler;
+    nomi::MonitorIdleTracker idle;
+    const std::vector<float> oldPacket(320, -0.25f);
+    const std::vector<float> fresh(640, 0.5f);
+    float out[480]{};
+    auto pull = [&]() {
+        bool silent = false;
+        resampler.pull(ring, out, 480, 16000, 48000, 45.0f, false, false, &silent);
+        return silent;
+    };
+    auto primeShort = [&]() {
+        ring.clear();
+        resampler.reset();
+        idle = {};
+        ring.push(oldPacket.data(), oldPacket.size(), 8192);
+        assert(!idle.beforePull(ring, resampler.isPrimed(), 1000));
+        assert(pull() && !resampler.isPrimed());
+        assert(ring.available() == 320);
+    };
+
+    // Within the grace period, the first packet still belongs to this speech burst.
+    primeShort();
+    ring.push(fresh.data(), fresh.size(), 8192);
+    assert(!idle.beforePull(ring, resampler.isPrimed(), 2499));
+    assert(!pull() && out[0] == -0.25f);
+    const size_t pending = ring.available();
+    assert(!idle.beforePull(ring, resampler.isPrimed(), 5000));
+    assert(ring.available() == pending);
+
+    // The render wait spans the deadline. Fresh samples are visible BEFORE pull.
+    primeShort();
+    assert(!idle.beforePull(ring, resampler.isPrimed(), 2499));
+    ring.push(fresh.data(), fresh.size(), 8192);
+    assert(!idle.beforePull(ring, resampler.isPrimed(), 2501));
+    assert(ring.available() == fresh.size());
+    assert(!pull() && out[0] == 0.5f);
+
+    // Partial progress restarts the timer. No follow-up packet means we can park.
+    primeShort();
+    ring.push(fresh.data(), 80, 8192);
+    assert(!idle.beforePull(ring, false, 2000));
+    assert(!idle.beforePull(ring, false, 2500));
+    assert(ring.available() == 400);
+    assert(idle.beforePull(ring, false, 3500));
+    assert(ring.available() == 0);
+
+    // Cover both orders of the last empty check and the producer's wake.
+    nomi::MonitorWakeGate gate;
+    ring.push(fresh.data(), fresh.size(), 8192);
+    assert(!gate.onPush());
+    assert(!gate.armIfEmpty(ring));
+    assert(!pull() && out[0] == 0.5f);
+    ring.clear();
+    resampler.reset();
+    assert(gate.armIfEmpty(ring));
+    ring.push(fresh.data(), fresh.size(), 8192);
+    assert(gate.onPush());
+    assert(!gate.onPush());
+    assert(!pull() && out[0] == 0.5f);
+    std::printf("[PASS] Monitor idle expiry, fresh audio across render wait and wake ordering\n");
+}
+
 void testRenderIdlePolicyAndSilentPullShortCircuit() {
     static_assert(nomi::kRenderIdleParkMs == 1500ULL);
 
@@ -1197,6 +1261,7 @@ int main() {
     testEventDrivenAdbWatchdog();
     testWifiEventDrivenUdpWait();
     testMonitorLoopReusedEnumeratorAndInfiniteSuppressionWait();
+    testMonitorIdleRecovery();
     testRenderIdlePolicyAndSilentPullShortCircuit();
     testRenderLoopParkingAndConcurrentPushRace();
 
