@@ -2,6 +2,7 @@
 
 import io
 import json
+import math
 import os
 import subprocess
 import sys
@@ -30,33 +31,20 @@ class CompletionTest(unittest.TestCase):
             "last_assistant_message": "private reply",
         }
 
-    @patch("watch_completion.time.time")
     @patch("watch_completion.subprocess.run")
-    def test_each_turn_alerts_once_in_the_same_session(self, run, mock_time):
+    def test_each_turn_alerts_once_in_the_same_session(self, run):
         run.return_value.returncode = 0
-        state_file = self.state / "Codex.last"
-        base_time = 1_700_000_000.0
-        steps = (
-            ("first-turn", base_time, True),
-            ("first-turn", base_time + 1.0, False),
-            ("second-turn", base_time + 2.0, True),
-            ("second-turn", base_time + 3.0, False),
-        )
-        for turn, now, should_write in steps:
-            mock_time.return_value = now
+        for turn in ("first-turn", "first-turn", "second-turn", "second-turn"):
             self.event["turn_id"] = turn
             watch_completion.notify(
                 "Codex", self.event, self.exe, self.state, lang="zh"
             )
-            if should_write:
-                self.assertTrue(state_file.exists())
-                os.utime(state_file, (now, now))
         self.assertEqual(run.call_count, 2)
         for call in run.call_args_list:
             self.assertEqual(
                 call.args[0], [str(self.exe), "--alert", "strong", "Codex 任务完成"]
             )
-        token = state_file.read_text("ascii")
+        token = (self.state / "Codex.last").read_text("ascii")
         self.assertNotIn("private reply", token)
         self.assertNotIn("second-turn", token)
 
@@ -71,8 +59,17 @@ class CompletionTest(unittest.TestCase):
         watch_completion.notify("Codex", self.event, self.exe, self.state, lang="zh")
         self.assertEqual(run.call_count, 1)
 
-        # Small negative skew (e.g. Windows NTFS st_mtime slightly ahead of time.time())
-        # still deduplicates the repeated Stop event.
+        # Sub-microsecond negative skew (e.g. ~-0.24us float64 rounding between
+        # time.time() and NTFS st_mtime) still deduplicates the repeated Stop event.
+        actual_mtime = state_file.stat().st_mtime
+        tiny_negative = math.nextafter(actual_mtime, -math.inf)
+        self.assertLess(tiny_negative - actual_mtime, 0.0)
+        mock_time.return_value = tiny_negative
+        watch_completion.notify("Codex", self.event, self.exe, self.state, lang="zh")
+        self.assertEqual(run.call_count, 1)
+
+        # Small millisecond negative skew (e.g. Windows NTFS st_mtime slightly ahead
+        # of time.time()) also deduplicates the repeated Stop event.
         os.utime(state_file, (base_time + 0.05, base_time + 0.05))
         mock_time.return_value = base_time
         watch_completion.notify("Codex", self.event, self.exe, self.state, lang="zh")
