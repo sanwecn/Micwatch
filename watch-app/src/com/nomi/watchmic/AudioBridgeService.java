@@ -214,6 +214,7 @@ public class AudioBridgeService extends Service {
     private final AtomicBoolean destroying = new AtomicBoolean(false);
     private final AtomicBoolean stopPending = new AtomicBoolean(false);
     private final AtomicInteger sessionGen = new AtomicInteger(0);
+    private final AtomicLong controlRequestSeq = new AtomicLong(0L);
     private final ExecutorService controlExecutor = Executors.newSingleThreadExecutor();
     private final ExecutorService storageExecutor = createStorageExecutor();
 
@@ -1377,8 +1378,9 @@ public class AudioBridgeService extends Service {
     public void startMode(final Mode mode) {
         if (destroying.get() || controlExecutor.isShutdown()) return;
         stopPending.set(false);
+        final long reqSeq = controlRequestSeq.incrementAndGet();
         try {
-            controlExecutor.execute(() -> startModeInternal(mode));
+            controlExecutor.execute(() -> startModeInternal(mode, reqSeq));
         } catch (RejectedExecutionException ignored) {}
     }
 
@@ -1389,6 +1391,7 @@ public class AudioBridgeService extends Service {
 
     private void enqueueStopBridge() {
         if (controlExecutor.isShutdown() || !stopPending.compareAndSet(false, true)) return;
+        controlRequestSeq.incrementAndGet();
         try {
             controlExecutor.execute(() -> {
                 stopPending.set(false);
@@ -1453,6 +1456,10 @@ public class AudioBridgeService extends Service {
     }
 
     private synchronized void startModeInternal(Mode mode) {
+        startModeInternal(mode, controlRequestSeq.get());
+    }
+
+    private synchronized void startModeInternal(Mode mode, final long sessionControlSeq) {
         if (destroying.get()) return;
         Mode previousMode = currentMode;
         stopBridgeInternal();
@@ -1489,10 +1496,10 @@ public class AudioBridgeService extends Service {
             workerThread = new Thread(() -> runUsbLoop(gen), "NomiUSB");
             workerThread.start();
         } else if (mode == Mode.WIFI) {
-            workerThread = new Thread(() -> runWifiLoop(gen, true), "NomiWiFi");
+            workerThread = new Thread(() -> runWifiLoop(gen, true, sessionControlSeq), "NomiWiFi");
             workerThread.start();
         } else if (mode == Mode.WIFI_MIC) {
-            workerThread = new Thread(() -> runWifiLoop(gen, false), "NomiWiFiMic");
+            workerThread = new Thread(() -> runWifiLoop(gen, false, sessionControlSeq), "NomiWiFiMic");
             workerThread.start();
         } else if (mode == Mode.BLUETOOTH) {
             workerThread = new Thread(() -> runBluetoothLoop(gen), "NomiBT");
@@ -1690,6 +1697,43 @@ public class AudioBridgeService extends Service {
         notifyConnected(false);
         notifyLevel(0f);
         notifyBridgeError(error, recoverable);
+    }
+
+    /**
+     * Orders Wi-Fi worker failure reporting behind already-submitted stop/mode-switch control
+     * requests on controlExecutor and checks the synchronously incremented controlRequestSeq so a
+     * queued stop or mode switch is never misreported as a recording error.
+     *
+     * @return true when controlExecutor owns final session teardown (either via an already-queued
+     *         stop/switch request or via the newly queued failSession task), so the worker's
+     *         finally block must skip cleanupOnWorkerExit(gen).
+     */
+    private boolean deferWifiFailureToControl(
+            final int gen,
+            final long sessionControlSeq,
+            final BridgeError error,
+            final boolean recoverable,
+            final String logMessage) {
+        if (destroying.get() || error == null) {
+            return false;
+        }
+        if (controlRequestSeq.get() != sessionControlSeq) {
+            return true;
+        }
+        if (controlExecutor.isShutdown()) {
+            return false;
+        }
+        try {
+            controlExecutor.execute(() -> {
+                if (isSessionActive(gen) && controlRequestSeq.get() == sessionControlSeq) {
+                    Log.e(TAG, logMessage);
+                    failSession(gen, error, recoverable);
+                }
+            });
+            return true;
+        } catch (RejectedExecutionException ignored) {
+            return false;
+        }
     }
 
     private void resetSpeakerVisualState() {
@@ -2760,7 +2804,7 @@ public class AudioBridgeService extends Service {
         }
     }
 
-    private void runWifiLoop(final int gen, final boolean allowDuplex) {
+    private void runWifiLoop(final int gen, final boolean allowDuplex, final long sessionControlSeq) {
         final int sampleRate = Protocol.SR_WIFI;
         final int samples = Protocol.frameSamples(sampleRate, Protocol.WIRELESS_FRAME_MS);
         final int frameBytes = samples * 2;
@@ -2780,6 +2824,7 @@ public class AudioBridgeService extends Service {
 
         WifiPeerAudioState peerState = new WifiPeerAudioState();
         DesktopCapture desktop = new DesktopCapture(audioManager, this::clockElapsedMs);
+        boolean failureDeferredToControl = false;
 
         try {
             if (!awaitWifiPskReady(gen)) {
@@ -2974,8 +3019,12 @@ public class AudioBridgeService extends Service {
                             sampleRate, frameBytes, Protocol.WIRELESS_FRAME_MS, gen, null);
                     if (peerState.recorder == null) {
                         if (isSessionActive(gen)) {
-                            Log.e(TAG, "Wi-Fi AudioRecord reopen exhausted for " + sampleRate + "Hz");
-                            failSession(gen, BridgeError.AUDIO_INIT_FAILED, true);
+                            failureDeferredToControl = deferWifiFailureToControl(
+                                    gen,
+                                    sessionControlSeq,
+                                    BridgeError.AUDIO_INIT_FAILED,
+                                    true,
+                                    "Wi-Fi AudioRecord reopen exhausted for " + sampleRate + "Hz");
                         }
                         break;
                     }
@@ -2984,8 +3033,12 @@ public class AudioBridgeService extends Service {
                 if (read <= 0) {
                     if (read < 0) wifiAudioReadErrors++;
                     if (isSessionActive(gen)) {
-                        Log.e(TAG, "Wi-Fi AudioRecord unrecoverable read error: " + read);
-                        failSession(gen, BridgeError.AUDIO_INIT_FAILED, true);
+                        failureDeferredToControl = deferWifiFailureToControl(
+                                gen,
+                                sessionControlSeq,
+                                BridgeError.AUDIO_INIT_FAILED,
+                                true,
+                                "Wi-Fi AudioRecord unrecoverable read error: " + read);
                     }
                     break;
                 }
@@ -3132,7 +3185,9 @@ public class AudioBridgeService extends Service {
                 restoreAudioRouting();
             }
             releaseWifiLock();
-            cleanupOnWorkerExit(gen);
+            if (!failureDeferredToControl) {
+                cleanupOnWorkerExit(gen);
+            }
         }
     }
 
