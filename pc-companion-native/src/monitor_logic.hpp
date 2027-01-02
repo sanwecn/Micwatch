@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <string>
 
 #include "dsp.hpp"
@@ -305,6 +306,67 @@ inline bool resolveEchoBlockedWithHold(bool duplexConnected, bool paused, bool e
         return false;
     }
     return nowMs >= lastEchoBlockedMs && (nowMs - lastEchoBlockedMs) < holdMs;
+}
+
+/**
+ * Evaluates the effective echo-blocked state via resolveEchoBlockedWithHold and updates
+ * notifiedEchoBlocked to match. Returns true if and only if the effective state changed
+ * (meaning the UI / tray should be notified via WM_APP_STATE_CHANGED).
+ */
+inline bool syncEffectiveEchoBlockedState(bool& notifiedEchoBlocked, bool duplexConnected, bool paused,
+                                          bool echoInterlockEnabled, bool localMonitorEnabled, bool echoBlockedActive,
+                                          uint64_t lastDownlinkActiveMs, uint64_t lastEchoBlockedMs,
+                                          uint64_t lastPassedMicMs, uint64_t nowMs,
+                                          uint64_t interlockWindowMs = kEchoInterlockWindowMs,
+                                          uint64_t holdMs = kEchoBlockedHoldMs) noexcept {
+    const bool effective = resolveEchoBlockedWithHold(
+        duplexConnected, paused, echoInterlockEnabled, localMonitorEnabled, echoBlockedActive, lastDownlinkActiveMs,
+        lastEchoBlockedMs, lastPassedMicMs, nowMs, interlockWindowMs, holdMs);
+    const bool changed = (effective != notifiedEchoBlocked);
+    notifiedEchoBlocked = effective;
+    return changed;
+}
+
+/**
+ * Computes the remaining milliseconds until resolveEchoBlockedWithHold(...) transitions
+ * from true to false, assuming no new downlink audio or uplink mic frames arrive.
+ *
+ * Returns:
+ * - UINT32_MAX (kInfiniteWaitMs) when notifiedEchoBlocked is false (no pending expiry
+ *   transition to notify -> zero extra wakeups when idle).
+ * - 0 when notifiedEchoBlocked is true and the effective echo-blocked state is already false.
+ * - Exact positive remaining ms until max(interlockExpiry, holdExpiry) otherwise.
+ */
+inline uint32_t computeEchoBlockedExpiryWaitMs(bool notifiedEchoBlocked, bool duplexConnected, bool paused,
+                                               bool echoInterlockEnabled, bool localMonitorEnabled,
+                                               bool echoBlockedActive, uint64_t lastDownlinkActiveMs,
+                                               uint64_t lastEchoBlockedMs, uint64_t lastPassedMicMs, uint64_t nowMs,
+                                               uint64_t interlockWindowMs = kEchoInterlockWindowMs,
+                                               uint64_t holdMs = kEchoBlockedHoldMs) noexcept {
+    if (!notifiedEchoBlocked) {
+        return std::numeric_limits<uint32_t>::max();
+    }
+    if (!resolveEchoBlockedWithHold(duplexConnected, paused, echoInterlockEnabled, localMonitorEnabled,
+                                    echoBlockedActive, lastDownlinkActiveMs, lastEchoBlockedMs, lastPassedMicMs, nowMs,
+                                    interlockWindowMs, holdMs)) {
+        return 0u;
+    }
+    uint64_t expiryMs = 0ULL;
+    if (echoBlockedActive && lastDownlinkActiveMs > 0ULL && nowMs >= lastDownlinkActiveMs &&
+        (nowMs - lastDownlinkActiveMs) < interlockWindowMs) {
+        expiryMs = std::max(expiryMs, lastDownlinkActiveMs + interlockWindowMs);
+    }
+    const bool clearedByPassedMic = (lastPassedMicMs > 0ULL && lastPassedMicMs >= lastEchoBlockedMs);
+    if (!clearedByPassedMic && lastEchoBlockedMs > 0ULL && nowMs >= lastEchoBlockedMs &&
+        (nowMs - lastEchoBlockedMs) < holdMs) {
+        expiryMs = std::max(expiryMs, lastEchoBlockedMs + holdMs);
+    }
+    if (nowMs >= expiryMs) {
+        return 0u;
+    }
+    const uint64_t rem = expiryMs - nowMs;
+    constexpr uint64_t kMaxWait = static_cast<uint64_t>(std::numeric_limits<uint32_t>::max() - 1u);
+    return static_cast<uint32_t>(std::min(rem, kMaxWait));
 }
 
 inline uint8_t buildWifiControlFlags(bool muted, bool duplexDesired) {

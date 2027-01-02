@@ -1777,6 +1777,7 @@ private:
                     }
                 }
                 if (stoppedDuplex) {
+                    clearEchoBlockedState();
                     {
                         std::lock_guard<std::mutex> lbLk(wifiLoopbackMtx_);
                         syncWifiLoopbackLocked();
@@ -1947,9 +1948,11 @@ private:
     }
 
     void clearEchoBlockedState() noexcept {
+        std::lock_guard<std::mutex> lk(echoNotifyMtx_);
         echoBlocked_.store(false, std::memory_order_release);
         lastEchoBlockedMs_.store(0, std::memory_order_release);
         lastPassedMicMs_.store(0, std::memory_order_release);
+        notifiedEchoBlocked_ = false;
     }
 
     bool isEchoBlockedNow(uint64_t nowMs) const noexcept {
@@ -1959,6 +1962,39 @@ private:
             localMonitorEnabled_.load(std::memory_order_acquire), echoBlocked_.load(std::memory_order_acquire),
             lastDownlinkActiveMs_.load(std::memory_order_relaxed), lastEchoBlockedMs_.load(std::memory_order_acquire),
             lastPassedMicMs_.load(std::memory_order_acquire), nowMs);
+    }
+
+    bool syncEffectiveEchoBlockedLocked(uint64_t nowMs) noexcept {
+        const bool duplexConnected = (transportOwnership_.activeTransport() == ActiveTransport::WifiDuplex);
+        return syncEffectiveEchoBlockedState(
+            notifiedEchoBlocked_, duplexConnected, paused_.load(std::memory_order_acquire),
+            echoInterlock_.load(std::memory_order_acquire), localMonitorEnabled_.load(std::memory_order_acquire),
+            echoBlocked_.load(std::memory_order_acquire), lastDownlinkActiveMs_.load(std::memory_order_relaxed),
+            lastEchoBlockedMs_.load(std::memory_order_acquire), lastPassedMicMs_.load(std::memory_order_acquire),
+            nowMs);
+    }
+
+    bool syncEffectiveEchoBlockedAndNotify(uint64_t nowMs) {
+        bool changed = false;
+        {
+            std::lock_guard<std::mutex> lk(echoNotifyMtx_);
+            changed = syncEffectiveEchoBlockedLocked(nowMs);
+        }
+        if (changed) {
+            notifyStateChanged();
+        }
+        return changed;
+    }
+
+    uint32_t echoBlockedExpiryWaitMs(uint64_t nowMs) const noexcept {
+        std::lock_guard<std::mutex> lk(echoNotifyMtx_);
+        const bool duplexConnected = (transportOwnership_.activeTransport() == ActiveTransport::WifiDuplex);
+        return computeEchoBlockedExpiryWaitMs(
+            notifiedEchoBlocked_, duplexConnected, paused_.load(std::memory_order_acquire),
+            echoInterlock_.load(std::memory_order_acquire), localMonitorEnabled_.load(std::memory_order_acquire),
+            echoBlocked_.load(std::memory_order_acquire), lastDownlinkActiveMs_.load(std::memory_order_relaxed),
+            lastEchoBlockedMs_.load(std::memory_order_acquire), lastPassedMicMs_.load(std::memory_order_acquire),
+            nowMs);
     }
 
     // Caller must hold audioStateTransitionMtx_ after transportOwnership_.release(...) returns true.
@@ -4172,8 +4208,16 @@ private:
                 if (frame.kind == WifiDownlinkFrameKind::Audio &&
                     lastDownlinkActiveMs_.load(std::memory_order_relaxed) == frame.timestampMs &&
                     shouldBlockEchoInterlock(true, false, echoInterlock_.load(std::memory_order_relaxed), true)) {
-                    echoBlocked_.store(true, std::memory_order_release);
-                    lastEchoBlockedMs_.store(frame.timestampMs, std::memory_order_release);
+                    bool notifyEchoTransition = false;
+                    {
+                        std::lock_guard<std::mutex> lk(echoNotifyMtx_);
+                        echoBlocked_.store(true, std::memory_order_release);
+                        lastEchoBlockedMs_.store(frame.timestampMs, std::memory_order_release);
+                        notifyEchoTransition = syncEffectiveEchoBlockedLocked(frame.timestampMs);
+                    }
+                    if (notifyEchoTransition) {
+                        notifyStateChanged();
+                    }
                 }
             }
             if (!running_.load(std::memory_order_acquire)) break;
@@ -4184,6 +4228,7 @@ private:
                 uint32_t waitMs = kInfiniteWaitMs;
                 if (downlinkActive) {
                     const uint64_t nowMs = GetTickCount64();
+                    syncEffectiveEchoBlockedAndNotify(nowMs);
                     waitMs = computeWifiDownlinkWaitMs(
                         true, nowMs, lastDownlinkActiveMs_.load(std::memory_order_relaxed),
                         lastDownlinkSentMs_.load(std::memory_order_relaxed), spkLevel_.load(std::memory_order_relaxed),
@@ -4205,6 +4250,7 @@ private:
                         }
                         waitMs = static_cast<uint32_t>(kWifiDownlinkHeartbeatIntervalMs);
                     }
+                    waitMs = std::min(waitMs, echoBlockedExpiryWaitMs(nowMs));
                 }
                 if (wifiDownlinkWakeEvent_) {
                     const DWORD timeout = (waitMs == kInfiniteWaitMs) ? INFINITE : static_cast<DWORD>(waitMs);
@@ -4482,21 +4528,29 @@ private:
                 const WifiUplinkEchoGateResult echoGate =
                     evaluateWifiUplinkEchoGate(type, dec.payloadLen, isMuted, wantDuplex, localMon,
                                                echoInterlock_.load(std::memory_order_relaxed), lastDlMs, now);
-                if (echoGate.echoInterlockActive) {
-                    echoBlocked_.store(true, std::memory_order_release);
-                    lastEchoBlockedMs_.store(now, std::memory_order_release);
-                } else {
-                    echoBlocked_.store(false, std::memory_order_release);
-                }
                 if (echoGate.dropMicPacket) {
                     audio_.setTelemetrySuppressed(true);
                     micLevel_.store(0.0f, std::memory_order_relaxed);
                     micPeakDbfs_.store(kMicMeterFloorDbfs, std::memory_order_relaxed);
                 } else {
                     handleWatchMicPacket(type, dec.payload, dec.payloadLen, srKhz, 16000u, true, isMuted, !wantDuplex);
-                    if (echoGate.passedNonMutedMicAudio) {
-                        lastPassedMicMs_.store(now, std::memory_order_release);
+                }
+                bool notifyEchoTransition = false;
+                {
+                    std::lock_guard<std::mutex> lk(echoNotifyMtx_);
+                    if (echoGate.echoInterlockActive) {
+                        echoBlocked_.store(true, std::memory_order_release);
+                        lastEchoBlockedMs_.store(now, std::memory_order_release);
+                    } else {
+                        echoBlocked_.store(false, std::memory_order_release);
+                        if (echoGate.passedNonMutedMicAudio) {
+                            lastPassedMicMs_.store(now, std::memory_order_release);
+                        }
                     }
+                    notifyEchoTransition = syncEffectiveEchoBlockedLocked(now);
+                }
+                if (notifyEchoTransition) {
+                    notifyStateChanged();
                 }
             };
 
@@ -5136,6 +5190,8 @@ private:
     std::atomic<bool> echoBlocked_{false};
     std::atomic<uint64_t> lastEchoBlockedMs_{0};
     std::atomic<uint64_t> lastPassedMicMs_{0};
+    mutable std::mutex echoNotifyMtx_;
+    bool notifiedEchoBlocked_ = false;
     std::atomic<bool> localMonitorEnabled_{false};
 
     std::mutex monitorOpMtx_;
