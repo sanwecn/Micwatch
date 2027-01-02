@@ -14,6 +14,8 @@ import java.io.IOException;
 
 /** Owned by the alert window. All player operations and callbacks run on its main looper. */
 final class StrongAlertSound {
+    static final String DOOR_ALERT_AUDIO_FILENAME = "door-alert.audio";
+
     enum PlaybackStatus {
         NONE,
         CUSTOM_PLAYING,
@@ -95,7 +97,7 @@ final class StrongAlertSound {
         try {
             File dir = context.getExternalFilesDir(null);
             if (dir != null) {
-                File file = new File(dir, "door-alert.audio");
+                File file = new File(dir, DOOR_ALERT_AUDIO_FILENAME);
                 if (file.isFile()) {
                     prepare(context, file);
                     return;

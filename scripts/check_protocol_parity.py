@@ -14,6 +14,8 @@ Checks enforced (Python 3 standard library only):
   4. RIR room calibration sweep parameters between room_eq.hpp and AudioBridgeService.java.
   5. Barometer door sentinel sensitivity thresholds between door_sentinel.hpp and
      BarometerDoorDetector.java.
+  6. Custom door alert audio filename contract between door_music.hpp and
+     StrongAlertSound.java.
 """
 
 from __future__ import annotations
@@ -85,6 +87,10 @@ DOOR_SENTINEL_THRESHOLD_MAP: tuple[tuple[str, str, str], ...] = (
 
 BARO_BASE_HPA_CONSTANT = "SENSOR_LIVE_BARO_BASE_HPA"
 
+DOOR_MUSIC_FILENAME_CPP_CONSTANT = "kDoorMusicFileName"
+DOOR_MUSIC_DEVICE_PATH_CPP_CONSTANT = "kDoorMusicDevicePath"
+DOOR_MUSIC_FILENAME_JAVA_CONSTANT = "DOOR_ALERT_AUDIO_FILENAME"
+
 UPPER_SNAKE_RE = re.compile(r"^[A-Z][A-Z0-9_]+$")
 
 # Preserves string/char literals while stripping // and /* ... */ comments.
@@ -121,6 +127,12 @@ _FLOAT_LITERAL_RE = re.compile(
 _INT_LITERAL_TOKEN_RE = re.compile(r"\b(0[xX][0-9a-fA-F_]+|\d[\d_]*)(?:[uUlL]{1,3})?\b")
 
 _ORDINAL_CALL_RE = re.compile(r"\.\s*(ordinal)\s*\(")
+
+_CPP_DEFINE_RE = re.compile(
+    r"^\s*#\s*define\s+([A-Za-z_][A-Za-z0-9_]*)\s+(.+?)\s*$", re.MULTILINE
+)
+
+_CPP_STRING_TOKEN_RE = re.compile(r'"(?:\\.|[^"\\])*"(?:sv)?|[A-Za-z_][A-Za-z0-9_]*')
 
 
 @dataclass(frozen=True)
@@ -163,6 +175,7 @@ class ParitySummary:
     bridge_error_enum_entries: int
     rir_sweep_params: int
     door_sentinel_thresholds: int
+    door_music_audio_contracts: int
 
 
 def _read_text(path: Path) -> str:
@@ -810,6 +823,98 @@ def parse_java_barometer_door_thresholds(path: Path) -> dict[str, ConstantValue]
     return constants
 
 
+def _resolve_cpp_string_expr(
+    raw_expr: str,
+    macros: dict[str, str],
+    visiting: frozenset[str] = frozenset(),
+) -> str | None:
+    expr = _strip_outer_parens(raw_expr)
+    sv_ctor = re.fullmatch(r"(?:std::)?string_view\s*[\({](.*)[\)}]", expr, re.DOTALL)
+    if sv_ctor:
+        expr = sv_ctor.group(1).strip()
+    if not expr:
+        return None
+
+    parts: list[str] = []
+    pos = 0
+    n = len(expr)
+    while pos < n:
+        while pos < n and expr[pos].isspace():
+            pos += 1
+        if pos >= n:
+            break
+        match = _CPP_STRING_TOKEN_RE.match(expr, pos)
+        if not match:
+            return None
+        tok = match.group(0)
+        pos = match.end()
+        if tok.startswith('"'):
+            lit = tok[:-2] if tok.endswith('"sv') else tok
+            try:
+                parsed = ast.literal_eval(lit)
+            except (SyntaxError, ValueError):
+                return None
+            if not isinstance(parsed, str):
+                return None
+            parts.append(parsed)
+        else:
+            if tok in visiting or tok not in macros:
+                return None
+            resolved = _resolve_cpp_string_expr(macros[tok], macros, visiting | {tok})
+            if resolved is None:
+                return None
+            parts.append(resolved)
+
+    return "".join(parts) if parts else None
+
+
+def parse_cpp_door_music_constants(path: Path) -> dict[str, str]:
+    cleaned = _strip_comments(_read_text(path))
+    macros = {
+        match.group(1): match.group(2) for match in _CPP_DEFINE_RE.finditer(cleaned)
+    }
+    ns_match = re.search(r"\bnamespace\s+nomi\s*\{", cleaned)
+    if not ns_match:
+        raise ValueError(f"{path}: could not find 'namespace nomi {{' block.")
+    body = _extract_brace_block(cleaned, ns_match.end() - 1)
+    top_level = _extract_top_level_of_block(body)
+
+    target_names = {
+        DOOR_MUSIC_FILENAME_CPP_CONSTANT,
+        DOOR_MUSIC_DEVICE_PATH_CPP_CONSTANT,
+    }
+    constants: dict[str, str] = {}
+    for match in _CPP_CONSTEXPR_RE.finditer(top_level):
+        name, raw_expr = match.group(1), match.group(2)
+        if name not in target_names:
+            continue
+        if name in constants:
+            raise ValueError(f"{path}: duplicate door music constexpr '{name}'.")
+        resolved = _resolve_cpp_string_expr(raw_expr, macros)
+        if resolved is not None:
+            constants[name] = resolved
+    return constants
+
+
+def parse_java_strong_alert_sound_constants(path: Path) -> dict[str, ConstantValue]:
+    cleaned = _strip_comments(_read_text(path))
+    cls_match = re.search(r"\bclass\s+StrongAlertSound\b[^{]*\{", cleaned)
+    if not cls_match:
+        raise ValueError(f"{path}: could not find 'class StrongAlertSound {{' block.")
+    body = _extract_brace_block(cleaned, cls_match.end() - 1)
+    top_level = _extract_top_level_of_block(body)
+
+    constants: dict[str, ConstantValue] = {}
+    for match in _JAVA_STATIC_FINAL_CONST_RE.finditer(top_level):
+        name, raw_expr = match.group(1), match.group(2)
+        if not UPPER_SNAKE_RE.fullmatch(name):
+            continue
+        if name in constants:
+            raise ValueError(f"{path}: duplicate StrongAlertSound constant '{name}'.")
+        constants[name] = _normalize_constant_value(raw_expr, constants)
+    return constants
+
+
 def check_protocol_parity(
     cpp_protocol: Path,
     java_protocol: Path,
@@ -822,6 +927,8 @@ def check_protocol_parity(
     cpp_room_eq: Path,
     cpp_door_sentinel: Path,
     java_barometer_door_detector: Path,
+    cpp_door_music: Path,
+    java_strong_alert_sound: Path,
 ) -> tuple[ParitySummary, list[str]]:
     errors: list[str] = []
 
@@ -1037,6 +1144,58 @@ def check_protocol_parity(
                 f"  {java_barometer_door_detector} ({java_name}): {_format_value(java_door[java_name])}"
             )
 
+    # 8. Custom door alert audio filename contract (door_music.hpp vs StrongAlertSound.java)
+    cpp_door_music_consts = parse_cpp_door_music_constants(cpp_door_music)
+    java_strong_alert_consts = parse_java_strong_alert_sound_constants(
+        java_strong_alert_sound
+    )
+    cpp_door_filename = cpp_door_music_consts.get(DOOR_MUSIC_FILENAME_CPP_CONSTANT)
+    cpp_door_device_path = cpp_door_music_consts.get(
+        DOOR_MUSIC_DEVICE_PATH_CPP_CONSTANT
+    )
+    java_door_filename_raw = java_strong_alert_consts.get(
+        DOOR_MUSIC_FILENAME_JAVA_CONSTANT
+    )
+    java_door_filename = (
+        java_door_filename_raw if isinstance(java_door_filename_raw, str) else None
+    )
+
+    if not cpp_door_filename:
+        errors.append(
+            f"Missing door music filename constant '{DOOR_MUSIC_FILENAME_CPP_CONSTANT}' "
+            f"in {cpp_door_music}."
+        )
+    if not cpp_door_device_path:
+        errors.append(
+            f"Missing door music device path constant '{DOOR_MUSIC_DEVICE_PATH_CPP_CONSTANT}' "
+            f"in {cpp_door_music}."
+        )
+    if (
+        cpp_door_filename
+        and cpp_door_device_path
+        and not cpp_door_device_path.endswith(f"/{cpp_door_filename}")
+    ):
+        errors.append(
+            f"{cpp_door_music}: '{DOOR_MUSIC_DEVICE_PATH_CPP_CONSTANT}' "
+            f"({_format_value(cpp_door_device_path)}) must end with '/{cpp_door_filename}' "
+            f"(from '{DOOR_MUSIC_FILENAME_CPP_CONSTANT}')."
+        )
+    if not java_door_filename:
+        errors.append(
+            f"Missing door alert audio filename constant '{DOOR_MUSIC_FILENAME_JAVA_CONSTANT}' "
+            f"in {java_strong_alert_sound}."
+        )
+    if (
+        cpp_door_filename
+        and java_door_filename
+        and cpp_door_filename != java_door_filename
+    ):
+        errors.append(
+            "Door alert audio filename drift:\n"
+            f"  {cpp_door_music} ({DOOR_MUSIC_FILENAME_CPP_CONSTANT}): {_format_value(cpp_door_filename)}\n"
+            f"  {java_strong_alert_sound} ({DOOR_MUSIC_FILENAME_JAVA_CONSTANT}): {_format_value(java_door_filename)}"
+        )
+
     summary = ParitySummary(
         shared_protocol_constants=len(shared_keys),
         cpp_only_protocol_constants=len(cpp_only_actual),
@@ -1048,6 +1207,7 @@ def check_protocol_parity(
         bridge_error_enum_entries=len(bridge_error_map),
         rir_sweep_params=len(RIR_SWEEP_PARAM_MAP),
         door_sentinel_thresholds=len(DOOR_SENTINEL_THRESHOLD_MAP),
+        door_music_audio_contracts=1,
     )
     return summary, errors
 
@@ -1089,6 +1249,14 @@ def main(argv: list[str] | None = None) -> int:
         type=Path,
         default=watch_pkg / "BarometerDoorDetector.java",
     )
+    parser.add_argument(
+        "--cpp-door-music", type=Path, default=pc_src / "door_music.hpp"
+    )
+    parser.add_argument(
+        "--java-strong-alert-sound",
+        type=Path,
+        default=watch_pkg / "StrongAlertSound.java",
+    )
     args = parser.parse_args(argv)
 
     try:
@@ -1104,6 +1272,8 @@ def main(argv: list[str] | None = None) -> int:
             cpp_room_eq=args.cpp_room_eq,
             cpp_door_sentinel=args.cpp_door_sentinel,
             java_barometer_door_detector=args.java_barometer_door_detector,
+            cpp_door_music=args.cpp_door_music,
+            java_strong_alert_sound=args.java_strong_alert_sound,
         )
     except ValueError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
@@ -1124,6 +1294,7 @@ def main(argv: list[str] | None = None) -> int:
         f"{summary.mode_enum_entries} Mode + {summary.bridge_error_enum_entries} BridgeError telemetry wireCodes, "
         f"{summary.rir_sweep_params} RIR sweep params, "
         f"{summary.door_sentinel_thresholds} door sentinel thresholds, "
+        f"{summary.door_music_audio_contracts} door alert audio filename contract, "
         "0 Enum.ordinal() calls."
     )
     return 0
