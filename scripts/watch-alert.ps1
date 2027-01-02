@@ -1,8 +1,10 @@
 <#
 .SYNOPSIS
-    Send a full-screen alert to the connected watch.
+    Send a full-screen alert to the connected watch via NomiWatchMic.exe.
 .EXAMPLE
     .\scripts\watch-alert.ps1 "Meeting starts in 5 minutes"
+.EXAMPLE
+    .\scripts\watch-alert.ps1 "Build complete" -CompanionPath "C:\Micwatch\NomiWatchMic.exe"
 #>
 param(
     [Parameter(Position = 0)]
@@ -16,10 +18,90 @@ param(
     [ValidateSet("success", "error", "info", "door", "strong")]
     [string]$Kind,
 
-    [int]$TimeoutMs = 1500
+    [int]$TimeoutMs = 1500,
+
+    [string]$CompanionPath
 )
 
 $ErrorActionPreference = "Stop"
+
+function Resolve-CompanionExecutable {
+    param(
+        [string]$ExplicitPath,
+        [string]$ScriptDir
+    )
+
+    if (-not [string]::IsNullOrWhiteSpace($ExplicitPath)) {
+        if (-not (Test-Path -LiteralPath $ExplicitPath -PathType Leaf)) {
+            throw "NomiWatchMic.exe was not found at -CompanionPath '$ExplicitPath'. Verify the executable path or build pc-companion-native\dist\NomiWatchMic.exe."
+        }
+        return (Resolve-Path -LiteralPath $ExplicitPath).ProviderPath
+    }
+
+    $repoRoot = if (-not [string]::IsNullOrWhiteSpace($ScriptDir)) { Split-Path -Parent $ScriptDir } else { "" }
+
+    $candidates = @()
+    if (-not [string]::IsNullOrWhiteSpace($ScriptDir)) {
+        $candidates += (Join-Path $ScriptDir "NomiWatchMic.exe")
+    }
+    if (-not [string]::IsNullOrWhiteSpace($repoRoot)) {
+        $candidates += (Join-Path $repoRoot "NomiWatchMic.exe")
+        $candidates += (Join-Path $repoRoot "pc-companion-native\dist\NomiWatchMic.exe")
+    }
+
+    foreach ($candidate in $candidates) {
+        if (Test-Path -LiteralPath $candidate -PathType Leaf) {
+            return (Resolve-Path -LiteralPath $candidate).ProviderPath
+        }
+    }
+
+    $fromPath = Get-Command -Name "NomiWatchMic.exe" -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($null -ne $fromPath -and -not [string]::IsNullOrWhiteSpace($fromPath.Source) -and (Test-Path -LiteralPath $fromPath.Source -PathType Leaf)) {
+        return $fromPath.Source
+    }
+
+    $checked = if ($candidates.Count -gt 0) { ($candidates -join ", ") + ", and PATH" } else { "PATH" }
+    throw "NomiWatchMic.exe was not found. Checked: $checked. Pass -CompanionPath <path-to-NomiWatchMic.exe> or ensure NomiWatchMic.exe is built or installed."
+}
+
+function ConvertTo-WindowsCommandLineArg {
+    param(
+        [AllowEmptyString()]
+        [string]$Value
+    )
+
+    if ([string]::IsNullOrEmpty($Value)) {
+        return '""'
+    }
+    if ($Value -notmatch '[\s"]') {
+        return $Value
+    }
+
+    $sb = New-Object System.Text.StringBuilder
+    [void]$sb.Append([char]'"')
+    $backslashes = 0
+    for ($i = 0; $i -lt $Value.Length; $i++) {
+        $ch = $Value[$i]
+        if ($ch -eq [char]'\') {
+            $backslashes++
+        } elseif ($ch -eq [char]'"') {
+            [void]$sb.Append([char]'\', ($backslashes * 2) + 1)
+            [void]$sb.Append([char]'"')
+            $backslashes = 0
+        } else {
+            if ($backslashes -gt 0) {
+                [void]$sb.Append([char]'\', $backslashes)
+                $backslashes = 0
+            }
+            [void]$sb.Append($ch)
+        }
+    }
+    if ($backslashes -gt 0) {
+        [void]$sb.Append([char]'\', $backslashes * 2)
+    }
+    [void]$sb.Append([char]'"')
+    return $sb.ToString()
+}
 
 if ($PSBoundParameters.ContainsKey("LegacyMessage")) {
     if ($Message -notin @("success", "error", "info", "door", "strong")) {
@@ -27,37 +109,56 @@ if ($PSBoundParameters.ContainsKey("LegacyMessage")) {
     }
     $Message = $LegacyMessage
 }
-$cleanMsg = ($Message -replace "[\r\n\t]+", " ").Trim()
-if ([string]::IsNullOrEmpty($cleanMsg)) {
-    $cleanMsg = "Alert"
-}
-$payload = "strong|$cleanMsg`n"
-$bytes = [System.Text.Encoding]::UTF8.GetBytes($payload)
 
-$identity = [System.Security.Principal.WindowsIdentity]::GetCurrent()
-try {
-    $userSid = if ($null -ne $identity -and $null -ne $identity.User) { $identity.User.Value } else { "" }
-} finally {
-    if ($null -ne $identity) {
-        $identity.Dispose()
+# Preserve empty-message fallback so NomiWatchMic.exe does not default to "strong".
+$alertMessage = if ([string]::IsNullOrWhiteSpace($Message)) { "Alert" } else { $Message }
+
+$scriptDir = $PSScriptRoot
+if ([string]::IsNullOrEmpty($scriptDir) -and -not [string]::IsNullOrEmpty($MyInvocation.MyCommand.Path)) {
+    $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+}
+$resolvedCompanion = Resolve-CompanionExecutable -ExplicitPath $CompanionPath -ScriptDir $scriptDir
+
+$psi = New-Object System.Diagnostics.ProcessStartInfo
+$psi.FileName = $resolvedCompanion
+$psi.UseShellExecute = $false
+$psi.CreateNoWindow = $true
+
+$arguments = @("--alert", "strong", $alertMessage)
+if ($null -ne $psi.PSObject.Properties["ArgumentList"]) {
+    foreach ($arg in $arguments) {
+        [void]$psi.ArgumentList.Add($arg)
     }
-}
-if ([string]::IsNullOrWhiteSpace($userSid) -or $userSid -notmatch '^S-\d+-(?:\d+|0x[0-9a-fA-F]+)(?:-\d+)*$') {
-    throw "Failed to resolve a valid current Windows user SID for the watch alert pipe."
+} else {
+    $psi.Arguments = ($arguments | ForEach-Object { ConvertTo-WindowsCommandLineArg $_ }) -join " "
 }
 
-$pipeName = "NomiWatchMic_Alert_v1_$userSid"
-$pipe = New-Object System.IO.Pipes.NamedPipeClientStream(
-    ".",
-    $pipeName,
-    [System.IO.Pipes.PipeDirection]::Out,
-    [System.IO.Pipes.PipeOptions]::None,
-    [System.Security.Principal.TokenImpersonationLevel]::Anonymous
-)
+# Allow headroom beyond NomiWatchMic.exe's internal 1500 ms pipe wait while honoring larger $TimeoutMs values.
+$waitTimeoutMs = [Math]::Max($TimeoutMs, 2500)
+$process = New-Object System.Diagnostics.Process
+$process.StartInfo = $psi
 try {
-    $pipe.Connect($TimeoutMs)
-    $pipe.Write($bytes, 0, $bytes.Length)
-    $pipe.Flush()
+    if (-not $process.Start()) {
+        throw "Failed to start '$resolvedCompanion'."
+    }
+    if (-not $process.WaitForExit($waitTimeoutMs)) {
+        try {
+            $process.Kill()
+        } catch {
+            # Ignore if the process already exited before Kill() ran.
+        }
+        try {
+            [void]$process.WaitForExit(1000)
+        } catch {
+            # Ignore secondary wait errors during cleanup.
+        }
+        throw "Timed out after $waitTimeoutMs ms waiting for '$resolvedCompanion' to send the watch alert. Ensure NomiWatchMic.exe is running and responsive."
+    }
+    $exitCode = $process.ExitCode
 } finally {
-    $pipe.Dispose()
+    $process.Dispose()
+}
+
+if ($exitCode -ne 0) {
+    throw "'$resolvedCompanion --alert strong' failed with exit code $exitCode. Ensure NomiWatchMic.exe is running and accepting watch alert requests."
 }
