@@ -1588,6 +1588,522 @@ void testLocalMonitorTopFooterConsistencyAndRecovery() {
     std::printf("[PASS] Local monitor top/footer consistency across suppression, open failure, playback & recovery\n");
 }
 
+void testTieredFeedbackDismissDefaultMicVbRepairAndHotkeyWarningLayout() {
+    using nomi::ResolvedLanguage;
+    using nomi::StatusFeedbackState;
+    using nomi::StatusFeedbackTier;
+    using nomi::StatusFooterTone;
+
+    // 1. Tiered feedback lifecycle: transient expires at 6000 ms; persistent survives indefinitely until cleared
+    {
+        StatusFeedbackState fb;
+        assert(!fb.isActive(0));
+        fb.setTransient(L"Global mute hotkey enabled (Ctrl+Shift+M)", 1000ULL, StatusFooterTone::Warning);
+        assert(fb.tier == StatusFeedbackTier::Transient);
+        assert(fb.isActive(1000ULL));
+        assert(fb.isActive(6999ULL));
+        assert(!fb.isActive(7000ULL));
+
+        // Persistent error (e.g. startup --minimized hotkey conflict or VB-Cable repair failure) never auto-expires
+        fb.setPersistent(L"Hint: Global hotkey Ctrl+Shift+M is in use", StatusFooterTone::Error);
+        assert(fb.tier == StatusFeedbackTier::Persistent);
+        assert(fb.isActive(0ULL));
+        assert(fb.isActive(7000ULL));
+        assert(fb.isActive(600000ULL));
+
+        nomi::EngineStatus st;
+        st.vbcableFound = true;
+        st.outputIsVbCable = true;
+        st.vbCableHealth.status = nomi::VbCableHealthStatus::Healthy;
+        const auto errFooter = nomi::resolveStatusFooter(st, fb.text, fb.isActive(600000ULL), ResolvedLanguage::English,
+                                                         L"", false, fb.tone);
+        assert(errFooter.tone == StatusFooterTone::Error);
+        assert(errFooter.text == fb.text);
+
+        fb.clear();
+        assert(!fb.isActive(600000ULL));
+        const auto readyFooter = nomi::resolveStatusFooter(st, fb.text, fb.isActive(600000ULL),
+                                                           ResolvedLanguage::English, L"", false, fb.tone);
+        assert(readyFooter.tone == StatusFooterTone::Subtle);
+        assert(readyFooter.text == nomi::tr(nomi::StrId::FooterVirtualMicReady, ResolvedLanguage::English));
+    }
+
+    // 2. dismissDefaultMicHint = true suppresses FooterVbNotDefaultMic in both EN and ZH
+    for (ResolvedLanguage lang : {ResolvedLanguage::English, ResolvedLanguage::Chinese}) {
+        nomi::EngineStatus st;
+        st.vbcableFound = true;
+        st.outputIsVbCable = true;
+        st.vbCableHealth.status = nomi::VbCableHealthStatus::Healthy;
+        st.vbCableHealth.probed = true;
+        st.vbCableHealth.outputIsDefaultConsole = false;
+        st.vbCableHealth.outputIsDefaultComm = false;
+        assert(st.vbCableHealth.needsDefaultCaptureHint());
+
+        const auto withHint = nomi::resolveStatusFooter(st, L"", false, lang, L"", /*dismissDefaultMicHint=*/false);
+        assert(withHint.tone == StatusFooterTone::Subtle);
+        assert(withHint.text == nomi::tr(nomi::StrId::FooterVbNotDefaultMic, lang));
+
+        const auto dismissed = nomi::resolveStatusFooter(st, L"", false, lang, L"", /*dismissDefaultMicHint=*/true);
+        assert(dismissed.tone == StatusFooterTone::Subtle);
+        assert(dismissed.text == nomi::tr(nomi::StrId::FooterVirtualMicReady, lang));
+    }
+
+    // 3. VB-Cable repair HRESULT error mapper returns human-readable guidance without raw "hr=0x"
+    {
+        const uint32_t sampleHrs[] = {
+            0x80070005u, // E_ACCESSDENIED
+            0x800702E4u, // ERROR_ELEVATION_REQUIRED
+            0x80070490u, // E_NOTFOUND
+            0x88890004u, // AUDCLNT_E_DEVICE_INVALIDATED
+            0x8889000Au, // AUDCLNT_E_DEVICE_IN_USE
+            0x88890010u, // AUDCLNT_E_SERVICE_NOT_RUNNING
+            0x80004005u, // E_FAIL (generic)
+        };
+        for (ResolvedLanguage lang : {ResolvedLanguage::English, ResolvedLanguage::Chinese}) {
+            for (uint32_t hr : sampleHrs) {
+                const std::wstring msg = nomi::formatVbCableRepairErrorHint(hr, lang);
+                assert(!msg.empty());
+                assert(!containsSubstring(msg, L"hr=0x"));
+                assert(!containsSubstring(msg, L"0x"));
+                assertNoForbiddenJargon(msg);
+            }
+            assert(nomi::formatVbCableRepairErrorHint(0x80070005u, lang) ==
+                   nomi::tr(nomi::StrId::HintVbRepairErrAccessDenied, lang));
+            assert(nomi::formatVbCableRepairErrorHint(0x80070490u, lang) ==
+                   nomi::tr(nomi::StrId::HintVbRepairErrDeviceMissing, lang));
+            assert(nomi::formatVbCableRepairErrorHint(0x8889000Au, lang) ==
+                   nomi::tr(nomi::StrId::HintVbRepairErrDeviceBusy, lang));
+            assert(nomi::formatVbCableRepairErrorHint(0x80004005u, lang) ==
+                   nomi::tr(nomi::StrId::HintVbRepairErrGeneric, lang));
+        }
+    }
+
+    // 4. Inline hotkey warning & expanded 2-line header card geometry across modes and tight height limits
+    {
+        nomi::HotkeyBinding defBinding;
+        assert(nomi::parseHotkeyString(nomi::kDefaultMuteHotkey, defBinding));
+        const nomi::HotkeyUiStatus conflictSt{nomi::HotkeyHealthStatus::Conflict, defBinding};
+        const nomi::HotkeyUiStatus regFailSt{nomi::HotkeyHealthStatus::RegisterFailed, defBinding};
+        const nomi::HotkeyUiStatus activeSt{nomi::HotkeyHealthStatus::Active, {}};
+
+        for (ResolvedLanguage lang : {ResolvedLanguage::English, ResolvedLanguage::Chinese}) {
+            assert(nomi::formatHotkeyInlineWarning(activeSt, lang).empty());
+            const std::wstring conflictWarn = nomi::formatHotkeyInlineWarning(conflictSt, lang);
+            const std::wstring regFailWarn = nomi::formatHotkeyInlineWarning(regFailSt, lang);
+            assert(containsSubstring(conflictWarn, L"Ctrl+Shift+M"));
+            assert(containsSubstring(regFailWarn, L"Ctrl+Shift+M"));
+            assert(conflictWarn != regFailWarn);
+        }
+
+        const nomi::SensorPanelConfig fullSensors{true, true, true};
+
+        for (nomi::ModePref mode : {nomi::ModePref::Auto, nomi::ModePref::Usb, nomi::ModePref::Wifi,
+                                    nomi::ModePref::WifiMic, nomi::ModePref::Bluetooth}) {
+            const nomi::SetupBannerState modeBanner = nomi::computeSetupBannerState(
+                mode, /*vbcableFound=*/false, /*adbMissing=*/true, /*collapsed=*/false,
+                nomi::VbCableHealthStatus::MissingDriver, /*watchAppMissing=*/true, /*outputNotDefaultCapture=*/false,
+                /*btPairingMissing=*/false, /*outputNotVbCable=*/false, /*dismissDefaultMicHint=*/false);
+            for (bool duplex : {false, true}) {
+                const auto loNormal = nomi::computeWindowLayout(
+                    mode, duplex, modeBanner, /*localMonitorEnabled=*/true, /*wifiPaired=*/true,
+                    /*showWifiMismatch=*/true, fullSensors, /*showTelemetry=*/true, nomi::LayoutWidthHints{},
+                    nomi::NoiseSuppressionMode::Rnnoise, /*wifiPairingPending=*/false, /*showHotkeyWarning=*/false);
+                const auto loWarn = nomi::computeWindowLayout(
+                    mode, duplex, modeBanner, /*localMonitorEnabled=*/true, /*wifiPaired=*/true,
+                    /*showWifiMismatch=*/true, fullSensors, /*showTelemetry=*/true, nomi::LayoutWidthHints{},
+                    nomi::NoiseSuppressionMode::Rnnoise, /*wifiPairingPending=*/false, /*showHotkeyWarning=*/true);
+
+                assert(loWarn.clientWidth == nomi::kClientWidth);
+                assert(loWarn.headerHeight ==
+                       (loWarn.showSpeakerMeter ? nomi::kHeaderHeightDuplex : nomi::kHeaderHeightCompact));
+                assert(!loNormal.showHotkeyWarning && loNormal.lblMuteHotkeyWarn.h == 0);
+                assert(loWarn.showHotkeyWarning && loWarn.lblMuteHotkeyWarn.h > 0 && loWarn.lblMuteHotkeyWarn.w > 0);
+                assert(loWarn.lblMuteHotkeyWarn.x >= 0 &&
+                       loWarn.lblMuteHotkeyWarn.x + loWarn.lblMuteHotkeyWarn.w <= loWarn.clientWidth);
+                assert(loWarn.lblMuteHotkeyWarn.y >= loWarn.hkMute.y + loWarn.hkMute.h);
+                assert(loWarn.lblMuteHotkeyWarn.y + loWarn.lblMuteHotkeyWarn.h <= loWarn.btnConnect.y);
+                assert(!rectsOverlap(loWarn.lblMuteHotkeyWarn, loWarn.hkMute));
+                assert(!rectsOverlap(loWarn.lblMuteHotkeyWarn, loWarn.btnMuteHotkeyApply));
+                assert(!rectsOverlap(loWarn.lblMuteHotkeyWarn, loWarn.btnMuteHotkeyClear));
+                assert(!rectsOverlap(loWarn.lblMuteHotkeyWarn, loWarn.btnConnect));
+                assert(!rectsOverlap(loWarn.lblMuteHotkeyWarn, loWarn.btnTray));
+                assert(loWarn.clientHeight == loNormal.clientHeight + 20);
+
+                // Tight maxClientHeight between normal and warning triggers banner auto-collapse
+                const bool collapseNormal = nomi::shouldDefaultBannerCollapsed(
+                    mode, duplex, modeBanner, loNormal.clientHeight, /*localMonitorEnabled=*/true, /*wifiPaired=*/true,
+                    /*showWifiMismatch=*/true, fullSensors, /*showTelemetry=*/true, nomi::LayoutWidthHints{},
+                    nomi::NoiseSuppressionMode::Rnnoise, /*wifiPairingPending=*/false, /*showHotkeyWarning=*/false);
+                const bool collapseWarn = nomi::shouldDefaultBannerCollapsed(
+                    mode, duplex, modeBanner, loNormal.clientHeight, /*localMonitorEnabled=*/true, /*wifiPaired=*/true,
+                    /*showWifiMismatch=*/true, fullSensors, /*showTelemetry=*/true, nomi::LayoutWidthHints{},
+                    nomi::NoiseSuppressionMode::Rnnoise, /*wifiPairingPending=*/false, /*showHotkeyWarning=*/true);
+                assert(!collapseNormal);
+                assert(collapseWarn);
+            }
+        }
+    }
+
+    std::printf("[PASS] Tiered feedback, dismissDefaultMicHint footer sync, VB-Cable error map & hotkey warn layout\n");
+}
+
+void testWifiKeyConfirmFeedbackLifecycle() {
+    using nomi::ResolvedLanguage;
+    using nomi::StatusFeedbackState;
+    using nomi::StatusFooterTone;
+    using nomi::WifiKeyConfirmAction;
+    using nomi::WifiKeyConfirmState;
+
+    nomi::EngineStatus diagSt;
+    diagSt.vbcableFound = true;
+    diagSt.outputIsVbCable = true;
+    diagSt.vbCableHealth.status = nomi::VbCableHealthStatus::Healthy;
+    diagSt.errorCode = L"UDP_BIND_FAIL";
+
+    for (ResolvedLanguage lang : {ResolvedLanguage::English, ResolvedLanguage::Chinese}) {
+        const std::wstring expectedDiag = nomi::tr(nomi::StrId::ErrUdpBindFail, lang);
+
+        struct ConfirmCase {
+            WifiKeyConfirmAction action;
+            nomi::StrId idleLabelId;
+            nomi::StrId armedLabelId;
+            nomi::StrId hintId;
+        };
+        const ConfirmCase cases[] = {
+            {WifiKeyConfirmAction::RotateKey, nomi::StrId::BtnWifiRotateKey, nomi::StrId::BtnWifiConfirmRotate,
+             nomi::StrId::HintConfirmRotateUsb},
+            {WifiKeyConfirmAction::RotateKey, nomi::StrId::BtnWifiRotateKey, nomi::StrId::BtnWifiConfirmRotate,
+             nomi::StrId::HintConfirmRotateNoUsb},
+            {WifiKeyConfirmAction::Unpair, nomi::StrId::BtnWifiUnpair, nomi::StrId::BtnWifiConfirmUnpair,
+             nomi::StrId::HintConfirmUnpairUsb},
+            {WifiKeyConfirmAction::Unpair, nomi::StrId::BtnWifiUnpair, nomi::StrId::BtnWifiConfirmUnpair,
+             nomi::StrId::HintConfirmUnpairNoUsb},
+        };
+
+        for (const auto& c : cases) {
+            // 1. Boundary transitions at +4999 ms, +5000 ms, +5001 ms: button and footer stay synchronized
+            {
+                WifiKeyConfirmState confirm;
+                StatusFeedbackState feedback;
+                const uint64_t t0 = 10000ULL;
+                const std::wstring confirmHint = nomi::tr(c.hintId, lang);
+                const std::wstring idleBtn = nomi::tr(c.idleLabelId, lang);
+                const std::wstring armed1sBtn = std::wstring(nomi::tr(c.armedLabelId, lang)) + L" (1s)";
+
+                assert(!confirm.onActionClicked(c.action, t0));
+                feedback.setPersistent(confirmHint, StatusFooterTone::Warning);
+
+                // 4999 ms: still armed (1s left) and footer shows confirm hint
+                assert(!nomi::expireWifiKeyConfirmAndSyncFeedback(confirm, feedback, t0 + 4999ULL, lang));
+                assert(confirm.isArmed(c.action, t0 + 4999ULL));
+                assert(confirm.buttonLabel(c.action, t0 + 4999ULL, lang) == armed1sBtn);
+                assert(feedback.isActive(t0 + 4999ULL));
+                const auto foot4999 = nomi::resolveStatusFooter(diagSt, feedback.text, feedback.isActive(t0 + 4999ULL),
+                                                                lang, L"", false, feedback.tone);
+                assert(foot4999.tone == StatusFooterTone::Warning);
+                assert(foot4999.text == confirmHint);
+
+                // 5000 ms: expireIfNeeded() returns true -> button reverts and confirm hint clears, revealing diag
+                assert(nomi::expireWifiKeyConfirmAndSyncFeedback(confirm, feedback, t0 + 5000ULL, lang));
+                assert(!confirm.isAnyArmed(t0 + 5000ULL));
+                assert(confirm.buttonLabel(c.action, t0 + 5000ULL, lang) == idleBtn);
+                assert(!feedback.isActive(t0 + 5000ULL));
+                assert(feedback.text.empty());
+                const auto foot5000 = nomi::resolveStatusFooter(diagSt, feedback.text, feedback.isActive(t0 + 5000ULL),
+                                                                lang, L"", false, feedback.tone);
+                assert(foot5000.tone == StatusFooterTone::Error);
+                assert(foot5000.text == expectedDiag);
+
+                // 5001 ms: remains disarmed, button idle, and underlying diagnostic remains visible
+                assert(!nomi::expireWifiKeyConfirmAndSyncFeedback(confirm, feedback, t0 + 5001ULL, lang));
+                assert(!confirm.isAnyArmed(t0 + 5001ULL));
+                assert(confirm.buttonLabel(c.action, t0 + 5001ULL, lang) == idleBtn);
+                assert(!feedback.isActive(t0 + 5001ULL));
+                const auto foot5001 = nomi::resolveStatusFooter(diagSt, feedback.text, feedback.isActive(t0 + 5001ULL),
+                                                                lang, L"", false, feedback.tone);
+                assert(foot5001.tone == StatusFooterTone::Error);
+                assert(foot5001.text == expectedDiag);
+            }
+
+            // 2. Active cancel / disarm before expiry clears that action's confirm hint immediately
+            {
+                WifiKeyConfirmState confirm;
+                StatusFeedbackState feedback;
+                const uint64_t t0 = 20000ULL;
+                assert(!confirm.onActionClicked(c.action, t0));
+                feedback.setPersistent(nomi::tr(c.hintId, lang), StatusFooterTone::Warning);
+
+                assert(nomi::disarmWifiKeyConfirmAndSyncFeedback(confirm, feedback, lang));
+                assert(!confirm.isAnyArmed(t0 + 1000ULL));
+                assert(confirm.buttonLabel(c.action, t0 + 1000ULL, lang) == nomi::tr(c.idleLabelId, lang));
+                assert(!feedback.isActive(t0 + 1000ULL));
+                const auto footAfterDisarm = nomi::resolveStatusFooter(
+                    diagSt, feedback.text, feedback.isActive(t0 + 1000ULL), lang, L"", false, feedback.tone);
+                assert(footAfterDisarm.tone == StatusFooterTone::Error);
+                assert(footAfterDisarm.text == expectedDiag);
+            }
+
+            // 3. Second-click confirmation clears that action's confirm hint without touching other messages
+            {
+                WifiKeyConfirmState confirm;
+                StatusFeedbackState feedback;
+                const uint64_t t0 = 25000ULL;
+                assert(!confirm.onActionClicked(c.action, t0));
+                feedback.setPersistent(nomi::tr(c.hintId, lang), StatusFooterTone::Warning);
+                assert(confirm.onActionClicked(c.action, t0 + 1500ULL));
+                assert(nomi::clearWifiKeyConfirmFeedback(feedback, c.action, lang));
+                assert(!feedback.isActive(t0 + 1500ULL));
+            }
+
+            // 4. Replaced by a new error from another source: expiry at 5000 ms preserves the new error
+            {
+                WifiKeyConfirmState confirm;
+                StatusFeedbackState feedback;
+                const uint64_t t0 = 30000ULL;
+                const std::wstring otherError = nomi::formatVbCableRepairErrorHint(0x80070005u, lang);
+
+                assert(!confirm.onActionClicked(c.action, t0));
+                feedback.setPersistent(nomi::tr(c.hintId, lang), StatusFooterTone::Warning);
+                feedback.setPersistent(otherError, StatusFooterTone::Error);
+
+                // 4999 ms: button still armed, footer shows new error
+                assert(!nomi::expireWifiKeyConfirmAndSyncFeedback(confirm, feedback, t0 + 4999ULL, lang));
+                assert(confirm.isArmed(c.action, t0 + 4999ULL));
+                assert(feedback.text == otherError);
+
+                // 5000 ms: confirm disarms and button reverts, but new error from another source is preserved
+                assert(!nomi::expireWifiKeyConfirmAndSyncFeedback(confirm, feedback, t0 + 5000ULL, lang));
+                assert(!confirm.isAnyArmed(t0 + 5000ULL));
+                assert(confirm.buttonLabel(c.action, t0 + 5000ULL, lang) == nomi::tr(c.idleLabelId, lang));
+                assert(feedback.isActive(t0 + 5000ULL));
+                const auto foot5000 = nomi::resolveStatusFooter(diagSt, feedback.text, feedback.isActive(t0 + 5000ULL),
+                                                                lang, L"", false, feedback.tone);
+                assert(foot5000.tone == StatusFooterTone::Error);
+                assert(foot5000.text == otherError);
+
+                // 5001 ms: new error remains preserved
+                assert(!nomi::expireWifiKeyConfirmAndSyncFeedback(confirm, feedback, t0 + 5001ULL, lang));
+                assert(feedback.isActive(t0 + 5001ULL));
+                const auto foot5001 = nomi::resolveStatusFooter(diagSt, feedback.text, feedback.isActive(t0 + 5001ULL),
+                                                                lang, L"", false, feedback.tone);
+                assert(foot5001.tone == StatusFooterTone::Error);
+                assert(foot5001.text == otherError);
+            }
+
+            // 5. Replaced by a new error from another source: active disarm preserves the new error
+            {
+                WifiKeyConfirmState confirm;
+                StatusFeedbackState feedback;
+                const uint64_t t0 = 40000ULL;
+                const std::wstring otherError = nomi::tr(nomi::StrId::HintInvalidPort, lang);
+
+                assert(!confirm.onActionClicked(c.action, t0));
+                feedback.setPersistent(nomi::tr(c.hintId, lang), StatusFooterTone::Warning);
+                feedback.setPersistent(otherError, StatusFooterTone::Warning);
+
+                assert(!nomi::disarmWifiKeyConfirmAndSyncFeedback(confirm, feedback, lang));
+                assert(!confirm.isAnyArmed(t0 + 500ULL));
+                assert(confirm.buttonLabel(c.action, t0 + 500ULL, lang) == nomi::tr(c.idleLabelId, lang));
+                assert(feedback.isActive(t0 + 500ULL));
+                const auto footAfterDisarm = nomi::resolveStatusFooter(
+                    diagSt, feedback.text, feedback.isActive(t0 + 500ULL), lang, L"", false, feedback.tone);
+                assert(footAfterDisarm.tone == StatusFooterTone::Warning);
+                assert(footAfterDisarm.text == otherError);
+            }
+        }
+    }
+
+    std::printf(
+        "[PASS] Wi-Fi key confirm expiry (4999/5000/5001 ms), active disarm & error-replacement preservation\n");
+}
+
+void testScopedFeedbackRetryAndContextLeave() {
+    using nomi::ModePref;
+    using nomi::ResolvedLanguage;
+    using nomi::StatusFeedbackSource;
+    using nomi::StatusFeedbackState;
+    using nomi::StatusFooterTone;
+    using nomi::WifiKeyConfirmAction;
+    using nomi::WifiKeyConfirmState;
+
+    nomi::EngineStatus healthySt;
+    healthySt.vbcableFound = true;
+    healthySt.outputIsVbCable = true;
+    healthySt.vbCableHealth.status = nomi::VbCableHealthStatus::Healthy;
+
+    nomi::EngineStatus deviceErrSt = healthySt;
+    deviceErrSt.errorCode = L"WASAPI_OPEN_FAIL";
+
+    nomi::EngineStatus keySaveErrSt = healthySt;
+    keySaveErrSt.wifiPaired = true;
+    keySaveErrSt.wifiKeyPersistFailed = true;
+
+    for (ResolvedLanguage lang : {ResolvedLanguage::English, ResolvedLanguage::Chinese}) {
+        const std::wstring autostartErr = nomi::tr(nomi::StrId::HintAutostartUpdateFailed, lang);
+        const std::wstring readyFooter = nomi::tr(nomi::StrId::FooterVirtualMicReady, lang);
+        const std::wstring deviceErrFooter = nomi::tr(nomi::StrId::ErrWasapiOpenFail, lang);
+        const std::wstring keySaveErrFooter = nomi::tr(nomi::StrId::FooterWifiKeyPersistFailed, lang);
+
+        // 1. Autostart write failure -> retry success clears stale HintAutostartUpdateFailed and unmasks diagnostics
+        {
+            StatusFeedbackState feedback;
+            const uint64_t t0 = 50000ULL;
+
+            // Success with no prior error is a no-op
+            assert(!nomi::syncFeedbackAfterAutostartUpdate(feedback, /*succeeded=*/true, lang));
+            assert(!feedback.isActive(t0));
+
+            // Failure sets persistent Error feedback with Autostart source
+            assert(nomi::syncFeedbackAfterAutostartUpdate(feedback, /*succeeded=*/false, lang));
+            assert(feedback.isActive(t0 + 60000ULL));
+            assert(feedback.tone == StatusFooterTone::Error);
+            assert(feedback.source == StatusFeedbackSource::Autostart);
+            assert(feedback.text == autostartErr);
+
+            // While unresolved, it takes precedence in resolveStatusFooter
+            const auto maskedDev = nomi::resolveStatusFooter(deviceErrSt, feedback.text, feedback.isActive(t0), lang,
+                                                             L"", false, feedback.tone);
+            assert(maskedDev.text == autostartErr);
+
+            // Retry succeeds -> clears HintAutostartUpdateFailed, revealing healthy footer or underlying diagnostics
+            assert(nomi::syncFeedbackAfterAutostartUpdate(feedback, /*succeeded=*/true, lang));
+            assert(!feedback.isActive(t0 + 1000ULL));
+            assert(feedback.text.empty());
+
+            const auto footHealthy = nomi::resolveStatusFooter(
+                healthySt, feedback.text, feedback.isActive(t0 + 1000ULL), lang, L"", false, feedback.tone);
+            assert(footHealthy.tone == StatusFooterTone::Subtle);
+            assert(footHealthy.text == readyFooter);
+
+            const auto footDev = nomi::resolveStatusFooter(deviceErrSt, feedback.text, feedback.isActive(t0 + 1000ULL),
+                                                           lang, L"", false, feedback.tone);
+            assert(footDev.tone == StatusFooterTone::Error);
+            assert(footDev.text == deviceErrFooter);
+
+            const auto footKey = nomi::resolveStatusFooter(keySaveErrSt, feedback.text, feedback.isActive(t0 + 1000ULL),
+                                                           lang, L"", false, feedback.tone);
+            assert(footKey.tone == StatusFooterTone::Error);
+            assert(footKey.text == keySaveErrFooter);
+        }
+
+        // 2. Autostart retry success does NOT clear a newer error from another source
+        {
+            StatusFeedbackState feedback;
+            const uint64_t t0 = 60000ULL;
+            const std::wstring otherError = nomi::tr(nomi::StrId::HintWifiKeySaveFailed, lang);
+
+            assert(nomi::syncFeedbackAfterAutostartUpdate(feedback, /*succeeded=*/false, lang));
+            feedback.setPersistent(otherError, StatusFooterTone::Error, StatusFeedbackSource::General);
+
+            assert(!nomi::syncFeedbackAfterAutostartUpdate(feedback, /*succeeded=*/true, lang));
+            assert(feedback.isActive(t0));
+            assert(feedback.text == otherError);
+            const auto foot = nomi::resolveStatusFooter(healthySt, feedback.text, feedback.isActive(t0), lang, L"",
+                                                        false, feedback.tone);
+            assert(foot.tone == StatusFooterTone::Error);
+            assert(foot.text == otherError);
+        }
+
+        // 3. Leaving Wi-Fi editing panel (switching to USB / Bluetooth) clears stale Wi-Fi input hints
+        const nomi::StrId wifiInputHints[] = {
+            nomi::StrId::HintInvalidIpv4,
+            nomi::StrId::HintInvalidPort,
+            nomi::StrId::HintEnter6Digits,
+            nomi::StrId::HintPairCodeEditingNotActive,
+        };
+        for (nomi::StrId hintId : wifiInputHints) {
+            const std::wstring hintText = nomi::tr(hintId, lang);
+
+            // Staying in modes that still show Wi-Fi panel preserves the input hint
+            for (ModePref wifiVisibleMode : {ModePref::Auto, ModePref::Wifi, ModePref::WifiMic}) {
+                WifiKeyConfirmState confirm;
+                StatusFeedbackState feedback;
+                feedback.setPersistent(hintText, StatusFooterTone::Warning, StatusFeedbackSource::WifiPanelInput);
+
+                assert(!nomi::syncFeedbackOnModeChange(confirm, feedback, wifiVisibleMode, lang));
+                assert(feedback.isActive(70000ULL));
+                assert(feedback.text == hintText);
+            }
+
+            // Switching to USB or Bluetooth hides Wi-Fi panel -> clears stale hint and unmasks underlying diagnostic
+            for (ModePref nonWifiMode : {ModePref::Usb, ModePref::Bluetooth}) {
+                WifiKeyConfirmState confirm;
+                StatusFeedbackState feedback;
+                feedback.setPersistent(hintText, StatusFooterTone::Warning, StatusFeedbackSource::WifiPanelInput);
+
+                assert(nomi::syncFeedbackOnModeChange(confirm, feedback, nonWifiMode, lang));
+                assert(!feedback.isActive(70000ULL));
+                assert(feedback.text.empty());
+
+                const auto footDev = nomi::resolveStatusFooter(deviceErrSt, feedback.text, feedback.isActive(70000ULL),
+                                                               lang, L"", false, feedback.tone);
+                assert(footDev.tone == StatusFooterTone::Error);
+                assert(footDev.text == deviceErrFooter);
+
+                const auto footKey = nomi::resolveStatusFooter(keySaveErrSt, feedback.text, feedback.isActive(70000ULL),
+                                                               lang, L"", false, feedback.tone);
+                assert(footKey.tone == StatusFooterTone::Error);
+                assert(footKey.text == keySaveErrFooter);
+            }
+        }
+
+        // 4. Switching away from Wi-Fi panel disarms active Wi-Fi confirm & clears its confirm hint
+        {
+            WifiKeyConfirmState confirm;
+            StatusFeedbackState feedback;
+            const uint64_t t0 = 80000ULL;
+            assert(!confirm.onActionClicked(WifiKeyConfirmAction::RotateKey, t0));
+            feedback.setPersistent(nomi::tr(nomi::StrId::HintConfirmRotateNoUsb, lang), StatusFooterTone::Warning,
+                                   StatusFeedbackSource::WifiKeyConfirm);
+
+            assert(nomi::syncFeedbackOnModeChange(confirm, feedback, ModePref::Usb, lang));
+            assert(!confirm.isAnyArmed(t0 + 500ULL));
+            assert(!feedback.isActive(t0 + 500ULL));
+        }
+
+        // 5. Switching to USB / Bluetooth does NOT clear a newer error from another source
+        {
+            WifiKeyConfirmState confirm;
+            StatusFeedbackState feedback;
+            const std::wstring vbRepairErr = nomi::formatVbCableRepairErrorHint(0x80070005u, lang);
+
+            feedback.setPersistent(nomi::tr(nomi::StrId::HintInvalidIpv4, lang), StatusFooterTone::Warning,
+                                   StatusFeedbackSource::WifiPanelInput);
+            feedback.setPersistent(vbRepairErr, StatusFooterTone::Error, StatusFeedbackSource::VbCableRepair);
+
+            assert(!nomi::syncFeedbackOnModeChange(confirm, feedback, ModePref::Usb, lang));
+            assert(feedback.isActive(90000ULL));
+            assert(feedback.text == vbRepairErr);
+
+            const auto foot = nomi::resolveStatusFooter(healthySt, feedback.text, feedback.isActive(90000ULL), lang,
+                                                        L"", false, feedback.tone);
+            assert(foot.tone == StatusFooterTone::Error);
+            assert(foot.text == vbRepairErr);
+        }
+
+        // 6. Leaving hotkey edit clears only HintHotkeyNeedModifier and preserves pending-apply / other errors
+        {
+            StatusFeedbackState feedback;
+            feedback.setPersistent(nomi::tr(nomi::StrId::HintHotkeyNeedModifier, lang), StatusFooterTone::Warning,
+                                   StatusFeedbackSource::HotkeyEdit);
+            assert(nomi::clearHotkeyEditInvalidFeedback(feedback, lang));
+            assert(!feedback.isActive(95000ULL));
+
+            feedback.setPersistent(nomi::tr(nomi::StrId::HintHotkeyPendingApply, lang), StatusFooterTone::Warning,
+                                   StatusFeedbackSource::HotkeyEdit);
+            assert(!nomi::clearHotkeyEditInvalidFeedback(feedback, lang));
+            assert(feedback.isActive(95000ULL));
+
+            feedback.setPersistent(autostartErr, StatusFooterTone::Error, StatusFeedbackSource::Autostart);
+            assert(!nomi::clearHotkeyEditInvalidFeedback(feedback, lang));
+            assert(feedback.text == autostartErr);
+        }
+    }
+
+    std::printf(
+        "[PASS] Scoped feedback cleanup on autostart retry, mode context leave & competing diagnostic preservation\n");
+}
+
 } // namespace
 
 int main() {
@@ -1607,6 +2123,9 @@ int main() {
     testDynamicTextMeasurementWidthHints();
     testNoiseLevelSliderConditionalLayout();
     testPendingWifiPairingLayoutAutoActivationAndI18n();
+    testTieredFeedbackDismissDefaultMicVbRepairAndHotkeyWarningLayout();
+    testWifiKeyConfirmFeedbackLifecycle();
+    testScopedFeedbackRetryAndContextLeave();
     std::printf("ALL ADAPTIVE LAYOUT TESTS PASSED\n");
     return 0;
 }
