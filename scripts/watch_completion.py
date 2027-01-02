@@ -20,6 +20,7 @@ ENV_HOOK_LANG = "MICWATCH_HOOK_LANG"
 CONFIG_DIR_NAME = "NomiWatchMic"
 CONFIG_FILE_NAME = "config.ini"
 MAX_CONFIG_BYTES = 1024 * 1024
+MAX_CLOCK_SKEW_SECONDS = 1.0
 WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:[\\/]")
 
 
@@ -242,7 +243,7 @@ def notify(
     now = time.time()
     if (
         state.exists()
-        and 0 <= now - state.stat().st_mtime < ttl
+        and -MAX_CLOCK_SKEW_SECONDS <= now - state.stat().st_mtime < ttl
         and state.read_text("ascii") == token
     ):
         return
