@@ -64,8 +64,11 @@
 
 ```powershell
 .\scripts\watch-alert.ps1 "会议还有五分钟"
+.\scripts\watch-alert.ps1 "构建完成" -CompanionPath "C:\Micwatch\NomiWatchMic.exe"
 .\pc-companion-native\dist\NomiWatchMic.exe --alert "构建需要确认"
 ```
+
+`scripts\watch-alert.ps1` 会委托给 `NomiWatchMic.exe` 发送提醒，并按顺序自动查找可执行文件：脚本同目录 → 脚本上级目录（仓库根目录）→ `pc-companion-native\dist\NomiWatchMic.exe` → `PATH`。如果现有用户仅单独保存了脚本或把发布版 `NomiWatchMic.exe` 放在其他目录，请通过 `-CompanionPath "<路径>\NomiWatchMic.exe"` 显式指定，或将 `NomiWatchMic.exe` 放到脚本同目录 / 加入 `PATH`。 `-TimeoutMs`（默认 `1500` ms）会原样透传给 `--alert-timeout-ms` 并作为本次等待超时。
 
 提醒使用当前皮肤的全屏动画和双振，消息显示在屏幕底部。云朵皮肤的弹跳、追逐和美漫冲击动作每三次随机各播放一次，相邻两次不重复。提醒持续 4 秒，前 600 毫秒防误触，之后轻触屏幕任意位置即可停止。手表会请求亮屏，锁屏显示受系统限制。手表界面未绑定服务时，使用系统通知和双振。旧脚本的 `success`、`error`、`info`、`door` 和 `strong` 前缀仍可使用，均触发同一提醒。
 

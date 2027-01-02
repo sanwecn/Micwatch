@@ -59,6 +59,57 @@ int main() {
         assert(req.utf8Label == "Deploy Done");
 
         assert(!parseDeskAlertCliArgs({L"NomiWatchMic.exe", L"--minimized"}, req));
+
+        // 2b. Optional --alert-timeout-ms parsing before --alert
+        uint32_t timeoutMs = 0;
+        bool invalidOpt = false;
+        assert(parseDeskAlertCliArgs({L"NomiWatchMic.exe", L"--alert", L"strong", L"Default"}, req, &timeoutMs,
+                                     &invalidOpt));
+        assert(!invalidOpt);
+        assert(timeoutMs == kDefaultDeskAlertTimeoutMs);
+        assert(req.kind == DESK_ALERT_STRONG && req.utf8Label == "Default");
+
+        assert(
+            parseDeskAlertCliArgs({L"NomiWatchMic.exe", L"--alert-timeout-ms", L"50", L"--alert", L"strong", L"Fast"},
+                                  req, &timeoutMs, &invalidOpt));
+        assert(!invalidOpt);
+        assert(timeoutMs == 50u);
+        assert(req.kind == DESK_ALERT_STRONG && req.utf8Label == "Fast");
+
+        assert(parseDeskAlertCliArgs({L"NomiWatchMic.exe", L"--alert-timeout-ms=5000", L"--alert", L"strong", L"Long"},
+                                     req, &timeoutMs, &invalidOpt));
+        assert(!invalidOpt);
+        assert(timeoutMs == 5000u);
+        assert(req.kind == DESK_ALERT_STRONG && req.utf8Label == "Long");
+
+        assert(parseDeskAlertCliArgs(
+            {L"NomiWatchMic.exe", L"--alert-timeout-ms", L"0", L"--alert", L"strong", L"Immediate"}, req, &timeoutMs,
+            &invalidOpt));
+        assert(!invalidOpt);
+        assert(timeoutMs == 0u);
+        assert(req.kind == DESK_ALERT_STRONG && req.utf8Label == "Immediate");
+
+        // Alert message text starting with --alert-timeout-ms after --alert must remain message text
+        assert(parseDeskAlertCliArgs({L"NomiWatchMic.exe", L"--alert", L"strong", L"--alert-timeout-ms", L"50"}, req,
+                                     &timeoutMs, &invalidOpt));
+        assert(!invalidOpt);
+        assert(timeoutMs == kDefaultDeskAlertTimeoutMs);
+        assert(req.kind == DESK_ALERT_STRONG && req.utf8Label == "--alert-timeout-ms 50");
+
+        // Invalid timeout values before --alert must flag invalidOpt without falling through to GUI
+        const std::vector<std::vector<std::wstring>> invalidTimeoutCases = {
+            {L"NomiWatchMic.exe", L"--alert-timeout-ms", L"--alert", L"strong", L"Missing"},
+            {L"NomiWatchMic.exe", L"--alert-timeout-ms", L"-1", L"--alert", L"strong", L"Neg"},
+            {L"NomiWatchMic.exe", L"--alert-timeout-ms", L"abc", L"--alert", L"strong", L"Alpha"},
+            {L"NomiWatchMic.exe", L"--alert-timeout-ms=", L"--alert", L"strong", L"Empty"},
+            {L"NomiWatchMic.exe", L"--alert-timeout-ms=4294967295", L"--alert", L"strong", L"Infinite"},
+            {L"NomiWatchMic.exe", L"--alert-timeout-ms=99999999999999999999", L"--alert", L"strong", L"Overflow"},
+        };
+        for (const auto& badCase : invalidTimeoutCases) {
+            invalidOpt = false;
+            assert(parseDeskAlertCliArgs(badCase, req, &timeoutMs, &invalidOpt));
+            assert(invalidOpt);
+        }
     }
 
     // 3. UTF-8 multi-byte truncation safety on encodeDeskAlertPayload (<= 64 bytes)
@@ -210,6 +261,11 @@ int main() {
         assert(secondPipe == INVALID_HANDLE_VALUE);
         assert(secondErr == ERROR_ACCESS_DENIED);
         CloseHandle(firstPipe);
+
+        // 5c. Explicit 0 ms and short 50 ms timeouts against a missing pipe fail promptly without blocking
+        const std::wstring missingPipeName = prodPipeName + uniqueSuffix + L"_missing";
+        assert(!sendDeskAlertViaPipe({DESK_ALERT_STRONG, "ImmediateFail"}, 0u, missingPipeName));
+        assert(!sendDeskAlertViaPipe({DESK_ALERT_STRONG, "ShortFail"}, 50u, missingPipeName));
     }
 #endif
 

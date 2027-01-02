@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <functional>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -90,6 +91,8 @@ struct DeskAlertRequest {
     uint8_t kind = DESK_ALERT_INFO;
     std::string utf8Label;
 };
+
+constexpr uint32_t kDefaultDeskAlertTimeoutMs = 1500u;
 
 inline const char* deskAlertKindToAscii(uint8_t kind) {
     switch (kind) {
@@ -198,41 +201,102 @@ inline bool parseDeskAlertPipeLine(const std::string& rawLine, DeskAlertRequest&
     return !out.utf8Label.empty();
 }
 
-/**
- * Parses CLI arguments for one-shot alert delivery:
- *   --alert <label...>
- * Legacy kind prefixes are accepted for compatibility with existing scripts.
- */
-inline bool parseDeskAlertCliArgs(const std::vector<std::wstring>& args, DeskAlertRequest& out) {
-    for (size_t i = 0; i < args.size(); ++i) {
-        if (args[i] == L"--alert") {
-            if (i + 1 >= args.size()) {
-                out.kind = DESK_ALERT_INFO;
-                out.utf8Label = "Alert";
-                return true;
-            }
-            size_t msgStart = i + 1;
-            uint8_t parsedKind = DESK_ALERT_INFO;
-            std::string firstUtf8 = wideToUtf8(args[i + 1]);
-            if (parseDeskAlertKindAscii(firstUtf8, parsedKind)) {
-                out.kind = parsedKind;
-                msgStart = i + 2;
-            } else {
-                out.kind = DESK_ALERT_INFO;
-            }
-            std::string combined;
-            for (size_t j = msgStart; j < args.size(); ++j) {
-                if (!combined.empty()) combined.push_back(' ');
-                combined.append(wideToUtf8(args[j]));
-            }
-            out.utf8Label = sanitizeDeskAlertLabelUtf8(combined);
-            if (out.utf8Label.empty()) {
-                out.utf8Label = deskAlertKindToAscii(out.kind);
-            }
-            return true;
+inline bool parseDeskAlertTimeoutMsArg(const std::wstring& raw, uint32_t& outTimeoutMs) {
+    if (raw.empty()) {
+        return false;
+    }
+    uint64_t value = 0;
+    for (wchar_t ch : raw) {
+        if (ch < L'0' || ch > L'9') {
+            return false;
+        }
+        value = (value * 10u) + static_cast<uint64_t>(ch - L'0');
+        // Exclude 0xFFFFFFFFu (NMPWAIT_WAIT_FOREVER) so explicit numeric timeouts stay finite.
+        if (value > 0xFFFFFFFEull) {
+            return false;
         }
     }
-    return false;
+    outTimeoutMs = static_cast<uint32_t>(value);
+    return true;
+}
+
+/**
+ * Parses CLI arguments for one-shot alert delivery:
+ *   [--alert-timeout-ms <ms>] --alert <label...>
+ * Legacy kind prefixes are accepted for compatibility with existing scripts.
+ */
+inline bool parseDeskAlertCliArgs(const std::vector<std::wstring>& args, DeskAlertRequest& out,
+                                  uint32_t* outTimeoutMs = nullptr, bool* outInvalidOption = nullptr) {
+    if (outTimeoutMs) {
+        *outTimeoutMs = kDefaultDeskAlertTimeoutMs;
+    }
+    if (outInvalidOption) {
+        *outInvalidOption = false;
+    }
+
+    size_t alertIdx = args.size();
+    for (size_t i = 0; i < args.size(); ++i) {
+        if (args[i] == L"--alert") {
+            alertIdx = i;
+            break;
+        }
+    }
+    if (alertIdx == args.size()) {
+        return false;
+    }
+
+    uint32_t parsedTimeoutMs = kDefaultDeskAlertTimeoutMs;
+    bool invalidOption = false;
+    constexpr std::wstring_view kTimeoutPrefix = L"--alert-timeout-ms=";
+    for (size_t i = 1; i < alertIdx; ++i) {
+        if (args[i] == L"--alert-timeout-ms") {
+            if (i + 1 >= alertIdx || !parseDeskAlertTimeoutMsArg(args[i + 1], parsedTimeoutMs)) {
+                invalidOption = true;
+                break;
+            }
+            ++i;
+        } else if (args[i].size() >= kTimeoutPrefix.size() &&
+                   args[i].compare(0, kTimeoutPrefix.size(), kTimeoutPrefix) == 0) {
+            if (!parseDeskAlertTimeoutMsArg(args[i].substr(kTimeoutPrefix.size()), parsedTimeoutMs)) {
+                invalidOption = true;
+                break;
+            }
+        }
+    }
+    if (outTimeoutMs) {
+        *outTimeoutMs = parsedTimeoutMs;
+    }
+    if (outInvalidOption) {
+        *outInvalidOption = invalidOption;
+    }
+    if (invalidOption) {
+        return true;
+    }
+
+    if (alertIdx + 1 >= args.size()) {
+        out.kind = DESK_ALERT_INFO;
+        out.utf8Label = "Alert";
+        return true;
+    }
+    size_t msgStart = alertIdx + 1;
+    uint8_t parsedKind = DESK_ALERT_INFO;
+    std::string firstUtf8 = wideToUtf8(args[alertIdx + 1]);
+    if (parseDeskAlertKindAscii(firstUtf8, parsedKind)) {
+        out.kind = parsedKind;
+        msgStart = alertIdx + 2;
+    } else {
+        out.kind = DESK_ALERT_INFO;
+    }
+    std::string combined;
+    for (size_t j = msgStart; j < args.size(); ++j) {
+        if (!combined.empty()) combined.push_back(' ');
+        combined.append(wideToUtf8(args[j]));
+    }
+    out.utf8Label = sanitizeDeskAlertLabelUtf8(combined);
+    if (out.utf8Label.empty()) {
+        out.utf8Label = deskAlertKindToAscii(out.kind);
+    }
+    return true;
 }
 
 #ifdef _WIN32
@@ -304,7 +368,7 @@ inline std::wstring buildCurrentUserDeskAlertPipeName() {
     return formatDeskAlertPipeNameForSid(sid);
 }
 
-inline bool sendDeskAlertViaPipe(const DeskAlertRequest& req, uint32_t timeoutMs = 1500u,
+inline bool sendDeskAlertViaPipe(const DeskAlertRequest& req, uint32_t timeoutMs = kDefaultDeskAlertTimeoutMs,
                                  const std::wstring& pipeNameOverride = L"") {
     std::string line = formatDeskAlertPipeLine(req);
     if (line.empty()) return false;
@@ -314,8 +378,12 @@ inline bool sendDeskAlertViaPipe(const DeskAlertRequest& req, uint32_t timeoutMs
         return false;
     }
 
-    if (!WaitNamedPipeW(pipeName.c_str(), static_cast<DWORD>(timeoutMs))) {
-        return false;
+    if (timeoutMs > 0u) {
+        const DWORD waitMs =
+            timeoutMs == NMPWAIT_WAIT_FOREVER ? (NMPWAIT_WAIT_FOREVER - 1u) : static_cast<DWORD>(timeoutMs);
+        if (!WaitNamedPipeW(pipeName.c_str(), waitMs)) {
+            return false;
+        }
     }
     HANDLE hPipe = CreateFileW(pipeName.c_str(), GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
                                SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS, nullptr);
