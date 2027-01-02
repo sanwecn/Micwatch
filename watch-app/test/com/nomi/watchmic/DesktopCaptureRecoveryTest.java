@@ -1116,7 +1116,8 @@ public class DesktopCaptureRecoveryTest {
                 svc.startMode(Mode.WIFI_MIC);
                 TestSupport.assertTrue("Stop-race case must initialize sockets",
                         wifiReady.await(3, TimeUnit.SECONDS));
-                int gen = ((AtomicInteger) TestSupport.getField(svc, "sessionGen")).get();
+                AtomicInteger sessionGen = (AtomicInteger) TestSupport.getField(svc, "sessionGen");
+                int gen = sessionGen.get();
 
                 TestSupport.setField(svc, "wifiCryptoSession", watchSession);
                 svc.onWifiPeerSeen(InetAddress.getLoopbackAddress(), pcUplinkReceiver.getLocalPort(), gen);
@@ -1125,6 +1126,8 @@ public class DesktopCaptureRecoveryTest {
                         reopenEntered.await(3, TimeUnit.SECONDS));
                 Thread wifiWorker = (Thread) TestSupport.getField(svc, "workerThread");
                 svc.stopBridge();
+                TestSupport.waitUntil(() -> sessionGen.get() != gen, 2000,
+                        "stopBridge must invalidate active session generation before reopen returns");
                 allowReopenReturn.countDown();
                 if (wifiWorker != null) {
                     wifiWorker.join(3000);
@@ -1198,7 +1201,8 @@ public class DesktopCaptureRecoveryTest {
                 svc.startMode(Mode.WIFI);
                 TestSupport.assertTrue("Mode-switch race case must initialize sockets",
                         wifiReady.await(3, TimeUnit.SECONDS));
-                int gen = ((AtomicInteger) TestSupport.getField(svc, "sessionGen")).get();
+                AtomicInteger sessionGen = (AtomicInteger) TestSupport.getField(svc, "sessionGen");
+                int gen = sessionGen.get();
 
                 TestSupport.setField(svc, "wifiCryptoSession", watchSession);
                 svc.onWifiPeerSeen(InetAddress.getLoopbackAddress(), pcUplinkReceiver.getLocalPort(), gen);
@@ -1207,6 +1211,8 @@ public class DesktopCaptureRecoveryTest {
                         readEntered.await(3, TimeUnit.SECONDS));
                 Thread wifiWorker = (Thread) TestSupport.getField(svc, "workerThread");
                 svc.startMode(Mode.USB);
+                TestSupport.waitUntil(() -> sessionGen.get() != gen, 2000,
+                        "startMode(Mode.USB) must invalidate active Wi-Fi generation before read returns");
                 allowReadReturn.countDown();
                 if (wifiWorker != null) {
                     wifiWorker.join(3000);
