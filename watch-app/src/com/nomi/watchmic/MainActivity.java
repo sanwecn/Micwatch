@@ -141,12 +141,12 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
                 }
 
                 @Override
-                public void onShowError(String errorMessage, boolean vibrate) {
+                public void onShowError(WifiPairingError error, boolean vibrate) {
                     if (vibrate) {
                         vibratePattern(new long[]{0, 26, 45, 26}, new int[]{0, 180, 0, 180});
                     }
                     if (wifiPairingView != null && isWifiPairingVisible()) {
-                        wifiPairingView.showValidationError(errorMessage);
+                        wifiPairingView.showValidationError(error);
                     }
                 }
 
@@ -698,6 +698,9 @@ public class MainActivity extends Activity implements AudioBridgeService.BridgeC
         uiHandler.removeCallbacks(delayedUsbCheck);
         cancelPendingWifiPairing(true);
         wifiPairingFlow.clear();
+        if (wifiPairingView != null) {
+            wifiPairingView.clearDigits();
+        }
         pairingExecutor.shutdownNow();
         try { unregisterReceiver(powerReceiver); } catch (Exception ignored) {}
         Mode serviceMode = (bridgeService != null) ? bridgeService.getCurrentMode() : Mode.NONE;

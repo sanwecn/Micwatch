@@ -711,7 +711,7 @@ public class WifiPairingTest {
                     @Override public AudioBridgeService getBridgeService() { return service; }
                     @Override public void onShowBusy() {}
                     @Override public void onShowVerifying() {}
-                    @Override public void onShowError(String errorMessage, boolean vibrate) {}
+                    @Override public void onShowError(WifiPairingError error, boolean vibrate) {}
                     @Override public void onPairingConfirmed(Mode mode) { confirmedMode.set(mode); }
                 });
         coordinatorRef.set(coordinator);
@@ -789,7 +789,7 @@ public class WifiPairingTest {
                         @Override public AudioBridgeService getBridgeService() { return h1.service; }
                         @Override public void onShowBusy() {}
                         @Override public void onShowVerifying() {}
-                        @Override public void onShowError(String errorMessage, boolean vibrate) { errors2.add(errorMessage); }
+                        @Override public void onShowError(WifiPairingError error, boolean vibrate) { errors2.add(error.getMessage()); }
                         @Override public void onPairingConfirmed(Mode mode) { confirmedMode2.set(mode); }
                     });
             h1.service.setCallback(new ServiceTestSupport.BridgeCallbackAdapter() {
@@ -1138,8 +1138,8 @@ public class WifiPairingTest {
                         @Override public void onShowBusy() {}
                         @Override public void onShowVerifying() {}
                         @Override
-                        public void onShowError(String errorMessage, boolean vibrate) {
-                            errorMessages.add(errorMessage);
+                        public void onShowError(WifiPairingError error, boolean vibrate) {
+                            errorMessages.add(error.getMessage());
                         }
                         @Override
                         public void onPairingConfirmed(Mode mode) {
