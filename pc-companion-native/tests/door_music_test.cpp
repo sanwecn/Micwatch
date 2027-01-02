@@ -127,16 +127,57 @@ int main() {
                                           ResolvedLanguage::Chinese) ==
            tr(StrId::DoorMusicStatusDefault, ResolvedLanguage::Chinese));
 
-    store.recordUploadSuccess("WATCH1", music);
+    store.recordUploadSuccess("WATCH1", music, 1);
     assert(store.lookup("WATCH1").presence == DoorMusicPresence::Custom);
     assert(store.lookup("WATCH1").customFileName == L"开门 & bell.MP3");
-    // Re-probing CUSTOM must preserve the known filename
-    store.recordProbeResult("WATCH1", DoorMusicPresence::Custom);
+    // Re-probing CUSTOM in the same USB connection epoch preserves the known filename
+    store.recordProbeResult("WATCH1", DoorMusicPresence::Custom, 1);
     assert(store.lookup("WATCH1").customFileName == L"开门 & bell.MP3");
     const std::wstring namedEn = formatDoorMusicStatusMenuLabel(singleUsbGate, DoorMusicOp::Idle,
                                                                 store.lookup("WATCH1"), ResolvedLanguage::English);
     assert(namedEn.find(L"开门 & bell.MP3") != std::wstring::npos);
     assert(namedEn.find(L"%ls") == std::wstring::npos);
+
+    // Same serial disconnects, file is deleted on another PC, then reconnects (epoch 2 -> Default)
+    store.invalidateDisconnectedSerials({});
+    assert(store.lookup("WATCH1").presence == DoorMusicPresence::Unknown);
+    assert(store.lookup("WATCH1").customFileName.empty());
+    store.recordProbeResult("WATCH1", DoorMusicPresence::Default, 2);
+    assert(store.lookup("WATCH1").presence == DoorMusicPresence::Default);
+    assert(store.lookup("WATCH1").customFileName.empty());
+    assert(formatDoorMusicStatusMenuLabel(singleUsbGate, DoorMusicOp::Idle, store.lookup("WATCH1"),
+                                          ResolvedLanguage::English) ==
+           tr(StrId::DoorMusicStatusDefault, ResolvedLanguage::English));
+
+    // Same serial uploads A, disconnects, file is replaced with B on another PC, then reconnects (epoch 3 -> Custom)
+    store.recordUploadSuccess("WATCH1", L"C:\\Music\\A.mp3", 2);
+    assert(store.lookup("WATCH1").customFileName == L"A.mp3");
+    store.invalidateDisconnectedSerials({});
+    assert(store.lookup("WATCH1").presence == DoorMusicPresence::Unknown);
+    assert(store.lookup("WATCH1").customFileName.empty());
+    store.recordProbeResult("WATCH1", DoorMusicPresence::Custom, 3);
+    assert(store.lookup("WATCH1").presence == DoorMusicPresence::Custom);
+    assert(store.lookup("WATCH1").customFileName.empty());
+    const std::wstring replacedLabelEn = formatDoorMusicStatusMenuLabel(
+        singleUsbGate, DoorMusicOp::Idle, store.lookup("WATCH1"), ResolvedLanguage::English);
+    assert(replacedLabelEn == tr(StrId::DoorMusicStatusCustom, ResolvedLanguage::English));
+    assert(replacedLabelEn.find(L"A.mp3") == std::wstring::npos);
+
+    // Even if UI missed the offline interval (no invalidateDisconnectedSerials call), epoch bump clears stale A.mp3
+    store.recordUploadSuccess("WATCH1", L"C:\\Music\\A.mp3", 3);
+    assert(store.lookup("WATCH1").customFileName == L"A.mp3");
+    store.recordProbeResult("WATCH1", DoorMusicPresence::Unknown, 4);
+    assert(store.lookup("WATCH1").presence == DoorMusicPresence::Unknown);
+    assert(store.lookup("WATCH1").customFileName.empty());
+    store.recordProbeResult("WATCH1", DoorMusicPresence::Custom, 4);
+    assert(store.lookup("WATCH1").presence == DoorMusicPresence::Custom);
+    assert(store.lookup("WATCH1").customFileName.empty());
+
+    // Epoch bump with immediate Default probe also clears stale A.mp3
+    store.recordUploadSuccess("WATCH1", L"C:\\Music\\A.mp3", 4);
+    store.recordProbeResult("WATCH1", DoorMusicPresence::Default, 5);
+    assert(store.lookup("WATCH1").presence == DoorMusicPresence::Default);
+    assert(store.lookup("WATCH1").customFileName.empty());
 
     // In-progress labels take precedence while uploading or restoring
     assert(formatDoorMusicStatusMenuLabel(busyUsbGate, DoorMusicOp::Uploading, store.lookup("WATCH1"),
@@ -146,9 +187,27 @@ int main() {
                                           ResolvedLanguage::Chinese) ==
            tr(StrId::DoorMusicStatusRestoring, ResolvedLanguage::Chinese));
 
-    store.recordResetSuccess("WATCH1");
+    store.recordResetSuccess("WATCH1", 5);
     assert(store.lookup("WATCH1").presence == DoorMusicPresence::Default);
     assert(store.lookup("WATCH1").customFileName.empty());
+
+    // Dry-run enqueue diagnostics & balloons distinguish queued vs not_connected vs queue_rejected
+    const std::wstring diagQueued = formatDoorDryRunDiagDetail(L"-2.8 Pa", WatchAlertEnqueueResult::Queued);
+    assert(diagQueued.find(L"queued=1") != std::wstring::npos);
+    assert(diagQueued.find(L"sent=1") == std::wstring::npos);
+    const std::wstring diagDisconnected = formatDoorDryRunDiagDetail(L"-2.8 Pa", WatchAlertEnqueueResult::NotConnected);
+    assert(diagDisconnected.find(L"queued=0") != std::wstring::npos);
+    assert(diagDisconnected.find(L"reason=not_connected") != std::wstring::npos);
+    const std::wstring diagQueueBusy = formatDoorDryRunDiagDetail(L"-2.8 Pa", WatchAlertEnqueueResult::QueueRejected);
+    assert(diagQueueBusy.find(L"queued=0") != std::wstring::npos);
+    assert(diagQueueBusy.find(L"reason=queue_rejected") != std::wstring::npos);
+    assert(doorDryRunFailureBalloonStrId(WatchAlertEnqueueResult::NotConnected) ==
+           StrId::BalloonDoorDryRunNotConnected);
+    assert(doorDryRunFailureBalloonStrId(WatchAlertEnqueueResult::QueueRejected) == StrId::BalloonDoorDryRunQueueBusy);
+    assert(tr(StrId::BalloonDoorDryRunQueueBusy, ResolvedLanguage::English) !=
+           tr(StrId::BalloonDoorDryRunNotConnected, ResolvedLanguage::English));
+    assert(tr(StrId::BalloonDoorDryRunQueueBusy, ResolvedLanguage::Chinese) !=
+           tr(StrId::BalloonDoorDryRunNotConnected, ResolvedLanguage::Chinese));
 
     // Verify DoorMusicDevice copy explicitly requires USB and avoids misleading wireless phrasing
     const std::wstring deviceEn = tr(StrId::DoorMusicDevice, ResolvedLanguage::English);

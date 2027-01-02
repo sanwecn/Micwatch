@@ -92,19 +92,45 @@ public final class DoorAlertTest {
                     StrongAlertSound.diagnosticHint(StrongAlertSound.PlaybackStatus.MEDIA_MUTED, WatchStrings.Lang.ZH));
             assertEquals("EN muted hint", "Media volume is 0",
                     StrongAlertSound.diagnosticHint(StrongAlertSound.PlaybackStatus.MEDIA_MUTED, WatchStrings.Lang.EN));
-            assertEquals("ZH decode fallback hint", "自定义音频无法解码，已回退默认音",
+            assertEquals("ZH decode fallback hint", "音频无法解码，已回退默认音",
                     StrongAlertSound.diagnosticHint(StrongAlertSound.PlaybackStatus.CUSTOM_DECODE_FALLBACK_SYSTEM,
                             WatchStrings.Lang.ZH));
-            assertEquals("EN decode fallback hint", "Custom audio decode failed; using default",
+            assertEquals("EN decode fallback hint", "Decode failed; using default",
                     StrongAlertSound.diagnosticHint(StrongAlertSound.PlaybackStatus.CUSTOM_DECODE_FALLBACK_SYSTEM,
+                            WatchStrings.Lang.EN));
+            assertEquals("ZH decode beep hint", "音频无法解码，已回退蜂鸣音",
+                    StrongAlertSound.diagnosticHint(StrongAlertSound.PlaybackStatus.CUSTOM_DECODE_FALLBACK_BEEP,
+                            WatchStrings.Lang.ZH));
+            assertEquals("EN decode beep hint", "Decode failed; using beep",
+                    StrongAlertSound.diagnosticHint(StrongAlertSound.PlaybackStatus.CUSTOM_DECODE_FALLBACK_BEEP,
                             WatchStrings.Lang.EN));
             assertEquals("Normal playback has empty hint", "",
                     StrongAlertSound.diagnosticHint(StrongAlertSound.PlaybackStatus.CUSTOM_PLAYING,
                             WatchStrings.Lang.ZH));
-            assertEquals("Detail formatting appends hint on second line", "测试提醒\n媒体音量为 0",
-                    WatchStrings.formatStrongAlertDetail("测试提醒", "媒体音量为 0"));
-            assertEquals("Detail formatting keeps base caption when hint empty", "测试提醒",
-                    WatchStrings.formatStrongAlertDetail("测试提醒", ""));
+
+            // Small round screen (320x320 @ 2.0 density, round inset ceil(320 * 0.146467) = 47px -> 113dp usable width)
+            // Verify every ZH & EN diagnostic hint fits within 2 lines at 11sp with zero clipping.
+            final float smallRoundSafeWidthDp = (320f - 2f * (float) Math.ceil(320f * 0.146467f)) / 2.0f;
+            final StrongAlertSound.PlaybackStatus[] diagStatuses = {
+                StrongAlertSound.PlaybackStatus.MEDIA_MUTED,
+                StrongAlertSound.PlaybackStatus.CUSTOM_DECODE_FALLBACK_SYSTEM,
+                StrongAlertSound.PlaybackStatus.CUSTOM_DECODE_FALLBACK_BEEP
+            };
+            for (WatchStrings.Lang lang : WatchStrings.Lang.values()) {
+                for (StrongAlertSound.PlaybackStatus st : diagStatuses) {
+                    String hint = StrongAlertSound.diagnosticHint(st, lang);
+                    int lines = estimateWrappedLines(hint, smallRoundSafeWidthDp, 11f);
+                    assertTrue("Diagnostic hint fits within 2 lines on 320px round screen (" + lang + " " + st + "): "
+                            + hint + " -> " + lines + " lines", lines <= 2);
+                }
+            }
+            // Confirm long messages exceed 1 line at 14sp on small round screen (proving why a dedicated diagnostic
+            // TextView is required instead of newline concatenation inside a 2-line TextView).
+            assertTrue("Long ZH message wraps past 1 line at 14sp on small round screen",
+                    estimateWrappedLines("会议室门口检测到推门动作（气压 -2.4 Pa）", smallRoundSafeWidthDp, 14f) >= 2);
+            assertTrue("Long EN message wraps past 1 line at 14sp on small round screen",
+                    estimateWrappedLines("Door sentinel detected pressure pulse (-2.4 Pa) in office",
+                            smallRoundSafeWidthDp, 14f) >= 2);
 
             // Live listener callbacks with AudioManager stub
             AudioManager audioManager = new AudioManager();
@@ -158,5 +184,64 @@ public final class DoorAlertTest {
             Files.delete(dir);
         }
         System.out.println("DoorAlertTest PASSED");
+    }
+
+    private static float charWidthDp(char c, float textSizeSp) {
+        if (c == ' ') return textSizeSp * 0.32f;
+        if (c >= 0x2E80) return textSizeSp * 1.0f; // CJK / full-width punctuation
+        return textSizeSp * 0.58f; // Conservative Latin glyph width
+    }
+
+    private static int estimateWrappedLines(String text, float maxWidthDp, float textSizeSp) {
+        if (text == null || text.isEmpty()) return 0;
+        int lines = 1;
+        float lineWidth = 0f;
+        int i = 0;
+        int n = text.length();
+        while (i < n) {
+            char c = text.charAt(i);
+            if (c == '\n') {
+                lines++;
+                lineWidth = 0f;
+                i++;
+                continue;
+            }
+            if (c == ' ') {
+                float sp = charWidthDp(c, textSizeSp);
+                if (lineWidth > 0f && lineWidth + sp <= maxWidthDp) {
+                    lineWidth += sp;
+                }
+                i++;
+                continue;
+            }
+            if (c >= 0x2E80) {
+                float w = charWidthDp(c, textSizeSp);
+                if (lineWidth > 0f && lineWidth + w > maxWidthDp) {
+                    lines++;
+                    lineWidth = w;
+                } else {
+                    lineWidth += w;
+                }
+                i++;
+                continue;
+            }
+            // Accumulate ASCII/Latin word so word-wrap is modeled accurately
+            int start = i;
+            float wordWidth = 0f;
+            while (i < n) {
+                char wc = text.charAt(i);
+                if (wc == ' ' || wc == '\n' || wc >= 0x2E80) break;
+                wordWidth += charWidthDp(wc, textSizeSp);
+                i++;
+            }
+            if (lineWidth > 0f && lineWidth + wordWidth > maxWidthDp) {
+                lines++;
+                lineWidth = wordWidth;
+            } else {
+                lineWidth += wordWidth;
+            }
+            if (i == start) i++;
+        }
+        return lines;
     }
 }

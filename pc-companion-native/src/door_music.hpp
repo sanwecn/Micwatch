@@ -30,9 +30,21 @@ enum class DoorMusicOp {
     Restoring,
 };
 
+struct DoorMusicProbeSnapshot {
+    DoorMusicPresence presence = DoorMusicPresence::Unknown;
+    uint64_t connectionEpoch = 0;
+};
+
 struct DoorMusicDeviceRecord {
     DoorMusicPresence presence = DoorMusicPresence::Unknown;
     std::wstring customFileName;
+    uint64_t connectionEpoch = 0;
+};
+
+enum class WatchAlertEnqueueResult {
+    Queued = 0,
+    NotConnected,
+    QueueRejected,
 };
 
 struct WatchLabTrayGate {
@@ -87,28 +99,59 @@ inline std::wstring extractDoorMusicDisplayName(const std::wstring& path, size_t
 
 class DoorMusicStateStore {
 public:
-    void recordUploadSuccess(const std::string& serial, const std::wstring& filePath) {
+    void recordUploadSuccess(const std::string& serial, const std::wstring& filePath, uint64_t connectionEpoch = 0) {
         if (serial.empty()) return;
         DoorMusicDeviceRecord& rec = records_[serial];
         rec.presence = DoorMusicPresence::Custom;
         rec.customFileName = extractDoorMusicDisplayName(filePath);
+        if (connectionEpoch != 0) {
+            rec.connectionEpoch = connectionEpoch;
+        }
     }
 
-    void recordResetSuccess(const std::string& serial) {
+    void recordResetSuccess(const std::string& serial, uint64_t connectionEpoch = 0) {
         if (serial.empty()) return;
         DoorMusicDeviceRecord& rec = records_[serial];
         rec.presence = DoorMusicPresence::Default;
         rec.customFileName.clear();
+        if (connectionEpoch != 0) {
+            rec.connectionEpoch = connectionEpoch;
+        }
     }
 
-    void recordProbeResult(const std::string& serial, DoorMusicPresence probed) {
-        if (serial.empty() || probed == DoorMusicPresence::Unknown) return;
+    void recordProbeResult(const std::string& serial, DoorMusicPresence probed, uint64_t connectionEpoch = 0) {
+        if (serial.empty()) return;
         DoorMusicDeviceRecord& rec = records_[serial];
+        if (connectionEpoch != 0 && rec.connectionEpoch != 0 && rec.connectionEpoch != connectionEpoch) {
+            rec.presence = DoorMusicPresence::Unknown;
+            rec.customFileName.clear();
+            rec.connectionEpoch = connectionEpoch;
+        } else if (connectionEpoch != 0 && rec.connectionEpoch == 0) {
+            rec.connectionEpoch = connectionEpoch;
+        }
+        if (probed == DoorMusicPresence::Unknown) return;
         if (probed == DoorMusicPresence::Default) {
             rec.presence = DoorMusicPresence::Default;
             rec.customFileName.clear();
         } else {
             rec.presence = DoorMusicPresence::Custom;
+        }
+    }
+
+    void invalidateSerial(const std::string& serial) {
+        if (serial.empty()) return;
+        records_.erase(serial);
+    }
+
+    void invalidateDisconnectedSerials(const std::vector<UsbDeviceInfo>& onlineDevices) {
+        for (auto it = records_.begin(); it != records_.end();) {
+            const bool stillOnline = std::any_of(onlineDevices.begin(), onlineDevices.end(),
+                                                 [&](const UsbDeviceInfo& d) { return d.serial == it->first; });
+            if (!stillOnline) {
+                it = records_.erase(it);
+            } else {
+                ++it;
+            }
         }
     }
 
@@ -121,6 +164,26 @@ public:
 private:
     std::unordered_map<std::string, DoorMusicDeviceRecord> records_;
 };
+
+inline std::wstring formatDoorDryRunDiagDetail(const std::wstring& deltaStr, WatchAlertEnqueueResult res) {
+    if (res == WatchAlertEnqueueResult::Queued) {
+        return L"delta=" + deltaStr + L" action_suppressed=1 queued=1";
+    }
+    if (res == WatchAlertEnqueueResult::NotConnected) {
+        return L"delta=" + deltaStr + L" queued=0 reason=not_connected";
+    }
+    return L"delta=" + deltaStr + L" queued=0 reason=queue_rejected";
+}
+
+inline StrId doorDryRunFailureBalloonStrId(WatchAlertEnqueueResult res) {
+    if (res == WatchAlertEnqueueResult::NotConnected) {
+        return StrId::BalloonDoorDryRunNotConnected;
+    }
+    if (res == WatchAlertEnqueueResult::QueueRejected) {
+        return StrId::BalloonDoorDryRunQueueBusy;
+    }
+    return StrId::BalloonDoorDryRunBodyFmt;
+}
 
 inline WatchLabTrayGate computeWatchLabTrayGate(const std::vector<UsbDeviceInfo>& usbDevices,
                                                 const std::string& savedUsbSerial, bool connected, bool doorMusicBusy) {

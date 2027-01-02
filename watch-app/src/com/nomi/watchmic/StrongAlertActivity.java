@@ -21,6 +21,9 @@ public final class StrongAlertActivity extends Activity {
     static final String EXTRA_KIND = "com.nomi.watchmic.extra.ALERT_KIND";
     static final String EXTRA_SKIN = "com.nomi.watchmic.extra.SKIN";
     static final int DETAIL_MAX_LINES = 2;
+    static final int DETAIL_MAX_LINES_WITH_DIAG = 1;
+    static final int DIAGNOSTIC_MAX_LINES = 2;
+    static final int DIAGNOSTIC_TEXT_SIZE_SP = 11;
     // A fresh activity may be created for every alert. Keep the shuffle across windows.
     private static final StrongAlertRenderer.Shuffle EFFECTS = new StrongAlertRenderer.Shuffle();
 
@@ -30,7 +33,9 @@ public final class StrongAlertActivity extends Activity {
     private Skin skin;
     private StrongAlertRenderer.Effect effect;
     private View animation;
+    private LinearLayout captionBox;
     private TextView detail;
+    private TextView diagnostic;
     private String alertTitle = "";
     private String baseCaption = "";
     private long startedAt;
@@ -70,6 +75,11 @@ public final class StrongAlertActivity extends Activity {
         panel.addView(animation, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
 
+        float density = getResources().getDisplayMetrics().density;
+        captionBox = new LinearLayout(this);
+        captionBox.setOrientation(LinearLayout.VERTICAL);
+        captionBox.setGravity(Gravity.CENTER_HORIZONTAL);
+
         detail = new TextView(this);
         detail.setTextColor(0xfff6fbff);
         detail.setTextSize(14);
@@ -78,15 +88,31 @@ public final class StrongAlertActivity extends Activity {
         detail.setIncludeFontPadding(false);
         detail.setMaxLines(DETAIL_MAX_LINES);
         detail.setEllipsize(TextUtils.TruncateAt.END);
-        int gap = Math.round(6f * getResources().getDisplayMetrics().density);
+        captionBox.addView(detail, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+
+        diagnostic = new TextView(this);
+        diagnostic.setTextColor(0xffffd54f);
+        diagnostic.setTextSize(DIAGNOSTIC_TEXT_SIZE_SP);
+        diagnostic.setGravity(Gravity.CENTER);
+        diagnostic.setIncludeFontPadding(false);
+        diagnostic.setMaxLines(DIAGNOSTIC_MAX_LINES);
+        diagnostic.setEllipsize(TextUtils.TruncateAt.END);
+        diagnostic.setVisibility(View.GONE);
+        LinearLayout.LayoutParams diagLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        diagLp.topMargin = Math.round(2f * density);
+        captionBox.addView(diagnostic, diagLp);
+
+        int gap = Math.round(6f * density);
         panel.setOnApplyWindowInsetsListener((v, insets) -> {
             android.util.DisplayMetrics screen = getResources().getDisplayMetrics();
             int[] pad = WatchOverlayView.computeSafePadding(
                     screen.widthPixels, screen.heightPixels, round, insets.getSystemWindowInsetBottom(), gap, 0, gap);
-            detail.setPadding(pad[0], 0, pad[2], pad[3]);
+            captionBox.setPadding(pad[0], 0, pad[2], pad[3]);
             return insets;
         });
-        panel.addView(detail, new LinearLayout.LayoutParams(
+        panel.addView(captionBox, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
         setContentView(panel);
         showAlert(getIntent());
@@ -109,11 +135,15 @@ public final class StrongAlertActivity extends Activity {
         String caption = TextUtils.isEmpty(text) ? title : text;
         alertTitle = title;
         baseCaption = caption;
+        detail.setMaxLines(DETAIL_MAX_LINES);
         detail.setText(caption);
+        diagnostic.setText("");
+        diagnostic.setVisibility(View.GONE);
         // Keep the action discoverable to screen readers without a visible button.
         panel.setContentDescription((title.equals(caption) ? title : title + " " + caption)
                 + " " + WatchStrings.strongAlertStopButton());
         detail.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        diagnostic.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
         panel.setEnabled(false);
         startedAt = SystemClock.elapsedRealtime();
         animation.invalidate();
@@ -123,14 +153,16 @@ public final class StrongAlertActivity extends Activity {
     }
 
     private void onPlaybackStatus(StrongAlertSound.PlaybackStatus status) {
-        if (isFinishing() || detail == null) {
+        if (isFinishing() || detail == null || diagnostic == null) {
             return;
         }
         String hint = StrongAlertSound.diagnosticHint(status, WatchStrings.getActiveLang());
         if (hint.isEmpty()) {
             return;
         }
-        detail.setText(WatchStrings.formatStrongAlertDetail(baseCaption, hint));
+        detail.setMaxLines(DETAIL_MAX_LINES_WITH_DIAG);
+        diagnostic.setText(hint);
+        diagnostic.setVisibility(View.VISIBLE);
         String baseDesc = alertTitle.equals(baseCaption) ? alertTitle : alertTitle + " " + baseCaption;
         panel.setContentDescription(baseDesc + " " + hint + " " + WatchStrings.strongAlertStopButton());
     }

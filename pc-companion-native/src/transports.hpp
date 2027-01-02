@@ -792,17 +792,24 @@ public:
 
     // All producers share one full-screen alert. Older CLI and pipe kind
     // prefixes are accepted at the input boundary only.
-    bool sendWatchAlert(const std::string& utf8Label) {
+    WatchAlertEnqueueResult enqueueWatchAlert(const std::string& utf8Label) {
         if (!isAnyTransportConnected()) {
-            return false;
+            return WatchAlertEnqueueResult::NotConnected;
         }
         ensureControlWorkerStarted();
-        return controlWorker_.enqueue([this, utf8Label]() {
+        const bool queued = controlWorker_.enqueue([this, utf8Label]() {
             uint8_t payload[DESK_ALERT_HEADER_LEN + DESK_ALERT_MAX_LABEL_BYTES]{};
             size_t len = encodeDeskAlertPayload(DESK_ALERT_STRONG, utf8Label, payload, sizeof(payload));
             if (len == 0) return;
-            sendPayloadToActiveWatchOnWorker(TYPE_DESK_ALERT, payload, static_cast<uint16_t>(len));
+            if (!sendPayloadToActiveWatchOnWorker(TYPE_DESK_ALERT, payload, static_cast<uint16_t>(len))) {
+                diag_.record(DiagSeverity::Warn, L"ALERT", L"WATCH_ALERT_DISPATCH_FAIL", L"socket_write=0");
+            }
         });
+        return queued ? WatchAlertEnqueueResult::Queued : WatchAlertEnqueueResult::QueueRejected;
+    }
+
+    bool sendWatchAlert(const std::string& utf8Label) {
+        return enqueueWatchAlert(utf8Label) == WatchAlertEnqueueResult::Queued;
     }
 
     bool sendAcousticCmd(uint8_t cmd, uint8_t arg0, uint8_t arg1) {
@@ -1097,6 +1104,7 @@ public:
             std::lock_guard<std::mutex> lk(statusMtx_);
             usbDeviceMetaCache_.clear();
             usbMetaProbeBackoff_.clear();
+            doorMusicProbedBySerial_.clear();
             watchAppProbedSerial_.clear();
             watchAppState_ = WatchAppState::Unknown;
             watchAppInstallErrorId_ = StrId::Count;
@@ -1399,11 +1407,23 @@ public:
             [this, path, serial, done = std::move(done)]() { done(setDoorMusicOnWorker(path, serial)); });
     }
 
-    DoorMusicPresence getDoorMusicProbedPresence(const std::string& serial) {
-        if (serial.empty()) return DoorMusicPresence::Unknown;
+    DoorMusicProbeSnapshot getDoorMusicProbeSnapshot(const std::string& serial) {
+        if (serial.empty()) return {};
         std::lock_guard<std::mutex> lk(statusMtx_);
+        DoorMusicProbeSnapshot snap;
+        const auto epIt = usbConnectionEpochBySerial_.find(serial);
+        if (epIt != usbConnectionEpochBySerial_.end()) {
+            snap.connectionEpoch = epIt->second;
+        }
         const auto it = doorMusicProbedBySerial_.find(serial);
-        return (it != doorMusicProbedBySerial_.end()) ? it->second : DoorMusicPresence::Unknown;
+        if (it != doorMusicProbedBySerial_.end()) {
+            snap.presence = it->second;
+        }
+        return snap;
+    }
+
+    DoorMusicPresence getDoorMusicProbedPresence(const std::string& serial) {
+        return getDoorMusicProbeSnapshot(serial).presence;
     }
 
     void requestDoorMusicProbe(const std::string& serial) { scheduleDoorMusicProbe(serial); }
@@ -2330,8 +2350,17 @@ private:
         if (!isSafeAdbSerial(serial) || !running_.load(std::memory_order_acquire)) {
             return;
         }
+        uint64_t expectedEpoch = 0;
+        {
+            std::lock_guard<std::mutex> lk(statusMtx_);
+            const auto epIt = usbConnectionEpochBySerial_.find(serial);
+            if (epIt == usbConnectionEpochBySerial_.end()) {
+                return;
+            }
+            expectedEpoch = epIt->second;
+        }
         ensureWatchAppWorkerStarted();
-        auto task = [this, serial]() {
+        auto task = [this, serial, expectedEpoch]() {
             if (!running_.load(std::memory_order_acquire) || watchAppInstalling_.load(std::memory_order_acquire)) {
                 return;
             }
@@ -2345,6 +2374,10 @@ private:
             bool changed = false;
             {
                 std::lock_guard<std::mutex> lk(statusMtx_);
+                const auto epIt = usbConnectionEpochBySerial_.find(serial);
+                if (epIt == usbConnectionEpochBySerial_.end() || epIt->second != expectedEpoch) {
+                    return;
+                }
                 const auto it = doorMusicProbedBySerial_.find(serial);
                 if (it == doorMusicProbedBySerial_.end() || it->second != result) {
                     doorMusicProbedBySerial_[serial] = result;
@@ -2362,9 +2395,13 @@ private:
         const auto adb = findAdbExecutable();
         if (adb.empty()) return StrId::ErrWatchApkNoAdb;
         if (!isSafeAdbSerial(serial) || !isUsbSerialOnline(serial)) return StrId::DoorMusicDevice;
+        uint64_t uploadEpoch = 0;
         {
             std::lock_guard<std::mutex> lk(statusMtx_);
             if (serial != resolveApkInstallTarget(usbDevices_, usbTargetSerial_)) return StrId::DoorMusicDevice;
+            const auto epIt = usbConnectionEpochBySerial_.find(serial);
+            if (epIt == usbConnectionEpochBySerial_.end()) return StrId::DoorMusicDevice;
+            uploadEpoch = epIt->second;
         }
         if (probeWatchAppOnAdb(serial) != WatchAppState::Installed) return StrId::DoorMusicFailed;
         uint64_t bytes = 0;
@@ -2384,7 +2421,11 @@ private:
         if (!ok) return StrId::DoorMusicFailed;
         {
             std::lock_guard<std::mutex> lk(statusMtx_);
-            doorMusicProbedBySerial_[serial] = path.empty() ? DoorMusicPresence::Default : DoorMusicPresence::Custom;
+            const auto epIt = usbConnectionEpochBySerial_.find(serial);
+            if (epIt != usbConnectionEpochBySerial_.end() && epIt->second == uploadEpoch) {
+                doorMusicProbedBySerial_[serial] =
+                    path.empty() ? DoorMusicPresence::Default : DoorMusicPresence::Custom;
+            }
         }
         notifyStateChanged();
         return path.empty() ? StrId::DoorMusicReset : StrId::DoorMusicUploaded;
@@ -2773,6 +2814,25 @@ private:
                                 ++it;
                             }
                         }
+                        for (auto it = doorMusicProbedBySerial_.begin(); it != doorMusicProbedBySerial_.end();) {
+                            if (std::find(foundUsb.begin(), foundUsb.end(), it->first) == foundUsb.end()) {
+                                it = doorMusicProbedBySerial_.erase(it);
+                            } else {
+                                ++it;
+                            }
+                        }
+                        for (auto it = usbConnectionEpochBySerial_.begin(); it != usbConnectionEpochBySerial_.end();) {
+                            if (std::find(foundUsb.begin(), foundUsb.end(), it->first) == foundUsb.end()) {
+                                it = usbConnectionEpochBySerial_.erase(it);
+                            } else {
+                                ++it;
+                            }
+                        }
+                        for (const auto& serial : foundUsb) {
+                            if (usbConnectionEpochBySerial_.find(serial) == usbConnectionEpochBySerial_.end()) {
+                                usbConnectionEpochBySerial_[serial] = ++nextUsbConnectionEpoch_;
+                            }
+                        }
                         usbMetaProbeBackoff_.retainOnly(foundUsb);
                         rebuildUsbDevicesLocked();
                         const uint64_t nowMetaMs = transportSteadyNowMs();
@@ -2847,6 +2907,8 @@ private:
                 usbDevices_.clear();
                 usbDeviceMetaCache_.clear();
                 usbMetaProbeBackoff_.clear();
+                doorMusicProbedBySerial_.clear();
+                usbConnectionEpochBySerial_.clear();
                 hasUsbSerials_.store(false, std::memory_order_release);
                 watchAppProbedSerial_.clear();
                 watchAppState_ = WatchAppState::Unknown;
@@ -4183,29 +4245,28 @@ private:
         }
     }
 
-    void sendPayloadToActiveWatchOnWorker(uint8_t type, const uint8_t* payload, uint16_t payloadLen) {
-        if (!payload || payloadLen == 0) return;
+    bool sendPayloadToActiveWatchOnWorker(uint8_t type, const uint8_t* payload, uint16_t payloadLen) {
+        if (!payload || payloadLen == 0) return false;
         if (usbConnected_.load(std::memory_order_acquire)) {
             SOCKET s = usbStreamSock_.load(std::memory_order_acquire);
             if (s != INVALID_SOCKET) {
-                sendStreamPacketWithPayload(s, type, 0, 0, 48, payload, payloadLen);
-                return;
+                return sendStreamPacketWithPayload(s, type, 0, 0, 48, payload, payloadLen);
             }
         }
         if (wifiConnected_.load(std::memory_order_acquire)) {
             SOCKET s = INVALID_SOCKET;
             sockaddr_in dst{};
             if (resolveWifiDownlinkTarget(s, dst)) {
-                sendWifiDownlinkPacket(s, dst, type, 0, payload, payloadLen);
-                return;
+                return sendWifiDownlinkPacket(s, dst, type, 0, payload, payloadLen);
             }
         }
         if (btConnected_.load(std::memory_order_acquire)) {
             SOCKET s = btSock_.load(std::memory_order_acquire);
             if (s != INVALID_SOCKET) {
-                sendStreamPacketWithPayload(s, type, 0, 0, 16, payload, payloadLen);
+                return sendStreamPacketWithPayload(s, type, 0, 0, 16, payload, payloadLen);
             }
         }
+        return false;
     }
 
     void sendWifiHeartbeat() {
@@ -5291,6 +5352,8 @@ private:
     std::string lastGoodWatchSerial_;
     std::string watchAppProbedSerial_;
     WatchAppState watchAppState_ = WatchAppState::Unknown;
+    uint64_t nextUsbConnectionEpoch_ = 0;
+    std::unordered_map<std::string, uint64_t> usbConnectionEpochBySerial_;
     std::unordered_map<std::string, DoorMusicPresence> doorMusicProbedBySerial_;
     std::atomic<bool> watchAppInstalling_{false};
     StrId watchAppInstallErrorId_ = StrId::Count;

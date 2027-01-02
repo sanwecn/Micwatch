@@ -752,7 +752,7 @@ public final class WatchStrings {
     }
 
     public static String strongAlertDiagDecodeFallback(Lang lang) {
-        return isZh(lang) ? "自定义音频无法解码，已回退默认音" : "Custom audio decode failed; using default";
+        return isZh(lang) ? "音频无法解码，已回退默认音" : "Decode failed; using default";
     }
 
     public static String strongAlertDiagDecodeFallbackBeep() {
@@ -760,17 +760,6 @@ public final class WatchStrings {
     }
 
     public static String strongAlertDiagDecodeFallbackBeep(Lang lang) {
-        return isZh(lang) ? "自定义音频无法解码，已回退蜂鸣音" : "Custom audio decode failed; using beep";
-    }
-
-    public static String formatStrongAlertDetail(String baseCaption, String diagnosticHint) {
-        String caption = (baseCaption != null) ? baseCaption : "";
-        if (diagnosticHint == null || diagnosticHint.isEmpty()) {
-            return caption;
-        }
-        if (caption.isEmpty()) {
-            return diagnosticHint;
-        }
-        return caption + "\n" + diagnosticHint;
+        return isZh(lang) ? "音频无法解码，已回退蜂鸣音" : "Decode failed; using beep";
     }
 }

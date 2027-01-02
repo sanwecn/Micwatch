@@ -1235,6 +1235,7 @@ struct AppState {
     nomi::DoorMusicOp doorMusicOp = nomi::DoorMusicOp::Idle;
     std::string doorMusicPendingSerial;
     std::wstring doorMusicPendingPath;
+    uint64_t doorMusicPendingEpoch = 0;
     nomi::DoorMusicStateStore doorMusicState;
     nomi::DeskAlertPipeServer deskAlertServer;
 };
@@ -3056,6 +3057,7 @@ void syncUiFromStatus(AppState& app, bool invalidateIfVisible) {
 
     if (st.usbDevices != app.usbDevices) {
         app.usbDevices = st.usbDevices;
+        app.doorMusicState.invalidateDisconnectedSerials(st.usbDevices);
         populateUsbDeviceCombo(app, app.config.usbSerial);
     }
     // Inline Room Auto-EQ controls state
@@ -5492,12 +5494,11 @@ void showTrayMenu(AppState& app) {
                 ID_TRAY_LAB_DOOR_SENS_HIGH, nomi::tr(nomi::StrId::TrayLabDoorSensHigh));
     const auto labGate = nomi::computeWatchLabTrayGate(
         app.lastStatus.usbDevices, nomi::wideToUtf8(app.config.usbSerial), connected, app.doorMusicBusy);
+    app.doorMusicState.invalidateDisconnectedSerials(app.lastStatus.usbDevices);
     if (labGate.hasUsbTarget) {
-        const auto probed = app.engine.getDoorMusicProbedPresence(labGate.usbTargetSerial);
-        if (probed != nomi::DoorMusicPresence::Unknown) {
-            app.doorMusicState.recordProbeResult(labGate.usbTargetSerial, probed);
-        } else if (!app.doorMusicBusy &&
-                   app.doorMusicState.lookup(labGate.usbTargetSerial).presence == nomi::DoorMusicPresence::Unknown) {
+        const auto snap = app.engine.getDoorMusicProbeSnapshot(labGate.usbTargetSerial);
+        app.doorMusicState.recordProbeResult(labGate.usbTargetSerial, snap.presence, snap.connectionEpoch);
+        if (snap.presence == nomi::DoorMusicPresence::Unknown && !app.doorMusicBusy) {
             app.engine.requestDoorMusicProbe(labGate.usbTargetSerial);
         }
     }
@@ -6570,6 +6571,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 app->doorMusicOp = isUpload ? nomi::DoorMusicOp::Uploading : nomi::DoorMusicOp::Restoring;
                 app->doorMusicPendingSerial = target;
                 app->doorMusicPendingPath = path;
+                app->doorMusicPendingEpoch = app->engine.getDoorMusicProbeSnapshot(target).connectionEpoch;
                 showTrayBalloon(*app, title,
                                 nomi::tr(isUpload ? nomi::StrId::DoorMusicUploading : nomi::StrId::DoorMusicRestoring),
                                 NIIF_INFO);
@@ -6585,16 +6587,16 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             simEv.noiseDeciPa = 6;
             simEv.durationMs = 240;
             const std::wstring deltaStr = nomi::formatDoorPressureDelta(simEv.deltaDeciPa);
-            const bool sent = app->engine.sendWatchAlert(nomi::formatDoorWatchBannerUtf8(simEv, true));
-            if (!sent) {
+            const auto enqueueRes = app->engine.enqueueWatchAlert(nomi::formatDoorWatchBannerUtf8(simEv, true));
+            if (enqueueRes != nomi::WatchAlertEnqueueResult::Queued) {
                 app->engine.diagnosticsPtr()->record(nomi::DiagSeverity::Warn, L"DOOR", L"DOOR_DRY_RUN",
-                                                     L"delta=" + deltaStr + L" sent=0");
+                                                     nomi::formatDoorDryRunDiagDetail(deltaStr, enqueueRes));
                 showTrayWarningBalloon(*app, nomi::tr(nomi::StrId::BalloonDoorDryRunTitle),
-                                       nomi::tr(nomi::StrId::BalloonDoorDryRunNotConnected));
+                                       nomi::tr(nomi::doorDryRunFailureBalloonStrId(enqueueRes)));
                 break;
             }
             app->engine.diagnosticsPtr()->record(nomi::DiagSeverity::Info, L"DOOR", L"DOOR_DRY_RUN",
-                                                 L"delta=" + deltaStr + L" action_suppressed=1 sent=1");
+                                                 nomi::formatDoorDryRunDiagDetail(deltaStr, enqueueRes));
             // Never invoke SendInput during dry-run previews
             executeDoorSentinelSystemAction(nomi::DoorSentinelDecision::TriggerBossKeyMinimizeAll, true);
             wchar_t body[160]{};
@@ -6865,12 +6867,14 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             app->doorMusicOp = nomi::DoorMusicOp::Idle;
             const auto result = static_cast<nomi::StrId>(wParam);
             if (result == nomi::StrId::DoorMusicUploaded) {
-                app->doorMusicState.recordUploadSuccess(app->doorMusicPendingSerial, app->doorMusicPendingPath);
+                app->doorMusicState.recordUploadSuccess(app->doorMusicPendingSerial, app->doorMusicPendingPath,
+                                                        app->doorMusicPendingEpoch);
             } else if (result == nomi::StrId::DoorMusicReset) {
-                app->doorMusicState.recordResetSuccess(app->doorMusicPendingSerial);
+                app->doorMusicState.recordResetSuccess(app->doorMusicPendingSerial, app->doorMusicPendingEpoch);
             }
             app->doorMusicPendingSerial.clear();
             app->doorMusicPendingPath.clear();
+            app->doorMusicPendingEpoch = 0;
             const bool ok = result == nomi::StrId::DoorMusicUploaded || result == nomi::StrId::DoorMusicReset;
             showTrayBalloon(*app, nomi::tr(nomi::StrId::DoorMusicTitle), nomi::tr(result),
                             ok ? NIIF_INFO : NIIF_WARNING);
