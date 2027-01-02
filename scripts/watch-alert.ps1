@@ -129,6 +129,8 @@ if ([string]::IsNullOrEmpty($scriptDir) -and -not [string]::IsNullOrEmpty($MyInv
 $resolvedCompanion = Resolve-CompanionExecutable -ExplicitPath $CompanionPath -ScriptDir $scriptDir
 
 $connectTimeoutMs = $TimeoutMs
+$processOverheadMs = 300
+$processWaitTimeoutMs = [int][Math]::Min([long]$connectTimeoutMs + $processOverheadMs, [long][int]::MaxValue)
 $processCleanupTimeoutMs = 1000
 
 $psi = New-Object System.Diagnostics.ProcessStartInfo
@@ -157,7 +159,7 @@ try {
     if (-not $process.Start()) {
         throw "Failed to start '$resolvedCompanion'."
     }
-    if (-not $process.WaitForExit($connectTimeoutMs)) {
+    if (-not $process.WaitForExit($processWaitTimeoutMs)) {
         try {
             $process.Kill()
         } catch {
@@ -170,7 +172,7 @@ try {
             # Ignore secondary wait errors during process cleanup.
             $null = $_
         }
-        throw "Timed out after $connectTimeoutMs ms waiting for '$resolvedCompanion' to send the watch alert. Ensure NomiWatchMic.exe is running and responsive."
+        throw "Timed out after $connectTimeoutMs ms (process wait limit $processWaitTimeoutMs ms) waiting for '$resolvedCompanion' to send the watch alert. Ensure NomiWatchMic.exe is running and responsive."
     }
     $exitCode = $process.ExitCode
 } finally {

@@ -3,7 +3,8 @@
     Offline Windows regression tests for scripts/watch-alert.ps1 (no real watch required).
 .DESCRIPTION
     Compiles a temporary stub executable and exercises watch-alert.ps1 under the current
-    PowerShell host (Windows PowerShell 5.1 or PowerShell 7+), covering short timeout,
+    PowerShell host (Windows PowerShell 5.1 or PowerShell 7+), covering zero timeout
+    (immediate success, immediate failure, and hung-process guard), short timeout,
     long timeout forwarding, negative timeout rejection, non-zero exit code, legacy
     two-argument forms, empty-message fallback, double quotes, and trailing backslashes.
 #>
@@ -264,7 +265,45 @@ try {
     & $WatchAlertScript "Long wait" -TimeoutMs 5000 -CompanionPath $StubExe
     Confirm-ArgListEqual -Actual (Read-StubArgList -ArgsFile $ArgsFile) -Expected @("--alert-timeout-ms", "5000", "--alert", "strong", "Long wait") -CaseName "long-timeout"
 
-    # 3. Short timeout (-TimeoutMs 50) must fail against 500 ms sleeping stub returning 0
+    # 3. Zero timeout (-TimeoutMs 0) with immediate-success stub must forward 0 and succeed
+    Initialize-StubEnv -ArgsFile $ArgsFile -SleepMs 0 -ExitCode 0
+    & $WatchAlertScript "Zero timeout ok" -TimeoutMs 0 -CompanionPath $StubExe
+    Confirm-ArgListEqual -Actual (Read-StubArgList -ArgsFile $ArgsFile) -Expected @("--alert-timeout-ms", "0", "--alert", "strong", "Zero timeout ok") -CaseName "zero-timeout-success"
+
+    # 4. Zero timeout (-TimeoutMs 0) with immediate-failure stub must forward 0 and report exit code (not timeout)
+    Initialize-StubEnv -ArgsFile $ArgsFile -SleepMs 0 -ExitCode 1
+    $zeroTimeoutFailError = $null
+    try {
+        & $WatchAlertScript "Zero timeout fail" -TimeoutMs 0 -CompanionPath $StubExe
+    } catch {
+        $zeroTimeoutFailError = $_.Exception.Message
+    }
+    if ([string]::IsNullOrEmpty($zeroTimeoutFailError) -or $zeroTimeoutFailError -notmatch "exit code 1" -or $zeroTimeoutFailError -match "Timed out") {
+        throw "[zero-timeout-failure] Expected non-timeout exit code 1 error, got: '$zeroTimeoutFailError'"
+    }
+    Confirm-ArgListEqual -Actual (Read-StubArgList -ArgsFile $ArgsFile) -Expected @("--alert-timeout-ms", "0", "--alert", "strong", "Zero timeout fail") -CaseName "zero-timeout-failure"
+
+    # 5. Zero timeout (-TimeoutMs 0) with hung stub must still be protected by the outer process guard
+    Initialize-StubEnv -ArgsFile $ArgsFile -SleepMs 1000 -ExitCode 0
+    $zeroTimeoutHungError = $null
+    $zeroHungSw = [System.Diagnostics.Stopwatch]::StartNew()
+    try {
+        & $WatchAlertScript "Zero timeout hung" -TimeoutMs 0 -CompanionPath $StubExe
+    } catch {
+        $zeroTimeoutHungError = $_.Exception.Message
+    }
+    $zeroHungSw.Stop()
+    if ([string]::IsNullOrEmpty($zeroTimeoutHungError)) {
+        throw "[zero-timeout-hung] Expected outer process guard timeout for -TimeoutMs 0 against 1000 ms stub, but script succeeded."
+    }
+    if ($zeroTimeoutHungError -notmatch "Timed out after 0 ms") {
+        throw "[zero-timeout-hung] Unexpected error message: $zeroTimeoutHungError"
+    }
+    if ($zeroHungSw.ElapsedMilliseconds -ge 2000) {
+        throw "[zero-timeout-hung] Expected prompt outer guard timeout well under 2000 ms, took $($zeroHungSw.ElapsedMilliseconds) ms"
+    }
+
+    # 6. Short timeout (-TimeoutMs 50) must fail against 500 ms sleeping stub returning 0
     Initialize-StubEnv -ArgsFile $ArgsFile -SleepMs 500 -ExitCode 0
     $shortTimeoutError = $null
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
@@ -284,7 +323,7 @@ try {
         throw "[short-timeout] Expected prompt timeout well under 2000 ms, took $($sw.ElapsedMilliseconds) ms"
     }
 
-    # 4. Negative timeout must be rejected explicitly (no silent rewrite)
+    # 7. Negative timeout must be rejected explicitly (no silent rewrite)
     Initialize-StubEnv -ArgsFile $ArgsFile -SleepMs 0 -ExitCode 0
     $negTimeoutError = $null
     try {
@@ -299,7 +338,7 @@ try {
         throw "[negative-timeout] Stub executable should not have been started for negative -TimeoutMs."
     }
 
-    # 5. Non-zero exit code propagation
+    # 8. Non-zero exit code propagation
     Initialize-StubEnv -ArgsFile $ArgsFile -SleepMs 0 -ExitCode 7
     $nonZeroError = $null
     try {
@@ -311,7 +350,7 @@ try {
         throw "[non-zero-exit] Expected error reporting exit code 7, got: '$nonZeroError'"
     }
 
-    # 6. Legacy two-argument form (valid kind) & -Kind parameter
+    # 9. Legacy two-argument form (valid kind) & -Kind parameter
     Initialize-StubEnv -ArgsFile $ArgsFile -SleepMs 0 -ExitCode 0
     & $WatchAlertScript "success" "Build OK" -CompanionPath $StubExe
     Confirm-ArgListEqual -Actual (Read-StubArgList -ArgsFile $ArgsFile) -Expected @("--alert-timeout-ms", "1500", "--alert", "strong", "Build OK") -CaseName "legacy-two-arg"
@@ -320,7 +359,7 @@ try {
     & $WatchAlertScript -Kind info -Message "Info msg" -CompanionPath $StubExe
     Confirm-ArgListEqual -Actual (Read-StubArgList -ArgsFile $ArgsFile) -Expected @("--alert-timeout-ms", "1500", "--alert", "strong", "Info msg") -CaseName "legacy-kind-param"
 
-    # 7. Invalid two-argument form must fail fast without launching stub
+    # 10. Invalid two-argument form must fail fast without launching stub
     Initialize-StubEnv -ArgsFile $ArgsFile -SleepMs 0 -ExitCode 0
     $invalidTwoArgError = $null
     try {
@@ -335,18 +374,18 @@ try {
         throw "[invalid-two-arg] Stub executable should not have been started for invalid two-arg call."
     }
 
-    # 8. Empty / whitespace message fallback to "Alert"
+    # 11. Empty / whitespace message fallback to "Alert"
     Initialize-StubEnv -ArgsFile $ArgsFile -SleepMs 0 -ExitCode 0
     & $WatchAlertScript "   " -CompanionPath $StubExe
     Confirm-ArgListEqual -Actual (Read-StubArgList -ArgsFile $ArgsFile) -Expected @("--alert-timeout-ms", "1500", "--alert", "strong", "Alert") -CaseName "whitespace-fallback"
 
-    # 9. Embedded double quotes
+    # 12. Embedded double quotes
     $quotedMsg = 'Say "hello world" now'
     Initialize-StubEnv -ArgsFile $ArgsFile -SleepMs 0 -ExitCode 0
     & $WatchAlertScript $quotedMsg -CompanionPath $StubExe
     Confirm-ArgListEqual -Actual (Read-StubArgList -ArgsFile $ArgsFile) -Expected @("--alert-timeout-ms", "1500", "--alert", "strong", $quotedMsg) -CaseName "embedded-quotes"
 
-    # 10. Trailing backslashes (with spaces, with quotes, and standalone)
+    # 13. Trailing backslashes (with spaces, with quotes, and standalone)
     $trailingSpacePath = 'C:\Program Files\Micwatch\'
     Initialize-StubEnv -ArgsFile $ArgsFile -SleepMs 0 -ExitCode 0
     & $WatchAlertScript $trailingSpacePath -CompanionPath $StubExe
@@ -362,7 +401,7 @@ try {
     & $WatchAlertScript $trailingBare -CompanionPath $StubExe
     Confirm-ArgListEqual -Actual (Read-StubArgList -ArgsFile $ArgsFile) -Expected @("--alert-timeout-ms", "1500", "--alert", "strong", $trailingBare) -CaseName "trailing-backslash-bare"
 
-    # 11. Missing explicit -CompanionPath fails with actionable error
+    # 14. Missing explicit -CompanionPath fails with actionable error
     $missingExeError = $null
     try {
         & $WatchAlertScript "Missing" -CompanionPath (Join-Path $TempDir "does-not-exist.exe")
