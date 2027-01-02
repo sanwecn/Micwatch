@@ -33,7 +33,7 @@ function ConvertFrom-HexUtf8 {
     return [System.Text.Encoding]::UTF8.GetString($bytes)
 }
 
-function Read-StubArgs {
+function Read-StubArgList {
     param(
         [string]$ArgsFile
     )
@@ -43,12 +43,12 @@ function Read-StubArgs {
     $lines = [System.IO.File]::ReadAllLines($ArgsFile)
     $result = @()
     foreach ($line in $lines) {
-        $result += (ConvertFrom-HexUtf8 $line)
+        $result += (ConvertFrom-HexUtf8 -Hex $line)
     }
     return ,$result
 }
 
-function Assert-ArgsEqual {
+function Confirm-ArgListEqual {
     param(
         [string[]]$Actual,
         [string[]]$Expected,
@@ -223,7 +223,7 @@ public static class Program {
     return $stubExe
 }
 
-function Set-StubEnv {
+function Initialize-StubEnv {
     param(
         [string]$ArgsFile,
         [int]$SleepMs = 0,
@@ -255,17 +255,17 @@ try {
     $ArgsFile = Join-Path $TempDir "received-args.txt"
 
     # 1. Default invocation & default 1500 ms timeout forwarding
-    Set-StubEnv -ArgsFile $ArgsFile -SleepMs 0 -ExitCode 0
+    Initialize-StubEnv -ArgsFile $ArgsFile -SleepMs 0 -ExitCode 0
     & $WatchAlertScript "Hello watch" -CompanionPath $StubExe
-    Assert-ArgsEqual -Actual (Read-StubArgs $ArgsFile) -Expected @("--alert-timeout-ms", "1500", "--alert", "strong", "Hello watch") -CaseName "default-timeout"
+    Confirm-ArgListEqual -Actual (Read-StubArgList -ArgsFile $ArgsFile) -Expected @("--alert-timeout-ms", "1500", "--alert", "strong", "Hello watch") -CaseName "default-timeout"
 
     # 2. Explicit long timeout forwarding (5000 ms)
-    Set-StubEnv -ArgsFile $ArgsFile -SleepMs 0 -ExitCode 0
+    Initialize-StubEnv -ArgsFile $ArgsFile -SleepMs 0 -ExitCode 0
     & $WatchAlertScript "Long wait" -TimeoutMs 5000 -CompanionPath $StubExe
-    Assert-ArgsEqual -Actual (Read-StubArgs $ArgsFile) -Expected @("--alert-timeout-ms", "5000", "--alert", "strong", "Long wait") -CaseName "long-timeout"
+    Confirm-ArgListEqual -Actual (Read-StubArgList -ArgsFile $ArgsFile) -Expected @("--alert-timeout-ms", "5000", "--alert", "strong", "Long wait") -CaseName "long-timeout"
 
     # 3. Short timeout (-TimeoutMs 50) must fail against 500 ms sleeping stub returning 0
-    Set-StubEnv -ArgsFile $ArgsFile -SleepMs 500 -ExitCode 0
+    Initialize-StubEnv -ArgsFile $ArgsFile -SleepMs 500 -ExitCode 0
     $shortTimeoutError = $null
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
     try {
@@ -285,7 +285,7 @@ try {
     }
 
     # 4. Negative timeout must be rejected explicitly (no silent rewrite)
-    Set-StubEnv -ArgsFile $ArgsFile -SleepMs 0 -ExitCode 0
+    Initialize-StubEnv -ArgsFile $ArgsFile -SleepMs 0 -ExitCode 0
     $negTimeoutError = $null
     try {
         & $WatchAlertScript "Negative timeout" -TimeoutMs -1 -CompanionPath $StubExe
@@ -300,7 +300,7 @@ try {
     }
 
     # 5. Non-zero exit code propagation
-    Set-StubEnv -ArgsFile $ArgsFile -SleepMs 0 -ExitCode 7
+    Initialize-StubEnv -ArgsFile $ArgsFile -SleepMs 0 -ExitCode 7
     $nonZeroError = $null
     try {
         & $WatchAlertScript "Pipe closed" -CompanionPath $StubExe
@@ -312,16 +312,16 @@ try {
     }
 
     # 6. Legacy two-argument form (valid kind) & -Kind parameter
-    Set-StubEnv -ArgsFile $ArgsFile -SleepMs 0 -ExitCode 0
+    Initialize-StubEnv -ArgsFile $ArgsFile -SleepMs 0 -ExitCode 0
     & $WatchAlertScript "success" "Build OK" -CompanionPath $StubExe
-    Assert-ArgsEqual -Actual (Read-StubArgs $ArgsFile) -Expected @("--alert-timeout-ms", "1500", "--alert", "strong", "Build OK") -CaseName "legacy-two-arg"
+    Confirm-ArgListEqual -Actual (Read-StubArgList -ArgsFile $ArgsFile) -Expected @("--alert-timeout-ms", "1500", "--alert", "strong", "Build OK") -CaseName "legacy-two-arg"
 
-    Set-StubEnv -ArgsFile $ArgsFile -SleepMs 0 -ExitCode 0
+    Initialize-StubEnv -ArgsFile $ArgsFile -SleepMs 0 -ExitCode 0
     & $WatchAlertScript -Kind info -Message "Info msg" -CompanionPath $StubExe
-    Assert-ArgsEqual -Actual (Read-StubArgs $ArgsFile) -Expected @("--alert-timeout-ms", "1500", "--alert", "strong", "Info msg") -CaseName "legacy-kind-param"
+    Confirm-ArgListEqual -Actual (Read-StubArgList -ArgsFile $ArgsFile) -Expected @("--alert-timeout-ms", "1500", "--alert", "strong", "Info msg") -CaseName "legacy-kind-param"
 
     # 7. Invalid two-argument form must fail fast without launching stub
-    Set-StubEnv -ArgsFile $ArgsFile -SleepMs 0 -ExitCode 0
+    Initialize-StubEnv -ArgsFile $ArgsFile -SleepMs 0 -ExitCode 0
     $invalidTwoArgError = $null
     try {
         & $WatchAlertScript "Build" "OK" -CompanionPath $StubExe
@@ -336,31 +336,31 @@ try {
     }
 
     # 8. Empty / whitespace message fallback to "Alert"
-    Set-StubEnv -ArgsFile $ArgsFile -SleepMs 0 -ExitCode 0
+    Initialize-StubEnv -ArgsFile $ArgsFile -SleepMs 0 -ExitCode 0
     & $WatchAlertScript "   " -CompanionPath $StubExe
-    Assert-ArgsEqual -Actual (Read-StubArgs $ArgsFile) -Expected @("--alert-timeout-ms", "1500", "--alert", "strong", "Alert") -CaseName "whitespace-fallback"
+    Confirm-ArgListEqual -Actual (Read-StubArgList -ArgsFile $ArgsFile) -Expected @("--alert-timeout-ms", "1500", "--alert", "strong", "Alert") -CaseName "whitespace-fallback"
 
     # 9. Embedded double quotes
     $quotedMsg = 'Say "hello world" now'
-    Set-StubEnv -ArgsFile $ArgsFile -SleepMs 0 -ExitCode 0
+    Initialize-StubEnv -ArgsFile $ArgsFile -SleepMs 0 -ExitCode 0
     & $WatchAlertScript $quotedMsg -CompanionPath $StubExe
-    Assert-ArgsEqual -Actual (Read-StubArgs $ArgsFile) -Expected @("--alert-timeout-ms", "1500", "--alert", "strong", $quotedMsg) -CaseName "embedded-quotes"
+    Confirm-ArgListEqual -Actual (Read-StubArgList -ArgsFile $ArgsFile) -Expected @("--alert-timeout-ms", "1500", "--alert", "strong", $quotedMsg) -CaseName "embedded-quotes"
 
     # 10. Trailing backslashes (with spaces, with quotes, and standalone)
     $trailingSpacePath = 'C:\Program Files\Micwatch\'
-    Set-StubEnv -ArgsFile $ArgsFile -SleepMs 0 -ExitCode 0
+    Initialize-StubEnv -ArgsFile $ArgsFile -SleepMs 0 -ExitCode 0
     & $WatchAlertScript $trailingSpacePath -CompanionPath $StubExe
-    Assert-ArgsEqual -Actual (Read-StubArgs $ArgsFile) -Expected @("--alert-timeout-ms", "1500", "--alert", "strong", $trailingSpacePath) -CaseName "trailing-backslash-spaces"
+    Confirm-ArgListEqual -Actual (Read-StubArgList -ArgsFile $ArgsFile) -Expected @("--alert-timeout-ms", "1500", "--alert", "strong", $trailingSpacePath) -CaseName "trailing-backslash-spaces"
 
     $trailingQuotePath = 'path\"quoted\'
-    Set-StubEnv -ArgsFile $ArgsFile -SleepMs 0 -ExitCode 0
+    Initialize-StubEnv -ArgsFile $ArgsFile -SleepMs 0 -ExitCode 0
     & $WatchAlertScript $trailingQuotePath -CompanionPath $StubExe
-    Assert-ArgsEqual -Actual (Read-StubArgs $ArgsFile) -Expected @("--alert-timeout-ms", "1500", "--alert", "strong", $trailingQuotePath) -CaseName "trailing-backslash-quotes"
+    Confirm-ArgListEqual -Actual (Read-StubArgList -ArgsFile $ArgsFile) -Expected @("--alert-timeout-ms", "1500", "--alert", "strong", $trailingQuotePath) -CaseName "trailing-backslash-quotes"
 
     $trailingBare = 'trailing\'
-    Set-StubEnv -ArgsFile $ArgsFile -SleepMs 0 -ExitCode 0
+    Initialize-StubEnv -ArgsFile $ArgsFile -SleepMs 0 -ExitCode 0
     & $WatchAlertScript $trailingBare -CompanionPath $StubExe
-    Assert-ArgsEqual -Actual (Read-StubArgs $ArgsFile) -Expected @("--alert-timeout-ms", "1500", "--alert", "strong", $trailingBare) -CaseName "trailing-backslash-bare"
+    Confirm-ArgListEqual -Actual (Read-StubArgList -ArgsFile $ArgsFile) -Expected @("--alert-timeout-ms", "1500", "--alert", "strong", $trailingBare) -CaseName "trailing-backslash-bare"
 
     # 11. Missing explicit -CompanionPath fails with actionable error
     $missingExeError = $null

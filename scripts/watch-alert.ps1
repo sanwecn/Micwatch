@@ -162,11 +162,13 @@ try {
             $process.Kill()
         } catch {
             # Ignore if the process already exited before Kill() ran.
+            $null = $_
         }
         try {
             [void]$process.WaitForExit($processCleanupTimeoutMs)
         } catch {
             # Ignore secondary wait errors during process cleanup.
+            $null = $_
         }
         throw "Timed out after $connectTimeoutMs ms waiting for '$resolvedCompanion' to send the watch alert. Ensure NomiWatchMic.exe is running and responsive."
     }
