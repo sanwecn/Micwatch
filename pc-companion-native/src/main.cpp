@@ -1657,24 +1657,33 @@ void clearFeedback(AppState& app) {
     invalidateHeaderArea(app);
 }
 
+void clearFeedbackIfSource(AppState& app, nomi::StatusFeedbackSource source) {
+    if (app.feedback.clearIfSource(source)) {
+        ++app.headerStatusRevision;
+        invalidateHeaderArea(app);
+    }
+}
+
 void setTransientFeedback(AppState& app, const std::wstring& hint,
-                          nomi::StatusFooterTone tone = nomi::StatusFooterTone::Warning) {
+                          nomi::StatusFooterTone tone = nomi::StatusFooterTone::Warning,
+                          nomi::StatusFeedbackSource source = nomi::StatusFeedbackSource::General) {
     if (hint.empty()) {
         clearFeedback(app);
         return;
     }
-    app.feedback.setTransient(hint, GetTickCount64(), tone);
+    app.feedback.setTransient(hint, GetTickCount64(), tone, nomi::kTransientFeedbackTimeoutMs, source);
     ++app.headerStatusRevision;
     invalidateHeaderArea(app);
 }
 
 void setPersistentFeedback(AppState& app, const std::wstring& hint,
-                           nomi::StatusFooterTone tone = nomi::StatusFooterTone::Warning) {
+                           nomi::StatusFooterTone tone = nomi::StatusFooterTone::Warning,
+                           nomi::StatusFeedbackSource source = nomi::StatusFeedbackSource::General) {
     if (hint.empty()) {
         clearFeedback(app);
         return;
     }
-    app.feedback.setPersistent(hint, tone);
+    app.feedback.setPersistent(hint, tone, source);
     ++app.headerStatusRevision;
     invalidateHeaderArea(app);
 }
@@ -1783,6 +1792,10 @@ LRESULT CALLBACK hotkeyEditSubclassProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
 
     case WM_KILLFOCUS:
         if (app) {
+            if (nomi::clearHotkeyEditInvalidFeedback(app->feedback)) {
+                ++app->headerStatusRevision;
+                invalidateHeaderArea(*app);
+            }
             resumeMuteHotkey(*app);
         }
         break;
@@ -1829,9 +1842,9 @@ LRESULT CALLBACK hotkeyEditSubclassProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
                                       nomi::formatHotkeyConflictHint(app->muteHotkeyUiStatus.failedBinding,
                                                                      app->muteHotkeyUiStatus.health ==
                                                                          nomi::HotkeyHealthStatus::Conflict),
-                                      nomi::StatusFooterTone::Warning);
+                                      nomi::StatusFooterTone::Warning, nomi::StatusFeedbackSource::HotkeyConflict);
             } else {
-                clearFeedback(*app);
+                clearFeedbackIfSource(*app, nomi::StatusFeedbackSource::HotkeyEdit);
             }
             return 0;
         }
@@ -1842,14 +1855,16 @@ LRESULT CALLBACK hotkeyEditSubclassProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
             applyMuteHotkeyFromUi(*app);
             return 0;
         case nomi::HotkeyCaptureAction::InvalidNeedsModifier:
-            setPersistentFeedback(*app, nomi::tr(nomi::StrId::HintHotkeyNeedModifier));
+            setPersistentFeedback(*app, nomi::tr(nomi::StrId::HintHotkeyNeedModifier), nomi::StatusFooterTone::Warning,
+                                  nomi::StatusFeedbackSource::HotkeyEdit);
             return 0;
         case nomi::HotkeyCaptureAction::Accept:
             syncHotkeyControlFromBinding(*app, captured);
             if (captured != activeMuteHotkeyBinding(*app)) {
-                setPersistentFeedback(*app, nomi::tr(nomi::StrId::HintHotkeyPendingApply));
+                setPersistentFeedback(*app, nomi::tr(nomi::StrId::HintHotkeyPendingApply),
+                                      nomi::StatusFooterTone::Warning, nomi::StatusFeedbackSource::HotkeyEdit);
             } else {
-                clearFeedback(*app);
+                clearFeedbackIfSource(*app, nomi::StatusFeedbackSource::HotkeyEdit);
             }
             return 0;
         }
@@ -1900,7 +1915,7 @@ void resumeMuteHotkey(AppState& app) {
         syncHotkeyActionButtons(app);
         syncHotkeyInlineWarning(app, true);
         setPersistentFeedback(app, nomi::formatHotkeyConflictHint(targetBinding, isConflict),
-                              nomi::StatusFooterTone::Warning);
+                              nomi::StatusFooterTone::Warning, nomi::StatusFeedbackSource::HotkeyConflict);
     } else if (status == nomi::HotkeyResumeStatus::Resumed) {
         syncHotkeyInlineWarning(app, true);
     }
@@ -1947,7 +1962,8 @@ bool applyMuteHotkeyBinding(AppState& app, const nomi::HotkeyBinding& binding, b
     if (status == nomi::HotkeyApplyStatus::InvalidBinding) {
         syncHotkeyActionButtons(app);
         if (showFeedback) {
-            setPersistentFeedback(app, nomi::tr(nomi::StrId::HintHotkeyNeedModifier));
+            setPersistentFeedback(app, nomi::tr(nomi::StrId::HintHotkeyNeedModifier), nomi::StatusFooterTone::Warning,
+                                  nomi::StatusFeedbackSource::HotkeyEdit);
         }
         return false;
     }
@@ -1963,7 +1979,8 @@ bool applyMuteHotkeyBinding(AppState& app, const nomi::HotkeyBinding& binding, b
         if (showFeedback) {
             setTransientFeedback(app, nomi::tr(nomi::StrId::HintHotkeyDisabled));
         } else {
-            clearFeedback(app);
+            clearFeedbackIfSource(app, nomi::StatusFeedbackSource::HotkeyEdit);
+            clearFeedbackIfSource(app, nomi::StatusFeedbackSource::HotkeyConflict);
         }
         return true;
     }
@@ -1980,7 +1997,8 @@ bool applyMuteHotkeyBinding(AppState& app, const nomi::HotkeyBinding& binding, b
         if (showFeedback) {
             setTransientFeedback(app, std::wstring(nomi::tr(nomi::StrId::HintHotkeyEnabledPrefix)) + formatted + L")");
         } else {
-            clearFeedback(app);
+            clearFeedbackIfSource(app, nomi::StatusFeedbackSource::HotkeyEdit);
+            clearFeedbackIfSource(app, nomi::StatusFeedbackSource::HotkeyConflict);
         }
         return true;
     }
@@ -1995,7 +2013,8 @@ bool applyMuteHotkeyBinding(AppState& app, const nomi::HotkeyBinding& binding, b
 
     syncHotkeyActionButtons(app);
     syncHotkeyInlineWarning(app, true);
-    setPersistentFeedback(app, nomi::formatHotkeyConflictHint(binding, isConflict), nomi::StatusFooterTone::Warning);
+    setPersistentFeedback(app, nomi::formatHotkeyConflictHint(binding, isConflict), nomi::StatusFooterTone::Warning,
+                          nomi::StatusFeedbackSource::HotkeyConflict);
     return false;
 }
 
@@ -2030,13 +2049,15 @@ void applyManualWifiSettingsFromUi(AppState& app) {
 
     std::wstring parsedIp;
     if (!nomi::parseOptionalIpv4(ipBuf, parsedIp)) {
-        setPersistentFeedback(app, nomi::tr(nomi::StrId::HintInvalidIpv4));
+        setPersistentFeedback(app, nomi::tr(nomi::StrId::HintInvalidIpv4), nomi::StatusFooterTone::Warning,
+                              nomi::StatusFeedbackSource::WifiPanelInput);
         return;
     }
 
     uint16_t parsedPort = nomi::UDP_UPLINK_PORT;
     if (!nomi::parseWifiPort(portBuf, nomi::UDP_UPLINK_PORT, parsedPort)) {
-        setPersistentFeedback(app, nomi::tr(nomi::StrId::HintInvalidPort));
+        setPersistentFeedback(app, nomi::tr(nomi::StrId::HintInvalidPort), nomi::StatusFooterTone::Warning,
+                              nomi::StatusFeedbackSource::WifiPanelInput);
         return;
     }
 
@@ -2117,14 +2138,16 @@ bool generateAndActivateWifiPairingCode(AppState& app, uint64_t expectedGen = 0)
     if (isWifiKeyOpBusy(app)) return false;
     std::wstring codeDisplay;
     if (!generateRandomWifiPairingCodeDisplay(codeDisplay)) {
-        setPersistentFeedback(app, nomi::tr(nomi::StrId::HintPairCodeGenFailed), nomi::StatusFooterTone::Error);
+        setPersistentFeedback(app, nomi::tr(nomi::StrId::HintPairCodeGenFailed), nomi::StatusFooterTone::Error,
+                              nomi::StatusFeedbackSource::WifiPanelInput);
         return false;
     }
     std::string normalized;
     const bool valid = nomi::normalizeWifiPairingCodeInput(codeDisplay, normalized);
     nomi::crypto_detail::secureZero(codeDisplay.data(), codeDisplay.size() * sizeof(wchar_t));
     if (!valid) {
-        setPersistentFeedback(app, nomi::tr(nomi::StrId::HintPairCodeGenFailed), nomi::StatusFooterTone::Error);
+        setPersistentFeedback(app, nomi::tr(nomi::StrId::HintPairCodeGenFailed), nomi::StatusFooterTone::Error,
+                              nomi::StatusFeedbackSource::WifiPanelInput);
         return false;
     }
     setWifiPairCodeEditTextSilently(app, L"");
@@ -2153,7 +2176,8 @@ void applyWifiPairingCodeFromUi(AppState& app) {
     bool valid = nomi::normalizeWifiPairingCodeInput(codeBuf, normalized);
     nomi::crypto_detail::secureZero(codeBuf, sizeof(codeBuf));
     if (!valid) {
-        setPersistentFeedback(app, nomi::tr(nomi::StrId::HintEnter6Digits));
+        setPersistentFeedback(app, nomi::tr(nomi::StrId::HintEnter6Digits), nomi::StatusFooterTone::Warning,
+                              nomi::StatusFeedbackSource::WifiPanelInput);
         SetFocus(app.edWifiPairCode);
         return;
     }
@@ -2956,12 +2980,12 @@ void syncUiFromStatus(AppState& app, bool invalidateIfVisible) {
                 if (app.edWifiPairCode) {
                     setWifiPairCodeEditTextSilently(app, L"");
                 }
-                clearFeedback(app);
+                clearFeedbackIfSource(app, nomi::StatusFeedbackSource::WifiPanelInput);
             } else {
                 clearInFlightWifiPairingCode(app);
                 if (!st.wifiPaired) {
                     setPersistentFeedback(app, nomi::tr(nomi::StrId::HintPairDeriveFailed),
-                                          nomi::StatusFooterTone::Error);
+                                          nomi::StatusFooterTone::Error, nomi::StatusFeedbackSource::WifiPanelInput);
                     if (app.edWifiPairCode && IsWindowVisible(app.edWifiPairCode)) {
                         SetFocus(app.edWifiPairCode);
                     }
@@ -3389,7 +3413,7 @@ void applyDeviceRefreshSnapshot(AppState& app, uint64_t postedGen) {
         } else if (FAILED(snap.vbCableRepairError)) {
             setPersistentFeedback(app,
                                   nomi::formatVbCableRepairErrorHint(static_cast<uint32_t>(snap.vbCableRepairError)),
-                                  nomi::StatusFooterTone::Error);
+                                  nomi::StatusFooterTone::Error, nomi::StatusFeedbackSource::VbCableRepair);
         } else {
             setTransientFeedback(app, nomi::tr(nomi::StrId::HintVbRepairAlreadyHealthy));
         }
@@ -3407,6 +3431,10 @@ void setModeFromUi(AppState& app, nomi::ModePref mode, bool updateRadios) {
     app.config.mode = mode;
     if (!nomi::shouldAutoActivateWifiPairingForMode(mode)) {
         app.wifiPairingAutoProvisionSuppressed = false;
+    }
+    if (nomi::syncFeedbackOnModeChange(app.wifiKeyConfirm, app.feedback, mode)) {
+        ++app.headerStatusRevision;
+        invalidateHeaderArea(app);
     }
     app.engine.setMode(mode);
     saveConfig(app);
@@ -4919,7 +4947,7 @@ void applyLanguageChange(AppState& app, nomi::AppLanguage newLang) {
             app,
             nomi::formatHotkeyConflictHint(app.muteHotkeyUiStatus.failedBinding,
                                            app.muteHotkeyUiStatus.health == nomi::HotkeyHealthStatus::Conflict),
-            nomi::StatusFooterTone::Warning);
+            nomi::StatusFooterTone::Warning, nomi::StatusFeedbackSource::HotkeyConflict);
     } else {
         clearFeedback(app);
     }
@@ -6294,7 +6322,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 int sel = static_cast<int>(SendMessageW(app->cbWifiBind, CB_GETCURSEL, 0, 0));
                 if (sel >= 0 && static_cast<size_t>(sel) < app->bindComboIps.size()) {
                     app->config.wifiBindIp = app->bindComboIps[sel];
-                    clearFeedback(*app);
+                    clearFeedbackIfSource(*app, nomi::StatusFeedbackSource::WifiPanelInput);
                     applyWifiConfigToEngine(*app);
                     saveConfig(*app);
                 }
@@ -6321,8 +6349,10 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 const ULONGLONG nowMs = GetTickCount64();
                 if (!app->wifiKeyConfirm.onActionClicked(nomi::WifiKeyConfirmAction::RotateKey, nowMs)) {
                     const bool usbConnected = (app->lastStatus.activeTransport == nomi::ActiveTransport::Usb);
-                    setPersistentFeedback(*app, nomi::tr(usbConnected ? nomi::StrId::HintConfirmRotateUsb
-                                                                      : nomi::StrId::HintConfirmRotateNoUsb));
+                    setPersistentFeedback(*app,
+                                          nomi::tr(usbConnected ? nomi::StrId::HintConfirmRotateUsb
+                                                                : nomi::StrId::HintConfirmRotateNoUsb),
+                                          nomi::StatusFooterTone::Warning, nomi::StatusFeedbackSource::WifiKeyConfirm);
                     syncWifiKeyActionButtons(*app, nowMs);
                 } else {
                     clearWifiKeyConfirmFeedbackIfMatches(*app, nomi::WifiKeyConfirmAction::RotateKey);
@@ -6353,8 +6383,10 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     syncUiFromStatus(*app, true);
                 } else if (!app->wifiKeyConfirm.onActionClicked(nomi::WifiKeyConfirmAction::Unpair, nowMs)) {
                     const bool usbConnected = (app->lastStatus.activeTransport == nomi::ActiveTransport::Usb);
-                    setPersistentFeedback(*app, nomi::tr(usbConnected ? nomi::StrId::HintConfirmUnpairUsb
-                                                                      : nomi::StrId::HintConfirmUnpairNoUsb));
+                    setPersistentFeedback(*app,
+                                          nomi::tr(usbConnected ? nomi::StrId::HintConfirmUnpairUsb
+                                                                : nomi::StrId::HintConfirmUnpairNoUsb),
+                                          nomi::StatusFooterTone::Warning, nomi::StatusFeedbackSource::WifiKeyConfirm);
                     syncWifiKeyActionButtons(*app, nowMs);
                 } else {
                     app->wifiPairingAutoProvisionSuppressed = true;
@@ -6383,8 +6415,10 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             if (code == EN_CHANGE && !app->suppressWifiPairCodeEditHint && !app->lastStatus.wifiPaired) {
                 if (app->edWifiPairCode && GetWindowTextLengthW(app->edWifiPairCode) > 0) {
                     app->wifiPairingAutoProvisionSuppressed = true;
-                    setPersistentFeedback(*app, nomi::tr(nomi::StrId::HintPairCodeEditingNotActive));
-                } else if (app->feedback.text == nomi::tr(nomi::StrId::HintPairCodeEditingNotActive)) {
+                    setPersistentFeedback(*app, nomi::tr(nomi::StrId::HintPairCodeEditingNotActive),
+                                          nomi::StatusFooterTone::Warning, nomi::StatusFeedbackSource::WifiPanelInput);
+                } else if (app->feedback.text == nomi::tr(nomi::StrId::HintPairCodeEditingNotActive) ||
+                           app->feedback.text == nomi::tr(nomi::StrId::HintEnter6Digits)) {
                     clearFeedback(*app);
                 }
             }
@@ -6442,10 +6476,13 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         case ID_CHK_AUTOSTART:
             if (code == BN_CLICKED) {
                 const bool want = (SendMessageW(app->chkAutostart, BM_GETCHECK, 0, 0) == BST_CHECKED);
-                if (!setAutostartEnabled(want)) {
+                const bool ok = setAutostartEnabled(want);
+                if (!ok) {
                     SendMessageW(app->chkAutostart, BM_SETCHECK, isAutostartEnabled() ? BST_CHECKED : BST_UNCHECKED, 0);
-                    setPersistentFeedback(*app, nomi::tr(nomi::StrId::HintAutostartUpdateFailed),
-                                          nomi::StatusFooterTone::Error);
+                }
+                if (nomi::syncFeedbackAfterAutostartUpdate(app->feedback, ok)) {
+                    ++app->headerStatusRevision;
+                    invalidateHeaderArea(*app);
                 }
             }
             break;
@@ -6532,9 +6569,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             if (app->vbCableRepairInProgress) {
                 break;
             }
-            if (app->feedback.tone == nomi::StatusFooterTone::Error) {
-                clearFeedback(*app);
-            }
+            clearFeedbackIfSource(*app, nomi::StatusFeedbackSource::VbCableRepair);
             app->vbCableRepairInProgress = true;
             syncVbCableRepairButton(*app);
             app->latestRequestedDeviceGen = app->engine.requestVbCableRepair();

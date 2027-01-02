@@ -1257,40 +1257,64 @@ enum class StatusFeedbackTier : uint8_t {
     Persistent = 2,
 };
 
+enum class StatusFeedbackSource : uint8_t {
+    General = 0,
+    Autostart = 1,
+    WifiPanelInput = 2,
+    WifiKeyConfirm = 3,
+    HotkeyEdit = 4,
+    HotkeyConflict = 5,
+    VbCableRepair = 6,
+};
+
 constexpr uint64_t kTransientFeedbackTimeoutMs = 6000ULL;
 
 struct StatusFeedbackState {
     StatusFeedbackTier tier = StatusFeedbackTier::None;
     StatusFooterTone tone = StatusFooterTone::Warning;
+    StatusFeedbackSource source = StatusFeedbackSource::General;
     std::wstring text;
     uint64_t expireMs = 0;
 
     void clear() {
         tier = StatusFeedbackTier::None;
         tone = StatusFooterTone::Warning;
+        source = StatusFeedbackSource::General;
         text.clear();
         expireMs = 0;
     }
 
+    bool clearIfSource(StatusFeedbackSource targetSource) {
+        if (tier == StatusFeedbackTier::None || source != targetSource) {
+            return false;
+        }
+        clear();
+        return true;
+    }
+
     void setTransient(std::wstring msg, uint64_t nowMs, StatusFooterTone msgTone = StatusFooterTone::Warning,
-                      uint64_t durationMs = kTransientFeedbackTimeoutMs) {
+                      uint64_t durationMs = kTransientFeedbackTimeoutMs,
+                      StatusFeedbackSource msgSource = StatusFeedbackSource::General) {
         if (msg.empty()) {
             clear();
             return;
         }
         tier = StatusFeedbackTier::Transient;
         tone = msgTone;
+        source = msgSource;
         text = std::move(msg);
         expireMs = nowMs + durationMs;
     }
 
-    void setPersistent(std::wstring msg, StatusFooterTone msgTone = StatusFooterTone::Warning) {
+    void setPersistent(std::wstring msg, StatusFooterTone msgTone = StatusFooterTone::Warning,
+                       StatusFeedbackSource msgSource = StatusFeedbackSource::General) {
         if (msg.empty()) {
             clear();
             return;
         }
         tier = StatusFeedbackTier::Persistent;
         tone = msgTone;
+        source = msgSource;
         text = std::move(msg);
         expireMs = 0;
     }
@@ -1305,6 +1329,16 @@ struct StatusFeedbackState {
         return nowMs < expireMs;
     }
 };
+
+inline bool syncFeedbackAfterAutostartUpdate(StatusFeedbackState& feedback, bool succeeded,
+                                             ResolvedLanguage lang = getActiveLanguage()) {
+    if (succeeded) {
+        return feedback.clearIfSource(StatusFeedbackSource::Autostart);
+    }
+    feedback.setPersistent(tr(StrId::HintAutostartUpdateFailed, lang), StatusFooterTone::Error,
+                           StatusFeedbackSource::Autostart);
+    return true;
+}
 
 inline bool isWifiKeyConfirmFeedback(const std::wstring& text, WifiKeyConfirmAction action,
                                      ResolvedLanguage lang = getActiveLanguage()) {
@@ -1340,6 +1374,29 @@ inline bool disarmWifiKeyConfirmAndSyncFeedback(WifiKeyConfirmState& confirm, St
     const WifiKeyConfirmAction prevAction = confirm.armedAction();
     confirm.disarm();
     return clearWifiKeyConfirmFeedback(feedback, prevAction, lang);
+}
+
+inline bool syncFeedbackOnModeChange(WifiKeyConfirmState& confirm, StatusFeedbackState& feedback, ModePref newMode,
+                                     ResolvedLanguage lang = getActiveLanguage()) {
+    if (shouldShowWifiControls(newMode)) {
+        return false;
+    }
+    bool changed = disarmWifiKeyConfirmAndSyncFeedback(confirm, feedback, lang);
+    if (feedback.clearIfSource(StatusFeedbackSource::WifiPanelInput)) {
+        changed = true;
+    }
+    return changed;
+}
+
+inline bool clearHotkeyEditInvalidFeedback(StatusFeedbackState& feedback, ResolvedLanguage lang = getActiveLanguage()) {
+    if (feedback.source != StatusFeedbackSource::HotkeyEdit) {
+        return false;
+    }
+    if (feedback.text == tr(StrId::HintHotkeyNeedModifier, lang)) {
+        feedback.clear();
+        return true;
+    }
+    return false;
 }
 
 inline std::wstring formatHotkeyConflictHint(const HotkeyBinding& binding, bool isAlreadyRegisteredConflict,
