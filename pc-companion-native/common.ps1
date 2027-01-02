@@ -59,6 +59,11 @@ function Read-RnnoiseSourceList {
 }
 
 function Build-RnnoiseObjects {
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute(
+        'PSUseSingularNouns',
+        '',
+        Justification = 'Builds multiple RNNoise object files; name preserved for compatibility.'
+    )]
     param(
         [Parameter(Mandatory = $true)]
         [string]$ClangC,

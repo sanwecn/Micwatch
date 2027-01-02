@@ -6,10 +6,10 @@ Guidance and exact verification commands for contributors and coding agents work
 
 - `pc-companion-native/`: Native C++20 Windows companion (`build.ps1` -> `pc-companion-native/dist/NomiWatchMic.exe`), shared LLVM-MinGW toolchain resolution helper (`common.ps1`), and portable C++20 unit tests (`tests/*_test.cpp`).
 - `watch-app/`: Native Wear OS / Android (API 26+, target API 28) Java watch app (`AndroidManifest.xml`, `src/`, `res/`, `build.ps1` -> `watch-app/build/NomiWatchMic.apk`) and standalone JVM unit tests (`test.sh` / `test.ps1`, `test/com/nomi/watchmic/`, `test/stubs/`).
-- `scripts/`: Helper scripts including the Node.js telemetry uploader (`push-telemetry-to-stitch.mjs`), its `node:test` unit test suite (`push-telemetry-to-stitch.test.mjs`), Python parity checks and unit tests (`check_version_sync.py`, `test_check_version_sync.py`, `check_protocol_parity.py`, `test_check_protocol_parity.py`), and `watch-alert.ps1`.
+- `scripts/`: Helper scripts including the Node.js telemetry uploader (`push-telemetry-to-stitch.mjs`), its `node:test` unit test suite (`push-telemetry-to-stitch.test.mjs`), Python parity checks and unit tests (`check_version_sync.py`, `test_check_version_sync.py`, `check_protocol_parity.py`, `test_check_protocol_parity.py`), PowerShell linter (`lint-powershell.ps1`), and `watch-alert.ps1`.
 - `.github/workflows/ci.yml`: Multi-OS CI matrix (`native-unit-tests` via `unit-tests.yml`, `pc-companion-native-build`, `watch-app-build-and-test`).
 - `.github/workflows/unit-tests.yml`: Reusable Linux unit test workflow (`workflow_call`) running all native C++20 tests, Wear OS JVM test suites, Node.js telemetry tests, and Python version/protocol parity checks and script unit tests for both CI and releases.
-- `.github/workflows/lint.yml`: Pre-commit, LF line-ending, Ruff (`ruff-check` and `ruff-format` via `ruff.toml`), `actionlint` (with `shellcheck`), GitHub Actions SHA pinning, `clang-format`, `cppcheck`, and `shellcheck` static analysis guardrails for repository `.sh` scripts.
+- `.github/workflows/lint.yml`: Pre-commit, LF line-ending, Ruff (`ruff-check` and `ruff-format` via `ruff.toml`), `actionlint` (with `shellcheck`), GitHub Actions SHA pinning, `clang-format`, `cppcheck`, `shellcheck` for repository `.sh` scripts, and PowerShell AST parsing + `PSScriptAnalyzer` (`PSScriptAnalyzerSettings.psd1`, `scripts/lint-powershell.ps1`) for repository `.ps1` scripts.
 - `.github/workflows/release.yml`: Automated tag-triggered (`v*`) signed release pipeline gated by both the shared Linux unit test workflow and Windows unit tests inside the release build jobs, with `SHA256SUMS.txt` and SLSA provenance attestations.
 
 ## Local Build & Verification Commands
@@ -74,7 +74,7 @@ Requires JDK 17+ (`javac --release 8`, `jar`, `keytool`) and Android SDK (`platf
 
 ### 5. Lint & Static Analysis
 
-Run all repository hooks (formatting, LF line endings, YAML/XML/TOML validation, Ruff Python linting and formatting via `ruff.toml`, GitHub Actions SHA pinning under both `.github/workflows/` and `.github/actions/`, `actionlint`, `clang-format`, `cppcheck`, and `shellcheck` for repository `.sh` scripts) with `pre-commit` (requires `cppcheck` and `shellcheck` installed on your system):
+Run all repository hooks (formatting, LF line endings, YAML/XML/TOML validation, Ruff Python linting and formatting via `ruff.toml`, GitHub Actions SHA pinning under both `.github/workflows/` and `.github/actions/`, `actionlint`, `clang-format`, `cppcheck`, `shellcheck` for repository `.sh` scripts, and PowerShell AST parsing + `PSScriptAnalyzer` for repository `.ps1` scripts) with `pre-commit` (requires `cppcheck`, `shellcheck`, `pwsh`, and the `PSScriptAnalyzer` PowerShell module installed on your system):
 
 ```bash
 pre-commit run --all-files --show-diff-on-failure
@@ -98,6 +98,13 @@ To run ShellCheck on repository `.sh` scripts standalone (matching `.pre-commit-
 ```bash
 pre-commit run shellcheck --all-files
 shellcheck pc-companion-native/test.sh watch-app/test.sh
+```
+
+To run PowerShell AST parsing and `PSScriptAnalyzer` on repository `.ps1` scripts standalone (requires PowerShell 7 `pwsh` and `PSScriptAnalyzer`, e.g., `Install-Module -Name PSScriptAnalyzer -RequiredVersion 1.25.0 -Scope CurrentUser -Repository PSGallery`):
+
+```bash
+pre-commit run powershell-lint --all-files
+pwsh -NoLogo -NoProfile -File scripts/lint-powershell.ps1
 ```
 
 To run the C++ formatting or static analysis checks standalone (matching `.pre-commit-config.yaml`):

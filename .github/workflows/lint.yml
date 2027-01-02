@@ -14,7 +14,7 @@ concurrency:
 
 jobs:
   lint:
-    name: Pre-commit, Ruff (Lint & Format), Actionlint, Clang-Format, Cppcheck, and ShellCheck
+    name: Pre-commit, Ruff (Lint & Format), Actionlint, Clang-Format, Cppcheck, ShellCheck, and PowerShell Lint
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -36,10 +36,38 @@ jobs:
           restore-keys: |
             pre-commit-${{ runner.os }}-py3.12-
 
+      - name: Cache PowerShell modules
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.local/share/powershell/Modules
+          key: pwsh-psscriptanalyzer-${{ runner.os }}-1.25.0-${{ hashFiles('PSScriptAnalyzerSettings.psd1') }}
+          restore-keys: |
+            pwsh-psscriptanalyzer-${{ runner.os }}-1.25.0-
+
       - name: Install cppcheck and shellcheck
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends cppcheck shellcheck
+
+      - name: Install PSScriptAnalyzer
+        shell: pwsh
+        env:
+          PSSCRIPTANALYZER_VERSION: "1.25.0"
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $requiredVersion = [version]$env:PSSCRIPTANALYZER_VERSION
+          $installed = Get-Module -ListAvailable -Name PSScriptAnalyzer |
+            Where-Object { $_.Version -eq $requiredVersion }
+          if (-not $installed) {
+            Set-PSRepository -Name PSGallery -InstallationPolicy Trusted
+            Install-Module -Name PSScriptAnalyzer `
+              -RequiredVersion $env:PSSCRIPTANALYZER_VERSION `
+              -Scope CurrentUser `
+              -Force `
+              -Repository PSGallery `
+              -AllowClobber
+          }
+          Import-Module -Name PSScriptAnalyzer -RequiredVersion $env:PSSCRIPTANALYZER_VERSION -Force
 
       - name: Install pre-commit
         run: python -m pip install --upgrade pip pre-commit

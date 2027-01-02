@@ -4,6 +4,11 @@
 .EXAMPLE
     .\scripts\watch-alert.ps1 "Meeting starts in 5 minutes"
 #>
+[Diagnostics.CodeAnalysis.SuppressMessageAttribute(
+    'PSReviewUnusedParameter',
+    'Kind',
+    Justification = 'Retained for backward compatibility with legacy -Kind invocations.'
+)]
 param(
     [Parameter(Position = 0)]
     [string]$Message = "Task Complete",
