@@ -2829,8 +2829,9 @@ private:
                             }
                         }
                         for (const auto& serial : foundUsb) {
-                            if (usbConnectionEpochBySerial_.find(serial) == usbConnectionEpochBySerial_.end()) {
-                                usbConnectionEpochBySerial_[serial] = ++nextUsbConnectionEpoch_;
+                            auto [it, inserted] = usbConnectionEpochBySerial_.try_emplace(serial, 0);
+                            if (inserted) {
+                                it->second = ++nextUsbConnectionEpoch_;
                             }
                         }
                         usbMetaProbeBackoff_.retainOnly(foundUsb);
