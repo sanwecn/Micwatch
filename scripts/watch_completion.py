@@ -25,7 +25,7 @@ WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:[\\/]")
 
 
 def parse_language(raw: str | None) -> str | None:
-    """Parse language preference matching pc-companion-native/src/config.hpp."""
+    """Parse language preference matching pc-companion-native/src/config.hpp (authoritative contract)."""
     if not isinstance(raw, str):
         return None
     value = raw.strip().lower()
@@ -54,6 +54,12 @@ def default_config_ini_path(env: Mapping[str, str] | None = None) -> Path | None
 
 
 def _decode_ini_bytes(data: bytes) -> str:
+    """Decode config.ini bytes following pc-companion-native/src/config.hpp.
+
+    Handles UTF-16LE BOM, UTF-8 BOM, and strict UTF-8; falls back to latin-1 on
+    invalid UTF-8 bytes (whereas Windows native uses CP_ACP) to stay stdlib-only
+    and cross-platform.
+    """
     if not data:
         return ""
     if data.startswith(b"\xff\xfe"):
@@ -70,7 +76,11 @@ def read_config_language(
     config_path: Path | None = None,
     env: Mapping[str, str] | None = None,
 ) -> str | None:
-    """Read [Settings] language from NomiWatchMic config.ini, returning None on error."""
+    """Read [Settings] language from NomiWatchMic config.ini, returning None on error.
+
+    Follows the [Settings] section scope and last-value-wins duplicate key
+    contract defined in pc-companion-native/src/config.hpp.
+    """
     path = default_config_ini_path(env) if config_path is None else config_path
     if path is None:
         return None

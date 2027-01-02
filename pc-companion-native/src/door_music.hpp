@@ -7,16 +7,26 @@
 #include <cstdint>
 #include <cwctype>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
 namespace nomi {
 
+#define NOMI_DOOR_MUSIC_DEVICE_DIR "/sdcard/Android/data/com.nomi.watchmic/files"
+#define NOMI_DOOR_MUSIC_FILE_NAME "door-alert.audio"
+#define NOMI_DOOR_MUSIC_DEVICE_PATH NOMI_DOOR_MUSIC_DEVICE_DIR "/" NOMI_DOOR_MUSIC_FILE_NAME
+
 inline constexpr wchar_t kDoorMusicFilter[] = L"*.mp3;*.m4a;*.aac;*.wav;*.ogg;*.flac";
-inline constexpr char kDoorMusicDevicePath[] = "/sdcard/Android/data/com.nomi.watchmic/files/door-alert.audio";
+inline constexpr char kDoorMusicDeviceDir[] = NOMI_DOOR_MUSIC_DEVICE_DIR;
+inline constexpr char kDoorMusicFileName[] = NOMI_DOOR_MUSIC_FILE_NAME;
+inline constexpr char kDoorMusicDevicePath[] = NOMI_DOOR_MUSIC_DEVICE_PATH;
 inline constexpr char kDoorMusicProbeAdbShellCmd[] =
-    "shell:if [ -f /sdcard/Android/data/com.nomi.watchmic/files/door-alert.audio ]; then echo CUSTOM; else echo "
-    "DEFAULT; fi";
+    "shell:if [ -f " NOMI_DOOR_MUSIC_DEVICE_PATH " ]; then echo CUSTOM; else echo DEFAULT; fi";
+
+#undef NOMI_DOOR_MUSIC_DEVICE_PATH
+#undef NOMI_DOOR_MUSIC_FILE_NAME
+#undef NOMI_DOOR_MUSIC_DEVICE_DIR
 
 enum class DoorMusicPresence {
     Unknown = 0,
@@ -68,8 +78,10 @@ inline bool validDoorMusicFile(const std::wstring& path, uint64_t bytes) {
 
 // Only fixed paths reach the device shell. Keep the previous sound until the push succeeds.
 template <typename RunAdb> bool updateDoorMusic(const std::wstring& path, uint64_t bytes, RunAdb run) {
-    const std::wstring dir = L"/sdcard/Android/data/com.nomi.watchmic/files";
-    const std::wstring sound = dir + L"/door-alert.audio";
+    const std::string_view dirUtf8(kDoorMusicDeviceDir);
+    const std::string_view soundUtf8(kDoorMusicDevicePath);
+    const std::wstring dir(dirUtf8.begin(), dirUtf8.end());
+    const std::wstring sound(soundUtf8.begin(), soundUtf8.end());
     const std::wstring part = sound + L".part";
     if (path.empty()) return run(L"shell rm -f " + sound + L" " + part);
     if (!validDoorMusicFile(path, bytes) || !run(L"shell mkdir -p " + dir)) return false;

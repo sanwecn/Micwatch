@@ -35,8 +35,8 @@ public final class DoorAlertTest {
             @Override public File getExternalFilesDir(String type) { return dir.toFile(); }
         };
         StrongAlertSound sound = new StrongAlertSound();
-        Path part = dir.resolve("door-alert.audio.part");
-        Path file = dir.resolve("door-alert.audio");
+        Path part = dir.resolve(StrongAlertSound.DOOR_ALERT_AUDIO_FILENAME + ".part");
+        Path file = dir.resolve(StrongAlertSound.DOOR_ALERT_AUDIO_FILENAME);
         try {
             Files.write(part, new byte[]{1, 2});
             sound.play(context);

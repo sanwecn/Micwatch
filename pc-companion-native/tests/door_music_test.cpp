@@ -25,8 +25,12 @@ int main() {
     assert(steps.empty());
     assert(updateDoorMusic(music, 1234, run));
     assert(steps.size() == 3);
-    const std::wstring dir = L"/sdcard/Android/data/com.nomi.watchmic/files";
-    const std::wstring sound = dir + L"/door-alert.audio";
+    const std::string_view dirUtf8(kDoorMusicDeviceDir);
+    const std::string_view soundUtf8(kDoorMusicDevicePath);
+    assert(std::string(kDoorMusicDevicePath) == std::string(kDoorMusicDeviceDir) + "/" + kDoorMusicFileName);
+    assert(std::string(kDoorMusicDevicePath) == "/sdcard/Android/data/com.nomi.watchmic/files/door-alert.audio");
+    const std::wstring dir(dirUtf8.begin(), dirUtf8.end());
+    const std::wstring sound(soundUtf8.begin(), soundUtf8.end());
     const std::wstring part = sound + L".part";
     assert(steps[0] == L"shell mkdir -p " + dir);
     assert(steps[1] == L"push \"" + music + L"\" " + part);
@@ -51,7 +55,8 @@ int main() {
     assert(parseDoorMusicProbeOutput("DEFAULT\n") == DoorMusicPresence::Default);
     assert(parseDoorMusicProbeOutput("") == DoorMusicPresence::Unknown);
     assert(parseDoorMusicProbeOutput("error: closed") == DoorMusicPresence::Unknown);
-    assert(std::string(kDoorMusicProbeAdbShellCmd).find(kDoorMusicDevicePath) != std::string::npos);
+    assert(std::string(kDoorMusicProbeAdbShellCmd) ==
+           "shell:if [ -f " + std::string(kDoorMusicDevicePath) + " ]; then echo CUSTOM; else echo DEFAULT; fi");
 
     // Display name extraction & truncation
     assert(extractDoorMusicDisplayName(L"C:\\Music\\bell.mp3") == L"bell.mp3");

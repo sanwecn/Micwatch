@@ -647,20 +647,7 @@ public:
         stop();
         {
             std::lock_guard<std::mutex> lk(wifiCryptoMtx_);
-            if (activeWifiSession_) {
-                activeWifiSession_->reset();
-                activeWifiSession_.reset();
-            }
-            activeWifiPeerAddr_ = 0;
-            activeWifiSessionPskGen_ = 0;
-            pendingWifiHandshakes_.clear();
-            crypto_detail::secureZero(wifiPsk_.data(), wifiPsk_.size());
-            wifiPskReady_.store(false, std::memory_order_release);
-            wifiPskPendingConfirmation_.store(false, std::memory_order_release);
-            wifiPskConfirmingGen_.store(0, std::memory_order_release);
-            wifiPskPersistFailed_.store(false, std::memory_order_release);
-            wifiPskGeneration_.fetch_add(1, std::memory_order_acq_rel);
-            wifiPskFingerprint_.clear();
+            clearWifiPskAndSessionLocked();
         }
         if (wifiDiscWakeEvent_) {
             CloseHandle(wifiDiscWakeEvent_);
@@ -1656,6 +1643,19 @@ private:
         pendingWifiHandshakes_.clear();
         wifiMismatchTracker_.reset();
         wifiKeyMismatch_.store(false, std::memory_order_release);
+    }
+
+    // Precondition: caller holds wifiCryptoMtx_.
+    void clearWifiPskAndSessionLocked() {
+        resetWifiCryptoSessionLocked();
+        wifiKeySyncPending_.store(false, std::memory_order_release);
+        crypto_detail::secureZero(wifiPsk_.data(), wifiPsk_.size());
+        wifiPskReady_.store(false, std::memory_order_release);
+        wifiPskPendingConfirmation_.store(false, std::memory_order_release);
+        wifiPskConfirmingGen_.store(0, std::memory_order_release);
+        wifiPskPersistFailed_.store(false, std::memory_order_release);
+        wifiPskGeneration_.fetch_add(1, std::memory_order_acq_rel);
+        wifiPskFingerprint_.clear();
     }
 
     bool updateWatchTelemetry(uint8_t battery, uint8_t flags) {
@@ -3582,17 +3582,7 @@ private:
                 deleteWifiPskDpapi(getConfigDir());
                 deleteLastWatchIp();
             },
-            [&]() {
-                resetWifiCryptoSessionLocked();
-                wifiKeySyncPending_.store(false, std::memory_order_release);
-                crypto_detail::secureZero(wifiPsk_.data(), wifiPsk_.size());
-                wifiPskReady_.store(false, std::memory_order_release);
-                wifiPskPendingConfirmation_.store(false, std::memory_order_release);
-                wifiPskConfirmingGen_.store(0, std::memory_order_release);
-                wifiPskPersistFailed_.store(false, std::memory_order_release);
-                wifiPskGeneration_.fetch_add(1, std::memory_order_acq_rel);
-                wifiPskFingerprint_.clear();
-            });
+            [&]() { clearWifiPskAndSessionLocked(); });
         {
             std::lock_guard<std::mutex> lk(statusMtx_);
             wifiPeerAddr_.store(0u, std::memory_order_release);
@@ -3607,17 +3597,7 @@ private:
     bool runCancelPendingWifiPairingOnWorker(uint64_t expectedGen) {
         const bool cancelled = cancelPendingWifiKeyIfUnconfirmed(
             wifiKeyPersistMtx_, wifiCryptoMtx_, wifiPskReady_, wifiPskPendingConfirmation_, wifiPskPersistFailed_,
-            wifiPskGeneration_, wifiPskConfirmingGen_, expectedGen, [&]() {
-                resetWifiCryptoSessionLocked();
-                wifiKeySyncPending_.store(false, std::memory_order_release);
-                crypto_detail::secureZero(wifiPsk_.data(), wifiPsk_.size());
-                wifiPskReady_.store(false, std::memory_order_release);
-                wifiPskPendingConfirmation_.store(false, std::memory_order_release);
-                wifiPskConfirmingGen_.store(0, std::memory_order_release);
-                wifiPskPersistFailed_.store(false, std::memory_order_release);
-                wifiPskGeneration_.fetch_add(1, std::memory_order_acq_rel);
-                wifiPskFingerprint_.clear();
-            });
+            wifiPskGeneration_, wifiPskConfirmingGen_, expectedGen, [&]() { clearWifiPskAndSessionLocked(); });
         if (!cancelled) {
             return false;
         }

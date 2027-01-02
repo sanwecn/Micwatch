@@ -1,21 +1,27 @@
 package android.content;
 
+import android.content.res.Resources;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
 
-public abstract class Context {
+public class Context {
     public static final int MODE_PRIVATE = 0;
     public static final String AUDIO_SERVICE = "audio";
     public static final String POWER_SERVICE = "power";
     public static final String WIFI_SERVICE = "wifi";
     public static final String SENSOR_SERVICE = "sensor";
 
+    private final Resources resources = new Resources();
     private final java.util.Map<String, SharedPreferences> sharedPrefs = new java.util.HashMap<>();
 
     public final List<BroadcastReceiver> registeredReceivers = new ArrayList<>();
     public final AtomicInteger registerReceiverCalls = new AtomicInteger(0);
     public final AtomicInteger unregisterReceiverCalls = new AtomicInteger(0);
+
+    public Resources getResources() {
+        return resources;
+    }
 
     public synchronized SharedPreferences getSharedPreferences(String name, int mode) {
         SharedPreferences prefs = sharedPrefs.get(name);

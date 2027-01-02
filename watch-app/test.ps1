@@ -1,15 +1,12 @@
 $ErrorActionPreference = "Stop"
 
 $Root = Split-Path -Parent $MyInvocation.MyCommand.Path
-$ServiceOutDir = Join-Path $Root "build\test-classes-service"
-$UiOutDir = Join-Path $Root "build\test-classes-ui"
+$OutDir = Join-Path $Root "build\test-classes"
 
-foreach ($Dir in @($ServiceOutDir, $UiOutDir)) {
-    if (Test-Path $Dir) {
-        Remove-Item -Recurse -Force $Dir
-    }
-    New-Item -ItemType Directory -Force -Path $Dir | Out-Null
+if (Test-Path $OutDir) {
+    Remove-Item -Recurse -Force $OutDir
 }
+New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 
 $JavacXlint = "-Xlint:all,-options"
 $JavacLintHelp = (& javac --help-lint) -join "`n"
@@ -66,7 +63,6 @@ $UiTestNames = @($ManifestSections["ui_tests"].ToArray())
 $TestDir = (Resolve-Path -LiteralPath (Join-Path $Root "test")).Path
 $TestDirPrefix = $TestDir.TrimEnd('\', '/') + [System.IO.Path]::DirectorySeparatorChar
 $StubsDir = (Join-Path $TestDir "stubs").TrimEnd('\', '/') + [System.IO.Path]::DirectorySeparatorChar
-$StubsUiDir = (Join-Path $TestDir "stubs_ui").TrimEnd('\', '/') + [System.IO.Path]::DirectorySeparatorChar
 
 $DiscoveredTestSet = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
 foreach ($File in @(Get-ChildItem -LiteralPath $TestDir -Filter "*Test.java" -File -Recurse | Sort-Object FullName)) {
@@ -74,8 +70,7 @@ foreach ($File in @(Get-ChildItem -LiteralPath $TestDir -Filter "*Test.java" -Fi
         continue
     }
     $FullPath = $File.FullName
-    if ($FullPath.StartsWith($StubsDir, [System.StringComparison]::OrdinalIgnoreCase) -or
-        $FullPath.StartsWith($StubsUiDir, [System.StringComparison]::OrdinalIgnoreCase)) {
+    if ($FullPath.StartsWith($StubsDir, [System.StringComparison]::OrdinalIgnoreCase)) {
         continue
     }
     $RelPath = $FullPath.Substring($TestDirPrefix.Length).Replace('\', '/')
@@ -122,65 +117,40 @@ if ($ManifestErrors.Count -gt 0) {
     throw ("Watch-app test manifest completeness check failed ($ManifestPath):`n" + ($ManifestErrors -join "`n"))
 }
 
-$TotalSuites = $ServiceTestNames.Count + $UiTestNames.Count
-$TotalSteps = $TotalSuites + 2
+$AllTestNames = @($ServiceTestNames + $UiTestNames)
+$TotalSuites = $AllTestNames.Count
+$TotalSteps = $TotalSuites + 1
 
 $TestSupportFile = Join-Path $Root "test\com\nomi\watchmic\TestSupport.java"
 
-function Invoke-TestPhase {
-    param(
-        [string]$StubFolder,
-        [string]$OutDir,
-        [string]$PhaseLabel,
-        [string]$ErrorPrefix,
-        [string[]]$SrcFiles,
-        [string[]]$TestNames,
-        [int]$Step
-    )
+$StubFiles = @(Get-ChildItem -Path (Join-Path $Root "test\stubs") -Filter "*.java" -Recurse | Sort-Object FullName | ForEach-Object { $_.FullName })
 
-    $StubFiles = @(Get-ChildItem -Path (Join-Path $Root $StubFolder) -Filter "*.java" -Recurse | Sort-Object FullName | ForEach-Object { $_.FullName })
-    $TestFiles = @($TestNames | ForEach-Object { Join-Path $Root "test\com\nomi\watchmic\$_.java" })
-    $JavaFiles = @($StubFiles + $SrcFiles + $TestSupportFile + $TestFiles)
-
-    Write-Host "[$Step/$TotalSteps] Compiling $PhaseLabel (JDK --release 8)..."
-    & javac --release 8 -encoding UTF-8 $JavacXlint -Werror -d $OutDir @JavaFiles | Out-Host
-    if ($LASTEXITCODE -ne 0) {
-        throw "$ErrorPrefix javac failed with exit code $LASTEXITCODE"
+$SeenSrcFiles = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+$DedupSrcFiles = New-Object 'System.Collections.Generic.List[string]'
+foreach ($SrcFile in @($ServiceSrcFiles + $UiSrcFiles)) {
+    if ($SeenSrcFiles.Add($SrcFile)) {
+        $DedupSrcFiles.Add($SrcFile)
     }
-    $Step++
-
-    foreach ($TestName in $TestNames) {
-        Write-Host "[$Step/$TotalSteps] Running $TestName..."
-        & java -cp $OutDir "com.nomi.watchmic.$TestName" | Out-Host
-        if ($LASTEXITCODE -ne 0) {
-            throw "$TestName failed with exit code $LASTEXITCODE"
-        }
-        $Step++
-    }
-
-    return $Step
 }
 
+$TestFiles = @($AllTestNames | ForEach-Object { Join-Path $Root "test\com\nomi\watchmic\$_.java" })
+$JavaFiles = @($StubFiles + $DedupSrcFiles.ToArray() + $TestSupportFile + $TestFiles)
+
 $Step = 1
+Write-Host "[$Step/$TotalSteps] Compiling watch-app JVM tests (JDK --release 8)..."
+& javac --release 8 -encoding UTF-8 $JavacXlint -Werror -d $OutDir @JavaFiles | Out-Host
+if ($LASTEXITCODE -ne 0) {
+    throw "Watch-app JVM test javac failed with exit code $LASTEXITCODE"
+}
+$Step++
 
-# ==================== PHASE 1: Service & Policy JVM Tests ====================
-$Step = Invoke-TestPhase `
-    -StubFolder "test\stubs" `
-    -OutDir $ServiceOutDir `
-    -PhaseLabel "watch-app service & policy JVM tests" `
-    -ErrorPrefix "Service test" `
-    -SrcFiles $ServiceSrcFiles `
-    -TestNames $ServiceTestNames `
-    -Step $Step
-
-# ==================== PHASE 2: UI, Renderer & Geometry JVM Tests ====================
-$Step = Invoke-TestPhase `
-    -StubFolder "test\stubs_ui" `
-    -OutDir $UiOutDir `
-    -PhaseLabel "watch-app UI & geometry JVM tests" `
-    -ErrorPrefix "UI test" `
-    -SrcFiles $UiSrcFiles `
-    -TestNames $UiTestNames `
-    -Step $Step
+foreach ($TestName in $AllTestNames) {
+    Write-Host "[$Step/$TotalSteps] Running $TestName..."
+    & java -cp $OutDir "com.nomi.watchmic.$TestName" | Out-Host
+    if ($LASTEXITCODE -ne 0) {
+        throw "$TestName failed with exit code $LASTEXITCODE"
+    }
+    $Step++
+}
 
 Write-Host "ALL $TotalSuites WATCH-APP JVM TEST SUITES PASSED!"
