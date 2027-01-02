@@ -160,19 +160,24 @@ try {
         throw "Failed to start '$resolvedCompanion'."
     }
     if (-not $process.WaitForExit($processWaitTimeoutMs)) {
+        $cleanupErrors = New-Object 'System.Collections.Generic.List[string]'
         try {
-            $process.Kill()
+            if (-not $process.HasExited) {
+                $process.Kill()
+            }
         } catch {
-            # Ignore if the process already exited before Kill() ran.
-            $null = $_
+            $cleanupErrors.Add("Kill failed: $($_.Exception.Message)")
         }
         try {
             [void]$process.WaitForExit($processCleanupTimeoutMs)
         } catch {
-            # Ignore secondary wait errors during process cleanup.
-            $null = $_
+            $cleanupErrors.Add("Cleanup wait failed: $($_.Exception.Message)")
         }
-        throw "Timed out after $connectTimeoutMs ms (process wait limit $processWaitTimeoutMs ms) waiting for '$resolvedCompanion' to send the watch alert. Ensure NomiWatchMic.exe is running and responsive."
+        $timeoutMessage = "Timed out after $connectTimeoutMs ms (process wait limit $processWaitTimeoutMs ms) waiting for '$resolvedCompanion' to send the watch alert. Ensure NomiWatchMic.exe is running and responsive."
+        if ($cleanupErrors.Count -gt 0) {
+            $timeoutMessage = "$timeoutMessage Cleanup errors: $($cleanupErrors -join '; ')."
+        }
+        throw $timeoutMessage
     }
     $exitCode = $process.ExitCode
 } finally {
