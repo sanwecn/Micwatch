@@ -432,7 +432,7 @@ class CompletionTest(unittest.TestCase):
 
                     cli_args = watch_completion.build_parser().parse_args(echoed_args)
                     self.assertEqual(cli_args.app, app)
-                    self.assertEqual(cli_args.executable, str(exe_with_space.resolve()))
+                    self.assertEqual(cli_args.executable, str(exe_with_space))
                     self.assertEqual(cli_args.lang, "en")
                     self.assertEqual(cli_args.message, expected_msg)
 
@@ -470,7 +470,7 @@ class CompletionTest(unittest.TestCase):
                         self.assertEqual(
                             mock_run.call_args.args[0],
                             [
-                                str(exe_with_space.resolve()),
+                                str(exe_with_space),
                                 "--alert",
                                 "strong",
                                 expected_msg,
