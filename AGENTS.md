@@ -6,7 +6,7 @@ Guidance and exact verification commands for contributors and coding agents work
 
 - `pc-companion-native/`: Native C++20 Windows companion (`build.ps1` -> `pc-companion-native/dist/NomiWatchMic.exe`), shared LLVM-MinGW toolchain resolution helper (`common.ps1`), and portable C++20 unit tests (`tests/*_test.cpp`).
 - `watch-app/`: Native Wear OS / Android (API 26+, target API 28) Java watch app (`AndroidManifest.xml`, `src/`, `res/`, `build.ps1` -> `watch-app/build/NomiWatchMic.apk`) and standalone JVM unit tests (`test.sh` / `test.ps1`, `test/com/nomi/watchmic/`, `test/stubs/`).
-- `scripts/`: Helper scripts including the Node.js telemetry uploader (`push-telemetry-to-stitch.mjs`), its `node:test` unit test suite (`push-telemetry-to-stitch.test.mjs`), Python parity checks and unit tests (`check_version_sync.py`, `test_check_version_sync.py`, `check_protocol_parity.py`, `test_check_protocol_parity.py`), PowerShell linter (`lint-powershell.ps1`), and `watch-alert.ps1`.
+- `scripts/`: Helper scripts including the Node.js telemetry uploader (`push-telemetry-to-stitch.mjs`), its `node:test` unit test suite (`push-telemetry-to-stitch.test.mjs`), Python parity checks, Windows completion-alert hook, and unit tests (`check_version_sync.py`, `test_check_version_sync.py`, `check_protocol_parity.py`, `test_check_protocol_parity.py`, `watch_completion.py`, `test_watch_completion.py`), PowerShell linter (`lint-powershell.ps1`), and `watch-alert.ps1`.
 - `.github/workflows/ci.yml`: Multi-OS CI matrix (`native-unit-tests` via `unit-tests.yml`, `pc-companion-native-build`, `watch-app-build-and-test`).
 - `.github/workflows/unit-tests.yml`: Reusable Linux unit test workflow (`workflow_call`) running all native C++20 tests, Wear OS JVM test suites, Node.js telemetry tests, and Python version/protocol parity checks and script unit tests for both CI and releases.
 - `.github/workflows/lint.yml`: Pre-commit, LF line-ending, Ruff (`ruff-check` and `ruff-format` via `ruff.toml`), `actionlint` (with `shellcheck`), GitHub Actions SHA pinning, `clang-format`, `cppcheck`, `shellcheck` for repository `.sh` scripts, and PowerShell AST parsing + `PSScriptAnalyzer` (`PSScriptAnalyzerSettings.psd1`, `scripts/lint-powershell.ps1`) for repository `.ps1` scripts.
@@ -100,7 +100,7 @@ pre-commit run shellcheck --all-files
 shellcheck pc-companion-native/test.sh watch-app/test.sh
 ```
 
-To run PowerShell AST parsing and `PSScriptAnalyzer` on repository `.ps1` scripts standalone (requires PowerShell 7 `pwsh` and `PSScriptAnalyzer`, e.g., `Install-Module -Name PSScriptAnalyzer -RequiredVersion 1.25.0 -Scope CurrentUser -Repository PSGallery`):
+To run PowerShell AST parsing and `PSScriptAnalyzer` on repository `.ps1` scripts standalone (requires PowerShell 7 `pwsh` and pinned `PSScriptAnalyzer` `1.25.0`: `Install-Module -Name PSScriptAnalyzer -RequiredVersion 1.25.0 -Scope CurrentUser -Repository PSGallery`):
 
 ```bash
 pre-commit run powershell-lint --all-files

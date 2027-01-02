@@ -15,6 +15,7 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 $PinnedVersion = '1.25.0'
+$RequiredVersion = [version]$PinnedVersion
 $RepoRoot = Split-Path -Parent $PSScriptRoot
 $SettingsPath = Join-Path $RepoRoot 'PSScriptAnalyzerSettings.psd1'
 
@@ -23,14 +24,21 @@ if (-not (Test-Path -LiteralPath $SettingsPath -PathType Leaf)) {
     exit 1
 }
 
-$AnalyzerModule = Get-Module -ListAvailable -Name PSScriptAnalyzer | Sort-Object Version -Descending | Select-Object -First 1
+$InstalledModules = @(Get-Module -ListAvailable -Name PSScriptAnalyzer)
+$AnalyzerModule = $InstalledModules | Where-Object { $_.Version -eq $RequiredVersion } | Select-Object -First 1
 if ($null -eq $AnalyzerModule) {
-    [Console]::Error.WriteLine('ERROR: Required PowerShell module "PSScriptAnalyzer" is not installed.')
+    if ($InstalledModules.Count -gt 0) {
+        $FoundVersions = ($InstalledModules | Sort-Object Version -Descending | ForEach-Object { $_.Version.ToString() } | Select-Object -Unique) -join ', '
+        [Console]::Error.WriteLine("ERROR: Required PowerShell module `"PSScriptAnalyzer`" version $PinnedVersion is not installed (found: $FoundVersions).")
+    } else {
+        [Console]::Error.WriteLine("ERROR: Required PowerShell module `"PSScriptAnalyzer`" version $PinnedVersion is not installed.")
+    }
     [Console]::Error.WriteLine("Install it with: Install-Module -Name PSScriptAnalyzer -RequiredVersion $PinnedVersion -Scope CurrentUser -Repository PSGallery")
     exit 1
 }
 
-Import-Module -Name $AnalyzerModule.Path -Force -ErrorAction Stop
+Remove-Module -Name PSScriptAnalyzer -Force -ErrorAction SilentlyContinue
+Import-Module -Name PSScriptAnalyzer -RequiredVersion $PinnedVersion -Force -ErrorAction Stop
 
 $ExcludedDirs = @('.git', 'tools', 'build', 'dist')
 $TargetFiles = New-Object 'System.Collections.Generic.List[string]'
