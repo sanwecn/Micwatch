@@ -282,6 +282,74 @@ def _java_barometer_door_detector_fixture(
     )
 
 
+def _cpp_door_music_fixture(
+    *,
+    filename: str | None = "door-alert.audio",
+    device_dir: str = "/sdcard/Android/data/com.nomi.watchmic/files",
+    device_path_override: str | None = None,
+    include_device_path: bool = True,
+    use_string_view: bool = False,
+    newline: str = "\n",
+) -> str:
+    lines = ["namespace nomi {"]
+    if use_string_view:
+        if filename is not None:
+            lines.append(
+                f'inline constexpr std::string_view kDoorMusicFileName = "{filename}";'
+            )
+        if include_device_path:
+            path_val = (
+                device_path_override
+                if device_path_override is not None
+                else f"{device_dir}/{filename or 'door-alert.audio'}"
+            )
+            lines.append(
+                f'inline constexpr std::string_view kDoorMusicDevicePath = "{path_val}";'
+            )
+    else:
+        lines.append(f'#define NOMI_DOOR_MUSIC_DEVICE_DIR "{device_dir}"')
+        if filename is not None:
+            lines.append(f'#define NOMI_DOOR_MUSIC_FILE_NAME "{filename}"')
+            lines.append(
+                "inline constexpr char kDoorMusicFileName[] = NOMI_DOOR_MUSIC_FILE_NAME;"
+            )
+        if include_device_path:
+            if device_path_override is not None:
+                lines.append(
+                    f'inline constexpr char kDoorMusicDevicePath[] = "{device_path_override}";'
+                )
+            else:
+                lines.append(
+                    '#define NOMI_DOOR_MUSIC_DEVICE_PATH NOMI_DOOR_MUSIC_DEVICE_DIR "/" NOMI_DOOR_MUSIC_FILE_NAME'
+                )
+                lines.append(
+                    "inline constexpr char kDoorMusicDevicePath[] = NOMI_DOOR_MUSIC_DEVICE_PATH;"
+                )
+                lines.append("#undef NOMI_DOOR_MUSIC_DEVICE_PATH")
+        if filename is not None:
+            lines.append("#undef NOMI_DOOR_MUSIC_FILE_NAME")
+        lines.append("#undef NOMI_DOOR_MUSIC_DEVICE_DIR")
+    lines.append("} // namespace nomi")
+    return newline.join(lines) + newline
+
+
+def _java_strong_alert_sound_fixture(
+    *,
+    filename: str | None = "door-alert.audio",
+    newline: str = "\n",
+) -> str:
+    lines = [
+        "package com.nomi.watchmic;",
+        "final class StrongAlertSound {",
+    ]
+    if filename is not None:
+        lines.append(
+            f'    static final String DOOR_ALERT_AUDIO_FILENAME = "{filename}";'
+        )
+    lines.append("}")
+    return newline.join(lines) + newline
+
+
 def _java_audio_bridge_fixture(
     *,
     use_ordinal: bool = False,
@@ -328,6 +396,8 @@ class CheckProtocolParityTests(unittest.TestCase):
         cpp_room_eq: str | None = None,
         cpp_door_sentinel: str | None = None,
         java_barometer_door_detector: str | None = None,
+        cpp_door_music: str | None = None,
+        java_strong_alert_sound: str | None = None,
     ) -> dict[str, Path]:
         root = Path(tmpdir)
         files = {
@@ -372,6 +442,14 @@ class CheckProtocolParityTests(unittest.TestCase):
                 root / "BarometerDoorDetector.java",
                 java_barometer_door_detector or _java_barometer_door_detector_fixture(),
             ),
+            "cpp_door_music": (
+                root / "door_music.hpp",
+                cpp_door_music or _cpp_door_music_fixture(),
+            ),
+            "java_strong_alert_sound": (
+                root / "StrongAlertSound.java",
+                java_strong_alert_sound or _java_strong_alert_sound_fixture(),
+            ),
         }
         paths: dict[str, Path] = {}
         for key, (path, content) in files.items():
@@ -407,6 +485,10 @@ class CheckProtocolParityTests(unittest.TestCase):
                     str(paths["cpp_door_sentinel"]),
                     "--java-barometer-door-detector",
                     str(paths["java_barometer_door_detector"]),
+                    "--cpp-door-music",
+                    str(paths["cpp_door_music"]),
+                    "--java-strong-alert-sound",
+                    str(paths["java_strong_alert_sound"]),
                 ]
             )
         return code, stdout.getvalue(), stderr.getvalue()
@@ -421,6 +503,7 @@ class CheckProtocolParityTests(unittest.TestCase):
             self.assertIn("10 packet types across 3 direction rules", stdout)
             self.assertIn("6 RIR sweep params", stdout)
             self.assertIn("3 door sentinel thresholds", stdout)
+            self.assertIn("1 door alert audio filename contract", stdout)
             self.assertEqual(stderr, "")
 
     def test_single_side_protocol_constant_drift_fails(self) -> None:
@@ -840,6 +923,97 @@ class CheckProtocolParityTests(unittest.TestCase):
                 self.assertIn("WIFI_HANDSHAKE_VERSION", stderr)
                 self.assertIn("found 2 occurrences", stderr)
 
+    def test_door_music_audio_filename_parity_variants_pass(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            paths = self._write_fixture(
+                tmpdir,
+                cpp_door_music=_cpp_door_music_fixture(
+                    use_string_view=True, newline="\r\n"
+                ),
+                java_strong_alert_sound=_java_strong_alert_sound_fixture(
+                    newline="\r\n"
+                ),
+            )
+            code, stdout, stderr = self._run_cli(paths)
+            self.assertEqual(code, 0, msg=stderr)
+            self.assertIn("1 door alert audio filename contract", stdout)
+            self.assertEqual(stderr, "")
+
+    def test_door_music_audio_filename_drift_fails(self) -> None:
+        cases = [
+            (
+                "cpp_drift",
+                {"cpp_door_music": _cpp_door_music_fixture(filename="door-v2.audio")},
+                "Door alert audio filename drift",
+            ),
+            (
+                "java_drift",
+                {
+                    "java_strong_alert_sound": _java_strong_alert_sound_fixture(
+                        filename="door-v2.audio"
+                    )
+                },
+                "Door alert audio filename drift",
+            ),
+            (
+                "cpp_path_mismatch",
+                {
+                    "cpp_door_music": _cpp_door_music_fixture(
+                        device_path_override="/sdcard/Android/data/com.nomi.watchmic/files/other.audio"
+                    )
+                },
+                "kDoorMusicDevicePath",
+            ),
+        ]
+        for label, overrides, expected_msg in cases:
+            with (
+                self.subTest(case=label),
+                tempfile.TemporaryDirectory() as tmpdir,
+            ):
+                paths = self._write_fixture(tmpdir, **overrides)
+                code, stdout, stderr = self._run_cli(paths)
+                self.assertEqual(code, 1)
+                self.assertEqual(stdout, "")
+                self.assertIn(expected_msg, stderr)
+
+    def test_door_music_audio_filename_missing_constant_fails(self) -> None:
+        cases = [
+            (
+                "missing_cpp_filename",
+                {
+                    "cpp_door_music": _cpp_door_music_fixture(
+                        filename=None,
+                        device_path_override="/sdcard/Android/data/com.nomi.watchmic/files/door-alert.audio",
+                    )
+                },
+                "Missing door music filename constant 'kDoorMusicFileName'",
+            ),
+            (
+                "missing_cpp_device_path",
+                {"cpp_door_music": _cpp_door_music_fixture(include_device_path=False)},
+                "Missing door music device path constant 'kDoorMusicDevicePath'",
+            ),
+            (
+                "missing_java_filename",
+                {
+                    "java_strong_alert_sound": _java_strong_alert_sound_fixture(
+                        filename=None
+                    )
+                },
+                "Missing door alert audio filename constant 'DOOR_ALERT_AUDIO_FILENAME'",
+            ),
+        ]
+        for label, overrides, expected_msg in cases:
+            with (
+                self.subTest(case=label),
+                tempfile.TemporaryDirectory() as tmpdir,
+            ):
+                paths = self._write_fixture(tmpdir, **overrides)
+                code, stdout, stderr = self._run_cli(paths)
+                self.assertEqual(code, 1)
+                self.assertEqual(stdout, "")
+                self.assertIn(expected_msg, stderr)
+
     def test_repository_files_are_in_sync(self) -> None:
         stdout = io.StringIO()
         stderr = io.StringIO()
@@ -851,6 +1025,7 @@ class CheckProtocolParityTests(unittest.TestCase):
         self.assertIn("12 Wi-Fi crypto params", output)
         self.assertIn("6 RIR sweep params", output)
         self.assertIn("3 door sentinel thresholds", output)
+        self.assertIn("1 door alert audio filename contract", output)
 
 
 if __name__ == "__main__":
