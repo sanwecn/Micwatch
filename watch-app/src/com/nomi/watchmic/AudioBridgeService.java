@@ -140,6 +140,7 @@ public class AudioBridgeService extends Service {
     static final long WAKE_LOCK_TIMEOUT_MS = 5L * 60L * 1000L;
     static final long WAKE_LOCK_RENEW_INTERVAL_MS = 2L * 60L * 1000L;
     static final long WIFI_PEER_TIMEOUT_MS = 6500L;
+    static final long WIFI_CONNECTED_PROBE_REPLY_COOLDOWN_MS = 300L;
     static final long WIFI_DISCOVERY_INITIAL_INTERVAL_MS = 1000L;
     static final long WIFI_DISCOVERY_MAX_INTERVAL_MS = 15_000L;
     static final int WIFI_DISCOVERY_MAX_TIMEOUT_MS = 30_000;
@@ -2990,11 +2991,21 @@ public class AudioBridgeService extends Service {
                 long now = clockElapsedMs();
                 if (peer != null && (session == null || session.isClosed()
                         || (now - lastWifiPeerSeenMs) > wifiPeerTimeoutMs)) {
+                    WifiCrypto.Session latestSession = wifiCryptoSession;
+                    if (latestSession != session && latestSession != null && !latestSession.isClosed()) {
+                        session = latestSession;
+                    }
+                }
+                if (peer != null && (session == null || session.isClosed()
+                        || (now - lastWifiPeerSeenMs) > wifiPeerTimeoutMs)) {
                     synchronized (wifiPeerMonitor) {
-                        if (wifiPeerSnapshot == peer && (session == null || session.isClosed()
+                        WifiCrypto.Session curSess = wifiCryptoSession;
+                        if (wifiPeerSnapshot == peer && (curSess == null || curSess.isClosed()
                                 || (now - lastWifiPeerSeenMs) > wifiPeerTimeoutMs)) {
                             wifiPeerSnapshot = null;
                             peer = null;
+                        } else if (curSess != null && !curSess.isClosed()) {
+                            session = curSess;
                         }
                     }
                     if (peer == null) {
@@ -3126,8 +3137,14 @@ public class AudioBridgeService extends Service {
         }
     }
 
-    private void resetWifiSessionOnEncryptFailure() {
+    private void resetWifiSessionOnEncryptFailure(WifiCrypto.Session failedSession) {
+        if (wifiCryptoSession != failedSession) {
+            return;
+        }
         synchronized (wifiPeerMonitor) {
+            if (wifiCryptoSession != failedSession) {
+                return;
+            }
             wifiPeerSnapshot = null;
         }
         resetWifiCryptoSession(true);
@@ -3158,10 +3175,26 @@ public class AudioBridgeService extends Service {
                 payloadLen,
                 wirePkt);
         if (wireLen < 0) {
-            if (resetOnEncryptFailure) {
-                resetWifiSessionOnEncryptFailure();
+            WifiCrypto.Session current = wifiCryptoSession;
+            if (current != session && current != null && !current.isClosed()) {
+                wireLen = current.encryptUplink(
+                        packetType,
+                        flags,
+                        battPct,
+                        (byte) (sampleRate / 1000),
+                        seq,
+                        payload,
+                        0,
+                        payloadLen,
+                        wirePkt);
+                session = current;
             }
-            return false;
+            if (wireLen < 0) {
+                if (resetOnEncryptFailure) {
+                    resetWifiSessionOnEncryptFailure(session);
+                }
+                return false;
+            }
         }
         if (wireLen > 0) {
             dp.setData(wirePkt, 0, wireLen);
@@ -3383,6 +3416,7 @@ public class AudioBridgeService extends Service {
         byte[] rxBuf = new byte[512];
         DatagramPacket rx = new DatagramPacket(rxBuf, rxBuf.length);
         long lastHelloMs = 0L;
+        long lastConnectedProbeReplyMs = Long.MIN_VALUE;
         long helloIntervalMs = WIFI_DISCOVERY_INITIAL_INTERVAL_MS;
         boolean hasBroadcastSinceDisconnect = false;
         int lastAppliedTimeoutMs = -1;
@@ -3393,6 +3427,7 @@ public class AudioBridgeService extends Service {
             // Stop ALL discovery broadcasts once connected! Only broadcast while disconnected.
             boolean disconnected = (wifiPeerSnapshot == null);
             if (disconnected) {
+                lastConnectedProbeReplyMs = Long.MIN_VALUE;
                 if (!hasBroadcastSinceDisconnect || (loopNow - lastHelloMs) >= helloIntervalMs) {
                     lastHelloMs = loopNow;
                     String ip = getWifiNetworkSnapshot(false).localIpv4;
@@ -3468,19 +3503,40 @@ public class AudioBridgeService extends Service {
                     resetWifiHmacMismatch();
                     WifiCrypto.PcHelloResult hs = ver.result;
                     if (!hs.hasPairAuth) {
+                        long probeNowMs = Long.MIN_VALUE;
                         if (lockedPeer != null) {
-                            continue;
+                            final boolean sameSession;
+                            synchronized (wifiCryptoLock) {
+                                sameSession = wifiCryptoSession != null
+                                        && !wifiCryptoSession.isClosed()
+                                        && wifiActivePcNonce != null
+                                        && MessageDigest.isEqual(wifiActivePcNonce, hs.pcNonce);
+                            }
+                            if (sameSession) {
+                                continue;
+                            }
+                            probeNowMs = clockElapsedMs();
+                            if (lastConnectedProbeReplyMs != Long.MIN_VALUE
+                                    && probeNowMs >= lastConnectedProbeReplyMs
+                                    && (probeNowMs - lastConnectedProbeReplyMs)
+                                            < WIFI_CONNECTED_PROBE_REPLY_COOLDOWN_MS) {
+                                continue;
+                            }
                         }
-                        // Authenticated unsolicited PC broadcast: unicast our watch hello so PC completes pairAuth
+                        // Authenticated unsolicited PC probe: unicast our watch hello so PC completes pairAuth
                         try {
                             String hello = WifiCrypto.buildWatchHello(psk, getBatteryPercent(), watchNonce);
                             byte[] helloBytes = hello.getBytes(StandardCharsets.UTF_8);
                             int replyPort = (rx.getPort() > 0) ? rx.getPort() : Protocol.UDP_DISCOVERY_PORT;
                             discSock.send(new DatagramPacket(helloBytes, helloBytes.length, rx.getAddress(), replyPort));
+                            if (lockedPeer != null) {
+                                lastConnectedProbeReplyMs = probeNowMs;
+                            }
                         } catch (Exception ignored) {}
                         continue;
                     }
                     long confirmedPairingAttemptId = 0L;
+                    boolean sessionRotated = false;
                     synchronized (wifiCryptoLock) {
                         byte[] activePsk;
                         long activeAttemptId;
@@ -3506,6 +3562,7 @@ public class AudioBridgeService extends Service {
                             wifiActivePcNonce = Arrays.copyOf(hs.pcNonce, hs.pcNonce.length);
                             wifiDownlinkSeqEpoch.incrementAndGet();
                             wifiHandshakeCount.incrementAndGet();
+                            sessionRotated = true;
                             if (prev != null) {
                                 prev.close();
                             }
@@ -3513,6 +3570,9 @@ public class AudioBridgeService extends Service {
                         if (pskAttemptId > 0L) {
                             confirmedPairingAttemptId = pskAttemptId;
                         }
+                    }
+                    if (sessionRotated) {
+                        lastConnectedProbeReplyMs = Long.MIN_VALUE;
                     }
                     onWifiPeerSeen(rx.getAddress(), hs.uplinkPort, gen);
                     if (confirmedPairingAttemptId > 0L && isSessionActive(gen)) {
