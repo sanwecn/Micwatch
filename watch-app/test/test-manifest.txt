@@ -43,6 +43,7 @@ StartupStorageOffloadTest
 StreamControlReaderTest
 DesktopCaptureRecoveryTest
 WifiDuplexRecoveryTest
+WifiSameIpFastReconnectTest
 
 [ui_sources]
 src/com/nomi/watchmic/StrongAlertRenderer.java

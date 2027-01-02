@@ -19,7 +19,6 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-import java.util.concurrent.Future;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -315,15 +314,23 @@ public class WifiPairingTest {
             }
         });
 
+        byte[] validPsk = WifiCrypto.derivePskFromPairingCode("482915");
+        byte[] replacementPsk = WifiCrypto.derivePskFromPairingCode("654321");
         try {
-            // 1. Invalid pairing code or non-positive attemptId rejected cleanly
-            TestSupport.assertTrue("invalid pairing code rejected", !service.setPendingWifiPairingCode(1L, "12345"));
-            TestSupport.assertTrue("non-positive attemptId rejected", !service.setPendingWifiPairingCode(0L, "482915"));
-            TestSupport.assertTrue("still unpaired after invalid code", !service.isWifiPaired());
-            TestSupport.assertTrue("no pending PSK after invalid code", !service.hasPendingWifiPsk());
+            // 1. Null/empty/invalid-length PSK or non-positive attemptId rejected cleanly
+            TestSupport.assertTrue("null PSK rejected", !service.setPendingWifiPsk(1L, null));
+            TestSupport.assertTrue("empty PSK rejected", !service.setPendingWifiPsk(1L, new byte[0]));
+            TestSupport.assertTrue("short PSK rejected",
+                    !service.setPendingWifiPsk(1L, new byte[Protocol.WIFI_CRYPTO_KEY_LEN - 1]));
+            TestSupport.assertTrue("oversized PSK rejected",
+                    !service.setPendingWifiPsk(1L, new byte[Protocol.WIFI_CRYPTO_KEY_LEN + 1]));
+            TestSupport.assertTrue("zero attemptId rejected", !service.setPendingWifiPsk(0L, validPsk));
+            TestSupport.assertTrue("negative attemptId rejected", !service.setPendingWifiPsk(-1L, validPsk));
+            TestSupport.assertTrue("still unpaired after invalid pending PSK", !service.isWifiPaired());
+            TestSupport.assertTrue("no pending PSK after invalid inputs", !service.hasPendingWifiPsk());
 
-            // 2. Valid 6-digit code loads transiently without persisting or marking isWifiPaired() true
-            TestSupport.assertTrue("pending pairing code accepted", service.setPendingWifiPairingCode(1L, "482915"));
+            // 2. Valid derived PSK loads transiently without persisting or marking isWifiPaired() true
+            TestSupport.assertTrue("pending PSK accepted", service.setPendingWifiPsk(1L, validPsk));
             TestSupport.assertTrue("hasWifiPsk true for handshake", service.hasWifiPsk());
             TestSupport.assertTrue("hasPendingWifiPsk true before commit", service.hasPendingWifiPsk());
             TestSupport.assertEquals("pending attemptId tracked", 1L, service.getPendingWifiPairingAttemptId());
@@ -348,14 +355,13 @@ public class WifiPairingTest {
             TestSupport.assertEquals("clearPsk not invoked on transient rollback", 0, clearCalls.get());
 
             // 3b. Stale attemptId <= latest (99L) is rejected even after clear
-            TestSupport.assertTrue("stale attemptId rejected", !service.setPendingWifiPairingCode(1L, "482915"));
-            TestSupport.assertTrue("equal attemptId rejected", !service.setPendingWifiPairingCode(99L, "482915"));
+            TestSupport.assertTrue("stale attemptId rejected", !service.setPendingWifiPsk(1L, validPsk));
+            TestSupport.assertTrue("equal attemptId rejected", !service.setPendingWifiPsk(99L, validPsk));
 
             // 4. Commit after handshake confirmation persists to WifiKeyStore and marks paired
-            byte[] expectedPsk = WifiCrypto.derivePskFromPairingCode("482915");
-            String expectedFp = WifiCrypto.keyFingerprint(expectedPsk);
-            TestSupport.assertTrue("re-load pending code accepted with higher attemptId",
-                    service.setPendingWifiPairingCode(100L, "482915"));
+            String expectedFp = WifiCrypto.keyFingerprint(validPsk);
+            TestSupport.assertTrue("re-load pending PSK accepted with higher attemptId",
+                    service.setPendingWifiPsk(100L, validPsk));
             TestSupport.assertTrue("commitPendingWifiPsk succeeds for matching attemptId",
                     service.commitPendingWifiPsk(100L));
             TestSupport.assertTrue("storage tasks complete", service.awaitStorageIdleForTest(2000L));
@@ -363,14 +369,14 @@ public class WifiPairingTest {
             TestSupport.assertTrue("hasPendingWifiPsk false after commit", !service.hasPendingWifiPsk());
             TestSupport.assertEquals("getWifiKeyIdHex matches fingerprint", expectedFp, service.getWifiKeyIdHex());
             TestSupport.assertEquals("WifiKeyStore.savePsk called once after commit", 1, saveCalls.get());
-            TestSupport.assertTrue("persisted PSK matches derived key", Arrays.equals(expectedPsk, lastSavedPsk.get()));
+            TestSupport.assertTrue("persisted PSK matches derived key", Arrays.equals(validPsk, lastSavedPsk.get()));
             TestSupport.assertEquals("onWifiPairingChanged fired once after commit", 1, pairingCallbackCount.get());
             TestSupport.assertTrue("callback paired=true", lastCallbackPaired.get());
             TestSupport.assertEquals("callback keyId matches", expectedFp, lastCallbackKeyId.get());
 
             // 5. Re-pairing preserves original confirmed key until the new attempt commits
             TestSupport.assertTrue("new pending attempt accepted while already paired",
-                    service.setPendingWifiPairingCode(101L, "654321"));
+                    service.setPendingWifiPsk(101L, replacementPsk));
             TestSupport.assertTrue("original pairing preserved while pending", service.isWifiPaired());
             TestSupport.assertEquals("original fingerprint preserved while pending", expectedFp, service.getWifiKeyIdHex());
             TestSupport.assertEquals("savePsk still 1 before new commit", 1, saveCalls.get());
@@ -378,8 +384,9 @@ public class WifiPairingTest {
             TestSupport.assertTrue("original pairing intact after pending rollback", service.isWifiPaired());
             TestSupport.assertEquals("original fingerprint intact after rollback", expectedFp, service.getWifiKeyIdHex());
             TestSupport.assertTrue("hasPendingWifiPsk false after rollback", !service.hasPendingWifiPsk());
-            Arrays.fill(expectedPsk, (byte) 0);
         } finally {
+            Arrays.fill(validPsk, (byte) 0);
+            Arrays.fill(replacementPsk, (byte) 0);
             service.onDestroy();
         }
     }
@@ -884,10 +891,11 @@ public class WifiPairingTest {
                 cbKeyIdA.set(keyIdHex);
             }
         });
+        byte[] pskA = WifiCrypto.derivePskFromPairingCode("515151");
         try {
             long idA = serviceA.allocateWifiPairingAttemptId();
-            TestSupport.assertTrue("pending code loaded for deferred persistence test",
-                    serviceA.setPendingWifiPairingCode(idA, "515151"));
+            TestSupport.assertTrue("pending PSK loaded for deferred persistence test",
+                    serviceA.setPendingWifiPsk(idA, pskA));
             TestSupport.assertTrue("commitPendingWifiPsk confirms current connection",
                     serviceA.commitPendingWifiPsk(idA));
             TestSupport.assertTrue("storage thread entered savePsk", saveEntered.await(3, TimeUnit.SECONDS));
@@ -902,6 +910,7 @@ public class WifiPairingTest {
             TestSupport.assertEquals("onWifiPairingChanged fires once after savePsk succeeds", 1, cbCallsA.get());
             TestSupport.assertEquals("callback fingerprint matches confirmed key", serviceA.getWifiKeyIdHex(), cbKeyIdA.get());
         } finally {
+            Arrays.fill(pskA, (byte) 0);
             releaseSave.countDown();
             serviceA.onDestroy();
         }
@@ -941,10 +950,11 @@ public class WifiPairingTest {
                 cbCallsB.incrementAndGet();
             }
         });
+        byte[] pskB = WifiCrypto.derivePskFromPairingCode("626262");
         try {
             long idB = serviceB.allocateWifiPairingAttemptId();
-            TestSupport.assertTrue("pending code loaded for rejection test",
-                    serviceB.setPendingWifiPairingCode(idB, "626262"));
+            TestSupport.assertTrue("pending PSK loaded for rejection test",
+                    serviceB.setPendingWifiPsk(idB, pskB));
             TestSupport.assertTrue("commitPendingWifiPsk confirms current connection even if storage rejects",
                     serviceB.commitPendingWifiPsk(idB));
             TestSupport.assertTrue("current connection remains confirmed in memory on rejection", serviceB.isWifiPaired());
@@ -953,6 +963,7 @@ public class WifiPairingTest {
             TestSupport.assertEquals("savePsk not called when storage rejects", 0, saveCallsB.get());
             TestSupport.assertEquals("onWifiPairingChanged NOT fired when storage rejects", 0, cbCallsB.get());
         } finally {
+            Arrays.fill(pskB, (byte) 0);
             serviceB.onDestroy();
         }
 
@@ -980,10 +991,11 @@ public class WifiPairingTest {
                 cbCallsC.incrementAndGet();
             }
         });
+        byte[] pskC = WifiCrypto.derivePskFromPairingCode("737373");
         try {
             long idC = serviceC.allocateWifiPairingAttemptId();
-            TestSupport.assertTrue("pending code loaded for save failure test",
-                    serviceC.setPendingWifiPairingCode(idC, "737373"));
+            TestSupport.assertTrue("pending PSK loaded for save failure test",
+                    serviceC.setPendingWifiPsk(idC, pskC));
             TestSupport.assertTrue("commitPendingWifiPsk confirms current connection before storage write",
                     serviceC.commitPendingWifiPsk(idC));
             TestSupport.assertTrue("storage idle after failed savePsk", serviceC.awaitStorageIdleForTest(2000L));
@@ -992,82 +1004,108 @@ public class WifiPairingTest {
             TestSupport.assertTrue("isWifiPskPersisted stays false when savePsk returns false", !serviceC.isWifiPskPersisted());
             TestSupport.assertEquals("onWifiPairingChanged NOT fired when savePsk returns false", 0, cbCallsC.get());
         } finally {
+            Arrays.fill(pskC, (byte) 0);
             serviceC.onDestroy();
         }
     }
 
-    private static void testNonDestructiveWifiRepairCancelInvalidAndRestoreMode() {
-        AudioBridgeService service = new AudioBridgeService();
-        ServiceTestSupport.wireServiceHandles(service);
+    private static void testNonDestructiveWifiRepairCancelInvalidAndRestoreMode() throws Exception {
+        PairingHarness h = new PairingHarness(false);
         WatchPolicy.WifiRepairFlow flow = new WatchPolicy.WifiRepairFlow();
+        byte[] origPsk = WifiCrypto.derivePskFromPairingCode("123456");
         try {
-            // Establish initial Wi-Fi pairing with code "123456"
-            TestSupport.assertTrue("initial pairing code succeeds", service.setWifiPairingCode("123456"));
-            TestSupport.assertTrue("service reports paired after initial code", service.isWifiPaired());
-            String origFp = service.getWifiKeyIdHex();
+            // Establish initial Wi-Fi pairing via setWifiPsk (matching USB TYPE_KEY_SYNC path)
+            TestSupport.assertTrue("initial setWifiPsk succeeds", h.service.setWifiPsk(origPsk));
+            TestSupport.assertTrue("storage idle after initial seed", h.service.awaitStorageIdleForTest(2000L));
+            TestSupport.assertTrue("service reports paired after initial key", h.service.isWifiPaired());
+            String origFp = h.service.getWifiKeyIdHex();
             TestSupport.assertTrue("initial fingerprint is 8-char non-empty hex",
                     origFp != null && origFp.length() == 8);
 
             // 1. Enter non-destructive re-pair from Mode.WIFI_MIC -> cancel -> original pairing preserved
             Mode repairTarget = flow.beginForMode(Mode.WIFI_MIC);
             TestSupport.assertEquals("re-pair target preserves WIFI_MIC", Mode.WIFI_MIC, repairTarget);
-            service.stopBridge(); // MainActivity stops bridge without calling unpairWifi()
-            TestSupport.assertTrue("entering re-pair does not clear existing pairing", service.isWifiPaired());
+            h.service.stopBridge(); // MainActivity stops bridge without calling unpairWifi()
+            TestSupport.assertTrue("entering re-pair does not clear existing pairing", h.service.isWifiPaired());
             TestSupport.assertEquals("entering re-pair preserves original key fingerprint",
-                    origFp, service.getWifiKeyIdHex());
+                    origFp, h.service.getWifiKeyIdHex());
 
             flow.clear(); // User presses Back / Cancel on WifiPairingView
+            h.coordinator.cancel(false);
             TestSupport.assertEquals("cancel clears pending target mode", Mode.NONE, flow.getPendingTargetMode());
-            TestSupport.assertTrue("canceling re-pair preserves original pairing", service.isWifiPaired());
+            TestSupport.assertTrue("canceling re-pair preserves original pairing", h.service.isWifiPaired());
             TestSupport.assertEquals("canceling re-pair preserves original key fingerprint",
-                    origFp, service.getWifiKeyIdHex());
+                    origFp, h.service.getWifiKeyIdHex());
             TestSupport.assertTrue("original pairing remains directly usable for WIFI_MIC after cancel",
-                    !WatchPolicy.shouldPromptWifiPairing(Mode.WIFI_MIC, service.isWifiPaired()));
+                    !WatchPolicy.shouldPromptWifiPairing(Mode.WIFI_MIC, h.service.isWifiPaired()));
             TestSupport.assertTrue("original pairing remains directly usable for WIFI after cancel",
-                    !WatchPolicy.shouldPromptWifiPairing(Mode.WIFI, service.isWifiPaired()));
+                    !WatchPolicy.shouldPromptWifiPairing(Mode.WIFI, h.service.isWifiPaired()));
 
             // 2. Enter re-pair from Mode.WIFI_MIC -> submit invalid inputs -> original pairing & target mode preserved
             TestSupport.assertEquals("re-pair starts for WIFI_MIC", Mode.WIFI_MIC, flow.beginForMode(Mode.WIFI_MIC));
-            TestSupport.assertTrue("short code rejected", !service.setWifiPairingCode("123"));
-            TestSupport.assertEquals("failed submission does not enter mode",
-                    Mode.NONE, flow.onSubmissionCompleted(false, true, Mode.WIFI_MIC));
-            TestSupport.assertTrue("hyphenated short code rejected", !service.setWifiPairingCode("12-34 "));
-            TestSupport.assertEquals("failed hyphenated submission does not enter mode",
-                    Mode.NONE, flow.onSubmissionCompleted(false, true, Mode.WIFI_MIC));
-            TestSupport.assertTrue("empty code rejected", !service.setWifiPairingCode(""));
-            TestSupport.assertTrue("null code rejected", !service.setWifiPairingCode(null));
+            TestSupport.assertEquals("short code rejected by coordinator",
+                    0L, h.coordinator.submitCode("123".toCharArray(), flow.getPendingTargetMode()));
+            TestSupport.assertEquals("coordinator stays IDLE after short code",
+                    WifiPairingVerifier.State.IDLE, h.coordinator.getState());
+            TestSupport.assertTrue("hyphenated invalid 6-char code fails derivation cleanly",
+                    h.coordinator.submitCode("12-34 ".toCharArray(), flow.getPendingTargetMode()) > 0L);
+            TestSupport.assertEquals("coordinator returns to IDLE after invalid 6-char code",
+                    WifiPairingVerifier.State.IDLE, h.coordinator.getState());
+            TestSupport.assertTrue("no pending PSK after hyphenated invalid code", !h.service.hasPendingWifiPsk());
+            TestSupport.assertEquals("empty code rejected by coordinator",
+                    0L, h.coordinator.submitCode(new char[0], flow.getPendingTargetMode()));
+            TestSupport.assertEquals("null code rejected by coordinator",
+                    0L, h.coordinator.submitCode(null, flow.getPendingTargetMode()));
+            TestSupport.assertEquals("four invalid submissions reported four errors", 4, h.errorMessages.size());
+            TestSupport.assertEquals("invalid submissions do not confirm mode", Mode.NONE, h.confirmedMode.get());
             TestSupport.assertEquals("pending WIFI_MIC target preserved after invalid attempts",
                     Mode.WIFI_MIC, flow.getPendingTargetMode());
-            TestSupport.assertTrue("invalid submissions preserve original pairing", service.isWifiPaired());
+            TestSupport.assertTrue("invalid submissions preserve original pairing", h.service.isWifiPaired());
             TestSupport.assertEquals("invalid submissions preserve original key fingerprint",
-                    origFp, service.getWifiKeyIdHex());
+                    origFp, h.service.getWifiKeyIdHex());
 
-            // 3. Submit valid new 6-digit code -> replaces key and restores original Mode.WIFI_MIC
-            TestSupport.assertTrue("valid new pairing code succeeds", service.setWifiPairingCode("654321"));
-            String newFp = service.getWifiKeyIdHex();
+            // 3. Submit valid new 6-digit code -> replaces key on handshake confirm and restores original Mode.WIFI_MIC
+            long attempt1 = h.coordinator.submitCode("654321".toCharArray(), flow.getPendingTargetMode());
+            TestSupport.assertTrue("valid new pairing code starts verifying", attempt1 > 0L);
+            TestSupport.assertEquals("coordinator enters VERIFYING for WIFI_MIC",
+                    WifiPairingVerifier.State.VERIFYING, h.coordinator.getState());
+            TestSupport.assertEquals("pending PSK installed for attempt1",
+                    attempt1, h.service.getPendingWifiPairingAttemptId());
+            TestSupport.assertEquals("original fingerprint still preserved before handshake confirm",
+                    origFp, h.service.getWifiKeyIdHex());
+            TestSupport.assertTrue("handshake confirm commits new key",
+                    h.coordinator.onWifiPairingHandshakeConfirmed(attempt1));
+            TestSupport.assertTrue("storage idle after commit1", h.service.awaitStorageIdleForTest(2000L));
+            String newFp = h.service.getWifiKeyIdHex();
             TestSupport.assertTrue("new fingerprint differs from original",
                     newFp != null && newFp.length() == 8 && !newFp.equals(origFp));
-            Mode resumedFromCallback = flow.consumeOnPairingChanged(service.isWifiPaired(), true);
+            TestSupport.assertEquals("coordinator confirmed WIFI_MIC mode", Mode.WIFI_MIC, h.confirmedMode.get());
+            Mode resumedFromCallback = flow.consumeOnPairingChanged(h.service.isWifiPaired(), true);
             TestSupport.assertEquals("valid code resumes original WIFI_MIC mode", Mode.WIFI_MIC, resumedFromCallback);
             TestSupport.assertEquals("pending target cleared after resume", Mode.NONE, flow.getPendingTargetMode());
-            // Subsequent UI callback sees pairing view already hidden -> no duplicate mode entry
-            TestSupport.assertEquals("duplicate completion callback is a no-op when pairing UI is hidden",
-                    Mode.NONE, flow.onSubmissionCompleted(true, false, Mode.WIFI_MIC));
+            // Subsequent pairing-changed callback sees pairing view already hidden -> no duplicate mode entry
+            TestSupport.assertEquals("duplicate pairing-changed callback is a no-op when pairing UI is hidden",
+                    Mode.NONE, flow.consumeOnPairingChanged(true, false));
 
-            // 4. Enter re-pair from Mode.WIFI -> valid new code via onSubmissionCompleted restores Mode.WIFI
+            // 4. Enter re-pair from Mode.WIFI -> valid new code via coordinator + flow restores Mode.WIFI
             TestSupport.assertEquals("re-pair starts for WIFI", Mode.WIFI, flow.beginForMode(Mode.WIFI));
-            TestSupport.assertTrue("second valid code succeeds", service.setWifiPairingCode("246810"));
+            long attempt2 = h.coordinator.submitCode("246810".toCharArray(), flow.getPendingTargetMode());
+            TestSupport.assertTrue("second valid code starts verifying", attempt2 > 0L);
+            TestSupport.assertTrue("second handshake confirm commits key",
+                    h.coordinator.onWifiPairingHandshakeConfirmed(attempt2));
+            TestSupport.assertTrue("storage idle after commit2", h.service.awaitStorageIdleForTest(2000L));
+            TestSupport.assertEquals("coordinator confirmed WIFI mode", Mode.WIFI, h.confirmedMode.get());
             TestSupport.assertEquals("valid code restores Mode.WIFI",
-                    Mode.WIFI, flow.onSubmissionCompleted(true, true, Mode.WIFI));
+                    Mode.WIFI, flow.consumeOnPairingChanged(h.service.isWifiPaired(), true));
             TestSupport.assertEquals("pending target cleared after WIFI restore", Mode.NONE, flow.getPendingTargetMode());
 
             // 5. Independent explicit unpairWifi() still clears pairing
-            service.unpairWifi();
-            TestSupport.assertTrue("explicit unpairWifi clears paired state", !service.isWifiPaired());
-            TestSupport.assertEquals("explicit unpairWifi clears fingerprint", "", service.getWifiKeyIdHex());
+            h.service.unpairWifi();
+            TestSupport.assertTrue("explicit unpairWifi clears paired state", !h.service.isWifiPaired());
+            TestSupport.assertEquals("explicit unpairWifi clears fingerprint", "", h.service.getWifiKeyIdHex());
         } finally {
-            service.stopBridge();
-            service.onDestroy();
+            Arrays.fill(origPsk, (byte) 0);
+            h.close();
         }
     }
 
@@ -1205,7 +1243,11 @@ public class WifiPairingTest {
 
         final CountDownLatch deriveEntered = new CountDownLatch(1);
         final CountDownLatch releaseDerive = new CountDownLatch(1);
-        final AtomicBoolean delayNextDerive = new AtomicBoolean(false);
+        final CountDownLatch deriveFinished = new CountDownLatch(1);
+        final AtomicBoolean pairingUiVisible = new AtomicBoolean(true);
+        final AtomicInteger uiErrorCount = new AtomicInteger(0);
+        final AtomicReference<Mode> confirmedMode = new AtomicReference<>(Mode.NONE);
+        final Deque<Runnable> uiQueue = new ArrayDeque<>();
         final AtomicInteger saveCount = new AtomicInteger(0);
         final AtomicReference<byte[]> persistedPsk = new AtomicReference<>(null);
         final AtomicInteger pairingChangedCallbacks = new AtomicInteger(0);
@@ -1233,19 +1275,6 @@ public class WifiPairingTest {
                         persistedPsk.set(null);
                     }
                 };
-            }
-
-            @Override
-            byte[] deriveWifiPairingPsk(String pairingCode) {
-                if (delayNextDerive.compareAndSet(true, false)) {
-                    deriveEntered.countDown();
-                    try {
-                        releaseDerive.await(5, TimeUnit.SECONDS);
-                    } catch (InterruptedException e) {
-                        Thread.currentThread().interrupt();
-                    }
-                }
-                return super.deriveWifiPairingPsk(pairingCode);
             }
 
             @Override
@@ -1278,15 +1307,50 @@ public class WifiPairingTest {
         service.wifiIdleTimeoutMs = 30_000L;
         service.wifiIdlePollMs = 20L;
 
-        ExecutorService pairingExecutor = Executors.newSingleThreadExecutor();
+        final ExecutorService pairingExecutor = Executors.newSingleThreadExecutor();
+        final Executor controlledDeriveExecutor = task -> pairingExecutor.execute(() -> {
+            deriveEntered.countDown();
+            try {
+                releaseDerive.await(5, TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            try {
+                task.run();
+            } finally {
+                deriveFinished.countDown();
+            }
+        });
+        final Executor queuedUiExecutor = task -> {
+            synchronized (uiQueue) {
+                uiQueue.addLast(task);
+            }
+        };
+        final WifiPairingCoordinator coordinator = new WifiPairingCoordinator(
+                controlledDeriveExecutor,
+                queuedUiExecutor,
+                new WifiPairingVerifier.Scheduler() {
+                    @Override public void cancel(Runnable task) {}
+                    @Override public void postDelayed(Runnable task, long delayMs) {}
+                },
+                new WifiPairingCoordinator.Host() {
+                    @Override public boolean isUiAlive() { return true; }
+                    @Override public boolean isPairingViewVisible() { return pairingUiVisible.get(); }
+                    @Override public AudioBridgeService getBridgeService() { return service; }
+                    @Override public void onShowBusy() {}
+                    @Override public void onShowVerifying() {}
+                    @Override public void onShowError(WifiPairingError error, boolean vibrate) { uiErrorCount.incrementAndGet(); }
+                    @Override public void onPairingConfirmed(Mode mode) { confirmedMode.set(mode); }
+                });
         WatchPolicy.WifiRepairFlow flow = new WatchPolicy.WifiRepairFlow();
+        byte[] seedPsk = WifiCrypto.derivePskFromPairingCode("123456");
+        byte[] replacementPsk = WifiCrypto.derivePskFromPairingCode("654321");
         try {
-            // 1. Establish initial pairing ("123456") and wait for persistence.
-            TestSupport.assertTrue("initial pairing code succeeds", service.setWifiPairingCode("123456"));
+            // 1. Establish initial pairing ("123456") via setWifiPsk and wait for persistence.
+            TestSupport.assertTrue("initial setWifiPsk succeeds", service.setWifiPsk(seedPsk));
             TestSupport.assertTrue("initial persistence completes", service.awaitStorageIdleForTest(3000L));
             final String origFp = service.getWifiKeyIdHex();
             final byte[] origPsk = persistedPsk.get();
-            final byte[] replacementPsk = WifiCrypto.derivePskFromPairingCode("654321");
             final String replacementFp = WifiCrypto.keyFingerprint(replacementPsk);
             TestSupport.assertTrue("initial fingerprint is 8-char hex", origFp != null && origFp.length() == 8);
             TestSupport.assertTrue("initial PSK persisted", origPsk != null && origPsk.length == Protocol.WIFI_CRYPTO_KEY_LEN);
@@ -1310,30 +1374,42 @@ public class WifiPairingTest {
             // 2. Enter non-destructive re-pair from mismatch prompt and submit new 6-digit code ("654321").
             TestSupport.assertEquals("re-pair target is WIFI_MIC", Mode.WIFI_MIC, flow.beginForMode(Mode.WIFI_MIC));
             service.stopBridge();
-            delayNextDerive.set(true);
-            WatchPolicy.WifiRepairFlow.PairingSubmission submission = flow.beginSubmission(Mode.WIFI_MIC);
-            TestSupport.assertTrue("submission handle created", submission != null);
-            TestSupport.assertTrue("flow marks submission in flight", flow.isSubmissionInFlight());
-
-            Future<Boolean> pairingTask = pairingExecutor.submit(
-                    () -> service.setWifiPairingCode("654321", submission::isCanceled));
+            long attemptId = coordinator.submitCode("654321".toCharArray(), flow.getPendingTargetMode());
+            TestSupport.assertTrue("coordinator allocated pairing attempt", attemptId > 0L);
+            TestSupport.assertTrue("coordinator marks pairing active during derivation", coordinator.isActive());
+            TestSupport.assertEquals("coordinator is DERIVING",
+                    WifiPairingVerifier.State.DERIVING, coordinator.getState());
             TestSupport.assertTrue("background derivation entered",
                     deriveEntered.await(3, TimeUnit.SECONDS));
 
             // 3. Press hardware BACK before derivation completes (mirrors MainActivity KEYCODE_BACK).
+            pairingUiVisible.set(false);
             flow.clear();
-            TestSupport.assertTrue("BACK cancels active submission token", submission.isCanceled());
+            boolean wasVerifying = coordinator.cancel(false);
+            TestSupport.assertTrue("BACK during derivation reports wasVerifying=false", !wasVerifying);
             TestSupport.assertEquals("BACK clears pending target mode", Mode.NONE, flow.getPendingTargetMode());
-            TestSupport.assertTrue("BACK clears in-flight state", !flow.isSubmissionInFlight());
+            TestSupport.assertTrue("BACK clears coordinator active state", !coordinator.isActive());
+            TestSupport.assertEquals("BACK resets coordinator to IDLE",
+                    WifiPairingVerifier.State.IDLE, coordinator.getState());
 
-            // 4. Let the delayed background derivation finish and drain storageExecutor.
+            // 4. Let the delayed background derivation finish, drain UI completion and storageExecutor.
             releaseDerive.countDown();
-            boolean pairedOk = pairingTask.get(3, TimeUnit.SECONDS);
-            TestSupport.assertTrue("canceled submission must return false without committing", !pairedOk);
-            TestSupport.assertTrue("canceled submission must not show UI validation error",
-                    !flow.shouldShowSubmissionError(submission, pairedOk, false));
+            TestSupport.assertTrue("background derivation task finished",
+                    deriveFinished.await(3, TimeUnit.SECONDS));
+            while (true) {
+                Runnable uiTask;
+                synchronized (uiQueue) {
+                    uiTask = uiQueue.pollFirst();
+                }
+                if (uiTask == null) {
+                    break;
+                }
+                uiTask.run();
+            }
+            TestSupport.assertTrue("canceled derivation must not install pending PSK", !service.hasPendingWifiPsk());
+            TestSupport.assertEquals("canceled submission must not show UI validation error", 0, uiErrorCount.get());
             TestSupport.assertEquals("canceled submission must not enter Wi-Fi mode",
-                    Mode.NONE, flow.completeSubmission(submission, pairedOk, false));
+                    Mode.NONE, confirmedMode.get());
             TestSupport.assertTrue("storageExecutor stays idle after canceled submission",
                     service.awaitStorageIdleForTest(3000L));
 
@@ -1375,6 +1451,9 @@ public class WifiPairingTest {
             TestSupport.waitUntil(() -> service.isConnected() && connectedCallback.get(),
                     2000, "watch should reconnect over Wi-Fi using original pairing after canceled re-pair");
         } finally {
+            releaseDerive.countDown();
+            Arrays.fill(seedPsk, (byte) 0);
+            Arrays.fill(replacementPsk, (byte) 0);
             pairingExecutor.shutdownNow();
             service.stopBridge();
             service.onDestroy();
