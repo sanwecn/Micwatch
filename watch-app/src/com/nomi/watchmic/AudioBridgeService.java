@@ -2972,11 +2972,21 @@ public class AudioBridgeService extends Service {
                     }
                     peerState.recorder = reopenDesktopRecorder(
                             sampleRate, frameBytes, Protocol.WIRELESS_FRAME_MS, gen, null);
-                    if (peerState.recorder == null) break;
+                    if (peerState.recorder == null) {
+                        if (isSessionActive(gen)) {
+                            Log.e(TAG, "Wi-Fi AudioRecord reopen exhausted for " + sampleRate + "Hz");
+                            failSession(gen, BridgeError.AUDIO_INIT_FAILED, true);
+                        }
+                        break;
+                    }
                     continue;
                 }
                 if (read <= 0) {
                     if (read < 0) wifiAudioReadErrors++;
+                    if (isSessionActive(gen)) {
+                        Log.e(TAG, "Wi-Fi AudioRecord unrecoverable read error: " + read);
+                        failSession(gen, BridgeError.AUDIO_INIT_FAILED, true);
+                    }
                     break;
                 }
 

@@ -45,6 +45,9 @@ public class DesktopCaptureRecoveryTest {
         testCallOwnsRouteCooldownLimitsGetModeIpcAndClearCooldownResumesImmediately();
         testSteadyStateFocusFastPathSkipsClockAndMuteRedundantReleases();
         testWifiDuplexThrottlesRoutingRetryDuringVoipAndRecoversImmediatelyAfterWait();
+        testWifiReopenExhaustedReportsAudioInitFailedForWifiMicAndWifiDuplex();
+        testWifiUnrecoverableReadErrorReportsAudioInitFailed();
+        testWifiStopAndModeSwitchDuringRecoveryOrReadErrorStaySilent();
         System.out.println("DesktopCaptureRecoveryTest: ALL TESTS PASSED");
     }
 
@@ -846,5 +849,383 @@ public class DesktopCaptureRecoveryTest {
         }
         TestSupport.assertTrue("Focus must be released on teardown", am.activeRequest == null);
         System.out.println("PASS testWifiDuplexThrottlesRoutingRetryDuringVoipAndRecoversImmediatelyAfterWait");
+    }
+
+    private static final class ErrorTrackingCallback extends ServiceTestSupport.BridgeCallbackAdapter {
+        final CountDownLatch errorLatch = new CountDownLatch(1);
+        final AtomicInteger errorCalls = new AtomicInteger(0);
+        final AtomicInteger sessionStoppedCalls = new AtomicInteger(0);
+        final AtomicReference<BridgeError> lastError = new AtomicReference<>();
+        final AtomicBoolean lastRecoverable = new AtomicBoolean(false);
+
+        @Override
+        public void onBridgeError(BridgeError error, boolean recoverable) {
+            lastError.set(error);
+            lastRecoverable.set(recoverable);
+            errorCalls.incrementAndGet();
+            errorLatch.countDown();
+        }
+
+        @Override
+        public void onSessionStopped(Mode stoppedMode) {
+            sessionStoppedCalls.incrementAndGet();
+        }
+    }
+
+    private static void verifyWifiReopenExhaustedReportsFailure(Mode mode) throws Exception {
+        CountDownLatch wifiReady = new CountDownLatch(1);
+        AtomicInteger createCalls = new AtomicInteger(0);
+        AudioManager am = new AudioManager();
+        am.mode = AudioManager.MODE_NORMAL;
+
+        AudioRecord broken = new AudioRecord(MediaRecorder.AudioSource.MIC, AudioRecord.STATE_INITIALIZED) {
+            @Override
+            public int read(short[] pcm, int offset, int count) {
+                return AudioRecord.ERROR_DEAD_OBJECT;
+            }
+        };
+
+        AudioBridgeService svc = new AudioBridgeService() {
+            @Override
+            DatagramSocket createUdpBoundSocket(int port, boolean broadcast, int timeoutMs, int gen) throws IOException {
+                DatagramSocket s = new DatagramSocket(0);
+                s.setSoTimeout(timeoutMs);
+                if (port == Protocol.UDP_DISCOVERY_PORT) {
+                    wifiReady.countDown();
+                }
+                return s;
+            }
+
+            @Override
+            AudioRecord createWifiAudioRecord(int sampleRate, int frameBytes, int gen) {
+                return createCalls.getAndIncrement() == 0 ? broken : null;
+            }
+        };
+        TestSupport.setField(svc, "audioManager", am);
+        ServiceTestSupport.wireWakeLock(svc);
+        ServiceTestSupport.wireWifiLock(svc);
+        svc.wifiIdleTimeoutMs = 60_000L;
+        svc.wifiIdlePollMs = 15L;
+        svc.wifiDiscoverySocketTimeoutMs = 20;
+        svc.wifiPeerTimeoutMs = 60_000L;
+
+        ErrorTrackingCallback cb = new ErrorTrackingCallback();
+        svc.setCallback(cb);
+
+        byte[] psk = WifiCrypto.randomBytes(Protocol.WIFI_CRYPTO_KEY_LEN);
+        byte[] wn = WifiCrypto.generateHandshakeNonce();
+        byte[] pn = WifiCrypto.generateHandshakeNonce();
+        WifiCrypto.Session watchSession = new WifiCrypto.Session(psk, wn, pn);
+
+        try (DatagramSocket pcUplinkReceiver = new DatagramSocket(0, InetAddress.getLoopbackAddress())) {
+            svc.startMode(mode);
+            TestSupport.assertTrue(mode + " must initialize sockets before peer injection",
+                    wifiReady.await(3, TimeUnit.SECONDS));
+            int gen = ((AtomicInteger) TestSupport.getField(svc, "sessionGen")).get();
+
+            TestSupport.setField(svc, "wifiCryptoSession", watchSession);
+            svc.onWifiPeerSeen(InetAddress.getLoopbackAddress(), pcUplinkReceiver.getLocalPort(), gen);
+
+            TestSupport.assertTrue(mode + " reopen exhaustion must dispatch onBridgeError",
+                    cb.errorLatch.await(5, TimeUnit.SECONDS));
+            TestSupport.waitUntil(() -> am.activeRequest == null && broken.released.get(), 2000,
+                    mode + " finally block must release audio focus and broken recorder");
+
+            TestSupport.assertEquals(mode + " error callback count", 1, cb.errorCalls.get());
+            TestSupport.assertEquals(mode + " error code", BridgeError.AUDIO_INIT_FAILED, cb.lastError.get());
+            TestSupport.assertEquals(mode + " error recoverable flag", true, cb.lastRecoverable.get());
+            TestSupport.assertEquals(mode + " must not emit onSessionStopped after failSession",
+                    0, cb.sessionStoppedCalls.get());
+            TestSupport.assertEquals(mode + " lastFailedMode", mode, svc.getLastFailedMode());
+            TestSupport.assertEquals(mode + " totalBridgeErrorCount", 1,
+                    ((AtomicInteger) TestSupport.getField(svc, "totalBridgeErrorCount")).get());
+            TestSupport.assertEquals(mode + " activeError", BridgeError.AUDIO_INIT_FAILED, svc.getActiveError());
+            TestSupport.assertEquals(mode + " activeErrorRecoverable", true, svc.isActiveErrorRecoverable());
+            TestSupport.assertEquals(mode + " running must be false", false,
+                    ((AtomicBoolean) TestSupport.getField(svc, "running")).get());
+            TestSupport.assertEquals(mode + " currentMode must be NONE", Mode.NONE, svc.getCurrentMode());
+            TestSupport.assertTrue(mode + " audio focus must be released", am.activeRequest == null);
+            TestSupport.assertTrue(mode + " reopenDesktopRecorder must attempt initial + 3 retries",
+                    createCalls.get() == 4);
+        } finally {
+            svc.onDestroy();
+            ((ExecutorService) TestSupport.getField(svc, "controlExecutor"))
+                    .awaitTermination(5, TimeUnit.SECONDS);
+        }
+    }
+
+    private static void testWifiReopenExhaustedReportsAudioInitFailedForWifiMicAndWifiDuplex() throws Exception {
+        verifyWifiReopenExhaustedReportsFailure(Mode.WIFI_MIC);
+        verifyWifiReopenExhaustedReportsFailure(Mode.WIFI);
+        System.out.println("PASS testWifiReopenExhaustedReportsAudioInitFailedForWifiMicAndWifiDuplex");
+    }
+
+    private static void verifyWifiUnrecoverableReadFailure(
+            String label, int readErrorCode, int expectedCreateCalls) throws Exception {
+        CountDownLatch wifiReady = new CountDownLatch(1);
+        AtomicInteger createCalls = new AtomicInteger(0);
+        AtomicReference<AudioRecord> lastRecorderRef = new AtomicReference<>();
+        AudioManager am = new AudioManager();
+        am.mode = AudioManager.MODE_NORMAL;
+
+        AudioBridgeService svc = new AudioBridgeService() {
+            @Override
+            DatagramSocket createUdpBoundSocket(int port, boolean broadcast, int timeoutMs, int gen) throws IOException {
+                DatagramSocket s = new DatagramSocket(0);
+                s.setSoTimeout(timeoutMs);
+                if (port == Protocol.UDP_DISCOVERY_PORT) {
+                    wifiReady.countDown();
+                }
+                return s;
+            }
+
+            @Override
+            AudioRecord createWifiAudioRecord(int sampleRate, int frameBytes, int gen) {
+                createCalls.incrementAndGet();
+                AudioRecord rec = new AudioRecord(MediaRecorder.AudioSource.MIC, AudioRecord.STATE_INITIALIZED) {
+                    @Override
+                    public int read(short[] pcm, int offset, int count) {
+                        return readErrorCode;
+                    }
+                };
+                lastRecorderRef.set(rec);
+                return rec;
+            }
+        };
+        TestSupport.setField(svc, "audioManager", am);
+        ServiceTestSupport.wireWakeLock(svc);
+        ServiceTestSupport.wireWifiLock(svc);
+        svc.wifiIdleTimeoutMs = 60_000L;
+        svc.wifiIdlePollMs = 15L;
+        svc.wifiDiscoverySocketTimeoutMs = 20;
+        svc.wifiPeerTimeoutMs = 60_000L;
+
+        ErrorTrackingCallback cb = new ErrorTrackingCallback();
+        svc.setCallback(cb);
+
+        byte[] psk = WifiCrypto.randomBytes(Protocol.WIFI_CRYPTO_KEY_LEN);
+        byte[] wn = WifiCrypto.generateHandshakeNonce();
+        byte[] pn = WifiCrypto.generateHandshakeNonce();
+        WifiCrypto.Session watchSession = new WifiCrypto.Session(psk, wn, pn);
+
+        try (DatagramSocket pcUplinkReceiver = new DatagramSocket(0, InetAddress.getLoopbackAddress())) {
+            svc.startMode(Mode.WIFI_MIC);
+            TestSupport.assertTrue(label + ": Mode.WIFI_MIC must initialize sockets",
+                    wifiReady.await(3, TimeUnit.SECONDS));
+            int gen = ((AtomicInteger) TestSupport.getField(svc, "sessionGen")).get();
+
+            TestSupport.setField(svc, "wifiCryptoSession", watchSession);
+            svc.onWifiPeerSeen(InetAddress.getLoopbackAddress(), pcUplinkReceiver.getLocalPort(), gen);
+
+            TestSupport.assertTrue(label + ": unrecoverable read error must dispatch onBridgeError",
+                    cb.errorLatch.await(5, TimeUnit.SECONDS));
+            TestSupport.waitUntil(
+                    () -> am.activeRequest == null
+                            && lastRecorderRef.get() != null
+                            && lastRecorderRef.get().released.get(),
+                    2000,
+                    label + ": finally block must release audio focus and active recorder");
+
+            TestSupport.assertEquals(label + ": error callback count", 1, cb.errorCalls.get());
+            TestSupport.assertEquals(label + ": error code", BridgeError.AUDIO_INIT_FAILED, cb.lastError.get());
+            TestSupport.assertEquals(label + ": recoverable flag", true, cb.lastRecoverable.get());
+            TestSupport.assertEquals(label + ": must not emit onSessionStopped", 0, cb.sessionStoppedCalls.get());
+            TestSupport.assertEquals(label + ": lastFailedMode", Mode.WIFI_MIC, svc.getLastFailedMode());
+            TestSupport.assertEquals(label + ": totalBridgeErrorCount", 1,
+                    ((AtomicInteger) TestSupport.getField(svc, "totalBridgeErrorCount")).get());
+            TestSupport.assertEquals(label + ": activeError", BridgeError.AUDIO_INIT_FAILED, svc.getActiveError());
+            TestSupport.assertEquals(label + ": activeErrorRecoverable", true, svc.isActiveErrorRecoverable());
+            TestSupport.assertEquals(label + ": running must be false", false,
+                    ((AtomicBoolean) TestSupport.getField(svc, "running")).get());
+            TestSupport.assertEquals(label + ": currentMode must be NONE", Mode.NONE, svc.getCurrentMode());
+            TestSupport.assertEquals(label + ": createWifiAudioRecord call count",
+                    expectedCreateCalls, createCalls.get());
+        } finally {
+            svc.onDestroy();
+            ((ExecutorService) TestSupport.getField(svc, "controlExecutor"))
+                    .awaitTermination(5, TimeUnit.SECONDS);
+        }
+    }
+
+    private static void testWifiUnrecoverableReadErrorReportsAudioInitFailed() throws Exception {
+        // ERROR_BAD_VALUE never retries needsReopen -> single recorder creation then failSession
+        verifyWifiUnrecoverableReadFailure("ERROR_BAD_VALUE", AudioRecord.ERROR_BAD_VALUE, 1);
+        // 4 consecutive ERROR_DEAD_OBJECT: 3 reopens succeed (4 total creates), 4th read exhausts needsReopen -> failSession
+        verifyWifiUnrecoverableReadFailure("FOUR_CONSECUTIVE_READ_ERRORS", AudioRecord.ERROR_DEAD_OBJECT, 4);
+        System.out.println("PASS testWifiUnrecoverableReadErrorReportsAudioInitFailed");
+    }
+
+    private static void testWifiStopAndModeSwitchDuringRecoveryOrReadErrorStaySilent() throws Exception {
+        // Case 1: stopBridge() while reopenDesktopRecorder is in progress -> returns null with inactive gen -> silent
+        {
+            CountDownLatch wifiReady = new CountDownLatch(1);
+            CountDownLatch reopenEntered = new CountDownLatch(1);
+            CountDownLatch allowReopenReturn = new CountDownLatch(1);
+            AtomicInteger createCalls = new AtomicInteger(0);
+            AudioManager am = new AudioManager();
+
+            AudioRecord broken = new AudioRecord(MediaRecorder.AudioSource.MIC, AudioRecord.STATE_INITIALIZED) {
+                @Override
+                public int read(short[] pcm, int offset, int count) {
+                    return AudioRecord.ERROR_DEAD_OBJECT;
+                }
+            };
+
+            AudioBridgeService svc = new AudioBridgeService() {
+                @Override
+                DatagramSocket createUdpBoundSocket(int port, boolean broadcast, int timeoutMs, int gen)
+                        throws IOException {
+                    DatagramSocket s = new DatagramSocket(0);
+                    s.setSoTimeout(timeoutMs);
+                    if (port == Protocol.UDP_DISCOVERY_PORT) {
+                        wifiReady.countDown();
+                    }
+                    return s;
+                }
+
+                @Override
+                AudioRecord createWifiAudioRecord(int sampleRate, int frameBytes, int gen) {
+                    int n = createCalls.getAndIncrement();
+                    if (n == 0) {
+                        return broken;
+                    }
+                    reopenEntered.countDown();
+                    try {
+                        allowReopenReturn.await(3, TimeUnit.SECONDS);
+                    } catch (InterruptedException ignored) {}
+                    return null;
+                }
+            };
+            TestSupport.setField(svc, "audioManager", am);
+            ServiceTestSupport.wireWakeLock(svc);
+            ServiceTestSupport.wireWifiLock(svc);
+            svc.wifiIdleTimeoutMs = 60_000L;
+            svc.wifiIdlePollMs = 15L;
+            svc.wifiDiscoverySocketTimeoutMs = 20;
+            svc.wifiPeerTimeoutMs = 60_000L;
+
+            ErrorTrackingCallback cb = new ErrorTrackingCallback();
+            svc.setCallback(cb);
+
+            byte[] psk = WifiCrypto.randomBytes(Protocol.WIFI_CRYPTO_KEY_LEN);
+            byte[] wn = WifiCrypto.generateHandshakeNonce();
+            byte[] pn = WifiCrypto.generateHandshakeNonce();
+            WifiCrypto.Session watchSession = new WifiCrypto.Session(psk, wn, pn);
+
+            try (DatagramSocket pcUplinkReceiver = new DatagramSocket(0, InetAddress.getLoopbackAddress())) {
+                svc.startMode(Mode.WIFI_MIC);
+                TestSupport.assertTrue("Stop-race case must initialize sockets",
+                        wifiReady.await(3, TimeUnit.SECONDS));
+                int gen = ((AtomicInteger) TestSupport.getField(svc, "sessionGen")).get();
+
+                TestSupport.setField(svc, "wifiCryptoSession", watchSession);
+                svc.onWifiPeerSeen(InetAddress.getLoopbackAddress(), pcUplinkReceiver.getLocalPort(), gen);
+
+                TestSupport.assertTrue("Must enter reopenDesktopRecorder before stopBridge",
+                        reopenEntered.await(3, TimeUnit.SECONDS));
+                Thread wifiWorker = (Thread) TestSupport.getField(svc, "workerThread");
+                svc.stopBridge();
+                allowReopenReturn.countDown();
+                if (wifiWorker != null) {
+                    wifiWorker.join(3000);
+                }
+
+                TestSupport.assertEquals("User stop during reopen must not trigger onBridgeError",
+                        0, cb.errorCalls.get());
+                TestSupport.assertEquals("User stop during reopen must not increment totalBridgeErrorCount",
+                        0, ((AtomicInteger) TestSupport.getField(svc, "totalBridgeErrorCount")).get());
+                TestSupport.assertTrue("User stop during reopen must leave activeError null",
+                        svc.getActiveError() == null);
+            } finally {
+                svc.onDestroy();
+                ((ExecutorService) TestSupport.getField(svc, "controlExecutor"))
+                        .awaitTermination(5, TimeUnit.SECONDS);
+            }
+        }
+
+        // Case 2: mode switch to Mode.USB while read() returns ERROR_BAD_VALUE -> inactive gen -> silent
+        {
+            CountDownLatch wifiReady = new CountDownLatch(1);
+            CountDownLatch readEntered = new CountDownLatch(1);
+            CountDownLatch allowReadReturn = new CountDownLatch(1);
+            AudioManager am = new AudioManager();
+
+            AudioRecord racingRead = new AudioRecord(MediaRecorder.AudioSource.MIC, AudioRecord.STATE_INITIALIZED) {
+                @Override
+                public int read(short[] pcm, int offset, int count) {
+                    readEntered.countDown();
+                    try {
+                        allowReadReturn.await(3, TimeUnit.SECONDS);
+                    } catch (InterruptedException ignored) {}
+                    return AudioRecord.ERROR_BAD_VALUE;
+                }
+            };
+
+            AudioBridgeService svc = new AudioBridgeService() {
+                @Override
+                DatagramSocket createUdpBoundSocket(int port, boolean broadcast, int timeoutMs, int gen)
+                        throws IOException {
+                    DatagramSocket s = new DatagramSocket(0);
+                    s.setSoTimeout(timeoutMs);
+                    if (port == Protocol.UDP_DISCOVERY_PORT) {
+                        wifiReady.countDown();
+                    }
+                    return s;
+                }
+
+                @Override
+                AudioRecord createWifiAudioRecord(int sampleRate, int frameBytes, int gen) {
+                    return racingRead;
+                }
+            };
+            TestSupport.setField(svc, "audioManager", am);
+            ServiceTestSupport.wireWakeLock(svc);
+            ServiceTestSupport.wireWifiLock(svc);
+            svc.wifiIdleTimeoutMs = 60_000L;
+            svc.wifiIdlePollMs = 15L;
+            svc.wifiDiscoverySocketTimeoutMs = 20;
+            svc.wifiPeerTimeoutMs = 60_000L;
+
+            ErrorTrackingCallback cb = new ErrorTrackingCallback();
+            svc.setCallback(cb);
+
+            byte[] psk = WifiCrypto.randomBytes(Protocol.WIFI_CRYPTO_KEY_LEN);
+            byte[] wn = WifiCrypto.generateHandshakeNonce();
+            byte[] pn = WifiCrypto.generateHandshakeNonce();
+            WifiCrypto.Session watchSession = new WifiCrypto.Session(psk, wn, pn);
+
+            try (DatagramSocket pcUplinkReceiver = new DatagramSocket(0, InetAddress.getLoopbackAddress())) {
+                svc.startMode(Mode.WIFI);
+                TestSupport.assertTrue("Mode-switch race case must initialize sockets",
+                        wifiReady.await(3, TimeUnit.SECONDS));
+                int gen = ((AtomicInteger) TestSupport.getField(svc, "sessionGen")).get();
+
+                TestSupport.setField(svc, "wifiCryptoSession", watchSession);
+                svc.onWifiPeerSeen(InetAddress.getLoopbackAddress(), pcUplinkReceiver.getLocalPort(), gen);
+
+                TestSupport.assertTrue("Must enter read() before mode switch",
+                        readEntered.await(3, TimeUnit.SECONDS));
+                Thread wifiWorker = (Thread) TestSupport.getField(svc, "workerThread");
+                svc.startMode(Mode.USB);
+                allowReadReturn.countDown();
+                if (wifiWorker != null) {
+                    wifiWorker.join(3000);
+                }
+                TestSupport.waitUntil(() -> svc.getCurrentMode() == Mode.USB, 2000,
+                        "Service must transition cleanly to Mode.USB");
+
+                TestSupport.assertEquals("Mode switch during read error must not trigger onBridgeError",
+                        0, cb.errorCalls.get());
+                TestSupport.assertEquals("Mode switch during read error must not increment totalBridgeErrorCount",
+                        0, ((AtomicInteger) TestSupport.getField(svc, "totalBridgeErrorCount")).get());
+                TestSupport.assertTrue("Mode switch during read error must leave activeError null",
+                        svc.getActiveError() == null);
+            } finally {
+                svc.onDestroy();
+                ((ExecutorService) TestSupport.getField(svc, "controlExecutor"))
+                        .awaitTermination(5, TimeUnit.SECONDS);
+            }
+        }
+        System.out.println("PASS testWifiStopAndModeSwitchDuringRecoveryOrReadErrorStaySilent");
     }
 }
