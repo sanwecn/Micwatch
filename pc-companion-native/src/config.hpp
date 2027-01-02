@@ -215,6 +215,14 @@ inline bool equalsInsensitive(const std::wstring& a, const std::wstring& b) {
     return true;
 }
 
+inline bool startsWithInsensitive(const std::wstring& s, std::wstring_view prefix) {
+    if (s.size() < prefix.size()) return false;
+    for (size_t i = 0; i < prefix.size(); ++i) {
+        if (std::towlower(s[i]) != std::towlower(prefix[i])) return false;
+    }
+    return true;
+}
+
 inline int gainToSliderPos(float gain, float minGain, float maxGain, int minSlider, int maxSlider) {
     float clamped = std::clamp(gain, minGain, maxGain);
     return std::clamp(static_cast<int>(std::lround(clamped * 10.0f)), minSlider, maxSlider);
@@ -347,15 +355,19 @@ inline const wchar_t* appLanguageToString(AppLanguage lang) {
     return L"auto";
 }
 
+// Authoritative language-preference parsing contract (referenced by
+// scripts/watch_completion.py). Exact aliases, numeric codes, and
+// case-insensitive regional prefixes (en-/en_, zh-/zh_) are normalized here;
+// unknown values fall back to AppLanguage::Auto.
 inline AppLanguage parseAppLanguage(const std::wstring& raw) {
     std::wstring s = detail::trimWhitespace(raw);
     if (detail::equalsInsensitive(s, L"auto") || s == L"0") return AppLanguage::Auto;
-    if (detail::equalsInsensitive(s, L"en") || detail::equalsInsensitive(s, L"en-us") ||
-        detail::equalsInsensitive(s, L"en_us") || detail::equalsInsensitive(s, L"english") || s == L"1") {
+    if (detail::equalsInsensitive(s, L"en") || detail::equalsInsensitive(s, L"english") || s == L"1" ||
+        detail::startsWithInsensitive(s, L"en-") || detail::startsWithInsensitive(s, L"en_")) {
         return AppLanguage::English;
     }
-    if (detail::equalsInsensitive(s, L"zh") || detail::equalsInsensitive(s, L"zh-cn") ||
-        detail::equalsInsensitive(s, L"zh_cn") || detail::equalsInsensitive(s, L"chinese") || s == L"2") {
+    if (detail::equalsInsensitive(s, L"zh") || detail::equalsInsensitive(s, L"chinese") || s == L"2" ||
+        detail::startsWithInsensitive(s, L"zh-") || detail::startsWithInsensitive(s, L"zh_")) {
         return AppLanguage::Chinese;
     }
     return AppLanguage::Auto;
@@ -1103,6 +1115,10 @@ inline std::wstring serializeAppConfigIni(const AppConfig& cfg) {
     return out;
 }
 
+// Authoritative config.ini parsing contract (referenced by
+// scripts/watch_completion.py and scripts/push-telemetry-to-stitch.mjs):
+// strip leading U+FEFF, skip ';'/'#' comments, restrict keys to the
+// case-insensitive [Settings] section, and let later duplicate keys win.
 inline AppConfig parseAppConfigIni(const std::wstring& content) {
     AppConfig cfg;
     size_t pos = 0;
@@ -1274,7 +1290,10 @@ inline std::wstring decodeIniBytesToWide(const char* data, size_t size) {
         if (textSize == 0) return L"";
     }
 
-    // Strict UTF-8 first, then CP_ACP fallback for legacy ANSI INI files.
+    // Strict UTF-8 first, then CP_ACP fallback for legacy ANSI INI files on Windows.
+    // Note: cross-platform helper scripts (scripts/watch_completion.py and
+    // scripts/push-telemetry-to-stitch.mjs) intentionally fall back to latin-1 on
+    // invalid UTF-8 bytes so they remain zero-dependency across OSes.
     std::wstring utf8Decoded = multiByteToWide(CP_UTF8, MB_ERR_INVALID_CHARS, text, textSize);
     if (!utf8Decoded.empty()) {
         return utf8Decoded;

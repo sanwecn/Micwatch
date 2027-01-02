@@ -2,11 +2,10 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-SERVICE_OUT_DIR="$SCRIPT_DIR/build/test-classes-service"
-UI_OUT_DIR="$SCRIPT_DIR/build/test-classes-ui"
+OUT_DIR="$SCRIPT_DIR/build/test-classes"
 
-rm -rf "$SERVICE_OUT_DIR" "$UI_OUT_DIR"
-mkdir -p "$SERVICE_OUT_DIR" "$UI_OUT_DIR"
+rm -rf "$OUT_DIR"
+mkdir -p "$OUT_DIR"
 
 JAVAC_XLINT="-Xlint:all,-options"
 JAVAC_LINT_HELP="$(javac --help-lint 2>&1 || true)"
@@ -89,7 +88,7 @@ while IFS= read -r file; do
     [[ -n "$file" ]] && DISCOVERED_TEST_FILES+=("${file#"$TEST_DIR/"}")
 done < <(
     find "$TEST_DIR" \
-        \( -path "$TEST_DIR/stubs" -o -path "$TEST_DIR/stubs_ui" \) -prune \
+        -path "$TEST_DIR/stubs" -prune \
         -o -type f -name '*Test.java' -print \
         | LC_ALL=C sort
 )
@@ -146,65 +145,34 @@ if [[ "${#UNREGISTERED_TESTS[@]}" -gt 0 || "${#DUPLICATE_TESTS[@]}" -gt 0 || "${
     exit 1
 fi
 
-TOTAL_SUITES=$(( ${#SERVICE_TESTS[@]} + ${#UI_TESTS[@]} ))
-TOTAL_STEPS=$(( TOTAL_SUITES + 2 ))
+ALL_TESTS=("${SERVICE_TESTS[@]}" "${UI_TESTS[@]}")
+TOTAL_SUITES=${#ALL_TESTS[@]}
+TOTAL_STEPS=$(( TOTAL_SUITES + 1 ))
 
-run_test_phase() {
-    local stub_dir="$1"
-    local out_dir="$2"
-    local phase_label="$3"
-    local src_count="$4"
-    shift 4
+JAVA_FILES=()
+while IFS= read -r file; do
+    [[ -n "$file" ]] && JAVA_FILES+=("$file")
+done < <(find "$SCRIPT_DIR/test/stubs" -type f -name '*.java' | LC_ALL=C sort)
 
-    local src_files=("${@:1:$src_count}")
-    shift "$src_count"
-    local test_names=("$@")
+while IFS= read -r file; do
+    [[ -n "$file" ]] && JAVA_FILES+=("$file")
+done < <(printf '%s\n' "${SERVICE_SRC_FILES[@]}" "${UI_SRC_FILES[@]}" | awk '!seen[$0]++')
 
-    local java_files=()
-    local file
-    while IFS= read -r file; do
-        java_files+=("$file")
-    done < <(find "$stub_dir" -type f -name '*.java' | sort)
+JAVA_FILES+=("$SCRIPT_DIR/test/com/nomi/watchmic/TestSupport.java")
 
-    java_files+=(
-        "${src_files[@]}"
-        "$SCRIPT_DIR/test/com/nomi/watchmic/TestSupport.java"
-    )
-
-    local test_name
-    for test_name in "${test_names[@]}"; do
-        java_files+=("$SCRIPT_DIR/test/com/nomi/watchmic/${test_name}.java")
-    done
-
-    echo "[${STEP}/${TOTAL_STEPS}] Compiling ${phase_label} (JDK --release 8)..."
-    javac "${JAVAC_FLAGS[@]}" -d "$out_dir" "${java_files[@]}"
-    STEP=$((STEP + 1))
-
-    for test_name in "${test_names[@]}"; do
-        echo "[${STEP}/${TOTAL_STEPS}] Running ${test_name}..."
-        java -cp "$out_dir" "com.nomi.watchmic.${test_name}"
-        STEP=$((STEP + 1))
-    done
-}
+for test_name in "${ALL_TESTS[@]}"; do
+    JAVA_FILES+=("$SCRIPT_DIR/test/com/nomi/watchmic/${test_name}.java")
+done
 
 STEP=1
+echo "[${STEP}/${TOTAL_STEPS}] Compiling watch-app JVM tests (JDK --release 8)..."
+javac "${JAVAC_FLAGS[@]}" -d "$OUT_DIR" "${JAVA_FILES[@]}"
+STEP=$((STEP + 1))
 
-# ==================== PHASE 1: Service & Policy JVM Tests ====================
-run_test_phase \
-    "$SCRIPT_DIR/test/stubs" \
-    "$SERVICE_OUT_DIR" \
-    "watch-app service & policy JVM tests" \
-    "${#SERVICE_SRC_FILES[@]}" \
-    "${SERVICE_SRC_FILES[@]}" \
-    "${SERVICE_TESTS[@]}"
-
-# ==================== PHASE 2: UI, Renderer & Geometry JVM Tests ====================
-run_test_phase \
-    "$SCRIPT_DIR/test/stubs_ui" \
-    "$UI_OUT_DIR" \
-    "watch-app UI & geometry JVM tests" \
-    "${#UI_SRC_FILES[@]}" \
-    "${UI_SRC_FILES[@]}" \
-    "${UI_TESTS[@]}"
+for test_name in "${ALL_TESTS[@]}"; do
+    echo "[${STEP}/${TOTAL_STEPS}] Running ${test_name}..."
+    java -cp "$OUT_DIR" "com.nomi.watchmic.${test_name}"
+    STEP=$((STEP + 1))
+done
 
 echo "ALL ${TOTAL_SUITES} WATCH-APP JVM TEST SUITES PASSED!"

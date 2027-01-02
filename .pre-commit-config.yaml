@@ -50,3 +50,9 @@ repos:
         language: system
         types: [shell]
         files: ^.*\.sh$
+
+      - id: powershell-lint
+        name: PowerShell AST & PSScriptAnalyzer (repository PowerShell scripts)
+        entry: pwsh -NoLogo -NoProfile -NonInteractive -File scripts/lint-powershell.ps1
+        language: system
+        files: ^.*\.ps1$

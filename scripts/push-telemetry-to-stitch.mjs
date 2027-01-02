@@ -258,20 +258,61 @@ function locateStitchJs(options = {}) {
   return null;
 }
 
+// Authoritative config.ini decoding and [Settings] section contract is defined
+// in pc-companion-native/src/config.hpp. Cross-platform scripts fall back to
+// latin-1 on invalid UTF-8 bytes (whereas Windows native uses CP_ACP) so they
+// remain zero-dependency across platforms.
+function decodeIniBytes(buf) {
+  if (!buf || buf.length === 0) return '';
+  if (buf.length >= 2 && buf[0] === 0xff && buf[1] === 0xfe) {
+    return buf.subarray(2).toString('utf16le');
+  }
+  let slice = buf;
+  if (buf.length >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf) {
+    slice = buf.subarray(3);
+    if (slice.length === 0) return '';
+  }
+  try {
+    return new TextDecoder('utf-8', { fatal: true }).decode(slice);
+  } catch {
+    return slice.toString('latin1');
+  }
+}
+
 function readIniKey(iniPath, keyName) {
   if (!fs.existsSync(iniPath)) return '';
-  const text = fs.readFileSync(iniPath, 'utf8');
+  let buf;
+  try {
+    buf = fs.readFileSync(iniPath);
+  } catch {
+    return '';
+  }
+  let text = decodeIniBytes(buf);
+  if (text.startsWith('\ufeff')) {
+    text = text.slice(1);
+  }
   const needle = keyName.toLowerCase();
+  let inSettings = false;
+  let found = '';
   for (const rawLine of text.split(/\r?\n/)) {
-    const line = rawLine.trim();
-    if (!line || line.startsWith(';') || line.startsWith('#') || line.startsWith('[')) continue;
+    const line = rawLine.replace(/^\ufeff/, '').trim();
+    if (!line || line.startsWith(';') || line.startsWith('#')) continue;
+    if (line.startsWith('[')) {
+      const close = line.indexOf(']');
+      if (close !== -1) {
+        const section = line.slice(1, close).trim().toLowerCase();
+        inSettings = section === 'settings';
+      }
+      continue;
+    }
+    if (!inSettings) continue;
     const eq = line.indexOf('=');
     if (eq < 0) continue;
     if (line.slice(0, eq).trim().toLowerCase() === needle) {
-      return line.slice(eq + 1).trim();
+      found = line.slice(eq + 1).trim();
     }
   }
-  return '';
+  return found;
 }
 
 function parseDiagnosticsErrorCounts(text) {
@@ -485,6 +526,7 @@ export {
   main,
   parseArgs,
   parseDiagnosticsErrorCounts,
+  readIniKey,
   resolveWorkspaceId,
   runStitch,
   validateIdentifier,
