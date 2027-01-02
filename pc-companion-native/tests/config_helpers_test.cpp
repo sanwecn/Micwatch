@@ -759,8 +759,12 @@ void testWin32SaveAndLoadAppConfig() {
     assert(loaded.trayNoticeShown == cfg.trayNoticeShown);
     assert(loaded.flashOnDisconnect == cfg.flashOnDisconnect);
 
-    // UTF-16LE BOM legacy INI load
-    std::wstring utf16Text = L"[Settings]\r\nmode=usb\r\nmic_gain=3.0\r\n";
+    // UTF-16LE BOM legacy INI load (including multi-section, duplicate keys, and regional language tag)
+    std::wstring utf16Text = L"[Other]\r\nmode=bt\r\nlanguage=en-GB\r\ntelemetry_context_id=wrong_ctx\r\n"
+                             L"[sEtTiNgS]\r\n; comment\r\n# hash comment\r\n"
+                             L"mode=usb\r\nmic_gain=3.0\r\nlanguage=zh-CN\r\nlanguage=zh-TW\r\n"
+                             L"telemetry_context_id=first_ctx\r\ntelemetry_context_id=second_ctx\r\n"
+                             L"[Trailing]\r\nlanguage=en-US\r\ntelemetry_context_id=trailing_ctx\r\n";
     HANDLE hFile =
         CreateFileW(iniPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     assert(hFile != INVALID_HANDLE_VALUE);
@@ -774,6 +778,8 @@ void testWin32SaveAndLoadAppConfig() {
     nomi::AppConfig utf16Loaded = nomi::loadAppConfig(iniPath);
     assert(utf16Loaded.mode == nomi::ModePref::Usb);
     assert(std::fabs(utf16Loaded.micGain - 3.0f) < 0.001f);
+    assert(utf16Loaded.language == nomi::AppLanguage::Chinese);
+    assert(utf16Loaded.telemetryContextId == L"second_ctx");
 
     // UTF-8 BOM load
     const std::string utf8BomText = "\xEF\xBB\xBF[Settings]\r\nmode=wifi\r\nnoise_gate=1\r\n";
@@ -1129,6 +1135,67 @@ void testHotkeyUiStatusStateMachine() {
     std::printf("[PASS] hotkeyUiStatusStateMachine\n");
 }
 
+void testLanguageAndIniInteropContract() {
+    // Shared cross-language tag matrix (aligned with scripts/test_watch_completion.py)
+    assert(nomi::parseAppLanguage(L"zh-CN") == nomi::AppLanguage::Chinese);
+    assert(nomi::parseAppLanguage(L"zh-TW") == nomi::AppLanguage::Chinese);
+    assert(nomi::parseAppLanguage(L"zh_HK") == nomi::AppLanguage::Chinese);
+    assert(nomi::parseAppLanguage(L"  ZH-hant-tw ") == nomi::AppLanguage::Chinese);
+    assert(nomi::parseAppLanguage(L"zh") == nomi::AppLanguage::Chinese);
+    assert(nomi::parseAppLanguage(L"chinese") == nomi::AppLanguage::Chinese);
+    assert(nomi::parseAppLanguage(L"2") == nomi::AppLanguage::Chinese);
+
+    assert(nomi::parseAppLanguage(L"en-US") == nomi::AppLanguage::English);
+    assert(nomi::parseAppLanguage(L"en-GB") == nomi::AppLanguage::English);
+    assert(nomi::parseAppLanguage(L"en_AU") == nomi::AppLanguage::English);
+    assert(nomi::parseAppLanguage(L" EN_gb ") == nomi::AppLanguage::English);
+    assert(nomi::parseAppLanguage(L"en") == nomi::AppLanguage::English);
+    assert(nomi::parseAppLanguage(L"english") == nomi::AppLanguage::English);
+    assert(nomi::parseAppLanguage(L"1") == nomi::AppLanguage::English);
+
+    assert(nomi::parseAppLanguage(L"0") == nomi::AppLanguage::Auto);
+    assert(nomi::parseAppLanguage(L"auto") == nomi::AppLanguage::Auto);
+    assert(nomi::parseAppLanguage(L" AUTO ") == nomi::AppLanguage::Auto);
+    assert(nomi::parseAppLanguage(L"fr-FR") == nomi::AppLanguage::Auto);
+    assert(nomi::parseAppLanguage(L"jp") == nomi::AppLanguage::Auto);
+    assert(nomi::parseAppLanguage(L"invalid") == nomi::AppLanguage::Auto);
+    assert(nomi::parseAppLanguage(L"") == nomi::AppLanguage::Auto);
+    assert(nomi::parseAppLanguage(L"   ") == nomi::AppLanguage::Auto);
+
+    // Shared INI boundary matrix: leading BOM (U+FEFF), preceding [Other], mixed-case [sEtTiNgS],
+    // comments, duplicate keys (last value wins), and trailing [Trailing] section.
+    std::wstring ini;
+    ini.push_back(static_cast<wchar_t>(0xFEFF));
+    ini += L"[Other]\r\n"
+           L"language=en-GB\r\n"
+           L"telemetry_context_id=wrong_ctx\r\n"
+           L"; semicolon comment\r\n"
+           L"# hash comment\r\n"
+           L"  [sEtTiNgS]  \r\n"
+           L"; in-section comment\r\n"
+           L"# in-section hash comment\r\n"
+           L"language=en-US\r\n"
+           L"language=zh-TW\r\n"
+           L"telemetry_context_id=first_ctx\r\n"
+           L"telemetry_context_id=second_ctx\r\n"
+           L"[Trailing]\r\n"
+           L"language=en_AU\r\n"
+           L"telemetry_context_id=trailing_ctx\r\n";
+
+    nomi::AppConfig parsed = nomi::parseAppConfigIni(ini);
+    assert(parsed.language == nomi::AppLanguage::Chinese);
+    assert(parsed.telemetryContextId == L"second_ctx");
+
+    // Duplicate key overwriting with an English regional variant
+    const std::wstring enOverwriteIni = L"[Other]\nlanguage=zh_HK\n"
+                                        L"[Settings]\nlanguage=zh-CN\nlanguage=en-GB\n"
+                                        L"[Trailing]\nlanguage=zh-TW\n";
+    nomi::AppConfig enParsed = nomi::parseAppConfigIni(enOverwriteIni);
+    assert(enParsed.language == nomi::AppLanguage::English);
+
+    std::printf("[PASS] languageAndIniInteropContract\n");
+}
+
 } // namespace
 
 int main() {
@@ -1148,6 +1215,7 @@ int main() {
     testNoiseStrengthAndGateThresholdPersistence();
     testStitchIdentifierValidationAndIniPreservation();
     testWearOsCharacteristicsAndUsbTargetResolution();
+    testLanguageAndIniInteropContract();
 #ifdef _WIN32
     testWin32SaveAndLoadAppConfig();
 #endif
