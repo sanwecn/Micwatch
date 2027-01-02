@@ -60,7 +60,7 @@
 
 ### 手表提醒
 
-在电脑托盘的 **手表实验室 → 测试提醒** 可预览。推门哨兵、Codex、声学 EQ 校准结果和自定义消息共用同一套提醒。发送自定义消息无需开启推门哨兵。
+在电脑托盘的 **手表实验室 → 测试提醒** 可预览。推门哨兵、Codex / Antigravity、声学 EQ 校准结果和自定义消息共用同一套提醒。发送自定义消息无需开启推门哨兵。
 
 ```powershell
 .\scripts\watch-alert.ps1 "会议还有五分钟"
@@ -71,9 +71,19 @@
 
 如需自定义提醒音，请用 USB 底座连接手表并授权调试，在 **手表实验室 → 上传提醒音 (USB)** 选择文件。支持 MP3、M4A、AAC、WAV、OGG、FLAC，最大 20 MiB。声音使用手表的媒体音量，切换到无线连接后仍可播放。之前上传的推门提示音自动沿用。选择 **恢复默认提醒音 (USB)** 可移除自定义文件。未上传或播放失败时使用系统提示音。
 
-#### Codex 任务完成提醒（可选）
+#### Codex / Antigravity 任务完成提醒（可选）
 
-Windows 用户可以把 [watch_completion.py](scripts/watch_completion.py) 复制到自己的固定目录，例如 `C:\Micwatch\hooks`。将下面的 `Stop` 处理程序合并到用户目录下的 `.codex\hooks.json`，按实际安装位置替换 Python、脚本和电脑端 EXE 的绝对路径。保留已有钩子和 `config.toml` 中的 `notify`。
+[watch_completion.py](scripts/watch_completion.py) 原生支持 **Codex** 与 **Antigravity** 的 `Stop` 完成钩子。Windows 用户可将脚本复制到固定目录（例如 `C:\Micwatch\hooks`），用 `--print-config` 自动探测当前 Python、脚本与同目录/上级目录的 `NomiWatchMic.exe` 路径并生成可直接复制的 JSON 片段：
+
+```powershell
+# 生成 Codex 配置片段（合并到 %USERPROFILE%\.codex\hooks.json）
+python C:\Micwatch\hooks\watch_completion.py Codex C:\Micwatch\NomiWatchMic.exe --print-config
+
+# 生成 Antigravity 配置片段（合并到 Antigravity 钩子配置）
+python C:\Micwatch\hooks\watch_completion.py Antigravity C:\Micwatch\NomiWatchMic.exe --print-config
+```
+
+若省略 `NomiWatchMic.exe` 路径，`--print-config` 会自动探测脚本同目录或上级目录中的 `NomiWatchMic.exe`。生成的配置结构如下（保留已有钩子和 `config.toml` 中的 `notify`）：
 
 ```json
 {
@@ -89,7 +99,16 @@ Windows 用户可以把 [watch_completion.py](scripts/watch_completion.py) 复�
 }
 ```
 
-在 Codex 的 `/hooks` 中核对并信任这条命令。电脑端运行且手表已连接时，每轮正常结束会显示「Codex 任务完成」。脚本不转发对话内容，只在脚本目录保存最近一次成功发送的标识摘要，用于过滤重复事件。要停用提醒，在 `/hooks` 中禁用这一项即可。
+配置完成后，建议先运行自检校验路径、语言与文案，并在电脑端已运行时加 `--send-test` 验证写入电脑端管道（返回 0 仅说明写入电脑端管道成功，不能用来判断手表在线或已收到；异常时会向 stderr 打印具体原因并返回非零退出码）：
+
+```powershell
+python C:\Micwatch\hooks\watch_completion.py Codex C:\Micwatch\NomiWatchMic.exe --check
+python C:\Micwatch\hooks\watch_completion.py Codex C:\Micwatch\NomiWatchMic.exe --check --send-test
+```
+
+**双语文案与自定义提示**：默认按 `--lang <auto|zh|en>` → 环境变量 `MICWATCH_HOOK_LANG` → 电脑端 `%APPDATA%\NomiWatchMic\config.ini` 的 `language` 设置 → 系统语言自动选择中文（`Codex 任务完成` / `Antigravity 任务完成`）或英文（`Codex task complete` / `Antigravity task complete`）；也可在命令行追加 `--lang en` / `--lang zh` 或 `--message "Build done"` 覆盖默认文案（若自定义消息以 `-` 开头请写作 `--message=--ready`；配合 `--print-config` 会一并写入生成命令）。
+
+在 Codex 的 `/hooks`（或 Antigravity 钩子管理）中核对并信任这条命令即可生效。脚本会读取并解析 stdin 传入的完整钩子事件以判断是否完成，但不会转发对话正文，只在脚本目录保存最近一次成功写入管道的标识摘要用于防重；正常钩子模式下发生异常会静默返回 `{}`，不会阻塞宿主会话。要停用提醒，在对应钩子管理界面禁用这一项即可。
 
 ### 气压计推门哨兵
 
