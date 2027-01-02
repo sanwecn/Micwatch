@@ -45,7 +45,7 @@
 
 前往 **[GitHub 最新发布页](https://github.com/sanwecn/Micwatch/releases/latest)** 直接下载预编译双端安装包（含 `SHA256SUMS.txt` 校验），或按文末说明一键从源码编译：
 
-> **[v1.8.2 更新日志](docs/releases/v1.8.2.md)**　请同步更新手表 APK 和 Windows EXE，以使用统一的全屏提醒、三套云朵动效和新版 Wi-Fi 配对流程。房间 EQ 校准需要 USB 连接。
+> **[v1.8.3 更新日志](docs/releases/v1.8.3.md)**　改进 Wi-Fi 快速重连、录音故障提示和 Windows 任务提醒。请同步更新手表 APK 和 Windows EXE。单独保存过提醒脚本的用户也请更新脚本。
 
 > **v1.6.0 协议安全升级提示**：本版本将 USB 通道升级为带 `SO_PEERCRED` UID 鉴权的抽象本地套接字（`localabstract:nomi_watchmic_usb`），并将 Wi-Fi UDP 升级为双向认证 + HKDF-SHA256 + 逐包 AES-256-GCM 加密传输。**请同步更新手表端 APK 与 Windows 客户端**；首次使用 Wi-Fi 模式前，支持以下两种方式完成 256-bit Wi-Fi 密钥配对（双端均支持在界面查看密钥指纹、轮换密钥或取消配对）：
 > 1. **免 ADB 6 位配对码配对**：在 Windows 客户端切至 Wi-Fi 模式查看/输入 6 位配对码，并在手表端选择 Wi-Fi 模式后于配对键盘输入相同 6 位码，双端本地通过 PBKDF2-HMAC-SHA256 派生一致的 256-bit 加密密钥并立即开始局域网直连。
@@ -68,7 +68,9 @@
 .\pc-companion-native\dist\NomiWatchMic.exe --alert "构建需要确认"
 ```
 
-`scripts\watch-alert.ps1` 会委托给 `NomiWatchMic.exe` 发送提醒，并按顺序自动查找可执行文件：脚本同目录 → 脚本上级目录（仓库根目录）→ `pc-companion-native\dist\NomiWatchMic.exe` → `PATH`。如果现有用户仅单独保存了脚本或把发布版 `NomiWatchMic.exe` 放在其他目录，请通过 `-CompanionPath "<路径>\NomiWatchMic.exe"` 显式指定，或将 `NomiWatchMic.exe` 放到脚本同目录 / 加入 `PATH`。 `-TimeoutMs`（默认 `1500` ms）会原样透传给 `--alert-timeout-ms` 并作为本次等待超时。
+请先启动电脑端并连接手表。`scripts\watch-alert.ps1` 调用 `NomiWatchMic.exe` 发送提醒，依次查找脚本同目录、上级目录、仓库的 `pc-companion-native\dist` 和 `PATH`。如需指定其他位置，可使用上例的 `-CompanionPath`。
+
+`-TimeoutMs` 控制连接电脑端管道的等待时间，默认为 1500 毫秒。设为 `0` 时立即尝试一次。脚本会为进程启动和退出额外预留 300 毫秒。命令成功表示电脑端已接收请求，手表是否收到提醒还取决于连接状态。
 
 提醒使用当前皮肤的全屏动画和双振，消息显示在屏幕底部。云朵皮肤的弹跳、追逐和美漫冲击动作每三次随机各播放一次，相邻两次不重复。提醒持续 4 秒，前 600 毫秒防误触，之后轻触屏幕任意位置即可停止。手表会请求亮屏，锁屏显示受系统限制。手表界面未绑定服务时，使用系统通知和双振。旧脚本的 `success`、`error`、`info`、`door` 和 `strong` 前缀仍可使用，均触发同一提醒。
 
