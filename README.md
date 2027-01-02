@@ -45,7 +45,7 @@
 
 前往 **[GitHub 最新发布页](https://github.com/sanwecn/Micwatch/releases/latest)** 直接下载预编译双端安装包（含 `SHA256SUMS.txt` 校验），或按文末说明一键从源码编译：
 
-> **[v1.8.3 更新日志](docs/releases/v1.8.3.md)**　改进 Wi-Fi 快速重连、录音故障提示和 Windows 任务提醒。请同步更新手表 APK 和 Windows EXE。单独保存过提醒脚本的用户也请更新脚本。
+> **[v1.8.4 更新日志](docs/releases/v1.8.4.md)**　修复 Windows 本机监听在音频中断后可能先播放上一段声音的问题。监听缓冲区空闲时暂停播放，新音频到达后自动恢复。请同步更新 Windows EXE 和手表 APK。
 
 > **v1.6.0 协议安全升级提示**：本版本将 USB 通道升级为带 `SO_PEERCRED` UID 鉴权的抽象本地套接字（`localabstract:nomi_watchmic_usb`），并将 Wi-Fi UDP 升级为双向认证 + HKDF-SHA256 + 逐包 AES-256-GCM 加密传输。**请同步更新手表端 APK 与 Windows 客户端**；首次使用 Wi-Fi 模式前，支持以下两种方式完成 256-bit Wi-Fi 密钥配对（双端均支持在界面查看密钥指纹、轮换密钥或取消配对）：
 > 1. **免 ADB 6 位配对码配对**：在 Windows 客户端切至 Wi-Fi 模式查看/输入 6 位配对码，并在手表端选择 Wi-Fi 模式后于配对键盘输入相同 6 位码，双端本地通过 PBKDF2-HMAC-SHA256 派生一致的 256-bit 加密密钥并立即开始局域网直连。
